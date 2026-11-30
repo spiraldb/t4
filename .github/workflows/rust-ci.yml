@@ -113,7 +113,6 @@ jobs:
   # Builds every dependency in an empty store and saves the store, once for each key. Only a
   # push to main saves: a PR reads the stores main saved and cannot write one.
   nix-store:
-    if: github.event_name == 'push'
     name: nix-store (${{ matrix.os }})
     strategy:
       fail-fast: false
