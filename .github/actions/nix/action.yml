@@ -1,0 +1,45 @@
+name: Nix with the cached store
+description: >-
+  Installs Nix and restores the Nix store that the last push to main saved: the toolchains, the
+  vendored crates and every dependency build.
+
+inputs:
+  save:
+    description: >-
+      "true" in the one job that builds every dependency and saves the store. That job restores
+      nothing, so a saved store never carries an older store's paths.
+    default: "false"
+
+outputs:
+  saved:
+    description: >-
+      "true" when a store is already saved under this run's key.
+    value: ${{ steps.store.outputs.hit-primary-key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Nix
+      uses: DeterminateSystems/nix-installer-action@v22
+      with:
+        # The installer hard-links equal files on Linux, and a store with hard links can fail
+        # to restore (nix-community/cache-nix-action#170).
+        extra-conf: auto-optimise-store = false
+
+    # One cache entry per store. magic-nix-cache saved one per store path, about 850 a job, and
+    # GitHub rate-limited it on every run.
+    - name: Restore the Nix store
+      id: store
+      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+      with:
+        # The files a dependency build is made from.
+        primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'Cargo.lock', '**/Cargo.toml') }}
+        # Without a store for this key, take the newest: only what changed is then rebuilt.
+        restore-prefixes-first-match: ${{ inputs.save != 'true' && format('nix-{0}-{1}-', runner.os, runner.arch) || '' }}
+        lookup-only: ${{ inputs.save }}
+        save: ${{ inputs.save }}
+        # A new store replaces the older ones: GitHub keeps 10 GB of caches for a repository.
+        purge: ${{ inputs.save }}
+        purge-prefixes: nix-${{ runner.os }}-${{ runner.arch }}-
+        purge-created: 0
+        purge-primary-key: never
