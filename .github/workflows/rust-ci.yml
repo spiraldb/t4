@@ -24,7 +24,7 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@v22
 
       - name: Configure Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@v14
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
 
       - name: Check formatting
         run: nix build -L .#fmt
@@ -49,7 +49,7 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@v22
 
       - name: Configure Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@v14
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
 
       - name: Run Clippy
         run: nix build -L .#clippy
@@ -74,7 +74,7 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v22
       - name: Configure Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@v14
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
       - name: Run every shuttle test
         timeout-minutes: 15
         run: nix build -L .#shuttle
