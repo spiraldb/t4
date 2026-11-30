@@ -43,8 +43,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 url = "2"
 # Vortex tables (`run_queries --format vortex`, `to_vortex`): 0.90 is on
 # DataFusion 55 and object_store 0.13, as the rest of the harness is.
-vortex = "0.90.0"
-vortex-datafusion = "0.90.0"
+vortex = "0.95.0"
+vortex-datafusion = "0.95.0"
 
 # kTLS, the kernel decrypting TLS, for the `ktls` HTTP transport
 # (`ktls_transport`): Linux only.
