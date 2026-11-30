@@ -12,7 +12,7 @@ chrono = { version = "0.4", default-features = false }
 clap = { version = "4", features = ["derive"] }
 # DataFusion 55 reads ClickBench and TPC-H, the workloads the traces come
 # from; on object_store 0.13, as t4 is.
-datafusion = "55.2.0"
+datafusion = "56.0.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # The disk caches `cold_reads` compares t4 with (`disk_caches`): foyer's
 # hybrid cache, without its `serde` feature so `Bytes` takes foyer's own
