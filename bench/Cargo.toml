@@ -10,9 +10,9 @@ async-trait = "0.1"
 bytes = "1"
 chrono = { version = "0.4", default-features = false }
 clap = { version = "4", features = ["derive"] }
-# DataFusion 55 reads ClickBench and TPC-H, the workloads the traces come
-# from; on object_store 0.13, as t4 is.
-datafusion = "55.2.0"
+# DataFusion 56 reads ClickBench and TPC-H, the workloads the traces come
+# from; on object_store 0.14, as t4 is.
+datafusion = "56.0.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # The disk caches `cold_reads` compares t4 with (`disk_caches`): foyer's
 # hybrid cache, without its `serde` feature so `Bytes` takes foyer's own
@@ -34,15 +34,15 @@ httparse = "1"
 # DataFusion deployments run, where glibc's hands each read fresh pages to
 # fault in (doc/04-multi-device.md, "Reading straight into the output").
 mimalloc = { version = "0.1", default-features = false, optional = true }
-object_store = { version = "0.13.2", default-features = false, features = ["aws", "fs", "gcp"] }
+object_store = { version = "0.14.2", default-features = false, features = ["aws", "fs", "gcp"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 t4 = { path = ".." }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 url = "2"
-# Vortex tables (`run_queries --format vortex`, `to_vortex`): 0.90 is on
-# DataFusion 55 and object_store 0.13, as the rest of the harness is.
+# Vortex tables (`run_queries --format vortex`, `to_vortex`): 0.95 is on
+# DataFusion 56 and object_store 0.14, as the rest of the harness is.
 vortex = "0.95.0"
 vortex-datafusion = "0.95.0"
 

@@ -75,10 +75,11 @@ impl CountingStore {
     }
 
     fn held_out(answer: GetResult, out: GetOut) -> GetResult {
-        let (meta, range, attributes) = (
+        let (meta, range, attributes, extensions) = (
             answer.meta.clone(),
             answer.range.clone(),
             answer.attributes.clone(),
+            answer.extensions.clone(),
         );
         let body = answer.into_stream().map(move |piece| {
             let _held = &out;
@@ -89,6 +90,7 @@ impl CountingStore {
             meta,
             range,
             attributes,
+            extensions,
         }
     }
 
@@ -116,10 +118,11 @@ impl CountingStore {
     }
 
     async fn stalled(&self, answer: GetResult, after: usize) -> object_store::Result<GetResult> {
-        let (meta, range, attributes) = (
+        let (meta, range, attributes, extensions) = (
             answer.meta.clone(),
             answer.range.clone(),
             answer.attributes.clone(),
+            answer.extensions.clone(),
         );
         let mut sent = Some(answer.bytes().await?.slice(..after));
         let stalled = Arc::clone(&self.stalled);
@@ -135,6 +138,7 @@ impl CountingStore {
             meta,
             range,
             attributes,
+            extensions,
         })
     }
 }

@@ -13,7 +13,7 @@ bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"
 libfuzzer-sys = "0.4"
-object_store = { version = "0.13.2", default-features = false }
+object_store = { version = "0.14.2", default-features = false }
 pollster = "1.0"
 # `shuttle` only builds shuttle in: the library runs on it under `--cfg t4_simulated` alone.
 t4 = { path = "..", features = ["__fuzz", "shuttle"] }

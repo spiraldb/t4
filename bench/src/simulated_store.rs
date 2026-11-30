@@ -110,10 +110,11 @@ impl ObjectStore for SimulatedStore {
                 return Err(error);
             }
         };
-        let (meta, range, attributes) = (
+        let (meta, range, attributes, extensions) = (
             result.meta.clone(),
             result.range.clone(),
             result.attributes.clone(),
+            result.extensions.clone(),
         );
         // A HEAD's answer has no body: it takes no turn on the link.
         let (bytes, arrival) = if head {
@@ -129,6 +130,7 @@ impl ObjectStore for SimulatedStore {
             meta,
             range,
             attributes,
+            extensions,
         })
     }
 
