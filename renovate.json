@@ -2,5 +2,48 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>spiraldb/renovate-config"
+  ],
+  "osvVulnerabilityAlerts": true,
+  "packageRules": [
+    {
+      "description": "Wait 7 days after a release before proposing it, so most malicious publishes are found and removed upstream first. Security updates skip this wait. Lock file maintenance has no package name, so this rule does not reach it.",
+      "matchPackageNames": ["*"],
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": "Cargo treats a 0.x minor bump as breaking, but Renovate calls it minor and the shared preset automerges minor updates. Each one gets its own PR, and a person merges it.",
+      "matchManagers": ["cargo"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
+      "groupName": null,
+      "groupSlug": null,
+      "automerge": false
+    },
+    {
+      "description": "bench runs DataFusion, Vortex and object_store as one stack on one arrow version, and CI does not compile bench. They move together in one PR, majors included, and a person merges it.",
+      "matchPackageNames": ["datafusion", "vortex", "vortex-datafusion", "object_store"],
+      "groupName": "DataFusion stack",
+      "groupSlug": "datafusion-stack",
+      "separateMajorMinor": false,
+      "automerge": false
+    },
+    {
+      "description": "Exact pin. It must match verusVersion in flake.nix, and bbtree pins the same version, so Cargo cannot resolve a newer vstd until bbtree releases with it. Bump all three by hand.",
+      "matchPackageNames": ["vstd"],
+      "enabled": false
+    },
+    {
+      "description": "Exact pin: the seeded schedule tests (doc/12-seeded-concurrency-tests.md) run on one shuttle version. A person merges a new one.",
+      "matchPackageNames": ["shuttle"],
+      "groupName": null,
+      "groupSlug": null,
+      "automerge": false
+    },
+    {
+      "description": "One PR per run for GitHub Actions updates, and a second one for majors.",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "groupSlug": "github-actions"
+    }
   ]
 }
