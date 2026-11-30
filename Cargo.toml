@@ -23,14 +23,14 @@ __fuzz = []
 [dependencies]
 bbtree = "0.2.2"
 cfg-if = "1.0.4"
-shuttle = { version = "=0.9.1", optional = true }
+shuttle = { version = "=0.9.10", optional = true }
 crossbeam-channel = "0.5"
 # Verus's specs and proofs; ghost code, erased when compiled normally.
-vstd = "=0.0.0-2026-11-01-0251"
+vstd = "=0.0.0-2026-11-29-0413"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # The cache's front end is an `ObjectStore` over another (`doc/03-cache.md`,
 # decision 10): 0.13, as DataFusion 55 uses.
-object_store = { version = "0.13.2", default-features = false }
+object_store = { version = "0.14.0", default-features = false }
 async-trait = "0.1"
 bytes = "1"
 # The persistence log's checksums (`doc/13-persistence.md`), on the CPU's CRC
