@@ -156,6 +156,7 @@ impl ObjectStore for SyntheticObjects {
             meta: object.meta.clone(),
             range,
             attributes: Default::default(),
+            extensions: Default::default(),
         })
     }
 

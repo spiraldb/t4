@@ -28,7 +28,7 @@ The shape:
 ## What shapes it
 
 Read against the fork's `develop` of 14 Sep 2026, which uses DataFusion 55
-and object_store 0.13.2, as t4 does.
+and object_store 0.13.2, as t4 did then.
 
 **Vortex reads through one trait.** `VortexReadAt` (vortex-io) is every
 Vortex reader's source of bytes. A reader is opened for one file. Through

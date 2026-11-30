@@ -346,10 +346,11 @@ impl TracedStore {
         let issued = self.trace.elapsed();
         let in_flight = InFlight::issue(&self.trace.in_flight);
         let result = self.inner.get_opts(location, options).await?;
-        let (meta, range, attributes) = (
+        let (meta, range, attributes, extensions) = (
             result.meta.clone(),
             result.range.clone(),
             result.attributes.clone(),
+            result.extensions.clone(),
         );
         // A HEAD reads no bytes, whatever range the inner store names.
         let (bytes, read) = match kind {
@@ -375,6 +376,7 @@ impl TracedStore {
             meta,
             range,
             attributes,
+            extensions,
         })
     }
 }

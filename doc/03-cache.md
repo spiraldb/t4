@@ -159,8 +159,8 @@ chunk table the frame table.
 ### Front end
 
 10. **t4 fetches from the object store itself.** `T4Caching`
-    (`src/cache/t4_caching/`) is an `object_store::ObjectStore` (0.13, as
-    DataFusion 55 uses) over another, made by a builder: the memory capacity
+    (`src/cache/t4_caching/`) is an `object_store::ObjectStore` (0.14, as
+    DataFusion 56 uses) over another, made by a builder: the memory capacity
     and a cache file or more, each a path and a size, are required; the
     queue depth, direct I/O and the policy, built for the tiers' chunk
     counts, are not. A read names a path and a range, and t4 turns the

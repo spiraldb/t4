@@ -7,9 +7,9 @@ use futures_util::future::ready;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use object_store::path::Path;
 use object_store::{
-    Attributes, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    UploadPart,
+    Attributes, CopyOptions, Extensions, GetOptions, GetResult, GetResultPayload, ListResult,
+    MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, UploadPart,
 };
 
 use super::{KnownFiles, T4Caching};
@@ -30,6 +30,8 @@ impl T4Caching {
             meta: meta.clone(),
             range,
             attributes: Attributes::default(),
+            // The cache answers, not a response from the store: nothing to pass on.
+            extensions: Extensions::new(),
         }
     }
 }

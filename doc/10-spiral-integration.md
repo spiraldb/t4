@@ -39,7 +39,7 @@ The shape:
 ## What shapes it
 
 Read against spiraldb's `develop` at 4d18993728 (28 Oct 2026), which uses
-object_store 0.13, as t4 does, and a nightly toolchain
+object_store 0.13, as t4 did then, and a nightly toolchain
 (`nightly-2026-10-09`).
 
 **spiral-io's object store does much besides caching.** Every reader in
