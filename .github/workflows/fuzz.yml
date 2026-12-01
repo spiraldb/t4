@@ -40,9 +40,6 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v22
 
-      - name: Configure Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@v14
-
       - name: Build
         run: nix develop -c cargo fuzz build ${{ matrix.target }}
 
@@ -74,9 +71,6 @@ jobs:
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v22
-
-      - name: Configure Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@v14
 
       - name: Build
         run: nix develop -c cargo test --locked --features shuttle --lib --no-run

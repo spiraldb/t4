@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels that PR's older run. A run on main is alone in its group, so it
+# always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   NIX_CONFIG: accept-flake-config = true
@@ -16,15 +22,13 @@ env:
 jobs:
   ci:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v22
-
-      - name: Configure Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@v14
+        uses: ./.github/actions/nix
 
       - name: Check formatting
         run: nix build -L .#fmt
@@ -41,15 +45,13 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v22
-
-      - name: Configure Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@v14
+        uses: ./.github/actions/nix
 
       - name: Run Clippy
         run: nix build -L .#clippy
@@ -68,13 +70,91 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v22
-      - name: Configure Nix cache
-        uses: DeterminateSystems/magic-nix-cache-action@v14
+        uses: ./.github/actions/nix
       - name: Run every shuttle test
         timeout-minutes: 15
         run: nix build -L .#shuttle
+
+  # The only job that compiles bench and fuzz. A new lockfile makes it build DataFusion and
+  # Vortex, so it checks only when the PR changes a manifest, the lockfile, a crate's source,
+  # the flake or the CI files.
+  workspace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # A PR's merge commit and its first parent, the base branch.
+          fetch-depth: 2
+
+      - name: Find changes to what the check is built from
+        id: paths
+        run: |
+          # A push to main always checks.
+          if [ "$GITHUB_EVENT_NAME" = push ] || ! git diff --quiet HEAD^ HEAD -- \
+            Cargo.lock '*Cargo.toml' src bench fuzz 'flake.*' .github; then
+            echo changed=true >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Nix
+        if: steps.paths.outputs.changed
+        uses: ./.github/actions/nix
+
+      - name: Check every crate and target
+        if: steps.paths.outputs.changed
+        run: nix build -L .#workspace
+
+  # Builds every dependency in an empty store and saves the store, once for each key. Only a
+  # push to main saves: a PR reads the stores main saved and cannot write one.
+  nix-store:
+    if: github.event_name == 'push'
+    name: nix-store (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            dependencies: >-
+              .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
+              .#workspace.cargoArtifacts
+          # No job checks the workspace on macOS.
+          - os: macos-latest
+            dependencies: >-
+              .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Deletes the stores saved under older keys.
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        id: nix
+        uses: ./.github/actions/nix
+        with:
+          save: true
+
+      - name: Build every dependency
+        if: steps.nix.outputs.saved != 'true'
+        run: nix build -L ${{ matrix.dependencies }}
+
+  # The one check the ruleset requires. A job can then be added, renamed or skipped without a
+  # ruleset change.
+  required:
+    if: always()
+    needs: [ci, macos, shuttle, workspace, nix-store]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fail unless every job passed or was skipped
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

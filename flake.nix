@@ -197,6 +197,17 @@
                 }
               );
 
+              # bench and fuzz compile nowhere else in CI. Type-checked only: nothing here runs them.
+              workspaceArgs = commonArgs // {
+                pname = "t4-workspace";
+                cargoExtraArgs = "--locked --offline --workspace";
+                # bindgen's libclang and C headers, for bench's Vortex (vortex-io's custom-labels).
+                nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
+                doCheck = false;
+                buildPhaseCargoCommand = "cargoWithProfile check --locked --offline --workspace --all-targets";
+              };
+              workspaceArtifacts = craneLib.buildDepsOnly workspaceArgs;
+
               checkArgs = commonArgs // {
                 doInstallCargoArtifacts = false;
               };
@@ -233,6 +244,13 @@
                   cargoExtraArgs = "${commonArgs.cargoExtraArgs} --features shuttle";
                 }
               );
+              workspace = craneLib.mkCargoDerivation (
+                workspaceArgs
+                // {
+                  cargoArtifacts = workspaceArtifacts;
+                  doInstallCargoArtifacts = false;
+                }
+              );
             };
         in
         {
@@ -242,7 +260,7 @@
             inherit verus verusfmt;
           };
 
-          # CI checks only the root crate; benchmark and editor tools stay below.
+          # The root crate's checks only; benchmark and editor tools stay below.
           devShells.ci = pkgs.mkShell {
             packages = [
               ciRustToolchain
