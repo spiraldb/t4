@@ -11,20 +11,25 @@
       "minimumReleaseAge": "7 days"
     },
     {
-      "description": "Cargo treats a 0.x minor bump as breaking, but Renovate calls it minor and the shared preset automerges minor updates. Each one gets its own PR, and a person merges it.",
+      "description": "Cargo treats a 0.x minor bump as breaking, but Renovate calls it minor and the shared preset puts minor updates in one PR. Each one gets its own PR, so one that breaks the build does not hold the others. It merges when CI passes.",
       "matchManagers": ["cargo"],
       "matchCurrentVersion": "/^0\\./",
       "matchUpdateTypes": ["minor"],
       "groupName": null,
-      "groupSlug": null,
-      "automerge": false
+      "groupSlug": null
     },
     {
-      "description": "bench runs DataFusion, Vortex and object_store as one stack on one arrow version, and CI does not compile bench. They move together in one PR, majors included, and a person merges it.",
+      "description": "bench runs DataFusion, Vortex and object_store as one stack on one arrow version, and the workspace check in CI compiles bench. They move together in one PR, majors included. Renovate merges a grouped PR only when it would merge every update in it, so a PR with a DataFusion major waits for a person.",
       "matchPackageNames": ["datafusion", "vortex", "vortex-datafusion", "object_store"],
       "groupName": "DataFusion stack",
       "groupSlug": "datafusion-stack",
-      "separateMajorMinor": false,
+      "separateMajorMinor": false
+    },
+    {
+      "description": "T4Caching implements object_store's ObjectStore trait, so a 0.x minor bump of object_store changes t4's public API and needs a t4 minor release. A person merges it, and the DataFusion stack PR that holds it.",
+      "matchPackageNames": ["object_store"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
       "automerge": false
     },
     {
