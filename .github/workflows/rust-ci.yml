@@ -81,8 +81,8 @@ jobs:
         run: nix build -L .#shuttle
 
   # The only job that compiles bench and fuzz. A new lockfile makes it build DataFusion and
-  # Vortex, so it checks only when the PR changes a manifest, the lockfile, bench, fuzz, the
-  # flake or the CI files.
+  # Vortex, so it checks only when the PR changes a manifest, the lockfile, a crate's source,
+  # the flake or the CI files.
   workspace:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -98,7 +98,7 @@ jobs:
         run: |
           # A push to main always checks.
           if [ "$GITHUB_EVENT_NAME" = push ] || ! git diff --quiet HEAD^ HEAD -- \
-            Cargo.lock '*Cargo.toml' bench fuzz 'flake.*' .github; then
+            Cargo.lock '*Cargo.toml' src bench fuzz 'flake.*' .github; then
             echo changed=true >> "$GITHUB_OUTPUT"
           fi
 
