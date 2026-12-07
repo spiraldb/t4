@@ -94,6 +94,12 @@ impl ObjectCache {
                         let (chunk, lent) = writer.lend_for_read(&self.tiers.memory, pages);
                         Landing::Memory { chunk, lent }
                     }
+                    Ok(None) if self.tiers.disk.takes_a_block() => {
+                        match ReadOutput::new(0..len as u64) {
+                            Ok(pages) => Landing::Disk(pages),
+                            Err(_) => Landing::Nowhere,
+                        }
+                    }
                     Ok(None) | Err(_) => Landing::Nowhere,
                 }
             }
