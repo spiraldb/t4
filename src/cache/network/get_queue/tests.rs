@@ -11,8 +11,14 @@ use crate::cache::cache_stores::VersionIdSource;
 const MIB: u64 = 1 << 20;
 const ONE: NonZeroU8 = NonZeroU8::MIN;
 
+/// Prefetches take a quarter of the cap, as `T4CachingBuilder` gives them unless set.
 fn queue(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
-    Arc::new(GetQueue::new(NonZeroU64::new(most).unwrap(), merged_up_to))
+    let prefetch_most = NonZeroU64::new(most / 4).unwrap();
+    Arc::new(GetQueue::new(
+        NonZeroU64::new(most).unwrap(),
+        prefetch_most,
+        merged_up_to,
+    ))
 }
 
 fn file(number: u64) -> FileVersionKey {

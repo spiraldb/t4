@@ -56,7 +56,11 @@ async fn fetch(queue: &Arc<GetQueue>, block: u64) -> Bytes {
 #[test]
 fn shuttle_gets_take_turns_merge_and_hand_their_bytes_over() {
     explore(|| {
-        let queue = Arc::new(GetQueue::new(NonZeroU64::new(MOST).unwrap(), 2 * BLOCK));
+        let (most, prefetch_most) = (
+            NonZeroU64::new(MOST).unwrap(),
+            NonZeroU64::new(MOST / 4).unwrap(),
+        );
+        let queue = Arc::new(GetQueue::new(most, prefetch_most, 2 * BLOCK));
         let fetches: Vec<_> = (0..4)
             .map(|block| {
                 let queue = Arc::clone(&queue);

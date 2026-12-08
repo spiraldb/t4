@@ -73,13 +73,10 @@ pub(super) enum GetTurn {
 }
 
 impl GetQueue {
-    /// Prefetches' share of the cap.
-    const PREFETCH_SHARE: u64 = 4;
-
-    pub(super) fn new(most: NonZeroU64, merged_up_to: u64) -> Self {
+    pub(super) fn new(most: NonZeroU64, prefetch_most: NonZeroU64, merged_up_to: u64) -> Self {
         Self {
             most: most.get(),
-            prefetch_most: (most.get() / Self::PREFETCH_SHARE).max(1),
+            prefetch_most: prefetch_most.get(),
             merged_up_to,
             state: Mutex::default(),
         }

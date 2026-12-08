@@ -66,6 +66,7 @@ pub struct T4CachingBuilder {
     reads: Option<Arc<dyn ReadPolicy>>,
     sleep: Option<Sleep>,
     network_rate: (u64, Duration),
+    prefetch_bytes_in_flight: Option<u64>,
     merged_up_to: u64,
     sharing: bool,
 }
@@ -98,6 +99,8 @@ impl T4CachingBuilder {
     /// The NIC's rate t4 assumes unless told, in bytes a second: 50 Gbit/s.
     pub const DEFAULT_NETWORK_RATE: u64 = 50_000_000_000 / 8;
     pub const DEFAULT_UNLOADED_GET_TIME: Duration = Duration::from_millis(32);
+    /// Prefetches' share of the cap on bytes in flight unless set: one part in this many.
+    const DEFAULT_PREFETCH_SHARE: u64 = 4;
     /// The default read policy's normal GET, so that merging never undoes its split.
     pub const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
     /// How long a cache built for sharing tries to reach its owner before `Error::Busy`: an
@@ -172,6 +175,14 @@ impl T4CachingBuilder {
         self
     }
 
+    /// Caps the bytes prefetches' GETs have in flight at `bytes`, within the cap on all GETs
+    /// ([`Self::with_network_rate`]); a quarter of that cap unless set. A prefetch's GET holds
+    /// its room until its body is in, so this is what prefetches add to a burst of reads.
+    pub fn with_prefetch_bytes_in_flight(mut self, bytes: u64) -> Self {
+        self.prefetch_bytes_in_flight = Some(bytes);
+        self
+    }
+
     /// Waiting GETs of one request for adjacent bytes go as one GET of `up_to` bytes at most;
     /// each apart if 0.
     pub fn with_waiting_gets_merged(mut self, up_to: u64) -> Self {
@@ -199,6 +210,13 @@ impl T4CachingBuilder {
         let bytes_in_flight = NonZeroU64::new(u64::try_from(bytes).unwrap_or(u64::MAX)).ok_or(
             crate::Error::InvalidArgument("the network's bytes in flight must be > 0"),
         )?;
+        let prefetch_bytes_in_flight = self
+            .prefetch_bytes_in_flight
+            .unwrap_or(bytes_in_flight.get() / Self::DEFAULT_PREFETCH_SHARE);
+        let prefetch_bytes_in_flight =
+            NonZeroU64::new(prefetch_bytes_in_flight.min(bytes_in_flight.get())).ok_or(
+                crate::Error::InvalidArgument("prefetches' bytes in flight must be > 0"),
+            )?;
         let reads = self
             .reads
             .take()
@@ -230,6 +248,7 @@ impl T4CachingBuilder {
             Arc::clone(&self.inner),
             reads,
             bytes_in_flight,
+            prefetch_bytes_in_flight,
             self.merged_up_to,
             self.sleep,
             self.clock,
@@ -259,6 +278,7 @@ impl fmt::Debug for T4CachingBuilder {
             .field("queue_depth", &self.queue_depth)
             .field("direct_io", &self.direct_io)
             .field("network_rate", &self.network_rate)
+            .field("prefetch_bytes_in_flight", &self.prefetch_bytes_in_flight)
             .field("merged_up_to", &self.merged_up_to)
             .field("sharing", &self.sharing)
             .finish_non_exhaustive()
@@ -285,6 +305,7 @@ impl T4Caching {
                 T4CachingBuilder::DEFAULT_NETWORK_RATE,
                 T4CachingBuilder::DEFAULT_UNLOADED_GET_TIME,
             ),
+            prefetch_bytes_in_flight: None,
             merged_up_to: T4CachingBuilder::DEFAULT_MERGED_UP_TO,
             sharing: false,
         }

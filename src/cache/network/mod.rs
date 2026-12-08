@@ -34,6 +34,7 @@ impl Network {
         inner: Arc<dyn ObjectStore>,
         reads: Arc<dyn ReadPolicy>,
         bytes_in_flight: NonZeroU64,
+        prefetch_bytes_in_flight: NonZeroU64,
         merged_up_to: u64,
         sleep: Option<Sleep>,
         clock: crate::io::time::Clock,
@@ -42,7 +43,11 @@ impl Network {
             clock,
             inner,
             reads,
-            gets: Arc::new(GetQueue::new(bytes_in_flight, merged_up_to)),
+            gets: Arc::new(GetQueue::new(
+                bytes_in_flight,
+                prefetch_bytes_in_flight,
+                merged_up_to,
+            )),
             sleep,
         }
     }

@@ -122,8 +122,11 @@ q28, 2.3 to 6 for q36 to q42, and 14.5 for q20.
    I/O goes before every waiting prefetch, and a prefetch goes only when no
    demand I/O waits. Prefetches go in the order they came. One in flight
    stays in flight: a demand I/O never cancels it to take its room, so
-   prefetches' GETs hold a quarter of the cap on bytes in flight at most,
-   and a demand GET that comes next finds the rest.
+   prefetches' GETs hold a share of the cap on bytes in flight at most, a
+   quarter unless the builder sets it (`with_prefetch_bytes_in_flight`),
+   and a demand GET that comes next finds the rest. A host that raises the
+   cap so that t4 holds back no read its own scheduler sends sets the
+   share too: a quarter of that cap is bursts past what its NIC takes in.
 
 3. **A read that needs a queued prefetch moves it to the front.** A
    prefetch claims its blocks when it is planned, as a read claims those it
@@ -289,7 +292,7 @@ read rather than only those with a remote block.
 - **Prefetch's share of the cap.** A prefetch goes only while no demand
   I/O waits, but once sent it holds room until its body is in, and a
   demand GET that comes next waits for that room. A quarter of the cap
-  for now (decision 2), to be measured with the plan's step 4.
+  unless set (decision 2), to be measured with the plan's step 4.
 - **Evicting for a prefetch.** A prefetched block evicts what the
   placement policy picks, which may be a block a read takes sooner. Is the
   policy's `asked` enough, or does a prefetch evict only blocks colder than
