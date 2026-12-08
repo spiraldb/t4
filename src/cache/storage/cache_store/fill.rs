@@ -5,6 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::PAGE_SIZE_U32;
+use crate::cache::network::PrefetchGet;
 use crate::cache::policy::{Admit, Tier};
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::in_flight::FetchClaim;
@@ -13,6 +14,7 @@ use crate::cache::storage::memory::LentMemoryChunk;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, FileVersionId};
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
+use crate::io::sync::Arc;
 
 use super::ObjectCache;
 use super::disk_writer::LandedBlock;
@@ -61,7 +63,38 @@ impl ObjectCache {
             received: 0,
             first,
             blocks,
+            prefetch: None,
         })
+    }
+
+    /// A prefetch's fetch of the blocks `claims` holds, from block `first` on: each lands as a
+    /// widened block does, with no output.
+    pub(super) fn prefetched_blocks(
+        &self,
+        version: FileVersion,
+        first: u32,
+        get: Arc<PrefetchGet>,
+        claims: Vec<(Admit, FetchClaim)>,
+    ) -> FetchedBlocks<'_> {
+        let last = first + u32::try_from(claims.len() - 1).expect("a run's blocks fit a u32");
+        let blocks = (claims.into_iter())
+            .map(|(admit, claim)| FetchedBlock {
+                landing: Landing::Due(admit),
+                output: None,
+                claim: Some(claim),
+            })
+            .collect();
+        FetchedBlocks {
+            cache: self,
+            version,
+            range: version.block_range(first).start..version.block_range(last).end,
+            race: NonZeroU8::MIN,
+            late: None,
+            received: 0,
+            first,
+            blocks,
+            prefetch: Some(get),
+        }
     }
 
     #[cfg(all(test, feature = "shuttle"))]
@@ -151,6 +184,8 @@ pub(in crate::cache) struct FetchedBlocks<'c> {
     received: u64,
     first: u32,
     blocks: Vec<FetchedBlock<'c>>,
+    /// Its GET, if a prefetch's.
+    prefetch: Option<Arc<PrefetchGet>>,
 }
 
 struct FetchedBlock<'c> {
@@ -174,6 +209,10 @@ impl FetchedBlocks<'_> {
 
     pub(in crate::cache) fn late_race(&self) -> Option<Duration> {
         self.late
+    }
+
+    pub(in crate::cache) fn prefetch(&self) -> Option<&PrefetchGet> {
+        self.prefetch.as_deref()
     }
 
     pub(in crate::cache) async fn land(&mut self, mut piece: &[u8]) -> Result<()> {

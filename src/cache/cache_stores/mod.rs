@@ -6,6 +6,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 
 use super::FileVersionId;
+use super::network::PrefetchGet;
 use super::policy::{ReadIntent, ReadPolicy};
 #[cfg(any(test, feature = "__fuzz"))]
 use super::storage::ObjectCache;
@@ -35,6 +36,16 @@ pub(super) trait CacheStore: Send + Sync {
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
     ) -> BoxFuture<'s, Result<Option<Box<dyn ReadRound<'s> + 's>>>>;
+
+    /// The fetches that move `range` of the file into the cache with no read asking for it
+    /// (`doc/07-prefetch.md`): none for blocks the cache holds or is fetching already.
+    fn start_prefetch<'s>(
+        &'s self,
+        path: &'s [u8],
+        e_tag: &'s str,
+        size: u64,
+        range: Range<u64>,
+    ) -> BoxFuture<'s, Vec<Box<dyn CacheStoreFetch<'s> + 's>>>;
 
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>>;
 
@@ -83,6 +94,11 @@ pub(super) trait ServedOutput: Send {
 
 pub(super) trait CacheStoreFetch<'s>: Send {
     fn range(&self) -> Range<u64>;
+
+    /// Its GET, if it is a prefetch's: no read waits on it till one bumps it.
+    fn prefetch(&self) -> Option<&PrefetchGet> {
+        None
+    }
 
     fn file(&self) -> FileVersionKey;
 

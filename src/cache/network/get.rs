@@ -12,7 +12,7 @@ use object_store::path::Path;
 use object_store::{Extensions, GetOptions, GetRange, GetResult};
 
 use super::Network;
-use super::get_queue::{GetPlace, GetTurn, JoinedParts};
+use super::get_queue::{GetPlace, GetPriority, GetTurn, JoinedParts};
 use crate::cache::cache_stores::CacheStoreFetch;
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::Io;
@@ -166,9 +166,13 @@ impl Network {
         blocks: &mut dyn CacheStoreFetch<'_>,
     ) -> object_store::Result<Option<(GetPlace, JoinedParts)>> {
         loop {
+            let priority = match blocks.prefetch() {
+                Some(get) => GetPriority::Prefetch(get),
+                None => GetPriority::Demand,
+            };
             match self
                 .gets
-                .turn(blocks.file(), blocks.range(), blocks.race())
+                .turn(blocks.file(), blocks.range(), blocks.race(), priority)
                 .await
             {
                 GetTurn::Send { place, joined } => return Ok(Some((place, joined))),

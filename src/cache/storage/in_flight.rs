@@ -7,6 +7,7 @@ use bytes::Bytes;
 
 use super::index::Location;
 use crate::cache::BlockKey;
+use crate::cache::network::PrefetchGet;
 use crate::cache::policy::Admit;
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
@@ -33,6 +34,25 @@ impl InFlight {
         key: BlockKey,
         admit: Admit,
     ) -> Result<FetchClaim, Arc<BlockFetch>> {
+        self.claim_for(key, admit, None)
+    }
+
+    /// Claims the block for `get`, a prefetch's GET, which a read that waits on it bumps.
+    pub(in crate::cache) fn claim_for_prefetch(
+        self: &Arc<Self>,
+        key: BlockKey,
+        admit: Admit,
+        get: &Arc<PrefetchGet>,
+    ) -> Result<FetchClaim, Arc<BlockFetch>> {
+        self.claim_for(key, admit, Some(Arc::clone(get)))
+    }
+
+    fn claim_for(
+        self: &Arc<Self>,
+        key: BlockKey,
+        admit: Admit,
+        prefetch: Option<Arc<PrefetchGet>>,
+    ) -> Result<FetchClaim, Arc<BlockFetch>> {
         let mut fetches = self.fetches();
         if let Some(fetch) = Self::live(&fetches, key) {
             return Err(Arc::clone(fetch));
@@ -40,6 +60,7 @@ impl InFlight {
         let fetch = Arc::new(BlockFetch {
             key,
             admit,
+            prefetch,
             state: Mutex::new(FetchState {
                 requests: 1,
                 ended: None,
@@ -91,6 +112,8 @@ impl InFlight {
 pub(in crate::cache) struct BlockFetch {
     key: BlockKey,
     admit: Admit,
+    /// The prefetch's GET that claimed the block, if one did.
+    prefetch: Option<Arc<PrefetchGet>>,
     state: Mutex<FetchState>,
 }
 
@@ -117,6 +140,14 @@ impl BlockFetch {
 
     pub(in crate::cache) fn requests(&self) -> u32 {
         self.state().requests
+    }
+
+    /// A read waits on the block: a prefetch's GET that claimed it, if still waiting, goes
+    /// first (`doc/07-prefetch.md`, decision 3).
+    pub(in crate::cache) fn waited_on(&self) {
+        if let Some(get) = &self.prefetch {
+            get.bump();
+        }
     }
 
     pub(in crate::cache) fn join(

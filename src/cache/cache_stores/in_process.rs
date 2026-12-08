@@ -10,6 +10,7 @@ use super::{
     BoxedRoundEnd, CacheStore, CacheStoreFetch, FileVersionKey, ReadRound, RoundEnd, RoundFetches,
     ServedOutput, VersionIdSource,
 };
+use crate::cache::network::PrefetchGet;
 use crate::cache::policy::{
     ClockPolicy, PlacementPolicy, ReadIntent, ReadPlan, ReadPolicy, TierSizes,
 };
@@ -138,6 +139,22 @@ impl CacheStore for InProcessCacheStore {
             let round: Box<dyn ReadRound<'s> + 's> = Box::new(round);
             Ok(Some(round))
         })
+    }
+
+    fn start_prefetch<'s>(
+        &'s self,
+        path: &'s [u8],
+        e_tag: &'s str,
+        size: u64,
+        range: Range<u64>,
+    ) -> BoxFuture<'s, Vec<Box<dyn CacheStoreFetch<'s> + 's>>> {
+        let fetches = match self.cache.resolve(path, Some(e_tag), size) {
+            Ok(file) => (self.cache.prefetch(&file, range).into_iter())
+                .map(|blocks| Box::new(blocks) as Box<dyn CacheStoreFetch<'s> + 's>)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        Box::pin(std::future::ready(fetches))
     }
 
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
@@ -281,6 +298,10 @@ impl<'s> CacheStoreFetch<'s> for FetchedBlocks<'s> {
 
     fn late_race(&self) -> Option<Duration> {
         FetchedBlocks::late_race(self)
+    }
+
+    fn prefetch(&self) -> Option<&PrefetchGet> {
+        FetchedBlocks::prefetch(self)
     }
 
     fn land<'a>(&'a mut self, piece: &'a [u8]) -> BoxFuture<'a, Result<()>> {

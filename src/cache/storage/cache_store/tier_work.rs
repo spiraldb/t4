@@ -175,6 +175,7 @@ impl<'c> TierWork<'c> {
         for block in &blocks {
             let at = (block.key().index() - first) as usize;
             if let Some(RemoteBlock::InFlight(fetch)) = remote[at].take() {
+                fetch.waited_on();
                 self.waits.push((*block, fetch));
             }
         }

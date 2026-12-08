@@ -311,6 +311,46 @@ impl T4Caching {
         self.cache_store.known_size(path).await
     }
 
+    /// Moves `bytes` of the file at `location` into the cache before a read asks for them
+    /// (`doc/07-prefetch.md`), with a HEAD only if no list or read through the cache saw it.
+    /// Blocks the cache holds or is fetching are left alone; the rest are fetched as no read's,
+    /// each GET sent once no read's waits, within a share of the bytes in flight, unless a read
+    /// comes to need its blocks first. Done once its GETs are; dropped, it gives up those not
+    /// yet sent. `extensions` go with each GET, as a read's do. A file without an e_tag, or
+    /// cached by another process this one is a client of, is left alone.
+    pub async fn prefetch(
+        &self,
+        location: &Path,
+        bytes: Range<u64>,
+        extensions: &Extensions,
+    ) -> object_store::Result<()> {
+        let meta = self.meta_of(location).await?;
+        let Some(e_tag) = meta.e_tag.as_deref() else {
+            return Ok(());
+        };
+        let path = location.as_ref().as_bytes();
+        let fetches = (self.cache_store)
+            .start_prefetch(path, e_tag, meta.size, bytes)
+            .await;
+        let fetched = join_all(
+            fetches
+                .into_iter()
+                .map(|blocks| self.network.fetch(location, e_tag, blocks, extensions)),
+        )
+        .await;
+        for fetched in fetched {
+            match fetched {
+                Ok(()) => {}
+                Err(object_store::Error::Precondition { .. }) => {
+                    self.known.forget(location);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     fn bytes_of(range: &GetRange, file_size: u64) -> object_store::Result<Range<u64>> {
         range
             .as_range(file_size)

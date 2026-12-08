@@ -1,4 +1,5 @@
-//! Late racers bypass the cap: waiting would make a slow GET slower.
+//! Late racers bypass the cap: waiting would make a slow GET slower. A prefetch's GET goes only
+//! while no other waits, and within a share of the cap (`doc/07-prefetch.md`, decision 2).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
@@ -14,8 +15,53 @@ use crate::io::sync::{Arc, Mutex, MutexGuard};
 #[derive(Debug)]
 pub(super) struct GetQueue {
     most: u64,
+    /// Prefetches' bytes in flight, at most: the rest of the cap stays a read's.
+    prefetch_most: u64,
     merged_up_to: u64,
     state: Mutex<QueueState>,
+}
+
+/// Which GETs a waiting GET goes before.
+pub(in crate::cache) enum GetPriority<'p> {
+    /// A read waits on its bytes.
+    Demand,
+    /// No read waits on its bytes, until one bumps it.
+    Prefetch(&'p PrefetchGet),
+}
+
+/// A prefetch's GET, which a read that needs its bytes moves ahead of every waiting GET
+/// (`doc/07-prefetch.md`, decision 3).
+#[derive(Debug, Default)]
+pub(in crate::cache) struct PrefetchGet {
+    state: Mutex<PrefetchState>,
+}
+
+#[derive(Debug, Default)]
+struct PrefetchState {
+    bumped: bool,
+    /// Where it last waited: stale once sent, which a bump then finds.
+    waiting: Option<(Arc<GetQueue>, u64)>,
+}
+
+impl PrefetchGet {
+    /// A read waits on the GET's bytes: it goes first from now on.
+    pub(in crate::cache) fn bump(&self) {
+        let waiting = {
+            let mut state = self.state();
+            state.bumped = true;
+            state.waiting.clone()
+        };
+        if let Some((queue, number)) = waiting {
+            queue.bump(number);
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, PrefetchState> {
+        // Every change is a field set whole: a panic leaves the state whole.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 pub(super) enum GetTurn {
@@ -27,9 +73,13 @@ pub(super) enum GetTurn {
 }
 
 impl GetQueue {
+    /// Prefetches' share of the cap.
+    const PREFETCH_SHARE: u64 = 4;
+
     pub(super) fn new(most: NonZeroU64, merged_up_to: u64) -> Self {
         Self {
             most: most.get(),
+            prefetch_most: (most.get() / Self::PREFETCH_SHARE).max(1),
             merged_up_to,
             state: Mutex::default(),
         }
@@ -40,34 +90,75 @@ impl GetQueue {
         file: FileVersionKey,
         bytes: Range<u64>,
         requests: NonZeroU8,
+        priority: GetPriority<'_>,
     ) -> GetTurn {
         let cost = (bytes.end - bytes.start) * u64::from(requests.get());
-        let mut waiting = {
-            let mut state = self.state();
-            if state.waiting.is_empty() && state.has_room(cost, self.most) {
-                state.in_flight += cost;
-                return GetTurn::Send {
-                    place: GetPlace::new(self, cost),
-                    joined: JoinedParts::none(),
+        let merges = (requests == NonZeroU8::MIN && self.merged_up_to > 0).then_some((file, bytes));
+        let (mut waiting, turns) = match priority {
+            GetPriority::Demand => match self.wait_or_send(GetClass::Demand, cost, merges) {
+                Ok(sent) => return sent,
+                Err(waiting) => waiting,
+            },
+            // Its lock is held till it waits, so that no bump comes between.
+            GetPriority::Prefetch(get) => {
+                let mut prefetch = get.state();
+                let class = match prefetch.bumped {
+                    true => GetClass::Bumped,
+                    false => GetClass::Prefetch,
                 };
-            }
-            let merges =
-                (requests == NonZeroU8::MIN && self.merged_up_to > 0).then_some((file, bytes));
-            let slot = Arc::new(TurnSlot::default());
-            let number = state.wait(cost, merges, Arc::clone(&slot));
-            WaitingTurn {
-                queue: Arc::clone(self),
-                number,
-                slot,
+                match self.wait_or_send(class, cost, merges) {
+                    Ok(sent) => return sent,
+                    Err((waiting, turns)) => {
+                        prefetch.waiting = Some((Arc::clone(self), waiting.number));
+                        (waiting, turns)
+                    }
+                }
             }
         };
+        for (slot, turn) in turns {
+            slot.hand(turn);
+        }
         waiting.taken().await
     }
 
-    fn give_back(self: &Arc<Self>, bytes: u64) {
+    /// Sends at once if nothing waits; else waits, with the turns to hand of the GETs that may
+    /// go now, this one among them if its class goes before every waiting GET's.
+    fn wait_or_send(
+        self: &Arc<Self>,
+        class: GetClass,
+        cost: u64,
+        merges: Option<(FileVersionKey, Range<u64>)>,
+    ) -> Result<GetTurn, (WaitingTurn, HandedTurns)> {
+        let mut state = self.state();
+        if state.waiting.is_empty() && self.has_room(&state, class, cost) {
+            let prefetched = class.prefetched(cost);
+            state.take_room(cost, prefetched);
+            return Ok(GetTurn::Send {
+                place: GetPlace::new(self, cost, prefetched),
+                joined: JoinedParts::none(),
+            });
+        }
+        let slot = Arc::new(TurnSlot::default());
+        let number = state.wait(class, cost, merges, Arc::clone(&slot));
+        let turns = self.admit(&mut state);
+        let waiting = WaitingTurn {
+            queue: Arc::clone(self),
+            number,
+            slot,
+        };
+        Err((waiting, turns))
+    }
+
+    fn bump(self: &Arc<Self>, number: u64) {
         let turns = {
             let mut state = self.state();
-            state.in_flight -= bytes;
+            match state.waiting.get_mut(&number) {
+                Some(waiting) if waiting.class == GetClass::Prefetch => {
+                    waiting.class = GetClass::Bumped;
+                }
+                _ => return,
+            }
+            state.order[GetClass::Bumped as usize].push_back(number);
             self.admit(&mut state)
         };
         for (slot, turn) in turns {
@@ -75,24 +166,43 @@ impl GetQueue {
         }
     }
 
-    /// First come, first served: a GET without room holds up those behind it.
-    fn admit(self: &Arc<Self>, state: &mut QueueState) -> Vec<(Arc<TurnSlot>, GetTurn)> {
+    fn give_back(self: &Arc<Self>, bytes: u64, prefetched: u64) {
+        let turns = {
+            let mut state = self.state();
+            state.in_flight -= bytes;
+            state.prefetch_in_flight -= prefetched;
+            self.admit(&mut state)
+        };
+        for (slot, turn) in turns {
+            slot.hand(turn);
+        }
+    }
+
+    /// A class at a time, first come, first served in each: a GET without room holds up those
+    /// behind it, and every GET of a lower class.
+    fn admit(self: &Arc<Self>, state: &mut QueueState) -> HandedTurns {
         let mut turns = Vec::new();
-        while let Some(&number) = state.order.front() {
-            let Some(next) = state.waiting.get(&number) else {
-                state.order.pop_front();
-                continue;
-            };
-            let group = self.group(state, number, next);
+        while let Some((class, number)) = state.next_waiting() {
+            let group = self.group(state, number, &state.waiting[&number]);
             let cost = group.iter().map(|member| state.waiting[member].cost).sum();
-            if !state.has_room(cost, self.most) {
+            if !self.has_room(state, class, cost) {
                 break;
             }
-            state.order.pop_front();
-            state.in_flight += cost;
-            turns.extend(Self::sent(state, group, GetPlace::new(self, cost)));
+            state.order[class as usize].pop_front();
+            let prefetched = class.prefetched(cost);
+            state.take_room(cost, prefetched);
+            let place = GetPlace::new(self, cost, prefetched);
+            turns.extend(Self::sent(state, group, place));
         }
         turns
+    }
+
+    /// A GET bigger than the cap goes alone, or it would never go; a prefetch bigger than its
+    /// share, alone among prefetches.
+    fn has_room(&self, state: &QueueState, class: GetClass, bytes: u64) -> bool {
+        let fits = |in_flight: u64, most: u64| in_flight == 0 || in_flight + bytes <= most;
+        fits(state.in_flight, self.most)
+            && (class != GetClass::Prefetch || fits(state.prefetch_in_flight, self.prefetch_most))
     }
 
     fn group(&self, state: &QueueState, number: u64, first: &WaitingGet) -> Vec<u64> {
@@ -183,25 +293,66 @@ impl GetQueue {
     }
 }
 
+/// In the order they go: each before every GET of a later one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GetClass {
+    /// A prefetch a read waits on now: it waited behind the others already.
+    Bumped = 0,
+    Demand = 1,
+    Prefetch = 2,
+}
+
+impl GetClass {
+    const IN_ORDER: [Self; 3] = [Self::Bumped, Self::Demand, Self::Prefetch];
+
+    /// Of `bytes`, those its GET holds of prefetches' share.
+    fn prefetched(self, bytes: u64) -> u64 {
+        match self {
+            Self::Prefetch => bytes,
+            Self::Bumped | Self::Demand => 0,
+        }
+    }
+}
+
+/// GETs that may go, each with the slot its turn is handed in.
+type HandedTurns = Vec<(Arc<TurnSlot>, GetTurn)>;
+
 #[derive(Debug, Default)]
 struct QueueState {
     in_flight: u64,
+    prefetch_in_flight: u64,
     next: u64,
-    /// A GET that left stays here until it reaches the front.
-    order: VecDeque<u64>,
+    /// Each class's GETs. A GET that left, or was bumped out of its class, stays in its
+    /// class's until it reaches the front.
+    order: [VecDeque<u64>; 3],
     waiting: HashMap<u64, WaitingGet>,
     by_start: HashMap<(FileVersionKey, u64), u64>,
     by_end: HashMap<(FileVersionKey, u64), u64>,
 }
 
 impl QueueState {
-    /// A GET bigger than the cap goes alone, or it would never go.
-    fn has_room(&self, bytes: u64, most: u64) -> bool {
-        self.in_flight == 0 || self.in_flight + bytes <= most
+    fn take_room(&mut self, bytes: u64, prefetched: u64) {
+        self.in_flight += bytes;
+        self.prefetch_in_flight += prefetched;
+    }
+
+    /// The first GET of the first class with one, those that left dropped on the way.
+    fn next_waiting(&mut self) -> Option<(GetClass, u64)> {
+        for class in GetClass::IN_ORDER {
+            let order = &mut self.order[class as usize];
+            while let Some(&number) = order.front() {
+                match self.waiting.get(&number) {
+                    Some(waiting) if waiting.class == class => return Some((class, number)),
+                    _ => order.pop_front(),
+                };
+            }
+        }
+        None
     }
 
     fn wait(
         &mut self,
+        class: GetClass,
         cost: u64,
         merges: Option<(FileVersionKey, Range<u64>)>,
         turn: Arc<TurnSlot>,
@@ -212,9 +363,14 @@ impl QueueState {
             self.by_start.insert((*file, bytes.start), number);
             self.by_end.insert((*file, bytes.end), number);
         }
-        self.order.push_back(number);
-        self.waiting
-            .insert(number, WaitingGet { cost, merges, turn });
+        self.order[class as usize].push_back(number);
+        let waiting = WaitingGet {
+            class,
+            cost,
+            merges,
+            turn,
+        };
+        self.waiting.insert(number, waiting);
         number
     }
 
@@ -236,6 +392,7 @@ impl QueueState {
 
 #[derive(Debug)]
 struct WaitingGet {
+    class: GetClass,
     cost: u64,
     merges: Option<(FileVersionKey, Range<u64>)>,
     turn: Arc<TurnSlot>,
@@ -318,20 +475,23 @@ impl TurnSlot {
 pub(super) struct GetPlace {
     queue: Arc<GetQueue>,
     bytes: u64,
+    /// The bytes it holds of prefetches' share.
+    prefetched: u64,
 }
 
 impl GetPlace {
-    fn new(queue: &Arc<GetQueue>, bytes: u64) -> Self {
+    fn new(queue: &Arc<GetQueue>, bytes: u64, prefetched: u64) -> Self {
         Self {
             queue: Arc::clone(queue),
             bytes,
+            prefetched,
         }
     }
 }
 
 impl Drop for GetPlace {
     fn drop(&mut self) {
-        self.queue.give_back(self.bytes);
+        self.queue.give_back(self.bytes, self.prefetched);
     }
 }
 

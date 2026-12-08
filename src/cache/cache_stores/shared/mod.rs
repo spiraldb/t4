@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
-use super::{CacheStore, InProcessCacheStore, ReadRound, TierSettings};
+use super::{CacheStore, CacheStoreFetch, InProcessCacheStore, ReadRound, TierSettings};
 use crate::cache::policy::{ReadIntent, ReadPolicy};
 #[cfg(any(test, feature = "__fuzz"))]
 use crate::cache::storage::ObjectCache;
@@ -212,6 +212,20 @@ impl CacheStore for SharedCacheStore {
                     .await?
                     .map(|round| Box::new(round) as Box<dyn ReadRound<'s> + 's>))
             }),
+        }
+    }
+
+    /// A client prefetches nothing yet: no frame asks its owner to claim blocks for it.
+    fn start_prefetch<'s>(
+        &'s self,
+        path: &'s [u8],
+        e_tag: &'s str,
+        size: u64,
+        range: Range<u64>,
+    ) -> BoxFuture<'s, Vec<Box<dyn CacheStoreFetch<'s> + 's>>> {
+        match self.server() {
+            Server::Owned(store) => store.start_prefetch(path, e_tag, size, range),
+            Server::Owner(_) => Box::pin(std::future::ready(Vec::new())),
         }
     }
 

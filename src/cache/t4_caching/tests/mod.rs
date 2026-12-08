@@ -1089,6 +1089,73 @@ fn a_widened_get_caches_past_the_read() {
     });
 }
 
+fn prefetch(store: &T4Caching, path: &Path, range: Range<u64>) {
+    block_on(store.prefetch(path, range, &Extensions::new())).unwrap();
+    if let Some(cache) = store.cache_store().owned() {
+        cache.wait_for_disk_writes();
+    }
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_prefetch_fetches_the_blocks_the_cache_lacks_for_reads_to_hit() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("a");
+        let size = 3 * MIB + MIB / 2;
+        let data = file_bytes(size, 0);
+        put(inner.as_ref(), &path, &data);
+
+        get_range(&store, &path, MIB + 1..MIB + 2);
+        inner.take_asked();
+        prefetch(&store, &path, 5..size);
+        let mut asked = inner.take_asked();
+        asked.sort_by_key(|asked| format!("{asked:?}"));
+        assert_eq!(asked, [bounded(0..MIB), bounded(2 * MIB..size)]);
+        assert_eq!(get_range(&store, &path, 0..size), data);
+        assert_eq!(inner.take_asked(), [], "the prefetched blocks were cached");
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_prefetch_leaves_blocks_the_placement_policy_would_not_keep() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
+        let (_dir, store, inner, remote_reads, _) = planned_by(&reads, Admit::Discard);
+        let path = Path::from("a");
+        prefetch(&store, &path, 0..3 * MIB);
+        assert_eq!(inner.take_asked(), [Asked::Head]);
+        assert_eq!(
+            *remote_reads.lock().unwrap(),
+            [(0, None, false), (1, None, false), (2, None, false)]
+        );
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_read_of_blocks_a_prefetch_is_fetching_holds_on_its_get() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("a");
+        let data = file_bytes(2 * MIB, 0);
+        put(inner.as_ref(), &path, &data);
+        block_on(store.head(&path)).unwrap();
+        inner.take_asked();
+
+        inner.answer_gets_late(true);
+        let extensions = Extensions::new();
+        let (prefetched, read) = block_on(join(
+            store.prefetch(&path, 0..2 * MIB, &extensions),
+            store.get_range(&path, 5..MIB + 5),
+        ));
+        prefetched.unwrap();
+        assert_eq!(read.unwrap(), data.slice(5..MIB as usize + 5));
+        assert_eq!(inner.take_asked(), [bounded(0..2 * MIB)]);
+    });
+}
+
 #[cfg(feature = "shuttle")]
 #[test]
 fn racing_gets_take_the_first_answer() {

@@ -6,7 +6,7 @@ use futures_util::FutureExt;
 use futures_util::future::{Either, ready, select};
 use shuttle::future::block_on;
 
-use super::{GetQueue, GetTurn};
+use super::{GetPriority, GetQueue, GetTurn};
 use crate::cache::FileVersionId;
 use crate::cache::cache_stores::{FileVersionKey, VersionIdSource};
 use crate::io::sync::{Arc, thread};
@@ -32,7 +32,10 @@ fn blocks(from: u64, to: u64) -> Bytes {
 async fn fetch(queue: &Arc<GetQueue>, block: u64) -> Bytes {
     let own = block * BLOCK..(block + 1) * BLOCK;
     loop {
-        match queue.turn(file(), own.clone(), NonZeroU8::MIN).await {
+        match queue
+            .turn(file(), own.clone(), NonZeroU8::MIN, GetPriority::Demand)
+            .await
+        {
             GetTurn::Send { place, mut joined } => {
                 assert!(queue.in_flight() <= MOST);
                 let from = joined.start().unwrap_or(own.start) / BLOCK;
@@ -67,7 +70,9 @@ fn shuttle_gets_take_turns_merge_and_hand_their_bytes_over() {
             let queue = Arc::clone(&queue);
             thread::spawn(move || {
                 let own = 9 * BLOCK..10 * BLOCK;
-                let turn = queue.turn(file(), own, NonZeroU8::MIN).boxed();
+                let turn = queue
+                    .turn(file(), own, NonZeroU8::MIN, GetPriority::Demand)
+                    .boxed();
                 if let Either::Left((turn, _)) = block_on(select(turn, ready(()))) {
                     drop(turn);
                 }

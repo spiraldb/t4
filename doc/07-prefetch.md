@@ -1,6 +1,9 @@
 # 07 — Prefetch: blocks moved before a read asks for them
 
-Status: design (2026-10-27), nothing built.
+Status: design (2026-10-27). Built (2026-12-08): GETs' priorities in
+`GetQueue`, and a reader's prefetch of remote blocks (decision 8). Not
+built: promotion from disk, the I/O worker's priorities, a shared cache's
+client prefetching, and the policies.
 
 A prefetch moves a block closer before any read asks for it: from the
 remote to the cache, or from disk to memory. When the read comes, the
@@ -106,6 +109,11 @@ q28, 2.3 to 6 for q36 to q42, and 14.5 for q20.
    user gives, `T4CachingBuilder::with_spawn`, as `06-read-modes.md`
    decision 7 foresaw; without one, t4 prefetches nothing.
 
+   Built so far: remote blocks only. A block on disk is left alone until a
+   promotion in progress is held on (decision 4). A block the placement
+   policy would discard is left alone too: fetched, it would be gone before
+   a read came.
+
 2. **A prefetch is marked, and goes last.** Every GET and every disk read
    carries its priority: demand, or prefetch. A GET waits in `GetQueue`
    once the cap on bytes in flight is reached (`06-read-modes.md`,
@@ -113,7 +121,9 @@ q28, 2.3 to 6 for q36 to q42, and 14.5 for q20.
    is full: a channel, first in, first out, today. In both, a waiting demand
    I/O goes before every waiting prefetch, and a prefetch goes only when no
    demand I/O waits. Prefetches go in the order they came. One in flight
-   stays in flight: a demand I/O never cancels it to take its room.
+   stays in flight: a demand I/O never cancels it to take its room, so
+   prefetches' GETs hold a quarter of the cap on bytes in flight at most,
+   and a demand GET that comes next finds the rest.
 
 3. **A read that needs a queued prefetch moves it to the front.** A
    prefetch claims its blocks when it is planned, as a read claims those it
@@ -195,6 +205,17 @@ q28, 2.3 to 6 for q36 to q42, and 14.5 for q20.
    feature is off is a file the policy doesn't know. The policy uses the
    public traits only, as the default policies do.
 
+8. **A reader that knows what it will read asks for it.**
+   `T4Caching::prefetch` moves a byte range of a file as a policy's
+   prefetch would (decisions 1 to 4). Its caller drives it: a future, done
+   once its GETs are, that gives up the blocks it hasn't fetched yet when
+   dropped, so it needs no spawn function. A reader that plans its reads,
+   as a Vortex scan over a table's files does, knows better than any policy
+   what it reads next, and knows when it no longer will: a partition pruned
+   by a filter that arrived late, or a query that has its rows already.
+   A client of a shared cache prefetches nothing yet: its owner holds every
+   block's claim, and no frame asks it for them.
+
 ## The interfaces
 
 ```rust
@@ -216,6 +237,16 @@ pub struct ServedRead<'r> {
     bytes: &'r Bytes,
 }
 
+impl T4Caching {
+    /// Moves `bytes` of the file at `location` into the cache (decision 8).
+    pub async fn prefetch(
+        &self,
+        location: &Path,
+        bytes: Range<u64>,
+        extensions: &Extensions,
+    ) -> object_store::Result<()>;
+}
+
 /// An I/O's place in `GetQueue` and in the I/O worker's queue
 /// (decisions 2 and 3). The mechanism's, not a policy's.
 enum IoPriority {
@@ -235,9 +266,12 @@ read rather than only those with a remote block.
 
 1. **Priorities:** demand and prefetch I/O in `GetQueue` and in the I/O
    worker's queue, and a queued prefetch bumped. Tested under shuttle.
+   `GetQueue`'s are built; the I/O worker's wait for a prefetch that reads
+   disk.
 2. **The prefetch:** blocks moved with no output, every block claimed and
    landing as a widened one does; `with_spawn`; a promotion in progress
-   held on (decision 4).
+   held on (decision 4). A reader's prefetch of remote blocks is built
+   (decision 8); promotion, its hold and `with_spawn` are not.
 3. **`PrefetchPolicy`, `NoPrefetch`, and `FormatAwarePrefetch`** with
    Parquet's layout, then Vortex's.
 4. **Measured end to end,** against no prefetch: the slowest run, the
@@ -254,8 +288,8 @@ read rather than only those with a remote block.
 
 - **Prefetch's share of the cap.** A prefetch goes only while no demand
   I/O waits, but once sent it holds room until its body is in, and a
-  demand GET that comes next waits for that room. Cap prefetches' bytes in
-  flight at a part of the cap? Measured with the plan's step 4.
+  demand GET that comes next waits for that room. A quarter of the cap
+  for now (decision 2), to be measured with the plan's step 4.
 - **Evicting for a prefetch.** A prefetched block evicts what the
   placement policy picks, which may be a block a read takes sooner. Is the
   policy's `asked` enough, or does a prefetch evict only blocks colder than
@@ -286,10 +320,10 @@ read rather than only those with a remote block.
 
 | Path | What | Built |
 |---|---|---|
-| `src/cache/network/get_queue/` | demand and prefetch GETs; a queued prefetch bumped | no |
+| `src/cache/network/get_queue/` | demand and prefetch GETs; a queued prefetch bumped | yes |
 | `src/io/common.rs` | the I/O worker's queue: demand and prefetch disk reads; a queued prefetch bumped | no |
 | `src/cache/storage/in_flight.rs` | a promotion in progress, held on as a fetch is | no |
-| `src/cache/storage/cache_store/` | a prefetch: blocks fetched or promoted, no output; `LocatedRead` for every read | no |
-| `src/cache/t4_caching/` | `with_spawn`; prefetches sent on it | no |
+| `src/cache/storage/cache_store/` | a prefetch: blocks fetched or promoted, no output; `LocatedRead` for every read | remote blocks fetched (`prefetch.rs`) |
+| `src/cache/t4_caching/` | `prefetch`; `with_spawn`, prefetches sent on it | `prefetch` |
 | `src/cache/policy/prefetch.rs` | `PrefetchPolicy`, `ServedRead`, `NoPrefetch` | no |
 | `src/cache/policy/format_aware_prefetch/` | `FormatAwarePrefetch`: the read history, the predictions and their record; a file's layout from a Parquet footer (feature `parquet`) or a Vortex footer (feature `vortex`) | no |

@@ -24,6 +24,7 @@ mod fuzzing;
 mod locate;
 mod located_run;
 mod partial_read;
+mod prefetch;
 mod restart;
 mod tier_work;
 

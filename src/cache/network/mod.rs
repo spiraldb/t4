@@ -13,6 +13,7 @@ mod get;
 mod get_queue;
 
 use get_queue::GetQueue;
+pub(in crate::cache) use get_queue::PrefetchGet;
 
 /// The caller's runtime's timer: t4 has no runtime of its own.
 pub(super) type Sleep = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
