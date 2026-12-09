@@ -99,7 +99,8 @@ impl T4CachingBuilder {
     /// The NIC's rate t4 assumes unless told, in bytes a second: 50 Gbit/s.
     pub const DEFAULT_NETWORK_RATE: u64 = 50_000_000_000 / 8;
     pub const DEFAULT_UNLOADED_GET_TIME: Duration = Duration::from_millis(32);
-    /// Prefetches' share of the cap on bytes in flight unless set: one part in this many.
+    /// The bytes in flight a prefetch's GET may bring all GETs to unless set: one part in this
+    /// many of the cap.
     const DEFAULT_PREFETCH_SHARE: u64 = 4;
     /// The default read policy's normal GET, so that merging never undoes its split.
     pub const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
@@ -175,9 +176,10 @@ impl T4CachingBuilder {
         self
     }
 
-    /// Caps the bytes prefetches' GETs have in flight at `bytes`, within the cap on all GETs
-    /// ([`Self::with_network_rate`]); a quarter of that cap unless set. A prefetch's GET holds
-    /// its room until its body is in, so this is what prefetches add to a burst of reads.
+    /// A prefetch's GET goes only while all GETs' bytes in flight, its own counted, stay within
+    /// `bytes`; a quarter of the cap on bytes in flight ([`Self::with_network_rate`]) unless set,
+    /// and that cap at most. Reads' GETs go up to the cap: prefetches fill only the room reads
+    /// leave below `bytes`, which a host sizes to what its NIC takes in.
     pub fn with_prefetch_bytes_in_flight(mut self, bytes: u64) -> Self {
         self.prefetch_bytes_in_flight = Some(bytes);
         self

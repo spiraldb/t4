@@ -11,7 +11,7 @@ use crate::cache::cache_stores::VersionIdSource;
 const MIB: u64 = 1 << 20;
 const ONE: NonZeroU8 = NonZeroU8::MIN;
 
-/// Prefetches take a quarter of the cap, as `T4CachingBuilder` gives them unless set.
+/// Prefetches go below a quarter of the cap, as `T4CachingBuilder` has them unless set.
 fn queue(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
     let prefetch_most = NonZeroU64::new(most / 4).unwrap();
     Arc::new(GetQueue::new(
@@ -317,11 +317,10 @@ fn a_merged_get_waits_for_room_for_all_its_bytes() {
 }
 
 #[test]
-fn a_prefetch_goes_after_every_waiting_get_and_within_its_share() {
+fn a_prefetch_goes_after_every_waiting_get_and_only_into_room_reads_leave() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let queue = queue(4 * MIB, 0);
         let (first_get, second_get) = (PrefetchGet::default(), PrefetchGet::default());
-        let demand = at_once(&queue, file(1), 0..2 * MIB);
         let first = queue
             .turn(
                 file(1),
@@ -331,7 +330,7 @@ fn a_prefetch_goes_after_every_waiting_get_and_within_its_share() {
             )
             .now_or_never()
             .map(sent)
-            .expect("room in the cap and in prefetches' share");
+            .expect("nothing in flight");
         let mut second = queue
             .turn(
                 file(1),
@@ -340,15 +339,15 @@ fn a_prefetch_goes_after_every_waiting_get_and_within_its_share() {
                 GetPriority::Prefetch(&second_get),
             )
             .boxed();
-        assert!(polled(&mut second).is_none(), "past prefetches' share");
-        let mut later_demand = queue
+        assert!(polled(&mut second).is_none(), "past prefetches' bound");
+        let mut demand = queue
             .turn(file(2), 0..MIB, ONE, GetPriority::Demand)
             .boxed();
-        let later_demand = sent(polled(&mut later_demand).expect("goes before the prefetch"));
-        assert!(polled(&mut second).is_none());
+        let demand = sent(polled(&mut demand).expect("goes before the prefetch, up to the cap"));
         drop(first);
-        sent(polled(&mut second).expect("its share is free"));
-        drop((demand, later_demand));
+        assert!(polled(&mut second).is_none(), "a read's GET holds the room");
+        drop(demand);
+        sent(polled(&mut second).expect("nothing in flight"));
     });
 }
 
