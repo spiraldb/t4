@@ -43,10 +43,9 @@ impl PartialRead {
         let Some(pages) = self.output.pages_over(block) else {
             return Ok(None);
         };
-        Ok(Some(FetchedOutput {
-            start: pages.start,
-            pages: self.output.lend(pages)?,
-        }))
+        let start = pages.start;
+        let (pages, fill) = self.output.lend(pages)?;
+        Ok(Some(FetchedOutput::new(pages, fill, start)))
     }
 
     /// `None` while a read from disk it started still writes them, as after one failed.

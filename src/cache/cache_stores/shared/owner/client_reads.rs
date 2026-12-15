@@ -366,10 +366,15 @@ impl<'c> ServedRead<'c> {
                 .collect();
             (self.outbox).send(answer_fetches.with(NextStep::Fetch(specs)));
             let landed = self.land(fetches, finish, output_span);
-            let (finish, ended) = join(landed, fetching.ended()).await;
-            let Some(call) = finish else {
+            let (landed, ended) = join(landed, fetching.ended()).await;
+            let Some(landed) = landed else {
                 return;
             };
+            let call = landed.finish;
+            if !landed.all_committed {
+                self.outbox.send(OwnerFrame::Failed { call });
+                return;
+            }
             match ended {
                 Ok(RoundEnd::Served(read)) => {
                     let served = if !in_span {
@@ -445,8 +450,9 @@ impl<'c> ServedRead<'c> {
         fetches: Vec<FetchedBlocks<'_>>,
         mut finish: Option<u64>,
         output: Option<SpanName>,
-    ) -> Option<u64> {
+    ) -> Option<Landed> {
         let mut fetches: Vec<_> = fetches.into_iter().map(LandingFetch::Landing).collect();
+        let mut all_committed = true;
         while finish.is_none() || fetches.iter().any(LandingFetch::is_open) {
             let frame = self.next_frame().await;
             let landed = match frame {
@@ -470,6 +476,7 @@ impl<'c> ServedRead<'c> {
                 ClientFrame::Commit { call, fetch, .. } => match fetches.get_mut(fetch as usize) {
                     Some(landing) => match landing.commit().await {
                         Ok(committed) => {
+                            all_committed &= committed;
                             let answer = if committed {
                                 OwnerFrame::Committed { call }
                             } else {
@@ -483,7 +490,10 @@ impl<'c> ServedRead<'c> {
                     None => Err("fetch number: of no fetch"),
                 },
                 ClientFrame::Abandon { fetch, .. } => match fetches.get_mut(fetch as usize) {
-                    Some(landing) => landing.abandon(),
+                    Some(landing) => {
+                        all_committed = false;
+                        landing.abandon()
+                    }
                     None => Err("fetch number: of no fetch"),
                 },
                 ClientFrame::Finish { call, .. } if finish.is_none() => {
@@ -497,7 +507,10 @@ impl<'c> ServedRead<'c> {
                 return None;
             }
         }
-        finish
+        finish.map(|finish| Landed {
+            finish,
+            all_committed,
+        })
     }
 
     /// The read's task is dropped if the client ends the read first.
@@ -514,6 +527,11 @@ impl<'c> ServedRead<'c> {
         })
         .await
     }
+}
+
+struct Landed {
+    finish: u64,
+    all_committed: bool,
 }
 
 enum LandingFetch<'c> {

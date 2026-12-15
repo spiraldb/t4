@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 
@@ -47,6 +48,7 @@ impl ReadOutput {
             ptr: memory,
             len,
             place: OutputPlace::Kept { _keeper: keeper },
+            incomplete: AtomicBool::new(false),
         };
         Self::over_memory(asked, memory)
     }
@@ -77,7 +79,7 @@ impl ReadOutput {
         })
     }
 
-    pub(super) fn lend(&mut self, pages: Range<u64>) -> Result<AlignedBuf> {
+    pub(super) fn lend(&mut self, pages: Range<u64>) -> Result<(AlignedBuf, OutputFill)> {
         let len = u32::try_from(pages.end - pages.start)
             .ok()
             .and_then(NonZeroU32::new)
@@ -95,17 +97,21 @@ impl ReadOutput {
             let at = self.memory.ptr.add(Self::index(pages.start - self.start));
             AlignedBuf::lent(at, len, Arc::clone(&self.memory) as _)
         };
-        Ok(buffer)
+        let fill = OutputFill(Some(Arc::clone(&self.memory)));
+        Ok((buffer, fill))
     }
 
     /// Faulted in on the reading task: a direct read pins its pages on the one I/O worker,
     /// and zeroing every read's fresh pages there caps the disk tier
     /// (`doc/04-multi-device.md`, "Measured"). A copy faults in its own.
-    pub(super) fn lend_to_disk_read(&mut self, pages: Range<u64>) -> Result<AlignedBuf> {
-        let lent = self.lend(pages.clone())?;
+    pub(super) fn lend_to_disk_read(
+        &mut self,
+        pages: Range<u64>,
+    ) -> Result<(AlignedBuf, OutputFill)> {
+        let (lent, fill) = self.lend(pages.clone())?;
         self.memory
             .fault_in(Self::index(pages.start - self.start), lent.len());
-        Ok(lent)
+        Ok((lent, fill))
     }
 
     pub(super) fn pages_over(&self, bytes: Range<u64>) -> Option<Range<u64>> {
@@ -134,18 +140,24 @@ impl ReadOutput {
     }
 
     pub(super) fn filled_in_place(self) -> bool {
-        #[cfg(debug_assertions)]
-        self.assert_asked_written();
-        Arc::try_unwrap(self.memory).is_ok()
+        self.take_filled().is_some()
     }
 
     pub(super) fn into_bytes(self) -> Option<Bytes> {
+        let (memory, at, len) = self.take_filled()?;
+        Some(Bytes::from_owner(FilledOutput(memory)).slice(at..at + len))
+    }
+
+    fn take_filled(self) -> Option<(OutputMemory, usize, usize)> {
+        let mut memory = Arc::try_unwrap(self.memory).ok()?;
+        if *memory.incomplete.get_mut() {
+            return None;
+        }
         #[cfg(debug_assertions)]
-        self.assert_asked_written();
+        Self::assert_asked_written(&self.asked, &self.written);
         let at = Self::index(self.asked.start - self.start);
         let len = Self::index(self.asked.end - self.asked.start);
-        let memory = Arc::try_unwrap(self.memory).ok()?;
-        Some(Bytes::from_owner(FilledOutput(memory)).slice(at..at + len))
+        Some((memory, at, len))
     }
 
     pub(super) fn asked(&self) -> Range<u64> {
@@ -175,20 +187,37 @@ impl ReadOutput {
     fn note_written(&mut self, _range: Range<u64>) {}
 
     #[cfg(debug_assertions)]
-    fn assert_asked_written(&self) {
-        let mut written = self.written.clone();
+    fn assert_asked_written(asked: &Range<u64>, written: &[Range<u64>]) {
+        let mut written = written.to_vec();
         written.sort_by_key(|range| range.start);
-        let mut covered = self.asked.start;
+        let mut covered = asked.start;
         for range in written {
             if range.start <= covered {
                 covered = covered.max(range.end);
             }
         }
         assert!(
-            covered >= self.asked.end,
-            "{:?} written up to {covered} only",
-            self.asked
+            covered >= asked.end,
+            "{asked:?} written up to {covered} only",
         );
+    }
+}
+
+/// Drops unwritten if a lent fill fails or is abandoned, poisoning the output.
+#[derive(Debug)]
+pub(super) struct OutputFill(Option<Arc<OutputMemory>>);
+
+impl OutputFill {
+    pub(super) fn finish(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for OutputFill {
+    fn drop(&mut self) {
+        if let Some(memory) = self.0.take() {
+            memory.incomplete.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -197,6 +226,7 @@ struct OutputMemory {
     ptr: NonNull<u8>,
     len: usize,
     place: OutputPlace,
+    incomplete: AtomicBool,
 }
 
 enum OutputPlace {
@@ -232,6 +262,7 @@ impl OutputMemory {
             ptr,
             len,
             place: OutputPlace::Allocated(layout),
+            incomplete: AtomicBool::new(false),
         })
     }
 
@@ -277,9 +308,10 @@ mod tests {
     fn copies_and_lent_reads_land_where_their_bytes_go() {
         let mut output = ReadOutput::new(100..3 * PAGE + 50).unwrap();
         output.copy_in(100, &[1; PAGE as usize - 100]);
-        let mut lent = output.lend_to_disk_read(PAGE..3 * PAGE).unwrap();
+        let (mut lent, fill) = output.lend_to_disk_read(PAGE..3 * PAGE).unwrap();
         // SAFETY: the lent pages are this test's to write, as a read would.
         unsafe { lent.as_mut_ptr().write_bytes(2, 2 * PAGE as usize) };
+        fill.finish();
         drop(lent);
         output.copy_in(3 * PAGE, &[3; 50]);
         let bytes = output.into_bytes().unwrap();
@@ -292,9 +324,22 @@ mod tests {
     #[test]
     fn a_lent_buffer_still_out_keeps_the_bytes() {
         let mut output = ReadOutput::new(0..PAGE).unwrap();
-        let lent = output.lend(0..PAGE).unwrap();
+        let (lent, fill) = output.lend(0..PAGE).unwrap();
         assert!(output.into_bytes().is_none(), "a read may still write them");
-        drop(lent);
+        drop((lent, fill));
+    }
+
+    #[test]
+    fn an_unfinished_lent_fill_poisons_the_output() {
+        let mut output = ReadOutput::new(0..PAGE).unwrap();
+        let (lent, fill) = output.lend(0..PAGE).unwrap();
+        drop((lent, fill));
+        assert!(output.into_bytes().is_none());
+
+        let mut output = ReadOutput::new(0..PAGE).unwrap();
+        let (lent, fill) = output.lend(0..PAGE).unwrap();
+        drop((lent, fill));
+        assert!(!output.filled_in_place());
     }
 
     #[test]
@@ -319,10 +364,10 @@ mod tests {
         let output = unsafe { ReadOutput::over(0..2 * PAGE, ptr, 2 * PAGE as usize, keeper) };
         let mut output = output.unwrap();
         output.copy_in(0, &[1; PAGE as usize]);
-        let lent = output.lend(PAGE..2 * PAGE).unwrap();
+        let (lent, fill) = output.lend(PAGE..2 * PAGE).unwrap();
         drop(output);
         assert!(keeper_gone.try_recv().is_err(), "the lent buffer holds it");
-        drop(lent);
+        drop((lent, fill));
         assert!(keeper_gone.try_recv().is_ok());
 
         let short = OutputMemory::new(PAGE as usize).unwrap();
@@ -343,7 +388,7 @@ mod tests {
     #[cfg(debug_assertions)]
     fn overlapping_writes_are_refused() {
         let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
-        let _lent = output.lend(0..PAGE).unwrap();
+        let (_lent, _fill) = output.lend(0..PAGE).unwrap();
         output.copy_in(PAGE - 1, &[0; 2]);
     }
 }
