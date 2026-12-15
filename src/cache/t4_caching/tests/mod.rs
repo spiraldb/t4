@@ -827,6 +827,85 @@ fn conditional_reads_go_to_the_store() {
 
 #[cfg(feature = "shuttle")]
 #[test]
+fn conditional_and_ranged_head_goes_to_the_store() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("a");
+        let data = file_bytes(MIB, 0);
+        put(inner.as_ref(), &path, &data);
+        let meta = block_on(inner.head(&path)).unwrap();
+        inner.take_asked();
+
+        for warm in [false, true] {
+            if warm {
+                get_range(&store, &path, 0..10);
+                inner.take_asked();
+            }
+
+            let mismatched = GetOptions {
+                head: true,
+                if_match: Some("wrong".into()),
+                ..GetOptions::default()
+            };
+            let error = block_on(store.get_opts(&path, mismatched)).unwrap_err();
+            assert!(
+                matches!(error, object_store::Error::Precondition { .. }),
+                "warm={warm}: {error}"
+            );
+            assert_eq!(inner.take_asked(), [Asked::Head]);
+
+            for if_match in [meta.e_tag.clone(), Some("*".into())] {
+                let options = GetOptions {
+                    head: true,
+                    if_match,
+                    ..GetOptions::default()
+                };
+                let expected = block_on(inner.get_opts(&path, options.clone())).unwrap();
+                inner.take_asked();
+
+                let result = block_on(store.get_opts(&path, options)).unwrap();
+                assert_eq!(result.meta, expected.meta);
+                assert_eq!(result.range, expected.range);
+                assert_eq!(inner.take_asked(), [Asked::Head]);
+            }
+
+            let in_bounds = GetOptions {
+                head: true,
+                range: Some(GetRange::Bounded(10..20)),
+                ..GetOptions::default()
+            };
+            let result = block_on(store.get_opts(&path, in_bounds)).unwrap();
+            assert_eq!(result.meta, meta);
+            assert_eq!(result.range, 10..20);
+            assert_eq!(inner.take_asked(), [Asked::Head]);
+
+            let out_of_bounds = GetOptions {
+                head: true,
+                range: Some(GetRange::Bounded(
+                    (data.len() as u64 + 1)..(data.len() as u64 + 10),
+                )),
+                ..GetOptions::default()
+            };
+            let expected = block_on(inner.get_opts(&path, out_of_bounds.clone())).unwrap_err();
+            inner.take_asked();
+
+            let error = block_on(store.get_opts(&path, out_of_bounds)).unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected),
+                "warm={warm}: {error}"
+            );
+            assert_eq!(inner.take_asked(), [Asked::Head]);
+        }
+
+        let plain = block_on(store.head(&path)).unwrap();
+        assert_eq!(plain, meta);
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
 fn a_listed_file_is_read_without_a_head() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();

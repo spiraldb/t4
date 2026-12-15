@@ -16,12 +16,13 @@ use super::{KnownFiles, T4Caching};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 impl T4Caching {
-    /// `If-Match` is missing on purpose: `get_opts` checks it.
+    /// `If-Match` on a non-HEAD read is missing on purpose: `get_opts` checks it.
     fn serves(options: &GetOptions) -> bool {
         options.if_none_match.is_none()
             && options.if_modified_since.is_none()
             && options.if_unmodified_since.is_none()
             && options.version.is_none()
+            && !(options.head && (options.if_match.is_some() || options.range.is_some()))
     }
 
     fn answer(meta: &ObjectMeta, range: Range<u64>, bytes: Bytes) -> GetResult {
