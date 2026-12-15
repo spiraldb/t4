@@ -75,13 +75,14 @@ impl ObjectCache {
         placement: Arc<dyn PlacementPolicy>,
     ) -> Result<Self> {
         let kept = disk.take_kept();
+        let queue_depth = disk.queue_depth();
         let tiers = Arc::new(Tiers {
             paths: PathTable::new(),
             blocks: BlockTable::new(),
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
             disk,
             placement,
-            pending: PendingDisk::new(memory_chunks.get()),
+            pending: PendingDisk::new(memory_chunks.get(), queue_depth),
         });
         let writer = DiskWriter::start(Arc::clone(&tiers))?;
         if let Some(kept) = kept {

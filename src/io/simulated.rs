@@ -176,7 +176,7 @@ pub(crate) fn new_backend(
     let driver = SimulatedDriver {
         files,
         queue_depth,
-        inflight: Vec::with_capacity(queue_depth),
+        inflight: Vec::new(),
         completions: VecDeque::new(),
     };
     Ok(BackendLoop::new(queue_depth, rx, driver))

@@ -431,6 +431,92 @@ fn a_builder_needs_a_memory_capacity_and_a_disk_file() {
     });
 }
 
+#[test]
+fn extreme_network_rates_build_without_overflow() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let inner = Arc::new(CountingStore::default());
+        let nanos_2_pow_65 = Duration::new(36_893_488_147, 419_103_232);
+        assert_eq!(nanos_2_pow_65.as_nanos(), 1u128 << 65);
+        for (rate, unloaded) in [(u64::MAX, Duration::MAX), (1u64 << 63, nanos_2_pow_65)] {
+            let dir = CacheDirectory::new();
+            dir.builder(&inner)
+                .with_direct_io(false)
+                .with_network_rate(rate, unloaded)
+                .build()
+                .unwrap();
+        }
+    });
+}
+
+#[test]
+fn disk_eviction_and_landing_succeed_for_small_queue_depths() {
+    let evict_data = file_bytes(32 * MIB, 11);
+    let land_data = file_bytes(17 * MIB, 13);
+    crate::io::test_schedule::TestSchedule::check(move || {
+        let open = |name: &str, mem: u64, queue_depth: u32, admit: Option<Admit>| {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let mut builder = dir
+                .holding(T4Caching::builder(
+                    Arc::clone(&inner) as Arc<dyn ObjectStore>
+                ))
+                .with_memory_capacity(mem)
+                .with_disk_file(dir.path().join(name), 32 * MIB)
+                .with_queue_depth(queue_depth)
+                .with_direct_io(false);
+            if let Some(admit) = admit {
+                builder =
+                    builder.with_placement_policy(move |tiers: TierSizes| RecordingPlacement {
+                        clock: ClockPolicy::new(tiers.memory_chunks(), tiers.disk_chunks()),
+                        admit,
+                        remote_reads: RemoteReads::default(),
+                    });
+            }
+            (dir, inner, builder.build().unwrap())
+        };
+        for queue_depth in [1, 15] {
+            let (_dir, inner, store) = open("evict", 16 * MIB, queue_depth, None);
+            let path = Path::from("evict");
+            put(inner.as_ref(), &path, &evict_data);
+            let read_block = |block: u64| {
+                let range = block * MIB..block * MIB + 16;
+                assert_eq!(
+                    get_range(&store, &path, range.clone()),
+                    evict_data.slice(range.start as usize..range.end as usize)
+                );
+            };
+            (0..32).for_each(read_block);
+            inner.take_asked();
+            let hits = (0..32)
+                .filter(|&block| {
+                    read_block(block);
+                    let hit = inner.take_asked().is_empty();
+                    assert!(
+                        block >= 16 || hit,
+                        "original block {block} missed at queue_depth={queue_depth}"
+                    );
+                    hit
+                })
+                .count();
+            assert!(
+                hits > 16,
+                "expected > 16 hits at queue_depth={queue_depth}, got {hits}"
+            );
+
+            let (_dir, inner, store) = open("land", MIB, queue_depth, Some(Admit::Disk));
+            let path = Path::from("land");
+            put(inner.as_ref(), &path, &land_data);
+            assert_eq!(get_range(&store, &path, 0..17 * MIB), land_data);
+            inner.take_asked();
+            assert_eq!(get_range(&store, &path, 0..17 * MIB), land_data);
+            assert!(
+                inner.take_asked().is_empty(),
+                "landed blocks missed at queue_depth={queue_depth}"
+            );
+        }
+    });
+}
+
 /// By any path that names the file, another link too.
 #[cfg(feature = "shuttle")]
 #[test]

@@ -2,12 +2,12 @@ use std::fs::File;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use crossbeam_channel::{Receiver, Select, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, Select, Sender, unbounded};
 
 use crate::io::common::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
 use crate::io::file_system::OpenFile;
-use crate::io::io_task::WorkerRequest;
+use crate::io::io_task::{WorkerRequest, worker_disconnected_error};
 use crate::io::sync::mpsc;
 
 struct IoJob {
@@ -32,7 +32,7 @@ impl GenericIoDriver {
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())?
             .min(queue_size.max(1));
-        let (job_tx, job_rx) = bounded::<IoJob>(queue_size);
+        let (job_tx, job_rx) = unbounded::<IoJob>();
         let (completion_tx, completion_rx) = unbounded::<CompletionEvent>();
 
         let threads = (0..num_threads)
@@ -72,16 +72,19 @@ impl IoDriver for GenericIoDriver {
     }
 
     fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
+        if self.inflight >= self.queue_size {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "submission queue is full",
+            )));
+        }
         let job = IoJob {
             files: Arc::clone(&self.files),
             entry,
         };
-        self.job_tx.try_send(job).map_err(|_| {
-            Error::Io(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "submission queue is full",
-            ))
-        })?;
+        self.job_tx
+            .send(job)
+            .map_err(|_| worker_disconnected_error())?;
         self.inflight += 1;
         Ok(())
     }

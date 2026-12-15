@@ -1,4 +1,5 @@
 use std::future::{Future, poll_fn};
+use std::num::NonZeroU32;
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::Tiers;
@@ -12,6 +13,7 @@ mod landed_block;
 pub(in crate::cache) use landed_block::LandedBlock;
 
 pub(super) struct PendingDisk {
+    max_batch: usize,
     batch_size: usize,
     queue: Mutex<DiskQueue>,
     changed: Condvar,
@@ -46,14 +48,16 @@ impl PendingDisk {
     const BATCH: usize = 16;
 
     /// A memory tier smaller than a batch keeps its budget and writes its victims a block at a
-    /// time.
-    pub(super) fn new(memory_chunks: u32) -> Self {
-        let batch_size = if (memory_chunks as usize) < Self::BATCH {
+    /// time. Batches never exceed the worker's queue depth.
+    pub(super) fn new(memory_chunks: u32, queue_depth: NonZeroU32) -> Self {
+        let max_batch = Self::BATCH.min(queue_depth.get() as usize);
+        let batch_size = if (memory_chunks as usize) < max_batch {
             1
         } else {
-            Self::BATCH
+            max_batch
         };
         Self {
+            max_batch,
             batch_size,
             queue: Mutex::default(),
             changed: Condvar::new(),
@@ -63,7 +67,7 @@ impl PendingDisk {
     /// A victim is queued once: the policy that picked it forgets it until it is admitted again.
     pub(super) fn enqueue(&self, chunk: ChunkId, block: BlockKey) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        if queue.stopping || queue.blocks.len() == Self::BATCH {
+        if queue.stopping || queue.blocks.len() >= self.max_batch {
             return false;
         }
         queue.blocks.push(PendingWrite::Victim { chunk, block });
@@ -83,7 +87,7 @@ impl PendingDisk {
             if queue.stopping {
                 return Poll::Ready(Err(block));
             }
-            if queue.blocks.len() < Self::BATCH {
+            if queue.blocks.len() < self.max_batch {
                 queue.blocks.push(PendingWrite::Landed(block));
                 self.changed.notify_all();
                 return Poll::Ready(Ok(()));
@@ -107,7 +111,7 @@ impl PendingDisk {
             if queue.stopping || queue.blocks.len() >= self.batch_size || landed {
                 queue.active = true;
                 let most = if landed || queue.stopping {
-                    Self::BATCH
+                    self.max_batch
                 } else {
                     self.batch_size
                 };

@@ -18,6 +18,7 @@ use crate::io::new_backend;
 pub struct IoWorker {
     // Before `_thread`, so it drops first: the worker sees its channel close before the join.
     tx: mpsc::Sender<WorkerRequest>,
+    queue_depth: NonZeroU32,
     _thread: Arc<WorkerThread>,
 }
 
@@ -44,10 +45,17 @@ impl IoWorker {
         if files.is_empty() {
             return Err(Error::InvalidArgument("an I/O worker needs a file"));
         }
-        Self::start(move |rx| new_backend(files, queue_depth.get(), rx))
+        Self::start(queue_depth, move |rx| {
+            new_backend(files, queue_depth.get(), rx)
+        })
+    }
+
+    pub(crate) fn queue_depth(&self) -> NonZeroU32 {
+        self.queue_depth
     }
 
     fn start<D: IoDriver>(
+        queue_depth: NonZeroU32,
         backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<BackendLoop<D>> + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
@@ -72,6 +80,7 @@ impl IoWorker {
         match init_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 tx,
+                queue_depth,
                 _thread: Arc::new(WorkerThread(Some(thread))),
             }),
             Ok(Err(err)) => Err(err),
@@ -290,6 +299,34 @@ mod test {
             assert_eq!(read_len, HALF);
             // SAFETY: `read_at` initialized the first `HALF` bytes.
             assert_eq!(unsafe { partial_page.into_bytes(HALF) }, expected[..HALF]);
+        });
+    }
+
+    #[cfg(any(
+        feature = "shuttle",
+        not(all(feature = "io-uring", target_os = "linux"))
+    ))]
+    #[test]
+    fn large_queue_depth_reads_and_writes_without_preallocating() {
+        crate::io::test_schedule::TestSchedule::check(|| {
+            let io_worker =
+                IoWorker::new(NonZero::new(u32::MAX).unwrap(), scratch_files(1)).unwrap();
+            let start = FilePosition::new(0, 0);
+
+            block_on(
+                io_worker
+                    .write(vec![PageWrite {
+                        buf: page_of("large-qd"),
+                        at: start,
+                    }])
+                    .unwrap(),
+            )
+            .unwrap();
+
+            let read_buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+            let read_buf = block_on(io_worker.read_exact_at(read_buf, start)).unwrap();
+
+            assert_eq!(&read_buf.as_slice()[..8], b"large-qd");
         });
     }
 
