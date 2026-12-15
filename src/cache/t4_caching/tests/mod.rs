@@ -37,10 +37,21 @@ struct CountingStore {
     acks: Acks,
     /// Answers gets a poll late, so a read planned meanwhile finds its blocks in flight.
     answers: Acks,
-    stall: Mutex<Option<usize>>,
     stalled: Arc<AtomicBool>,
+    bodies: BodyHooks,
     gets_out: Arc<GetsOut>,
     gate: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+type BodyHook = Box<dyn FnOnce(Bytes) -> BoxStream<'static, object_store::Result<Bytes>> + Send>;
+
+#[derive(Default)]
+struct BodyHooks(Mutex<std::collections::VecDeque<BodyHook>>);
+
+impl fmt::Debug for BodyHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BodyHooks").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -113,33 +124,26 @@ impl CountingStore {
         open
     }
 
-    fn stall_next_body(&self, after: usize) {
-        *self.stall.lock().unwrap() = Some(after);
+    fn next_body(
+        &self,
+        hook: impl FnOnce(Bytes) -> BoxStream<'static, object_store::Result<Bytes>> + Send + 'static,
+    ) {
+        self.bodies.0.lock().unwrap().push_back(Box::new(hook));
     }
 
-    async fn stalled(&self, answer: GetResult, after: usize) -> object_store::Result<GetResult> {
-        let (meta, range, attributes, extensions) = (
-            answer.meta.clone(),
-            answer.range.clone(),
-            answer.attributes.clone(),
-            answer.extensions.clone(),
-        );
-        let mut sent = Some(answer.bytes().await?.slice(..after));
+    fn stall_next_body(&self, after: usize) {
         let stalled = Arc::clone(&self.stalled);
-        let body = stream::poll_fn(move |_| match sent.take() {
-            Some(piece) => Poll::Ready(Some(Ok(piece))),
-            None => {
-                stalled.store(true, Ordering::Relaxed);
-                Poll::Pending
-            }
+        self.next_body(move |body| {
+            let mut sent = Some(body.slice(..after));
+            stream::poll_fn(move |_| match sent.take() {
+                Some(piece) => Poll::Ready(Some(Ok(piece))),
+                None => {
+                    stalled.store(true, Ordering::Relaxed);
+                    Poll::Pending
+                }
+            })
+            .boxed()
         });
-        Ok(GetResult {
-            payload: GetResultPayload::Stream(body.boxed()),
-            meta,
-            range,
-            attributes,
-            extensions,
-        })
     }
 }
 
@@ -240,9 +244,24 @@ impl ObjectStore for CountingStore {
         if head {
             return Ok(answer);
         }
-        let stall = self.stall.lock().unwrap().take();
-        let answer = match stall {
-            Some(after) => self.stalled(answer, after).await?,
+        let hook = self.bodies.0.lock().unwrap().pop_front();
+        let answer = match hook {
+            Some(hook) => {
+                let (meta, range, attributes, extensions) = (
+                    answer.meta.clone(),
+                    answer.range.clone(),
+                    answer.attributes.clone(),
+                    answer.extensions.clone(),
+                );
+                let body = hook(answer.bytes().await?);
+                GetResult {
+                    payload: GetResultPayload::Stream(body),
+                    meta,
+                    range,
+                    attributes,
+                    extensions,
+                }
+            }
             None => answer,
         };
         Ok(Self::held_out(answer, out))
@@ -1263,6 +1282,107 @@ fn a_late_race_won_mid_landing_loses_no_bytes() {
             get_range(&store, &Path::from("a"), 0..MIB),
             data.slice(0..MIB as usize)
         );
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[derive(Clone, Default)]
+struct Stage(Arc<AtomicUsize>);
+
+#[cfg(feature = "shuttle")]
+impl Stage {
+    fn set(&self, step: usize) {
+        self.0.store(step, Ordering::Release);
+    }
+
+    async fn wait(&self, step: usize) {
+        poll_fn(|cx| {
+            if self.0.load(Ordering::Acquire) >= step {
+                Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_mismatched_late_race_body_fails_without_breaking_the_first() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        for late_len in [(MIB / 8) as usize, MIB as usize] {
+            let reads = late_racing();
+            let inner = Arc::new(CountingStore::default());
+            let stage = Stage::default();
+            let sleep_stage = stage.clone();
+            let sleep = move |_| {
+                let stage = sleep_stage.clone();
+                async move { stage.wait(1).await }.boxed()
+            };
+            let (_dir, store, data) = raced_late_by(&inner, &reads, Some(Box::new(sleep)));
+
+            let first_stage = stage.clone();
+            inner.next_body(move |body| {
+                let (q, h) = ((MIB / 4) as usize, (MIB / 2) as usize);
+                let steps = [
+                    (0, 1, body.slice(..q)),
+                    (2, 3, body.slice(q..h)),
+                    (4, 4, body.slice(h..)),
+                ];
+                stream::unfold(steps.into_iter(), move |mut iter| {
+                    let stage = first_stage.clone();
+                    async move {
+                        let (wait, next, piece) = iter.next()?;
+                        stage.wait(wait).await;
+                        stage.set(next);
+                        Some((Ok(piece), iter))
+                    }
+                })
+                .boxed()
+            });
+
+            let late_stage = stage.clone();
+            inner.next_body(move |body| {
+                late_stage.set(2);
+                let mut piece = body.to_vec();
+                piece.resize(late_len, 0xAB);
+                stream::unfold(Some(Bytes::from(piece)), move |mut piece| {
+                    let stage = late_stage.clone();
+                    async move {
+                        stage.wait(3).await;
+                        piece.take().map(|bytes| (Ok(bytes), None)).or_else(|| {
+                            stage.set(4);
+                            None
+                        })
+                    }
+                })
+                .boxed()
+            });
+
+            assert_eq!(
+                get_range(&store, &Path::from("a"), 0..MIB),
+                data.slice(0..MIB as usize)
+            );
+            assert_eq!(
+                inner.take_asked(),
+                [Asked::Head, bounded(0..MIB), bounded(MIB / 4..MIB)]
+            );
+            let heard = reads.heard();
+            let get = |bytes, racer, phase| Heard::Get {
+                bytes,
+                racer,
+                phase,
+            };
+            for phase in ["started", "answered", "failed"] {
+                assert!(heard.contains(&get(MIB / 4..MIB, 1, phase)), "{heard:?}");
+            }
+            for phase in ["finished", "landed"] {
+                assert!(!heard.contains(&get(MIB / 4..MIB, 1, phase)), "{heard:?}");
+                assert!(heard.contains(&get(0..MIB, 0, phase)), "{heard:?}");
+            }
+        }
     });
 }
 

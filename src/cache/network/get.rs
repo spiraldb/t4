@@ -129,15 +129,15 @@ impl Network {
                 return pending().await;
             };
             sleep(after).await;
-            let from = bytes.start + landed.load(Ordering::Relaxed);
+            let from = bytes.start.saturating_add(landed.load(Ordering::Relaxed));
             let racer = racers.get();
             let rest = from..bytes.end;
             match self
                 .late_answer(location, &options, path, rest, racer, sent)
                 .await
             {
-                Ok(answer) => answer,
-                Err(_) => pending().await,
+                Some(answer) => answer,
+                None => pending().await,
             }
         };
         let first = self.first_answer(location, &options, path, &bytes, racers);
@@ -148,8 +148,20 @@ impl Network {
             Either::Left(report) => report,
             // The first request may have landed more since the late one asked.
             Either::Right((from, rest, report)) => {
-                let skip = usize::try_from(bytes.start + landed.load(Ordering::Relaxed) - from)
-                    .expect("a GET's bytes fit in memory");
+                let skip = bytes
+                    .start
+                    .checked_add(landed.load(Ordering::Relaxed))
+                    .and_then(|landed| landed.checked_sub(from))
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .filter(|&skip| skip <= rest.len())
+                    .ok_or_else(|| object_store::Error::Generic {
+                        store: Self::STORE,
+                        source: format!(
+                            "the inner store's body for {bytes:?} landed past late range {from}..{}",
+                            bytes.end
+                        )
+                        .into(),
+                    })?;
                 body.land(rest.slice(skip..)).await?;
                 report
             }
@@ -219,7 +231,7 @@ impl Network {
         Ok(first)
     }
 
-    /// Never done if no bytes are left, so the first request wins.
+    /// Never answers if no bytes are left or the request fails, so the first request wins.
     async fn late_answer<'a>(
         &'a self,
         location: &Path,
@@ -228,9 +240,9 @@ impl Network {
         rest: Range<u64>,
         racer: u8,
         sent: Duration,
-    ) -> object_store::Result<(u64, Bytes, IoReport<'a>)> {
+    ) -> Option<(u64, Bytes, IoReport<'a>)> {
         if rest.is_empty() {
-            return pending().await;
+            return None;
         }
         let get = Io::Get {
             path,
@@ -242,22 +254,20 @@ impl Network {
             range: Some(GetRange::Bounded(rest.clone())),
             ..options.clone()
         };
-        let answer = match self.inner.get_opts(location, options).await {
-            Ok(answer) => answer,
-            Err(error) => {
-                report.failed();
-                return Err(error);
-            }
+        let Ok(answer) = self.inner.get_opts(location, options).await else {
+            report.failed();
+            return None;
         };
         report.answered();
+        let expected = rest.end - rest.start;
         match answer.bytes().await {
-            Ok(body) => {
-                report.finished(rest.end - rest.start);
-                Ok((rest.start, body, report))
+            Ok(body) if body.len() as u64 == expected => {
+                report.finished(expected);
+                Some((rest.start, body, report))
             }
-            Err(error) => {
+            _ => {
                 report.failed();
-                Err(error)
+                None
             }
         }
     }
