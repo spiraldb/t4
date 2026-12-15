@@ -2,6 +2,7 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use bbtree::BBTreeMap;
@@ -26,7 +27,7 @@ use super::policy::{
 use super::storage::DiskFile;
 use super::{BLOCK_SIZE_U64, InsertOrAbort};
 use crate::io::file_system::FileSystem;
-use crate::io::sync::Arc;
+use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 /// A cache of an [`ObjectStore`]'s reads, in memory and on disk, and an [`ObjectStore`] itself.
 /// A clone shares the cache.
@@ -300,7 +301,9 @@ impl T4Caching {
     /// first.
     pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
         let listed = Arc::new(listed);
-        let meta = self.known.remember(&listed.location, Arc::clone(&listed));
+        let meta = self
+            .known
+            .remember(&listed.location, Arc::clone(&listed), None);
         FileHandle::new(self.clone(), meta)
     }
 
@@ -324,8 +327,9 @@ impl T4Caching {
         if let Some(meta) = self.known.get(location) {
             return Ok(meta);
         }
+        let since = self.known.write_epoch();
         let meta = Arc::new(self.inner.head(location).await?);
-        Ok(self.known.remember(location, meta))
+        Ok(self.known.remember(location, meta, Some(since)))
     }
 
     async fn read_through(
@@ -350,19 +354,27 @@ impl T4Caching {
                 return Ok(None);
             };
             // The GETs are polled first, so they are sent before the tier work is waited on.
-            let fetches = join_all(
-                fetches
-                    .into_iter()
-                    .map(|blocks| self.network.fetch(location, e_tag, blocks, extensions)),
-            );
+            let fetches = join_all(fetches.into_iter().map(|blocks| async move {
+                let fetched = self
+                    .network
+                    .fetch(location, e_tag, blocks, extensions)
+                    .await;
+                // Forgets here, not once the round ends: a read given up on with a sibling GET
+                // still out must not keep the file known.
+                if matches!(
+                    fetched,
+                    Err(object_store::Error::Precondition { .. }
+                        | object_store::Error::NotFound { .. })
+                ) {
+                    self.known.forget(location);
+                }
+                fetched
+            }));
             let (fetched, ended) = join(fetches, ended).await;
             for fetched in fetched {
                 match fetched {
                     Ok(()) => {}
-                    Err(object_store::Error::Precondition { .. }) => {
-                        self.known.forget(location);
-                        return Ok(None);
-                    }
+                    Err(object_store::Error::Precondition { .. }) => return Ok(None),
                     Err(error) => return Err(error),
                 }
             }
@@ -427,12 +439,16 @@ impl fmt::Debug for T4Caching {
 
 struct KnownFiles {
     metas: BBTreeMap<Box<[u8]>, Arc<ObjectMeta>>,
+    /// One epoch for every path, not one per path: a write or invalidation anywhere may suppress
+    /// caching a HEAD or listing running meanwhile, which can cause extra HEADs.
+    writes: Mutex<u64>,
 }
 
 impl KnownFiles {
     fn new() -> Self {
         Self {
             metas: BBTreeMap::new(),
+            writes: Mutex::new(0),
         }
     }
 
@@ -441,28 +457,49 @@ impl KnownFiles {
             .read(Self::key(location), |_, meta| Arc::clone(meta))
     }
 
-    fn remember(&self, location: &Path, meta: Arc<ObjectMeta>) -> Arc<ObjectMeta> {
+    fn write_epoch(&self) -> u64 {
+        *self.writes()
+    }
+
+    /// `since` is `None` only for caller-supplied metadata in `open_listed`.
+    fn remember(
+        &self,
+        location: &Path,
+        meta: Arc<ObjectMeta>,
+        since: Option<u64>,
+    ) -> Arc<ObjectMeta> {
+        let epoch = self.writes();
+        if since.is_some_and(|since| *epoch != since) {
+            return meta;
+        }
         self.metas
             .get_or_insert(Self::key(location).into(), meta, |_, kept| Arc::clone(kept))
             .or_abort()
     }
 
     fn forget(&self, location: &Path) {
+        let mut epoch = self.writes();
+        *epoch = epoch.wrapping_add(1);
         self.metas.remove(Self::key(location));
     }
 
     fn remembering(
         self: &Arc<Self>,
+        since: u64,
         listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let known = Arc::clone(self);
         listed
             .inspect(move |listed| {
                 if let Ok(meta) = listed {
-                    known.remember(&meta.location, Arc::new(meta.clone()));
+                    known.remember(&meta.location, Arc::new(meta.clone()), Some(since));
                 }
             })
             .boxed()
+    }
+
+    fn writes(&self) -> MutexGuard<'_, u64> {
+        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn key(location: &Path) -> &[u8] {

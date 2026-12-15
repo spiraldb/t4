@@ -118,7 +118,8 @@ impl ObjectStore for T4Caching {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.known.remembering(self.inner.list(prefix))
+        let since = self.known.write_epoch();
+        self.known.remembering(since, self.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -126,14 +127,17 @@ impl ObjectStore for T4Caching {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let since = self.known.write_epoch();
         self.known
-            .remembering(self.inner.list_with_offset(prefix, offset))
+            .remembering(since, self.inner.list_with_offset(prefix, offset))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        let since = self.known.write_epoch();
         let listed = self.inner.list_with_delimiter(prefix).await?;
         for meta in &listed.objects {
-            self.known.remember(&meta.location, Arc::new(meta.clone()));
+            self.known
+                .remember(&meta.location, Arc::new(meta.clone()), Some(since));
         }
         Ok(listed)
     }
