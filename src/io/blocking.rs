@@ -12,14 +12,15 @@ impl SubmissionEntry {
                 buf_len,
                 at,
                 user_data,
-            } => {
-                // SAFETY: the backend loop keeps the buffer alive and untouched until this completes.
-                let buf = unsafe { std::slice::from_raw_parts_mut(buf_ptr, buf_len as usize) };
-                (
-                    user_data,
-                    Self::file(files, at).and_then(|file| read_at(file, buf, at.offset())),
-                )
-            }
+            } => (
+                user_data,
+                Self::file(files, at).and_then(|file| {
+                    // SAFETY: the backend loop keeps `buf_ptr` valid for `buf_len` bytes until
+                    // this completes, and no Rust slice reference is created over uninitialized
+                    // or shared-mapping pages.
+                    unsafe { Self::read_at(file, buf_ptr, buf_len as usize, at.offset()) }
+                }),
+            ),
             Self::Write {
                 buf_ptr,
                 buf_len,
@@ -27,11 +28,11 @@ impl SubmissionEntry {
                 user_data,
                 ..
             } => {
-                // SAFETY: as for reads.
+                // SAFETY: the backend loop keeps the buffer alive and unchanged until this completes.
                 let buf = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len as usize) };
                 (
                     user_data,
-                    Self::file(files, at).and_then(|file| write_at(file, buf, at.offset())),
+                    Self::file(files, at).and_then(|file| Self::write_at(file, buf, at.offset())),
                 )
             }
         };
@@ -48,28 +49,32 @@ impl SubmissionEntry {
             .get(at.file() as usize)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF))
     }
-}
 
-#[cfg(unix)]
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    use std::os::unix::fs::FileExt;
-    file.read_at(buf, offset)
-}
+    unsafe fn read_at(
+        file: &File,
+        buf_ptr: *mut u8,
+        buf_len: usize,
+        offset: u64,
+    ) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let offset = libc::off_t::try_from(offset)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        loop {
+            // SAFETY: caller guarantees `buf_ptr` is valid for `buf_len` writable bytes;
+            // `file.as_raw_fd()` is a live descriptor.
+            let n = unsafe { libc::pread(file.as_raw_fd(), buf_ptr.cast(), buf_len, offset) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
 
-#[cfg(windows)]
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    use std::os::windows::fs::FileExt;
-    file.seek_read(buf, offset)
-}
-
-#[cfg(unix)]
-fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
-    use std::os::unix::fs::FileExt;
-    file.write_at(buf, offset)
-}
-
-#[cfg(windows)]
-fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
-    use std::os::windows::fs::FileExt;
-    file.seek_write(buf, offset)
+    fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        file.write_at(buf, offset)
+    }
 }

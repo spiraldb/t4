@@ -1,6 +1,7 @@
 //! An operation reaches the disk only when it completes, so reads see writes in completion order.
 
 use std::collections::VecDeque;
+use std::mem::MaybeUninit;
 
 use shuttle::rand::{Rng, thread_rng};
 
@@ -48,9 +49,15 @@ impl SimOp {
                 buf_len,
                 at,
             } => {
-                // SAFETY: the backend loop keeps the buffer alive and untouched until this completes.
-                let buf = unsafe { std::slice::from_raw_parts_mut(buf_ptr, buf_len as usize) };
-                files[at.file() as usize].read_at(buf, at.offset())
+                // SAFETY: the backend loop keeps the buffer alive and untouched until this completes;
+                // `MaybeUninit<u8>` allows uninitialized bytes in the lent output buffer.
+                let buf = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        buf_ptr.cast::<MaybeUninit<u8>>(),
+                        buf_len as usize,
+                    )
+                };
+                files[at.file() as usize].read_at_uninit(buf, at.offset())
             }
             Self::Write {
                 buf_ptr,
