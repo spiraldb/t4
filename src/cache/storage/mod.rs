@@ -7,11 +7,15 @@ mod memory;
 mod persistence;
 
 #[cfg(feature = "__fuzz")]
-pub use cache_store::{FuzzedLogBase, FuzzedVersion, VersionBytes};
+pub use cache_store::VersionBytes;
+#[cfg(all(unix, feature = "__fuzz"))]
+pub use cache_store::{FuzzedLogBase, FuzzedVersion};
 
 pub(in crate::cache) use disk::{CacheFiles, DiskFile};
 
+#[cfg(unix)]
+pub(in crate::cache) use cache_store::LocatedRun;
 pub(in crate::cache) use cache_store::{
-    CacheableFile, FetchedBlocks, HeldRun, LocatedRun, ObjectCache, PartialRead, TierWork,
+    CacheableFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead, TierWork,
 };
 pub(in crate::cache) use index::FileVersion;

@@ -8,8 +8,10 @@ use super::in_flight::InFlight;
 use super::index::{BlockTable, FileVersion, PathTable, PlannedBlock, UncacheableObject};
 use super::memory::MemoryPool;
 use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
+#[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
 use crate::io::error::Result;
+#[cfg(unix)]
 use crate::io::file_system::FileIdentity;
 use crate::io::sync::Arc;
 use disk_writer::{DiskWriter, PendingDisk};
@@ -19,7 +21,7 @@ mod at_rest;
 mod disk_writer;
 mod eviction;
 mod fill;
-#[cfg(feature = "__fuzz")]
+#[cfg(all(unix, feature = "__fuzz"))]
 mod fuzzing;
 mod locate;
 mod located_run;
@@ -30,8 +32,9 @@ mod tier_work;
 #[cfg(feature = "__fuzz")]
 pub use at_rest::VersionBytes;
 pub(in crate::cache) use fill::FetchedBlocks;
-#[cfg(feature = "__fuzz")]
+#[cfg(all(unix, feature = "__fuzz"))]
 pub use fuzzing::{FuzzedLogBase, FuzzedVersion};
+#[cfg(unix)]
 pub(in crate::cache) use located_run::LocatedRun;
 pub(in crate::cache) use partial_read::PartialRead;
 pub(in crate::cache) use tier_work::{HeldRun, TierWork};
@@ -58,7 +61,7 @@ struct DiskTier {
 }
 
 impl ObjectCache {
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(all(unix, test), feature = "__fuzz"))]
     pub(in crate::cache) fn wait_for_disk_writes(&self) {
         if let Some(disk) = &self.tiers.disk {
             disk.pending.wait_for_idle();
@@ -70,7 +73,7 @@ impl ObjectCache {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::cache) fn waiting_reads(&self) -> usize {
         self.in_flight.waiting_reads()
     }
@@ -109,6 +112,7 @@ impl ObjectCache {
     }
 
     /// Names its owner's address (`doc/11-shared-mode.md`, decision 6).
+    #[cfg(unix)]
     pub(in crate::cache) fn first_file(&self) -> Option<FileIdentity> {
         self.tiers.disk.as_ref()?.files.first_file()
     }
@@ -136,6 +140,7 @@ impl ObjectCache {
         (read, work)
     }
 
+    #[cfg(unix)]
     pub(in crate::cache) fn start_read_into<'c>(
         &'c self,
         file: &CacheableFile<'c>,
@@ -268,6 +273,7 @@ pub(in crate::cache) struct CacheableFile<'p> {
     version: FileVersion,
 }
 
+#[cfg(unix)]
 impl<'p> CacheableFile<'p> {
     pub(in crate::cache) fn named(path: &'p [u8], version: FileVersion) -> Self {
         Self { path, version }

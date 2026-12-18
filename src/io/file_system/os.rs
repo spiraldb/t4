@@ -1,10 +1,13 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
+#[cfg(unix)]
 use rustix::fs::OFlags;
 
 use super::FileIdentity;
@@ -43,6 +46,7 @@ impl FileSystem {
         Ok(OpenFile(file))
     }
 
+    #[cfg(unix)]
     pub(crate) fn open_existing(&self, path: &Path, writable: bool) -> io::Result<OpenFile> {
         let file = File::options().read(true).write(writable).open(path)?;
         Ok(OpenFile(file))
@@ -104,7 +108,13 @@ impl FileSystem {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    #[cfg(not(unix))]
+    pub(crate) fn unique_id(&self) -> io::Result<[u8; 16]> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Sixteen bytes from the OS's random source: no other call gives them.
+    #[cfg(unix)]
     pub(crate) fn unique_id(&self) -> io::Result<[u8; 16]> {
         let mut id = [0; 16];
         // SAFETY: `id` is live, writable storage of the length given.
@@ -137,6 +147,7 @@ impl OpenFile {
         self.0.set_len(size)
     }
 
+    #[cfg(unix)]
     pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
         let meta = self.0.metadata()?;
         Ok(FileIdentity::new(meta.dev(), meta.ino()))
@@ -149,11 +160,13 @@ impl OpenFile {
     }
 
     /// Under `O_DIRECT`, a page-aligned buffer at a page-aligned offset.
+    #[cfg(unix)]
     pub(crate) fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         self.0.read_at(buf, offset)
     }
 
     /// Under `O_DIRECT`, page-aligned bytes at a page-aligned offset.
+    #[cfg(unix)]
     pub(crate) fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
         self.0.write_at(bytes, offset)
     }
@@ -164,6 +177,7 @@ impl OpenFile {
     }
 
     /// What the file's drive has free for a writer that isn't root.
+    #[cfg(unix)]
     pub(crate) fn free_bytes(&self) -> io::Result<u64> {
         let room = rustix::fs::fstatvfs(&self.0)?;
         Ok(room.f_bavail.saturating_mul(room.f_frsize))
@@ -173,9 +187,29 @@ impl OpenFile {
         Ok(Self(self.0.try_clone()?))
     }
 
+    #[cfg(unix)]
     pub(crate) fn is_writable(&self) -> io::Result<bool> {
         let access = rustix::fs::fcntl_getfl(&self.0)?;
         Ok(access & OFlags::RWMODE == OFlags::RDWR)
+    }
+}
+
+#[cfg(not(unix))]
+impl OpenFile {
+    pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(crate) fn read_at(&self, _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(crate) fn write_at(&self, _bytes: &[u8], _offset: u64) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(crate) fn free_bytes(&self) -> io::Result<u64> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -191,6 +225,7 @@ impl From<OpenFile> for File {
     }
 }
 
+#[cfg(unix)]
 impl AsFd for OpenFile {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()

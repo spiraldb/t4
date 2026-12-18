@@ -149,7 +149,7 @@ impl LogBase {
     }
 }
 
-#[cfg(feature = "__fuzz")]
+#[cfg(all(unix, feature = "__fuzz"))]
 impl LogBase {
     pub(in crate::cache) fn fuzzed(body: &[u8], chunks: u32) -> Option<Self> {
         let layout = CacheLayout::fuzzed(chunks);
@@ -220,5 +220,5 @@ impl<'b> LogReader<'b> {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(all(unix, test, not(feature = "shuttle")))]
 mod tests;

@@ -14,9 +14,10 @@ use object_store::{Extensions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt
 
 #[cfg(feature = "__fuzz")]
 use super::ChunkId;
+#[cfg(unix)]
+use super::cache_stores::SharedCacheStore;
 use super::cache_stores::{
-    CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches, SharedCacheStore,
-    TierSettings,
+    CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches, TierSettings,
 };
 use super::network::{Network, Sleep};
 #[cfg(feature = "__fuzz")]
@@ -55,7 +56,7 @@ pub struct T4Caching {
 /// ```
 pub struct T4CachingBuilder {
     clock: crate::io::time::Clock,
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
     transport: crate::cache::cache_stores::TestTransport,
     file_system: FileSystem,
     inner: Arc<dyn ObjectStore>,
@@ -79,7 +80,7 @@ impl T4CachingBuilder {
         self
     }
 
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
     pub(in crate::cache) fn with_test_transport(
         mut self,
         transport: crate::cache::cache_stores::TestTransport,
@@ -91,7 +92,7 @@ impl T4CachingBuilder {
 
     /// The simulated disk the cache's files and log live on, shared with the other
     /// processes a test builds, or built again, on its files.
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
     pub(in crate::cache) fn with_test_file_system(mut self, file_system: FileSystem) -> Self {
         self.file_system = file_system;
         self
@@ -191,6 +192,10 @@ impl T4CachingBuilder {
     pub fn build(mut self) -> crate::Result<T4Caching> {
         let memory_chunks =
             Self::chunks(self.memory_capacity, "T4Caching needs a memory capacity")?;
+        #[cfg(not(unix))]
+        if !self.disk_files.is_empty() {
+            return Err(crate::Error::InvalidArgument("the disk tier requires Unix"));
+        }
         if self.disk_files.is_empty() && (self.sharing || self.log_file.is_some()) {
             return Err(crate::Error::InvalidArgument(
                 "persistence and multiprocess sharing require a disk file",
@@ -218,18 +223,20 @@ impl T4CachingBuilder {
             self.placement,
         );
         tiers.set_clock(self.clock.clone());
-        let cache_store: Arc<dyn CacheStore> = if self.sharing {
-            let reads = Arc::clone(&reads);
-            Arc::new(SharedCacheStore::open(
-                tiers,
-                reads,
-                Self::OWNER_WAIT,
-                self.clock.clone(),
-                #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-                self.transport,
-            )?)
-        } else {
-            Arc::new(InProcessCacheStore::open(&mut tiers)?)
+        let cache_store: Arc<dyn CacheStore> = match self.sharing {
+            #[cfg(unix)]
+            true => {
+                let reads = Arc::clone(&reads);
+                Arc::new(SharedCacheStore::open(
+                    tiers,
+                    reads,
+                    Self::OWNER_WAIT,
+                    self.clock.clone(),
+                    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
+                    self.transport,
+                )?)
+            }
+            _ => Arc::new(InProcessCacheStore::open(&mut tiers)?),
         };
         let network = Network::new(
             Arc::clone(&self.inner),
@@ -274,7 +281,7 @@ impl T4Caching {
     pub fn builder(inner: Arc<dyn ObjectStore>) -> T4CachingBuilder {
         T4CachingBuilder {
             clock: Default::default(),
-            #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+            #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
             transport: Default::default(),
             file_system: Default::default(),
             inner,
@@ -427,7 +434,10 @@ impl T4Caching {
         }
     }
 
-    #[cfg(any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated)))]
+    #[cfg(all(
+        unix,
+        any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
+    ))]
     pub(super) fn cache_store(&self) -> Arc<dyn CacheStore> {
         Arc::clone(&self.cache_store)
     }
@@ -525,13 +535,17 @@ impl fmt::Debug for KnownFiles {
 
 mod file_handle;
 mod object_store_integration;
-#[cfg(all(feature = "shuttle", any(test, all(feature = "__fuzz", t4_simulated))))]
+#[cfg(all(
+    unix,
+    feature = "shuttle",
+    any(test, all(feature = "__fuzz", t4_simulated))
+))]
 mod shared_scenario;
 
 pub use file_handle::FileHandle;
-#[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated))]
 pub use shared_scenario::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 #[allow(dead_code, unused_imports)] // OS process tests use a subset of these fixtures.
 mod tests;

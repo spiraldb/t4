@@ -1,16 +1,20 @@
 use crate::io::aligned_buf::AlignedBuf;
+#[cfg(unix)]
 use crate::io::common::{BackendLoop, IoDriver};
-use crate::io::io_task::{
-    FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerRequest, worker_disconnected_error,
-};
+#[cfg(unix)]
+use crate::io::io_task::worker_disconnected_error;
+use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerRequest};
 use crate::io::sync::Arc;
 use crate::io::sync::mpsc;
-use crate::io::sync::thread::{self, JoinHandle};
+#[cfg(unix)]
+use crate::io::sync::thread;
+use crate::io::sync::thread::JoinHandle;
 use crate::{Error, Result};
 use core::fmt;
 use std::num::NonZeroU32;
 
 use crate::io::file_system::OpenFile;
+#[cfg(unix)]
 use crate::io::new_backend;
 
 /// The last clone's drop joins the thread, so its files are closed once the drop returns.
@@ -41,6 +45,12 @@ impl fmt::Debug for IoWorker {
 }
 
 impl IoWorker {
+    #[cfg(not(unix))]
+    pub fn new(_queue_depth: NonZeroU32, _files: Vec<OpenFile>) -> Result<Self> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+    }
+
+    #[cfg(unix)]
     pub fn new(queue_depth: NonZeroU32, files: Vec<OpenFile>) -> Result<Self> {
         if files.is_empty() {
             return Err(Error::InvalidArgument("an I/O worker needs a file"));
@@ -54,6 +64,7 @@ impl IoWorker {
         self.queue_depth
     }
 
+    #[cfg(unix)]
     fn start<D: IoDriver>(
         queue_depth: NonZeroU32,
         backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<BackendLoop<D>> + Send + 'static,
@@ -109,7 +120,7 @@ impl IoWorker {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod test {
     use std::cell::UnsafeCell;
     use std::mem::MaybeUninit;

@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::ptr::NonNull;
 
 use bytes::Bytes;
+#[cfg(unix)]
 use rustix::mm::{MapFlags, ProtFlags};
 
 use super::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier, OwnedChunkHold};
@@ -254,10 +255,13 @@ impl AsRef<[u8]> for PinnedMemorySlice {
     }
 }
 
-/// An anonymous mapping, not `std::alloc`, whose zeroing would fault in the whole pool at once.
-/// Chunks start on a huge page: a cold pool faults 2 MiB at a time, not 4 KiB.
+/// On Unix, an anonymous mapping lets the OS supply zero pages on demand.
+/// Other platforms keep the zeroed allocation alive for the lifetime of the pool.
 struct PoolMemory {
+    #[cfg(unix)]
     mapping: NonNull<u8>,
+    #[cfg(not(unix))]
+    _allocation: Vec<u8>,
     start: NonNull<u8>,
     chunk_count: u32,
 }
@@ -276,6 +280,7 @@ impl PoolMemory {
         let mapping_len = Self::mapping_len(chunk_count.get()).ok_or(Error::InvalidArgument(
             "memory pool larger than the address space",
         ))?;
+        #[cfg(unix)]
         // SAFETY: a new private mapping, at an address the kernel picks, aliases nothing.
         let mapping = unsafe {
             rustix::mm::mmap_anonymous(
@@ -286,12 +291,28 @@ impl PoolMemory {
             )
         }
         .map_err(std::io::Error::from)?;
+        #[cfg(unix)]
         let mapping = NonNull::new(mapping.cast::<u8>()).expect("a mapping is never at address 0");
+        #[cfg(not(unix))]
+        let (mapping, allocation) = {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(mapping_len)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+            bytes.resize(mapping_len, 0);
+            (
+                NonNull::new(bytes.as_mut_ptr()).expect("non-empty pool"),
+                bytes,
+            )
+        };
         let skip = mapping.as_ptr().align_offset(Self::HUGE_PAGE);
         // SAFETY: the mapping is a huge page longer than the chunks, and `skip` is less than one.
         let start = unsafe { mapping.add(skip) };
         let memory = Self {
+            #[cfg(unix)]
             mapping,
+            #[cfg(not(unix))]
+            _allocation: allocation,
             start,
             chunk_count: chunk_count.get(),
         };
@@ -335,6 +356,7 @@ impl PoolMemory {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PoolMemory {
     fn drop(&mut self) {
         let len = Self::mapping_len(self.chunk_count).expect("`map` checked the length");

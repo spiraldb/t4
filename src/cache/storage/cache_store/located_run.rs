@@ -12,6 +12,7 @@ pub(in crate::cache) struct LocatedRun {
     pub(super) sources: Vec<BlockSource>,
 }
 
+#[cfg(unix)]
 impl LocatedRun {
     pub(in crate::cache) fn new(first: u32, asked: Range<u64>, sources: Vec<BlockSource>) -> Self {
         Self {
@@ -32,7 +33,9 @@ impl LocatedRun {
     pub(in crate::cache) fn sources(&self) -> &[BlockSource] {
         &self.sources
     }
+}
 
+impl LocatedRun {
     pub(in crate::cache) fn planned_by(
         &self,
         policy: &dyn ReadPolicy,

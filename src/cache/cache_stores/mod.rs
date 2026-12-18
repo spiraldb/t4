@@ -7,22 +7,25 @@ use futures_util::future::BoxFuture;
 
 use super::FileVersionId;
 use super::policy::{ReadIntent, ReadPolicy};
-#[cfg(any(test, feature = "__fuzz"))]
+#[cfg(any(all(unix, test), feature = "__fuzz"))]
 use super::storage::ObjectCache;
 use crate::io::error::Result;
 
 mod in_process;
+#[cfg(unix)]
 mod shared;
 
-#[cfg(feature = "__fuzz")]
+#[cfg(all(unix, feature = "__fuzz"))]
 pub use shared::FuzzedFrame;
-#[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated))]
 pub use shared::{FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep};
 
+#[cfg(unix)]
 use in_process::InProcessRound;
 pub(super) use in_process::{InProcessCacheStore, PlacementMaker, TierSettings};
-#[cfg(any(test, all(feature = "shuttle", t4_simulated)))]
+#[cfg(all(unix, any(test, all(feature = "shuttle", t4_simulated))))]
 use shared::OwnerConnection;
+#[cfg(unix)]
 pub(super) use shared::SharedCacheStore;
 
 pub(super) trait CacheStore: Send + Sync {
@@ -58,7 +61,7 @@ pub(super) trait CacheStore: Send + Sync {
 
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>>;
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(all(unix, test), feature = "__fuzz"))]
     fn owned(&self) -> Option<&ObjectCache> {
         None
     }
@@ -68,7 +71,7 @@ pub(super) trait CacheStore: Send + Sync {
         0
     }
 
-    #[cfg(any(test, all(feature = "shuttle", t4_simulated)))]
+    #[cfg(all(unix, any(test, all(feature = "shuttle", t4_simulated))))]
     fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
         None
     }
@@ -133,10 +136,9 @@ impl FileVersionKey {
 pub(super) enum VersionIdSource {
     /// A process owns a cache once at most, and for good.
     OwnCache,
-    Owner {
-        connection: u64,
-    },
+    #[cfg(unix)]
+    Owner { connection: u64 },
 }
 
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+#[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
 pub(in crate::cache) use shared::TestTransport;

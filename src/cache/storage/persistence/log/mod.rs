@@ -235,5 +235,5 @@ impl LogReplay {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(all(unix, test, not(feature = "shuttle")))]
 mod tests;

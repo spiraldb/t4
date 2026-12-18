@@ -110,17 +110,17 @@ impl PersistenceLog {
         }
     }
 
-    #[cfg(all(test, not(feature = "shuttle")))]
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(super) fn seed(&self, base: &LogBase) -> io::Result<()> {
         self.replace_base(base)
     }
 
-    #[cfg(all(test, not(feature = "shuttle")))]
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(in crate::cache) fn path(&self) -> &Path {
         &self.path
     }
 
-    #[cfg(all(test, not(feature = "shuttle")))]
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(super) fn layout(&self) -> &CacheLayout {
         &self.layout
     }
@@ -246,7 +246,7 @@ impl CacheLayout {
     }
 }
 
-#[cfg(feature = "__fuzz")]
+#[cfg(all(unix, feature = "__fuzz"))]
 impl CacheLayout {
     pub(super) fn fuzzed(chunks_per_file: u32) -> Self {
         let file = FileStamp {
@@ -278,7 +278,7 @@ impl FileStamp {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(all(unix, test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
 
