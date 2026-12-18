@@ -2,7 +2,7 @@ use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::Range;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 
 use crate::PAGE_SIZE_U32;
 use crate::cache::policy::{Admit, Tier};
@@ -107,7 +107,7 @@ impl ObjectCache {
                 }
             }
             Admit::Disk => self.disk_landing(len),
-            Admit::Discard => Landing::Passing(Vec::with_capacity(len)),
+            Admit::Discard => Landing::Passing(Vec::new()),
             Admit::Bypass => Landing::Nowhere,
         }
     }
@@ -156,7 +156,6 @@ impl ObjectCache {
     }
 }
 
-/// Each byte is copied twice: the output is the caller's, never the cache's memory.
 pub(in crate::cache) struct FetchedBlocks<'c> {
     cache: &'c ObjectCache,
     version: FileVersion,
@@ -192,12 +191,12 @@ impl FetchedBlocks<'_> {
         self.late
     }
 
-    pub(in crate::cache) async fn land(&mut self, mut piece: &[u8]) -> Result<()> {
+    pub(in crate::cache) async fn land(&mut self, mut piece: impl Buf) -> Result<()> {
         let len = self.range.end - self.range.start;
-        if self.received + piece.len() as u64 > len {
+        if self.received + piece.remaining() as u64 > len {
             return Err(Self::wrong_length(&self.range, "more"));
         }
-        while !piece.is_empty() {
+        while piece.has_remaining() {
             let at = self.range.start + self.received;
             let block_number = at / BLOCK_SIZE_U64;
             let index = PartialRead::offset(block_number - u64::from(self.first));
@@ -206,13 +205,12 @@ impl FetchedBlocks<'_> {
                 self.decide_landing(index).await;
             }
             let block_end = ((block_number + 1) * BLOCK_SIZE_U64).min(self.range.end);
-            let taken = piece.len().min(PartialRead::offset(block_end - at));
+            let taken = piece.chunk().len().min(PartialRead::offset(block_end - at));
             let block = &mut self.blocks[index];
             if let Some(output) = &mut block.output {
-                output.copy_in(at, &piece[..taken]);
+                output.copy_in(at, &piece.chunk()[..taken]);
             }
-            block.landing.copy_in(within, &piece[..taken]);
-            piece = &piece[taken..];
+            block.landing.take(within, &mut piece, taken);
             self.received += taken as u64;
             if at + taken as u64 == block_end {
                 self.settle(index).await;
@@ -240,9 +238,9 @@ impl FetchedBlocks<'_> {
         }
         let claim = block.claim.take();
         match std::mem::replace(&mut block.landing, Landing::Nowhere) {
-            Landing::Passing(bytes) => {
+            Landing::Passing(pieces) => {
                 if let Some(claim) = claim {
-                    claim.passed(Bytes::from(bytes));
+                    claim.passed(pieces);
                 }
             }
             Landing::Disk(pages) => self.cache.write_landed(key, pages, claim).await,
@@ -293,6 +291,16 @@ impl FetchedOutput {
         Self { pages, fill, start }
     }
 
+    pub(super) fn fill_from(mut self, block: Range<u64>, pieces: &[Bytes]) {
+        let mut at = block.start;
+        for piece in pieces {
+            self.copy_in(at, piece);
+            at += piece.len() as u64;
+        }
+        assert_eq!(at, block.end, "the pieces cover the whole block");
+        self.finish();
+    }
+
     fn copy_in(&mut self, at: u64, bytes: &[u8]) {
         let end = self.start + self.pages.len() as u64;
         let overlap = at.max(self.start)..(at + bytes.len() as u64).min(end);
@@ -319,21 +327,24 @@ enum Landing<'c> {
         lent: LentMemoryChunk<'c>,
     },
     Disk(ReadOutput),
-    /// A discarded block's bytes, kept for the reads waiting on its fetch.
-    Passing(Vec<u8>),
+    /// Waiters can request bytes outside the first read's output.
+    Passing(Vec<Bytes>),
     Nowhere,
 }
 
 impl Landing<'_> {
-    fn copy_in(&mut self, at: usize, bytes: &[u8]) {
+    fn take(&mut self, at: usize, piece: &mut impl Buf, len: usize) {
         match self {
-            Self::Memory { chunk, .. } => chunk.copy_in(at, bytes),
-            Self::Disk(pages) => pages.copy_in(at as u64, bytes),
-            Self::Passing(passing) => {
-                debug_assert_eq!(passing.len(), at, "a block's bytes come in order");
-                passing.extend_from_slice(bytes);
+            Self::Memory { chunk, .. } => chunk.copy_in(at, &piece.chunk()[..len]),
+            Self::Disk(pages) => pages.copy_in(at as u64, &piece.chunk()[..len]),
+            Self::Passing(pieces) => {
+                // Bytes splits without copying. A borrowed shared-memory span must be
+                // copied because the client can reuse it before a waiter reads it.
+                pieces.push(piece.copy_to_bytes(len));
+                return;
             }
             Self::Due(_) | Self::Nowhere => {}
         }
+        piece.advance(len);
     }
 }
