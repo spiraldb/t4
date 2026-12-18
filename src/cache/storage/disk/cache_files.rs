@@ -138,6 +138,10 @@ impl CacheFiles {
         &self.chunks
     }
 
+    pub(in crate::cache) fn queue_depth(&self) -> NonZeroU32 {
+        self.io.queue_depth()
+    }
+
     pub(in crate::cache) fn first_file(&self) -> Option<FileIdentity> {
         self.first_file
     }

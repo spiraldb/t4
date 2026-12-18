@@ -195,7 +195,8 @@ impl T4CachingBuilder {
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
         let (bytes_per_second, unloaded_get_time) = self.network_rate;
-        let bytes = u128::from(bytes_per_second) * unloaded_get_time.as_nanos() / 1_000_000_000;
+        let bytes = u128::from(bytes_per_second).saturating_mul(unloaded_get_time.as_nanos())
+            / 1_000_000_000;
         let bytes_in_flight = NonZeroU64::new(u64::try_from(bytes).unwrap_or(u64::MAX)).ok_or(
             crate::Error::InvalidArgument("the network's bytes in flight must be > 0"),
         )?;
