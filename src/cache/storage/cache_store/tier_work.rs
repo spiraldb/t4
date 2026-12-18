@@ -36,7 +36,11 @@ impl ObjectCache {
         let (into, fill) = read
             .output_mut()?
             .lend_to_disk_read(start + u64::from(pages.start)..start + u64::from(pages.end))?;
-        let reading = self.tiers.disk.read_into(on_disk, pages.start, into)?;
+        let reading = self
+            .tiers
+            .disk()
+            .files
+            .read_into(on_disk, pages.start, into)?;
         Ok(async move {
             reading.await?;
             fill.finish();

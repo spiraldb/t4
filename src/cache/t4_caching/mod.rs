@@ -29,7 +29,7 @@ use super::{BLOCK_SIZE_U64, InsertOrAbort};
 use crate::io::file_system::FileSystem;
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
-/// A cache of an [`ObjectStore`]'s reads, in memory and on disk, and an [`ObjectStore`] itself.
+/// A cache of an [`ObjectStore`]'s reads, in memory and optionally on disk, and an [`ObjectStore`] itself.
 /// A clone shares the cache.
 #[derive(Clone)]
 pub struct T4Caching {
@@ -39,7 +39,8 @@ pub struct T4Caching {
     known: Arc<KnownFiles>,
 }
 
-/// Makes a [`T4Caching`].
+/// Makes a [`T4Caching`]. Set [`Self::with_memory_capacity`] alone for a memory-only cache.
+/// Add one or more [`Self::with_disk_file`] calls for a disk tier on Unix.
 ///
 /// ```no_run
 /// # fn example(s3: std::sync::Arc<dyn object_store::ObjectStore>) -> t4::Result<()> {
@@ -111,7 +112,7 @@ impl T4CachingBuilder {
         self
     }
 
-    /// A cache file of `capacity` bytes, one a drive, one at least. Each file holds as many
+    /// Adds a Unix cache file of `capacity` bytes, one per drive. Each file holds as many
     /// chunks as the smallest has room for. Files take room as blocks are written, and a block
     /// goes to disk only while every drive keeps 64 MiB and two blocks free.
     pub fn with_disk_file(mut self, path: impl Into<PathBuf>, capacity: u64) -> Self {
@@ -190,8 +191,10 @@ impl T4CachingBuilder {
     pub fn build(mut self) -> crate::Result<T4Caching> {
         let memory_chunks =
             Self::chunks(self.memory_capacity, "T4Caching needs a memory capacity")?;
-        if self.disk_files.is_empty() {
-            return Err(crate::Error::InvalidArgument("T4Caching needs a disk file"));
+        if self.disk_files.is_empty() && (self.sharing || self.log_file.is_some()) {
+            return Err(crate::Error::InvalidArgument(
+                "persistence and multiprocess sharing require a disk file",
+            ));
         }
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;

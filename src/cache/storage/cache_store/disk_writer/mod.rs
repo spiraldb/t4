@@ -176,7 +176,7 @@ impl DiskWriter {
         // Keep the handle locked through join: concurrent shutdowns must all wait for the writer.
         let mut thread = self.thread.lock().unwrap();
         {
-            let pending = &self.tiers.pending;
+            let pending = &self.tiers.disk().pending;
             let mut queue = pending.queue.lock().unwrap();
             queue.stopping = true;
             pending.changed.notify_all();
@@ -190,7 +190,8 @@ impl DiskWriter {
 impl Tiers {
     fn write_batches_until_stopped(&self) {
         let wake = Waker::from(std::sync::Arc::new(WriterWake(thread::current())));
-        while let Some(batch) = self.pending.take_batch() {
+        let pending = &self.disk().pending;
+        while let Some(batch) = pending.take_batch() {
             let mut flush = std::pin::pin!(self.write_disk_batch(batch));
             let mut context = Context::from_waker(&wake);
             let kept = loop {
@@ -202,9 +203,9 @@ impl Tiers {
             for (chunk, block) in kept {
                 self.keep_in_memory(chunk, block);
             }
-            self.pending.completed();
+            pending.completed();
         }
-        for write in self.pending.abandon() {
+        for write in pending.abandon() {
             match write {
                 PendingWrite::Victim { chunk, block } => self.keep_in_memory(chunk, block),
                 PendingWrite::Landed(landed) => self.leave_uncached(landed),

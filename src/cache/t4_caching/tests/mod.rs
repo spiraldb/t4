@@ -456,7 +456,7 @@ fn bounded(range: Range<u64>) -> Asked {
 
 #[cfg(feature = "shuttle")]
 #[test]
-fn a_builder_needs_a_memory_capacity_and_a_disk_file() {
+fn a_builder_needs_memory_and_valid_tier_settings() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
@@ -468,7 +468,10 @@ fn a_builder_needs_a_memory_capacity_and_a_disk_file() {
         let path = dir.path().join("cache");
         let incomplete = [
             store().with_disk_file(&path, MIB),
-            store().with_memory_capacity(MIB),
+            store()
+                .with_memory_capacity(MIB)
+                .with_multiprocess_sharing(),
+            store().with_memory_capacity(MIB).with_log_file(&path),
             dir.builder(&inner).with_queue_depth(0),
             dir.builder(&inner)
                 .with_network_rate(0, Duration::from_secs(1)),
@@ -623,7 +626,7 @@ fn the_disk_tier_stripes_over_its_files() {
             .build()
             .unwrap();
         let tiers = sizes.lock().unwrap().expect("build made the policy");
-        assert_eq!(tiers.disk_chunks().get(), 6);
+        assert_eq!(tiers.disk_chunks().unwrap().get(), 6);
         for file in [&small, &large] {
             let opened = dir.file_system.open_existing(file, false).unwrap();
             // Its owner's page, then its chunks.
@@ -662,7 +665,10 @@ fn a_custom_policy_is_built_for_the_tiers() {
             .unwrap();
         let tiers = sizes.lock().unwrap().expect("build made the policy");
         assert_eq!(
-            (tiers.memory_chunks().get(), tiers.disk_chunks().get()),
+            (
+                tiers.memory_chunks().get(),
+                tiers.disk_chunks().unwrap().get()
+            ),
             (4, 8)
         );
 
