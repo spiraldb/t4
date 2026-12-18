@@ -69,6 +69,13 @@ impl<'r> LocatedRead<'r> {
         self.intent
     }
 
+    pub(super) fn is_bulk(&self) -> bool {
+        match self.intent {
+            None | Some(ReadIntent::Latency) => false,
+            Some(ReadIntent::Throughput | ReadIntent::Warm) => true,
+        }
+    }
+
     pub fn blocks(&self) -> Range<u32> {
         let count = u32::try_from(self.sources.len()).expect("a file's block numbers fit a u32");
         self.first..self.first + count
@@ -200,8 +207,11 @@ impl PlannedGet {
     }
 }
 
-/// The default: a normal read's runs split into GETs of [`Self::NORMAL_GET_MOST`] at most, so
-/// no one GET holds it up, and a Parquet or Vortex footer raced in a GET of its own.
+/// The default: a normal or [`ReadIntent::Latency`] read's runs split into GETs of
+/// [`Self::NORMAL_GET_MOST`] at most so no one GET holds it up, each sent once; a
+/// [`ReadIntent::Throughput`] or [`ReadIntent::Warm`] read fetches each run in one GET.
+/// Use [`Self::racing_footers`] to opt in to racing a Parquet or Vortex file's last
+/// [`Self::FOOTER_BYTES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchRuns {
     footer_race: NonZeroU8,
@@ -209,26 +219,31 @@ pub struct FetchRuns {
 
 impl Default for FetchRuns {
     fn default() -> Self {
-        Self::racing_footers(Self::FOOTER_RACE)
+        Self::racing_footers(NonZeroU8::MIN)
     }
 }
 
 impl FetchRuns {
     pub const NORMAL_GET_MOST: u64 = 4 << 20;
     pub const FOOTER_BYTES: u64 = 2 << 20;
+    /// Typical request count when opting in to [`Self::racing_footers`].
     pub const FOOTER_RACE: NonZeroU8 = NonZeroU8::new(2).unwrap();
     const FOOTED: [&[u8]; 2] = [b".parquet", b".vortex"];
 
-    /// `race` requests race for a footer's blocks; with one, its own GET is sent once.
+    /// Races `race` requests for a Parquet or Vortex file's last [`Self::FOOTER_BYTES`] in a GET
+    /// of their own on reads with no intent or [`ReadIntent::Latency`]; with 1, footers are
+    /// fetched as ordinary runs without splitting.
     pub fn racing_footers(race: NonZeroU8) -> Self {
         Self { footer_race: race }
     }
 
-    fn footer_start(read: &LocatedRead<'_>) -> u32 {
-        let footed = Self::FOOTED
-            .iter()
-            .any(|ending| read.path().ends_with(ending));
-        if !footed || read.intent().is_some() {
+    fn footer_start(&self, read: &LocatedRead<'_>) -> u32 {
+        if self.footer_race == NonZeroU8::MIN
+            || read.is_bulk()
+            || !Self::FOOTED
+                .iter()
+                .any(|ending| read.path().ends_with(ending))
+        {
             return read.file_blocks();
         }
         let footer = read.file_size().saturating_sub(Self::FOOTER_BYTES);
@@ -238,12 +253,13 @@ impl FetchRuns {
 
 impl ReadPolicy for FetchRuns {
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
-        let most = match read.intent() {
-            None => u32::try_from((Self::NORMAL_GET_MOST / BLOCK_SIZE_U64).max(1))
-                .expect("a GET's blocks fit a u32"),
-            Some(_) => u32::MAX,
+        let most = if read.is_bulk() {
+            u32::MAX
+        } else {
+            u32::try_from((Self::NORMAL_GET_MOST / BLOCK_SIZE_U64).max(1))
+                .expect("a GET's blocks fit a u32")
         };
-        let footer_start = Self::footer_start(read);
+        let footer_start = self.footer_start(read);
         ReadPlan::new(
             read.remote_runs()
                 .flat_map(|run| {
@@ -369,76 +385,130 @@ mod tests {
     #[test]
     fn the_default_splits_a_normal_reads_long_run() {
         let sources = [BlockSource::Remote; 10];
-        let normal = FetchRuns::default().plan(&read(&sources, 0));
-        assert_eq!(
-            normal.gets(),
-            [
-                PlannedGet::once(0..4),
-                PlannedGet::once(4..8),
-                PlannedGet::once(8..10)
-            ]
-        );
+        let split = [
+            PlannedGet::once(0..4),
+            PlannedGet::once(4..8),
+            PlannedGet::once(8..10),
+        ];
+        assert_eq!(FetchRuns::default().plan(&read(&sources, 0)).gets(), split);
         let size = 10 * MIB + MIB / 2;
-        let warm = LocatedRead::new(b"f", size, 0..size, Some(ReadIntent::Warm), 0, &sources);
-        assert_eq!(
-            FetchRuns::default().plan(&warm).gets(),
-            [PlannedGet::once(0..10)]
-        );
+        let latency = LocatedRead::new(b"f", size, 0..size, Some(ReadIntent::Latency), 0, &sources);
+        assert_eq!(FetchRuns::default().plan(&latency).gets(), split);
+        for intent in [ReadIntent::Throughput, ReadIntent::Warm] {
+            let bulk = LocatedRead::new(b"f", size, 0..size, Some(intent), 0, &sources);
+            assert_eq!(
+                FetchRuns::default().plan(&bulk).gets(),
+                [PlannedGet::once(0..10)]
+            );
+        }
+    }
+
+    fn plan_by(
+        fetches: FetchRuns,
+        path: &[u8],
+        size: u64,
+        intent: Option<ReadIntent>,
+        first: u32,
+        sources: &[BlockSource],
+    ) -> Vec<PlannedGet> {
+        let read = LocatedRead::new(path, size, 0..size, intent, first, sources);
+        fetches.plan(&read).gets().to_vec()
     }
 
     #[test]
-    fn the_default_races_a_footer() {
+    fn the_default_fetches_a_footer_once_without_splitting() {
+        let size = 9 * MIB + MIB / 2;
+        let whole = [BlockSource::Remote; 10];
+        let across_footer = [BlockSource::Remote; 4];
+        for fetches in [
+            FetchRuns::default(),
+            FetchRuns::racing_footers(NonZeroU8::MIN),
+        ] {
+            for path in [b"t/a.parquet".as_slice(), b"t/a.vortex".as_slice()] {
+                for intent in [None, Some(ReadIntent::Latency)] {
+                    assert_eq!(
+                        plan_by(fetches, path, size, intent, 0, &whole),
+                        [
+                            PlannedGet::once(0..4),
+                            PlannedGet::once(4..8),
+                            PlannedGet::once(8..10)
+                        ],
+                        "runs split only by NORMAL_GET_MOST, not at footer_start"
+                    );
+                    assert_eq!(
+                        plan_by(fetches, path, size, intent, 5, &across_footer),
+                        [PlannedGet::once(5..9)],
+                        "a run crossing file_size - 2 MiB stays one GET"
+                    );
+                    assert_eq!(
+                        plan_by(fetches, path, size, intent, 9, &[BlockSource::Remote]),
+                        [PlannedGet::once(9..10)],
+                        "a cold tail read sends one GET"
+                    );
+                    assert_eq!(
+                        plan_by(fetches, path, MIB, intent, 0, &[BlockSource::Remote]),
+                        [PlannedGet::once(0..1)],
+                        "a small file sends one GET"
+                    );
+                    assert_eq!(
+                        plan_by(fetches, path, 3 * MIB + MIB / 2, intent, 0, &across_footer),
+                        [PlannedGet::once(0..4)],
+                        "a 3.5 MiB file stays one GET without splitting at footer_start"
+                    );
+                }
+                for intent in [Some(ReadIntent::Throughput), Some(ReadIntent::Warm)] {
+                    assert_eq!(
+                        plan_by(fetches, path, size, intent, 0, &whole),
+                        [PlannedGet::once(0..10)]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn racing_footers_races_a_footer_when_opted_in() {
         let raced = |blocks| PlannedGet::new(blocks, FetchRuns::FOOTER_RACE);
-        let plan_by = |fetches: FetchRuns,
-                       path: &'static [u8],
-                       size,
-                       intent,
-                       first,
-                       sources: &[BlockSource]| {
-            let read = LocatedRead::new(path, size, 0..size, intent, first, sources);
-            fetches.plan(&read).gets().to_vec()
-        };
+        let fetches = FetchRuns::racing_footers(FetchRuns::FOOTER_RACE);
         let plan = |path, size, intent, first, sources: &[BlockSource]| {
-            plan_by(FetchRuns::default(), path, size, intent, first, sources)
+            plan_by(fetches, path, size, intent, first, sources)
         };
         let size = 9 * MIB + MIB / 2;
         let whole = [BlockSource::Remote; 10];
-        assert_eq!(
-            plan(b"t/a.parquet", size, None, 0, &whole),
-            [PlannedGet::once(0..4), PlannedGet::once(4..7), raced(7..10)],
-            "the blocks holding the last 2 MiB, 7.5 MiB on"
-        );
-        assert_eq!(
-            plan(b"t/a.vortex", size, None, 9, &[BlockSource::Remote]),
-            [raced(9..10)]
-        );
-        assert_eq!(
-            plan(b"t/a.vortex", MIB, None, 0, &[BlockSource::Remote]),
-            [raced(0..1)],
-            "a file smaller than its footer"
-        );
-        assert_eq!(
-            plan(b"t/a.csv", size, None, 0, &whole),
-            [
-                PlannedGet::once(0..4),
-                PlannedGet::once(4..8),
-                PlannedGet::once(8..10)
-            ]
-        );
-        assert_eq!(
-            plan(b"t/a.parquet", size, Some(ReadIntent::Warm), 0, &whole),
-            [PlannedGet::once(0..10)]
-        );
-        let unraced = FetchRuns::racing_footers(NonZeroU8::MIN);
-        assert_eq!(
-            plan_by(unraced, b"t/a.parquet", size, None, 0, &whole),
-            [
-                PlannedGet::once(0..4),
-                PlannedGet::once(4..7),
-                PlannedGet::once(7..10)
-            ],
-            "the footer apart, sent once"
-        );
+        for intent in [None, Some(ReadIntent::Latency)] {
+            assert_eq!(
+                plan(b"t/a.parquet", size, intent, 0, &whole),
+                [PlannedGet::once(0..4), PlannedGet::once(4..7), raced(7..10)],
+                "the blocks holding the last 2 MiB, 7.5 MiB on"
+            );
+            assert_eq!(
+                plan(b"t/a.vortex", size, intent, 9, &[BlockSource::Remote]),
+                [raced(9..10)]
+            );
+            assert_eq!(
+                plan(b"t/a.vortex", MIB, intent, 0, &[BlockSource::Remote]),
+                [raced(0..1)],
+                "a file smaller than its footer"
+            );
+            assert_eq!(
+                plan(b"t/a.csv", size, intent, 0, &whole),
+                [
+                    PlannedGet::once(0..4),
+                    PlannedGet::once(4..8),
+                    PlannedGet::once(8..10)
+                ]
+            );
+        }
+        for intent in [Some(ReadIntent::Throughput), Some(ReadIntent::Warm)] {
+            assert_eq!(
+                plan(b"t/a.parquet", size, intent, 0, &whole),
+                [PlannedGet::once(0..10)]
+            );
+            assert_eq!(
+                plan(b"t/a.vortex", size, intent, 9, &[BlockSource::Remote]),
+                [PlannedGet::once(9..10)]
+            );
+        }
     }
 
     // `[4..7]` is a plan of one GET, not the GET's blocks.

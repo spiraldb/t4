@@ -993,9 +993,10 @@ in the region.
 
 What the reasoning expects; the runs check it:
 
-- **Remote:** the slowest runs are lower, from the footer race, which cut
-  the slowest Vortex run on q24 from 945 to 731 ms (06, decision 10), and
-  late races. With Vortex's merging off, the slowest GET is lower still
+- **Remote:** the slowest runs are lower, from late races and—when opted in
+  with `FetchRuns::racing_footers(...)`—the footer race, which cut the
+  slowest Vortex run on q24 from 945 to 731 ms (06, decision 10). With
+  Vortex's merging off, the slowest GET is lower still
   (decision 5), but t4 sends more GETs: its GETs are 4 MiB at most, where
   Vortex's merged GETs reach 16 MiB, and GETs sent while there is room go
   apart. Medians are within noise.
@@ -1065,10 +1066,9 @@ What the reasoning expects; the runs check it:
   it helps `InMemory`, and t4 behind any integration built on object
   stores.
 - **Intent from Vortex.** `read_at` is the footer read, so `T4ReadAt` can
-  mark it `ReadIntent::Latency`, but only once the default read policy
-  races Latency reads (06, plan step 3). Until then, a read with an intent
-  is fetched in one GET with no race. That is worse than the footer race a
-  normal read gets by its path's ending.
+  mark it `ReadIntent::Latency`: `FetchRuns` and `RaceStragglers` keep 4 MiB
+  splitting, opt-in footer racing, and late straggler racing active for
+  `ReadIntent::Latency` (only `Throughput` and `Warm` disable them).
 - **A batch's GETs merged,** built and shelved on
   `shelved-batch-gathering` (decision 5). Only if the GET counts call for
   it.

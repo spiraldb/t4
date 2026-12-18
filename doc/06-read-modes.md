@@ -4,12 +4,12 @@ Status: the mechanism built with default policies (2026-10-23): the two
 traits, plans carried out (split, merged, widened, raced), the intent,
 the events, a read's GETs overlapping its work on the drives, a block in
 flight fetched once. The plan's disk choices, which come with mirroring,
-are not built yet. The default read policy splits a normal read's runs
-into GETs of 4 MiB at most, races a Parquet or Vortex file's last 2 MiB
-with two requests, and, given a timer, races a straggler late at the p90
-(decision 10); t4 caps its GETs' bytes in flight at 200 MB unless told
-the network, and merges adjacent waiting GETs up to 4 MiB unless told
-(decision 11).
+are not built yet. The default read policy splits a normal or `ReadIntent::Latency` read's runs
+into GETs of 4 MiB at most, sends each GET once (opt in to racing a Parquet
+or Vortex file's last 2 MiB with `FetchRuns::racing_footers`), and, given a
+timer, races a straggler late at the p90 (decision 10); t4 caps its GETs'
+bytes in flight at 200 MB unless told the network, and merges adjacent
+waiting GETs up to 4 MiB unless told (decision 11).
 
 A read wants one of three things (`99-brainstorm.md`):
 
@@ -168,21 +168,24 @@ High-Performance Analytics", PVLDB 16(11), 2023):
 
 10. **The defaults race what the measurements say to.** The default read
     policy fetches each run of remote blocks in GETs of 4 MiB at most for
-    a normal read, one whose
-    intent isn't said, so that no one GET holds the read up for long; a
-    read with an intent fetches each run in one GET. One race (27 Oct
-    2026): a normal read fetches the blocks holding a Parquet or Vortex
-    file's last 2 MiB, where its footer and metadata are, in a GET of
-    their own, two requests racing (`FetchRuns::FOOTER_BYTES`,
-    `FOOTER_RACE`, or `FetchRuns::racing_footers`), known by the path's
-    ending; three blocks when those 2 MiB start mid-block. And, since 27
-    Oct 2026, the user's call, it is `RaceStragglers` at the p90
-    (decision 8): a normal read's GET is raced late once it runs past the
+    a normal or `ReadIntent::Latency` read, so that no one GET holds the
+    read up for long; a bulk read (`ReadIntent::Throughput` or
+    `ReadIntent::Warm`) fetches each run in one GET. `FetchRuns::default()`
+    sends every GET once without splitting at a footer boundary, so readers
+    that already cache footers or read small files do not pay duplicate GETs
+    and egress by default; callers that want speculative footer racing opt
+    in with `FetchRuns::racing_footers(FetchRuns::FOOTER_RACE)` (two
+    requests racing for the blocks holding a Parquet or Vortex file's last
+    2 MiB, `FetchRuns::FOOTER_BYTES`, on reads with no intent or
+    `ReadIntent::Latency`; three blocks when those 2 MiB start mid-block).
+    And, since 27 Oct 2026, the user's call, the default policy is
+    `RaceStragglers` at the p90 (decision 8): a normal or
+    `ReadIntent::Latency` read's GET is raced late once it runs past the
     p90 of the GET times heard, given a timer (`with_sleep`), which t4,
     running on no runtime of its own (decision 7), can't take for itself.
     One copy striped. Each mode then comes as a policy, measured.
 
-    Two stays the default, measured on 27 Oct 2026
+    Footer-race measurement on 27 Oct 2026
     (`bench/end_to_end/footer_race.sh`): ClickBench's query 24, each run a
     session of its own that reads the 100 footers afresh, ten runs of each
     race interleaved, on a c6in.8xlarge in us-east-1, t4 keeping blocks in
