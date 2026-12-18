@@ -34,7 +34,7 @@ impl ObjectCache {
         let pages = block.window().pages();
         let start = block.object_range().start;
         let (into, fill) = read
-            .output
+            .output_mut()?
             .lend_to_disk_read(start + u64::from(pages.start)..start + u64::from(pages.end))?;
         let reading = self.tiers.disk.read_into(on_disk, pages.start, into)?;
         Ok(async move {
@@ -99,7 +99,7 @@ impl<'c> TierWork<'c> {
             let at = (block.key().index() - first) as usize;
             (sources[at], remote[at]) = match cache.locate(block, &context) {
                 Located::Memory(reader) => {
-                    self.take_memory_hit(read, block, &reader);
+                    self.take_memory_hit(read, block, reader)?;
                     (BlockSource::Memory, None)
                 }
                 Located::Disk(reader) => {
@@ -107,7 +107,7 @@ impl<'c> TierWork<'c> {
                     (BlockSource::Disk, None)
                 }
                 Located::Landed(bytes) => {
-                    read.place_from_chunk(block, &bytes);
+                    read.place_landed(block, bytes)?;
                     (BlockSource::Memory, None)
                 }
                 Located::InFlight(fetch) => (
@@ -189,14 +189,14 @@ impl<'c> TierWork<'c> {
         &self,
         read: &mut PartialRead,
         block: &PlannedBlock,
-        reader: &MemoryChunkReader<'_>,
-    ) {
+        reader: MemoryChunkReader<'_>,
+    ) -> Result<()> {
         let context = self.context(block.key(), true);
         self.cache
             .tiers
             .placement
             .on_memory_hit(reader.chunk(), &context);
-        read.place_from_chunk(block, reader.bytes());
+        read.place_memory_hit(block, reader, &self.cache.tiers.memory)
     }
 
     fn take_disk_hit(
@@ -270,13 +270,13 @@ impl<'c> TierWork<'c> {
             let held = match end {
                 FetchEnd::Cached(location) => self.cache.hold(block.key(), Some(location)),
                 FetchEnd::Passed(bytes) => {
-                    read.place_from_chunk(block, &bytes);
+                    read.place_from_chunk(block, &bytes)?;
                     continue;
                 }
                 FetchEnd::Abandoned => HeldBlock::Remote,
             };
             match held {
-                HeldBlock::Memory(reader) => self.take_memory_hit(read, block, &reader),
+                HeldBlock::Memory(reader) => self.take_memory_hit(read, block, reader)?,
                 HeldBlock::Disk(reader) => self.take_disk_hit(read, block, reader)?,
                 HeldBlock::Remote => retry.push(*block),
             }
@@ -290,7 +290,9 @@ impl<'c> TierWork<'c> {
         .await;
         for (promotion, block) in promoted {
             match promotion? {
-                Promotion::InMemory(reader) => read.place_from_chunk(&block, reader.bytes()),
+                Promotion::InMemory(reader) => {
+                    read.place_memory_hit(&block, reader, &self.cache.tiers.memory)?;
+                }
                 Promotion::NoRoom(on_disk) => {
                     let report = self.report_disk_read(&on_disk, &block);
                     let pages = cache.read_pages(read, &on_disk, &block)?;

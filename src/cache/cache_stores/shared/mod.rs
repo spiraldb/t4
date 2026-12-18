@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::{OnceLock, PoisonError, TryLockError};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 
 use super::{CacheStore, InProcessCacheStore, ReadRound, TierSettings};
@@ -194,6 +195,20 @@ impl SharedCacheStore {
 }
 
 impl CacheStore for SharedCacheStore {
+    fn try_read_resident_block(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> Option<Bytes> {
+        self.owned
+            .get()?
+            .store
+            .try_read_resident_block(path, e_tag, size, range, intent)
+    }
+
     /// Through an owner, `reads` goes unused: the owner tells the connection's read policy.
     fn start_read<'s>(
         &'s self,

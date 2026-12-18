@@ -15,7 +15,8 @@ use crate::io::aligned_buf::AlignedBuf;
 /// fetch in flight lands as many as it brings. Reads that find it share its pages with its write.
 pub(in crate::cache) struct LandedBlock {
     block: BlockKey,
-    bytes: Bytes,
+    /// Full page-rounded bytes (`pages` long), keeping full provenance for direct disk writes.
+    padded_bytes: Bytes,
     pages: NonZeroU32,
     /// Its fetch, kept live until the write is done: reads find the block here meanwhile.
     claim: Option<FetchClaim>,
@@ -28,18 +29,23 @@ impl LandedBlock {
         landing: ReadOutput,
         claim: Option<FetchClaim>,
     ) -> Option<Self> {
-        let pages = u32::try_from(ReadOutput::padded_len(&landing.asked()))
+        let asked = landing.asked();
+        debug_assert_eq!(asked.start, 0, "a landed block starts at offset 0");
+        let logical_len =
+            usize::try_from(asked.end - asked.start).expect("a block's length fits in memory");
+        let pages = u32::try_from(ReadOutput::padded_len(&asked))
             .ok()
             .and_then(NonZeroU32::new)
             .expect("a block is a page or more, and fits a u32");
-        let bytes = landing.into_bytes()?;
-        debug_assert!((bytes.as_ptr() as usize).is_multiple_of(crate::PAGE_SIZE));
+        let padded_bytes = landing.into_padded_bytes()?;
+        debug_assert_eq!(padded_bytes.len(), pages.get() as usize);
+        debug_assert!((padded_bytes.as_ptr() as usize).is_multiple_of(crate::PAGE_SIZE));
         if let Some(claim) = &claim {
-            claim.landed(bytes.clone());
+            claim.landed(padded_bytes.slice(..logical_len));
         }
         Some(Self {
             block,
-            bytes,
+            padded_bytes,
             pages,
             claim,
         })
@@ -51,10 +57,18 @@ impl LandedBlock {
 
     /// Its pages, for the write, kept alive along with `with` until the write lets go.
     pub(in crate::cache) fn write_buffer(&self, with: impl Any + Send + Sync) -> AlignedBuf {
-        let start = NonNull::new(self.bytes.as_ptr().cast_mut()).expect("bytes are never null");
-        // SAFETY: `bytes` start a page-aligned allocation of `pages` bytes, its rounding zeroed
-        // (`ReadOutput`), which the clone keeps; nothing writes it, as no `Bytes` can.
-        unsafe { AlignedBuf::lent(start, self.pages, Arc::new((self.bytes.clone(), with))) }
+        let start =
+            NonNull::new(self.padded_bytes.as_ptr().cast_mut()).expect("bytes are never null");
+        // SAFETY: `padded_bytes` is a page-aligned `Bytes` of exact length `pages`, its
+        // rounding zeroed (`ReadOutput::new_zeroed_padding`), kept alive by the clone;
+        // nothing writes it, as no `Bytes` can.
+        unsafe {
+            AlignedBuf::lent(
+                start,
+                self.pages,
+                Arc::new((self.padded_bytes.clone(), with)),
+            )
+        }
     }
 
     /// Its fetch ends: on disk, or wherever the index holds it, if anywhere.

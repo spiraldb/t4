@@ -98,7 +98,7 @@ impl ObjectCache {
                 }
             }
             Admit::Disk if !self.tiers.disk.takes_a_block() => Landing::Nowhere,
-            Admit::Disk => match ReadOutput::new(0..len as u64) {
+            Admit::Disk => match ReadOutput::new_zeroed_padding(0..len as u64) {
                 Ok(pages) => Landing::Disk(pages),
                 Err(_) => Landing::Nowhere,
             },

@@ -1,19 +1,26 @@
 use std::any::Any;
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::ptr::NonNull;
 
+use bytes::Bytes;
 use rustix::mm::{MapFlags, ProtFlags};
 
-use super::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier};
+use super::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier, OwnedChunkHold};
 use crate::PAGE_SIZE;
 use crate::cache::{BLOCK_SIZE, BlockKey, ChunkId};
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::io::sync::Arc;
 
+mod caller_pins;
+
+use caller_pins::CallerPins;
+
 pub(in crate::cache) struct MemoryPool {
     memory: PoolMemory,
     table: ChunkTable,
+    caller_pins: CallerPins,
 }
 
 impl MemoryPool {
@@ -21,6 +28,7 @@ impl MemoryPool {
         Ok(Self {
             memory: PoolMemory::map(chunk_count)?,
             table: ChunkTable::new(chunk_count.get()),
+            caller_pins: CallerPins::new(chunk_count.get()),
         })
     }
 
@@ -31,6 +39,16 @@ impl MemoryPool {
     #[cfg(test)]
     pub(in crate::cache) fn free_count(&self) -> u32 {
         self.table.free_count()
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache) fn chunk_addr(&self, chunk: ChunkId) -> usize {
+        self.memory.chunk_start(chunk).as_ptr() as usize
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache) fn caller_pinned_chunks(&self) -> u32 {
+        self.caller_pins.pinned_chunks()
     }
 
     #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
@@ -175,8 +193,64 @@ impl MemoryChunkReader<'_> {
         unsafe { std::slice::from_raw_parts(start.as_ptr(), BLOCK_SIZE) }
     }
 
+    /// Returns a zero-copy `Bytes` slice over `range` within this chunk when the pool's
+    /// caller-pin budget allows; otherwise gives `self` back so the caller can copy.
+    pub(in crate::cache) fn try_into_bytes(
+        self,
+        pool: &Arc<MemoryPool>,
+        range: Range<usize>,
+    ) -> std::result::Result<Bytes, Self> {
+        assert!(
+            range.start <= range.end && range.end <= BLOCK_SIZE,
+            "{range:?} lies within a chunk"
+        );
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
+        if !pool.caller_pins.try_acquire(self.chunk()) {
+            return Err(self);
+        }
+        let hold = self.pin.into_owned(pool);
+        let slice = PinnedMemorySlice {
+            hold: Some(hold),
+            offset: range.start,
+            len: range.end - range.start,
+        };
+        Ok(Bytes::from_owner(slice))
+    }
+
     pub(in crate::cache) fn unpublish(&self) -> bool {
         self.pin.unpublish()
+    }
+}
+
+/// Keeps a memory chunk pinned and its pool mapped while a caller holds a zero-copy `Bytes`.
+struct PinnedMemorySlice {
+    hold: Option<OwnedChunkHold<MemoryPool>>,
+    offset: usize,
+    len: usize,
+}
+
+impl Drop for PinnedMemorySlice {
+    fn drop(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            let pool = Arc::clone(hold.tier());
+            let chunk = hold.chunk();
+            // Release the physical chunk pin before returning the CallerPins budget slot, so the
+            // number of physically caller-pinned chunks never transiently exceeds `limit`.
+            drop(hold);
+            pool.caller_pins.release(chunk);
+        }
+    }
+}
+
+impl AsRef<[u8]> for PinnedMemorySlice {
+    fn as_ref(&self) -> &[u8] {
+        let hold = self.hold.as_ref().expect("live slice holds its chunk pin");
+        let start = hold.tier().memory.chunk_start(hold.chunk());
+        // SAFETY: `offset..offset + len` lies within `BLOCK_SIZE`; `hold` keeps the pool mapped
+        // and the chunk pinned against reuse, and the pin acquired after its publish.
+        unsafe { std::slice::from_raw_parts(start.add(self.offset).as_ptr(), self.len) }
     }
 }
 
@@ -363,6 +437,78 @@ mod tests {
             assert!(holds_its_block(&reader));
             drop(reader);
             assert_eq!(pool.free_count(), 1);
+        });
+    }
+
+    #[test]
+    fn try_into_bytes_is_zero_copy_releases_pin_on_drop_and_falls_back_at_limit() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let pool = Arc::new(pool(2));
+            let block_a = BlockKey::new(FileVersionId::new(1), 0);
+            let block_b = BlockKey::new(FileVersionId::new(2), 0);
+            let chunk_a = publish(&pool, block_a);
+            let chunk_b = publish(&pool, block_b);
+
+            let offset = 4099;
+            let len = 256;
+            let expected_a =
+                pool.read(chunk_a, block_a).unwrap().bytes()[offset..offset + len].to_vec();
+
+            let reader_a = pool.read(chunk_a, block_a).unwrap();
+            let bytes_a = reader_a
+                .try_into_bytes(&pool, offset..offset + len)
+                .ok()
+                .expect("first chunk fits within pin limit");
+            assert_eq!(bytes_a.as_ptr() as usize, pool.chunk_addr(chunk_a) + offset);
+            assert_eq!(bytes_a.as_ptr() as usize % PAGE_SIZE, offset % PAGE_SIZE);
+            assert_eq!(&bytes_a[..], &expected_a[..]);
+            assert_eq!(pool.caller_pinned_chunks(), 1);
+
+            // A second zero-copy slice of the same chunk shares its caller-pin slot.
+            let reader_a2 = pool.read(chunk_a, block_a).unwrap();
+            let bytes_a2 = reader_a2
+                .try_into_bytes(&pool, 100..200)
+                .ok()
+                .expect("same chunk reuses its slot");
+            assert_eq!(bytes_a2.as_ptr() as usize, pool.chunk_addr(chunk_a) + 100);
+            assert_eq!(pool.caller_pinned_chunks(), 1);
+
+            // On a 2-chunk pool, the second chunk must stay evictable so try_into_bytes falls back.
+            let reader_b = pool.read(chunk_b, block_b).unwrap();
+            let returned_b = reader_b
+                .try_into_bytes(&pool, 0..64)
+                .expect_err("pin budget reserves one chunk for eviction");
+            assert!(holds_its_block(&returned_b));
+            drop(returned_b);
+
+            // Unpublishing chunk_a while held keeps it from freeing until every Bytes drops.
+            assert!(pool.pin_for_eviction(chunk_a).unwrap().unpublish());
+            assert_eq!(pool.free_count(), 0);
+            drop(bytes_a2);
+            assert_eq!(pool.free_count(), 0);
+            assert_eq!(pool.caller_pinned_chunks(), 1);
+            assert_eq!(&bytes_a[..], &expected_a[..]);
+
+            // Cloning Bytes shares the underlying pin until the last clone drops.
+            let bytes_keep = bytes_a.clone();
+            drop(bytes_a);
+            assert_eq!(pool.free_count(), 0);
+            drop(bytes_keep);
+            assert_eq!(pool.caller_pinned_chunks(), 0);
+            assert_eq!(pool.free_count(), 1);
+
+            // Dropping the caller's Arc<MemoryPool> keeps a zero-copy Bytes valid until dropped.
+            let expected_b = pool.read(chunk_b, block_b).unwrap().bytes()[0..64].to_vec();
+            let bytes_b = pool
+                .read(chunk_b, block_b)
+                .unwrap()
+                .try_into_bytes(&pool, 0..64)
+                .ok()
+                .expect("chunk_b now fits within pin limit");
+            assert!(pool.pin_for_eviction(chunk_b).unwrap().unpublish());
+            drop(pool);
+            assert_eq!(&bytes_b[..], &expected_b[..]);
+            drop(bytes_b);
         });
     }
 

@@ -859,7 +859,7 @@ fn a_plan_taken_that_the_cache_cant_carry_out_fetches_as_the_default() {
         let reads = FetchRuns::default();
         let data = file_bytes(2 * MIB);
         let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
-        let (mut read, mut work) = cache.start_read(&file, 0..2 * MIB, None, &reads).unwrap();
+        let (mut read, mut work) = cache.start_read(&file, 0..2 * MIB, None, &reads);
 
         let held = work.locate(&mut read).unwrap().unwrap();
         assert_eq!(held.run().planned_by(&reads, &file, None).gets().len(), 1);
@@ -941,6 +941,133 @@ fn a_drive_short_of_room_takes_no_block_and_evicts_none() {
         let (out, fetches) = read_through(&cache, &file, &a, 0..4 * MIB);
         assert_eq!(out, a);
         assert_eq!(fetches, Vec::<Range<u64>>::new(), "served from disk");
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn warm_single_chunk_ram_hit_is_zero_copy_aligned_and_releases_pin_on_drop() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (cache, _policy) = cache(2, 2);
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"hot", Some("v1"), 2 * MIB).unwrap();
+        read_through(&cache, &file, &data, 0..MIB);
+        let chunk = memory_chunk(&cache, &file, 0);
+
+        // Both the direct single-block fast path and the PartialRead path return a zero-copy slice
+        // inside the resident chunk with address matching file offset mod 4 KiB.
+        for range in [100..4200, 4095..4097, MIB - 128..MIB] {
+            let fast = cache
+                .try_read_resident_block(b"hot", "v1", 2 * MIB, range.clone(), None)
+                .expect("warm single-block hit");
+            assert_eq!(fast, data[range.start as usize..range.end as usize]);
+            assert_eq!(
+                fast.as_ptr() as usize,
+                cache.tiers.memory.chunk_addr(chunk) + range.start as usize
+            );
+            assert_eq!(
+                fast.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+                range.start % crate::PAGE_SIZE_U64
+            );
+            assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 1);
+            drop(fast);
+            assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 0);
+
+            let read =
+                block_on(cache.read(&file, range.clone(), None, &FetchRuns::default())).unwrap();
+            assert!(read.fetches().is_empty());
+            let slow_path = read.into_bytes().unwrap();
+            assert_eq!(slow_path, data[range.start as usize..range.end as usize]);
+            assert_eq!(
+                slow_path.as_ptr() as usize,
+                cache.tiers.memory.chunk_addr(chunk) + range.start as usize
+            );
+            assert_eq!(
+                slow_path.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+                range.start % crate::PAGE_SIZE_U64
+            );
+            assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 1);
+            drop(slow_path);
+            assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 0);
+        }
+
+        // Evicting while a caller holds the zero-copy Bytes keeps data intact; dropping frees it.
+        let held = cache
+            .try_read_resident_block(b"hot", "v1", 2 * MIB, 4097..8200, None)
+            .unwrap();
+        assert_eq!(cache.tiers.memory.free_count(), 1);
+        assert!(cache.tiers.evict_from_memory(chunk));
+        assert_eq!(
+            cache.tiers.memory.free_count(),
+            1,
+            "pinned chunk stays allocated until held Bytes drops"
+        );
+        assert_eq!(held, data[4097..8200]);
+        drop(held);
+        assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 0);
+        assert_eq!(cache.tiers.memory.free_count(), 2);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn warm_multi_chunk_and_mixed_tier_reads_preserve_alignment() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (cache, _policy) = cache(4, 4);
+        let size = 3 * MIB + 500;
+        let data = file_bytes(size);
+        let file = cache.resolve(b"multi", Some("v1"), size).unwrap();
+
+        // Warm all three blocks in RAM and read across block boundaries with unaligned offsets.
+        read_through(&cache, &file, &data, 0..size);
+        for range in [4097..2 * MIB + 13, MIB - 17..3 * MIB + 500, 137..MIB + 1] {
+            assert!(
+                cache
+                    .try_read_resident_block(b"multi", "v1", size, range.clone(), None)
+                    .is_none(),
+                "multi-block reads fall through to PartialRead"
+            );
+            let read =
+                block_on(cache.read(&file, range.clone(), None, &FetchRuns::default())).unwrap();
+            assert!(read.fetches().is_empty());
+            let bytes = read.into_bytes().unwrap();
+            assert_eq!(bytes, data[range.start as usize..range.end as usize]);
+            assert_eq!(
+                bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+                range.start % crate::PAGE_SIZE_U64
+            );
+            assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 0);
+        }
+
+        // Move block 1 to disk and evict block 2 so a single read mixes RAM + disk + remote.
+        let block1_chunk = memory_chunk(&cache, &file, 1);
+        assert!(cache.tiers.pending.enqueue(block1_chunk, key(&file, 1)));
+        cache.wait_for_disk_writes();
+        disk_chunk(&cache, &file, 1);
+        assert!(
+            cache
+                .tiers
+                .evict_from_memory(memory_chunk(&cache, &file, 2))
+        );
+        assert!(location(&cache, &file, 2).is_none());
+
+        let range = 100..2 * MIB + 50;
+        let mut read =
+            block_on(cache.read(&file, range.clone(), None, &FetchRuns::default())).unwrap();
+        assert_eq!(read.fetches(), [2 * MIB..3 * MIB]);
+        block_on(cache.take_fetched(
+            &mut read,
+            2 * MIB..3 * MIB,
+            &data[2 * MIB as usize..3 * MIB as usize],
+        ))
+        .unwrap();
+        let bytes = read.into_bytes().unwrap();
+        assert_eq!(bytes, data[range.start as usize..range.end as usize]);
+        assert_eq!(
+            bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+            range.start % crate::PAGE_SIZE_U64
+        );
+        drop(bytes);
         cache.check_at_rest().unwrap();
     });
 }

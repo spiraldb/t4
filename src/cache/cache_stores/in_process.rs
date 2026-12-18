@@ -120,6 +120,18 @@ impl InProcessCacheStore {
 }
 
 impl CacheStore for InProcessCacheStore {
+    fn try_read_resident_block(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> Option<Bytes> {
+        self.cache
+            .try_read_resident_block(path, e_tag, size, range, intent)
+    }
+
     fn start_read<'s>(
         &'s self,
         path: &'s [u8],
@@ -133,8 +145,7 @@ impl CacheStore for InProcessCacheStore {
             let Ok(file) = self.cache.resolve(path, Some(e_tag), size) else {
                 return Ok(None);
             };
-            let round =
-                InProcessRound::start(&self.cache, reads, file, range, intent, ReadOutput::new)?;
+            let round = InProcessRound::start(&self.cache, reads, file, range, intent);
             let round: Box<dyn ReadRound<'s> + 's> = Box::new(round);
             Ok(Some(round))
         })
@@ -163,6 +174,25 @@ pub(in crate::cache::cache_stores) struct InProcessRound<'s> {
 
 impl<'s> InProcessRound<'s> {
     pub(in crate::cache::cache_stores) fn start(
+        cache: &'s ObjectCache,
+        reads: &'s dyn ReadPolicy,
+        file: CacheableFile<'s>,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> Self {
+        let (read, work) = cache.start_read(&file, range.clone(), intent, reads);
+        Self {
+            cache,
+            reads,
+            file,
+            range,
+            intent,
+            read,
+            work,
+        }
+    }
+
+    pub(in crate::cache::cache_stores) fn start_into(
         cache: &'s ObjectCache,
         reads: &'s dyn ReadPolicy,
         file: CacheableFile<'s>,
