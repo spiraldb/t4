@@ -1,6 +1,8 @@
 use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,6 +15,7 @@ use super::{
 use crate::cache::policy::{
     ClockPolicy, PlacementPolicy, ReadIntent, ReadPlan, ReadPolicy, TierSizes,
 };
+#[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::{
     CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead, TierWork,
@@ -68,10 +71,12 @@ impl TierSettings {
         }
     }
 
+    #[cfg(unix)]
     pub(super) fn file_system(&self) -> &FileSystem {
         &self.file_system
     }
 
+    #[cfg(unix)]
     pub(super) fn first_file(&self) -> &Path {
         self.disk_files[0].path()
     }
@@ -120,6 +125,7 @@ impl InProcessCacheStore {
         })
     }
 
+    #[cfg(unix)]
     pub(super) fn cache(&self) -> &Arc<ObjectCache> {
         &self.cache
     }
@@ -171,7 +177,7 @@ impl CacheStore for InProcessCacheStore {
         Box::pin(std::future::ready(self.cache.known_size(path)))
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(all(unix, test), feature = "__fuzz"))]
     fn owned(&self) -> Option<&ObjectCache> {
         Some(&self.cache)
     }
@@ -208,6 +214,7 @@ impl<'s> InProcessRound<'s> {
         }
     }
 
+    #[cfg(unix)]
     pub(in crate::cache::cache_stores) fn start_into(
         cache: &'s ObjectCache,
         reads: &'s dyn ReadPolicy,

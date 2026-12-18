@@ -143,7 +143,7 @@ impl PendingDisk {
         blocks
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(all(unix, test), feature = "__fuzz"))]
     pub(in crate::cache) fn wait_for_idle(&self) {
         let mut queue = self.queue.lock().unwrap();
         while queue.active

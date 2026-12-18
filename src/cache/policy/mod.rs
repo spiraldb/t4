@@ -142,6 +142,7 @@ pub enum DiskHit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit {
     Memory,
+    /// Without a disk tier, serve the read without caching the block.
     Disk,
     /// Fetch whole blocks (sharing one in-flight fetch across concurrent reads), caching none.
     Discard,
@@ -173,6 +174,7 @@ impl MemoryVictim {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VictimAction {
+    /// Without a disk tier, drop the victim.
     ToDisk,
     Drop,
 }

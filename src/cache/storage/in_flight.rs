@@ -16,7 +16,7 @@ pub(in crate::cache) struct InFlight {
 }
 
 impl InFlight {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::cache) fn waiting_reads(&self) -> usize {
         self.fetches()
             .values()

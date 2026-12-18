@@ -34,6 +34,7 @@ impl Clock {
             self.0.lock().unwrap().now
         }
     }
+    #[cfg(unix)]
     pub(crate) fn wait(&self, duration: Duration) {
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         std::thread::sleep(duration);

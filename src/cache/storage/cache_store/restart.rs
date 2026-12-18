@@ -23,7 +23,7 @@ impl Tiers {
 }
 
 impl ObjectCache {
-    #[cfg(all(test, not(feature = "shuttle")))]
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(in crate::cache) fn replay_log(
         log: &std::path::Path,
         first: &std::path::Path,
