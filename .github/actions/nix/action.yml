@@ -26,19 +26,55 @@ runs:
         # to restore (nix-community/cache-nix-action#170).
         extra-conf: auto-optimise-store = false
 
+    # cache-nix-action merges the restored store's SQLite database with the runner's fresh one.
+    # Keying by the live DB schema ensures a Nix schema upgrade misses cleanly instead of failing
+    # SQLite merging, while keeping cache hits across Nix patch updates with the same schema.
+    - name: Fingerprint the Nix store schema
+      id: nix-schema
+      shell: bash
+      run: |
+        set -euo pipefail
+        db=/nix/var/nix/db/db.sqlite
+        if ! sudo test -f "$db"; then
+          echo "::error::Nix store database not found at $db" >&2
+          exit 1
+        fi
+        schema_version=""
+        if sudo test -f /nix/var/nix/db/schema; then
+          schema_version=$(sudo cat /nix/var/nix/db/schema)
+        fi
+        user_version=$(sudo sqlite3 -batch -noheader -cmd '.timeout 5000' -cmd '.mode list' \
+          "$db" "PRAGMA user_version;")
+        ddl=$(sudo sqlite3 -batch -noheader -cmd '.timeout 5000' -cmd '.mode list' \
+          "$db" \
+          "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type, name;")
+        if [ -z "$ddl" ]; then
+          echo "::error::Empty Nix store database schema at $db" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          hash=$(printf '%s\n%s\n%s\n' "$schema_version" "$user_version" "$ddl" | sha256sum | cut -c1-16)
+        else
+          hash=$(printf '%s\n%s\n%s\n' "$schema_version" "$user_version" "$ddl" | shasum -a 256 | cut -c1-16)
+        fi
+        echo "$(nix --version), store schema=${schema_version:-none} user_version=${user_version} hash=${hash}"
+        echo "hash=${hash}" >> "$GITHUB_OUTPUT"
+
     # One cache entry per store. magic-nix-cache saved one per store path, about 850 a job, and
     # GitHub rate-limited it on every run.
     - name: Restore the Nix store
       id: store
       uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
       with:
-        # The files a dependency build is made from.
-        primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'Cargo.lock', '**/Cargo.toml') }}
-        # Without a store for this key, take the newest: only what changed is then rebuilt.
-        restore-prefixes-first-match: ${{ inputs.save != 'true' && format('nix-{0}-{1}-', runner.os, runner.arch) || '' }}
+        # The store DB schema and the files a dependency build is made from.
+        primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ steps.nix-schema.outputs.hash }}-${{ hashFiles('flake.lock', 'flake.nix', 'Cargo.lock', '**/Cargo.toml') }}
+        # Without a store for this key, take the newest with the same DB schema: only what
+        # changed is then rebuilt, and a Nix schema upgrade never merges an older DB.
+        restore-prefixes-first-match: ${{ inputs.save != 'true' && format('nix-{0}-{1}-{2}-', runner.os, runner.arch, steps.nix-schema.outputs.hash) || '' }}
         lookup-only: ${{ inputs.save }}
         save: ${{ inputs.save }}
-        # A new store replaces the older ones: GitHub keeps 10 GB of caches for a repository.
+        # A new store replaces the older ones (including older schemas): GitHub keeps 10 GB of
+        # caches for a repository.
         purge: ${{ inputs.save }}
         purge-prefixes: nix-${{ runner.os }}-${{ runner.arch }}-
         purge-created: 0
