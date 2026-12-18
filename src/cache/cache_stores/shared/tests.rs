@@ -690,6 +690,29 @@ impl RawClient {
             }
         }
     }
+
+    fn start_remote_read(
+        &mut self,
+        read: u64,
+        finish: u64,
+        meta: &ObjectMeta,
+        range: Range<u64>,
+        span: Option<SpanName>,
+    ) {
+        let start = match span {
+            Some(span) => start_read_into(read, meta, range, span),
+            None => start_read(read, meta, range),
+        };
+        self.send(&start);
+        self.send(&ClientFrame::Finish { call: finish, read });
+        assert!(matches!(self.answer(), OwnerFrame::Started { .. }));
+        self.send(&ClientFrame::TakeGets {
+            call: read * 100 + 1,
+            read,
+            plan: ReadPlan::new(vec![PlannedGet::once(0..1)]),
+        });
+        assert!(matches!(self.answer(), OwnerFrame::Next { .. }));
+    }
 }
 
 fn put_file(inner: &InMemory, path: &Path, size: u64) -> (Bytes, ObjectMeta) {
@@ -1211,6 +1234,45 @@ fn a_second_finish_in_a_round_closes_the_connection() {
         client.send(&ClientFrame::Finish { call: 1, read: 1 });
         client.send(&ClientFrame::Finish { call: 2, read: 1 });
         assert!(client.closed());
+    });
+}
+
+#[test]
+fn a_failed_or_abandoned_fetch_fails_the_read() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (data, meta) = put_file(&inner, &Path::from("a"), MIB);
+        let _owner = shared(&inner, &dir).build().unwrap();
+
+        let mut client = RawClient::admitted(&dir);
+        client.start_remote_read(1, 10, &meta, 0..MIB, None);
+        client.send(&ClientFrame::Abandon { read: 1, fetch: 0 });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 10 });
+        assert!(client.quiet());
+
+        client.start_remote_read(2, 20, &meta, 0..MIB, None);
+        client.send(&ClientFrame::Land {
+            read: 2,
+            fetch: 0,
+            bytes: data.slice(..16),
+        });
+        client.send(&ClientFrame::Commit {
+            call: 21,
+            read: 2,
+            fetch: 0,
+        });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 21 });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 20 });
+        assert!(client.quiet());
+
+        let (mut client, region) = RawClient::admitted_with_region(&dir);
+        let span = region.span(ReadOutput::padded_len(&(0..MIB))).unwrap();
+        client.start_remote_read(3, 30, &meta, 0..MIB, Some(span.name()));
+        client.send(&ClientFrame::Abandon { read: 3, fetch: 0 });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 30 });
+        assert!(client.quiet());
+        drop(span);
     });
 }
 

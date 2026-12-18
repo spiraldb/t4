@@ -33,10 +33,15 @@ impl ObjectCache {
     ) -> Result<impl Future<Output = Result<()>> + use<>> {
         let pages = block.window().pages();
         let start = block.object_range().start;
-        let into = read
+        let (into, fill) = read
             .output
             .lend_to_disk_read(start + u64::from(pages.start)..start + u64::from(pages.end))?;
-        self.tiers.disk.read_into(on_disk, pages.start, into)
+        let reading = self.tiers.disk.read_into(on_disk, pages.start, into)?;
+        Ok(async move {
+            reading.await?;
+            fill.finish();
+            Ok(())
+        })
     }
 }
 

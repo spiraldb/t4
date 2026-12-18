@@ -6,7 +6,7 @@ use bytes::Bytes;
 
 use crate::PAGE_SIZE_U32;
 use crate::cache::policy::{Admit, Tier};
-use crate::cache::read_output::ReadOutput;
+use crate::cache::read_output::{OutputFill, ReadOutput};
 use crate::cache::storage::in_flight::FetchClaim;
 use crate::cache::storage::index::{FileVersion, Location};
 use crate::cache::storage::memory::LentMemoryChunk;
@@ -217,7 +217,9 @@ impl FetchedBlocks<'_> {
         let key = self.key(index);
         let block = &mut self.blocks[index];
         // Released before caching: the read may take its bytes already.
-        drop(block.output.take());
+        if let Some(output) = block.output.take() {
+            output.finish();
+        }
         let claim = block.claim.take();
         match std::mem::replace(&mut block.landing, Landing::Nowhere) {
             Landing::Passing(bytes) => {
@@ -263,11 +265,16 @@ impl FetchedBlocks<'_> {
 }
 
 pub(super) struct FetchedOutput {
-    pub(super) pages: AlignedBuf,
-    pub(super) start: u64,
+    pages: AlignedBuf,
+    fill: OutputFill,
+    start: u64,
 }
 
 impl FetchedOutput {
+    pub(super) fn new(pages: AlignedBuf, fill: OutputFill, start: u64) -> Self {
+        Self { pages, fill, start }
+    }
+
     fn copy_in(&mut self, at: u64, bytes: &[u8]) {
         let end = self.start + self.pages.len() as u64;
         let overlap = at.max(self.start)..(at + bytes.len() as u64).min(end);
@@ -280,6 +287,10 @@ impl FetchedOutput {
             PartialRead::offset(overlap.start - self.start),
             &bytes[from..from + len],
         );
+    }
+
+    fn finish(self) {
+        self.fill.finish();
     }
 }
 
