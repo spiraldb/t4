@@ -10,15 +10,16 @@ use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// passed it, so one read of a cold block pushes nothing out of memory.
 pub struct ClockPolicy {
     memory: Clock,
-    disk: Clock,
+    disk: Option<Clock>,
     bypass_below: u64,
 }
 
 impl ClockPolicy {
-    pub fn new(memory_chunks: NonZeroU32, disk_chunks: NonZeroU32) -> Self {
+    /// With no disk tier, eviction drops memory blocks.
+    pub fn new(memory_chunks: NonZeroU32, disk_chunks: impl Into<Option<NonZeroU32>>) -> Self {
         Self {
             memory: Clock::new(memory_chunks),
-            disk: Clock::new(disk_chunks),
+            disk: disk_chunks.into().map(Clock::new),
             bypass_below: 0,
         }
     }
@@ -27,7 +28,7 @@ impl ClockPolicy {
     /// bypass the block cache with an exact-range GET instead of widening to 1 MiB.
     ///
     /// Defaults to `0` (disabled: every cold miss returns [`Admit::Memory`], fetching whole 1 MiB
-    /// blocks and spilling to disk when memory is full).
+    /// blocks and spilling to disk if available).
     #[must_use]
     pub fn with_bypass_below(mut self, bytes: u64) -> Self {
         self.bypass_below = bytes;
@@ -37,7 +38,10 @@ impl ClockPolicy {
     fn clock(&self, tier: Tier) -> &Clock {
         match tier {
             Tier::Memory => &self.memory,
-            Tier::Disk => &self.disk,
+            Tier::Disk => self
+                .disk
+                .as_ref()
+                .expect("a disk chunk belongs to a disk tier"),
         }
     }
 }
@@ -48,7 +52,7 @@ impl PlacementPolicy for ClockPolicy {
     }
 
     fn on_disk_hit(&self, chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
-        if self.disk.mark_referenced(chunk) {
+        if self.clock(Tier::Disk).mark_referenced(chunk) {
             DiskHit::Promote
         } else {
             DiskHit::Stay
@@ -71,19 +75,26 @@ impl PlacementPolicy for ClockPolicy {
     }
 
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+        let action = if self.disk.is_some() {
+            VictimAction::ToDisk
+        } else {
+            VictimAction::Drop
+        };
         self.memory
             .pick(count)
             .into_iter()
-            .map(|chunk| MemoryVictim::new(chunk, VictimAction::ToDisk))
+            .map(|chunk| MemoryVictim::new(chunk, action))
             .collect()
     }
 
     fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
-        self.disk.pick(count)
+        self.disk
+            .as_ref()
+            .map_or_else(Vec::new, |disk| disk.pick(count))
     }
 
     fn spill_to_disk_when_memory_full(&self) -> bool {
-        true
+        self.disk.is_some()
     }
 }
 

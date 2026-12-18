@@ -76,7 +76,7 @@ impl TierSettings {
         self.disk_files[0].path()
     }
 
-    fn placement(&mut self, disk_chunks: NonZeroU32) -> Result<Arc<dyn PlacementPolicy>> {
+    fn placement(&mut self, disk_chunks: Option<NonZeroU32>) -> Result<Arc<dyn PlacementPolicy>> {
         let sizes = TierSizes::new(self.memory_chunks, disk_chunks);
         match std::mem::replace(&mut self.placement, PlacementSource::Spent) {
             PlacementSource::Clock => {
@@ -97,15 +97,21 @@ pub(in crate::cache) struct InProcessCacheStore {
 
 impl InProcessCacheStore {
     pub(in crate::cache) fn open(tiers: &mut TierSettings) -> Result<Self> {
-        let disk = CacheFiles::open(
-            &tiers.file_system,
-            &tiers.disk_files,
-            tiers.log_file.as_deref(),
-            tiers.queue_depth,
-            tiers.direct_io,
-        )?;
-        let disk_chunks = NonZeroU32::new(disk.chunks().chunk_count())
-            .expect("a disk file holds a chunk at least");
+        let disk = if tiers.disk_files.is_empty() {
+            None
+        } else {
+            Some(CacheFiles::open(
+                &tiers.file_system,
+                &tiers.disk_files,
+                tiers.log_file.as_deref(),
+                tiers.queue_depth,
+                tiers.direct_io,
+            )?)
+        };
+        let disk_chunks = disk.as_ref().map(|files| {
+            NonZeroU32::new(files.chunks().chunk_count())
+                .expect("a disk file holds at least one chunk")
+        });
         let placement = tiers.placement(disk_chunks)?;
         let cache =
             ObjectCache::new(tiers.memory_chunks, disk, placement)?.with_clock(tiers.clock.clone());

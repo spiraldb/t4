@@ -39,7 +39,7 @@ impl ObjectCache {
             &self.clock,
         );
         let filled = report
-            .awaiting(tiers.disk.read_chunk_start(&on_disk, buffer))
+            .awaiting(tiers.disk().files.read_chunk_start(&on_disk, buffer))
             .await?;
         let block = on_disk.block();
         let in_memory = lent.publish(filled, block);
@@ -47,7 +47,7 @@ impl ObjectCache {
             Location::Disk(on_disk.chunk()),
             Location::Memory(in_memory.chunk()),
         );
-        let mut changes = tiers.disk.log().map(|log| log.changes());
+        let mut changes = tiers.disk().files.log().map(|log| log.changes());
         if tiers.blocks.replace_if(block, from, to) {
             if let Some(log) = &mut changes {
                 log.free(on_disk.chunk());
@@ -87,14 +87,15 @@ impl Tiers {
 
     /// Evicts nothing if the tier takes no block: a freed chunk keeps its room in the file.
     pub(super) fn allocate_disk(&self) -> Option<DiskChunkWriter<'_>> {
-        if !self.disk.takes_a_block() {
+        let files = &self.disk.as_ref()?.files;
+        if !files.takes_a_block() {
             return None;
         }
         for _ in 0..Self::EVICTION_ROUNDS {
-            if let Some(writer) = self.disk.chunks().allocate() {
+            if let Some(writer) = files.chunks().allocate() {
                 return Some(writer);
             }
-            let batch = Self::eviction_batch(self.disk.chunks().chunk_count());
+            let batch = Self::eviction_batch(files.chunks().chunk_count());
             let victims = self.placement.pick_disk_victims(batch);
             if victims.is_empty() {
                 return None;
@@ -103,7 +104,7 @@ impl Tiers {
                 self.evict_from_disk(chunk);
             }
         }
-        self.disk.chunks().allocate()
+        files.chunks().allocate()
     }
 
     /// At most a sixteenth of the tier, so a small one isn't emptied for one block.
@@ -113,13 +114,13 @@ impl Tiers {
 
     async fn evict_memory_victims(&self, victims: &[MemoryVictim]) -> Result<()> {
         for victim in victims {
-            match victim.action() {
-                VictimAction::Drop => {
+            match (victim.action(), &self.disk) {
+                (VictimAction::Drop, _) | (_, None) => {
                     self.evict_from_memory(victim.chunk());
                 }
-                VictimAction::ToDisk => {
+                (VictimAction::ToDisk, Some(disk)) => {
                     if let Some(held) = self.memory.pin_for_eviction(victim.chunk())
-                        && !self.pending.enqueue(held.chunk(), held.block())
+                        && !disk.pending.enqueue(held.chunk(), held.block())
                     {
                         self.placement
                             .on_admit(Tier::Memory, held.chunk(), held.block());
@@ -135,6 +136,7 @@ impl Tiers {
         &self,
         batch: Vec<PendingWrite>,
     ) -> Vec<(ChunkId, BlockKey)> {
+        let files = &self.disk().files;
         let mut moves = Vec::new();
         let mut writes = Vec::new();
         let mut kept = Vec::new();
@@ -154,7 +156,7 @@ impl Tiers {
                 self.leave_unmoved(moving, &mut kept);
                 continue;
             };
-            let hold = writer.hold_for_write(self.disk.chunks());
+            let hold = writer.hold_for_write(files.chunks());
             let buf = match &moving {
                 DiskMove::Victim(victim) => victim.lend_for_write(&self.memory, hold),
                 DiskMove::Landed(landed) => landed.write_buffer(hold),
@@ -165,20 +167,17 @@ impl Tiers {
             });
             moves.push((moving, writer));
         }
-        let frees_logged = self
-            .disk
-            .log()
-            .is_none_or(|log| log.changes().flush().is_ok());
+        let frees_logged = files.log().is_none_or(|log| log.changes().flush().is_ok());
         if !frees_logged {
-            self.disk.chunks().close();
+            files.chunks().close();
         }
-        if !frees_logged || writes.is_empty() || self.disk.write_batch(writes).await.is_err() {
+        if !frees_logged || writes.is_empty() || files.write_batch(writes).await.is_err() {
             for (moving, _) in moves {
                 self.leave_unmoved(moving, &mut kept);
             }
             return kept;
         }
-        let mut changes = self.disk.log().map(|log| log.changes());
+        let mut changes = files.log().map(|log| log.changes());
         for (moving, writer) in moves {
             let block = moving.block();
             let on_disk = writer.publish(block);
@@ -223,10 +222,11 @@ impl Tiers {
     }
 
     pub(super) fn evict_from_disk(&self, chunk: ChunkId) -> bool {
-        let Some(victim) = self.disk.chunks().pin_for_eviction(chunk) else {
+        let files = &self.disk().files;
+        let Some(victim) = files.chunks().pin_for_eviction(chunk) else {
             return false;
         };
-        let mut changes = self.disk.log().map(|log| log.changes());
+        let mut changes = files.log().map(|log| log.changes());
         let closed = victim.unpublish();
         if closed && let Some(log) = &mut changes {
             log.free(chunk);

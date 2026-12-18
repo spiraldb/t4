@@ -213,7 +213,8 @@ impl ObjectCache {
                 }
                 Some(Location::Disk(chunk)) => self
                     .tiers
-                    .disk
+                    .disk()
+                    .files
                     .chunks()
                     .read(chunk, key)
                     .map(HeldBlock::Disk),
