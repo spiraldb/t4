@@ -8,8 +8,10 @@ use super::in_flight::InFlight;
 use super::index::{BlockTable, FileVersion, PathTable, PlannedBlock, UncacheableObject};
 use super::memory::MemoryPool;
 use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
+#[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
 use crate::io::error::Result;
+#[cfg(unix)]
 use crate::io::file_system::FileIdentity;
 use crate::io::sync::Arc;
 use disk_writer::{DiskWriter, PendingDisk};
@@ -19,7 +21,7 @@ mod at_rest;
 mod disk_writer;
 mod eviction;
 mod fill;
-#[cfg(feature = "__fuzz")]
+#[cfg(all(unix, feature = "__fuzz"))]
 mod fuzzing;
 mod locate;
 mod located_run;
@@ -30,8 +32,9 @@ mod tier_work;
 #[cfg(feature = "__fuzz")]
 pub use at_rest::VersionBytes;
 pub(in crate::cache) use fill::FetchedBlocks;
-#[cfg(feature = "__fuzz")]
+#[cfg(all(unix, feature = "__fuzz"))]
 pub use fuzzing::{FuzzedLogBase, FuzzedVersion};
+#[cfg(unix)]
 pub(in crate::cache) use located_run::LocatedRun;
 pub(in crate::cache) use partial_read::PartialRead;
 pub(in crate::cache) use tier_work::{HeldRun, TierWork};
@@ -40,7 +43,7 @@ pub(in crate::cache) struct ObjectCache {
     clock: crate::io::time::Clock,
     tiers: Arc<Tiers>,
     in_flight: Arc<InFlight>,
-    writer: DiskWriter,
+    writer: Option<DiskWriter>,
 }
 
 /// The index and the two tiers it names: what reads and the disk writer share.
@@ -48,15 +51,21 @@ struct Tiers {
     paths: PathTable,
     blocks: BlockTable,
     memory: Arc<MemoryPool>,
-    disk: CacheFiles,
+    disk: Option<DiskTier>,
     placement: Arc<dyn PlacementPolicy>,
+}
+
+struct DiskTier {
+    files: CacheFiles,
     pending: PendingDisk,
 }
 
 impl ObjectCache {
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(all(unix, test), feature = "__fuzz"))]
     pub(in crate::cache) fn wait_for_disk_writes(&self) {
-        self.tiers.pending.wait_for_idle();
+        if let Some(disk) = &self.tiers.disk {
+            disk.pending.wait_for_idle();
+        }
     }
 
     pub(in crate::cache) fn with_clock(mut self, clock: crate::io::time::Clock) -> Self {
@@ -64,27 +73,33 @@ impl ObjectCache {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::cache) fn waiting_reads(&self) -> usize {
         self.in_flight.waiting_reads()
     }
 
     pub(in crate::cache) fn new(
         memory_chunks: NonZeroU32,
-        mut disk: CacheFiles,
+        disk: impl Into<Option<CacheFiles>>,
         placement: Arc<dyn PlacementPolicy>,
     ) -> Result<Self> {
-        let kept = disk.take_kept();
-        let queue_depth = disk.queue_depth();
+        let mut disk = disk.into();
+        let kept = disk.as_mut().and_then(CacheFiles::take_kept);
         let tiers = Arc::new(Tiers {
             paths: PathTable::new(),
             blocks: BlockTable::new(),
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
-            disk,
+            disk: disk.map(|files| DiskTier {
+                pending: PendingDisk::new(memory_chunks.get(), files.queue_depth()),
+                files,
+            }),
             placement,
-            pending: PendingDisk::new(memory_chunks.get(), queue_depth),
         });
-        let writer = DiskWriter::start(Arc::clone(&tiers))?;
+        let writer = if tiers.disk.is_some() {
+            Some(DiskWriter::start(Arc::clone(&tiers))?)
+        } else {
+            None
+        };
         if let Some(kept) = kept {
             tiers.restore(&kept);
         }
@@ -97,8 +112,9 @@ impl ObjectCache {
     }
 
     /// Names its owner's address (`doc/11-shared-mode.md`, decision 6).
+    #[cfg(unix)]
     pub(in crate::cache) fn first_file(&self) -> Option<FileIdentity> {
-        self.tiers.disk.first_file()
+        self.tiers.disk.as_ref()?.files.first_file()
     }
 
     pub(in crate::cache) fn resolve<'p>(
@@ -124,6 +140,7 @@ impl ObjectCache {
         (read, work)
     }
 
+    #[cfg(unix)]
     pub(in crate::cache) fn start_read_into<'c>(
         &'c self,
         file: &CacheableFile<'c>,
@@ -218,6 +235,13 @@ impl ObjectCache {
 }
 
 impl Tiers {
+    /// Only disk locations, restored entries, and the disk writer can take this path.
+    fn disk(&self) -> &DiskTier {
+        self.disk
+            .as_ref()
+            .expect("a disk operation has a disk tier")
+    }
+
     /// A new version's path is logged under the log's lock, which every add takes too: no add
     /// can name a version before its path. A lookup that finds its version takes no lock.
     fn resolve(
@@ -230,7 +254,11 @@ impl Tiers {
         if let Some(version) = self.paths.find(path, e_tag, size) {
             return Ok(version);
         }
-        let mut changes = self.disk.log().map(|log| log.changes());
+        let mut changes = self
+            .disk
+            .as_ref()
+            .and_then(|disk| disk.files.log())
+            .map(|log| log.changes());
         let (version, named_here) = self.paths.name(path, e_tag, size);
         if named_here && let Some(log) = &mut changes {
             log.path(path, e_tag, version);
@@ -245,6 +273,7 @@ pub(in crate::cache) struct CacheableFile<'p> {
     version: FileVersion,
 }
 
+#[cfg(unix)]
 impl<'p> CacheableFile<'p> {
     pub(in crate::cache) fn named(path: &'p [u8], version: FileVersion) -> Self {
         Self { path, version }

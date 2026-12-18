@@ -48,11 +48,14 @@ pub trait PlacementPolicy: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TierSizes {
     memory_chunks: NonZeroU32,
-    disk_chunks: NonZeroU32,
+    disk_chunks: Option<NonZeroU32>,
 }
 
 impl TierSizes {
-    pub(in crate::cache) fn new(memory_chunks: NonZeroU32, disk_chunks: NonZeroU32) -> Self {
+    pub(in crate::cache) fn new(
+        memory_chunks: NonZeroU32,
+        disk_chunks: Option<NonZeroU32>,
+    ) -> Self {
         Self {
             memory_chunks,
             disk_chunks,
@@ -63,7 +66,8 @@ impl TierSizes {
         self.memory_chunks
     }
 
-    pub fn disk_chunks(&self) -> NonZeroU32 {
+    /// The number of disk chunks, or `None` for a memory-only cache.
+    pub fn disk_chunks(&self) -> Option<NonZeroU32> {
         self.disk_chunks
     }
 }
@@ -138,6 +142,7 @@ pub enum DiskHit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit {
     Memory,
+    /// If the cache has no disk tier, use [`Admit::Discard`].
     Disk,
     /// Fetch whole blocks (sharing one in-flight fetch across concurrent reads), caching none.
     Discard,
@@ -169,6 +174,7 @@ impl MemoryVictim {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VictimAction {
+    /// Without a disk tier, drop the victim.
     ToDisk,
     Drop,
 }

@@ -8,14 +8,14 @@ mod seeded_bytes;
 mod storage;
 mod t4_caching;
 
-#[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated))]
 pub use cache_stores::{
     FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep,
 };
 pub use t4_caching::{FileHandle, T4Caching, T4CachingBuilder};
-#[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated))]
 pub use t4_caching::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
-#[cfg(feature = "__fuzz")]
+#[cfg(all(unix, feature = "__fuzz"))]
 pub use {
     cache_stores::FuzzedFrame,
     storage::{FuzzedLogBase, FuzzedVersion},

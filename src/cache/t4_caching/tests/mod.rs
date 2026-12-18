@@ -456,7 +456,7 @@ fn bounded(range: Range<u64>) -> Asked {
 
 #[cfg(feature = "shuttle")]
 #[test]
-fn a_builder_needs_a_memory_capacity_and_a_disk_file() {
+fn a_builder_needs_memory_and_valid_tier_settings() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
@@ -468,7 +468,10 @@ fn a_builder_needs_a_memory_capacity_and_a_disk_file() {
         let path = dir.path().join("cache");
         let incomplete = [
             store().with_disk_file(&path, MIB),
-            store().with_memory_capacity(MIB),
+            store()
+                .with_memory_capacity(MIB)
+                .with_multiprocess_sharing(),
+            store().with_memory_capacity(MIB).with_log_file(&path),
             dir.builder(&inner).with_queue_depth(0),
             dir.builder(&inner)
                 .with_network_rate(0, Duration::from_secs(1)),
@@ -623,7 +626,7 @@ fn the_disk_tier_stripes_over_its_files() {
             .build()
             .unwrap();
         let tiers = sizes.lock().unwrap().expect("build made the policy");
-        assert_eq!(tiers.disk_chunks().get(), 6);
+        assert_eq!(tiers.disk_chunks().unwrap().get(), 6);
         for file in [&small, &large] {
             let opened = dir.file_system.open_existing(file, false).unwrap();
             // Its owner's page, then its chunks.
@@ -662,7 +665,10 @@ fn a_custom_policy_is_built_for_the_tiers() {
             .unwrap();
         let tiers = sizes.lock().unwrap().expect("build made the policy");
         assert_eq!(
-            (tiers.memory_chunks().get(), tiers.disk_chunks().get()),
+            (
+                tiers.memory_chunks().get(),
+                tiers.disk_chunks().unwrap().get()
+            ),
             (4, 8)
         );
 
@@ -832,9 +838,7 @@ fn overlapping_reads_of_a_block_send_one_get() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn overlapping_reads_of_a_discarded_block_send_one_get() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
-        let (_dir, store, inner, _, data) = planned_by(&reads, Admit::Discard);
+    fn check(store: &T4Caching, inner: &CountingStore, data: &Bytes) {
         let path = Path::from("a");
         block_on(store.head(&path)).unwrap();
         inner.take_asked();
@@ -847,11 +851,21 @@ fn overlapping_reads_of_a_discarded_block_send_one_get() {
         assert_eq!(first.unwrap(), data.slice(0..10));
         assert_eq!(second.unwrap(), data.slice(5..MIB as usize));
         assert_eq!(inner.take_asked(), [bounded(0..MIB)]);
-        assert_eq!(
-            get_range(&store, &path, 0..MIB),
-            data.slice(0..MIB as usize)
-        );
+        let next = block_on(store.get_range(&path, 0..MIB)).unwrap();
+        assert_eq!(next, data.slice(0..MIB as usize));
         assert_eq!(inner.take_asked(), [bounded(0..MIB)], "nothing cached");
+    }
+
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
+        let (_dir, store, inner, _, data) = planned_by(&reads, Admit::Discard);
+        let memory_only = T4Caching::builder(inner.clone())
+            .with_memory_capacity(MIB)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap();
+        check(&store, &inner, &data);
+        check(&memory_only, &inner, &data);
     });
 }
 

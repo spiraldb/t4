@@ -88,6 +88,10 @@ impl ObjectCache {
         if self.tiers.blocks.get(key).is_some() {
             return Landing::Nowhere;
         }
+        let admit = match admit {
+            Admit::Disk if self.tiers.disk.is_none() => Admit::Discard,
+            other => other,
+        };
         match admit {
             Admit::Memory => {
                 let pages = u32::try_from(len.next_multiple_of(PAGE_SIZE_U32 as usize))
@@ -113,7 +117,12 @@ impl ObjectCache {
     }
 
     fn disk_landing(&self, len: usize) -> Landing<'_> {
-        if !self.tiers.disk.takes_a_block() {
+        if !self
+            .tiers
+            .disk
+            .as_ref()
+            .is_some_and(|disk| disk.files.takes_a_block())
+        {
             return Landing::Nowhere;
         }
         match ReadOutput::new_zeroed_padding(0..len as u64) {
@@ -128,7 +137,7 @@ impl ObjectCache {
         let Some(landed) = LandedBlock::new(key, pages, claim) else {
             return;
         };
-        if let Err(landed) = self.tiers.pending.enqueue_landed(landed).await {
+        if let Err(landed) = self.tiers.disk().pending.enqueue_landed(landed).await {
             self.tiers.leave_uncached(landed);
         }
     }

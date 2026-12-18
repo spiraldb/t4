@@ -63,6 +63,15 @@ jobs:
       - name: Run proof check
         run: nix build -L .#proofs
 
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Test the memory-only cache
+        run: cargo test --locked -p t4 --test memory_only
+
   shuttle:
     # Independent of lint/proof jobs: a failure there must not hide a schedule failure.
     strategy:

@@ -25,6 +25,7 @@ impl DiskFile {
         Self { path, capacity }
     }
 
+    #[cfg(unix)]
     pub(in crate::cache) fn path(&self) -> &Path {
         &self.path
     }
@@ -142,6 +143,7 @@ impl CacheFiles {
         self.io.queue_depth()
     }
 
+    #[cfg(unix)]
     pub(in crate::cache) fn first_file(&self) -> Option<FileIdentity> {
         self.first_file
     }

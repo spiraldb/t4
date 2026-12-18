@@ -1,7 +1,6 @@
-//! `t4`: a cache for object stores, in memory and on a local NVMe drive.
+//! `t4`: a cache for object stores, in memory and optionally on local disk.
 //! Start from [`T4Caching::builder`].
 
-#[cfg(unix)]
 mod cache;
 mod io;
 
@@ -9,7 +8,6 @@ use std::num::NonZeroU32;
 
 use vstd::prelude::*;
 
-#[cfg(unix)]
 pub use cache::{FileHandle, T4Caching, T4CachingBuilder, policy};
 pub use io::error::{Error, Result};
 
