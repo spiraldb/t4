@@ -255,7 +255,7 @@ fn a_client_killed_holding_a_claim_hands_it_to_its_waiter() {
     assert_eq!(owner.fetched_bytes(), MIB, "the owner's own GET");
 }
 
-/// The default read policy races nothing here (no footer, no timer).
+/// The default read policy races nothing here (no timer).
 #[test]
 fn eight_processes_starting_at_once_fetch_each_block_once() {
     let dir = tempfile::tempdir().unwrap();

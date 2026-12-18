@@ -4,8 +4,10 @@ use super::read::{FetchRuns, Io, IoEvent, IoPhase, LocatedRead, ReadPlan, ReadPo
 use crate::io::sync::Mutex;
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 
-/// Races a normal read's GET once more if it runs past a quantile of recent GET times.
-/// Not a read with an intent: its GETs may be huge, and a late racer's bytes are held whole.
+/// Races a normal or [`super::ReadIntent::Latency`] read's GET once more if it runs past a
+/// quantile of recent GET times. Not a bulk ([`super::ReadIntent::Throughput`] or
+/// [`super::ReadIntent::Warm`]) read: its GETs may be huge, and a late racer's bytes are held
+/// whole.
 #[derive(Debug)]
 pub struct RaceStragglers {
     fetches: FetchRuns,
@@ -54,15 +56,15 @@ impl Default for RaceStragglers {
 impl ReadPolicy for RaceStragglers {
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
         let plan = self.fetches.plan(read);
-        match read.intent() {
-            None => ReadPlan::new(
-                plan.gets()
-                    .iter()
-                    .map(|get| get.clone().with_late_race(self.trigger()))
-                    .collect(),
-            ),
-            Some(_) => plan,
+        if read.is_bulk() {
+            return plan;
         }
+        ReadPlan::new(
+            plan.gets()
+                .iter()
+                .map(|get| get.clone().with_late_race(self.trigger()))
+                .collect(),
+        )
     }
 
     fn on_io(&self, event: &IoEvent<'_>) {
@@ -159,6 +161,11 @@ mod tests {
             let trigger = Duration::from_millis(58);
             assert_eq!(policy.trigger(), trigger);
             assert_eq!(late_races(&policy, None), [Some(trigger)]);
+            assert_eq!(
+                late_races(&policy, Some(ReadIntent::Latency)),
+                [Some(trigger)]
+            );
+            assert_eq!(late_races(&policy, Some(ReadIntent::Throughput)), [None]);
             assert_eq!(late_races(&policy, Some(ReadIntent::Warm)), [None]);
         });
     }

@@ -40,7 +40,7 @@
 #              more if its body isn't all in by that quantile of the GET
 #              times it heard lately
 #   FOOTER_RACES  how many requests t4 races for a Parquet or Vortex file's
-#              footer, its last 2 MiB: t4's default (2) unless given; given
+#              footer, its last 2 MiB: t4's default (1, off) unless given; given
 #              several, as "1 2 4", each query's sessions take them in turn,
 #              a first round of one session each warming the process up, to
 #              be left out, then RUNS rounds; each row says its footer_race

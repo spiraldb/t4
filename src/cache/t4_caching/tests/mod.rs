@@ -1855,6 +1855,87 @@ fn an_opened_files_intent_reaches_both_policies() {
     });
 }
 
+#[cfg(feature = "shuttle")]
+#[test]
+fn the_default_read_policy_sends_one_get_for_cold_parquet_and_vortex_tails() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        // Yield once on each GET so any duplicate racer gets polled and counted.
+        inner.answer_gets_late(true);
+        let size = 3 * MIB + MIB / 2;
+        let data = file_bytes(size, 11);
+
+        for name in ["data/tail.parquet", "data/tail.vortex"] {
+            let path = Path::from(name);
+            put(inner.as_ref(), &path, &data);
+            inner.take_asked();
+            let tail = size - 100..size;
+            assert_eq!(
+                get_range(&store, &path, tail.clone()),
+                data.slice(tail.start as usize..tail.end as usize)
+            );
+            assert_eq!(
+                inner.take_asked(),
+                [Asked::Head, bounded(3 * MIB..size)],
+                "cold tail on {name} sends one GET, not a duplicate race"
+            );
+        }
+
+        for name in ["data/whole.parquet", "data/whole.vortex"] {
+            let path = Path::from(name);
+            put(inner.as_ref(), &path, &data);
+            inner.take_asked();
+            assert_eq!(get_range(&store, &path, 0..size), data);
+            assert_eq!(
+                inner.take_asked(),
+                [Asked::Head, bounded(0..size)],
+                "cold run crossing file_size - 2 MiB on {name} stays one GET without splitting"
+            );
+        }
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn racing_footers_races_cold_tails_when_opted_in() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        inner.answer_gets_late(true);
+        let two = std::num::NonZeroU8::new(2).unwrap();
+        let store = dir
+            .builder(&inner)
+            .with_read_policy(FetchRuns::racing_footers(two))
+            .build()
+            .unwrap();
+        let size = 3 * MIB + MIB / 2;
+        let data = file_bytes(size, 13);
+        let tail = size - 100..size;
+
+        for (name, intent, expected_gets) in [
+            ("data/normal.parquet", None, 2),
+            ("data/normal.vortex", None, 2),
+            ("data/latency.vortex", Some(ReadIntent::Latency), 2),
+            ("data/throughput.parquet", Some(ReadIntent::Throughput), 1),
+            ("data/warm.vortex", Some(ReadIntent::Warm), 1),
+        ] {
+            let path = Path::from(name);
+            put(inner.as_ref(), &path, &data);
+            inner.take_asked();
+            let file = block_on(store.open(&path)).unwrap();
+            let bytes = block_on(file.read(tail.clone(), intent)).unwrap();
+            assert_eq!(bytes, data.slice(tail.start as usize..tail.end as usize));
+            let mut expected = vec![Asked::Head];
+            expected.resize(1 + expected_gets, bounded(3 * MIB..size));
+            assert_eq!(
+                inner.take_asked(),
+                expected,
+                "{name} with {intent:?} sends {expected_gets} GET(s)"
+            );
+        }
+    });
+}
+
 #[cfg(not(feature = "shuttle"))]
 mod processes;
 #[cfg(feature = "shuttle")]
