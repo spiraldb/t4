@@ -4807,6 +4807,7 @@ dependencies = [
  "shuttle",
  "tempfile",
  "vstd",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

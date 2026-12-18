@@ -6,6 +6,10 @@ use std::ptr::NonNull;
 use bytes::Bytes;
 #[cfg(unix)]
 use rustix::mm::{MapFlags, ProtFlags};
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+};
 
 use super::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier, OwnedChunkHold};
 use crate::PAGE_SIZE;
@@ -255,12 +259,11 @@ impl AsRef<[u8]> for PinnedMemorySlice {
     }
 }
 
-/// On Unix, an anonymous mapping lets the OS supply zero pages on demand.
-/// Other platforms keep the zeroed allocation alive for the lifetime of the pool.
+/// On Unix and Windows, the OS supplies zeroed pages on first access.
 struct PoolMemory {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     mapping: NonNull<u8>,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     _allocation: Vec<u8>,
     start: NonNull<u8>,
     chunk_count: u32,
@@ -293,7 +296,21 @@ impl PoolMemory {
         .map_err(std::io::Error::from)?;
         #[cfg(unix)]
         let mapping = NonNull::new(mapping.cast::<u8>()).expect("a mapping is never at address 0");
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let mapping = {
+            // SAFETY: Windows selects an unused address range for this private allocation.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    mapping_len,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            NonNull::new(ptr.cast::<u8>())
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?
+        };
+        #[cfg(not(any(unix, windows)))]
         let (mapping, allocation) = {
             let mut bytes = Vec::new();
             bytes
@@ -309,9 +326,9 @@ impl PoolMemory {
         // SAFETY: the mapping is a huge page longer than the chunks, and `skip` is less than one.
         let start = unsafe { mapping.add(skip) };
         let memory = Self {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             mapping,
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             _allocation: allocation,
             start,
             chunk_count: chunk_count.get(),
@@ -343,7 +360,9 @@ impl PoolMemory {
 
     /// A huge page more, to start the chunks at one's boundary.
     fn mapping_len(chunk_count: u32) -> Option<usize> {
-        Self::len_of(chunk_count)?.checked_add(Self::HUGE_PAGE)
+        Self::len_of(chunk_count)?
+            .checked_add(Self::HUGE_PAGE)
+            .filter(|&len| len <= isize::MAX as usize)
     }
 
     fn chunk_start(&self, chunk: ChunkId) -> NonNull<u8> {
@@ -351,7 +370,7 @@ impl PoolMemory {
             chunk.index() < self.chunk_count,
             "{chunk:?} is past the pool"
         );
-        // SAFETY: the chunk lies within the mapping, whose length `map` checked fits a `usize`.
+        // SAFETY: the chunk lies within the mapping, whose length fits in an `isize`.
         unsafe { self.start.add(chunk.index() as usize * BLOCK_SIZE) }
     }
 }
@@ -362,6 +381,14 @@ impl Drop for PoolMemory {
         let len = Self::mapping_len(self.chunk_count).expect("`map` checked the length");
         // SAFETY: the mapping is this struct's, and every writer and reader borrows the pool.
         let _ = unsafe { rustix::mm::munmap(self.mapping.as_ptr().cast(), len) };
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PoolMemory {
+    fn drop(&mut self) {
+        // SAFETY: all pool borrows have ended. MEM_RELEASE requires the original base and size zero.
+        let _ = unsafe { VirtualFree(self.mapping.as_ptr().cast(), 0, MEM_RELEASE) };
     }
 }
 
