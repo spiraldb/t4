@@ -990,3 +990,57 @@ fn memory_fallback_to_disk_serves_reads_while_queued_and_caches_once() {
         cache.check_at_rest().unwrap();
     });
 }
+
+#[test]
+fn try_read_memory_racing_eviction_and_reuse_returns_exact_bytes_or_none() {
+    explore(|| {
+        let (cache, _policy) = cache(1, 1);
+        let (a, b) = (resolve(&cache, b"a"), resolve(&cache, b"b"));
+        read(&cache, &a, true);
+        join_all([
+            spawn(&cache, move |cache| read(cache, &b, true)),
+            spawn(&cache, move |cache| {
+                if let Some(bytes) = cache.try_read_memory(b"a", "v1", FILE_SIZE, 5..40) {
+                    assert_eq!(bytes, &contents(b"a")[5..40]);
+                    assert_eq!(bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64, 5);
+                }
+            }),
+        ]);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn concurrent_bypass_and_caching_reads_agree_with_file_bytes() {
+    explore(|| {
+        let (cache, policy) = cache(2, 1);
+        let a = resolve(&cache, b"a");
+        let b = resolve(&cache, b"b");
+        let policy_for_toggle = Arc::clone(&policy);
+        join_all([
+            spawn(&cache, move |cache| {
+                policy_for_toggle.set_admit(Admit::Bypass);
+                let mut read =
+                    block_on(cache.read(&a, 8..40, None, &FetchRuns::default())).unwrap();
+                for fetch in read.fetches() {
+                    let expected = &contents(b"a")[fetch.start as usize..fetch.end as usize];
+                    block_on(cache.take_fetched(&mut read, fetch, expected)).unwrap();
+                }
+                assert_eq!(read.into_bytes().unwrap(), &contents(b"a")[8..40]);
+            }),
+            spawn(&cache, move |cache| {
+                policy.set_admit(Admit::Memory);
+                let mut read =
+                    block_on(cache.read(&a, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+                for fetch in read.fetches() {
+                    let expected = &contents(b"a")[fetch.start as usize..fetch.end as usize];
+                    block_on(cache.take_fetched(&mut read, fetch, expected)).unwrap();
+                }
+                assert_eq!(read.into_bytes().unwrap(), contents(b"a"));
+            }),
+            spawn(&cache, move |cache| read(cache, &b, true)),
+        ]);
+        cache.tiers.pending.wait_for_idle();
+        cache.check_at_rest().unwrap();
+    });
+}

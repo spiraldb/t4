@@ -139,7 +139,12 @@ pub enum DiskHit {
 pub enum Admit {
     Memory,
     Disk,
+    /// Fetch whole blocks (sharing one in-flight fetch across concurrent reads), caching none.
     Discard,
+    /// For asked blocks, fetch only the requested bytes without widening to whole blocks or
+    /// claiming in-flight block slots, caching nothing. For blocks a [`ReadPolicy`] widened into
+    /// another GET, drop their bytes without claiming an in-flight slot or caching them.
+    Bypass,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

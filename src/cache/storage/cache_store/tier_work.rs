@@ -94,10 +94,28 @@ impl<'c> TierWork<'c> {
         let mut sources = vec![BlockSource::Memory; span];
         let mut remote: Vec<_> = std::iter::repeat_with(|| None).take(span).collect();
         let cache = self.cache;
+        let mut bypass: Option<BypassRun> = None;
         for block in &blocks {
             let context = self.context(block.key(), true);
             let at = (block.key().index() - first) as usize;
-            (sources[at], remote[at]) = match cache.locate(block, &context) {
+            let located = cache.locate(block, &context);
+            if matches!(located, Located::Bypass) {
+                read.note_bypassed(block.key().index());
+                match &mut bypass {
+                    Some(run) => {
+                        if !run.extend(block) {
+                            let finished = std::mem::replace(run, BypassRun::of(block));
+                            read.fetches.push(finished.into_fetch());
+                        }
+                    }
+                    None => bypass = Some(BypassRun::of(block)),
+                }
+                continue;
+            }
+            if let Some(finished) = bypass.take() {
+                read.fetches.push(finished.into_fetch());
+            }
+            (sources[at], remote[at]) = match located {
                 Located::Memory(reader) => {
                     self.take_memory_hit(read, block, reader)?;
                     (BlockSource::Memory, None)
@@ -120,7 +138,11 @@ impl<'c> TierWork<'c> {
                     BlockSource::Remote,
                     Some(RemoteBlock::Fetched { admit, claim }),
                 ),
+                Located::Bypass => unreachable!("bypass handled above"),
             };
+        }
+        if let Some(finished) = bypass.take() {
+            read.fetches.push(finished.into_fetch());
         }
         if remote.iter().all(Option::is_none) {
             return Ok(None);
@@ -153,7 +175,12 @@ impl<'c> TierWork<'c> {
         let first = run.first;
         let located = run.located(&self.file, self.intent);
         let default;
-        let gets = if located.accepts(gets) {
+        let gets = if located.accepts(gets)
+            && !gets
+                .gets()
+                .iter()
+                .any(|get| read.overlaps_bypass(get.blocks()))
+        {
             gets
         } else {
             default = FetchRuns::default().plan(&located);
@@ -314,6 +341,41 @@ impl<'c> TierWork<'c> {
         .await
         .into_iter()
         .collect()
+    }
+}
+
+/// Contiguous bypassed blocks of one read, coalesced into a single exact-range GET.
+struct BypassRun {
+    first: u32,
+    bytes: Range<u64>,
+    block_count: usize,
+}
+
+impl BypassRun {
+    fn of(block: &PlannedBlock) -> Self {
+        let wanted = block.window().bytes();
+        let start = block.object_range().start;
+        Self {
+            first: block.key().index(),
+            bytes: start + u64::from(wanted.start)..start + u64::from(wanted.end),
+            block_count: 1,
+        }
+    }
+
+    fn extend(&mut self, block: &PlannedBlock) -> bool {
+        let wanted = block.window().bytes();
+        let start = block.object_range().start;
+        let next = start + u64::from(wanted.start)..start + u64::from(wanted.end);
+        if self.bytes.end != next.start {
+            return false;
+        }
+        self.bytes.end = next.end;
+        self.block_count += 1;
+        true
+    }
+
+    fn into_fetch(self) -> PlannedFetch {
+        PlannedFetch::bypass(self.first, self.bytes, self.block_count)
     }
 }
 

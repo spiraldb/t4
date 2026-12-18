@@ -1,6 +1,8 @@
 use std::num::NonZeroU32;
 
-use super::{Admit, BlockRead, DiskHit, MemoryVictim, PlacementPolicy, Tier, VictimAction};
+use super::{
+    Admit, BlockRead, DiskHit, MemoryVictim, PlacementPolicy, ReadIntent, Tier, VictimAction,
+};
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -9,6 +11,7 @@ use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub struct ClockPolicy {
     memory: Clock,
     disk: Clock,
+    bypass_below: u64,
 }
 
 impl ClockPolicy {
@@ -16,7 +19,19 @@ impl ClockPolicy {
         Self {
             memory: Clock::new(memory_chunks),
             disk: Clock::new(disk_chunks),
+            bypass_below: 0,
         }
+    }
+
+    /// Cold misses for reads strictly smaller than `bytes` (other than [`ReadIntent::Warm`])
+    /// bypass the block cache with an exact-range GET instead of widening to 1 MiB.
+    ///
+    /// Defaults to `0` (disabled: every cold miss returns [`Admit::Memory`], fetching whole 1 MiB
+    /// blocks and spilling to disk when memory is full).
+    #[must_use]
+    pub fn with_bypass_below(mut self, bytes: u64) -> Self {
+        self.bypass_below = bytes;
+        self
     }
 
     fn clock(&self, tier: Tier) -> &Clock {
@@ -40,8 +55,15 @@ impl PlacementPolicy for ClockPolicy {
         }
     }
 
-    fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
-        Admit::Memory
+    fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+        if read.asked()
+            && read.intent() != Some(ReadIntent::Warm)
+            && read.read().end - read.read().start < self.bypass_below
+        {
+            Admit::Bypass
+        } else {
+            Admit::Memory
+        }
     }
 
     fn on_admit(&self, tier: Tier, chunk: ChunkId, _block: BlockKey) {
@@ -304,6 +326,45 @@ mod tests {
             assert_eq!(disk_hit(&policy, 0), DiskHit::Stay);
             assert_eq!(disk_hit(&policy, 0), DiskHit::Promote);
             assert!(pick(&policy, 2).is_empty(), "memory holds none");
+        });
+    }
+
+    #[test]
+    fn bypass_below_bypasses_small_cold_reads_only() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let default_policy = policy(4);
+            let small = BlockRead::new(block(), 1024 * 1024, 100..500, b"a", None, true);
+            assert_eq!(default_policy.on_remote_read(&small), Admit::Memory);
+
+            let threshold = 64 * 1024;
+            let tuned = policy(4).with_bypass_below(threshold);
+            assert_eq!(tuned.on_remote_read(&small), Admit::Bypass);
+
+            let latency = BlockRead::new(
+                block(),
+                1024 * 1024,
+                100..500,
+                b"a",
+                Some(ReadIntent::Latency),
+                true,
+            );
+            assert_eq!(tuned.on_remote_read(&latency), Admit::Bypass);
+
+            let warm = BlockRead::new(
+                block(),
+                1024 * 1024,
+                100..500,
+                b"a",
+                Some(ReadIntent::Warm),
+                true,
+            );
+            assert_eq!(tuned.on_remote_read(&warm), Admit::Memory);
+
+            let widened = BlockRead::new(block(), 1024 * 1024, 100..500, b"a", None, false);
+            assert_eq!(tuned.on_remote_read(&widened), Admit::Memory);
+
+            let at_threshold = BlockRead::new(block(), 1024 * 1024, 0..threshold, b"a", None, true);
+            assert_eq!(tuned.on_remote_read(&at_threshold), Admit::Memory);
         });
     }
 

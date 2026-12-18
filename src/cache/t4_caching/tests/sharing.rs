@@ -742,6 +742,77 @@ fn a_clients_failed_get_abandons_its_fetch() {
     });
 }
 
+#[test]
+fn try_read_memory_hits_on_owner_and_returns_none_on_client() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let path = Path::from("a");
+        let data = file_bytes(2 * MIB, 17);
+        let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
+        let (owner, owners, owners_meta) = process(&path, &data, shared);
+        let (client, clients, clients_meta) = process(&path, &data, shared);
+        assert_eq!(read_listed(&owner, &owners_meta, 0..2 * MIB), data);
+        owners.take_asked();
+
+        let owner_file = owner.open_listed(owners_meta);
+        let hit = owner_file.try_read_memory(4097..MIB + 3).unwrap();
+        assert_eq!(hit, data.slice(4097..MIB as usize + 3));
+        assert!(agrees_with_its_offset(&hit, 4097));
+        assert_eq!(owners.take_asked(), Vec::<Asked>::new());
+
+        let client_file = client.open_listed(clients_meta);
+        assert_eq!(client_file.try_read_memory(4097..MIB + 3), None);
+        assert_eq!(clients.take_asked(), Vec::<Asked>::new());
+    });
+}
+
+#[test]
+fn a_clients_bypass_read_fetches_exact_range_and_uses_owner_hits() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let path = Path::from("mixed");
+        let data = file_bytes(4 * MIB, 18);
+        let shared = |inner: &Arc<CountingStore>| {
+            sharing_builder(inner, &dir, &transport).with_placement_policy(|tiers: TierSizes| {
+                ScriptedPlacement::new(tiers, |read| match read.block().index() {
+                    2 => Admit::Memory,
+                    _ => Admit::Bypass,
+                })
+            })
+        };
+        let (owner, _owners, owners_meta) = process(&path, &data, shared);
+        let (client, clients, clients_meta) = process(&path, &data, shared);
+
+        // Pure exact bypass crossing the block 0 / block 1 boundary on client.
+        let cross_boundary = MIB - 500..MIB + 500;
+        let exact = read_listed(&client, &clients_meta, cross_boundary.clone());
+        assert_eq!(
+            exact,
+            data.slice(cross_boundary.start as usize..cross_boundary.end as usize)
+        );
+        assert!(agrees_with_its_offset(&exact, cross_boundary.start));
+        assert_eq!(clients.take_asked(), [bounded(cross_boundary)]);
+
+        // Warm block 2 on owner, then client reads spanning cold block 1 (Bypass) + warm block 2
+        // (Memory) + cold block 3 (Bypass).
+        assert_eq!(
+            read_listed(&owner, &owners_meta, 2 * MIB..3 * MIB),
+            data.slice(2 * MIB as usize..3 * MIB as usize)
+        );
+        let range = MIB + 500..3 * MIB + 700;
+        let mixed = read_listed(&client, &clients_meta, range.clone());
+        assert_eq!(mixed, data.slice(range.start as usize..range.end as usize));
+        assert!(agrees_with_its_offset(&mixed, range.start));
+        let mut asked = clients.take_asked();
+        asked.sort_by_key(|item| format!("{item:?}"));
+        let mut expected = vec![bounded(MIB + 500..2 * MIB), bounded(3 * MIB..3 * MIB + 700)];
+        expected.sort_by_key(|item| format!("{item:?}"));
+        assert_eq!(asked, expected);
+    });
+}
+
 fn sharing_builder(
     inner: &Arc<CountingStore>,
     dir: &CacheDirectory,

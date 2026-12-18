@@ -151,6 +151,16 @@ impl CacheStore for InProcessCacheStore {
         })
     }
 
+    fn try_read_memory(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        range: Range<u64>,
+    ) -> Option<Bytes> {
+        self.cache.try_read_memory(path, e_tag, size, range)
+    }
+
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         Box::pin(std::future::ready(self.cache.known_size(path)))
     }

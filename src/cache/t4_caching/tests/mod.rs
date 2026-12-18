@@ -19,8 +19,8 @@ use shuttle::future::block_on;
 
 use super::*;
 use crate::cache::policy::{
-    Admit, BlockKey, BlockRead, ChunkId, ClockPolicy, DiskHit, FetchRuns, Io, IoEvent, IoPhase,
-    LocatedRead, MemoryVictim, PlannedGet, ReadPlan, Tier,
+    Admit, BlockKey, BlockRead, ChunkId, ClockPolicy, DiskHit, FetchRuns, FixedPlacementPolicy, Io,
+    IoEvent, IoPhase, LocatedRead, MemoryVictim, PlannedGet, ReadPlan, Tier,
 };
 
 const MIB: u64 = BLOCK_SIZE_U64;
@@ -41,9 +41,15 @@ struct CountingStore {
     stalled: Arc<AtomicBool>,
     bodies: BodyHooks,
     gets_out: Arc<GetsOut>,
-    gate: Mutex<Option<mpsc::Receiver<()>>>,
+    gate: Mutex<Option<GetGate>>,
     meta_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     next_get_errors: Mutex<VecDeque<Option<object_store::Error>>>,
+}
+
+#[derive(Debug)]
+struct GetGate {
+    entered: Option<mpsc::Sender<()>>,
+    release: mpsc::Receiver<()>,
 }
 
 type BodyHook = Box<dyn FnOnce(Bytes) -> BoxStream<'static, object_store::Result<Bytes>> + Send>;
@@ -122,9 +128,23 @@ impl CountingStore {
 
     /// Blocks the next non-HEAD get's thread until the sender sends or drops.
     fn gate_next_get(&self) -> mpsc::Sender<()> {
-        let (open, gate) = mpsc::channel();
-        *self.gate.lock().unwrap() = Some(gate);
+        let (open, release) = mpsc::channel();
+        *self.gate.lock().unwrap() = Some(GetGate {
+            entered: None,
+            release,
+        });
         open
+    }
+
+    /// Blocks the next non-HEAD get's thread, signaling `entered` once it has taken the gate.
+    fn gate_next_get_signaled(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (open, release) = mpsc::channel();
+        *self.gate.lock().unwrap() = Some(GetGate {
+            entered: Some(entered_tx),
+            release,
+        });
+        (entered_rx, open)
     }
 
     fn next_body(
@@ -258,7 +278,10 @@ impl ObjectStore for CountingStore {
         if !head {
             let gate = self.gate.lock().unwrap().take();
             if let Some(gate) = gate {
-                let _ = gate.recv();
+                if let Some(entered) = gate.entered {
+                    let _ = entered.send(());
+                }
+                let _ = gate.release.recv();
             }
             if let Some(Some(error)) = self.next_get_errors.lock().unwrap().pop_front() {
                 return Err(error);
@@ -2328,6 +2351,605 @@ fn a_scan_larger_than_memory_hits_disk_on_the_second_pass() {
             .unwrap()
             .check_at_rest()
             .unwrap();
+    });
+}
+
+struct ScriptedPlacement<F> {
+    clock: ClockPolicy,
+    decide: F,
+}
+
+impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync> ScriptedPlacement<F> {
+    fn new(tiers: TierSizes, decide: F) -> Self {
+        Self {
+            clock: ClockPolicy::new(tiers.memory_chunks(), tiers.disk_chunks()),
+            decide,
+        }
+    }
+}
+
+impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync> PlacementPolicy for ScriptedPlacement<F> {
+    fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+        self.clock.on_memory_hit(chunk, read);
+    }
+
+    fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+        self.clock.on_disk_hit(chunk, read)
+    }
+
+    fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+        (self.decide)(read)
+    }
+
+    fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+        self.clock.on_admit(tier, chunk, block);
+    }
+
+    fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+        self.clock.pick_memory_victims(count)
+    }
+
+    fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+        self.clock.pick_disk_victims(count)
+    }
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn try_read_memory_returns_none_on_cold_miss_without_io() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
+        let store = dir
+            .builder(&inner)
+            .with_read_policy(reads.clone())
+            .build()
+            .unwrap();
+        let path = Path::from("cold");
+        let data = file_bytes(2 * MIB, 11);
+        put(inner.as_ref(), &path, &data);
+        let listed = block_on(inner.head(&path)).unwrap();
+        inner.take_asked();
+
+        let file = store.open_listed(listed);
+        assert_eq!(file.try_read_memory(10..200), None);
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new(), "no network I/O");
+        assert_eq!(reads.heard(), Vec::<Heard>::new(), "no disk or GET I/O");
+        assert_eq!(
+            block_on(store.known_size(&path)),
+            None,
+            "path table untouched on cold probe"
+        );
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn try_read_memory_serves_single_and_multi_block_ram_hits_aligned() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
+        let store = dir
+            .builder(&inner)
+            .with_read_policy(reads.clone())
+            .build()
+            .unwrap();
+        let path = Path::from("warm");
+        let size = 3 * MIB + 700;
+        let data = file_bytes(size, 12);
+        put(inner.as_ref(), &path, &data);
+
+        let file = block_on(store.open(&path)).unwrap();
+        assert_eq!(block_on(file.read(0..size, None)).unwrap(), data);
+        inner.take_asked();
+        reads.heard.lock().unwrap().clear();
+
+        let cache_store = store.cache_store();
+        let owned = cache_store.owned().unwrap();
+        for range in [
+            0..1,
+            100..500,
+            4095..4097,
+            MIB + 17..MIB + 4200,
+            100..2 * MIB + 50,
+            3 * MIB + 3..size,
+        ] {
+            let bytes = file
+                .try_read_memory(range.clone())
+                .unwrap_or_else(|| panic!("expected RAM hit for {range:?}"));
+            assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
+            assert!(agrees_with_its_offset(&bytes, range.start), "{range:?}");
+            let single_block = range.start / MIB == (range.end - 1) / MIB;
+            if single_block {
+                let held = owned
+                    .check_at_rest()
+                    .expect_err("single-block try_read_memory pins chunk zero-copy until dropped");
+                assert!(
+                    held.contains("memory") && held.contains("is held"),
+                    "{held}"
+                );
+            } else {
+                owned.check_at_rest().unwrap();
+            }
+            drop(bytes);
+            owned.check_at_rest().unwrap();
+        }
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+        assert_eq!(reads.heard(), Vec::<Heard>::new());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn try_read_memory_returns_none_for_partial_ram_and_disk_resident_blocks() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
+        let store = dir
+            .builder(&inner)
+            .with_placement_policy(|tiers: TierSizes| {
+                ScriptedPlacement::new(tiers, |read| match read.block().index() {
+                    0 => Admit::Memory,
+                    1 => Admit::Disk,
+                    _ => Admit::Memory,
+                })
+            })
+            .with_read_policy(reads.clone())
+            .build()
+            .unwrap();
+        let path = Path::from("tiers");
+        let data = file_bytes(3 * MIB, 13);
+        put(inner.as_ref(), &path, &data);
+
+        let file = block_on(store.open(&path)).unwrap();
+        assert_eq!(
+            block_on(file.read(0..2 * MIB, None)).unwrap(),
+            data.slice(0..2 * MIB as usize)
+        );
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        inner.take_asked();
+        reads.heard.lock().unwrap().clear();
+
+        // Block 0 is in RAM: hits synchronously.
+        let hit = file.try_read_memory(10..200).unwrap();
+        assert_eq!(hit, data.slice(10..200));
+        assert!(agrees_with_its_offset(&hit, 10));
+
+        // Block 1 is on disk: must return None with 0 disk reads and 0 GETs.
+        assert_eq!(file.try_read_memory(MIB + 10..MIB + 200), None);
+        // Spanning RAM block 0 + disk block 1: must return None with 0 I/O.
+        assert_eq!(file.try_read_memory(MIB - 10..MIB + 10), None);
+        // Cold block 2: must return None with 0 I/O.
+        assert_eq!(file.try_read_memory(2 * MIB..2 * MIB + 10), None);
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+        assert_eq!(reads.heard(), Vec::<Heard>::new());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn try_read_memory_handles_missing_etag_clamping_and_invalid_ranges() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("edges");
+        let data = file_bytes(2 * MIB, 14);
+        put(inner.as_ref(), &path, &data);
+
+        let file = block_on(store.open(&path)).unwrap();
+        assert_eq!(block_on(file.read(0..2 * MIB, None)).unwrap(), data);
+        inner.take_asked();
+
+        // Clamped past EOF matches FileHandle::read.
+        let clamped = file.try_read_memory(MIB + 5..10 * MIB).unwrap();
+        assert_eq!(clamped, data.slice(MIB as usize + 5..));
+        assert!(agrees_with_its_offset(&clamped, MIB + 5));
+
+        // Invalid / out-of-bounds / empty ranges return Err on FileHandle::read and None here.
+        #[allow(clippy::reversed_empty_ranges)]
+        for range in [20..10, 10..10, 0..0, 2 * MIB..2 * MIB + 1, 3 * MIB..4 * MIB] {
+            assert!(
+                block_on(file.read(range.clone(), None)).is_err(),
+                "{range:?}"
+            );
+            assert_eq!(file.try_read_memory(range.clone()), None, "{range:?}");
+        }
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+
+        // Missing e_tag always returns None without touching the store.
+        let no_etag_path = Path::from("no_etag");
+        put(inner.as_ref(), &no_etag_path, &data);
+        let no_etag = ObjectMeta {
+            e_tag: None,
+            ..block_on(inner.head(&no_etag_path)).unwrap()
+        };
+        inner.take_asked();
+        let uncacheable = store.open_listed(no_etag);
+        assert_eq!(uncacheable.try_read_memory(0..10), None);
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn bypass_fetches_exact_range_without_widening_or_caching() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Bypass))
+            .build()
+            .unwrap();
+        let path = Path::from("vectors.vortex");
+        let size = 2 * MIB + 300;
+        let data = file_bytes(size, 15);
+        put(inner.as_ref(), &path, &data);
+        let file = block_on(store.open(&path)).unwrap();
+        inner.take_asked();
+
+        for range in [
+            100..5000,
+            MIB - 500..MIB + 500,
+            2 * MIB + 50..2 * MIB + 200,
+            4095..4097,
+        ] {
+            let bytes = block_on(file.read(range.clone(), None)).unwrap();
+            assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
+            assert!(agrees_with_its_offset(&bytes, range.start), "{range:?}");
+            assert_eq!(inner.take_asked(), [bounded(range.clone())], "{range:?}");
+            assert_eq!(
+                file.try_read_memory(range.clone()),
+                None,
+                "bypassed bytes are not cached"
+            );
+        }
+        let cache_store = store.cache_store();
+        assert_eq!(cache_store.owned().unwrap().check_at_rest().unwrap(), []);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn bypass_serves_warm_ram_and_disk_hits_without_remote_gets() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_placement_policy(|tiers: TierSizes| {
+                ScriptedPlacement::new(tiers, |read| {
+                    let len = read.read().end - read.read().start;
+                    if len <= 4096 {
+                        Admit::Bypass
+                    } else if read.block().index() == 0 {
+                        Admit::Memory
+                    } else {
+                        Admit::Disk
+                    }
+                })
+            })
+            .build()
+            .unwrap();
+        let path = Path::from("hybrid");
+        let data = file_bytes(3 * MIB, 16);
+        put(inner.as_ref(), &path, &data);
+        let file = block_on(store.open(&path)).unwrap();
+
+        // Warm block 0 (RAM) and block 1 (Disk); leave block 2 cold.
+        assert_eq!(
+            block_on(file.read(0..2 * MIB, None)).unwrap(),
+            data.slice(0..2 * MIB as usize)
+        );
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        inner.take_asked();
+
+        // Small point reads on block 0 (RAM) and block 1 (Disk) hit cache: 0 GETs.
+        let ram_hit = block_on(file.read(123..500, None)).unwrap();
+        assert_eq!(ram_hit, data.slice(123..500));
+        assert!(agrees_with_its_offset(&ram_hit, 123));
+
+        let disk_hit = block_on(file.read(MIB + 77..MIB + 400, None)).unwrap();
+        assert_eq!(disk_hit, data.slice(MIB as usize + 77..MIB as usize + 400));
+        assert!(agrees_with_its_offset(&disk_hit, MIB + 77));
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+
+        // Small point read on cold block 2 bypasses with exact range.
+        let cold = block_on(file.read(2 * MIB + 100..2 * MIB + 500, None)).unwrap();
+        assert_eq!(
+            cold,
+            data.slice(2 * MIB as usize + 100..2 * MIB as usize + 500)
+        );
+        assert!(agrees_with_its_offset(&cold, 2 * MIB + 100));
+        assert_eq!(inner.take_asked(), [bounded(2 * MIB + 100..2 * MIB + 500)]);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn bypass_coalesces_with_in_flight_block_fetch() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_placement_policy(|tiers: TierSizes| {
+                ScriptedPlacement::new(tiers, |read| {
+                    if read.read().end - read.read().start <= 4096 {
+                        Admit::Bypass
+                    } else {
+                        Admit::Memory
+                    }
+                })
+            })
+            .build()
+            .unwrap();
+        let path = Path::from("coalesce");
+        let data = file_bytes(MIB, 17);
+        put(inner.as_ref(), &path, &data);
+        let file = block_on(store.open(&path)).unwrap();
+        inner.take_asked();
+
+        inner.answer_gets_late(true);
+        // First read starts a caching 1 MiB fetch; second read would bypass on cold miss,
+        // but must coalesce with the in-flight 1 MiB fetch instead of issuing a second GET.
+        let (caching, point) = block_on(join(file.read(0..MIB, None), file.read(500..1500, None)));
+        assert_eq!(caching.unwrap(), data);
+        let point = point.unwrap();
+        assert_eq!(point, data.slice(500..1500));
+        assert!(agrees_with_its_offset(&point, 500));
+        assert_eq!(inner.take_asked(), [bounded(0..MIB)]);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn bypass_does_not_claim_in_flight_block_slot() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_placement_policy(|tiers: TierSizes| {
+                ScriptedPlacement::new(tiers, |read| {
+                    if read.read().end - read.read().start <= 4096 {
+                        Admit::Bypass
+                    } else {
+                        Admit::Memory
+                    }
+                })
+            })
+            .build()
+            .unwrap();
+        let path = Path::from("no_claim");
+        let data = file_bytes(MIB, 18);
+        put(inner.as_ref(), &path, &data);
+        let file = block_on(store.open(&path)).unwrap();
+        inner.take_asked();
+
+        // Gate the bypass GET so it stays in flight while a caching read runs for the same block.
+        let (entered, open) = inner.gate_next_get_signaled();
+        let bypass_file = file.clone();
+        let (bypass_done, bypass_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = bypass_done.send(block_on(bypass_file.read(100..500, None)).unwrap());
+        });
+        entered.recv().unwrap();
+
+        // Caching read must NOT block on the bypassed read: no in-flight slot was claimed.
+        let cached = block_on(file.read(0..MIB, None)).unwrap();
+        assert_eq!(cached, data);
+        assert_eq!(store.cache_store().owned().unwrap().waiting_reads(), 0);
+
+        drop(open);
+        let bypassed = bypass_rx.recv().unwrap();
+        assert_eq!(bypassed, data.slice(100..500));
+        assert!(agrees_with_its_offset(&bypassed, 100));
+        assert_eq!(inner.take_asked(), [bounded(100..500), bounded(0..MIB)]);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn bypass_handles_mixed_cached_remote_and_exact_ranges_aligned() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_placement_policy(|tiers: TierSizes| {
+                ScriptedPlacement::new(tiers, |read| match read.block().index() {
+                    0 | 3 => Admit::Bypass,
+                    _ => Admit::Memory,
+                })
+            })
+            .build()
+            .unwrap();
+        let path = Path::from("mixed");
+        let data = file_bytes(4 * MIB, 19);
+        put(inner.as_ref(), &path, &data);
+        let file = block_on(store.open(&path)).unwrap();
+
+        // Warm block 1 in RAM; leave blocks 0 (Bypass), 2 (Memory), 3 (Bypass) cold.
+        assert_eq!(
+            block_on(file.read(MIB..2 * MIB, None)).unwrap(),
+            data.slice(MIB as usize..2 * MIB as usize)
+        );
+        inner.take_asked();
+
+        let range = 500..3 * MIB + 700;
+        let bytes = block_on(file.read(range.clone(), None)).unwrap();
+        assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
+        assert!(agrees_with_its_offset(&bytes, range.start));
+
+        let mut asked = inner.take_asked();
+        asked.sort_by_key(|item| format!("{item:?}"));
+        let mut expected = vec![
+            bounded(500..MIB),
+            bounded(2 * MIB..3 * MIB),
+            bounded(3 * MIB..3 * MIB + 700),
+        ];
+        expected.sort_by_key(|item| format!("{item:?}"));
+        assert_eq!(asked, expected);
+
+        // Block 2 was cached in RAM; blocks 0 and 3 were bypassed and not cached.
+        assert!(file.try_read_memory(2 * MIB..2 * MIB + 64).is_some());
+        assert_eq!(file.try_read_memory(500..600), None);
+        assert_eq!(file.try_read_memory(3 * MIB..3 * MIB + 64), None);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn bypass_invalidates_known_files_on_precondition_and_not_found() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Bypass))
+            .build()
+            .unwrap();
+        let path = Path::from("changing.vortex");
+        let v1 = file_bytes(2 * MIB, 20);
+        put(inner.as_ref(), &path, &v1);
+
+        let file = block_on(store.open(&path)).unwrap();
+        assert_eq!(
+            block_on(file.read(100..500, None)).unwrap(),
+            v1.slice(100..500)
+        );
+        inner.take_asked();
+
+        // Overwrite behind the cache -> Precondition invalidates KnownFiles.
+        let v2 = file_bytes(2 * MIB, 21);
+        put(inner.as_ref(), &path, &v2);
+        let err = block_on(file.read(100..500, None)).unwrap_err();
+        assert!(
+            matches!(err, object_store::Error::Precondition { .. }),
+            "{err}"
+        );
+        inner.take_asked();
+
+        // Next open HEADs and sees v2.
+        let file_v2 = block_on(store.open(&path)).unwrap();
+        assert_eq!(
+            block_on(file_v2.read(100..500, None)).unwrap(),
+            v2.slice(100..500)
+        );
+        assert_eq!(inner.take_asked(), [Asked::Head, bounded(100..500)]);
+
+        // Delete behind the cache -> NotFound invalidates KnownFiles.
+        block_on(inner.delete(&path)).unwrap();
+        let err = block_on(file_v2.read(100..500, None)).unwrap_err();
+        assert!(matches!(err, object_store::Error::NotFound { .. }), "{err}");
+        assert_eq!(inner.take_asked(), [bounded(100..500)]);
+
+        // Re-create behind the cache -> next open HEADs v3 instead of using stale KnownFiles.
+        let v3 = file_bytes(2 * MIB, 22);
+        put(inner.as_ref(), &path, &v3);
+        let file_v3 = block_on(store.open(&path)).unwrap();
+        assert_eq!(
+            block_on(file_v3.read(100..500, None)).unwrap(),
+            v3.slice(100..500)
+        );
+        assert_eq!(inner.take_asked(), [Asked::Head, bounded(100..500)]);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn clock_policy_with_bypass_below_routes_small_cold_reads_exact_and_caches_warm_or_large() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_placement_policy(|tiers: TierSizes| {
+                ClockPolicy::new(tiers.memory_chunks(), tiers.disk_chunks())
+                    .with_bypass_below(64 * 1024)
+            })
+            .build()
+            .unwrap();
+        let path = Path::from("vectors");
+        let data = file_bytes(2 * MIB, 23);
+        put(inner.as_ref(), &path, &data);
+        let file = block_on(store.open(&path)).unwrap();
+        inner.take_asked();
+
+        // Small cold read bypasses with exact byte range.
+        let point = block_on(file.read(128..1024, None)).unwrap();
+        assert_eq!(point, data.slice(128..1024));
+        assert!(agrees_with_its_offset(&point, 128));
+        assert_eq!(inner.take_asked(), [bounded(128..1024)]);
+        assert_eq!(file.try_read_memory(128..1024), None);
+
+        // Small read marked Warm caches block 0 in RAM.
+        let warmed = block_on(file.read(128..1024, Some(ReadIntent::Warm))).unwrap();
+        assert_eq!(warmed, data.slice(128..1024));
+        assert_eq!(inner.take_asked(), [bounded(0..MIB)]);
+
+        // Subsequent small read on block 0 hits RAM synchronously and asynchronously.
+        let ram_probe = file.try_read_memory(256..512).unwrap();
+        assert_eq!(ram_probe, data.slice(256..512));
+        assert!(agrees_with_its_offset(&ram_probe, 256));
+        assert_eq!(
+            block_on(file.read(256..512, None)).unwrap(),
+            data.slice(256..512)
+        );
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+
+        // Read at or above threshold caches block 1 in RAM.
+        let large = block_on(file.read(MIB..MIB + 64 * 1024, None)).unwrap();
+        assert_eq!(large, data.slice(MIB as usize..MIB as usize + 64 * 1024));
+        assert_eq!(inner.take_asked(), [bounded(MIB..2 * MIB)]);
+        assert!(file.try_read_memory(MIB + 10..MIB + 50).is_some());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn bypass_rejects_read_policy_plan_overlapping_bypassed_block() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        // Widens/merges across the whole read, including bypassed block 0.
+        let widening =
+            ScriptedReads::new(|read| ReadPlan::new(vec![PlannedGet::once(read.blocks())]));
+        let store = dir
+            .builder(&inner)
+            .with_placement_policy(|tiers: TierSizes| {
+                ScriptedPlacement::new(tiers, |read| match read.block().index() {
+                    0 => Admit::Bypass,
+                    _ => Admit::Memory,
+                })
+            })
+            .with_read_policy(widening)
+            .build()
+            .unwrap();
+        let path = Path::from("overlap_plan");
+        let data = file_bytes(2 * MIB, 24);
+        put(inner.as_ref(), &path, &data);
+        let file = block_on(store.open(&path)).unwrap();
+        inner.take_asked();
+
+        let range = 500..2 * MIB;
+        let bytes = block_on(file.read(range.clone(), None)).unwrap();
+        assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
+        assert!(agrees_with_its_offset(&bytes, range.start));
+
+        // The overlapping 0..2 plan is rejected; fallback fetches only block 1 whole alongside
+        // block 0's exact bypass GET.
+        let mut asked = inner.take_asked();
+        asked.sort_by_key(|item| format!("{item:?}"));
+        let mut expected = vec![bounded(500..MIB), bounded(MIB..2 * MIB)];
+        expected.sort_by_key(|item| format!("{item:?}"));
+        assert_eq!(asked, expected);
+
+        assert_eq!(file.try_read_memory(500..600), None);
+        assert!(file.try_read_memory(MIB..MIB + 64).is_some());
     });
 }
 

@@ -9,7 +9,7 @@ use super::test_policy::{Heard, RacesInFlight, TestPolicy};
 use super::*;
 use crate::cache::policy::{
     Admit, BlockRead, BlockSource, ClockPolicy, DiskHit, FetchRuns, FixedPlacementPolicy, IoEvent,
-    LocatedRead, MemoryVictim, ReadPlan, Tier, TierSizes, VictimAction,
+    LocatedRead, MemoryVictim, PlannedGet, ReadPlan, Tier, TierSizes, VictimAction,
 };
 use crate::cache::storage::DiskFile;
 use crate::cache::storage::index::Location;
@@ -1393,6 +1393,175 @@ fn a_small_memory_tier_flushes_one_victim_even_when_queue_depth_matches_memory()
             read_through(&cache, &file, &data, 2 * MIB..3 * MIB);
         }
         memory_chunk(&cache, &file, 2);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn try_read_memory_single_block_is_zero_copy_and_releases_pin_on_drop() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (cache, _policy) = cache(2, 2);
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"hot", Some("v1"), 2 * MIB).unwrap();
+        read_through(&cache, &file, &data, 0..MIB);
+        let chunk = memory_chunk(&cache, &file, 0);
+
+        for range in [100..4200, 4095..4097, MIB - 128..MIB] {
+            let bytes = cache
+                .try_read_memory(b"hot", "v1", 2 * MIB, range.clone())
+                .expect("warm single-block RAM hit");
+            assert_eq!(bytes, data[range.start as usize..range.end as usize]);
+            assert_eq!(
+                bytes.as_ptr() as usize,
+                cache.tiers.memory.chunk_addr(chunk) + range.start as usize
+            );
+            assert_eq!(
+                bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+                range.start % crate::PAGE_SIZE_U64
+            );
+            assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 1);
+            drop(bytes);
+            assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 0);
+        }
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn bypass_fetches_exact_range_and_leaves_cache_empty() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (cache, policy) = cache(2, 2);
+        policy.set_admit(Admit::Bypass);
+        let size = 2 * MIB + 400;
+        let data = file_bytes(size);
+        let file = cache.resolve(b"a", Some("v1"), size).unwrap();
+
+        for range in [100..500, MIB - 200..MIB + 200, 2 * MIB + 10..2 * MIB + 350] {
+            let (out, fetches) = read_through(&cache, &file, &data, range.clone());
+            assert_eq!(out, data[range.start as usize..range.end as usize]);
+            assert_eq!(fetches, [range]);
+        }
+        assert_eq!(cache.tiers.memory.free_count(), 2);
+        assert_eq!(cache.tiers.disk.chunks().free_count(), 2);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn bypass_widened_blocks_are_dropped_without_claiming_in_flight() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (cache, policy) = cache(2, 2);
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+
+        // Widen block 0's GET to cover block 1 too, while policy bypasses block 1.
+        struct WidenAll;
+        impl ReadPolicy for WidenAll {
+            fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+                ReadPlan::new(vec![PlannedGet::once(0..read.file_blocks())])
+            }
+            fn on_io(&self, _event: &IoEvent<'_>) {}
+        }
+
+        let (mut read, mut work) = cache.start_read(&file, 0..MIB, None, &WidenAll);
+        let held = work.locate(&mut read).unwrap().unwrap();
+        policy.set_admit(Admit::Bypass);
+        let gets = held.run().planned_by(&WidenAll, &file, None);
+        work.take_gets(&mut read, held, &gets);
+        assert!(
+            cache.in_flight.get(key(&file, 1)).is_none(),
+            "bypassed widened block claims no in-flight slot"
+        );
+        let fetches = read.fetches();
+        assert_eq!(fetches, [0..2 * MIB]);
+        block_on(cache.take_fetched(&mut read, 0..2 * MIB, &data)).unwrap();
+        block_on(work.finish(&mut read)).unwrap();
+        assert_eq!(read.into_bytes().unwrap(), data[..MIB as usize]);
+        assert!(location(&cache, &file, 0).is_some());
+        assert_eq!(
+            location(&cache, &file, 1),
+            None,
+            "widened bypass not cached"
+        );
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn bypass_hits_block_cached_between_plan_and_locate() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (cache, policy) = cache(2, 2);
+        let data = file_bytes(MIB);
+        let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
+
+        // Plan a read while block 0 is cold (PlannedBlock.location() is None).
+        let reads = FetchRuns::default();
+        let (mut read, mut work) = cache.start_read(&file, 100..500, None, &reads);
+
+        // Meanwhile, another read fills and caches block 0 into RAM and leaves in_flight.
+        let (warm, _) = read_through(&cache, &file, &data, 0..MIB);
+        assert_eq!(warm, data);
+        memory_chunk(&cache, &file, 0);
+
+        // Locate with Admit::Bypass rechecks the index and serves from RAM with zero GETs.
+        policy.set_admit(Admit::Bypass);
+        assert!(work.locate(&mut read).unwrap().is_none());
+        assert_eq!(read.fetches(), Vec::<Range<u64>>::new());
+        assert!(block_on(work.finish(&mut read)).unwrap().is_empty());
+        assert_eq!(read.into_bytes().unwrap(), data[100..500]);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn bypass_survives_retry_and_rejects_widening_over_previously_bypassed_block() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (cache, policy) = cache(2, 2);
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+
+        // Always tries to widen to 0..2, even on retry when only block 1 is remote.
+        struct WidenToTwo;
+        impl ReadPolicy for WidenToTwo {
+            fn plan(&self, _read: &LocatedRead<'_>) -> ReadPlan {
+                ReadPlan::new(vec![PlannedGet::once(0..2)])
+            }
+            fn on_io(&self, _event: &IoEvent<'_>) {}
+        }
+
+        // Another reader holds an in-flight claim on block 1 that will be abandoned.
+        let default_reads = FetchRuns::default();
+        let (other_read, _other_work) = cache
+            .start_planned_read(&file, MIB..2 * MIB, None, &default_reads)
+            .unwrap();
+        assert_eq!(other_read.fetches(), [MIB..2 * MIB]);
+
+        // Round 1: block 0 bypasses (500..MIB), block 1 waits on the in-flight claim.
+        policy.set_admit(Admit::Bypass);
+        let (mut read, work) = cache
+            .start_planned_read(&file, 500..2 * MIB, None, &WidenToTwo)
+            .unwrap();
+        assert_eq!(read.fetches(), [500..MIB]);
+        block_on(cache.take_fetched(&mut read, 500..MIB, &data[500..MIB as usize])).unwrap();
+
+        // Abandon the other reader's in-flight claim on block 1 -> triggers Retry for block 1.
+        drop(other_read);
+        let retry = block_on(work.finish(&mut read)).unwrap();
+        assert_eq!(retry.len(), 1);
+
+        // Round 2: policy admits block 1 to Memory, WidenToTwo tries to plan 0..2 over the
+        // previously bypassed block 0 -> must be rejected and fall back to fetching only 1..2.
+        policy.set_admit(Admit::Memory);
+        let work = cache
+            .retry_planned(&mut read, &file, 500..2 * MIB, None, retry, &WidenToTwo)
+            .unwrap();
+        assert_eq!(read.fetches(), [MIB..2 * MIB]);
+        block_on(cache.take_fetched(&mut read, MIB..2 * MIB, &data[MIB as usize..])).unwrap();
+        assert!(block_on(work.finish(&mut read)).unwrap().is_empty());
+
+        assert_eq!(read.into_bytes().unwrap(), data[500..]);
+        assert_eq!(location(&cache, &file, 0), None, "block 0 never cached");
+        memory_chunk(&cache, &file, 1);
         cache.check_at_rest().unwrap();
     });
 }

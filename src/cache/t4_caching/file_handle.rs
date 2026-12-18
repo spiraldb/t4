@@ -27,6 +27,24 @@ impl FileHandle {
         &self.meta
     }
 
+    /// Synchronously reads `range` of the file (clamped to its end, as [`Self::read`] does) if
+    /// every block it touches is already resident in local memory.
+    ///
+    /// Returns `None` without starting disk or network I/O on any cache miss, disk-only block,
+    /// invalid or empty range (matching [`Self::read`]'s range validation), missing `e_tag`, or
+    /// when local memory is not directly owned by this process (for example, a shared-mode
+    /// client).
+    ///
+    /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
+    pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
+        let e_tag = self.meta.e_tag.as_deref()?;
+        let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.meta.size).ok()?;
+        let path = self.meta.location.as_ref().as_bytes();
+        self.store
+            .cache_store
+            .try_read_memory(path, e_tag, self.meta.size, range)
+    }
+
     /// `range` of the file, clamped to its end. The bytes' address agrees with their file offset
     /// mod 4 KiB.
     pub async fn read(
