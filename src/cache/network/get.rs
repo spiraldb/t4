@@ -85,7 +85,7 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
         self.joined.take_front(&mut piece);
         if !piece.is_empty() {
             self.blocks
-                .land(&piece)
+                .land(piece)
                 .await
                 .map_err(Network::cache_error)?;
         }
@@ -189,7 +189,7 @@ impl Network {
                         continue;
                     };
                     for piece in pieces {
-                        blocks.land(&piece).await.map_err(Self::cache_error)?;
+                        blocks.land(piece).await.map_err(Self::cache_error)?;
                     }
                     return Ok(None);
                 }
