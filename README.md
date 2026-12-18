@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/t4.svg)](https://crates.io/crates/t4)
 [![docs.rs](https://docs.rs/t4/badge.svg)](https://docs.rs/t4)
-[![CI](https://github.com/XiangpengHao/t4/actions/workflows/rust-ci.yml/badge.svg)](https://github.com/XiangpengHao/t4/actions/workflows/rust-ci.yml)
+[![CI](https://github.com/spiraldb/t4/actions/workflows/rust-ci.yml/badge.svg)](https://github.com/spiraldb/t4/actions/workflows/rust-ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 `t4` is a fast object store downloader and cache. 
