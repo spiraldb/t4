@@ -88,6 +88,10 @@ impl ObjectCache {
         if self.tiers.blocks.get(key).is_some() {
             return Landing::Nowhere;
         }
+        let admit = match admit {
+            Admit::Disk if self.tiers.disk.is_none() => Admit::Discard,
+            other => other,
+        };
         match admit {
             Admit::Memory => {
                 let pages = u32::try_from(len.next_multiple_of(PAGE_SIZE_U32 as usize))

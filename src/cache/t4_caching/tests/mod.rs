@@ -838,9 +838,7 @@ fn overlapping_reads_of_a_block_send_one_get() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn overlapping_reads_of_a_discarded_block_send_one_get() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
-        let (_dir, store, inner, _, data) = planned_by(&reads, Admit::Discard);
+    fn check(store: &T4Caching, inner: &CountingStore, data: &Bytes) {
         let path = Path::from("a");
         block_on(store.head(&path)).unwrap();
         inner.take_asked();
@@ -853,11 +851,21 @@ fn overlapping_reads_of_a_discarded_block_send_one_get() {
         assert_eq!(first.unwrap(), data.slice(0..10));
         assert_eq!(second.unwrap(), data.slice(5..MIB as usize));
         assert_eq!(inner.take_asked(), [bounded(0..MIB)]);
-        assert_eq!(
-            get_range(&store, &path, 0..MIB),
-            data.slice(0..MIB as usize)
-        );
+        let next = block_on(store.get_range(&path, 0..MIB)).unwrap();
+        assert_eq!(next, data.slice(0..MIB as usize));
         assert_eq!(inner.take_asked(), [bounded(0..MIB)], "nothing cached");
+    }
+
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
+        let (_dir, store, inner, _, data) = planned_by(&reads, Admit::Discard);
+        let memory_only = T4Caching::builder(inner.clone())
+            .with_memory_capacity(MIB)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap();
+        check(&store, &inner, &data);
+        check(&memory_only, &inner, &data);
     });
 }
 

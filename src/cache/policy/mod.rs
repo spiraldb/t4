@@ -142,7 +142,7 @@ pub enum DiskHit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit {
     Memory,
-    /// Without a disk tier, serve the read without caching the block.
+    /// If the cache has no disk tier, use [`Admit::Discard`].
     Disk,
     /// Fetch whole blocks (sharing one in-flight fetch across concurrent reads), caching none.
     Discard,
