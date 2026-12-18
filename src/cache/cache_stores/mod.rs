@@ -48,6 +48,14 @@ pub(super) trait CacheStore: Send + Sync {
         reads: &'s dyn ReadPolicy,
     ) -> BoxFuture<'s, Result<Option<Box<dyn ReadRound<'s> + 's>>>>;
 
+    fn try_read_memory(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        range: Range<u64>,
+    ) -> Option<Bytes>;
+
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>>;
 
     #[cfg(any(test, feature = "__fuzz"))]

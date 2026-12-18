@@ -44,6 +44,10 @@ impl ObjectCache {
                     read.lend_for_block(read.version.block_range(index))?,
                 ),
                 BlockFate::Widened(admit) => (Landing::Due(admit), None),
+                BlockFate::Bypass => (
+                    Landing::Nowhere,
+                    read.lend_for_block(read.version.block_range(index))?,
+                ),
                 BlockFate::Dropped => (Landing::Nowhere, None),
             };
             blocks.push(FetchedBlock {
@@ -104,6 +108,7 @@ impl ObjectCache {
             }
             Admit::Disk => self.disk_landing(len),
             Admit::Discard => Landing::Passing(Vec::with_capacity(len)),
+            Admit::Bypass => Landing::Nowhere,
         }
     }
 
@@ -155,7 +160,7 @@ impl ObjectCache {
 pub(in crate::cache) struct FetchedBlocks<'c> {
     cache: &'c ObjectCache,
     version: FileVersion,
-    /// Whole blocks, from a block's start.
+    /// Whole blocks from a block's start, or exact requested bytes for a bypass fetch.
     range: Range<u64>,
     race: NonZeroU8,
     late: Option<Duration>,
@@ -193,13 +198,15 @@ impl FetchedBlocks<'_> {
             return Err(Self::wrong_length(&self.range, "more"));
         }
         while !piece.is_empty() {
-            let index = PartialRead::offset(self.received / BLOCK_SIZE_U64);
-            let within = PartialRead::offset(self.received % BLOCK_SIZE_U64);
+            let at = self.range.start + self.received;
+            let block_number = at / BLOCK_SIZE_U64;
+            let index = PartialRead::offset(block_number - u64::from(self.first));
+            let within = PartialRead::offset(at % BLOCK_SIZE_U64);
             if within == 0 {
                 self.decide_landing(index).await;
             }
-            let taken = piece.len().min(self.block_len(index) - within);
-            let at = self.range.start + self.received;
+            let block_end = ((block_number + 1) * BLOCK_SIZE_U64).min(self.range.end);
+            let taken = piece.len().min(PartialRead::offset(block_end - at));
             let block = &mut self.blocks[index];
             if let Some(output) = &mut block.output {
                 output.copy_in(at, &piece[..taken]);
@@ -207,7 +214,7 @@ impl FetchedBlocks<'_> {
             block.landing.copy_in(within, &piece[..taken]);
             piece = &piece[taken..];
             self.received += taken as u64;
-            if within + taken == self.block_len(index) {
+            if at + taken as u64 == block_end {
                 self.settle(index).await;
             }
         }

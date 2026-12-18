@@ -47,12 +47,15 @@ chunk table the frame table.
 ### Blocks and chunks
 
 1. **The cache unit is an aligned 1 MB block of an object:** block `k` is
-   bytes `[k MB, (k+1) MB)`. A remote read fetches whole blocks, so a 100 KB
-   read fetches 1 MB: on an object store the time to first byte dominates,
-   and a 1 MB GET costs about what a small one does. Blocks never overlap,
-   so no ranges merge. 512 KB is the smallest block considered; the size is
-   to be confirmed against the I/O size where the drive's bandwidth
-   saturates, measured at a few sizes on the target drive.
+   bytes `[k MB, (k+1) MB)`. A cached remote read fetches whole blocks, so a
+   100 KB read admitted to a tier fetches 1 MB: on an object store the time to
+   first byte dominates, and a 1 MB GET costs about what a small one does. For
+   sparse cold point reads where widening hurts, a placement policy may return
+   `Admit::Bypass` to fetch only the exact requested bytes without caching
+   them. Blocks never overlap, so no ranges merge. 512 KB is the smallest
+   block considered; the size is to be confirmed against the I/O size where
+   the drive's bandwidth saturates, measured at a few sizes on the target
+   drive.
 2. **Memory and disk are both arrays of 1 MB chunks,** a block in one chunk.
    A 1 MB I/O already reaches the drive's bandwidth, so contiguity past a
    chunk buys nothing. Free chunks are a bitmap: any free chunk serves any
@@ -173,9 +176,13 @@ chunk table the frame table.
     counts, are not. A read names a path and a range, and t4 turns the
     blocks only the remote holds into GETs, all in flight at once. So t4
     decides how they are split and merged into requests, and can keep the
-    NIC busy (`00-meta.md`). A block is fetched once: a read that needs
-    one another read is fetching waits for that fetch, unless it races
-    (`06-read-modes.md`, decision 2). Writes, copies, renames,
+    NIC busy (`00-meta.md`). A cached or discarded block is fetched once: a
+    read that needs one another read is fetching waits for that fetch, unless
+    it races (`06-read-modes.md`, decision 2). A cold block whose placement
+    policy returns `Admit::Bypass` still hits resident tiers and coalesces
+    with any fetch already in flight, and otherwise fetches only its exact
+    requested bytes without claiming an in-flight block slot. Writes, copies,
+    renames,
     deletes and lists go to the inner store, and the cache forgets the
     paths they change. A file with no e_tag is read from the store each
     time, never cached (decision 5); so are conditional reads, and reads of

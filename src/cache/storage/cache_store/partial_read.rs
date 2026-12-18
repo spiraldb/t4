@@ -30,6 +30,8 @@ pub(in crate::cache) struct PartialRead {
     pub(super) version: FileVersion,
     destination: ReadDestination,
     pub(super) fetches: Vec<PlannedFetch>,
+    /// Sorted block indices fetched via `Admit::Bypass` across all rounds of this read.
+    bypassed: Vec<u32>,
 }
 
 impl PartialRead {
@@ -46,6 +48,7 @@ impl PartialRead {
             version,
             destination,
             fetches: Vec::new(),
+            bypassed: Vec::new(),
         }
     }
 
@@ -54,7 +57,24 @@ impl PartialRead {
             version,
             destination: ReadDestination::Output(output),
             fetches: Vec::new(),
+            bypassed: Vec::new(),
         }
+    }
+
+    pub(super) fn note_bypassed(&mut self, index: u32) {
+        if let Err(at) = self.bypassed.binary_search(&index) {
+            self.bypassed.insert(at, index);
+        }
+    }
+
+    pub(super) fn overlaps_bypass(&self, blocks: Range<u32>) -> bool {
+        if self.bypassed.is_empty() {
+            return false;
+        }
+        let at = self.bypassed.partition_point(|&index| index < blocks.start);
+        self.bypassed
+            .get(at)
+            .is_some_and(|&index| index < blocks.end)
     }
 
     pub(in crate::cache) fn bytes(&self) -> Range<u64> {
@@ -201,6 +221,16 @@ impl PlannedFetch {
             blocks,
         }
     }
+
+    pub(super) fn bypass(first: u32, bytes: Range<u64>, block_count: usize) -> Self {
+        Self {
+            bytes,
+            race: NonZeroU8::MIN,
+            late: None,
+            first,
+            blocks: (0..block_count).map(|_| FetchBlockPlan::bypass()).collect(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -217,11 +247,16 @@ impl FetchBlockPlan {
     pub(super) fn dropped() -> Self {
         Self::new(BlockFate::Dropped, None)
     }
+
+    pub(super) fn bypass() -> Self {
+        Self::new(BlockFate::Bypass, None)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BlockFate {
     Asked(Admit),
     Widened(Admit),
+    Bypass,
     Dropped,
 }

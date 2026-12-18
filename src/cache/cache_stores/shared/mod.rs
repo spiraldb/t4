@@ -230,6 +230,17 @@ impl CacheStore for SharedCacheStore {
         }
     }
 
+    fn try_read_memory(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        range: Range<u64>,
+    ) -> Option<Bytes> {
+        let owned = self.owned.get()?;
+        owned.store.try_read_memory(path, e_tag, size, range)
+    }
+
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         match self.server() {
             Server::Owned(store) => store.known_size(path),
