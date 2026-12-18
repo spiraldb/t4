@@ -7,9 +7,9 @@ use crate::io::test_schedule::TestSchedule;
 use futures_util::FutureExt;
 use shuttle::future::block_on;
 
-use super::test_policy::TestPolicy;
+use super::test_policy::{RacesInFlight, TestPolicy};
 use super::{CacheableFile, ObjectCache};
-use crate::cache::policy::{Admit, DiskHit, FetchRuns, PlacementPolicy};
+use crate::cache::policy::{Admit, ClockPolicy, DiskHit, FetchRuns, PlacementPolicy};
 use crate::cache::storage::CacheFiles;
 use crate::cache::storage::index::Location;
 use crate::cache::{BlockKey, ChunkId};
@@ -786,6 +786,207 @@ fn dropping_zero_copy_bytes_concurrently_with_fills_and_evictions_never_corrupts
         join_all([dropper, evictor, reader]);
 
         assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 0);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn concurrent_memory_fills_fall_back_to_disk_without_dropping_blocks() {
+    explore(|| {
+        let (memory_chunks, disk_chunks) =
+            (NonZeroU32::new(2).unwrap(), NonZeroU32::new(8).unwrap());
+        let disk =
+            CacheFiles::in_memory(NonZeroU32::new(4).unwrap(), NonZeroU32::new(2).unwrap(), 4)
+                .unwrap();
+        let policy = Arc::new(ClockPolicy::new(memory_chunks, disk_chunks));
+        let cache = Arc::new(ObjectCache::new(memory_chunks, disk, policy).unwrap());
+
+        let files = [b"a", b"b", b"c", b"d", b"e", b"f"].map(|path| resolve(&cache, path));
+        join_all(files.map(|file| spawn(&cache, move |cache| read(cache, &file, true))));
+        cache.check_at_rest().unwrap();
+
+        let cached_chunks =
+            (2 - cache.tiers.memory.free_count()) + (8 - cache.tiers.disk.chunks().free_count());
+        assert_eq!(cached_chunks, 6, "each block cached once, none dropped");
+        for file in files {
+            assert!(!read_fetching(&cache, &file, false), "hit on pass 2");
+        }
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn concurrent_same_block_fills_racing_memory_eviction_cache_once() {
+    explore(|| {
+        let (disk, pause) = paused_disk(4, 4);
+        let policy = Arc::new(ClockPolicy::new(
+            NonZeroU32::MIN,
+            NonZeroU32::new(4).unwrap(),
+        ));
+        let cache = Arc::new(ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap());
+
+        let (a, b) = (resolve(&cache, b"a"), resolve(&cache, b"b"));
+        read(&cache, &a, true);
+
+        let mut first = block_on(cache.read(&b, 0..FILE_SIZE, None, &RacesInFlight)).unwrap();
+        let mut racing = block_on(cache.read(&b, 0..FILE_SIZE, None, &RacesInFlight)).unwrap();
+        assert_eq!(first.fetches().len(), 1);
+        assert_eq!(racing.fetches().len(), 1);
+        assert_eq!(
+            cache
+                .in_flight
+                .get(BlockKey::new(b.version().id(), 0))
+                .unwrap()
+                .requests(),
+            3,
+            "two competing claims on b before either fills"
+        );
+
+        let bytes = contents(b.path);
+        let fill_first = {
+            let bytes = bytes.clone();
+            spawn(&cache, move |cache| {
+                block_on(cache.take_fetched(&mut first, 0..FILE_SIZE, &bytes)).unwrap();
+                first.into_bytes().unwrap()
+            })
+        };
+        let fill_racing = {
+            let bytes = bytes.clone();
+            spawn(&cache, move |cache| {
+                block_on(cache.take_fetched(&mut racing, 0..FILE_SIZE, &bytes)).unwrap();
+                racing.into_bytes().unwrap()
+            })
+        };
+        // Both fills finish landing while disk writes are paused, forcing both through the
+        // disk-fallback path before either write completes.
+        assert_eq!(fill_first.join().unwrap(), bytes);
+        assert_eq!(fill_racing.join().unwrap(), bytes);
+        pause.wait_until_started();
+        pause.resume();
+        cache.wait_for_disk_writes();
+
+        assert!(disk_chunk(&cache, &a).is_some());
+        assert!(disk_chunk(&cache, &b).is_some());
+        assert_eq!(cache.tiers.memory.free_count(), 1);
+        assert_eq!(
+            cache.tiers.disk.chunks().free_count(),
+            2,
+            "a and b each admitted once, no double-caching"
+        );
+        assert!(!read_fetching(&cache, &a, false));
+        assert!(!read_fetching(&cache, &b, false));
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_cancelled_disk_fallback_fill_leaves_no_leak() {
+    explore(|| {
+        let (disk, pause) = paused_disk(16, 32);
+        let policy = Arc::new(ClockPolicy::new(
+            NonZeroU32::MIN,
+            NonZeroU32::new(32).unwrap(),
+        ));
+        let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
+
+        let paths: Vec<String> = (0..19_u8).map(|index| format!("f-{index}")).collect();
+        let files: Vec<_> = (0..19_u8)
+            .zip(&paths)
+            .map(|(index, path)| {
+                let file = cache
+                    .resolve(path.as_bytes(), Some("v1"), FILE_SIZE)
+                    .unwrap();
+                (index, file)
+            })
+            .collect();
+
+        // Fill memory's one chunk.
+        let (first_index, first_file) = &files[0];
+        let mut first_read =
+            block_on(cache.read(first_file, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+        block_on(cache.take_fetched(
+            &mut first_read,
+            0..FILE_SIZE,
+            &vec![*first_index; FILE_SIZE as usize],
+        ))
+        .unwrap();
+        drop(first_read);
+
+        // Spill subsequent Admit::Memory fills to disk until one parks on the full queue.
+        let mut parked_index = None;
+        for (index, file) in &files[1..] {
+            let mut read =
+                block_on(cache.read(file, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+            let bytes = vec![*index; FILE_SIZE as usize];
+            let mut fill = Box::pin(cache.take_fetched(&mut read, 0..FILE_SIZE, &bytes));
+            if fill.as_mut().now_or_never().is_none() {
+                // Parked on PendingDisk: drop the future before resuming writes.
+                drop(fill);
+                drop(read);
+                parked_index = Some(*index);
+                break;
+            }
+            drop(fill);
+            assert_eq!(read.into_bytes().unwrap(), bytes);
+            if *index == 1 {
+                pause.wait_until_started();
+            }
+        }
+        assert!(
+            parked_index.is_some(),
+            "a fallback fill parked on the queue"
+        );
+
+        pause.resume();
+        cache.wait_for_disk_writes();
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn memory_fallback_to_disk_serves_reads_while_queued_and_caches_once() {
+    explore(|| {
+        let (disk, pause) = paused_disk(4, 4);
+        let policy = Arc::new(ClockPolicy::new(
+            NonZeroU32::MIN,
+            NonZeroU32::new(4).unwrap(),
+        ));
+        let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
+        let (a, b) = (resolve(&cache, b"a"), resolve(&cache, b"b"));
+        read(&cache, &a, true);
+
+        let mut read_b =
+            block_on(cache.read(&b, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+        assert_eq!(read_b.fetches().len(), 1);
+        assert_eq!(read_b.fetches()[0], 0..FILE_SIZE);
+        assert!(
+            cache
+                .take_fetched(&mut read_b, 0..FILE_SIZE, &contents(b.path))
+                .now_or_never()
+                .unwrap()
+                .is_ok()
+        );
+        assert_eq!(read_b.into_bytes().unwrap(), contents(b.path));
+        pause.wait_until_started();
+
+        assert_eq!(location(&cache, &b), None, "not on disk until written");
+        assert!(
+            !read_fetching(&cache, &b, false),
+            "served from its landed pages while waiting for disk"
+        );
+        assert!(
+            !read_fetching(&cache, &a, false),
+            "victim stays readable in memory while moving to disk"
+        );
+
+        pause.resume();
+        cache.wait_for_disk_writes();
+        assert!(disk_chunk(&cache, &a).is_some());
+        assert!(disk_chunk(&cache, &b).is_some());
+        assert_eq!(cache.tiers.memory.free_count(), 1);
+        assert_eq!(cache.tiers.disk.chunks().free_count(), 2);
+        assert!(!read_fetching(&cache, &a, false));
+        assert!(!read_fetching(&cache, &b, false));
         cache.check_at_rest().unwrap();
     });
 }

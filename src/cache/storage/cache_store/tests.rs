@@ -5,17 +5,17 @@ use std::path::Path;
 use shuttle::future::block_on;
 
 use super::locate::HeldBlock;
-use super::test_policy::{Heard, TestPolicy};
+use super::test_policy::{Heard, RacesInFlight, TestPolicy};
 use super::*;
 use crate::cache::policy::{
-    Admit, BlockSource, DiskHit, FetchRuns, IoEvent, LocatedRead, PlannedGet, ReadPlan, Tier,
-    VictimAction,
+    Admit, BlockRead, BlockSource, ClockPolicy, DiskHit, FetchRuns, FixedPlacementPolicy, IoEvent,
+    LocatedRead, MemoryVictim, ReadPlan, Tier, TierSizes, VictimAction,
 };
 use crate::cache::storage::DiskFile;
 use crate::cache::storage::index::Location;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId};
 use crate::io::file_system::FileSystem;
-use std::num::NonZeroU8;
+use crate::io::io_worker::IoWorker;
 
 const MIB: u64 = BLOCK_SIZE_U64;
 
@@ -106,13 +106,17 @@ fn the_default_policy_streams_blocks_through_both_tiers() {
             let start = index * MIB;
             let (out, _) = read_through(&cache, &file, &data, start..start + MIB);
             assert_eq!(out, data[start as usize..(start + MIB) as usize]);
-            if cache.tiers.blocks.get(key(&file, index as u32)).is_none() {
-                read_through(&cache, &file, &data, start..start + MIB);
+            if index < 2 {
+                memory_chunk(&cache, &file, index as u32);
+            } else {
+                assert!(
+                    location(&cache, &file, index as u32).is_some(),
+                    "block {index} cached on its first read"
+                );
             }
         }
-        assert_eq!(cache.tiers.memory.free_count(), 0);
         assert_eq!(cache.tiers.disk.chunks().free_count(), 0);
-        memory_chunk(&cache, &file, 9);
+        assert!(location(&cache, &file, 9).is_some());
         let (out, _) = read_through(&cache, &file, &data, 0..size);
         assert_eq!(out, data, "every read right, wherever its blocks were");
         cache.check_at_rest().unwrap();
@@ -341,6 +345,7 @@ fn a_full_memory_moves_its_victims_to_disk() {
         let (out, fetches) = read_through(&cache, &file, &data, 0..2 * MIB);
         assert!(fetches.is_empty());
         assert_eq!(out, data);
+        cache.check_at_rest().unwrap();
     });
 }
 
@@ -806,26 +811,6 @@ fn a_retry_of_blocks_apart_is_planned_once() {
     });
 }
 
-struct RacesInFlight;
-
-impl ReadPolicy for RacesInFlight {
-    fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
-        let mut gets: Vec<_> = read.remote_runs().map(PlannedGet::once).collect();
-        for block in read.blocks() {
-            if let Some(BlockSource::InFlight { requests }) = read.source(block) {
-                let race = u8::try_from(requests + 1).unwrap();
-                gets.push(PlannedGet::new(
-                    block..block + 1,
-                    NonZeroU8::new(race).unwrap(),
-                ));
-            }
-        }
-        ReadPlan::new(gets)
-    }
-
-    fn on_io(&self, _event: &IoEvent<'_>) {}
-}
-
 #[test]
 fn a_racing_read_joins_a_fetch_in_flight() {
     crate::io::test_schedule::TestSchedule::check(|| {
@@ -1068,6 +1053,346 @@ fn warm_multi_chunk_and_mixed_tier_reads_preserve_alignment() {
             range.start % crate::PAGE_SIZE_U64
         );
         drop(bytes);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_scan_larger_than_memory_lands_overflow_on_disk_for_zero_refetches() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let file_system = FileSystem::default();
+        let disk_file = DiskFile::new("cache".into(), 16 * MIB);
+        let disk = CacheFiles::open(
+            &file_system,
+            &[disk_file],
+            Some(Path::new("cache.log")),
+            NonZeroU32::new(8).unwrap(),
+            true,
+        )
+        .unwrap();
+        let (memory, disk_chunks) = (NonZeroU32::new(4).unwrap(), NonZeroU32::new(16).unwrap());
+        let policy = Arc::new(crate::cache::policy::ClockPolicy::new(memory, disk_chunks));
+        let cache = ObjectCache::new(memory, disk, policy).unwrap();
+
+        let size = 10 * MIB;
+        let data = file_bytes(size);
+        let file = cache.resolve(b"scan", Some("v1"), size).unwrap();
+        let (out, fetches) = read_through(&cache, &file, &data, 0..size);
+        assert_eq!(out, data);
+        assert!(!fetches.is_empty());
+
+        let on_disk = (0..10_u32)
+            .filter(|&index| matches!(location(&cache, &file, index), Some(Location::Disk(_))))
+            .count();
+        assert!(
+            on_disk >= 6,
+            "at least 6 overflow blocks on disk, got {on_disk}"
+        );
+        for index in 0..10_u32 {
+            assert!(
+                location(&cache, &file, index).is_some(),
+                "block {index} cached on pass 1"
+            );
+        }
+
+        let (out, fetches) = read_through(&cache, &file, &data, 0..size);
+        assert!(fetches.is_empty(), "pass 2 hits cache with zero GETs");
+        assert_eq!(out, data);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_batched_memory_tier_scan_lands_overflow_on_disk_without_dropping() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        // 16 memory chunks uses the full 16-block batch threshold in PendingDisk.
+        let disk =
+            CacheFiles::in_memory(NonZeroU32::new(16).unwrap(), NonZeroU32::MIN, 32).unwrap();
+        let (memory, disk_chunks) = (NonZeroU32::new(16).unwrap(), NonZeroU32::new(32).unwrap());
+        let policy = Arc::new(crate::cache::policy::ClockPolicy::new(memory, disk_chunks));
+        let cache = ObjectCache::new(memory, disk, policy).unwrap();
+
+        const BLOCK_LEN: u64 = 64;
+        let paths: Vec<String> = (0..20_u8).map(|index| format!("f-{index}")).collect();
+        let files: Vec<_> = (0..20_u8)
+            .zip(&paths)
+            .map(|(index, path)| {
+                let file = cache
+                    .resolve(path.as_bytes(), Some("v1"), BLOCK_LEN)
+                    .unwrap();
+                (vec![index; BLOCK_LEN as usize], file)
+            })
+            .collect();
+
+        for (data, file) in &files {
+            let mut read =
+                block_on(cache.read(file, 0..BLOCK_LEN, None, &FetchRuns::default())).unwrap();
+            assert_eq!(read.fetches(), [0..BLOCK_LEN]);
+            block_on(cache.take_fetched(&mut read, 0..BLOCK_LEN, data)).unwrap();
+            assert_eq!(read.into_bytes().unwrap(), *data);
+        }
+        cache.wait_for_disk_writes();
+
+        for (index, (data, file)) in files.iter().enumerate() {
+            assert!(
+                location(&cache, file, 0).is_some(),
+                "file {index} cached on pass 1"
+            );
+            let (out, fetches) = read_through(&cache, file, data, 0..BLOCK_LEN);
+            assert!(fetches.is_empty(), "file {index} hits cache on pass 2");
+            assert_eq!(out, *data);
+        }
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_memory_admitted_block_goes_uncached_when_memory_is_full_and_drive_lacks_headroom() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let file_system = FileSystem::default();
+        let disk_file = DiskFile::new("cache".into(), 2 * MIB);
+        let disk = CacheFiles::open(
+            &file_system,
+            &[disk_file],
+            Some(Path::new("cache.log")),
+            NonZeroU32::new(8).unwrap(),
+            true,
+        )
+        .unwrap()
+        .keeping_free(u64::MAX);
+        let policy = Arc::new(ClockPolicy::new(
+            NonZeroU32::MIN,
+            NonZeroU32::new(2).unwrap(),
+        ));
+        assert!(policy.spill_to_disk_when_memory_full());
+        let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
+
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+        let (out, _) = read_through(&cache, &file, &data, 0..MIB);
+        assert_eq!(out, data[..MIB as usize]);
+        let in_memory = memory_chunk(&cache, &file, 0);
+
+        let (out, fetches) = read_through(&cache, &file, &data, MIB..2 * MIB);
+        assert_eq!(fetches, [MIB..2 * MIB]);
+        assert_eq!(out, data[MIB as usize..]);
+        assert_eq!(location(&cache, &file, 1), None, "not cached");
+        assert_eq!(memory_chunk(&cache, &file, 0), in_memory);
+        assert_eq!(cache.tiers.disk.chunks().free_count(), 2, "disk untouched");
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_memory_admitted_block_goes_uncached_when_memory_is_full_and_disk_is_closed() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let disk = CacheFiles::in_memory(NonZeroU32::new(8).unwrap(), NonZeroU32::MIN, 2).unwrap();
+        let policy = Arc::new(ClockPolicy::new(
+            NonZeroU32::MIN,
+            NonZeroU32::new(2).unwrap(),
+        ));
+        assert!(policy.spill_to_disk_when_memory_full());
+        let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
+
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+        let (out, _) = read_through(&cache, &file, &data, 0..MIB);
+        assert_eq!(out, data[..MIB as usize]);
+        let in_memory = memory_chunk(&cache, &file, 0);
+
+        cache.tiers.disk.chunks().close();
+        let (out, fetches) = read_through(&cache, &file, &data, MIB..2 * MIB);
+        assert_eq!(fetches, [MIB..2 * MIB]);
+        assert_eq!(out, data[MIB as usize..]);
+        assert_eq!(location(&cache, &file, 1), None, "not cached");
+        assert_eq!(memory_chunk(&cache, &file, 0), in_memory);
+        assert_eq!(cache.tiers.disk.chunks().free_count(), 2, "disk untouched");
+        cache.check_at_rest().unwrap();
+    });
+}
+
+struct NoVictimsPolicy;
+
+impl PlacementPolicy for NoVictimsPolicy {
+    fn on_memory_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) {}
+
+    fn on_disk_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
+        DiskHit::Stay
+    }
+
+    fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
+        Admit::Memory
+    }
+
+    fn on_admit(&self, _tier: Tier, _chunk: ChunkId, _block: BlockKey) {}
+
+    fn pick_memory_victims(&self, _count: usize) -> Vec<MemoryVictim> {
+        Vec::new()
+    }
+
+    fn pick_disk_victims(&self, _count: usize) -> Vec<ChunkId> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_policy_returning_no_victims_does_not_spill_to_disk() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let disk = CacheFiles::in_memory(NonZeroU32::new(8).unwrap(), NonZeroU32::MIN, 2).unwrap();
+        let policy = Arc::new(NoVictimsPolicy);
+        assert!(!policy.spill_to_disk_when_memory_full());
+        let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
+
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+        read_through(&cache, &file, &data, 0..MIB);
+        let in_memory = memory_chunk(&cache, &file, 0);
+
+        let (out, fetches) = read_through(&cache, &file, &data, MIB..2 * MIB);
+        assert_eq!(fetches, [MIB..2 * MIB]);
+        assert_eq!(out, data[MIB as usize..]);
+        assert_eq!(location(&cache, &file, 1), None, "never spilled to disk");
+        assert_eq!(memory_chunk(&cache, &file, 0), in_memory);
+        assert_eq!(cache.tiers.disk.chunks().free_count(), 2, "disk untouched");
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_policy_dropping_a_pinned_memory_victim_does_not_spill_to_disk() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (cache, policy) = cache(1, 2);
+        policy.set_victim_action(VictimAction::Drop);
+        assert!(!policy.spill_to_disk_when_memory_full());
+
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+        read_through(&cache, &file, &data, 0..MIB);
+        let in_memory = memory_chunk(&cache, &file, 0);
+        let held = cache.tiers.memory.read(in_memory, key(&file, 0)).unwrap();
+
+        let (out, fetches) = read_through(&cache, &file, &data, MIB..2 * MIB);
+        assert_eq!(fetches, [MIB..2 * MIB]);
+        assert_eq!(out, data[MIB as usize..]);
+        assert_eq!(location(&cache, &file, 0), None, "victim dropped");
+        assert_eq!(location(&cache, &file, 1), None, "never spilled to disk");
+        assert_eq!(cache.tiers.disk.chunks().free_count(), 2, "disk untouched");
+        drop(held);
+        assert_eq!(cache.tiers.memory.free_count(), 1);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn fixed_placement_memory_policy_does_not_spill_to_disk() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let disk_file = FileSystem::default()
+            .open_cache_file(Path::new("cache"), false)
+            .unwrap();
+        let pause = disk_file.pausing_next_write();
+        let io = IoWorker::new(NonZeroU32::new(4).unwrap(), vec![disk_file]).unwrap();
+        let disk = CacheFiles::on(io, NonZeroU32::MIN, 2).unwrap();
+        let sizes = TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(2).unwrap());
+        let policy = Arc::new(FixedPlacementPolicy::new(sizes, Admit::Memory));
+        assert!(!policy.spill_to_disk_when_memory_full());
+        let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
+
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+        read_through(&cache, &file, &data, 0..MIB);
+        memory_chunk(&cache, &file, 0);
+
+        let mut read =
+            block_on(cache.read(&file, MIB..2 * MIB, None, &FetchRuns::default())).unwrap();
+        assert_eq!(read.fetches(), [MIB..2 * MIB]);
+        block_on(cache.take_fetched(&mut read, MIB..2 * MIB, &data[MIB as usize..])).unwrap();
+        assert_eq!(read.into_bytes().unwrap(), data[MIB as usize..]);
+        pause.wait_until_started();
+        pause.resume();
+        cache.wait_for_disk_writes();
+
+        disk_chunk(&cache, &file, 0);
+        assert_eq!(location(&cache, &file, 1), None, "never spilled to disk");
+        assert_eq!(
+            cache.tiers.disk.chunks().free_count(),
+            1,
+            "only the evicted victim moved to disk"
+        );
+        cache.check_at_rest().unwrap();
+    });
+}
+
+struct SingleEligibleVictimPolicy {
+    victim: Mutex<Option<ChunkId>>,
+}
+
+impl SingleEligibleVictimPolicy {
+    fn new() -> Self {
+        Self {
+            victim: Mutex::new(None),
+        }
+    }
+}
+
+impl PlacementPolicy for SingleEligibleVictimPolicy {
+    fn on_memory_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) {}
+
+    fn on_disk_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
+        DiskHit::Stay
+    }
+
+    fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
+        Admit::Memory
+    }
+
+    fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+        if tier == Tier::Memory && block.index() == 0 {
+            *self.victim.lock().unwrap() = Some(chunk);
+        }
+    }
+
+    fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+        if count == 0 {
+            return Vec::new();
+        }
+        self.victim
+            .lock()
+            .unwrap()
+            .take()
+            .into_iter()
+            .map(|chunk| MemoryVictim::new(chunk, VictimAction::ToDisk))
+            .collect()
+    }
+
+    fn pick_disk_victims(&self, _count: usize) -> Vec<ChunkId> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_small_memory_tier_flushes_one_victim_even_when_queue_depth_matches_memory() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        // 2 memory chunks with queue_depth == 2 must still flush a single victim immediately
+        // instead of waiting for a second victim when the other chunk is protected.
+        let disk = CacheFiles::in_memory(NonZeroU32::new(2).unwrap(), NonZeroU32::MIN, 2).unwrap();
+        let policy = Arc::new(SingleEligibleVictimPolicy::new());
+        assert!(!policy.spill_to_disk_when_memory_full());
+        let cache = ObjectCache::new(NonZeroU32::new(2).unwrap(), disk, policy).unwrap();
+
+        let data = file_bytes(3 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 3 * MIB).unwrap();
+        read_through(&cache, &file, &data, 0..MIB);
+        read_through(&cache, &file, &data, MIB..2 * MIB);
+        memory_chunk(&cache, &file, 0);
+        memory_chunk(&cache, &file, 1);
+
+        read_through(&cache, &file, &data, 2 * MIB..3 * MIB);
+        disk_chunk(&cache, &file, 0);
+        memory_chunk(&cache, &file, 1);
+        if location(&cache, &file, 2).is_none() {
+            read_through(&cache, &file, &data, 2 * MIB..3 * MIB);
+        }
+        memory_chunk(&cache, &file, 2);
         cache.check_at_rest().unwrap();
     });
 }

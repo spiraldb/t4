@@ -51,7 +51,7 @@ impl PendingDisk {
     /// time. Batches never exceed the worker's queue depth.
     pub(super) fn new(memory_chunks: u32, queue_depth: NonZeroU32) -> Self {
         let max_batch = Self::BATCH.min(queue_depth.get() as usize);
-        let batch_size = if (memory_chunks as usize) < max_batch {
+        let batch_size = if (memory_chunks as usize) < Self::BATCH {
             1
         } else {
             max_batch

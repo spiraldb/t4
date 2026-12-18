@@ -2290,6 +2290,47 @@ fn warm_single_chunk_file_handle_read_is_zero_copy_and_aligned() {
     });
 }
 
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_scan_larger_than_memory_hits_disk_on_the_second_pass() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .holding(T4Caching::builder(
+                Arc::clone(&inner) as Arc<dyn ObjectStore>
+            ))
+            .with_memory_capacity(8 * MIB)
+            .with_disk_file(dir.path().join("cache"), 24 * MIB)
+            .with_log_file(dir.path().join("cache.log"))
+            .build()
+            .unwrap();
+        let path = Path::from("scan.parquet");
+        let size = 12 * MIB;
+        let data = file_bytes(size, 5);
+        put(inner.as_ref(), &path, &data);
+
+        assert_eq!(get_range(&store, &path, 0..size), data);
+        assert!(
+            !inner.take_asked().is_empty(),
+            "first pass fetched from remote"
+        );
+
+        assert_eq!(get_range(&store, &path, 0..size), data);
+        assert_eq!(
+            inner.take_asked(),
+            Vec::<Asked>::new(),
+            "second pass hits memory and disk with zero remote GETs"
+        );
+        store
+            .cache_store()
+            .owned()
+            .unwrap()
+            .check_at_rest()
+            .unwrap();
+    });
+}
+
 #[cfg(not(feature = "shuttle"))]
 mod processes;
 #[cfg(feature = "shuttle")]
