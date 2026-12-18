@@ -1,5 +1,6 @@
 use crate::io::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::io::sync::{Mutex, mpsc, thread};
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::task::Poll;
 
@@ -41,6 +42,8 @@ struct CountingStore {
     bodies: BodyHooks,
     gets_out: Arc<GetsOut>,
     gate: Mutex<Option<mpsc::Receiver<()>>>,
+    meta_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    next_get_errors: Mutex<VecDeque<Option<object_store::Error>>>,
 }
 
 type BodyHook = Box<dyn FnOnce(Bytes) -> BoxStream<'static, object_store::Result<Bytes>> + Send>;
@@ -131,6 +134,25 @@ impl CountingStore {
         self.bodies.0.lock().unwrap().push_back(Box::new(hook));
     }
 
+    /// Pauses the next HEAD or `list_with_delimiter` after reading the inner store.
+    fn gate_next_meta(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (captured_tx, captured_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *self.meta_gate.lock().unwrap() = Some((captured_tx, release_rx));
+        (captured_rx, release_tx)
+    }
+
+    fn pause_meta(&self) {
+        let gate = self.meta_gate.lock().unwrap().take();
+        if let Some((captured, release)) = gate {
+            let _ = captured.send(());
+            let _ = release.recv();
+        }
+    }
+
+    fn script_get_errors(&self, errors: impl IntoIterator<Item = Option<object_store::Error>>) {
+        *self.next_get_errors.lock().unwrap() = errors.into_iter().collect();
+    }
     fn stall_next_body(&self, after: usize) {
         let stalled = Arc::clone(&self.stalled);
         self.next_body(move |body| {
@@ -238,10 +260,14 @@ impl ObjectStore for CountingStore {
             if let Some(gate) = gate {
                 let _ = gate.recv();
             }
+            if let Some(Some(error)) = self.next_get_errors.lock().unwrap().pop_front() {
+                return Err(error);
+            }
         }
         self.answers.arrive().await;
         let answer = self.store.get_opts(location, options).await?;
         if head {
+            self.pause_meta();
             return Ok(answer);
         }
         let hook = self.bodies.0.lock().unwrap().pop_front();
@@ -289,7 +315,9 @@ impl ObjectStore for CountingStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.store.list_with_delimiter(prefix).await
+        let listed = self.store.list_with_delimiter(prefix).await?;
+        self.pause_meta();
+        Ok(listed)
     }
 
     async fn copy_opts(
@@ -827,6 +855,123 @@ fn a_deleted_file_is_not_found() {
     });
 }
 
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_file_deleted_behind_the_cache_is_forgotten_on_remote_read() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("a");
+        let old = file_bytes(2 * MIB, 0);
+        put(inner.as_ref(), &path, &old);
+        assert_eq!(get_range(&store, &path, 0..10), old.slice(0..10));
+
+        block_on(inner.delete(&path)).unwrap();
+        assert!(matches!(
+            block_on(store.get_range(&path, MIB..MIB + 10)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(matches!(
+            block_on(store.head(&path)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(matches!(
+            block_on(store.get_range(&path, 0..10)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_transient_get_error_does_not_hide_not_found_invalidation() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let reads = ScriptedReads::one_per_block();
+        let transient = || object_store::Error::Generic {
+            store: "test",
+            source: "transient".into(),
+        };
+        let (_dir, store, inner, _, _) = planned_by(&reads, Admit::Memory);
+        let path = Path::from("a");
+        block_on(store.head(&path)).unwrap();
+
+        block_on(inner.delete(&path)).unwrap();
+        inner.script_get_errors([Some(transient())]);
+        assert!(matches!(
+            block_on(store.get_range(&path, 0..2 * MIB)),
+            Err(object_store::Error::Generic { .. })
+        ));
+        assert!(matches!(
+            block_on(store.head(&path)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        let new = file_bytes(2 * MIB, 1);
+        put(inner.as_ref(), &path, &file_bytes(2 * MIB, 0));
+        block_on(store.head(&path)).unwrap();
+        put(inner.as_ref(), &path, &new);
+        inner.script_get_errors([Some(transient()), None]);
+        assert!(matches!(
+            block_on(store.get_range(&path, 0..2 * MIB)),
+            Err(object_store::Error::Generic { .. })
+        ));
+        assert_eq!(
+            block_on(store.head(&path)).unwrap(),
+            block_on(inner.head(&path)).unwrap(),
+            "the sibling GET's invalidation outlives the read's error"
+        );
+    });
+}
+
+/// The GET that finds the file gone or changed forgets it there, not once its round ends: the
+/// read may be given up on with a sibling GET still out.
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_read_given_up_forgets_a_file_a_sibling_get_found_missing() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        for missing in [
+            object_store::Error::NotFound {
+                path: "a".to_owned(),
+                source: "deleted".into(),
+            },
+            object_store::Error::Precondition {
+                path: "a".to_owned(),
+                source: "overwritten".into(),
+            },
+        ] {
+            let reads = ScriptedReads::one_per_block();
+            let (_dir, store, inner, _, _) = planned_by(&reads, Admit::Memory);
+            let path = Path::from("a");
+            block_on(store.head(&path)).unwrap();
+            inner.take_asked();
+            inner.stall_next_body((MIB / 4) as usize);
+            inner.script_get_errors([None, Some(missing)]);
+
+            let mut read = Box::pin(store.get_range(&path, 0..2 * MIB));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            wait_until(
+                || {
+                    assert!(read.as_mut().poll(&mut context).is_pending());
+                    inner.stalled.load(Ordering::Relaxed)
+                },
+                "one GET stays out while its sibling finds the file missing",
+            );
+            drop(read);
+
+            assert_eq!(
+                inner.take_asked(),
+                [bounded(0..MIB), bounded(MIB..2 * MIB)],
+                "both GETs went out before the read was given up on"
+            );
+            block_on(store.head(&path)).unwrap();
+            assert_eq!(
+                inner.take_asked(),
+                [Asked::Head],
+                "the read given up on left the file unknown"
+            );
+        }
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum WriteThrough {
     Put,
@@ -1046,6 +1191,78 @@ fn listing_passes_through() {
     });
 }
 
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_delayed_list_does_not_resurrect_overwritten_or_deleted_metadata() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let (a, b) = (Path::from("a"), Path::from("b"));
+        put(inner.as_ref(), &a, &file_bytes(MIB, 0));
+        put(inner.as_ref(), &b, &file_bytes(MIB, 1));
+        get_range(&store, &a, 0..10);
+        get_range(&store, &b, 0..10);
+
+        let stale_list = store.list(None);
+        let new_a = file_bytes(MIB + 7, 2);
+        put(&store, &a, &new_a);
+        block_on(stale_list.try_collect::<Vec<_>>()).unwrap();
+        assert_eq!(get_range(&store, &a, 0..MIB + 7), new_a);
+
+        let stale_offset = store.list_with_offset(None, &a);
+        let new_b = file_bytes(MIB + 9, 3);
+        put(&store, &b, &new_b);
+        block_on(stale_offset.try_collect::<Vec<_>>()).unwrap();
+        assert_eq!(get_range(&store, &b, 0..MIB + 9), new_b);
+
+        let stale_before_delete = store.list(None);
+        let to_delete = stream::iter([Ok(a.clone())]).boxed();
+        block_on(store.delete_stream(to_delete).try_collect::<Vec<_>>()).unwrap();
+        block_on(stale_before_delete.try_collect::<Vec<_>>()).unwrap();
+        assert!(matches!(
+            block_on(store.head(&a)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(matches!(
+            block_on(store.get_range(&a, 0..10)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn stale_head_and_delimiter_list_do_not_resurrect_after_put() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        for via_head in [true, false] {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from("a");
+            let new = file_bytes(MIB + 5, 1);
+            put(inner.as_ref(), &path, &file_bytes(MIB, 0));
+
+            let (captured, release) = inner.gate_next_meta();
+            let (observer, observe_path) = (store.clone(), path.clone());
+            let reader = thread::spawn(move || {
+                if via_head {
+                    let _ = block_on(observer.head(&observe_path)).unwrap();
+                } else {
+                    block_on(observer.list_with_delimiter(None)).unwrap();
+                }
+            });
+
+            captured.recv().unwrap();
+            put(&store, &path, &new);
+            drop(release);
+            reader.join().unwrap();
+
+            assert_eq!(
+                block_on(store.head(&path)).unwrap(),
+                block_on(inner.head(&path)).unwrap()
+            );
+            assert_eq!(get_range(&store, &path, 0..MIB + 5), new);
+        }
+    });
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Heard {
     Get {
@@ -1099,6 +1316,17 @@ impl ScriptedReads {
             intents: Arc::default(),
             heard: Arc::default(),
         }
+    }
+
+    fn one_per_block() -> Self {
+        Self::new(|read| {
+            ReadPlan::new(
+                read.remote_runs()
+                    .flatten()
+                    .map(|block| PlannedGet::once(block..block + 1))
+                    .collect(),
+            )
+        })
     }
 
     fn heard(&self) -> Vec<Heard> {
@@ -1190,14 +1418,7 @@ fn planned_by(
 #[test]
 fn a_read_policy_splits_a_run_into_gets() {
     crate::io::test_schedule::TestSchedule::check(|| {
-        let reads = ScriptedReads::new(|read| {
-            let blocks = read.remote_runs().flatten();
-            ReadPlan::new(
-                blocks
-                    .map(|block| PlannedGet::once(block..block + 1))
-                    .collect(),
-            )
-        });
+        let reads = ScriptedReads::one_per_block();
         let (_dir, store, inner, _, data) = planned_by(&reads, Admit::Memory);
         let path = Path::from("a");
         assert_eq!(get_range(&store, &path, 0..3 * MIB), data);
