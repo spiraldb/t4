@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -40,8 +41,11 @@ impl FileSystem {
     pub(crate) fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         let disk = self.disk();
         let inode = disk.inode(disk.named(path)?);
-        let mut bytes = vec![0; inode.size as usize];
-        inode.read_at(&mut bytes, 0);
+        let size = inode.size as usize;
+        let mut bytes = Vec::with_capacity(size);
+        let read = inode.read_at(&mut bytes.spare_capacity_mut()[..size], 0);
+        // SAFETY: `read_at` initialized `read` bytes at the start of `bytes`.
+        unsafe { bytes.set_len(read) };
         Ok(bytes)
     }
 
@@ -202,15 +206,17 @@ struct Inode {
 
 impl Inode {
     /// As `pread`: short past the end; a page never written reads as zeros.
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> usize {
+    fn read_at(&self, buf: &mut [MaybeUninit<u8>], offset: u64) -> usize {
         let len = self.size.saturating_sub(offset).min(buf.len() as u64) as usize;
         let mut done = 0;
         while done < len {
             let (page, within, n) = Self::span(offset + done as u64, len - done);
             let into = &mut buf[done..done + n];
             match self.pages.get(&page) {
-                Some(bytes) => into.copy_from_slice(&bytes[within..within + n]),
-                None => into.fill(0),
+                Some(bytes) => {
+                    into.write_copy_of_slice(&bytes[within..within + n]);
+                }
+                None => into.fill(MaybeUninit::new(0)),
             }
             done += n;
         }
@@ -307,14 +313,27 @@ impl OpenFile {
     }
 
     pub(crate) fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        self.0.check_direct(offset, buf)?;
+        // SAFETY: `MaybeUninit<u8>` has `u8`'s layout, and `read_at_uninit` writes only initialized bytes.
+        let uninit = unsafe {
+            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), buf.len())
+        };
+        self.read_at_uninit(uninit, offset)
+    }
+
+    pub(in crate::io) fn read_at_uninit(
+        &self,
+        buf: &mut [MaybeUninit<u8>],
+        offset: u64,
+    ) -> io::Result<usize> {
+        self.0
+            .check_direct(offset, buf.as_ptr().cast::<u8>(), buf.len())?;
         let disk = self.0.file_system.disk();
         Ok(disk.inode(self.0.inode).read_at(buf, offset))
     }
 
     pub(crate) fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
         self.0.check_writable()?;
-        self.0.check_direct(offset, bytes)?;
+        self.0.check_direct(offset, bytes.as_ptr(), bytes.len())?;
         #[cfg(test)]
         self.0.wait_if_paused();
         let mut disk = self.0.file_system.disk();
@@ -366,8 +385,8 @@ impl OpenDescription {
     }
 
     /// Linux's `O_DIRECT` refuses an I/O off the drive's sectors, of 4 KiB at most.
-    fn check_direct(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        let on_pages = [offset, bytes.len() as u64, bytes.as_ptr().addr() as u64]
+    fn check_direct(&self, offset: u64, ptr: *const u8, len: usize) -> io::Result<()> {
+        let on_pages = [offset, len as u64, ptr.addr() as u64]
             .iter()
             .all(|value| value.is_multiple_of(PAGE_SIZE_U64));
         match !self.direct_io || on_pages {

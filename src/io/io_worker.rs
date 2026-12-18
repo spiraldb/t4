@@ -102,9 +102,14 @@ impl IoWorker {
 
 #[cfg(test)]
 mod test {
+    use std::cell::UnsafeCell;
+    use std::mem::MaybeUninit;
     use std::num::NonZero;
     #[cfg(feature = "shuttle")]
     use std::path::Path;
+    use std::ptr::NonNull;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[cfg(not(feature = "shuttle"))]
     use pollster::block_on;
@@ -116,9 +121,49 @@ mod test {
     use crate::io::file_system::FileSystem;
     use crate::io::file_system::OpenFile;
     use crate::io::io_task::{FilePosition, PageWrite};
-    use crate::{PAGE_SIZE_NZ_U32, PAGE_SIZE_U64};
+    use crate::{Error, PAGE_SIZE, PAGE_SIZE_NZ_U32, PAGE_SIZE_U64};
 
     use super::IoWorker;
+
+    #[repr(C, align(4096))]
+    struct UninitPage {
+        bytes: UnsafeCell<[MaybeUninit<u8>; PAGE_SIZE]>,
+        lent: AtomicBool,
+    }
+
+    // SAFETY: `lend` hands out at most one `AlignedBuf`, and `into_bytes` requires exclusive `Arc` ownership.
+    unsafe impl Sync for UninitPage {}
+
+    impl UninitPage {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                bytes: UnsafeCell::new([MaybeUninit::uninit(); PAGE_SIZE]),
+                lent: AtomicBool::new(false),
+            })
+        }
+
+        fn lend(self: &Arc<Self>) -> AlignedBuf {
+            assert!(
+                !self.lent.swap(true, Ordering::AcqRel),
+                "an UninitPage may be lent only once"
+            );
+            let ptr = NonNull::new(self.bytes.get().cast::<u8>()).unwrap();
+            // SAFETY: `ptr` is page-aligned and stays valid for `PAGE_SIZE` bytes while `self` lives.
+            unsafe { AlignedBuf::lent(ptr, PAGE_SIZE_NZ_U32, Arc::clone(self) as _) }
+        }
+
+        /// # Safety
+        /// The first `len` bytes must have been initialized by a completed read.
+        unsafe fn into_bytes(self: Arc<Self>, len: usize) -> Vec<u8> {
+            let page = Arc::into_inner(self).expect("lent buffer dropped before reading");
+            let bytes = page.bytes.into_inner();
+            bytes[..len]
+                .iter()
+                // SAFETY: caller guarantees `bytes[..len]` was initialized.
+                .map(|b| unsafe { b.assume_init() })
+                .collect()
+        }
+    }
 
     fn page_of(text: &str) -> AlignedBuf {
         let mut buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
@@ -189,6 +234,62 @@ mod test {
             let buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
             assert!(block_on(io_worker.read_exact_at(buf, FilePosition::new(2, 0))).is_err());
             assert!(IoWorker::new(NonZero::new(4).unwrap(), Vec::new()).is_err());
+        });
+    }
+
+    #[test]
+    fn reads_into_uninitialized_lent_buffer() {
+        crate::io::test_schedule::TestSchedule::check(|| {
+            const HALF: usize = PAGE_SIZE / 2;
+            let expected: Vec<u8> = (0..PAGE_SIZE).map(|i| (i % 251) as u8).collect();
+            let files = scratch_files(2);
+            files[1].write_at(&expected[..HALF], 0).unwrap();
+
+            let io_worker = IoWorker::new(NonZero::new(4).unwrap(), files).unwrap();
+            let start = FilePosition::new(0, 0);
+
+            let mut write_buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+            write_buf.as_mut_slice().copy_from_slice(&expected);
+            block_on(
+                io_worker
+                    .write(vec![PageWrite {
+                        buf: write_buf,
+                        at: start,
+                    }])
+                    .unwrap(),
+            )
+            .unwrap();
+
+            let page = UninitPage::new();
+            let read_buf = block_on(io_worker.read_exact_at(page.lend(), start)).unwrap();
+            drop(read_buf);
+            // SAFETY: `read_exact_at` initialized all `PAGE_SIZE` bytes.
+            assert_eq!(unsafe { page.into_bytes(PAGE_SIZE) }, expected);
+
+            let eof = FilePosition::new(0, PAGE_SIZE_U64);
+            let eof_page = UninitPage::new();
+            let err = block_on(io_worker.read_exact_at(eof_page.lend(), eof)).unwrap_err();
+            assert!(
+                matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+                "expected UnexpectedEof, got {err:?}"
+            );
+
+            let short_page = UninitPage::new();
+            let (_, read_len) =
+                block_on(io_worker.read_at(short_page.lend(), eof).unwrap()).unwrap();
+            assert_eq!(read_len, 0);
+
+            let partial_page = UninitPage::new();
+            let (partial_buf, read_len) = block_on(
+                io_worker
+                    .read_at(partial_page.lend(), FilePosition::new(1, 0))
+                    .unwrap(),
+            )
+            .unwrap();
+            drop(partial_buf);
+            assert_eq!(read_len, HALF);
+            // SAFETY: `read_at` initialized the first `HALF` bytes.
+            assert_eq!(unsafe { partial_page.into_bytes(HALF) }, expected[..HALF]);
         });
     }
 
