@@ -343,6 +343,12 @@ impl T4Caching {
     ) -> object_store::Result<Option<Bytes>> {
         let intent = extensions.get::<ReadIntent>().copied();
         let path = location.as_ref().as_bytes();
+        if let Some(bytes) =
+            self.cache_store
+                .try_read_resident_block(path, e_tag, size, range.clone(), intent)
+        {
+            return Ok(Some(bytes));
+        }
         let started = self
             .cache_store
             .start_read(path, e_tag, size, range, intent, self.network.read_policy())

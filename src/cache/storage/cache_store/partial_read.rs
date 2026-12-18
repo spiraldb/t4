@@ -8,28 +8,62 @@ use crate::cache::policy::{Admit, PlannedGet};
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::in_flight::FetchClaim;
 use crate::cache::storage::index::{FileVersion, PlannedBlock};
+use crate::cache::storage::memory::{MemoryChunkReader, MemoryPool};
 use crate::io::error::Result;
+use crate::io::sync::Arc;
 
 use super::fill::FetchedOutput;
 
 #[derive(Debug)]
+enum ReadDestination {
+    /// No output buffer allocated yet; allocates a `ReadOutput` on demand unless the entire read
+    /// finishes zero-copy from a single resident memory chunk, landed block, or empty range.
+    Deferred(Range<u64>),
+    /// The entire read was satisfied zero-copy without allocating a `ReadOutput`.
+    Ready { asked: Range<u64>, bytes: Bytes },
+    /// A caller-provided or lazily allocated page-aligned buffer.
+    Output(ReadOutput),
+}
+
+#[derive(Debug)]
 pub(in crate::cache) struct PartialRead {
     pub(super) version: FileVersion,
-    pub(super) output: ReadOutput,
+    destination: ReadDestination,
     pub(super) fetches: Vec<PlannedFetch>,
 }
 
 impl PartialRead {
-    pub(super) fn new(version: FileVersion, output: ReadOutput) -> Self {
+    pub(super) fn deferred(version: FileVersion, asked: Range<u64>) -> Self {
+        let destination = if asked.is_empty() {
+            ReadDestination::Ready {
+                asked,
+                bytes: Bytes::new(),
+            }
+        } else {
+            ReadDestination::Deferred(asked)
+        };
         Self {
             version,
-            output,
+            destination,
+            fetches: Vec::new(),
+        }
+    }
+
+    pub(super) fn into_output(version: FileVersion, output: ReadOutput) -> Self {
+        Self {
+            version,
+            destination: ReadDestination::Output(output),
             fetches: Vec::new(),
         }
     }
 
     pub(in crate::cache) fn bytes(&self) -> Range<u64> {
-        self.output.asked()
+        match &self.destination {
+            ReadDestination::Deferred(asked) | ReadDestination::Ready { asked, .. } => {
+                asked.clone()
+            }
+            ReadDestination::Output(output) => output.asked(),
+        }
     }
 
     pub(in crate::cache) fn fetches(&self) -> Vec<Range<u64>> {
@@ -39,29 +73,103 @@ impl PartialRead {
             .collect()
     }
 
+    pub(super) fn output_mut(&mut self) -> Result<&mut ReadOutput> {
+        if let ReadDestination::Deferred(asked) = &self.destination {
+            let output = ReadOutput::new(asked.clone())?;
+            self.destination = ReadDestination::Output(output);
+        }
+        match &mut self.destination {
+            ReadDestination::Output(output) => Ok(output),
+            ReadDestination::Deferred(_) => unreachable!("transitioned above"),
+            ReadDestination::Ready { .. } => {
+                unreachable!("a zero-copy single-block read has no other blocks to write")
+            }
+        }
+    }
+
     pub(super) fn lend_for_block(&mut self, block: Range<u64>) -> Result<Option<FetchedOutput>> {
-        let Some(pages) = self.output.pages_over(block) else {
+        let output = self.output_mut()?;
+        let Some(pages) = output.pages_over(block) else {
             return Ok(None);
         };
         let start = pages.start;
-        let (pages, fill) = self.output.lend(pages)?;
+        let (pages, fill) = output.lend(pages)?;
         Ok(Some(FetchedOutput::new(pages, fill, start)))
     }
 
     /// `None` while a read from disk it started still writes them, as after one failed.
     pub(in crate::cache) fn into_bytes(self) -> Option<Bytes> {
-        self.output.into_bytes()
+        match self.destination {
+            ReadDestination::Deferred(asked) => asked.is_empty().then(Bytes::new),
+            ReadDestination::Ready { bytes, .. } => Some(bytes),
+            ReadDestination::Output(output) => output.into_bytes(),
+        }
     }
 
     pub(in crate::cache) fn filled_in_place(self) -> bool {
-        self.output.filled_in_place()
+        match self.destination {
+            ReadDestination::Output(output) => output.filled_in_place(),
+            ReadDestination::Deferred(_) | ReadDestination::Ready { .. } => false,
+        }
     }
 
-    pub(super) fn place_from_chunk(&mut self, block: &PlannedBlock, chunk: &[u8]) {
+    pub(super) fn place_memory_hit(
+        &mut self,
+        block: &PlannedBlock,
+        reader: MemoryChunkReader<'_>,
+        pool: &Arc<MemoryPool>,
+    ) -> Result<()> {
         let wanted = block.window().bytes();
         let at = block.object_range().start + u64::from(wanted.start);
-        self.output
+        let end = block.object_range().start + u64::from(wanted.end);
+        let slice = wanted.start as usize..wanted.end as usize;
+        let reader = if self.covers_deferred(at..end) {
+            match reader.try_into_bytes(pool, slice.clone()) {
+                Ok(bytes) => {
+                    self.destination = ReadDestination::Ready {
+                        asked: at..end,
+                        bytes,
+                    };
+                    return Ok(());
+                }
+                Err(reader) => reader,
+            }
+        } else {
+            reader
+        };
+        self.output_mut()?.copy_in(at, &reader.bytes()[slice]);
+        Ok(())
+    }
+
+    /// A landed block's `Bytes` starts at a page boundary, so slicing it preserves 4 KiB
+    /// offset alignment without copying.
+    pub(super) fn place_landed(&mut self, block: &PlannedBlock, chunk: Bytes) -> Result<()> {
+        let wanted = block.window().bytes();
+        let at = block.object_range().start + u64::from(wanted.start);
+        let end = block.object_range().start + u64::from(wanted.end);
+        let slice = wanted.start as usize..wanted.end as usize;
+        if self.covers_deferred(at..end) {
+            debug_assert!((chunk.as_ptr() as usize).is_multiple_of(crate::PAGE_SIZE));
+            self.destination = ReadDestination::Ready {
+                asked: at..end,
+                bytes: chunk.slice(slice),
+            };
+            return Ok(());
+        }
+        self.output_mut()?.copy_in(at, &chunk[slice]);
+        Ok(())
+    }
+
+    pub(super) fn place_from_chunk(&mut self, block: &PlannedBlock, chunk: &[u8]) -> Result<()> {
+        let wanted = block.window().bytes();
+        let at = block.object_range().start + u64::from(wanted.start);
+        self.output_mut()?
             .copy_in(at, &chunk[wanted.start as usize..wanted.end as usize]);
+        Ok(())
+    }
+
+    fn covers_deferred(&self, block_asked: Range<u64>) -> bool {
+        matches!(&self.destination, ReadDestination::Deferred(asked) if *asked == block_asked)
     }
 
     pub(super) fn offset(within_read: u64) -> usize {

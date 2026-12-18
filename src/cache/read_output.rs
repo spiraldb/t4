@@ -20,6 +20,8 @@ pub(super) struct ReadOutput {
     start: u64,
     asked: Range<u64>,
     #[cfg(debug_assertions)]
+    padding_zeroed: bool,
+    #[cfg(debug_assertions)]
     written: Vec<Range<u64>>,
 }
 
@@ -27,6 +29,28 @@ impl ReadOutput {
     pub(super) fn new(asked: Range<u64>) -> Result<Self> {
         let memory = OutputMemory::new(Self::index(Self::padded_len(&asked)))?;
         Self::over_memory(asked, memory)
+    }
+
+    /// Allocates page-rounded output and zeroes its head and tail padding, for direct writes
+    /// that flush whole pages to disk (`LandedBlock`).
+    pub(super) fn new_zeroed_padding(asked: Range<u64>) -> Result<Self> {
+        let memory = OutputMemory::new(Self::index(Self::padded_len(&asked)))?;
+        let start = asked.start / PAGE_SIZE_U64 * PAGE_SIZE_U64;
+        let end = start + Self::padded_len(&asked);
+        // SAFETY: both runs lie within the allocation, which nothing else holds yet.
+        unsafe {
+            let base = memory.ptr.as_ptr();
+            base.write_bytes(0, Self::index(asked.start - start));
+            base.add(Self::index(asked.end - start))
+                .write_bytes(0, Self::index(end - asked.end));
+        }
+        let output = Self::over_memory(asked, memory)?;
+        #[cfg(debug_assertions)]
+        let output = Self {
+            padding_zeroed: true,
+            ..output
+        };
+        Ok(output)
     }
 
     /// # Safety
@@ -61,19 +85,12 @@ impl ReadOutput {
 
     fn over_memory(asked: Range<u64>, memory: OutputMemory) -> Result<Self> {
         let start = asked.start / PAGE_SIZE_U64 * PAGE_SIZE_U64;
-        let end = start + Self::padded_len(&asked);
-        // Nothing reads into the rounding's bytes: zero them so the buffer ends initialized.
-        // SAFETY: both runs lie within the allocation, which nothing else holds yet.
-        unsafe {
-            let base = memory.ptr.as_ptr();
-            base.write_bytes(0, Self::index(asked.start - start));
-            base.add(Self::index(asked.end - start))
-                .write_bytes(0, Self::index(end - asked.end));
-        }
         Ok(Self {
             memory: Arc::new(memory),
             start,
             asked,
+            #[cfg(debug_assertions)]
+            padding_zeroed: false,
             #[cfg(debug_assertions)]
             written: Vec::new(),
         })
@@ -104,13 +121,16 @@ impl ReadOutput {
     /// Faulted in on the reading task: a direct read pins its pages on the one I/O worker,
     /// and zeroing every read's fresh pages there caps the disk tier
     /// (`doc/04-multi-device.md`, "Measured"). A copy faults in its own.
+    ///
+    /// On slice-based backends (`blocking` / `simulated`), the lent pages are also zeroed here
+    /// before being passed as `&mut [u8]`.
     pub(super) fn lend_to_disk_read(
         &mut self,
         pages: Range<u64>,
     ) -> Result<(AlignedBuf, OutputFill)> {
         let (lent, fill) = self.lend(pages.clone())?;
         self.memory
-            .fault_in(Self::index(pages.start - self.start), lent.len());
+            .prepare_for_disk_read(Self::index(pages.start - self.start), lent.len());
         Ok((lent, fill))
     }
 
@@ -145,7 +165,22 @@ impl ReadOutput {
 
     pub(super) fn into_bytes(self) -> Option<Bytes> {
         let (memory, at, len) = self.take_filled()?;
-        Some(Bytes::from_owner(FilledOutput(memory)).slice(at..at + len))
+        if len == 0 {
+            return Some(Bytes::new());
+        }
+        Some(Bytes::from_owner(FilledOutput { memory, at, len }))
+    }
+
+    /// Returns the full page-rounded `Bytes` (length `padded_len`), keeping provenance over
+    /// the zeroed tail padding for whole-page direct disk writes (`LandedBlock`).
+    pub(super) fn into_padded_bytes(self) -> Option<Bytes> {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.padding_zeroed,
+            "into_padded_bytes requires zeroed padding"
+        );
+        let (memory, _, _) = self.take_filled()?;
+        Some(Bytes::from_owner(PaddedFilledOutput(memory)))
     }
 
     fn take_filled(self) -> Option<(OutputMemory, usize, usize)> {
@@ -266,9 +301,12 @@ impl OutputMemory {
         })
     }
 
-    #[cfg_attr(not(target_os = "linux"), expect(unused_variables))]
-    fn fault_in(&self, at: usize, len: usize) {
-        #[cfg(target_os = "linux")]
+    fn prepare_for_disk_read(&self, at: usize, len: usize) {
+        #[cfg(all(
+            feature = "io-uring",
+            target_os = "linux",
+            not(all(feature = "shuttle", any(test, t4_simulated)))
+        ))]
         // SAFETY: the output's own pages; populating them changes none of their bytes.
         unsafe {
             libc::madvise(
@@ -276,6 +314,17 @@ impl OutputMemory {
                 len,
                 libc::MADV_POPULATE_WRITE,
             );
+        }
+        #[cfg(not(all(
+            feature = "io-uring",
+            target_os = "linux",
+            not(all(feature = "shuttle", any(test, t4_simulated)))
+        )))]
+        // SAFETY: `at..at + len` lies within this allocation and belongs exclusively to the
+        // just-lent disk read (`note_written`); zeroing initializes it before slice-based
+        // backends (`blocking` / `simulated`) form `&mut [u8]`.
+        unsafe {
+            self.ptr.add(at).as_ptr().write_bytes(0, len);
         }
     }
 }
@@ -289,11 +338,26 @@ impl Drop for OutputMemory {
     }
 }
 
-struct FilledOutput(OutputMemory);
+struct FilledOutput {
+    memory: OutputMemory,
+    at: usize,
+    len: usize,
+}
 
 impl AsRef<[u8]> for FilledOutput {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: every byte is written, and no lent buffer is left to write more (`into_bytes`).
+        // SAFETY: `at..at + len` lies within the allocation, every byte in it was written,
+        // and no lent buffer is left to write more (`into_bytes`).
+        unsafe { std::slice::from_raw_parts(self.memory.ptr.add(self.at).as_ptr(), self.len) }
+    }
+}
+
+struct PaddedFilledOutput(OutputMemory);
+
+impl AsRef<[u8]> for PaddedFilledOutput {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: every byte in the allocation is written or zeroed (`new_zeroed_padding`),
+        // and no lent buffer is left to write more (`into_padded_bytes`).
         unsafe { std::slice::from_raw_parts(self.0.ptr.as_ptr(), self.0.len) }
     }
 }
@@ -340,6 +404,11 @@ mod tests {
         let (lent, fill) = output.lend(0..PAGE).unwrap();
         drop((lent, fill));
         assert!(!output.filled_in_place());
+
+        let mut output = ReadOutput::new_zeroed_padding(0..100).unwrap();
+        let (lent, fill) = output.lend(0..PAGE).unwrap();
+        drop((lent, fill));
+        assert!(output.into_padded_bytes().is_none());
     }
 
     #[test]
@@ -381,6 +450,29 @@ mod tests {
     fn an_empty_read_takes_no_bytes() {
         let output = ReadOutput::new(5..5).unwrap();
         assert_eq!(output.into_bytes().unwrap(), Bytes::new());
+    }
+
+    #[test]
+    fn into_bytes_preserves_page_offset_alignment_without_padding_zeroing() {
+        let mut output = ReadOutput::new(137..PAGE + 29).unwrap();
+        let data: Vec<u8> = (0..(PAGE + 29 - 137) as usize)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        output.copy_in(137, &data);
+        let bytes = output.into_bytes().unwrap();
+        assert_eq!(bytes, data);
+        assert_eq!(bytes.as_ptr() as u64 % PAGE, 137 % PAGE);
+    }
+
+    #[test]
+    fn zeroed_padding_output_zeroes_tail_and_returns_full_padded_pages() {
+        let mut output = ReadOutput::new_zeroed_padding(0..100).unwrap();
+        output.copy_in(0, &[7; 100]);
+        let full_page = output.into_padded_bytes().unwrap();
+        assert_eq!(full_page.len(), PAGE as usize);
+        assert_eq!(full_page.as_ptr() as u64 % PAGE, 0);
+        assert_eq!(&full_page[..100], &[7; 100]);
+        assert!(full_page[100..].iter().all(|&byte| byte == 0));
     }
 
     #[test]

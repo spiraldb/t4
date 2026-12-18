@@ -2243,6 +2243,53 @@ fn racing_footers_races_cold_tails_when_opted_in() {
     });
 }
 
+#[cfg(feature = "shuttle")]
+#[test]
+fn warm_single_chunk_file_handle_read_is_zero_copy_and_aligned() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("hot");
+        let size = 2 * MIB + 100;
+        let data = file_bytes(size, 0);
+        put(inner.as_ref(), &path, &data);
+
+        let file = block_on(store.open(&path)).unwrap();
+        // Warm blocks 0 and 1 into RAM.
+        let cold = block_on(file.read(0..2 * MIB, None)).unwrap();
+        assert_eq!(cold, data.slice(..2 * MIB as usize));
+        drop(cold);
+        inner.take_asked();
+
+        let cache_store = store.cache_store();
+        let owned = cache_store.owned().unwrap();
+        for range in [0..4096, 100..4200, 4095..4097, MIB + 3..MIB + 4099] {
+            let bytes = block_on(file.read(range.clone(), None)).unwrap();
+            assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
+            assert!(agrees_with_its_offset(&bytes, range.start), "{range:?}");
+            assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+            // The returned slice pins a resident chunk in memory rather than copying.
+            let held = owned
+                .check_at_rest()
+                .expect_err("zero-copy Bytes holds chunk pin until dropped");
+            assert!(
+                held.contains("memory") && held.contains("is held"),
+                "{held}"
+            );
+            drop(bytes);
+            owned.check_at_rest().unwrap();
+        }
+
+        // Warm multi-chunk and mixed RAM + remote reads also preserve 4 KiB offset alignment.
+        for range in [100..MIB + 50, MIB + 13..size] {
+            let bytes = block_on(file.read(range.clone(), None)).unwrap();
+            assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
+            assert!(agrees_with_its_offset(&bytes, range.start), "{range:?}");
+            drop(bytes);
+            owned.check_at_rest().unwrap();
+        }
+    });
+}
+
 #[cfg(not(feature = "shuttle"))]
 mod processes;
 #[cfg(feature = "shuttle")]

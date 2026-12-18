@@ -680,3 +680,112 @@ fn fills_bound_for_disk_land_beside_a_one_chunk_memory_until_the_queue_is_full()
         cache.check_at_rest().unwrap();
     });
 }
+
+#[test]
+fn holding_zero_copy_bytes_across_fills_and_evictions_on_small_pool_never_deadlocks_or_corrupts() {
+    explore(|| {
+        // Tiny 2-chunk RAM pool: caller-pin budget allows 1 chunk pinned and keeps 1 evictable.
+        let (cache, _policy) = cache(2, 2);
+        let (a, b, c, d) = (
+            resolve(&cache, b"a"),
+            resolve(&cache, b"b"),
+            resolve(&cache, b"c"),
+            resolve(&cache, b"d"),
+        );
+        read(&cache, &a, true);
+        read(&cache, &b, true);
+        let chunk_a = memory_chunk(&cache, &a).unwrap();
+
+        // Hold Bytes for both resident blocks before concurrent fills and evictions run.
+        let held_a = cache
+            .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+            .unwrap();
+        assert_eq!(
+            held_a.as_ptr() as usize,
+            cache.tiers.memory.chunk_addr(chunk_a),
+            "first held block is zero-copy"
+        );
+        let held_b = cache
+            .try_read_resident_block(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+            .unwrap();
+        assert_eq!(
+            cache.tiers.memory.caller_pinned_chunks(),
+            1,
+            "second block falls back to copy so one chunk stays evictable"
+        );
+
+        let filler = spawn(&cache, move |cache| {
+            read(cache, &c, true);
+            read(cache, &d, true);
+        });
+        let evictor = spawn(&cache, move |cache| {
+            cache.tiers.evict_from_memory(chunk_a);
+            let read_c =
+                block_on(cache.read(&c, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+            if read_c.fetches().is_empty() {
+                assert_eq!(read_c.into_bytes().unwrap(), contents(b"c"));
+            }
+        });
+        join_all([filler, evictor]);
+
+        // Both caller-held slices stay intact across eviction and chunk reuse.
+        assert_eq!(held_a, contents(b"a"));
+        assert_eq!(held_b, contents(b"b"));
+        drop(held_a);
+        drop(held_b);
+        assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 0);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn dropping_zero_copy_bytes_concurrently_with_fills_and_evictions_never_corrupts_or_leaks() {
+    explore(|| {
+        let (cache, _policy) = cache(2, 2);
+        let (a, b, c) = (
+            resolve(&cache, b"a"),
+            resolve(&cache, b"b"),
+            resolve(&cache, b"c"),
+        );
+        read(&cache, &a, true);
+        read(&cache, &b, true);
+        let chunk_a = memory_chunk(&cache, &a).unwrap();
+
+        let held_a = cache
+            .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+            .unwrap();
+        assert_eq!(
+            held_a.as_ptr() as usize,
+            cache.tiers.memory.chunk_addr(chunk_a),
+            "held slice is zero-copy"
+        );
+
+        let dropper = spawn(&cache, move |cache| {
+            // Concurrent readers and drops race with eviction and chunk reuse.
+            let second_a = cache.try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None);
+            assert_eq!(held_a, contents(b"a"));
+            drop(held_a);
+            if let Some(second_a) = second_a {
+                assert_eq!(second_a, contents(b"a"));
+                drop(second_a);
+            }
+            if let Some(hit_b) =
+                cache.try_read_resident_block(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+            {
+                assert_eq!(hit_b, contents(b"b"));
+            }
+        });
+        let evictor = spawn(&cache, move |cache| {
+            cache.tiers.evict_from_memory(chunk_a);
+            read(cache, &c, true);
+        });
+        let reader = spawn(&cache, move |cache| {
+            read(cache, &b, true);
+            read(cache, &c, true);
+        });
+        join_all([dropper, evictor, reader]);
+
+        assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 0);
+        cache.check_at_rest().unwrap();
+    });
+}

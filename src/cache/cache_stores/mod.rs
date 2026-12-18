@@ -26,6 +26,18 @@ use shared::OwnerConnection;
 pub(super) use shared::SharedCacheStore;
 
 pub(super) trait CacheStore: Send + Sync {
+    /// Fast path for a read already resident in a single local memory chunk: no round, no futures, no copy.
+    fn try_read_resident_block(
+        &self,
+        _path: &[u8],
+        _e_tag: &str,
+        _size: u64,
+        _range: Range<u64>,
+        _intent: Option<ReadIntent>,
+    ) -> Option<Bytes> {
+        None
+    }
+
     fn start_read<'s>(
         &'s self,
         path: &'s [u8],

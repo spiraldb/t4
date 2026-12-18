@@ -255,6 +255,23 @@ impl ChunkPin<'_> {
         OwnedChunkHold::new(self.table, self.chunk, tier)
     }
 
+    pub(in crate::cache::storage) fn into_owned<T: ChunkTier>(
+        self,
+        tier: &Arc<T>,
+    ) -> OwnedChunkHold<T> {
+        assert!(
+            std::ptr::eq(self.table, tier.chunk_table()),
+            "a hold names the tier its chunk is in"
+        );
+        let chunk = self.chunk;
+        // The pin's count goes on as the owned hold's.
+        std::mem::forget(self);
+        OwnedChunkHold {
+            tier: Arc::clone(tier),
+            chunk,
+        }
+    }
+
     pub(in crate::cache::storage) fn unpublish(&self) -> bool {
         self.table.unpublish(self.chunk)
     }
@@ -289,6 +306,14 @@ impl<T: ChunkTier> OwnedChunkHold<T> {
             tier: Arc::clone(tier),
             chunk,
         }
+    }
+
+    pub(in crate::cache::storage) fn tier(&self) -> &Arc<T> {
+        &self.tier
+    }
+
+    pub(in crate::cache::storage) fn chunk(&self) -> ChunkId {
+        self.chunk
     }
 }
 
@@ -388,6 +413,19 @@ mod tests {
         let pin = lease.publish(block(1));
         assert!(pin.unpublish());
         drop(pin);
+        assert_eq!(table.free_count(), 0);
+        drop(hold);
+        assert_eq!(table.free_count(), 1);
+    }
+
+    #[test]
+    fn a_pin_turned_into_an_owned_hold_keeps_the_chunk_until_dropped() {
+        let table = Arc::new(ChunkTable::new(1));
+        let chunk = table.allocate().unwrap().publish(block(1)).chunk();
+        let pin = table.pin(chunk).unwrap();
+        assert!(pin.unpublish());
+        let hold = pin.into_owned(&table);
+        assert_eq!(hold.chunk(), chunk);
         assert_eq!(table.free_count(), 0);
         drop(hold);
         assert_eq!(table.free_count(), 1);

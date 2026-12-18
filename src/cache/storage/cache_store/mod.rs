@@ -3,12 +3,15 @@
 use std::num::NonZeroU32;
 use std::ops::Range;
 
+use bytes::Bytes;
+
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
-use super::index::{BlockTable, FileVersion, PathTable, PlannedBlock, UncacheableObject};
+use super::index::{BlockTable, FileVersion, Location, PathTable, PlannedBlock, UncacheableObject};
 use super::memory::MemoryPool;
-use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
+use crate::cache::policy::{BlockRead, PlacementPolicy, ReadIntent, ReadPolicy};
 use crate::cache::read_output::ReadOutput;
+use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 use crate::io::error::Result;
 use crate::io::file_system::FileIdentity;
 use crate::io::sync::Arc;
@@ -111,15 +114,59 @@ impl ObjectCache {
         Ok(CacheableFile { path, version })
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
+    /// Fast path for a read already resident in a single memory chunk (or empty):
+    /// skips round planning, future boxing, and output allocation/copying.
+    pub(in crate::cache) fn try_read_resident_block(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> Option<Bytes> {
+        let e_tag = PathTable::cacheable(path, Some(e_tag), size).ok()?;
+        let version = self.tiers.paths.find(path, e_tag, size)?;
+        let end = range.end.min(version.size());
+        let start = range.start.min(end);
+        if start == end {
+            return Some(Bytes::new());
+        }
+        let block_index = start / BLOCK_SIZE_U64;
+        if (end - 1) / BLOCK_SIZE_U64 != block_index {
+            return None;
+        }
+        let block_index = u32::try_from(block_index).ok()?;
+        let key = BlockKey::new(version.id(), block_index);
+        let Location::Memory(chunk) = self.tiers.blocks.get(key)? else {
+            return None;
+        };
+        let reader = self.tiers.memory.read(chunk, key)?;
+        let context = BlockRead::new(key, version.size(), range, path, intent, true);
+        self.tiers.placement.on_memory_hit(reader.chunk(), &context);
+        let block_start = u64::from(block_index) * BLOCK_SIZE_U64;
+        let offset = (start - block_start) as usize;
+        let len = (end - start) as usize;
+        match reader.try_into_bytes(&self.tiers.memory, offset..offset + len) {
+            Ok(bytes) => Some(bytes),
+            Err(reader) => {
+                let mut output = ReadOutput::new(start..end).ok()?;
+                output.copy_in(start, &reader.bytes()[offset..offset + len]);
+                output.into_bytes()
+            }
+        }
+    }
+
     pub(in crate::cache) fn start_read<'c>(
         &'c self,
         file: &CacheableFile<'c>,
         range: Range<u64>,
         intent: Option<ReadIntent>,
         reads: &'c dyn ReadPolicy,
-    ) -> Result<(PartialRead, TierWork<'c>)> {
-        self.start_read_into(file, range, intent, reads, ReadOutput::new)
+    ) -> (PartialRead, TierWork<'c>) {
+        let plan = self.tiers.blocks.plan_read(file.version, range.clone());
+        let read = PartialRead::deferred(file.version, plan.bytes());
+        let work = TierWork::new(self, reads, *file, range, intent, plan.into_blocks());
+        (read, work)
     }
 
     pub(in crate::cache) fn start_read_into<'c>(
@@ -131,7 +178,7 @@ impl ObjectCache {
         output: impl FnOnce(Range<u64>) -> Result<ReadOutput>,
     ) -> Result<(PartialRead, TierWork<'c>)> {
         let plan = self.tiers.blocks.plan_read(file.version, range.clone());
-        let read = PartialRead::new(file.version, output(plan.bytes())?);
+        let read = PartialRead::into_output(file.version, output(plan.bytes())?);
         let work = TierWork::new(self, reads, *file, range, intent, plan.into_blocks());
         Ok((read, work))
     }
@@ -160,7 +207,7 @@ impl ObjectCache {
         intent: Option<ReadIntent>,
         reads: &'c dyn ReadPolicy,
     ) -> Result<(PartialRead, TierWork<'c>)> {
-        let (mut read, mut work) = self.start_read(file, range, intent, reads)?;
+        let (mut read, mut work) = self.start_read(file, range, intent, reads);
         Self::plan_gets(&mut read, &mut work, file, intent, reads)?;
         Ok((read, work))
     }

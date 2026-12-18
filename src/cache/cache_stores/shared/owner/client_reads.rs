@@ -19,7 +19,6 @@ use crate::cache::cache_stores::shared::protocol::{
 };
 use crate::cache::cache_stores::{InProcessRound, RoundEnd};
 use crate::cache::policy::{FetchRuns, Io, IoEvent, LocatedRead, ReadIntent, ReadPlan, ReadPolicy};
-use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::{FetchedBlocks, ObjectCache};
 use crate::io::error::Result;
@@ -326,11 +325,16 @@ impl<'c> ServedRead<'c> {
             outbox: self.outbox.clone(),
         };
         let output_span = output.as_ref().map(|&(_, span)| span);
-        let make_output = |asked: Range<u64>| match output {
-            Some((region, span)) => region.output(span, asked, std::sync::Arc::clone(&self.end)),
-            None => ReadOutput::new(asked),
+        let started = match output {
+            Some((region, span)) => {
+                InProcessRound::start_into(self.cache, &reads, file, range, intent, |asked| {
+                    region.output(span, asked, std::sync::Arc::clone(&self.end))
+                })
+            }
+            None => Ok(InProcessRound::start(
+                self.cache, &reads, file, range, intent,
+            )),
         };
-        let started = InProcessRound::start(self.cache, &reads, file, range, intent, make_output);
         let mut round = match started {
             Ok(round) => round,
             // A span that can't hold the read is the client's mistake: it breaks the protocol.
