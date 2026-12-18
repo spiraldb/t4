@@ -117,7 +117,11 @@ chunk table the frame table.
      it doesn't cache too, and the read carries the answer to the fill;
    - `on_admit(tier, chunk, block)`: a chunk took a block;
    - `pick_memory_victims(count)`, each moved to disk or dropped, and
-     `pick_disk_victims(count)`, dropped.
+     `pick_disk_victims(count)`, dropped;
+   - `spill_to_disk_when_memory_full()`, which says whether a block admitted
+     to memory lands on disk when memory is still full after eviction
+     (defaults to `false`; `ClockPolicy` returns `true`, so scans larger
+     than memory land on disk while victims drain instead of being dropped).
 
    Every hook on the read path gets the block, the file's size and path, and
    the range the read asked for. A victim the cache gives back, for want of
@@ -132,8 +136,10 @@ chunk table the frame table.
    eight, never more than a sixteenth of the tier, so a small tier isn't
    emptied for one block; up to four rounds, as a victim's chunk goes free
    only once its readers leave); a block that still finds no room isn't
-   cached. A block bound for disk lands in pages of its own, not a memory
-   chunk (`13-persistence.md`, decision 9).
+   cached, except a memory-admitted fill whose policy opts into
+   `spill_to_disk_when_memory_full()`, which lands on disk when disk can
+   take a block. A block bound for disk lands in pages of its own, not a
+   memory chunk (`13-persistence.md`, decision 9).
    Memory's moves to disk write at once, and may make the disk evict; disk
    victims are dropped, so it ends there. A chunk table, indexed by chunk
    number, holds each chunk's owner (its block's key) and a count of its
@@ -153,7 +159,8 @@ chunk table the frame table.
    `10-spiral-integration.md`, decision 7). After any reboot the cache
    starts cold, every chunk free, and refills from the
    object store, which costs time and egress, never correctness. A block
-   reaches disk only when memory evicts it or the policy admits it there,
+   reaches disk only when memory evicts it, the policy admits it there, or a
+   memory-admitted fill spills there under `spill_to_disk_when_memory_full()`,
    in a batch of plain writes; no `O_DSYNC`.
 
 ### Front end

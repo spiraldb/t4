@@ -35,6 +35,13 @@ pub trait PlacementPolicy: Send + Sync {
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim>;
 
     fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId>;
+
+    /// Whether a block admitted to memory falls back to disk when memory is still full after
+    /// eviction. Defaults to `false`, so custom policies that keep memory isolated or drop
+    /// victims never write to disk unexpectedly.
+    fn spill_to_disk_when_memory_full(&self) -> bool {
+        false
+    }
 }
 
 /// Every chunk a policy hears of or picks is below its tier's count.

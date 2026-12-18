@@ -45,4 +45,9 @@ impl PlacementPolicy for FixedPlacementPolicy {
     fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
         self.clock.pick_disk_victims(count)
     }
+
+    fn spill_to_disk_when_memory_full(&self) -> bool {
+        // Single-tier benchmarks must not silently spill memory admissions to disk.
+        false
+    }
 }

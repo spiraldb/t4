@@ -59,6 +59,10 @@ impl PlacementPolicy for ClockPolicy {
     fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
         self.disk.pick(count)
     }
+
+    fn spill_to_disk_when_memory_full(&self) -> bool {
+        true
+    }
 }
 
 /// Every atomic is relaxed: the cache checks each victim against its chunk table, so these

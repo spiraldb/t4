@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
+use std::num::NonZeroU8;
 
 use crate::cache::policy::{
-    Admit, BlockRead, DiskHit, MemoryVictim, PlacementPolicy, Tier, VictimAction,
+    Admit, BlockRead, BlockSource, DiskHit, IoEvent, LocatedRead, MemoryVictim, PlacementPolicy,
+    PlannedGet, ReadPlan, ReadPolicy, Tier, VictimAction,
 };
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::sync::Mutex;
@@ -104,4 +106,24 @@ impl PlacementPolicy for TestPolicy {
     fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
         self.pop(Tier::Disk, count)
     }
+}
+
+pub(super) struct RacesInFlight;
+
+impl ReadPolicy for RacesInFlight {
+    fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+        let mut gets: Vec<_> = read.remote_runs().map(PlannedGet::once).collect();
+        for block in read.blocks() {
+            if let Some(BlockSource::InFlight { requests }) = read.source(block) {
+                let race = u8::try_from(requests + 1).unwrap();
+                gets.push(PlannedGet::new(
+                    block..block + 1,
+                    NonZeroU8::new(race).unwrap(),
+                ));
+            }
+        }
+        ReadPlan::new(gets)
+    }
+
+    fn on_io(&self, _event: &IoEvent<'_>) {}
 }
