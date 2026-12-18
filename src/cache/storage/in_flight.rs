@@ -107,6 +107,7 @@ struct FetchState {
 pub(in crate::cache) enum FetchEnd {
     Cached(Location),
     Passed(Bytes),
+    Pieces(Arc<Vec<Bytes>>),
     Abandoned,
 }
 
@@ -211,8 +212,13 @@ impl FetchClaim {
         self.end(location.map(FetchEnd::Cached));
     }
 
-    pub(in crate::cache) fn passed(mut self, bytes: Bytes) {
-        self.end(Some(FetchEnd::Passed(bytes)));
+    pub(in crate::cache) fn passed(mut self, mut pieces: Vec<Bytes>) {
+        let block = if pieces.len() == 1 {
+            FetchEnd::Passed(pieces.pop().unwrap())
+        } else {
+            FetchEnd::Pieces(Arc::new(pieces))
+        };
+        self.end(Some(block));
     }
 
     /// Serves the block's waiting reads, and the reads that find it, from `bytes` until it ends.
@@ -304,7 +310,7 @@ mod tests {
             let fetch = in_flight.get(key(0)).unwrap();
             let mut ended = Box::pin(fetch.ended());
             assert_eq!((&mut ended).now_or_never(), None);
-            claim.passed(Bytes::from_static(b"the block"));
+            claim.passed(vec![Bytes::from_static(b"the block")]);
             let passed = FetchEnd::Passed(Bytes::from_static(b"the block"));
             assert_eq!(ended.now_or_never(), Some(passed.clone()));
             assert_eq!(fetch.ended().now_or_never(), Some(passed), "every waiter");

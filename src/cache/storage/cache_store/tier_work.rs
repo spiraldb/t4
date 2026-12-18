@@ -300,6 +300,13 @@ impl<'c> TierWork<'c> {
                     read.place_from_chunk(block, &bytes)?;
                     continue;
                 }
+                FetchEnd::Pieces(pieces) => {
+                    let range = block.object_range();
+                    read.lend_for_block(range.clone())?
+                        .expect("a waiter requested this block")
+                        .fill_from(range, &pieces);
+                    continue;
+                }
                 FetchEnd::Abandoned => HeldBlock::Remote,
             };
             match held {

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::PoisonError;
 use std::task::{Context, Poll, Waker};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures_util::FutureExt;
 use futures_util::future::{AbortHandle, Abortable, LocalBoxFuture, join};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -461,7 +461,7 @@ impl<'c> ServedRead<'c> {
             let frame = self.next_frame().await;
             let landed = match frame {
                 ClientFrame::Land { fetch, bytes, .. } => match fetches.get_mut(fetch as usize) {
-                    Some(landing) => landing.land(&bytes).await,
+                    Some(landing) => landing.land(bytes).await,
                     None => Err("fetch number: of no fetch"),
                 },
                 ClientFrame::LandStaged { fetch, staged, .. } => {
@@ -549,7 +549,7 @@ impl LandingFetch<'_> {
         !matches!(self, Self::Settled)
     }
 
-    async fn land(&mut self, bytes: &[u8]) -> std::result::Result<(), &'static str> {
+    async fn land(&mut self, bytes: impl Buf) -> std::result::Result<(), &'static str> {
         match self {
             Self::Landing(blocks) => {
                 if blocks.land(bytes).await.is_err() {
