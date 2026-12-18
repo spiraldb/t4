@@ -688,7 +688,7 @@ fn a_fetch_bringing_more_than_it_holds_is_refused() {
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
         let mut read = block_on(cache.read(&file, 0..MIB, None, &FetchRuns::default())).unwrap();
         let mut blocks = cache.receive(&mut read, 0..MIB).unwrap();
-        assert!(block_on(blocks.land(&file_bytes(MIB + 1))).is_err());
+        assert!(block_on(blocks.land(&file_bytes(MIB + 1)[..])).is_err());
     });
 }
 
