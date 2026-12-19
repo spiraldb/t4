@@ -1,12 +1,19 @@
 //! `t4`: a cache for object stores, in memory and on a local NVMe drive.
 //! Start from [`T4Caching::builder`].
 
+// The loop in FreeChunks::word_with_a_free_chunk uses a Verus attribute on an expression.
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
+
+#[cfg(all(verus_only, not(feature = "verus")))]
+compile_error!("Enable the verus feature with cargo verus focus --features verus.");
+
 #[cfg(unix)]
 mod cache;
 mod io;
 
 use std::num::NonZeroU32;
 
+#[cfg(verus_only)]
 use vstd::prelude::*;
 
 #[cfg(unix)]
@@ -35,15 +42,14 @@ pub mod __fuzz {
     pub use crate::cache::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
 }
 
-verus! {
-
+#[cfg_attr(verus_only, verus_verify)]
 pub const PAGE_SIZE: usize = 4096;
 
+#[cfg_attr(verus_only, verus_verify)]
 pub const PAGE_SIZE_U32: u32 = PAGE_SIZE as u32;
 
+#[cfg_attr(verus_only, verus_verify)]
 pub const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
-
-} // verus!
 
 pub const PAGE_SIZE_NZ_U32: NonZeroU32 = match NonZeroU32::new(PAGE_SIZE_U32) {
     Some(value) => value,
