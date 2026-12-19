@@ -208,6 +208,14 @@
               };
               workspaceArtifacts = craneLib.buildDepsOnly workspaceArgs;
 
+              # Pre-merge benchmark smoke and invariant guardrails (dev profile, offline).
+              benchSmokeArgs = commonArgs // {
+                pname = "t4-bench-smoke";
+                cargoExtraArgs = "--locked --offline --package t4-bench";
+                nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
+              };
+              benchSmokeArtifacts = craneLib.buildDepsOnly benchSmokeArgs;
+
               checkArgs = commonArgs // {
                 doInstallCargoArtifacts = false;
               };
@@ -249,6 +257,27 @@
                 // {
                   cargoArtifacts = workspaceArtifacts;
                   doInstallCargoArtifacts = false;
+                }
+              );
+              bench-smoke = craneLib.mkCargoDerivation (
+                benchSmokeArgs
+                // {
+                  cargoArtifacts = benchSmokeArtifacts;
+                  doCheck = false;
+                  doInstallCargoArtifacts = false;
+                  buildPhaseCargoCommand = ''
+                    cargoWithProfile test --locked --offline --package t4-bench --lib --benches
+                    cargoWithProfile build --locked --offline --package t4-bench --bin tier_workload --bin cold_reads --bin disk_restart
+                    bin_dir="''${CARGO_TARGET_DIR:-target}/debug"
+                    tmp="$(mktemp -d)"
+                    trap 'rm -rf "$tmp"' EXIT
+                    "$bin_dir/tier_workload" --dir "$tmp/wl" --smoke --keep-page-cache --out-json "$tmp/wl.json"
+                    "$bin_dir/cold_reads" --cache t4 --dir "$tmp/cold" --blocks 8 --in-flight 4 --passes 1 --keep-page-cache --out "$tmp/cold.csv"
+                    awk -F, 'END { if (NR < 2) { print "cold_reads smoke produced no data rows" > "/dev/stderr"; exit 1 } } NR > 1 && ($9 != 0 || $10 != 0 || $11 != 0) { print "cold_reads smoke integrity failure:", $0 > "/dev/stderr"; exit 1 }' "$tmp/cold.csv"
+                    mkdir -p "$tmp/restart"
+                    "$bin_dir/disk_restart" --dir "$tmp/restart" --blocks 8 --file-blocks 4 --restarts 1 --in-flight 4 --memory-mib 4 --out "$tmp/restart.csv"
+                    awk -F, 'END { if (restarts < 1) { print "disk_restart smoke produced no restart rows" > "/dev/stderr"; exit 1 } } NR > 1 && $2 ~ /^[0-9]+$/ { restarts++; if ($9 != 0) { print "disk_restart smoke refetch failure:", $0 > "/dev/stderr"; exit 1 } }' "$tmp/restart.csv"
+                  '';
                 }
               );
             };
