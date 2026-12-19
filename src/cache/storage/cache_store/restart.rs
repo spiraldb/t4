@@ -23,7 +23,7 @@ impl Tiers {
 }
 
 impl ObjectCache {
-    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
     pub(in crate::cache) fn replay_log(
         log: &std::path::Path,
         first: &std::path::Path,
@@ -37,7 +37,10 @@ impl ObjectCache {
             .replay()
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(all(
+        feature = "object-store",
+        any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
+    ))]
     pub(in crate::cache) fn abandon_persistence(&self) {
         if let Some(log) = self.tiers.disk.as_ref().and_then(|disk| disk.files.log()) {
             log.abandon();

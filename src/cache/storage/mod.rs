@@ -6,7 +6,7 @@ mod index;
 mod memory;
 mod persistence;
 
-#[cfg(feature = "__fuzz")]
+#[cfg(all(feature = "__fuzz", feature = "object-store"))]
 pub use cache_store::VersionBytes;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use cache_store::{FuzzedLogBase, FuzzedVersion};

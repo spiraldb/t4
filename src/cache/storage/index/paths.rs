@@ -1,35 +1,39 @@
 use std::ops::Range;
 
 use bbtree::BBTreeMap;
+#[cfg(verus_only)]
 use vstd::prelude::*;
 
 use crate::cache::InsertOrAbort;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, FileVersionId};
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 
-verus! {
-
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache) struct FileVersion {
     id: FileVersionId,
     size: u64,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl FileVersion {
     /// Less a block, so the number one past an object's last block is a block number too.
     pub(in crate::cache) const MAX_SIZE: u64 = (BlockKey::INDEX_LIMIT - 1) as u64 * BLOCK_SIZE_U64;
 
-    #[verifier::type_invariant]
-    spec fn within_max_size(self) -> bool {
-        self.size <= Self::MAX_SIZE
-    }
+    #[cfg(verus_only)]
+    verus_impl! {
+        #[verifier::type_invariant]
+        spec fn within_max_size(self) -> bool {
+            self.size <= Self::MAX_SIZE
+        }
 
-    pub(in crate::cache) closed spec fn spec_id(self) -> FileVersionId {
-        self.id
-    }
+        pub(in crate::cache) closed spec fn spec_id(self) -> FileVersionId {
+            self.id
+        }
 
-    pub(in crate::cache) closed spec fn spec_size(self) -> u64 {
-        self.size
+        pub(in crate::cache) closed spec fn spec_size(self) -> u64 {
+            self.size
+        }
     }
 
     pub(in crate::cache) fn named(id: FileVersionId, size: u64) -> Option<Self> {
@@ -40,40 +44,42 @@ impl FileVersion {
         }
     }
 
-    #[verifier::when_used_as_spec(spec_id)]
-    pub(in crate::cache) fn id(self) -> (id: FileVersionId)
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_id))]
+    #[cfg_attr(verus_only, verus_spec(id =>
         ensures
             id == self.spec_id(),
-    {
+    ))]
+    pub(in crate::cache) fn id(self) -> FileVersionId {
         self.id
     }
 
-    #[verifier::when_used_as_spec(spec_size)]
-    pub(in crate::cache) fn size(self) -> (size: u64)
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_size))]
+    #[cfg_attr(verus_only, verus_spec(size =>
         ensures
             size == self.spec_size(),
             size <= Self::MAX_SIZE,
-    {
-        proof {
+    ))]
+    pub(in crate::cache) fn size(self) -> u64 {
+        #[cfg(verus_only)]
+        proof! {
             use_type_invariant(self);
         }
         self.size
     }
 
-    pub(in crate::cache) fn block_range(self, index: u32) -> (bytes: Range<u64>)
+    #[cfg_attr(verus_only, verus_spec(bytes =>
         requires
             index * BLOCK_SIZE_U64 < self.size(),
         ensures
             bytes.start == index * BLOCK_SIZE_U64,
             bytes.end == vstd::math::min(bytes.start + BLOCK_SIZE_U64, self.size() as int),
-    {
+    ))]
+    pub(in crate::cache) fn block_range(self, index: u32) -> Range<u64> {
         let start = u64::from(index) * BLOCK_SIZE_U64;
         assert!(start < self.size, "block {index} is past the file's end");
         start..(start + BLOCK_SIZE_U64).min(self.size)
     }
 }
-
-} // verus!
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache) enum UncacheableObject {

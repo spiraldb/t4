@@ -82,9 +82,9 @@ than the cache it replaces, nothing more.
 
 ## Verification
 
-Parts of the crate are written inside `verus!` and proven with
-[Verus](https://github.com/verus-lang/verus): the block arithmetic and
-the free-chunk bitmap, where a bug would serve wrong bytes without failing.
+[Verus](https://github.com/verus-lang/verus) proves properties of the
+block arithmetic and the free-chunk bitmap. An error in either can return
+the wrong bytes without a failure.
 
 - Block keys (`src/cache/mod.rs`): a key gives back the file version and
   block number it was made of, and keys order by version, then block, so a
@@ -106,21 +106,23 @@ the free-chunk bitmap, where a bug would serve wrong bytes without failing.
   says one is free.
 
 The proofs cover that code only, not the OS, filesystem or hardware.
-Outside `verus!`, Verus compiles the code but checks nothing: the plan's
-list of blocks and the index scan that feeds it, which lean on the facts
-above. Verus checks a verified function's preconditions only where
-verified code calls it; for other callers, the few that matter are also
-`assert!`ed, which Verus proves never fails where verified code calls. A
-file's lemmas sit apart from its code, in a `#[cfg(verus_only)] mod
-proofs` at its end, so a function shows its contract and code, and at
-most a one-line call into them.
+The list of blocks and the index scan that feeds it rely on these properties.
+Verus checks preconditions only at calls from verified code.
+Some functions also use `assert!` to enforce preconditions for other callers.
+Verus proves that these assertions hold for verified callers.
+
+The `verus` feature adds a direct dependency on `vstd`.
+The verifier sets `verus_only` to enable the contracts and proofs on the
+same Rust functions that ordinary builds use.
+Without the feature, `bbtree` 0.2.2 still pulls in `vstd`.
 
 ```bash
-cargo verus focus    # this crate's proofs only, as CI runs them
+cargo verus focus --features verus
 ```
 
-`cargo verus verify` also verifies every dependency that carries Verus
-metadata, bbtree included; `focus` leaves those to their own CI.
+CI uses `focus` to prove this crate alone. The command
+`cargo verus verify --features verus` also checks dependencies with Verus
+metadata, such as `bbtree`.
 
 The cache's logic has no proofs: its concurrency, in the chunk table's
 atomics, the CLOCK's, and reads, fills and evictions racing on a simulated

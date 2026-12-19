@@ -1,11 +1,11 @@
 use std::ops::Range;
 
 use bytes::Bytes;
-use futures_util::stream::TryStreamExt;
-use object_store::{Extensions, GetOptions, GetRange, ObjectMeta, ObjectStore};
+use object_store::{Extensions, GetRange, ObjectMeta};
 
 use super::T4Caching;
-use crate::cache::network::Network;
+use super::object_store_integration::ObjectRead;
+use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 use crate::cache::read_output::ReadOutput;
 use crate::io::sync::Arc;
@@ -41,8 +41,7 @@ impl FileHandle {
         let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.meta.size).ok()?;
         let path = self.meta.location.as_ref().as_bytes();
         self.store
-            .cache_store
-            .try_read_memory(path, e_tag, self.meta.size, range)
+            .try_read_memory_cached(path, e_tag, self.meta.size, range)
     }
 
     /// `range` of the file, clamped to its end. The bytes' address agrees with their file offset
@@ -53,12 +52,36 @@ impl FileHandle {
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
         let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.meta.size)?;
+        if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
+            return Ok(bytes);
+        }
+        self.read_slow(range, intent).await
+    }
+
+    fn try_read_resident_block(
+        &self,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> Option<Bytes> {
+        let e_tag = self.meta.e_tag.as_deref()?;
+        let path = self.meta.location.as_ref().as_bytes();
+        self.store
+            .try_read_resident_block(path, e_tag, self.meta.size, range, intent)
+    }
+
+    async fn read_slow(
+        &self,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> object_store::Result<Bytes> {
         let mut extensions = Extensions::new();
         if let Some(intent) = intent {
             extensions.insert(intent);
         }
-        let read = self.read_cached(range.clone(), &extensions).await?;
-        match read {
+        match self
+            .read_cached_slow(range.clone(), &extensions, intent)
+            .await?
+        {
             Some(bytes) => Ok(bytes),
             None => self.read_from_inner(range).await,
         }
@@ -69,49 +92,51 @@ impl FileHandle {
         range: Range<u64>,
         extensions: &Extensions,
     ) -> object_store::Result<Option<Bytes>> {
+        let intent = extensions.get::<ReadIntent>().copied();
+        if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
+            return Ok(Some(bytes));
+        }
+        self.read_cached_slow(range, extensions, intent).await
+    }
+
+    async fn read_cached_slow(
+        &self,
+        range: Range<u64>,
+        extensions: &Extensions,
+        intent: Option<ReadIntent>,
+    ) -> object_store::Result<Option<Bytes>> {
         let Some(e_tag) = self.meta.e_tag.as_deref() else {
             return Ok(None);
         };
-        let (location, size) = (&self.meta.location, self.meta.size);
-        self.store
-            .read_through(location, e_tag, size, range, extensions)
-            .await
-    }
-
-    /// Copied into an output so the address agrees with the file offset, as a cache read's does.
-    async fn read_from_inner(&self, range: Range<u64>) -> object_store::Result<Bytes> {
-        let options = GetOptions {
-            range: Some(GetRange::Bounded(range.clone())),
-            if_match: self.meta.e_tag.clone(),
-            ..GetOptions::default()
+        let reader = ObjectRead {
+            cache: &self.store,
+            meta: &self.meta,
+            extensions,
         };
-        let answer = self
+        match self
             .store
-            .inner
-            .get_opts(&self.meta.location, options)
-            .await?;
-        let mut output = ReadOutput::new(range.clone()).map_err(Network::cache_error)?;
-        let mut body = answer.into_stream();
-        let mut at = range.start;
-        while let Some(piece) = body.try_next().await? {
-            if at + piece.len() as u64 > range.end {
-                return Err(Self::body_not_asked(&range));
-            }
-            output.copy_in(at, &piece);
-            at += piece.len() as u64;
+            .read_through_slow(
+                &reader,
+                self.meta.location.as_ref().as_bytes(),
+                e_tag,
+                self.meta.size,
+                range,
+                intent,
+            )
+            .await
+        {
+            Err(object_store::Error::Precondition { .. }) => Ok(None),
+            result => result,
         }
-        if at != range.end {
-            return Err(Self::body_not_asked(&range));
-        }
-        Ok(output
-            .into_bytes()
-            .expect("an output that lent no buffer is its caller's once filled"))
     }
 
-    fn body_not_asked(range: &Range<u64>) -> object_store::Error {
-        object_store::Error::Generic {
-            store: Network::STORE,
-            source: format!("the inner store's body for {range:?} held other bytes").into(),
-        }
+    async fn read_from_inner(&self, range: Range<u64>) -> object_store::Result<Bytes> {
+        let reader = ObjectRead {
+            cache: &self.store,
+            meta: &self.meta,
+            extensions: &Extensions::new(),
+        };
+        let body = reader.get(range.clone()).await?;
+        ReadOutput::collect_range::<ObjectRead<'_>>(body, range).await
     }
 }

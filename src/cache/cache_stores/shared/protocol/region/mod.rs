@@ -253,7 +253,7 @@ impl ClientRegion {
         self.free().runs.values().sum()
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
+    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
     pub(in crate::cache::cache_stores::shared) fn holds(&self, bytes: &[u8]) -> bool {
         let start = self.mapping.ptr.as_ptr() as usize;
         let at = bytes.as_ptr() as usize;

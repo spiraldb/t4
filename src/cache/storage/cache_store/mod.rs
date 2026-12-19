@@ -29,7 +29,7 @@ mod partial_read;
 mod restart;
 mod tier_work;
 
-#[cfg(feature = "__fuzz")]
+#[cfg(all(feature = "__fuzz", feature = "object-store"))]
 pub use at_rest::VersionBytes;
 pub(in crate::cache) use fill::FetchedBlocks;
 #[cfg(all(unix, feature = "__fuzz"))]

@@ -8,19 +8,32 @@ use futures_util::future::BoxFuture;
 
 use super::{CacheStore, InProcessCacheStore, ReadRound, TierSettings};
 use crate::cache::policy::{ReadIntent, ReadPolicy};
-#[cfg(any(test, feature = "__fuzz"))]
+#[cfg(any(
+    all(test, not(feature = "shuttle")),
+    all(feature = "object-store", any(test, feature = "__fuzz"))
+))]
 use crate::cache::storage::ObjectCache;
 use crate::io::error::{Error, Result};
 use crate::io::sync::Arc;
 
 mod client;
-#[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
 mod fuzzing;
 mod owner;
 mod protocol;
 mod spin_wait;
 
-#[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
 pub use fuzzing::{FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep};
 #[cfg(feature = "__fuzz")]
 pub use protocol::FuzzedFrame;
@@ -241,6 +254,7 @@ impl CacheStore for SharedCacheStore {
         owned.store.try_read_memory(path, e_tag, size, range)
     }
 
+    #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         match self.server() {
             Server::Owned(store) => store.known_size(path),
@@ -248,25 +262,34 @@ impl CacheStore for SharedCacheStore {
         }
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, not(feature = "shuttle")),
+        all(feature = "object-store", any(test, feature = "__fuzz"))
+    ))]
     fn owned(&self) -> Option<&ObjectCache> {
         self.owned.get().map(|owned| &**owned.store.cache())
     }
 
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
     fn live_sessions(&self) -> usize {
         let listener = self.owned.get().and_then(|owned| owned._listener.as_ref());
         listener.map_or(0, OwnerListener::live_sessions)
     }
 
-    #[cfg(any(test, all(feature = "shuttle", t4_simulated)))]
+    #[cfg(any(
+        all(test, not(feature = "shuttle")),
+        all(
+            feature = "object-store",
+            any(test, all(feature = "shuttle", t4_simulated))
+        )
+    ))]
     fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
         let client = self.client.read().unwrap_or_else(PoisonError::into_inner);
         client.as_ref().map(std::sync::Arc::clone)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "object-store"))]
 #[allow(dead_code, unused_imports)] // Platform tests use only the handshake fixtures.
 mod tests;
 

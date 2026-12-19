@@ -95,7 +95,7 @@ impl<'a> BlockRead<'a> {
             block,
             file_size,
             read,
-            path,
+            path: crate::cache::RemoteFile::policy_path(path),
             intent,
             asked,
         }

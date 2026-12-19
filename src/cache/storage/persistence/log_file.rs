@@ -103,7 +103,10 @@ impl PersistenceLog {
         }
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(all(
+        feature = "object-store",
+        any(all(test, feature = "shuttle"), feature = "__fuzz")
+    ))]
     pub(in crate::cache) fn abandon(&self) {
         if let Some(append) = self.append.lock().unwrap().as_mut() {
             append.abandoned = true;

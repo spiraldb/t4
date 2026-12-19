@@ -173,11 +173,16 @@ impl CacheStore for InProcessCacheStore {
         self.cache.try_read_memory(path, e_tag, size, range)
     }
 
+    #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         Box::pin(std::future::ready(self.cache.known_size(path)))
     }
 
-    #[cfg(any(all(unix, test), feature = "__fuzz"))]
+    #[cfg(any(
+        all(unix, test, not(feature = "shuttle")),
+        all(unix, test, feature = "object-store"),
+        all(feature = "__fuzz", feature = "object-store")
+    ))]
     fn owned(&self) -> Option<&ObjectCache> {
         Some(&self.cache)
     }

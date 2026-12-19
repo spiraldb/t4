@@ -79,7 +79,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -94,7 +94,7 @@ jobs:
   # the flake or the CI files.
   workspace:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -119,6 +119,10 @@ jobs:
         if: steps.paths.outputs.changed
         run: nix build -L .#workspace
 
+      - name: Run benchmark unit tests and smoke guardrails
+        if: steps.paths.outputs.changed
+        run: nix build -L .#bench-smoke
+
   # Builds every dependency in an empty store and saves the store, once for each key. Only a
   # push to main saves: a PR reads the stores main saved and cannot write one.
   nix-store:
@@ -131,13 +135,13 @@ jobs:
           - os: ubuntu-latest
             dependencies: >-
               .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
-              .#workspace.cargoArtifacts
+              .#workspace.cargoArtifacts .#bench-smoke.cargoArtifacts
           # No job checks the workspace on macOS.
           - os: macos-latest
             dependencies: >-
               .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
       # Deletes the stores saved under older keys.

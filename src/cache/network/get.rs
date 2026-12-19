@@ -5,18 +5,17 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
-use futures_util::future::{Either, FutureExt, pending, select, select_ok};
-use futures_util::stream::TryStreamExt;
-use object_store::path::Path;
-use object_store::{Extensions, GetOptions, GetRange, GetResult};
-
 use super::Network;
+use super::RangeReader;
 use super::get_queue::{GetPlace, GetTurn, JoinedParts};
 use crate::cache::cache_stores::CacheStoreFetch;
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::Io;
+use crate::cache::read_output::ReadOutput;
 use crate::io::time::Clock;
+use bytes::Bytes;
+use futures_util::future::{Either, FutureExt, pending, select, select_ok};
+use futures_util::stream::TryStreamExt;
 
 struct BodyLanding<'c, 'f> {
     joined: JoinedParts,
@@ -45,21 +44,21 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
 
     /// Only the waits race the late request: a piece dropped half landed would leave `landed`
     /// counting bytes the blocks never took.
-    async fn land_first<'a, Late>(
+    async fn land_first<'a, R: RangeReader, Late>(
         &mut self,
-        first: impl Future<Output = object_store::Result<(GetResult, IoReport<'a>)>>,
+        first: impl Future<Output = Result<(R::Body, IoReport<'a>), R::Error>>,
         mut late: Pin<&mut impl Future<Output = Late>>,
         len: u64,
-    ) -> object_store::Result<Either<IoReport<'a>, Late>> {
+    ) -> Result<Either<IoReport<'a>, Late>, R::Error> {
         let (answer, mut report) = match select(pin!(first), late.as_mut()).await {
             Either::Left((first, _)) => first?,
             Either::Right((late, _)) => return Ok(Either::Right(late)),
         };
-        let mut pieces = answer.into_stream();
+        let mut pieces = answer;
         let received = async {
             loop {
                 match select(pieces.try_next(), late.as_mut()).await {
-                    Either::Left((Ok(Some(piece)), _)) => self.land(piece).await?,
+                    Either::Left((Ok(Some(piece)), _)) => self.land::<R>(piece).await?,
                     Either::Left((Ok(None), _)) => return Ok(None),
                     Either::Left((Err(error), _)) => return Err(error),
                     Either::Right((late, _)) => return Ok(Some(late)),
@@ -79,15 +78,12 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
         }
     }
 
-    async fn land(&mut self, mut piece: Bytes) -> object_store::Result<()> {
+    async fn land<R: RangeReader>(&mut self, mut piece: Bytes) -> Result<(), R::Error> {
         let started = self.clock.now();
         let len = piece.len() as u64;
         self.joined.take_front(&mut piece);
         if !piece.is_empty() {
-            self.blocks
-                .land(&piece)
-                .await
-                .map_err(Network::cache_error)?;
+            self.blocks.land(&piece).await.map_err(R::cache_error)?;
         }
         self.landing += self.clock.now() - started;
         self.landed.fetch_add(len, Ordering::Relaxed);
@@ -96,27 +92,19 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
 }
 
 impl Network {
-    pub(in crate::cache) async fn fetch<'c>(
+    pub(in crate::cache) async fn fetch<'c, R: RangeReader>(
         &self,
-        location: &Path,
-        e_tag: &str,
+        reader: &R,
         mut blocks: Box<dyn CacheStoreFetch<'c> + 'c>,
-        extensions: &Extensions,
-    ) -> object_store::Result<()> {
+    ) -> Result<(), R::Error> {
         let waiting = self.clock.now();
-        let Some((place, joined)) = self.turn(&mut *blocks).await? else {
+        let Some((place, joined)) = self.turn::<R>(&mut *blocks).await? else {
             // Its bytes came with another GET's.
-            return blocks.finish().await.map_err(Self::cache_error);
+            return blocks.finish().await.map_err(R::cache_error);
         };
         let own = blocks.range();
         let bytes = joined.start().unwrap_or(own.start)..own.end;
-        let options = GetOptions {
-            range: Some(GetRange::Bounded(bytes.clone())),
-            if_match: Some(e_tag.to_owned()),
-            extensions: extensions.clone(),
-            ..GetOptions::default()
-        };
-        let path = location.as_ref().as_bytes();
+        let path = reader.path().as_bytes();
         let sent = self.clock.now();
         let waited = sent - waiting;
         let late_race = blocks.late_race().zip(self.sleep.clone());
@@ -132,17 +120,14 @@ impl Network {
             let from = bytes.start.saturating_add(landed.load(Ordering::Relaxed));
             let racer = racers.get();
             let rest = from..bytes.end;
-            match self
-                .late_answer(location, &options, path, rest, racer, sent)
-                .await
-            {
+            match self.late_answer(reader, path, rest, racer, sent).await {
                 Some(answer) => answer,
                 None => pending().await,
             }
         };
-        let first = self.first_answer(location, &options, path, &bytes, racers);
+        let first = self.first_answer(reader, path, &bytes, racers);
         let report = match body
-            .land_first(first, pin!(late), bytes.end - bytes.start)
+            .land_first::<R, _>(first, pin!(late), bytes.end - bytes.start)
             .await?
         {
             Either::Left(report) => report,
@@ -154,29 +139,27 @@ impl Network {
                     .and_then(|landed| landed.checked_sub(from))
                     .and_then(|offset| usize::try_from(offset).ok())
                     .filter(|&skip| skip <= rest.len())
-                    .ok_or_else(|| object_store::Error::Generic {
-                        store: Self::STORE,
-                        source: format!(
+                    .ok_or_else(|| {
+                        R::wrong_length(format!(
                             "the inner store's body for {bytes:?} landed past late range {from}..{}",
                             bytes.end
-                        )
-                        .into(),
+                        ))
                     })?;
-                body.land(rest.slice(skip..)).await?;
+                body.land::<R>(rest.slice(skip..)).await?;
                 report
             }
         };
         // The cap is on bytes in flight: give the place back before caching the blocks.
         drop(place);
-        body.blocks.finish().await.map_err(Self::cache_error)?;
+        body.blocks.finish().await.map_err(R::cache_error)?;
         report.landed(body.landing, waited);
         Ok(())
     }
 
-    async fn turn(
+    async fn turn<R: RangeReader>(
         &self,
         blocks: &mut dyn CacheStoreFetch<'_>,
-    ) -> object_store::Result<Option<(GetPlace, JoinedParts)>> {
+    ) -> Result<Option<(GetPlace, JoinedParts)>, R::Error> {
         loop {
             match self
                 .gets
@@ -189,7 +172,7 @@ impl Network {
                         continue;
                     };
                     for piece in pieces {
-                        blocks.land(&piece).await.map_err(Self::cache_error)?;
+                        blocks.land(&piece).await.map_err(R::cache_error)?;
                     }
                     return Ok(None);
                 }
@@ -197,45 +180,54 @@ impl Network {
         }
     }
 
-    async fn first_answer<'a>(
+    fn start_racer<'a, R: RangeReader>(
         &'a self,
-        location: &Path,
-        options: &GetOptions,
+        reader: &'a R,
+        path: &'a [u8],
+        bytes: &Range<u64>,
+        racer: u8,
+    ) -> impl Future<Output = Result<(R::Body, IoReport<'a>), R::Error>> + Send + 'a {
+        let get = Io::Get {
+            path,
+            bytes: bytes.clone(),
+            racer,
+        };
+        let mut report = IoReport::start(&*self.reads, get, &self.clock);
+        let get = reader.get(bytes.clone());
+        async move {
+            match get.await {
+                Ok(answer) => {
+                    report.answered();
+                    Ok((answer, report))
+                }
+                Err(error) => {
+                    report.failed();
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn first_answer<'a, R: RangeReader>(
+        &'a self,
+        reader: &'a R,
         path: &'a [u8],
         bytes: &Range<u64>,
         racers: NonZeroU8,
-    ) -> object_store::Result<(GetResult, IoReport<'a>)> {
-        let racers = (0..racers.get()).map(|racer| {
-            let get = Io::Get {
-                path,
-                bytes: bytes.clone(),
-                racer,
-            };
-            let mut report = IoReport::start(&*self.reads, get, &self.clock);
-            let get = self.inner.get_opts(location, options.clone());
-            async move {
-                match get.await {
-                    Ok(answer) => {
-                        report.answered();
-                        Ok((answer, report))
-                    }
-                    Err(error) => {
-                        report.failed();
-                        Err(error)
-                    }
-                }
-            }
-            .boxed()
-        });
+    ) -> Result<(R::Body, IoReport<'a>), R::Error> {
+        if racers.get() == 1 {
+            return self.start_racer(reader, path, bytes, 0).await;
+        }
+        let racers =
+            (0..racers.get()).map(|racer| self.start_racer(reader, path, bytes, racer).boxed());
         let (first, _losers) = select_ok(racers).await?;
         Ok(first)
     }
 
     /// Never answers if no bytes are left or the request fails, so the first request wins.
-    async fn late_answer<'a>(
+    async fn late_answer<'a, R: RangeReader>(
         &'a self,
-        location: &Path,
-        options: &GetOptions,
+        reader: &'a R,
         path: &'a [u8],
         rest: Range<u64>,
         racer: u8,
@@ -250,18 +242,14 @@ impl Network {
             racer,
         };
         let mut report = IoReport::start_at(&*self.reads, get, sent, &self.clock);
-        let options = GetOptions {
-            range: Some(GetRange::Bounded(rest.clone())),
-            ..options.clone()
-        };
-        let Ok(answer) = self.inner.get_opts(location, options).await else {
+        let Ok(answer) = reader.get(rest.clone()).await else {
             report.failed();
             return None;
         };
         report.answered();
         let expected = rest.end - rest.start;
-        match answer.bytes().await {
-            Ok(body) if body.len() as u64 == expected => {
+        match ReadOutput::collect_range::<R>(answer, rest.clone()).await {
+            Ok(body) => {
                 report.finished(expected);
                 Some((rest.start, body, report))
             }

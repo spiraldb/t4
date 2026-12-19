@@ -7,7 +7,11 @@ use futures_util::future::BoxFuture;
 
 use super::FileVersionId;
 use super::policy::{ReadIntent, ReadPolicy};
-#[cfg(any(all(unix, test), feature = "__fuzz"))]
+#[cfg(any(
+    all(unix, test, not(feature = "shuttle")),
+    all(unix, test, feature = "object-store"),
+    all(feature = "__fuzz", feature = "object-store")
+))]
 use super::storage::ObjectCache;
 use crate::io::error::Result;
 
@@ -17,13 +21,28 @@ mod shared;
 
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use shared::FuzzedFrame;
-#[cfg(all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
 pub use shared::{FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep};
 
 #[cfg(unix)]
 use in_process::InProcessRound;
 pub(super) use in_process::{InProcessCacheStore, PlacementMaker, TierSettings};
-#[cfg(all(unix, any(test, all(feature = "shuttle", t4_simulated))))]
+#[cfg(all(
+    unix,
+    any(
+        all(test, not(feature = "shuttle")),
+        all(
+            feature = "object-store",
+            any(test, all(feature = "shuttle", t4_simulated))
+        )
+    )
+))]
 use shared::OwnerConnection;
 #[cfg(unix)]
 pub(super) use shared::SharedCacheStore;
@@ -59,19 +78,38 @@ pub(super) trait CacheStore: Send + Sync {
         range: Range<u64>,
     ) -> Option<Bytes>;
 
+    #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>>;
 
-    #[cfg(any(all(unix, test), feature = "__fuzz"))]
+    #[cfg(any(
+        all(unix, test, not(feature = "shuttle")),
+        all(unix, test, feature = "object-store"),
+        all(feature = "__fuzz", feature = "object-store")
+    ))]
     fn owned(&self) -> Option<&ObjectCache> {
         None
     }
 
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(
+        unix,
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, t4_simulated)
+    ))]
     fn live_sessions(&self) -> usize {
         0
     }
 
-    #[cfg(all(unix, any(test, all(feature = "shuttle", t4_simulated))))]
+    #[cfg(all(
+        unix,
+        any(
+            all(test, not(feature = "shuttle")),
+            all(
+                feature = "object-store",
+                any(test, all(feature = "shuttle", t4_simulated))
+            )
+        )
+    ))]
     fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
         None
     }

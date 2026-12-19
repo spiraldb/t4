@@ -3,17 +3,37 @@ mod io_report;
 mod network;
 pub mod policy;
 mod read_output;
-#[cfg(all(feature = "shuttle", any(test, all(feature = "__fuzz", t4_simulated))))]
+#[cfg(all(
+    unix,
+    feature = "shuttle",
+    feature = "object-store",
+    any(test, all(feature = "__fuzz", t4_simulated))
+))]
 mod seeded_bytes;
 mod storage;
 mod t4_caching;
 
-#[cfg(all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
 pub use cache_stores::{
     FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep,
 };
+pub use network::{RemoteByteStream, RemoteError, RemoteResult};
+pub use t4_caching::{CacheBuilder, RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
+#[cfg(feature = "object-store")]
 pub use t4_caching::{FileHandle, T4Caching, T4CachingBuilder};
-#[cfg(all(unix, feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
 pub use t4_caching::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use {
@@ -24,22 +44,21 @@ pub use {
 use std::fmt;
 
 use bbtree::bbtree_map::InsertError;
+#[cfg(verus_only)]
 use vstd::prelude::*;
 
-verus! {
-
 // The constants Verus reasons about are literals: it doesn't evaluate shifts.
+#[cfg_attr(verus_only, verus_verify)]
 const BLOCK_SIZE_U64: u64 = 1024 * 1024;
-
-} // verus!
 
 const BLOCK_SIZE: usize = BLOCK_SIZE_U64 as usize;
 
-verus! {
-
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChunkId(u32);
 
+#[cfg(verus_only)]
+verus! {
 impl View for ChunkId {
     type V = u32;
 
@@ -47,39 +66,49 @@ impl View for ChunkId {
         self.0
     }
 }
+} // verus!
 
+#[cfg_attr(verus_only, verus_verify)]
 impl ChunkId {
-    pub fn new(index: u32) -> (chunk: Self)
+    #[cfg_attr(verus_only, verus_spec(chunk =>
         ensures
             chunk@ == index,
-    {
+    ))]
+    pub fn new(index: u32) -> Self {
         Self(index)
     }
 
-    pub fn index(self) -> (index: u32)
+    #[cfg_attr(verus_only, verus_spec(index =>
         ensures
             index == self@,
-    {
+    ))]
+    pub fn index(self) -> u32 {
         self.0
     }
 }
 
 /// The id the cache gave a file's path and e_tag; never reused.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileVersionId(u64);
 
+#[cfg_attr(verus_only, verus_verify)]
 impl FileVersionId {
-    const LIMIT: u64 = 0x100_0000_0000;
-
-    #[verifier::type_invariant]
-    spec fn below_limit(self) -> bool {
-        self.0 < Self::LIMIT
+    #[cfg(verus_only)]
+    verus_impl! {
+        #[verifier::type_invariant]
+        spec fn below_limit(self) -> bool {
+            self.0 < Self::LIMIT
+        }
     }
 
-    fn new(id: u64) -> Self
+    const LIMIT: u64 = 0x100_0000_0000;
+
+    #[cfg_attr(verus_only, verus_spec(
         requires
             id < Self::LIMIT,
-    {
+    ))]
+    fn new(id: u64) -> Self {
         assert!(id < Self::LIMIT, "file version ids ran out: 2^40 of them");
         Self(id)
     }
@@ -91,9 +120,12 @@ impl FileVersionId {
 
 /// Block `index` of a file version, packed in one `u64` so a chunk's owner
 /// is one atomic word.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockKey(u64);
 
+#[cfg(verus_only)]
+verus! {
 impl View for BlockKey {
     type V = (FileVersionId, u32);
 
@@ -102,33 +134,40 @@ impl View for BlockKey {
         (FileVersionId(self.0 / limit), (self.0 % limit) as u32)
     }
 }
+} // verus!
 
+#[cfg_attr(verus_only, verus_verify)]
 impl BlockKey {
+    #[cfg(verus_only)]
+    verus_impl! {
+        /// A scan of the index between two keys of a version finds that
+        /// version's blocks between them, and nothing else.
+        proof fn lemma_scan_between(start: BlockKey, end: BlockKey, key: BlockKey)
+            requires
+                start@.0 == end@.0,
+            ensures
+                (start.0 <= key.0 < end.0) <==> (key@.0 == start@.0 && start@.1 <= key@.1 < end@.1),
+        {
+            let limit = Self::INDEX_LIMIT as u64;
+            assert(key@.1 == key.0 % limit && start@.1 == start.0 % limit && end@.1 == end.0 % limit);
+        }
+    }
+
     const INDEX_LIMIT: u32 = 0x100_0000;
 
-    fn new(version: FileVersionId, index: u32) -> (key: Self)
+    #[cfg_attr(verus_only, verus_spec(key =>
         requires
             index < Self::INDEX_LIMIT,
         ensures
             key@ == (version, index),
-    {
+    ))]
+    fn new(version: FileVersionId, index: u32) -> Self {
         assert!(index < Self::INDEX_LIMIT, "block numbers stop below 2^24");
-        proof {
+        #[cfg(verus_only)]
+        proof! {
             use_type_invariant(version);
         }
         Self(version.0 * u64::from(Self::INDEX_LIMIT) + u64::from(index))
-    }
-
-    /// A scan of the index between two keys of a version finds that
-    /// version's blocks between them, and nothing else.
-    proof fn lemma_scan_between(start: BlockKey, end: BlockKey, key: BlockKey)
-        requires
-            start@.0 == end@.0,
-        ensures
-            (start.0 <= key.0 < end.0) <==> (key@.0 == start@.0 && start@.1 <= key@.1 < end@.1),
-    {
-        let limit = Self::INDEX_LIMIT as u64;
-        assert(key@.1 == key.0 % limit && start@.1 == start.0 % limit && end@.1 == end.0 % limit);
     }
 
     fn from_packed(packed: u64) -> Self {
@@ -139,22 +178,22 @@ impl BlockKey {
         self.0
     }
 
-    pub fn file_version(self) -> (version: FileVersionId)
+    #[cfg_attr(verus_only, verus_spec(version =>
         ensures
             version == self@.0,
-    {
+    ))]
+    pub fn file_version(self) -> FileVersionId {
         FileVersionId(self.0 / u64::from(Self::INDEX_LIMIT))
     }
 
-    pub fn index(self) -> (index: u32)
+    #[cfg_attr(verus_only, verus_spec(index =>
         ensures
             index == self@.1,
-    {
+    ))]
+    pub fn index(self) -> u32 {
         (self.0 % u64::from(Self::INDEX_LIMIT)) as u32
     }
 }
-
-} // verus!
 
 impl fmt::Debug for BlockKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
