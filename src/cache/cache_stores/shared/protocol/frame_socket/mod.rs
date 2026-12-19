@@ -130,7 +130,12 @@ impl FrameSender {
         })
     }
 
-    #[cfg(all(test, feature = "shuttle", target_os = "linux"))]
+    #[cfg(all(
+        test,
+        feature = "shuttle",
+        feature = "object-store",
+        target_os = "linux"
+    ))]
     pub(in crate::cache::cache_stores::shared) fn has_pending_frames(&self) -> bool {
         let state = self.queue.state();
         state.writing || !state.frames.is_empty()

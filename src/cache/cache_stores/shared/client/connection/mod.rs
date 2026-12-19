@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::sync::PoisonError;
 use std::task::{Context, Poll};
 
+#[cfg(feature = "object-store")]
 use bytes::Bytes;
 
 use crate::cache::cache_stores::VersionIdSource;
@@ -200,6 +201,7 @@ impl OwnerConnection {
         }
     }
 
+    #[cfg(feature = "object-store")]
     pub(in crate::cache::cache_stores::shared) async fn known_size(
         &self,
         path: &[u8],
@@ -230,18 +232,18 @@ impl OwnerConnection {
         self.calls.owner_gone()
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
+    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
     pub(in crate::cache::cache_stores::shared) fn has_region(&self) -> bool {
         self.region.is_some()
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
+    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
     pub(in crate::cache) fn region_free_pages(&self) -> Option<u64> {
         self.region.as_ref().map(|region| region.free_pages())
     }
 
     /// Every span free: none lent to the owner, none held by a caller's bytes.
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
     pub(in crate::cache) fn region_all_free(&self) -> bool {
         let all = ClientRegion::BYTES / crate::PAGE_SIZE_U64;
         self.region
@@ -249,15 +251,18 @@ impl OwnerConnection {
             .is_none_or(|region| region.free_pages() == all)
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
+    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
     pub(in crate::cache::cache_stores::shared) fn region(
         &self,
     ) -> Option<&std::sync::Arc<ClientRegion>> {
         self.region.as_ref()
     }
 
-    #[cfg(test)]
-    pub(in crate::cache::cache_stores::shared) fn socket_bytes(&self) -> (u64, u64) {
+    #[cfg(any(
+        all(test, not(feature = "shuttle")),
+        all(test, feature = "object-store")
+    ))]
+    pub(in crate::cache) fn socket_bytes(&self) -> (u64, u64) {
         let traffic = &self.traffic;
         (
             traffic.sent.load(Ordering::Relaxed),
@@ -265,14 +270,14 @@ impl OwnerConnection {
         )
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
+    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
     pub(in crate::cache) fn region_holds(&self, bytes: &[u8]) -> bool {
         self.region
             .as_ref()
             .is_some_and(|region| region.holds(bytes))
     }
 
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
     pub(in crate::cache) fn calls_waiting(&self) -> Vec<u64> {
         let mut waiting: Vec<u64> = self.calls.calls().waiting.keys().copied().collect();
         waiting.sort_unstable();

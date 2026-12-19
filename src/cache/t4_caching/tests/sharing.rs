@@ -363,10 +363,7 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         let first = read_on_thread(client.clone(), b_meta.clone(), 0..2 * MIB);
         wait_until(|| clients.gets_out_now() == 1, "b's first blocks go out");
         let third = read_on_thread(client.clone(), b_meta, 2 * MIB..3 * MIB);
-        wait_until(
-            || client.network.gets_waiting() == 1,
-            "b's third block waits",
-        );
+        wait_until(|| client.gets_waiting() == 1, "b's third block waits");
 
         drop(owner);
         dir.file_system.remove(&dir.log()).unwrap();
@@ -379,10 +376,7 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         );
         // `c`'s second block, just before `b`'s third.
         let second = read_on_thread(client.clone(), c_meta, MIB..2 * MIB);
-        wait_until(
-            || client.network.gets_waiting() == 2,
-            "c's second block waits",
-        );
+        wait_until(|| client.gets_waiting() == 2, "c's second block waits");
 
         drop(open);
         assert_eq!(

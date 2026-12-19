@@ -10,7 +10,8 @@ repository = "https://github.com/spiraldb/t4"
 members = [".", "bench", "fuzz"]
 
 [features]
-default = ["io-uring"]
+default = ["io-uring", "object-store"]
+object-store = ["dep:object_store"]
 verus = ["dep:vstd"]
 shuttle = ["dep:shuttle"]
 io-uring = ["dep:io-uring"]
@@ -19,7 +20,7 @@ io-uring = ["dep:io-uring"]
 __bench = []
 # Exposes `T4Caching::check_at_rest` to the fuzz target (`fuzz/`). Not part of
 # the public API either.
-__fuzz = []
+__fuzz = ["object-store"]
 
 [dependencies]
 bbtree = "0.2.2"
@@ -31,7 +32,7 @@ vstd = { version = "=0.0.0-2026-11-01-0251", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # The cache's front end is an `ObjectStore` over another (`doc/03-cache.md`,
 # decision 10): 0.14, as DataFusion 56 uses.
-object_store = { version = "0.14.2", default-features = false }
+object_store = { version = "0.14.2", default-features = false, optional = true }
 async-trait = "0.1"
 bytes = "1"
 # The persistence log's checksums (`doc/13-persistence.md`), on the CPU's CRC

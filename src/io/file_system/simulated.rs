@@ -87,7 +87,7 @@ impl FileSystem {
     }
 
     /// Another name for the file `existing` names: a lock is the file's, by any name.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "object-store"))]
     pub(crate) fn link(&self, existing: &Path, link: &Path) -> io::Result<()> {
         let mut disk = self.disk();
         let inode = disk.named(existing)?;

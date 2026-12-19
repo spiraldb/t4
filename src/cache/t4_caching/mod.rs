@@ -2,62 +2,42 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::PoisonError;
 use std::time::Duration;
 
-use bbtree::BBTreeMap;
-use bytes::Bytes;
-use futures_util::future::{BoxFuture, join, join_all};
-use futures_util::stream::{BoxStream, StreamExt};
-use object_store::path::Path;
-use object_store::{Extensions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
-
-#[cfg(feature = "__fuzz")]
+use super::BLOCK_SIZE_U64;
+#[cfg(all(feature = "__fuzz", feature = "object-store"))]
 use super::ChunkId;
 use super::cache_stores::{
     CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches, SharedCacheStore,
     TierSettings,
 };
-use super::network::{Network, Sleep};
-#[cfg(feature = "__fuzz")]
+use super::network::{Network, RangeReader, RemoteResult, Sleep};
+#[cfg(all(feature = "__fuzz", feature = "object-store"))]
 use super::policy::Tier;
 use super::policy::{
     FetchRuns, PlacementPolicy, RaceStragglers, ReadIntent, ReadPolicy, TierSizes,
 };
 use super::storage::DiskFile;
-use super::{BLOCK_SIZE_U64, InsertOrAbort};
 use crate::io::file_system::FileSystem;
-use crate::io::sync::{Arc, Mutex, MutexGuard};
+use crate::io::sync::Arc;
+use bytes::Bytes;
+use futures_util::future::{BoxFuture, join, join_all};
 
-/// A cache of an [`ObjectStore`]'s reads, in memory and on disk, and an [`ObjectStore`] itself.
-/// A clone shares the cache.
 #[derive(Clone)]
-pub struct T4Caching {
-    inner: Arc<dyn ObjectStore>,
+struct Cache<B> {
+    backend: B,
     cache_store: Arc<dyn CacheStore>,
     network: Network,
-    known: Arc<KnownFiles>,
 }
 
-/// Makes a [`T4Caching`].
-///
-/// ```no_run
-/// # fn example(s3: std::sync::Arc<dyn object_store::ObjectStore>) -> t4::Result<()> {
-/// let store = t4::T4Caching::builder(s3)
-///     .with_memory_capacity(64 << 30)
-///     .with_disk_file("/mnt/nvme0/t4.cache", 3 << 40)
-///     .with_disk_file("/mnt/nvme1/t4.cache", 3 << 40)
-///     .with_log_file("/mnt/nvme0/t4.log")
-///     .build()?;
-/// # Ok(())
-/// # }
-/// ```
-pub struct T4CachingBuilder {
+/// Configures a [`RemoteCache`] or (with `object-store`) a `T4Caching`.
+pub struct CacheBuilder<T> {
     clock: crate::io::time::Clock,
     #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
     transport: crate::cache::cache_stores::TestTransport,
     file_system: FileSystem,
-    inner: Arc<dyn ObjectStore>,
+    builder_name: &'static str,
+    finish: Box<dyn FnOnce(Arc<dyn CacheStore>, Network) -> T + Send>,
     memory_capacity: Option<u64>,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
@@ -71,14 +51,39 @@ pub struct T4CachingBuilder {
     sharing: bool,
 }
 
-impl T4CachingBuilder {
-    #[cfg(all(test, feature = "shuttle"))]
+impl<T> CacheBuilder<T> {
+    fn new(
+        builder_name: &'static str,
+        finish: impl FnOnce(Arc<dyn CacheStore>, Network) -> T + Send + 'static,
+    ) -> Self {
+        Self {
+            clock: Default::default(),
+            #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+            transport: Default::default(),
+            file_system: Default::default(),
+            builder_name,
+            finish: Box::new(finish),
+            memory_capacity: None,
+            disk_files: Vec::new(),
+            log_file: None,
+            queue_depth: 64,
+            direct_io: true,
+            placement: None,
+            reads: None,
+            sleep: None,
+            network_rate: (Self::DEFAULT_NETWORK_RATE, Self::DEFAULT_UNLOADED_GET_TIME),
+            merged_up_to: Self::DEFAULT_MERGED_UP_TO,
+            sharing: false,
+        }
+    }
+
+    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
     fn with_test_clock(mut self, clock: crate::io::time::Clock) -> Self {
         self.clock = clock;
         self
     }
 
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
     pub(in crate::cache) fn with_test_transport(
         mut self,
         transport: crate::cache::cache_stores::TestTransport,
@@ -90,7 +95,7 @@ impl T4CachingBuilder {
 
     /// The simulated disk the cache's files and log live on, shared with the other
     /// processes a test builds, or built again, on its files.
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
     pub(in crate::cache) fn with_test_file_system(mut self, file_system: FileSystem) -> Self {
         self.file_system = file_system;
         self
@@ -187,11 +192,10 @@ impl T4CachingBuilder {
         self
     }
 
-    pub fn build(mut self) -> crate::Result<T4Caching> {
-        let memory_chunks =
-            Self::chunks(self.memory_capacity, "T4Caching needs a memory capacity")?;
+    pub fn build(mut self) -> crate::Result<T> {
+        let memory_chunks = Self::chunks(self.memory_capacity, "cache needs a memory capacity")?;
         if self.disk_files.is_empty() {
-            return Err(crate::Error::InvalidArgument("T4Caching needs a disk file"));
+            return Err(crate::Error::InvalidArgument("cache needs a disk file"));
         }
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
@@ -229,19 +233,13 @@ impl T4CachingBuilder {
             Arc::new(InProcessCacheStore::open(&mut tiers)?)
         };
         let network = Network::new(
-            Arc::clone(&self.inner),
             reads,
             bytes_in_flight,
             self.merged_up_to,
             self.sleep,
             self.clock,
         );
-        Ok(T4Caching {
-            inner: self.inner,
-            cache_store,
-            network,
-            known: Arc::new(KnownFiles::new()),
-        })
+        Ok((self.finish)(cache_store, network))
     }
 
     fn chunks(capacity: Option<u64>, missing: &'static str) -> crate::Result<NonZeroU32> {
@@ -251,10 +249,9 @@ impl T4CachingBuilder {
     }
 }
 
-impl fmt::Debug for T4CachingBuilder {
+impl<T> fmt::Debug for CacheBuilder<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("T4CachingBuilder")
-            .field("inner", &self.inner)
+        f.debug_struct(self.builder_name)
             .field("memory_capacity", &self.memory_capacity)
             .field("disk_files", &self.disk_files)
             .field("log_file", &self.log_file)
@@ -267,82 +264,24 @@ impl fmt::Debug for T4CachingBuilder {
     }
 }
 
-impl T4Caching {
-    pub fn builder(inner: Arc<dyn ObjectStore>) -> T4CachingBuilder {
-        T4CachingBuilder {
-            clock: Default::default(),
-            #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-            transport: Default::default(),
-            file_system: Default::default(),
-            inner,
-            memory_capacity: None,
-            disk_files: Vec::new(),
-            log_file: None,
-            queue_depth: 64,
-            direct_io: true,
-            placement: None,
-            reads: None,
-            sleep: None,
-            network_rate: (
-                T4CachingBuilder::DEFAULT_NETWORK_RATE,
-                T4CachingBuilder::DEFAULT_UNLOADED_GET_TIME,
-            ),
-            merged_up_to: T4CachingBuilder::DEFAULT_MERGED_UP_TO,
-            sharing: false,
+impl<B> Cache<B> {
+    fn new(backend: B, cache_store: Arc<dyn CacheStore>, network: Network) -> Self {
+        Self {
+            backend,
+            cache_store,
+            network,
         }
-    }
-
-    /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
-    pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
-        let meta = self.meta_of(location).await?;
-        Ok(FileHandle::new(self.clone(), meta))
-    }
-
-    /// Opens the file `listed` names with no HEAD; a path the cache knows keeps what it heard
-    /// first.
-    pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
-        let listed = Arc::new(listed);
-        let meta = self
-            .known
-            .remember(&listed.location, Arc::clone(&listed), None);
-        FileHandle::new(self.clone(), meta)
-    }
-
-    /// The size of the version of `location` the cache holds, asking the inner store nothing: a
-    /// file changed since the cache read it answers the old version's size.
-    pub async fn known_size(&self, location: &Path) -> Option<u64> {
-        let path = location.as_ref().as_bytes();
-        self.cache_store.known_size(path).await
-    }
-
-    fn bytes_of(range: &GetRange, file_size: u64) -> object_store::Result<Range<u64>> {
-        range
-            .as_range(file_size)
-            .map_err(|source| object_store::Error::Generic {
-                store: Network::STORE,
-                source: Box::new(source),
-            })
-    }
-
-    async fn meta_of(&self, location: &Path) -> object_store::Result<Arc<ObjectMeta>> {
-        if let Some(meta) = self.known.get(location) {
-            return Ok(meta);
-        }
-        let since = self.known.write_epoch();
-        let meta = Arc::new(self.inner.head(location).await?);
-        Ok(self.known.remember(location, meta, Some(since)))
     }
 
     async fn read_through(
         &self,
-        location: &Path,
+        reader: &dyn RangeReader,
+        path: &[u8],
         e_tag: &str,
         size: u64,
         range: Range<u64>,
-        extensions: &Extensions,
-    ) -> object_store::Result<Option<Bytes>> {
-        let intent = extensions.get::<ReadIntent>().copied();
-        let path = location.as_ref().as_bytes();
+        intent: Option<ReadIntent>,
+    ) -> RemoteResult<Option<Bytes>> {
         if let Some(bytes) =
             self.cache_store
                 .try_read_resident_block(path, e_tag, size, range.clone(), intent)
@@ -362,28 +301,15 @@ impl T4Caching {
             };
             // The GETs are polled first, so they are sent before the tier work is waited on.
             let fetches = join_all(fetches.into_iter().map(|blocks| async move {
-                let fetched = self
-                    .network
-                    .fetch(location, e_tag, blocks, extensions)
-                    .await;
-                // Forgets here, not once the round ends: a read given up on with a sibling GET
-                // still out must not keep the file known.
-                if matches!(
-                    fetched,
-                    Err(object_store::Error::Precondition { .. }
-                        | object_store::Error::NotFound { .. })
-                ) {
-                    self.known.forget(location);
-                }
-                fetched
+                // Invalidate before a sibling GET can stall or cancel this round.
+                self.network
+                    .fetch(reader, blocks)
+                    .await
+                    .inspect_err(|error| reader.failed(error))
             }));
             let (fetched, ended) = join(fetches, ended).await;
             for fetched in fetched {
-                match fetched {
-                    Ok(()) => {}
-                    Err(object_store::Error::Precondition { .. }) => return Ok(None),
-                    Err(error) => return Err(error),
-                }
+                fetched?;
             }
             match ended {
                 Ok(RoundEnd::Retry(next)) => round = next,
@@ -393,20 +319,16 @@ impl T4Caching {
         }
     }
 
-    /// For the fuzz target, not part of the API.
-    #[cfg(feature = "__fuzz")]
-    #[doc(hidden)]
-    pub fn check_at_rest(&self) -> Result<Vec<(Tier, ChunkId)>, String> {
+    #[cfg(all(feature = "__fuzz", feature = "object-store"))]
+    fn check_at_rest(&self) -> Result<Vec<(Tier, ChunkId)>, String> {
         match self.cache_store.owned() {
             Some(cache) => cache.check_at_rest(),
             None => Err("a client holds no cache: its owner does".to_owned()),
         }
     }
 
-    /// For the fuzz target, not part of the API.
-    #[cfg(feature = "__fuzz")]
-    #[doc(hidden)]
-    pub async fn check_what_a_kill_keeps(
+    #[cfg(all(feature = "__fuzz", feature = "object-store"))]
+    async fn check_what_a_kill_keeps(
         &self,
         expected: &super::storage::VersionBytes<'_>,
     ) -> Result<(), String> {
@@ -416,119 +338,47 @@ impl T4Caching {
         }
     }
 
-    #[cfg(feature = "__fuzz")]
-    #[doc(hidden)]
-    pub fn abandon_persistence(&self) {
+    #[cfg(all(feature = "__fuzz", feature = "object-store"))]
+    fn abandon_persistence(&self) {
         if let Some(cache) = self.cache_store.owned() {
             cache.abandon_persistence();
         }
     }
 
-    #[cfg(any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated)))]
-    pub(super) fn cache_store(&self) -> Arc<dyn CacheStore> {
+    #[cfg(any(
+        all(test, not(feature = "shuttle")),
+        all(
+            feature = "object-store",
+            any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
+        )
+    ))]
+    fn cache_store(&self) -> Arc<dyn CacheStore> {
         Arc::clone(&self.cache_store)
     }
 }
 
-impl fmt::Display for T4Caching {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "t4 cache over {}", self.inner)
-    }
-}
-
-impl fmt::Debug for T4Caching {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("T4Caching")
-            .field("inner", &self.inner)
-            .finish_non_exhaustive()
-    }
-}
-
-struct KnownFiles {
-    metas: BBTreeMap<Box<[u8]>, Arc<ObjectMeta>>,
-    /// One epoch for every path, not one per path: a write or invalidation anywhere may suppress
-    /// caching a HEAD or listing running meanwhile, which can cause extra HEADs.
-    writes: Mutex<u64>,
-}
-
-impl KnownFiles {
-    fn new() -> Self {
-        Self {
-            metas: BBTreeMap::new(),
-            writes: Mutex::new(0),
-        }
-    }
-
-    fn get(&self, location: &Path) -> Option<Arc<ObjectMeta>> {
-        self.metas
-            .read(Self::key(location), |_, meta| Arc::clone(meta))
-    }
-
-    fn write_epoch(&self) -> u64 {
-        *self.writes()
-    }
-
-    /// `since` is `None` only for caller-supplied metadata in `open_listed`.
-    fn remember(
-        &self,
-        location: &Path,
-        meta: Arc<ObjectMeta>,
-        since: Option<u64>,
-    ) -> Arc<ObjectMeta> {
-        let epoch = self.writes();
-        if since.is_some_and(|since| *epoch != since) {
-            return meta;
-        }
-        self.metas
-            .get_or_insert(Self::key(location).into(), meta, |_, kept| Arc::clone(kept))
-            .or_abort()
-    }
-
-    fn forget(&self, location: &Path) {
-        let mut epoch = self.writes();
-        *epoch = epoch.wrapping_add(1);
-        self.metas.remove(Self::key(location));
-    }
-
-    fn remembering(
-        self: &Arc<Self>,
-        since: u64,
-        listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let known = Arc::clone(self);
-        listed
-            .inspect(move |listed| {
-                if let Ok(meta) = listed {
-                    known.remember(&meta.location, Arc::new(meta.clone()), Some(since));
-                }
-            })
-            .boxed()
-    }
-
-    fn writes(&self) -> MutexGuard<'_, u64> {
-        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn key(location: &Path) -> &[u8] {
-        location.as_ref().as_bytes()
-    }
-}
-
-impl fmt::Debug for KnownFiles {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KnownFiles").finish_non_exhaustive()
-    }
-}
-
+#[cfg(feature = "object-store")]
 mod file_handle;
+#[cfg(feature = "object-store")]
 mod object_store_integration;
+mod remote;
 #[cfg(all(feature = "shuttle", any(test, all(feature = "__fuzz", t4_simulated))))]
+#[cfg(feature = "object-store")]
 mod shared_scenario;
 
+#[cfg(feature = "object-store")]
 pub use file_handle::FileHandle;
-#[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(feature = "object-store")]
+pub use object_store_integration::{T4Caching, T4CachingBuilder};
+pub use remote::{RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
+#[cfg(all(
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
 pub use shared_scenario::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "object-store"))]
 #[allow(dead_code, unused_imports)] // OS process tests use a subset of these fixtures.
 mod tests;

@@ -8,12 +8,25 @@ mod seeded_bytes;
 mod storage;
 mod t4_caching;
 
-#[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
 pub use cache_stores::{
     FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep,
 };
+pub use network::{RemoteByteStream, RemoteError, RemoteResult};
+pub use t4_caching::{CacheBuilder, RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
+#[cfg(feature = "object-store")]
 pub use t4_caching::{FileHandle, T4Caching, T4CachingBuilder};
-#[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+#[cfg(all(
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
 pub use t4_caching::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
 #[cfg(feature = "__fuzz")]
 pub use {

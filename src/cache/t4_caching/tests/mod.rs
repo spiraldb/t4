@@ -1,7 +1,10 @@
 use crate::io::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::io::sync::{Mutex, mpsc, thread};
+use futures_util::stream::{BoxStream, StreamExt};
+use object_store::{Extensions, GetRange, ObjectMeta, ObjectStore, path::Path};
 use std::collections::VecDeque;
 use std::future::poll_fn;
+use std::sync::PoisonError;
 use std::task::Poll;
 
 use async_trait::async_trait;
@@ -1752,21 +1755,28 @@ fn a_mismatched_late_race_body_fails_without_breaking_the_first() {
                 .boxed()
             });
 
+            struct AdvanceOnDrop(Stage);
+            impl Drop for AdvanceOnDrop {
+                fn drop(&mut self) {
+                    self.0.set(4);
+                }
+            }
             let late_stage = stage.clone();
             inner.next_body(move |body| {
                 late_stage.set(2);
                 let mut piece = body.to_vec();
                 piece.resize(late_len, 0xAB);
-                stream::unfold(Some(Bytes::from(piece)), move |mut piece| {
-                    let stage = late_stage.clone();
-                    async move {
-                        stage.wait(3).await;
-                        piece.take().map(|bytes| (Ok(bytes), None)).or_else(|| {
-                            stage.set(4);
-                            None
-                        })
-                    }
-                })
+                let finish = AdvanceOnDrop(late_stage.clone());
+                stream::unfold(
+                    (Some(Bytes::from(piece)), finish),
+                    move |(mut piece, finish)| {
+                        let stage = late_stage.clone();
+                        async move {
+                            stage.wait(3).await;
+                            piece.take().map(|bytes| (Ok(bytes), (None, finish)))
+                        }
+                    },
+                )
                 .boxed()
             });
 
