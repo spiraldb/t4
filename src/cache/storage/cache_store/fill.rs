@@ -107,7 +107,7 @@ impl ObjectCache {
                 }
             }
             Admit::Disk => self.disk_landing(len),
-            Admit::Discard => Landing::Passing(Vec::new()),
+            Admit::Discard => Landing::Passing(Passing::new(len)),
             Admit::Bypass => Landing::Nowhere,
         }
     }
@@ -238,9 +238,9 @@ impl FetchedBlocks<'_> {
         }
         let claim = block.claim.take();
         match std::mem::replace(&mut block.landing, Landing::Nowhere) {
-            Landing::Passing(pieces) => {
+            Landing::Passing(passing) => {
                 if let Some(claim) = claim {
-                    claim.passed(pieces);
+                    claim.passed(passing.into_pieces());
                 }
             }
             Landing::Disk(pages) => self.cache.write_landed(key, pages, claim).await,
@@ -328,7 +328,7 @@ enum Landing<'c> {
     },
     Disk(ReadOutput),
     /// Waiters can request bytes outside the first read's output.
-    Passing(Vec<Bytes>),
+    Passing(Passing),
     Nowhere,
 }
 
@@ -337,14 +337,91 @@ impl Landing<'_> {
         match self {
             Self::Memory { chunk, .. } => chunk.copy_in(at, &piece.chunk()[..len]),
             Self::Disk(pages) => pages.copy_in(at as u64, &piece.chunk()[..len]),
-            Self::Passing(pieces) => {
-                // Bytes splits without copying. A borrowed shared-memory span must be
-                // copied because the client can reuse it before a waiter reads it.
-                pieces.push(piece.copy_to_bytes(len));
+            Self::Passing(passing) => {
+                passing.take(piece, len);
                 return;
             }
             Self::Due(_) | Self::Nowhere => {}
         }
         piece.advance(len);
+    }
+}
+
+/// A discarded block's bytes, kept only until the block settles and waiters copy them.
+/// Holds zero-copy `Bytes` slices while piece count stays bounded, and coalesces once
+/// into a contiguous buffer if a stream fragments into too many tiny chunks.
+enum Passing {
+    Pieces {
+        pieces: Vec<Bytes>,
+        block_len: usize,
+    },
+    Coalesced(Vec<u8>),
+}
+
+impl Passing {
+    const MAX_PIECES: usize = 256;
+
+    fn new(block_len: usize) -> Self {
+        Self::Pieces {
+            pieces: Vec::new(),
+            block_len,
+        }
+    }
+
+    fn take(&mut self, piece: &mut impl Buf, len: usize) {
+        match self {
+            Self::Pieces { pieces, .. } if pieces.len() < Self::MAX_PIECES => {
+                // Bytes splits without copying. A borrowed shared-memory span must be
+                // copied because the client can reuse it before a waiter reads it.
+                pieces.push(piece.copy_to_bytes(len));
+            }
+            Self::Pieces { pieces, block_len } => {
+                let mut bytes = Vec::with_capacity(*block_len);
+                for existing in pieces.drain(..) {
+                    bytes.extend_from_slice(&existing);
+                }
+                bytes.extend_from_slice(&piece.chunk()[..len]);
+                piece.advance(len);
+                *self = Self::Coalesced(bytes);
+            }
+            Self::Coalesced(bytes) => {
+                bytes.extend_from_slice(&piece.chunk()[..len]);
+                piece.advance(len);
+            }
+        }
+    }
+
+    fn into_pieces(self) -> Vec<Bytes> {
+        match self {
+            Self::Pieces { pieces, .. } => pieces,
+            Self::Coalesced(bytes) => vec![Bytes::from(bytes)],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passing_retains_up_to_limit_and_coalesces_beyond_it() {
+        let mut at_limit = Passing::new(Passing::MAX_PIECES);
+        for i in 0..Passing::MAX_PIECES {
+            let mut slice = Bytes::from(vec![i as u8]);
+            at_limit.take(&mut slice, 1);
+        }
+        let retained = at_limit.into_pieces();
+        assert_eq!(retained.len(), Passing::MAX_PIECES);
+
+        let over_count = Passing::MAX_PIECES + 1;
+        let mut over_limit = Passing::new(over_count);
+        for i in 0..over_count {
+            let mut slice = Bytes::from(vec![(i % 251) as u8]);
+            over_limit.take(&mut slice, 1);
+        }
+        let coalesced = over_limit.into_pieces();
+        assert_eq!(coalesced.len(), 1);
+        let expected: Vec<u8> = (0..over_count).map(|i| (i % 251) as u8).collect();
+        assert_eq!(coalesced[0].as_ref(), expected.as_slice());
     }
 }

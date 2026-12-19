@@ -15,6 +15,11 @@ use crate::io::sync::Arc;
 pub trait RemoteStorage: Send + Sync {
     /// Return exactly the requested bytes in order. If the version differs,
     /// return an error. For immutable paths, T4 passes `None`.
+    ///
+    /// Returned streams must produce pieces independently without blocking on
+    /// earlier `Bytes` pieces being dropped: T4 may retain received chunks
+    /// across a block (for example, while coalescing merged GETs or handing a
+    /// discarded block's pieces to waiting reads).
     async fn get(
         &self,
         path: &str,
@@ -603,5 +608,108 @@ mod tests {
         let ios = io_paths.lock().unwrap();
         assert!(!ios.is_empty());
         assert!(ios.iter().all(|path| path == &expected));
+    }
+
+    struct MultiPieceGatedSource {
+        data: Bytes,
+        gets: AtomicUsize,
+        gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+
+    #[async_trait]
+    impl RemoteStorage for MultiPieceGatedSource {
+        async fn get(
+            &self,
+            _path: &str,
+            _version: Option<&str>,
+            range: Range<u64>,
+        ) -> RemoteResult<RemoteByteStream> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            let body = self.data.slice(range.start as usize..range.end as usize);
+            let mut rest = body;
+            let first = rest.split_to(8193.min(rest.len()));
+            let second = rest.split_to(8192.min(rest.len()));
+            let third = rest;
+            let gate = self.gate.lock().unwrap().take();
+            Ok(Box::pin(stream::unfold(
+                (vec![first, second, third].into_iter(), 0usize, gate),
+                |(mut pieces, index, mut gate)| async move {
+                    if index == 1
+                        && let Some((landed_first, release)) = gate.take()
+                    {
+                        landed_first.send(()).unwrap();
+                        let _ = release.recv();
+                    }
+                    let piece = pieces.next()?;
+                    Some((Ok(piece), (pieces, index + 1, gate)))
+                },
+            )))
+        }
+    }
+
+    #[test]
+    fn discarded_multi_piece_waiter_receives_aligned_bytes_from_single_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let mib = crate::cache::BLOCK_SIZE_U64;
+        let data = Bytes::from((0..mib).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let (first_landed_tx, first_landed_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let source = Arc::new(MultiPieceGatedSource {
+            data: data.clone(),
+            gets: AtomicUsize::new(0),
+            gate: Mutex::new(Some((first_landed_tx, release_rx))),
+        });
+        let cache = RemoteCache::builder(source.clone())
+            .with_memory_capacity(4 << 20)
+            .with_disk_file(dir.path().join("cache"), 8 << 20)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+            .build()
+            .unwrap();
+
+        let first_file = cache.open("discarded", Some("v1".into()), mib);
+        let first_handle = std::thread::spawn(move || block_on(first_file.read(0..10, None)));
+
+        // Piece 1 has landed into Landing::Passing; now join a waiter needing bytes across all pieces.
+        first_landed_rx.recv().unwrap();
+        let waiter_offset = 4109u64;
+        let waiter_range = waiter_offset..mib;
+        let waiter_file = cache.open("discarded", Some("v1".into()), mib);
+        let waiter_range_for_thread = waiter_range.clone();
+        let waiter_handle =
+            std::thread::spawn(move || block_on(waiter_file.read(waiter_range_for_thread, None)));
+
+        let store = cache.inner.cache_store();
+        let owned = store.owned().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while owned.waiting_reads() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for discarded waiter to join in-flight fetch"
+            );
+            std::thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+
+        let first = first_handle.join().unwrap().unwrap();
+        let waiter = waiter_handle.join().unwrap().unwrap();
+        assert_eq!(first, data.slice(0..10));
+        assert_eq!(first.as_ptr() as usize % crate::PAGE_SIZE, 0);
+        assert_eq!(
+            waiter,
+            data.slice(waiter_range.start as usize..waiter_range.end as usize)
+        );
+        assert_eq!(
+            waiter.as_ptr() as usize % crate::PAGE_SIZE,
+            (waiter_offset % crate::PAGE_SIZE_U64) as usize
+        );
+        assert_eq!(source.gets.load(Ordering::Relaxed), 1);
+
+        // Discarded blocks are never cached: a subsequent read issues a new GET.
+        let again = cache.open("discarded", Some("v1".into()), mib);
+        assert_eq!(
+            block_on(again.read(0..10, None)).unwrap(),
+            data.slice(0..10)
+        );
+        assert_eq!(source.gets.load(Ordering::Relaxed), 2);
     }
 }

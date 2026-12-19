@@ -163,14 +163,14 @@ impl BlockFetch {
         let waiters = {
             let mut state = self.state();
             state.requests -= requests;
+            if state.ended.is_some() {
+                return;
+            }
             let ended = match had {
                 Some(had) => had,
                 None if state.requests == 0 => FetchEnd::Abandoned,
                 None => return,
             };
-            if state.ended.is_some() {
-                return;
-            }
             state.ended = Some(ended);
             std::mem::take(&mut state.waiters)
         };
@@ -350,6 +350,52 @@ mod tests {
                 Some(FetchEnd::Cached(memory(2)))
             );
             claim.ended(Some(memory(2)));
+            assert_eq!(fetch.requests(), 0);
+        });
+    }
+
+    #[test]
+    fn a_losing_discarded_racer_drops_its_bytes_outside_the_fetch_lock() {
+        struct LockCheckOwner {
+            bytes: [u8; 6],
+            fetch: Arc<BlockFetch>,
+            dropped_unlocked: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl AsRef<[u8]> for LockCheckOwner {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+
+        impl Drop for LockCheckOwner {
+            fn drop(&mut self) {
+                let unlocked = self.fetch.state.try_lock().is_ok();
+                self.dropped_unlocked
+                    .store(unlocked, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let in_flight = Arc::new(InFlight::default());
+            let claim = in_flight.claim(key(0), Admit::Discard).unwrap();
+            let fetch = in_flight.get(key(0)).unwrap();
+            let racer = fetch.join(&in_flight, 1);
+
+            racer.passed(vec![Bytes::from_static(b"winner")]);
+
+            let dropped_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let loser = Bytes::from_owner(LockCheckOwner {
+                bytes: *b"losers",
+                fetch: Arc::clone(&fetch),
+                dropped_unlocked: Arc::clone(&dropped_unlocked),
+            });
+            claim.passed(vec![loser]);
+
+            assert!(
+                dropped_unlocked.load(std::sync::atomic::Ordering::Acquire),
+                "losing Bytes owner must drop after releasing the fetch mutex"
+            );
             assert_eq!(fetch.requests(), 0);
         });
     }

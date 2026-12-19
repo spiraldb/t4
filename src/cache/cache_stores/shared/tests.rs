@@ -1044,6 +1044,128 @@ fn the_owner_lands_a_fetch_staged_in_its_clients_region() {
     });
 }
 
+#[test]
+fn staged_discarded_pieces_survive_region_span_reuse_for_waiters() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("discarded");
+        let (data, meta) = put_file(&inner, &path, MIB);
+        let _owner = shared(&inner, &dir)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+            .build()
+            .unwrap();
+        let (mut fetcher, region) = RawClient::admitted_with_region(&dir);
+        let mut waiter = RawClient::admitted(&dir);
+
+        // Fetcher claims block 0 via Admit::Discard.
+        fetcher.send(&start_read(1, &meta, 0..10));
+        assert!(matches!(fetcher.answer(), OwnerFrame::Started { .. }));
+        fetcher.send(&ClientFrame::TakeGets {
+            call: 2,
+            read: 1,
+            plan: ReadPlan::new(vec![PlannedGet::once(0..1)]),
+        });
+        assert!(matches!(fetcher.answer(), OwnerFrame::Next { .. }));
+
+        // Waiter joins block 0 while in flight and pauses before TakeGets, holding BlockFetch.
+        let waiter_range = 4109..MIB;
+        waiter.send(&start_read(1, &meta, waiter_range.clone()));
+        let OwnerFrame::Started {
+            next: NextStep::Plan(run),
+            ..
+        } = waiter.answer()
+        else {
+            panic!("waiter expected a plan naming the in-flight block");
+        };
+        assert_eq!(
+            run,
+            LocatedRun::new(
+                0,
+                waiter_range.clone(),
+                vec![BlockSource::InFlight { requests: 1 }]
+            )
+        );
+
+        // Fetcher stages block 0 in its shared region and lands it in 3 LandStaged pieces.
+        fetcher.send(&ClientFrame::Finish { call: 4, read: 1 });
+        let mut span = region.span(MIB).unwrap();
+        span.copy_in(0, &data);
+        let at = span.name().offset();
+        for piece in [0..8193, 8193..16385, 16385..MIB] {
+            fetcher.send(&ClientFrame::LandStaged {
+                read: 1,
+                fetch: 0,
+                staged: SpanName::new(at + piece.start, piece.end - piece.start),
+            });
+        }
+        fetcher.send(&ClientFrame::Commit {
+            call: 3,
+            read: 1,
+            fetch: 0,
+        });
+        assert_eq!(fetcher.answer(), OwnerFrame::Committed { call: 3 });
+        assert_eq!(
+            fetcher.answer(),
+            OwnerFrame::Served {
+                call: 4,
+                bytes: Some(data.slice(0..10)),
+            }
+        );
+        fetcher.send(&ClientFrame::EndRead { read: 1 });
+        assert_eq!(fetcher.answer(), OwnerFrame::Ended { read: 1 });
+
+        // Overwrite and reuse the region span before the waiter reads FetchEnd::Pieces.
+        span.copy_in(0, &vec![0xAA; MIB as usize]);
+        drop(span);
+        assert_eq!(
+            region.free_pages(),
+            ClientRegion::BYTES / crate::PAGE_SIZE_U64
+        );
+        let mut reused = region.span(MIB).unwrap();
+        assert_eq!(reused.name().offset(), at, "region span reused");
+        reused.copy_in(0, &vec![0xBB; MIB as usize]);
+
+        // Waiter now finishes and receives the original bytes via FetchEnd::Pieces.
+        waiter.send(&ClientFrame::TakeGets {
+            call: 2,
+            read: 1,
+            plan: ReadPlan::new(vec![]),
+        });
+        assert_eq!(
+            waiter.answer(),
+            OwnerFrame::Next {
+                call: 2,
+                next: NextStep::Fetch(vec![]),
+            }
+        );
+        waiter.send(&ClientFrame::Finish { call: 3, read: 1 });
+        assert_eq!(
+            waiter.answer(),
+            OwnerFrame::Served {
+                call: 3,
+                bytes: Some(data.slice(waiter_range.start as usize..waiter_range.end as usize)),
+            }
+        );
+        waiter.send(&ClientFrame::EndRead { read: 1 });
+        assert_eq!(waiter.answer(), OwnerFrame::Ended { read: 1 });
+
+        // Discarded blocks are not cached: another read sees BlockSource::Remote.
+        waiter.send(&start_read(2, &meta, 0..10));
+        let OwnerFrame::Started {
+            next: NextStep::Plan(run),
+            ..
+        } = waiter.answer()
+        else {
+            panic!("expected remote plan for uncached discarded block");
+        };
+        assert_eq!(run, LocatedRun::new(0, 0..10, vec![BlockSource::Remote]));
+        waiter.send(&ClientFrame::EndRead { read: 2 });
+        assert_eq!(waiter.answer(), OwnerFrame::Ended { read: 2 });
+        drop(reused);
+    });
+}
+
 fn socket_bytes(cache: &T4Caching) -> (u64, u64) {
     cache
         .cache_store()
