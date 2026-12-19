@@ -104,7 +104,6 @@ impl IoDriver for SimulatedDriver {
                 buf_len,
                 at,
                 user_data,
-                ..
             } => {
                 self.file(at)?;
                 (

@@ -43,7 +43,7 @@ impl<'r> LocatedRead<'r> {
         sources: &'r [BlockSource],
     ) -> Self {
         Self {
-            path,
+            path: crate::cache::RemoteFile::policy_path(path),
             file_size,
             asked,
             intent,
@@ -181,7 +181,7 @@ impl PlannedGet {
     }
 
     /// One more request for the bytes not in `after` since it was sent; sent only if the cache
-    /// has a timer (`T4CachingBuilder::with_sleep`).
+    /// has a timer ([`crate::CacheBuilder::with_sleep`]).
     #[must_use]
     pub fn with_late_race(self, after: Duration) -> Self {
         Self {

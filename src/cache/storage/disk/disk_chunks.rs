@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::num::NonZeroU32;
 
+#[cfg(verus_only)]
 use vstd::prelude::*;
 
 use super::CacheFileOwner;
@@ -86,42 +87,51 @@ impl DiskChunks {
     }
 }
 
-verus! {
-
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy)]
 struct ChunkStriping {
     files: u32,
     chunks_per_file: u32,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl ChunkStriping {
-    #[verifier::type_invariant]
-    spec fn numbers_chunks_in_u32(self) -> bool {
-        0 < self.files && self.files * self.chunks_per_file <= u32::MAX
+    #[cfg(verus_only)]
+    verus_impl! {
+        #[verifier::type_invariant]
+        spec fn numbers_chunks_in_u32(self) -> bool {
+            0 < self.files && self.files * self.chunks_per_file <= u32::MAX
+        }
     }
 
     fn new(files: NonZeroU32, chunks_per_file: u32) -> Option<Self> {
         let files = files.get();
         files.checked_mul(chunks_per_file)?;
-        Some(Self { files, chunks_per_file })
+        Some(Self {
+            files,
+            chunks_per_file,
+        })
     }
 
     fn chunk_count(self) -> u32 {
-        proof {
+        #[cfg(verus_only)]
+        proof! {
             use_type_invariant(self);
         }
         self.files * self.chunks_per_file
     }
 
-    fn position(self, chunk: u32) -> (position: (u32, u64))
+    #[cfg_attr(verus_only, verus_spec(position =>
         requires
             chunk < self.files * self.chunks_per_file,
         ensures
             position.0 < self.files,
             position.1 + BLOCK_SIZE_U64 <= self.chunks_per_file * BLOCK_SIZE_U64,
             chunk == self.files * (position.1 / BLOCK_SIZE_U64) + position.0,
-    {
-        proof {
+    ))]
+    fn position(self, chunk: u32) -> (u32, u64) {
+        #[cfg(verus_only)]
+        proof! {
             use_type_invariant(self);
             vstd::arithmetic::div_mod::lemma_multiply_divide_lt(
                 chunk as int,
@@ -130,11 +140,12 @@ impl ChunkStriping {
             );
             vstd::arithmetic::div_mod::lemma_fundamental_div_mod(chunk as int, self.files as int);
         }
-        (chunk % self.files, u64::from(chunk / self.files) * BLOCK_SIZE_U64)
+        (
+            chunk % self.files,
+            u64::from(chunk / self.files) * BLOCK_SIZE_U64,
+        )
     }
 }
-
-} // verus!
 
 impl ChunkTier for DiskChunks {
     fn chunk_table(&self) -> &ChunkTable {

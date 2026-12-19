@@ -21,6 +21,7 @@ pub(crate) struct Transport {
     loses_wakeups: bool,
 }
 impl Transport {
+    #[cfg(feature = "object-store")]
     pub(crate) fn clock(&self) -> &crate::io::time::Clock {
         &self.clock
     }
@@ -28,6 +29,7 @@ impl Transport {
     /// A shutdown wakes no thread already waiting to read its own end, as macOS may lose that
     /// wakeup (`doc/11-shared-mode.md`, decision 7): such a thread wakes as its peer closes, or
     /// as it looks again once `FrameSocket::RECHECK` is up.
+    #[cfg(feature = "object-store")]
     pub(crate) fn losing_shutdown_wakeups(mut self) -> Self {
         self.loses_wakeups = true;
         self
@@ -73,7 +75,7 @@ impl Transport {
 }
 pub(in crate::cache::cache_stores::shared) struct Listener(mpsc::Receiver<FrameSocket>);
 impl Listener {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "object-store"))]
     pub(in crate::cache::cache_stores::shared) fn accept(&self) -> io::Result<(FrameSocket, ())> {
         self.0
             .recv()

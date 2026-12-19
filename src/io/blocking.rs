@@ -26,7 +26,6 @@ impl SubmissionEntry {
                 buf_len,
                 at,
                 user_data,
-                ..
             } => {
                 // SAFETY: the backend loop keeps the buffer alive and unchanged until this completes.
                 let buf = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len as usize) };

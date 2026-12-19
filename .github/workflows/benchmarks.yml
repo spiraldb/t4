@@ -1,0 +1,286 @@
+name: Benchmarks
+
+# Main-branch runs are debounced by `.github/workflows/benchmarks-trigger.yml` (at most once
+# per 15-minute window when code or benchmark paths change). PRs opt in via the `benchmark`
+# label, and ad-hoc / paired historical runs use `workflow_dispatch`.
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Benchmark suite to run
+        type: choice
+        options:
+          - all
+          - micro
+          - workloads
+          - nvme
+        default: all
+      compare_base:
+        description: Optional base git ref/SHA for paired base-vs-head comparison on the same host
+        type: string
+        default: ""
+      include_competitors:
+        description: Include foyer-tuned and kismet baselines in cold_reads
+        type: boolean
+        default: false
+      machine_family:
+        description: RunsOn AWS instance family (default Graviton4 bare metal with 3x1.9 TB NVMe; spot with RunsOn on-demand fallback)
+        type: string
+        default: c8gd.metal-24xl
+      region:
+        description: Optional RunsOn AWS region override (empty uses org default)
+        type: string
+        default: ""
+      regression_threshold:
+        description: Regression alert percentage threshold for paired comparisons
+        type: string
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    benchmarks-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=native"
+
+jobs:
+  benchmark:
+    name: >-
+      Spot Metal Benchmarks (${{ inputs.machine_family || 'c8gd.metal-24xl' }})
+    # Never run untrusted fork PR code on self-hosted RunsOn AWS instances; only run PRs when
+    # explicitly opted in via the `benchmark` label.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.label.name == 'benchmark' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: >-
+      runs-on=${{ github.run_id }}-${{ github.run_attempt }}-t4-bench/family=${{ inputs.machine_family || 'c8gd.metal-24xl' }}/image=${{ (startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'r8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'i8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c7g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm7g')) && 'ubuntu24-full-arm64' || 'ubuntu24-full-x64' }}/extras=s3-cache+real-fsync/volume=120gb:gp3${{ inputs.region != '' && format('/region={0}', inputs.region) || '' }}
+    timeout-minutes: 35
+    outputs:
+      paired: ${{ steps.plan.outputs.paired }}
+      head_sha: ${{ steps.plan.outputs.head_sha }}
+    steps:
+      - name: Initialize RunsOn s3-cache and sccache
+        uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
+        with:
+          sccache: s3
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve benchmark mode and commits
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          INPUT_COMPARE_BASE: ${{ inputs.compare_base || '' }}
+        run: |
+          set -Eeuo pipefail
+          head_sha="${PR_HEAD_SHA:-$GITHUB_SHA}"
+          base_ref=""
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base_ref="$PR_BASE_SHA"
+          elif [[ -n "$INPUT_COMPARE_BASE" ]]; then
+            base_ref="$INPUT_COMPARE_BASE"
+          fi
+          echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
+          if [[ -n "$base_ref" ]]; then
+            if [[ "$base_ref" =~ ^[0-9a-fA-F]{40}$ ]] && git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+              base_sha="$(git rev-parse "${base_ref}^{commit}")"
+            else
+              git fetch --no-tags --depth=1 origin "$base_ref"
+              base_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            fi
+            echo "base_sha=${base_sha}" >> "$GITHUB_OUTPUT"
+            echo "paired=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "base_sha=" >> "$GITHUB_OUTPUT"
+            echo "paired=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install native build dependencies
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config clang libclang-dev xfsprogs
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.18.0
+
+      - name: Restore Rust cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: t4-bench-${{ inputs.machine_family || 'c8gd.metal-24xl' }}
+          save-if: ${{ github.ref_name == 'main' && github.event_name == 'workflow_dispatch' && inputs.compare_base == '' }}
+
+      - name: Preserve benchmark harness scripts across revisions
+        run: |
+          set -Eeuo pipefail
+          rm -rf "$RUNNER_TEMP/bench-ci"
+          cp -R bench/ci "$RUNNER_TEMP/bench-ci"
+          mkdir -p "$RUNNER_TEMP/results/base" "$RUNNER_TEMP/results/head"
+
+      # Build on all cores BEFORE setup-metal.sh pins background processes to HOUSEKEEPING_CPUS.
+      - name: Build head benchmark binaries
+        run: |
+          set -Eeuo pipefail
+          if command -v sccache >/dev/null 2>&1; then
+            export RUSTC_WRAPPER=sccache CC="sccache cc" CXX="sccache c++"
+          else
+            unset RUSTC_WRAPPER
+          fi
+          python3 "$RUNNER_TEMP/bench-ci/run-suite.py" build \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --out-dir "$RUNNER_TEMP/bins-head"
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+          fi
+
+      - name: Build base benchmark binaries (paired mode)
+        if: steps.plan.outputs.paired == 'true'
+        env:
+          BASE_SHA: ${{ steps.plan.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+        run: |
+          set -Eeuo pipefail
+          trap 'git checkout --force "$HEAD_SHA"' EXIT
+          if command -v sccache >/dev/null 2>&1; then
+            export RUSTC_WRAPPER=sccache CC="sccache cc" CXX="sccache c++"
+          else
+            unset RUSTC_WRAPPER
+          fi
+          git checkout --force "$BASE_SHA"
+          python3 "$RUNNER_TEMP/bench-ci/run-suite.py" build \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --out-dir "$RUNNER_TEMP/bins-base"
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+          fi
+
+      - name: Tune bare-metal host and mount local NVMe drives
+        run: |
+          set -Eeuo pipefail
+          sudo bash "$RUNNER_TEMP/bench-ci/setup-metal.sh"
+          cat /tmp/t4-benchmark.env >> "$GITHUB_ENV"
+
+      - name: Run base benchmarks (paired mode)
+        if: steps.plan.outputs.paired == 'true'
+        env:
+          BASE_SHA: ${{ steps.plan.outputs.base_sha }}
+          SUITE: ${{ inputs.suite || 'all' }}
+          INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
+        run: |
+          set -Eeuo pipefail
+          extra=()
+          [[ "$INCLUDE_COMPETITORS" == "true" ]] && extra+=(--include-competitors)
+          [[ "$T4_BENCH_NVME_BACKED" == "true" ]] && extra+=(--nvme-backed)
+          sudo -E python3 "$RUNNER_TEMP/bench-ci/run-suite.py" run \
+            --target-dir "$RUNNER_TEMP/bins-base" \
+            --nvme-dirs "$T4_BENCH_NVME_DIRS" \
+            --out-dir "$RUNNER_TEMP/results/base" \
+            --suite "$SUITE" \
+            --bench-cpus "$BENCH_CPUS" \
+            --commit "$BASE_SHA" \
+            --allow-missing \
+            "${extra[@]}"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results/base"
+
+      - name: Run head benchmarks
+        env:
+          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+          SUITE: ${{ inputs.suite || 'all' }}
+          INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
+        run: |
+          set -Eeuo pipefail
+          extra=()
+          [[ "$INCLUDE_COMPETITORS" == "true" ]] && extra+=(--include-competitors)
+          [[ "$T4_BENCH_NVME_BACKED" == "true" ]] && extra+=(--nvme-backed)
+          sudo -E python3 "$RUNNER_TEMP/bench-ci/run-suite.py" run \
+            --target-dir "$RUNNER_TEMP/bins-head" \
+            --nvme-dirs "$T4_BENCH_NVME_DIRS" \
+            --out-dir "$RUNNER_TEMP/results/head" \
+            --suite "$SUITE" \
+            --bench-cpus "$BENCH_CPUS" \
+            --commit "$HEAD_SHA" \
+            "${extra[@]}"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results/head"
+
+      - name: Compare base and head (paired mode)
+        if: steps.plan.outputs.paired == 'true'
+        env:
+          BASE_SHA: ${{ steps.plan.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+          THRESHOLD: ${{ inputs.regression_threshold || '10' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -Eeuo pipefail
+          python3 "$RUNNER_TEMP/bench-ci/run-suite.py" compare \
+            --base "$RUNNER_TEMP/results/base/results.json" \
+            --head "$RUNNER_TEMP/results/head/results.json" \
+            --out-md "$RUNNER_TEMP/results/comparison.md" \
+            --out-json "$RUNNER_TEMP/results/comparison.json" \
+            --regression-threshold "$THRESHOLD" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --run-url "$RUN_URL"
+
+      - name: Publish GitHub Step Summary
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          if [[ -f "$RUNNER_TEMP/results/comparison.md" ]]; then
+            cat "$RUNNER_TEMP/results/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -f "$RUNNER_TEMP/results/head/summary.md" ]]; then
+            cat "$RUNNER_TEMP/results/head/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: t4-benchmarks-${{ steps.plan.outputs.head_sha }}
+          path: ${{ runner.temp }}/results/
+          retention-days: ${{ github.ref_name == 'main' && github.event_name == 'workflow_dispatch' && inputs.compare_base == '' && 90 || 14 }}
+          if-no-files-found: ignore
+
+  comment:
+    name: Comment benchmark comparison on PR
+    needs: benchmark
+    if: github.event_name == 'pull_request' && needs.benchmark.outputs.paired == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Download benchmark comparison
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: t4-benchmarks-${{ needs.benchmark.outputs.head_sha }}
+          path: ${{ runner.temp }}/results/
+
+      - name: Comment paired comparison on pull request
+        uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b # v3.0.1
+        with:
+          file-path: ${{ runner.temp }}/results/comparison.md
+          comment-tag: t4-benchmarks-compare
+          pr-number: ${{ github.event.pull_request.number }}

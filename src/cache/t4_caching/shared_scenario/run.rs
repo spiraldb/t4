@@ -376,7 +376,7 @@ impl<'s> ScenarioRun<'s> {
         };
         let mut clients = 0;
         for (slot, process) in live() {
-            let store = &process.cache.cache_store;
+            let store = process.cache.cache_store();
             if let Some(cache) = store.owned()
                 && let Err(error) = cache.check_at_rest()
             {
@@ -394,8 +394,8 @@ impl<'s> ScenarioRun<'s> {
             }
             clients += usize::from(!owner.owner_gone());
         }
-        let owner = live().find(|(_, process)| process.cache.cache_store.owned().is_some());
-        let serving = owner.map(|(_, process)| process.cache.cache_store.live_sessions());
+        let owner = live().find(|(_, process)| process.cache.cache_store().owned().is_some());
+        let serving = owner.map(|(_, process)| process.cache.cache_store().live_sessions());
         match serving {
             Some(serving) if serving != clients => Some(format!(
                 "the owner serves {serving} sessions, for {clients} clients"
