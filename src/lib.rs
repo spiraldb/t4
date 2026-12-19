@@ -1,5 +1,5 @@
 //! `t4`: a cache for object stores, in memory and on a local NVMe drive.
-//! Start from [`T4Caching::builder`].
+//! Use [`RemoteCache`] for a range source or `T4Caching` with the `object-store` feature.
 
 #[cfg(unix)]
 mod cache;
@@ -10,7 +10,12 @@ use std::num::NonZeroU32;
 use vstd::prelude::*;
 
 #[cfg(unix)]
-pub use cache::{FileHandle, T4Caching, T4CachingBuilder, policy};
+pub use cache::{
+    CacheBuilder, RemoteByteStream, RemoteCache, RemoteCacheBuilder, RemoteError, RemoteFile,
+    RemoteResult, RemoteStorage, policy,
+};
+#[cfg(all(unix, feature = "object-store"))]
+pub use cache::{FileHandle, T4Caching, T4CachingBuilder};
 pub use io::error::{Error, Result};
 
 #[cfg(feature = "__bench")]
@@ -27,11 +32,11 @@ pub mod __bench {
 pub mod __fuzz {
     pub use crate::cache::{FuzzedFrame, FuzzedLogBase, FuzzedVersion};
     /// Built with `--cfg t4_simulated` alone: the owner and its clients run on shuttle.
-    #[cfg(all(feature = "shuttle", t4_simulated))]
+    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
     pub use crate::cache::{
         FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep,
     };
-    #[cfg(all(feature = "shuttle", t4_simulated))]
+    #[cfg(all(feature = "shuttle", feature = "object-store", t4_simulated))]
     pub use crate::cache::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
 }
 

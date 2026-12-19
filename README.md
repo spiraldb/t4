@@ -40,6 +40,29 @@ let footer = store
     .await?;
 ```
 
+### Read from a custom source
+
+The default `object-store` feature supplies `T4Caching`. Without an ETag,
+the adapter reads the object directly because the bytes can change.
+
+With `default-features = false`, T4 needs no `object_store` dependency.
+The optional `io-uring` feature works independently. A `RemoteStorage`
+source supplies one operation, `get(path, version, range)`, which returns
+a stream of bytes. The source must return an error if the version differs.
+
+```rust
+let cache = t4::RemoteCache::builder(source)
+    .with_memory_capacity(64 << 30)
+    .with_disk_file("/mnt/nvme0/t4.cache", 3 << 40)
+    .build()?;
+let file = cache.open("data/part-0.vortex", Some("v1".into()), size);
+let bytes = file.read(0..8192, None).await?;
+```
+
+The caller supplies the size, so `open` sends no HEAD request.
+With `None`, the caller guarantees that the path always identifies the same
+bytes across processes and restarts. T4 caches those bytes separately from
+every explicit version, including `Some("")`.
 
 ## Policies
 

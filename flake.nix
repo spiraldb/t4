@@ -232,10 +232,20 @@
                   cargoArtifacts = shuttleArtifacts;
                   cargoClippyExtraArgs = "--all-targets --all-features -- -D warnings";
                   # Code used only by feature-gated tests is dead without the features.
-                  postBuild = "cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --all-targets -- -D warnings";
+                  postBuild = ''
+                    cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --all-targets -- -D warnings
+                    cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --all-targets -- -D warnings
+                    cargoWithProfile clippy ${commonArgs.cargoExtraArgs} --no-default-features --features shuttle --all-targets -- -D warnings
+                  '';
                 }
               );
-              tests = craneLib.cargoTest (checkArgs // { inherit cargoArtifacts; });
+              tests = craneLib.cargoTest (
+                checkArgs
+                // {
+                  inherit cargoArtifacts;
+                  postBuild = "cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features";
+                }
+              );
               proofs = craneLib.mkCargoDerivation (
                 verusArgs
                 // {
