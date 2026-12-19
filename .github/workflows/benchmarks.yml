@@ -68,7 +68,7 @@ jobs:
       (github.event.label.name == 'benchmark' &&
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: >-
-      runs-on=${{ github.run_id }}-${{ github.run_attempt }}-t4-bench/family=${{ inputs.machine_family || 'c8gd.metal-24xl' }}/image=${{ (startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'r8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'i8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c7g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm7g')) && 'ubuntu24-full-arm64' || 'ubuntu24-full-x64' }}/extras=s3-cache/volume=120gb:gp3${{ inputs.region != '' && format('/region={0}', inputs.region) || '' }}
+      runs-on=${{ github.run_id }}-${{ github.run_attempt }}-t4-bench/family=${{ inputs.machine_family || 'c8gd.metal-24xl' }}/image=${{ (startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'r8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'i8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c7g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm7g')) && 'ubuntu24-full-arm64' || 'ubuntu24-full-x64' }}/extras=s3-cache+real-fsync/volume=120gb:gp3${{ inputs.region != '' && format('/region={0}', inputs.region) || '' }}
     timeout-minutes: 35
     outputs:
       paired: ${{ steps.plan.outputs.paired }}
@@ -127,6 +127,11 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.18.0
+
       - name: Restore Rust cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -146,10 +151,15 @@ jobs:
           set -Eeuo pipefail
           if command -v sccache >/dev/null 2>&1; then
             export RUSTC_WRAPPER=sccache CC="sccache cc" CXX="sccache c++"
+          else
+            unset RUSTC_WRAPPER
           fi
           python3 "$RUNNER_TEMP/bench-ci/run-suite.py" build \
             --repo-root "$GITHUB_WORKSPACE" \
             --out-dir "$RUNNER_TEMP/bins-head"
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+          fi
 
       - name: Build base benchmark binaries (paired mode)
         if: steps.plan.outputs.paired == 'true'
@@ -161,11 +171,16 @@ jobs:
           trap 'git checkout --force "$HEAD_SHA"' EXIT
           if command -v sccache >/dev/null 2>&1; then
             export RUSTC_WRAPPER=sccache CC="sccache cc" CXX="sccache c++"
+          else
+            unset RUSTC_WRAPPER
           fi
           git checkout --force "$BASE_SHA"
           python3 "$RUNNER_TEMP/bench-ci/run-suite.py" build \
             --repo-root "$GITHUB_WORKSPACE" \
             --out-dir "$RUNNER_TEMP/bins-base"
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+          fi
 
       - name: Tune bare-metal host and mount local NVMe drives
         run: |
