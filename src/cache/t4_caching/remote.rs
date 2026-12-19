@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use super::{Cache, CacheBuilder};
-use crate::cache::network::{RangeReader, RemoteByteStream, RemoteResult};
+use crate::cache::network::{RangeReader, RemoteByteStream, RemoteError, RemoteResult};
 use crate::cache::policy::ReadIntent;
 use crate::cache::read_output::ReadOutput;
 use crate::io::sync::Arc;
@@ -142,20 +142,38 @@ impl RemoteFile {
     pub async fn read(&self, range: Range<u64>, intent: Option<ReadIntent>) -> RemoteResult<Bytes> {
         let range = self.bounded(range)?;
         let (path, tag) = self.key();
+        if let Some(bytes) =
+            self.cache
+                .inner
+                .try_read_resident_block(path, tag, self.size, range.clone(), intent)
+        {
+            return Ok(bytes);
+        }
+        self.read_slow(range, intent).await
+    }
+
+    async fn read_slow(
+        &self,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> RemoteResult<Bytes> {
+        let (path, tag) = self.key();
         match self
             .cache
             .inner
-            .read_through(self, path, tag, self.size, range.clone(), intent)
+            .read_through_slow(self, path, tag, self.size, range.clone(), intent)
             .await?
         {
             Some(bytes) => Ok(bytes),
-            None => ReadOutput::collect_range(self.get(range.clone()).await?, range).await,
+            None => ReadOutput::collect_range::<Self>(self.get(range.clone()).await?, range).await,
         }
     }
 }
 
-#[async_trait]
 impl RangeReader for RemoteFile {
+    type Error = RemoteError;
+    type Body = RemoteByteStream;
+
     fn path(&self) -> &str {
         &self.path
     }
@@ -166,6 +184,14 @@ impl RangeReader for RemoteFile {
             .backend
             .get(&self.path, self.version.as_deref(), range)
             .await
+    }
+
+    fn cache_error(error: crate::io::error::Error) -> RemoteError {
+        Box::new(error)
+    }
+
+    fn wrong_length(message: String) -> RemoteError {
+        message.into()
     }
 }
 

@@ -52,12 +52,36 @@ impl FileHandle {
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
         let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.meta.size)?;
+        if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
+            return Ok(bytes);
+        }
+        self.read_slow(range, intent).await
+    }
+
+    fn try_read_resident_block(
+        &self,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> Option<Bytes> {
+        let e_tag = self.meta.e_tag.as_deref()?;
+        let path = self.meta.location.as_ref().as_bytes();
+        self.store
+            .try_read_resident_block(path, e_tag, self.meta.size, range, intent)
+    }
+
+    async fn read_slow(
+        &self,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> object_store::Result<Bytes> {
         let mut extensions = Extensions::new();
         if let Some(intent) = intent {
             extensions.insert(intent);
         }
-        let read = self.read_cached(range.clone(), &extensions).await?;
-        match read {
+        match self
+            .read_cached_slow(range.clone(), &extensions, intent)
+            .await?
+        {
             Some(bytes) => Ok(bytes),
             None => self.read_from_inner(range).await,
         }
@@ -68,10 +92,22 @@ impl FileHandle {
         range: Range<u64>,
         extensions: &Extensions,
     ) -> object_store::Result<Option<Bytes>> {
+        let intent = extensions.get::<ReadIntent>().copied();
+        if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
+            return Ok(Some(bytes));
+        }
+        self.read_cached_slow(range, extensions, intent).await
+    }
+
+    async fn read_cached_slow(
+        &self,
+        range: Range<u64>,
+        extensions: &Extensions,
+        intent: Option<ReadIntent>,
+    ) -> object_store::Result<Option<Bytes>> {
         let Some(e_tag) = self.meta.e_tag.as_deref() else {
             return Ok(None);
         };
-        let (location, size) = (&self.meta.location, self.meta.size);
         let reader = ObjectRead {
             cache: &self.store,
             meta: &self.meta,
@@ -79,16 +115,15 @@ impl FileHandle {
         };
         match self
             .store
-            .read_through(
+            .read_through_slow(
                 &reader,
-                location.as_ref().as_bytes(),
+                self.meta.location.as_ref().as_bytes(),
                 e_tag,
-                size,
+                self.meta.size,
                 range,
-                extensions.get::<ReadIntent>().copied(),
+                intent,
             )
             .await
-            .map_err(ObjectRead::error)
         {
             Err(object_store::Error::Precondition { .. }) => Ok(None),
             result => result,
@@ -101,9 +136,7 @@ impl FileHandle {
             meta: &self.meta,
             extensions: &Extensions::new(),
         };
-        let body = reader.get(range.clone()).await.map_err(ObjectRead::error)?;
-        ReadOutput::collect_range(body, range)
-            .await
-            .map_err(ObjectRead::error)
+        let body = reader.get(range.clone()).await?;
+        ReadOutput::collect_range::<ObjectRead<'_>>(body, range).await
     }
 }
