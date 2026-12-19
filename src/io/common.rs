@@ -132,9 +132,6 @@ pub(crate) enum SubmissionEntry {
         buf_len: u32,
         at: FilePosition,
         user_data: u64,
-        /// Only io_uring reads it.
-        #[allow(dead_code)]
-        is_last_in_batch: bool,
     },
 }
 
@@ -309,7 +306,6 @@ impl<D: IoDriver> BackendLoop<D> {
 
                 let mut submitted_pages = 0;
                 for index in 0..page_count {
-                    let is_last = index + 1 == page_count;
                     let push_result = {
                         let request = self
                             .inflight_requests
@@ -326,7 +322,6 @@ impl<D: IoDriver> BackendLoop<D> {
                             buf_len: page.buf.len_u32(),
                             at: page.at,
                             user_data: encode_user_data(request_id, index),
-                            is_last_in_batch: is_last,
                         })
                     };
 
