@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+#[cfg(verus_only)]
 use vstd::prelude::*;
 
 use super::blocks::Location;
@@ -59,46 +60,56 @@ impl PlannedBlock {
     }
 }
 
-verus! {
-
 /// A short last block's pages may end past its bytes, never past its chunk.
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache) struct BlockWindow {
     start: u32,
     pages: PageWindow,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl BlockWindow {
-    #[verifier::type_invariant]
-    spec fn pages_hold_bytes_within_chunk(self) -> bool {
-        &&& self.pages.first_byte() <= self.start
-        &&& self.start + self.pages.len() <= self.pages.first_byte() + self.pages.buffer_len()
-        &&& self.pages.first_byte() + self.pages.buffer_len() <= BLOCK_SIZE_U64
+    #[cfg(verus_only)]
+    verus_impl! {
+        #[verifier::type_invariant]
+        spec fn pages_hold_bytes_within_chunk(self) -> bool {
+            &&& self.pages.first_byte() <= self.start
+            &&& self.start + self.pages.len() <= self.pages.first_byte() + self.pages.buffer_len()
+            &&& self.pages.first_byte() + self.pages.buffer_len() <= BLOCK_SIZE_U64
+        }
     }
 
-    fn new(bytes: Range<u32>, block_len: u32) -> (window: Self)
+    #[cfg_attr(verus_only, verus_spec(window =>
         requires
             bytes.start < bytes.end <= block_len <= BLOCK_SIZE_U64,
         ensures
             window.start == bytes.start,
             window.pages.len() == bytes.end - bytes.start,
-    {
-        let range = RangeRequestU32::from_u32(bytes.start, bytes.end - bytes.start).expect(
-            "a range of u32s ends within u32",
-        ).checked_against(block_len).expect("a read's bytes in a block lie in the block");
+    ))]
+    fn new(bytes: Range<u32>, block_len: u32) -> Self {
+        let range = RangeRequestU32::from_u32(bytes.start, bytes.end - bytes.start)
+            .expect("a range of u32s ends within u32")
+            .checked_against(block_len)
+            .expect("a read's bytes in a block lie in the block");
         let pages = PageWindow::of(range).expect("a block's pages end within u32");
-        Self { start: bytes.start, pages }
+        Self {
+            start: bytes.start,
+            pages,
+        }
     }
 
     pub(in crate::cache) fn bytes(&self) -> Range<u32> {
-        proof {
+        #[cfg(verus_only)]
+        proof! {
             use_type_invariant(self);
         }
         self.start..self.start + self.pages.len()
     }
 
     pub(in crate::cache) fn pages(&self) -> Range<u32> {
-        proof {
+        #[cfg(verus_only)]
+        proof! {
             use_type_invariant(self);
         }
         let first = self.pages.first_byte();
@@ -107,39 +118,45 @@ impl BlockWindow {
 }
 
 /// The read planner's arithmetic, apart from its `Vec`, so Verus can prove it.
+#[cfg_attr(verus_only, verus_verify)]
 struct ReadBlocks {
     version: FileVersion,
     bytes: Range<u64>,
     unplanned: Range<u32>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl ReadBlocks {
-    spec fn holds_bytes(self, index: int) -> bool {
-        &&& self.bytes.start < self.bytes.end
-        &&& index * BLOCK_SIZE_U64 < self.bytes.end
-        &&& self.bytes.start < (index + 1) * BLOCK_SIZE_U64
+    #[cfg(verus_only)]
+    verus_impl! {
+        spec fn holds_bytes(self, index: int) -> bool {
+            &&& self.bytes.start < self.bytes.end
+            &&& index * BLOCK_SIZE_U64 < self.bytes.end
+            &&& self.bytes.start < (index + 1) * BLOCK_SIZE_U64
+        }
+
+        spec fn first_block(self) -> int {
+            (self.bytes.start / BLOCK_SIZE_U64) as int
+        }
+
+        spec fn wf(self) -> bool {
+            &&& self.bytes.start <= self.bytes.end <= self.version.size()
+            &&& self.first_block() <= self.unplanned.start <= self.unplanned.end
+                < BlockKey::INDEX_LIMIT
+            &&& forall|index: int|
+                self.first_block() <= index < self.unplanned.end <==> #[trigger] self.holds_bytes(index)
+        }
     }
 
-    spec fn first_block(self) -> int {
-        (self.bytes.start / BLOCK_SIZE_U64) as int
-    }
-
-    spec fn wf(self) -> bool {
-        &&& self.bytes.start <= self.bytes.end <= self.version.size()
-        &&& self.first_block() <= self.unplanned.start <= self.unplanned.end
-            < BlockKey::INDEX_LIMIT
-        &&& forall|index: int|
-            self.first_block() <= index < self.unplanned.end <==> #[trigger] self.holds_bytes(index)
-    }
-
-    fn new(version: FileVersion, range: Range<u64>) -> (blocks: Self)
+    #[cfg_attr(verus_only, verus_spec(blocks =>
         ensures
             blocks.wf(),
             blocks.version == version,
             blocks.bytes.end == vstd::math::min(range.end as int, version.size() as int),
             blocks.bytes.start == vstd::math::min(range.start as int, blocks.bytes.end as int),
             blocks.unplanned.start == blocks.first_block(),
-    {
+    ))]
+    fn new(version: FileVersion, range: Range<u64>) -> Self {
         let end = range.end.min(version.size());
         let start = range.start.min(end);
         let first_block = start / BLOCK_SIZE_U64;
@@ -156,20 +173,19 @@ impl ReadBlocks {
         }
     }
 
-    fn keys(&self) -> (keys: Range<BlockKey>)
+    #[cfg_attr(verus_only, verus_spec(keys =>
         requires
             self.wf(),
         ensures
             keys.start@ == (self.version.id(), self.unplanned.start),
             keys.end@ == (self.version.id(), self.unplanned.end),
-    {
-        BlockKey::new(self.version.id(), self.unplanned.start)..BlockKey::new(
-            self.version.id(),
-            self.unplanned.end,
-        )
+    ))]
+    fn keys(&self) -> Range<BlockKey> {
+        BlockKey::new(self.version.id(), self.unplanned.start)
+            ..BlockKey::new(self.version.id(), self.unplanned.end)
     }
 
-    fn take_through(&mut self, key: BlockKey) -> (not_found: Range<u32>)
+    #[cfg_attr(verus_only, verus_spec(not_found =>
         requires
             old(self).wf(),
             key@.0 == old(self).version.id(),
@@ -181,16 +197,20 @@ impl ReadBlocks {
             not_found.start == old(self).unplanned.start && not_found.end == key@.1,
             final(self).unplanned.start == key@.1 + 1,
             final(self).unplanned.end == old(self).unplanned.end,
-    {
+    ))]
+    fn take_through(&mut self, key: BlockKey) -> Range<u32> {
         let index = key.index();
         let not_found = self.unplanned.start..index;
         self.unplanned.start = index + 1;
-        assert(forall|index: int| #[trigger]
-            self.holds_bytes(index) == old(self).holds_bytes(index));
+        #[cfg(verus_only)]
+        proof! {
+            assert(forall|index: int| #[trigger]
+                self.holds_bytes(index) == old(self).holds_bytes(index));
+        }
         not_found
     }
 
-    fn block(&self, index: u32) -> (block: (BlockKey, u32, BlockWindow))
+    #[cfg_attr(verus_only, verus_spec(block =>
         requires
             self.wf(),
             self.holds_bytes(index as int),
@@ -208,7 +228,8 @@ impl ReadBlocks {
                 self.bytes.end as int,
                 (index + 1) * BLOCK_SIZE_U64,
             ),
-    {
+    ))]
+    fn block(&self, index: u32) -> (BlockKey, u32, BlockWindow) {
         let block_range = self.version.block_range(index);
         let needed_start = self.bytes.start.max(block_range.start) - block_range.start;
         let needed_end = self.bytes.end.min(block_range.end) - block_range.start;
@@ -217,17 +238,16 @@ impl ReadBlocks {
         (BlockKey::new(self.version.id(), index), len, window)
     }
 
-    fn narrow(value: u64) -> (narrowed: u32)
+    #[cfg_attr(verus_only, verus_spec(narrowed =>
         requires
             value <= u32::MAX,
         ensures
             narrowed == value,
-    {
+    ))]
+    fn narrow(value: u64) -> u32 {
         u32::try_from(value).expect("block numbers and offsets in a block fit in u32")
     }
 }
-
-} // verus!
 
 impl BlockWindow {
     #[cfg(all(test, not(feature = "shuttle")))]

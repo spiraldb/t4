@@ -170,7 +170,8 @@
                 pname = "t4-proofs";
                 nativeBuildInputs = [ verus ];
                 doCheck = false;
-                buildPhaseCargoCommand = "cargo verus focus ${commonArgs.cargoExtraArgs}";
+                cargoExtraArgs = "${commonArgs.cargoExtraArgs} --features verus";
+                buildPhaseCargoCommand = "cargo verus focus ${verusArgs.cargoExtraArgs}";
               };
               verusArtifacts = craneLib.buildDepsOnly (
                 builtins.removeAttrs verusArgs [ "src" ]
