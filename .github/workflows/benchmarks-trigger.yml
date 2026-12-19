@@ -1,0 +1,88 @@
+# Polls `main` every 15 minutes and dispatches `benchmarks.yml` when `main` HEAD has moved on
+# benchmark-relevant paths since the last non-cancelled run. Caps post-merge bare-metal runs to
+# at most once per 15-minute window and keeps `benchmarks.yml` free of skipped no-op runs.
+
+name: Benchmarks Trigger
+
+concurrency:
+  group: benchmarks-trigger
+  cancel-in-progress: false
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch-if-new-commits:
+    if: github.repository == 'spiraldb/t4'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch benchmarks if main moved on relevant paths
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -Eeuo pipefail
+
+          head_sha="$(gh api "repos/${GH_REPO}/commits/main" --jq '.sha')"
+          echo "main HEAD: ${head_sha}"
+
+          # Query active runs directly so older completed runs cannot hide an in-flight main run.
+          for active_status in queued in_progress; do
+            active_count="$(gh api \
+              "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&status=${active_status}&per_page=20" \
+              --jq '[.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "push")] | length')"
+            if [[ "${active_count}" -gt 0 ]]; then
+              echo "A Benchmarks run is already ${active_status} on main; skipping this interval."
+              exit 0
+            fi
+          done
+
+          runs_json="$(gh api "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&per_page=50")"
+          main_runs_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and .conclusion != "cancelled" and .conclusion != "skipped")'
+
+          already_ran="$(jq -r --arg sha "${head_sha}" \
+            "[${main_runs_filter} | select(.head_sha == \$sha)] | any" \
+            <<< "${runs_json}")"
+          if [[ "${already_ran}" == "true" ]]; then
+            echo "main HEAD ${head_sha} already has a Benchmarks run; skipping."
+            exit 0
+          fi
+
+          last_sha="$(jq -r \
+            "[${main_runs_filter}] | .[0].head_sha // \"\"" \
+            <<< "${runs_json}")"
+          if [[ -n "${last_sha}" ]]; then
+            if compare_json="$(gh api "repos/${GH_REPO}/compare/${last_sha}...${head_sha}" 2>/dev/null)"; then
+              changed_relevant="$(jq -r '
+                if (.files | type) != "array" or (.files | length) >= 300 then
+                  true
+                else
+                  [.files[] | (.filename, .previous_filename) | select(type == "string") | select(
+                    . == "Cargo.toml" or
+                    . == "Cargo.lock" or
+                    startswith("src/") or
+                    (startswith("bench/") and (startswith("bench/baselines/") | not)) or
+                    . == ".github/workflows/benchmarks.yml"
+                  )] | length > 0
+                end
+              ' <<< "${compare_json}")"
+            else
+              changed_relevant="true"
+            fi
+            if [[ "${changed_relevant}" != "true" ]]; then
+              echo "No benchmark-relevant files changed between ${last_sha} and ${head_sha}; skipping."
+              exit 0
+            fi
+          fi
+
+          echo "Dispatching benchmarks.yml for main (${head_sha})..."
+          gh api --method POST \
+            "repos/${GH_REPO}/actions/workflows/benchmarks.yml/dispatches" \
+            -f ref="main"

@@ -1,15 +1,9 @@
 name: Benchmarks
 
+# Main-branch runs are debounced by `.github/workflows/benchmarks-trigger.yml` (at most once
+# per 15-minute window when code or benchmark paths change). PRs opt in via the `benchmark`
+# label, and ad-hoc / paired historical runs use `workflow_dispatch`.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - src/**
-      - bench/**
-      - .github/workflows/benchmarks.yml
   pull_request:
     types: [labeled]
   workflow_dispatch:
@@ -136,7 +130,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: t4-bench-${{ inputs.machine_family || 'c8gd.metal-24xl' }}
-          save-if: ${{ github.ref_name == 'main' && github.event_name == 'push' }}
+          save-if: ${{ github.ref_name == 'main' && github.event_name == 'workflow_dispatch' && inputs.compare_base == '' }}
 
       - name: Preserve benchmark harness scripts across revisions
         run: |
@@ -265,7 +259,7 @@ jobs:
         with:
           name: t4-benchmarks-${{ steps.plan.outputs.head_sha }}
           path: ${{ runner.temp }}/results/
-          retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
+          retention-days: ${{ github.ref_name == 'main' && github.event_name == 'workflow_dispatch' && inputs.compare_base == '' && 90 || 14 }}
           if-no-files-found: ignore
 
   comment:
