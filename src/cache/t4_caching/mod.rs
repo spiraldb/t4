@@ -11,7 +11,7 @@ use super::cache_stores::{
     CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches, SharedCacheStore,
     TierSettings,
 };
-use super::network::{Network, RangeReader, RemoteResult, Sleep};
+use super::network::{Network, RangeReader, Sleep};
 #[cfg(all(feature = "__fuzz", feature = "object-store"))]
 use super::policy::Tier;
 use super::policy::{
@@ -273,21 +273,27 @@ impl<B> Cache<B> {
         }
     }
 
-    async fn read_through(
+    fn try_read_resident_block(
         &self,
-        reader: &dyn RangeReader,
         path: &[u8],
         e_tag: &str,
         size: u64,
         range: Range<u64>,
         intent: Option<ReadIntent>,
-    ) -> RemoteResult<Option<Bytes>> {
-        if let Some(bytes) =
-            self.cache_store
-                .try_read_resident_block(path, e_tag, size, range.clone(), intent)
-        {
-            return Ok(Some(bytes));
-        }
+    ) -> Option<Bytes> {
+        self.cache_store
+            .try_read_resident_block(path, e_tag, size, range, intent)
+    }
+
+    async fn read_through_slow<R: RangeReader>(
+        &self,
+        reader: &R,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> Result<Option<Bytes>, R::Error> {
         let started = self
             .cache_store
             .start_read(path, e_tag, size, range, intent, self.network.read_policy())

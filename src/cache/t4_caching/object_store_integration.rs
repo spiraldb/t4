@@ -1,4 +1,5 @@
 use std::fmt;
+use std::future::Future;
 use std::ops::Range;
 use std::sync::PoisonError;
 
@@ -6,7 +7,7 @@ use async_trait::async_trait;
 use bbtree::BBTreeMap;
 use bytes::Bytes;
 use futures_util::future::ready;
-use futures_util::stream::{self, BoxStream, StreamExt, TryStreamExt};
+use futures_util::stream::{self, BoxStream, StreamExt};
 use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, Extensions, GetOptions, GetRange, GetResult, GetResultPayload,
@@ -16,7 +17,8 @@ use object_store::{
 
 use super::{Cache, CacheBuilder, FileHandle};
 use crate::cache::InsertOrAbort;
-use crate::cache::network::{RangeReader, RemoteByteStream, RemoteError, RemoteResult};
+use crate::cache::network::RangeReader;
+use crate::cache::policy::ReadIntent;
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Debug)]
@@ -112,18 +114,29 @@ impl T4Caching {
             .try_read_memory(path, e_tag, size, range)
     }
 
-    pub(super) async fn read_through(
+    pub(super) fn try_read_resident_block(
         &self,
-        reader: &dyn RangeReader,
         path: &[u8],
         e_tag: &str,
         size: u64,
         range: Range<u64>,
-        intent: Option<crate::cache::policy::ReadIntent>,
-    ) -> RemoteResult<Option<Bytes>> {
+        intent: Option<ReadIntent>,
+    ) -> Option<Bytes> {
         self.inner
-            .read_through(reader, path, e_tag, size, range, intent)
-            .await
+            .try_read_resident_block(path, e_tag, size, range, intent)
+    }
+
+    pub(super) fn read_through_slow<'a, R: RangeReader>(
+        &'a self,
+        reader: &'a R,
+        path: &'a [u8],
+        e_tag: &'a str,
+        size: u64,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> impl Future<Output = Result<Option<Bytes>, R::Error>> + Send + 'a {
+        self.inner
+            .read_through_slow(reader, path, e_tag, size, range, intent)
     }
 
     /// For the fuzz target, not part of the API.
@@ -488,25 +501,15 @@ pub(super) struct ObjectRead<'a> {
     pub(super) extensions: &'a Extensions,
 }
 
-impl ObjectRead<'_> {
-    pub(super) fn error(source: RemoteError) -> object_store::Error {
-        match source.downcast::<object_store::Error>() {
-            Ok(error) => *error,
-            Err(source) => object_store::Error::Generic {
-                store: "t4",
-                source,
-            },
-        }
-    }
-}
-
-#[async_trait]
 impl RangeReader for ObjectRead<'_> {
+    type Error = object_store::Error;
+    type Body = BoxStream<'static, object_store::Result<Bytes>>;
+
     fn path(&self) -> &str {
         self.meta.location.as_ref()
     }
 
-    async fn get(&self, range: Range<u64>) -> RemoteResult<RemoteByteStream> {
+    async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body> {
         let options = GetOptions {
             range: Some(GetRange::Bounded(range)),
             if_match: self.meta.e_tag.clone(),
@@ -520,13 +523,27 @@ impl RangeReader for ObjectRead<'_> {
             .inner
             .get_opts(&self.meta.location, options)
             .await?;
-        Ok(answer.into_stream().map_err(RemoteError::from).boxed())
+        Ok(answer.into_stream())
     }
 
-    fn failed(&self, error: &RemoteError) {
+    fn cache_error(error: crate::io::error::Error) -> object_store::Error {
+        object_store::Error::Generic {
+            store: "t4",
+            source: Box::new(error),
+        }
+    }
+
+    fn wrong_length(message: String) -> object_store::Error {
+        object_store::Error::Generic {
+            store: "t4",
+            source: message.into(),
+        }
+    }
+
+    fn failed(&self, error: &object_store::Error) {
         if matches!(
-            error.downcast_ref::<object_store::Error>(),
-            Some(object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. })
+            error,
+            object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. }
         ) {
             self.cache.inner.backend.known.forget(&self.meta.location);
         }

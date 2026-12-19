@@ -1,12 +1,13 @@
 //! Each process fetches for itself, with its own credentials, whoever owns the cache.
 
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
 use futures_util::future::BoxFuture;
+use futures_util::{Stream, TryStreamExt};
 
 use super::policy::ReadPolicy;
 use super::read_output::ReadOutput;
@@ -59,22 +60,31 @@ pub type RemoteResult<T> = Result<T, RemoteError>;
 pub type RemoteByteStream = futures_util::stream::BoxStream<'static, RemoteResult<Bytes>>;
 
 /// A single open file, with any per-request options bound by the adapter.
-#[async_trait::async_trait]
 pub(super) trait RangeReader: Sync {
+    type Error: Send + 'static;
+    type Body: Stream<Item = Result<Bytes, Self::Error>> + Unpin + Send + 'static;
+
     fn path(&self) -> &str;
-    async fn get(&self, range: Range<u64>) -> RemoteResult<RemoteByteStream>;
-    fn failed(&self, _error: &RemoteError) {}
+    fn get(
+        &self,
+        range: Range<u64>,
+    ) -> impl Future<Output = Result<Self::Body, Self::Error>> + Send;
+    fn cache_error(error: crate::io::error::Error) -> Self::Error;
+    fn wrong_length(message: String) -> Self::Error;
+    fn failed(&self, _error: &Self::Error) {}
 }
 
 impl ReadOutput {
-    pub(super) async fn collect_range(
-        mut body: RemoteByteStream,
+    pub(super) async fn collect_range<R: RangeReader>(
+        mut body: R::Body,
         range: Range<u64>,
-    ) -> RemoteResult<Bytes> {
-        let mut output = ReadOutput::new(range.clone())?;
+    ) -> Result<Bytes, R::Error> {
+        let mut output = ReadOutput::new(range.clone()).map_err(R::cache_error)?;
         let mut at = range.start;
-        let wrong_length = || -> RemoteError {
-            format!("the inner store's body for {range:?} held other bytes").into()
+        let wrong_length = || {
+            R::wrong_length(format!(
+                "the inner store's body for {range:?} held other bytes"
+            ))
         };
         while let Some(piece) = body.try_next().await? {
             if piece.len() as u64 > range.end - at {
