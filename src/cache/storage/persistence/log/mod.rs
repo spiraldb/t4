@@ -218,12 +218,6 @@ impl ReplayChunks {
                     ==> chunks[c1] != chunks[c2]
         }
 
-        spec fn seq_block_absent(chunks: Seq<Option<BlockKey>>, key: BlockKey) -> bool {
-            forall|c: int|
-                #![trigger chunks[c]]
-                0 <= c < chunks.len() ==> chunks[c] != Some(key)
-        }
-
         spec fn wf(self) -> bool {
             &&& self.minimum_new_id <= self.next_id <= FileVersionId::LIMIT
             &&& self.chunks@.len() == self.chunk_count as int
@@ -231,12 +225,44 @@ impl ReplayChunks {
             &&& Self::seq_unique_blocks(self.chunks@)
         }
 
-        spec fn unique_blocks(self) -> bool {
-            Self::seq_unique_blocks(self.chunks@)
+        spec fn block_absent(self, key: BlockKey) -> bool {
+            forall|c: int|
+                #![trigger self.chunks@[c]]
+                0 <= c < self.chunks@.len() ==> self.chunks@[c] != Some(key)
         }
 
-        spec fn block_absent(self, key: BlockKey) -> bool {
-            Self::seq_block_absent(self.chunks@, key)
+        spec fn inserted_block(
+            self,
+            post: &Self,
+            version: FileVersion,
+            index: u32,
+            chunk: u32,
+            id_limit: u64,
+            key: BlockKey,
+        ) -> bool {
+            &&& post.wf()
+            &&& post.minimum_new_id == self.minimum_new_id
+            &&& post.next_id == self.next_id
+            &&& post.chunk_count == self.chunk_count
+            &&& version.id().get() < id_limit
+            &&& index < BlockKey::INDEX_LIMIT
+            &&& index * BLOCK_SIZE_U64 < version.size()
+            &&& chunk < self.chunk_count
+            &&& self.chunks@[chunk as int] is None
+            &&& self.block_absent(key)
+            &&& !self.blocks@.contains(key.packed())
+            &&& key@ == (version.id(), index)
+            &&& post.chunks@ == self.chunks@.update(chunk as int, Some(key))
+            &&& post.blocks@ == self.blocks@.insert(key.packed())
+        }
+
+        spec fn unchanged(self, post: &Self) -> bool {
+            &&& post.wf()
+            &&& post.minimum_new_id == self.minimum_new_id
+            &&& post.next_id == self.next_id
+            &&& post.chunk_count == self.chunk_count
+            &&& post.chunks@ == self.chunks@
+            &&& post.blocks@ == self.blocks@
         }
     }
 
@@ -246,7 +272,6 @@ impl ReplayChunks {
             minimum_new_id <= FileVersionId::LIMIT ==> match state {
                 Some(state) => {
                     &&& state.wf()
-                    &&& state.unique_blocks()
                     &&& state.minimum_new_id == minimum_new_id
                     &&& state.next_id == minimum_new_id
                     &&& state.chunk_count == chunk_count
@@ -276,28 +301,10 @@ impl ReplayChunks {
             old(self).wf(),
             id_limit <= old(self).next_id,
         ensures
-            final(self).wf(),
-            final(self).unique_blocks(),
-            final(self).minimum_new_id == old(self).minimum_new_id,
-            final(self).next_id == old(self).next_id,
-            final(self).chunk_count == old(self).chunk_count,
             match inserted {
-                Some(key) => {
-                    &&& version.id().get() < id_limit
-                    &&& index < BlockKey::INDEX_LIMIT
-                    &&& index * BLOCK_SIZE_U64 < version.size()
-                    &&& chunk < old(self).chunk_count
-                    &&& old(self).chunks@[chunk as int] is None
-                    &&& old(self).block_absent(key)
-                    &&& !old(self).blocks@.contains(key.packed())
-                    &&& key@ == (version.id(), index)
-                    &&& final(self).chunks@ == old(self).chunks@.update(chunk as int, Some(key))
-                    &&& final(self).blocks@ == old(self).blocks@.insert(key.packed())
-                }
-                None => {
-                    &&& final(self).chunks@ == old(self).chunks@
-                    &&& final(self).blocks@ == old(self).blocks@
-                }
+                Some(key) => old(self)
+                    .inserted_block(final(self), version, index, chunk, id_limit, key),
+                None => old(self).unchanged(final(self)),
             },
     ))]
     fn insert_block(
@@ -344,27 +351,11 @@ impl ReplayChunks {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
-            final(self).unique_blocks(),
-            final(self).minimum_new_id == old(self).minimum_new_id,
-            final(self).next_id == old(self).next_id,
-            final(self).chunk_count == old(self).chunk_count,
             match restored {
-                Some(key) => {
-                    &&& version.id().get() < old(self).minimum_new_id
-                    &&& index < BlockKey::INDEX_LIMIT
-                    &&& index * BLOCK_SIZE_U64 < version.size()
-                    &&& chunk@ < old(self).chunk_count
-                    &&& old(self).chunks@[chunk@ as int] is None
-                    &&& old(self).block_absent(key)
-                    &&& key@ == (version.id(), index)
-                    &&& final(self).chunks@ == old(self).chunks@.update(chunk@ as int, Some(key))
-                    &&& final(self).blocks@ == old(self).blocks@.insert(key.packed())
-                }
-                None => {
-                    &&& final(self).chunks@ == old(self).chunks@
-                    &&& final(self).blocks@ == old(self).blocks@
-                }
+                Some(key) => old(self).inserted_block(
+                    final(self), version, index, chunk@, old(self).minimum_new_id, key,
+                ),
+                None => old(self).unchanged(final(self)),
             },
     ))]
     fn restore_base_block(
@@ -381,7 +372,6 @@ impl ReplayChunks {
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self).unique_blocks(),
             final(self).minimum_new_id == old(self).minimum_new_id,
             final(self).chunk_count == old(self).chunk_count,
             final(self).chunks@ == old(self).chunks@,
@@ -409,27 +399,10 @@ impl ReplayChunks {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
-            final(self).unique_blocks(),
-            final(self).minimum_new_id == old(self).minimum_new_id,
-            final(self).next_id == old(self).next_id,
-            final(self).chunk_count == old(self).chunk_count,
             match added {
-                Some(key) => {
-                    &&& version.id().get() < old(self).next_id
-                    &&& index < BlockKey::INDEX_LIMIT
-                    &&& index * BLOCK_SIZE_U64 < version.size()
-                    &&& chunk < old(self).chunk_count
-                    &&& old(self).chunks@[chunk as int] is None
-                    &&& old(self).block_absent(key)
-                    &&& key@ == (version.id(), index)
-                    &&& final(self).chunks@ == old(self).chunks@.update(chunk as int, Some(key))
-                    &&& final(self).blocks@ == old(self).blocks@.insert(key.packed())
-                }
-                None => {
-                    &&& final(self).chunks@ == old(self).chunks@
-                    &&& final(self).blocks@ == old(self).blocks@
-                }
+                Some(key) => old(self)
+                    .inserted_block(final(self), version, index, chunk, old(self).next_id, key),
+                None => old(self).unchanged(final(self)),
             },
     ))]
     fn apply_add(&mut self, version: FileVersion, index: u32, chunk: u32) -> Option<BlockKey> {
@@ -441,7 +414,6 @@ impl ReplayChunks {
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self).unique_blocks(),
             final(self).minimum_new_id == old(self).minimum_new_id,
             final(self).next_id == old(self).next_id,
             final(self).chunk_count == old(self).chunk_count,
