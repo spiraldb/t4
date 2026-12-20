@@ -2574,13 +2574,12 @@ fn stale_writer_resumed_across_reboot_in_queue_waker_does_not_consume_next_boot_
     let cache = build();
     let f0 = cache.open("p0", Some("v1".into()), BLOCK);
     assert!(
-        Box::pin(f0.read(0..4096, None))
-            .as_mut()
+        std::pin::pin!(f0.read(0..4096, None))
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_ready()
     );
     let f1 = cache.open("p1", Some("v1".into()), BLOCK);
-    let mut fut1 = Box::pin(f1.read(0..4096, None));
+    let mut fut1 = std::pin::pin!(f1.read(0..4096, None));
     let waker = Waker::from(Arc::new(RebootOnWake(sim.clone())));
     assert!(
         fut1.as_mut()
