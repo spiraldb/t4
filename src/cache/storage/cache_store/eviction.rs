@@ -21,7 +21,6 @@ impl ObjectCache {
         reads: &dyn ReadPolicy,
     ) -> Result<Promotion<'c>> {
         let tiers = &*self.tiers;
-        let on_disk = tiers.ensure_disk_reader_intact(on_disk)?;
         let Some(writer) = tiers.allocate_memory().await? else {
             return Ok(Promotion::NoRoom(on_disk));
         };
@@ -57,24 +56,19 @@ impl ObjectCache {
             Location::Memory(in_memory.chunk()),
         );
         let mut changes = tiers.disk().files.log().map(|log| log.changes());
-        if tiers.disk().files.is_truncated() {
-            in_memory.unpublish();
-            drop(changes);
-            tiers.quarantine_truncated_disk(Some(on_disk));
-            return Err(CacheFiles::truncated_error());
-        }
         if tiers.blocks.replace_if(block, from, to) {
             if let Some(log) = &mut changes {
                 log.free(on_disk.chunk());
             }
             on_disk.unpublish();
+            drop(changes);
             tiers
                 .placement
                 .on_admit(Tier::Memory, in_memory.chunk(), block);
         } else {
             in_memory.unpublish();
+            drop(changes);
             if tiers.disk().files.is_truncated() {
-                drop(changes);
                 tiers.quarantine_truncated_disk(Some(on_disk));
                 return Err(CacheFiles::truncated_error());
             }
@@ -113,10 +107,10 @@ impl Tiers {
 
     /// Evicts nothing if the tier takes no block: a freed chunk keeps its room in the file.
     pub(super) fn allocate_disk(&self) -> Option<DiskChunkWriter<'_>> {
-        if !self.takes_disk_block() {
+        let files = &self.disk.as_ref()?.files;
+        if !files.takes_a_block() {
             return None;
         }
-        let files = &self.disk.as_ref()?.files;
         for _ in 0..Self::EVICTION_ROUNDS {
             if let Some(writer) = files.chunks().allocate() {
                 return Some(writer);
@@ -212,7 +206,7 @@ impl Tiers {
         if !frees_logged {
             files.chunks().close();
         }
-        if !self.verify_disk_intact() || !frees_logged || writes.is_empty() {
+        if !frees_logged || writes.is_empty() {
             leave_all(moves, &mut kept);
             return kept;
         }
@@ -228,6 +222,7 @@ impl Tiers {
             leave_all(moves, &mut kept);
             return kept;
         }
+        let mut admitted = Vec::with_capacity(moves.len());
         let mut changes = files.log().map(|log| log.changes());
         for (moving, writer) in moves {
             let block = moving.block();
@@ -247,13 +242,18 @@ impl Tiers {
                 if let DiskMove::Victim(victim) = &moving {
                     victim.unpublish();
                 }
-                self.placement.on_admit(Tier::Disk, on_disk.chunk(), block);
+                admitted.push((on_disk.chunk(), block));
             } else {
                 on_disk.unpublish();
             }
             if let DiskMove::Landed(landed) = moving {
                 self.leave_uncached(landed);
             }
+        }
+        drop(changes);
+        drop(swept);
+        for (chunk, block) in admitted {
+            self.placement.on_admit(Tier::Disk, chunk, block);
         }
         kept
     }

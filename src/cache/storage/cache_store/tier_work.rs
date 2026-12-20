@@ -333,7 +333,6 @@ impl<'c> TierWork<'c> {
                     read.place_memory_hit(&block, reader, &self.cache.tiers.memory)?;
                 }
                 Promotion::NoRoom(on_disk) => {
-                    let on_disk = self.cache.tiers.ensure_disk_reader_intact(on_disk)?;
                     let report = self.report_disk_read(&on_disk, &block);
                     let pages = cache.read_pages(read, &on_disk, &block)?;
                     match report.awaiting(pages).await {
