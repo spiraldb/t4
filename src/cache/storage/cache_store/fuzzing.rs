@@ -6,7 +6,9 @@ use super::ObjectCache;
 use crate::cache::policy::{ClockPolicy, PlacementPolicy, Tier};
 use crate::cache::storage::disk::CacheFileOwner;
 use crate::cache::storage::index::PathTable;
-use crate::cache::storage::persistence::{LogBase, PersistenceLog, VersionOnDisk};
+use crate::cache::storage::persistence::{
+    CommittedLogPrefixes, LogBase, LogMutation, PersistenceLog, VersionOnDisk,
+};
 use crate::cache::storage::{CacheFiles, FileVersion};
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId, FileVersionId};
 use crate::io::file_system::FileSystem;
@@ -136,47 +138,10 @@ enum LogRecordSource {
     },
 }
 
-enum LogMutation {
-    BitFlip { offset: usize, bit: u8 },
-    ZeroRun { offset: usize, len: usize },
-    Truncate { len: usize },
-    AppendRaw(Vec<u8>),
-}
-
-impl LogMutation {
-    fn apply(&self, bytes: &mut Vec<u8>) {
-        match self {
-            Self::BitFlip { offset, bit } => {
-                if !bytes.is_empty() {
-                    let at = offset % bytes.len();
-                    bytes[at] ^= 1u8 << (bit % 8);
-                }
-            }
-            Self::ZeroRun { offset, len } => {
-                if !bytes.is_empty() {
-                    let start = offset % bytes.len();
-                    let end = start.saturating_add(*len).min(bytes.len());
-                    bytes[start..end].fill(0);
-                }
-            }
-            Self::Truncate { len } => {
-                if !bytes.is_empty() {
-                    bytes.truncate(len % (bytes.len() + 1));
-                }
-            }
-            Self::AppendRaw(extra) => {
-                bytes.extend_from_slice(extra);
-            }
-        }
-    }
-}
-
 impl FuzzedLogRecords {
     const DISK_CHUNKS: NonZeroU32 = FuzzedLogBase::DISK_CHUNKS;
     /// `MAGIC` (8) + `FORMAT` (4) + `BootId` (16).
     const LOG_HEADER_LEN: usize = 28;
-    /// `len` (4) + `body_crc32c` (4) + `header_crc32c` (4).
-    const RECORD_HEADER_LEN: usize = 12;
 
     pub fn raw(bytes: Vec<u8>) -> Self {
         Self {
@@ -300,7 +265,14 @@ impl FuzzedLogRecords {
 
         let replayed = log.replay();
         if let Some(oracle) = &oracle {
-            oracle.verify(&bytes, &self.mutations, replayed.as_ref());
+            let single_bit_flip =
+                matches!(self.mutations.as_slice(), [LogMutation::BitFlip { .. }]);
+            oracle.prefixes.verify_replay(
+                &oracle.original_bytes,
+                &bytes,
+                single_bit_flip,
+                replayed.as_ref(),
+            );
         }
         let Some(base) = replayed else {
             return;
@@ -316,16 +288,10 @@ impl FuzzedLogRecords {
     }
 }
 
-struct OracleVersion {
-    path: Box<[u8]>,
-    e_tag: Box<str>,
-    version: FileVersion,
-}
-
 struct LogOracle {
     minimum_new_id: u64,
     next_id: u64,
-    versions: BTreeMap<u64, OracleVersion>,
+    versions: BTreeMap<u64, VersionOnDisk>,
     paths: BTreeMap<Box<[u8]>, u64>,
     chunks: Vec<Option<BlockKey>>,
     blocks: HashSet<BlockKey>,
@@ -343,20 +309,20 @@ impl LogOracle {
         let mut chunks = vec![None; chunk_count as usize];
         let mut blocks = HashSet::new();
         let mut last_path: Option<&[u8]> = None;
-        for version in base.versions() {
-            let id = version.version().id().get();
-            let size = version.version().size();
+        for entry in base.versions() {
+            let id = entry.version().id().get();
+            let size = entry.version().size();
             if id >= base.next_id()
                 || versions.contains_key(&id)
-                || version.path().len() > PathTable::MAX_PATH_LEN
-                || last_path.is_some_and(|prev| prev >= version.path())
-                || version.blocks().is_empty()
+                || entry.path().len() > PathTable::MAX_PATH_LEN
+                || last_path.is_some_and(|prev| prev >= entry.path())
+                || entry.blocks().is_empty()
             {
                 return None;
             }
-            last_path = Some(version.path());
+            last_path = Some(entry.path());
             let mut last_index: Option<u32> = None;
-            for &(index, chunk) in version.blocks() {
+            for &(index, chunk) in entry.blocks() {
                 if last_index.is_some_and(|prev| prev >= index)
                     || index >= BlockKey::INDEX_LIMIT
                     || u64::from(index) * BLOCK_SIZE_U64 >= size
@@ -365,20 +331,21 @@ impl LogOracle {
                 }
                 last_index = Some(index);
                 let slot = chunks.get_mut(chunk.index() as usize)?;
-                let key = BlockKey::new(version.version().id(), index);
+                let key = BlockKey::new(entry.version().id(), index);
                 if slot.is_some() || !blocks.insert(key) {
                     return None;
                 }
                 *slot = Some(key);
             }
-            paths.insert(version.path().into(), id);
+            paths.insert(entry.path().into(), id);
             versions.insert(
                 id,
-                OracleVersion {
-                    path: version.path().into(),
-                    e_tag: version.e_tag().into(),
-                    version: version.version(),
-                },
+                VersionOnDisk::new(
+                    entry.path().into(),
+                    entry.e_tag().into(),
+                    entry.version(),
+                    Vec::new(),
+                ),
             );
         }
         Some(Self {
@@ -414,11 +381,12 @@ impl LogOracle {
                 self.paths.insert(path.as_slice().into(), id);
                 self.versions.insert(
                     id,
-                    OracleVersion {
-                        path: path.as_slice().into(),
-                        e_tag: e_tag.as_str().into(),
+                    VersionOnDisk::new(
+                        path.as_slice().into(),
+                        e_tag.as_str().into(),
                         version,
-                    },
+                        Vec::new(),
+                    ),
                 );
                 true
             }
@@ -432,7 +400,7 @@ impl LogOracle {
                 let Some(entry) = self.versions.get(&block.file_version().get()) else {
                     return false;
                 };
-                if u64::from(block.index()) * BLOCK_SIZE_U64 >= entry.version.size() {
+                if u64::from(block.index()) * BLOCK_SIZE_U64 >= entry.version().size() {
                     return false;
                 }
                 let Some(slot) = self.chunks.get_mut(*chunk as usize) else {
@@ -445,10 +413,7 @@ impl LogOracle {
                 true
             }
             FuzzedLogEntry::Free { chunk } => {
-                let Some(slot) = self.chunks.get_mut(*chunk as usize) else {
-                    return false;
-                };
-                let Some(key) = slot.take() else {
+                let Some(key) = self.chunks.get_mut(*chunk as usize).and_then(Option::take) else {
                     return false;
                 };
                 self.blocks.remove(&key);
@@ -475,9 +440,9 @@ impl LogOracle {
                 blocks.sort_unstable_by_key(|&(index, _)| index);
                 let entry = &self.versions[id];
                 Some(VersionOnDisk::new(
-                    entry.path.clone(),
-                    entry.e_tag.clone(),
-                    entry.version,
+                    entry.path().into(),
+                    entry.e_tag().into(),
+                    entry.version(),
                     blocks,
                 ))
             })
@@ -488,11 +453,7 @@ impl LogOracle {
 
 struct StructuredOracle {
     original_bytes: Vec<u8>,
-    base_end: usize,
-    base_valid: bool,
-    prefixes: Vec<(usize, LogBase)>,
-    first_invalid_end: Option<usize>,
-    record_ends: Vec<usize>,
+    prefixes: CommittedLogPrefixes,
 }
 
 impl StructuredOracle {
@@ -507,13 +468,8 @@ impl StructuredOracle {
         log.rebase(base).expect("rebase log");
         let base_end = file_system.read(log_path).expect("read log base").len();
         let mut state = LogOracle::from_base(base, chunk_count);
-        let base_valid = state.is_some();
-        let mut prefixes = Vec::new();
-        if let Some(oracle) = &state {
-            prefixes.push((base_end, oracle.snapshot()));
-        }
-        let mut first_invalid_end = None;
-        let mut record_ends = Vec::new();
+        let mut prefixes =
+            CommittedLogPrefixes::new(base_end, state.as_ref().map(LogOracle::snapshot));
 
         for batch in batches {
             let mut changes = log.changes();
@@ -554,111 +510,22 @@ impl StructuredOracle {
             }
             changes.flush().expect("flush log batch");
             let record_end = file_system.read(log_path).expect("read encoded log").len();
-            record_ends.push(record_end);
             if let Some(oracle) = &mut state {
                 if batch.iter().all(|entry| oracle.apply(entry)) {
-                    prefixes.push((record_end, oracle.snapshot()));
+                    prefixes.push_valid(record_end, oracle.snapshot());
                 } else {
-                    first_invalid_end = Some(record_end);
+                    prefixes.push_invalid(record_end);
                     state = None;
                 }
+            } else {
+                prefixes.push_invalid(record_end);
             }
         }
 
         let original_bytes = file_system.read(log_path).expect("read encoded log");
         Self {
             original_bytes,
-            base_end,
-            base_valid,
             prefixes,
-            first_invalid_end,
-            record_ends,
-        }
-    }
-
-    fn expected_prefix(&self, len: usize) -> Option<&LogBase> {
-        if !self.base_valid || len < self.base_end {
-            return None;
-        }
-        if self.first_invalid_end.is_some_and(|end| len >= end) {
-            return None;
-        }
-        self.prefixes
-            .iter()
-            .rev()
-            .find(|(end, _)| *end <= len)
-            .map(|(_, state)| state)
-    }
-
-    fn verify(&self, mutated: &[u8], mutations: &[LogMutation], replayed: Option<&LogBase>) {
-        let common_prefix = self
-            .original_bytes
-            .iter()
-            .zip(mutated)
-            .take_while(|(orig, cur)| orig == cur)
-            .count();
-
-        // Exact prefix (unmutated, truncate-only, or mutations leaving a clean prefix).
-        if mutated.len() == common_prefix {
-            assert_eq!(
-                replayed,
-                self.expected_prefix(mutated.len()),
-                "structured prefix {} of {} replayed unexpected state",
-                mutated.len(),
-                self.original_bytes.len()
-            );
-            return;
-        }
-
-        // Single 1-bit flip in an untruncated log must always start cold.
-        if matches!(mutations, [LogMutation::BitFlip { .. }])
-            && mutated.len() == self.original_bytes.len()
-        {
-            assert_eq!(
-                replayed, None,
-                "single bit flip at byte {common_prefix} must start cold"
-            );
-            return;
-        }
-
-        // Corruption after an already-invalid base or record must still start cold.
-        if (!self.base_valid && common_prefix >= self.base_end)
-            || self
-                .first_invalid_end
-                .is_some_and(|end| common_prefix >= end)
-        {
-            assert_eq!(
-                replayed, None,
-                "untouched invalid prefix before byte {common_prefix} must start cold"
-            );
-            return;
-        }
-
-        // Mutation after a committed prefix whose tail is necessarily torn must replay that prefix.
-        if let Some(&(prefix_end, ref expected)) = self
-            .prefixes
-            .iter()
-            .rev()
-            .find(|(end, _)| *end <= common_prefix)
-        {
-            let short_tail_header =
-                mutated.len() - prefix_end < FuzzedLogRecords::RECORD_HEADER_LEN;
-            let torn_body_after_intact_header = self
-                .record_ends
-                .iter()
-                .copied()
-                .find(|&end| end > prefix_end)
-                .is_some_and(|next_end| {
-                    common_prefix >= prefix_end + FuzzedLogRecords::RECORD_HEADER_LEN
-                        && mutated.len() < next_end
-                });
-            if short_tail_header || torn_body_after_intact_header {
-                assert_eq!(
-                    replayed,
-                    Some(expected),
-                    "torn tail after committed prefix {prefix_end} must replay that prefix"
-                );
-            }
         }
     }
 }

@@ -6,8 +6,8 @@ use std::sync::PoisonError;
 use super::CacheFileOwner;
 use super::disk_chunks::{DiskChunkReader, DiskChunks};
 use super::headroom::DriveHeadroom;
-use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::storage::persistence::{LogBase, PersistenceLog};
+use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId};
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 #[cfg(unix)]
@@ -34,6 +34,10 @@ impl DiskFile {
     }
 }
 
+pub(in crate::cache::storage) struct UnquarantinedGuard<'a> {
+    _guard: MutexGuard<'a, bool>,
+}
+
 pub(in crate::cache) struct CacheFiles {
     io: IoWorker,
     chunks: Arc<DiskChunks>,
@@ -44,9 +48,9 @@ pub(in crate::cache) struct CacheFiles {
     /// The log's blocks, till the cache takes them.
     kept: Option<LogBase>,
     headroom: Option<DriveHeadroom>,
-    truncated: AtomicBool,
-    /// Serializes the one-time truncation sweep and log flush on the cold error path.
-    quarantine_gate: Mutex<bool>,
+    quarantined: AtomicBool,
+    /// Serializes chunk publication against the one-time quarantine sweep.
+    quarantine_swept: Mutex<bool>,
 }
 
 impl CacheFiles {
@@ -188,8 +192,8 @@ impl CacheFiles {
             log: None,
             kept: None,
             headroom: None,
-            truncated: AtomicBool::new(false),
-            quarantine_gate: Mutex::new(false),
+            quarantined: AtomicBool::new(false),
+            quarantine_swept: Mutex::new(false),
         })
     }
 
@@ -210,28 +214,68 @@ impl CacheFiles {
         self.log.as_ref()
     }
 
-    pub(in crate::cache::storage) fn mark_truncated(&self) {
-        self.truncated.store(true, Ordering::Release);
+    pub(in crate::cache::storage) fn is_quarantined(&self) -> bool {
+        self.quarantined.load(Ordering::Acquire)
+    }
+
+    pub(in crate::cache::storage) fn verify_all_intact(&self) -> bool {
+        self.check_intact(DriveHeadroom::all_intact)
+    }
+
+    pub(in crate::cache::storage) fn verify_drive_intact(&self, file_idx: u32) -> bool {
+        self.check_intact(|headroom| headroom.verify_drive_intact(file_idx))
+    }
+
+    pub(in crate::cache::storage) fn hold_unquarantined(&self) -> Option<UnquarantinedGuard<'_>> {
+        let swept = self
+            .quarantine_swept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (!*swept && !self.is_quarantined()).then_some(UnquarantinedGuard { _guard: swept })
+    }
+
+    /// Latches global quarantine, closes disk allocation, and runs the one-time sweep that
+    /// unpublishes every published disk chunk, invokes `forget` to drop its index entry, and
+    /// flushes `Free` records to the persistence log.
+    pub(in crate::cache::storage) fn quarantine(&self, mut forget: impl FnMut(BlockKey, ChunkId)) {
+        self.latch_quarantine();
+        let mut swept = self
+            .quarantine_swept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *swept {
+            return;
+        }
+        let mut changes = self.log.as_ref().map(PersistenceLog::changes);
+        for index in 0..self.chunks.chunk_count() {
+            let chunk = ChunkId::new(index);
+            if let Some(victim) = self.chunks.pin_for_eviction(chunk)
+                && victim.unpublish()
+            {
+                if let Some(log) = &mut changes {
+                    log.free(victim.block().file_version(), chunk);
+                }
+                forget(victim.block(), chunk);
+            }
+        }
+        if let Some(log) = &mut changes {
+            let _ = log.flush();
+        }
+        *swept = true;
+    }
+
+    fn latch_quarantine(&self) {
+        self.quarantined.store(true, Ordering::Release);
         self.chunks.close();
     }
 
-    pub(in crate::cache::storage) fn lock_quarantine_gate(&self) -> MutexGuard<'_, bool> {
-        self.quarantine_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(in crate::cache::storage) fn is_truncated(&self) -> bool {
-        self.truncated.load(Ordering::Acquire)
-    }
-
-    pub(in crate::cache::storage) fn files_intact(&self) -> bool {
-        if self.is_truncated() {
+    fn check_intact(&self, check: impl FnOnce(&DriveHeadroom) -> bool) -> bool {
+        if self.is_quarantined() {
             return false;
         }
-        let intact = self.headroom.as_ref().is_none_or(DriveHeadroom::all_intact);
+        let intact = self.headroom.as_ref().is_none_or(check);
         if !intact {
-            self.mark_truncated();
+            self.latch_quarantine();
         }
         intact
     }
@@ -244,7 +288,7 @@ impl CacheFiles {
     }
 
     pub(in crate::cache::storage) fn takes_a_block(&self) -> bool {
-        !self.is_truncated()
+        !self.is_quarantined()
             && !self.chunks.is_closed()
             && self
                 .headroom

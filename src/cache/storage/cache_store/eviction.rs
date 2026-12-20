@@ -6,7 +6,6 @@ use crate::cache::policy::{Io, MemoryVictim, ReadPolicy, Tier, VictimAction};
 use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
 use crate::cache::storage::index::{Location, PlannedBlock};
 use crate::cache::storage::memory::{MemoryChunkReader, MemoryChunkWriter};
-use crate::cache::storage::persistence::LogChanges;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::{Error, Result};
 
@@ -49,7 +48,7 @@ impl ObjectCache {
                 return Err(err);
             }
         };
-        let on_disk = tiers.ensure_disk_reader_intact(on_disk)?;
+        tiers.ensure_disk_reader_intact(&on_disk)?;
         let block = on_disk.block();
         let in_memory = lent.publish(filled, block);
         let (from, to) = (
@@ -69,8 +68,8 @@ impl ObjectCache {
         } else {
             in_memory.unpublish();
             drop(changes);
-            if tiers.disk().files.is_truncated() {
-                tiers.quarantine_truncated_disk(Some(on_disk));
+            if tiers.disk().files.is_quarantined() {
+                tiers.quarantine_disk();
                 return Err(CacheFiles::truncated_error());
             }
         }
@@ -231,13 +230,11 @@ impl Tiers {
             self.compact_log_if_needed();
             return kept;
         }
-        let swept = files.lock_quarantine_gate();
-        if *swept || files.is_truncated() {
-            drop(swept);
-            self.quarantine_truncated_disk(None);
+        let Some(unquarantined) = files.hold_unquarantined() else {
+            self.quarantine_disk();
             leave_all(moves, &mut kept);
             return kept;
-        }
+        };
         let mut admitted = Vec::with_capacity(moves.len());
         let mut changes = files.log().map(|log| log.changes());
         for (moving, writer) in moves {
@@ -267,7 +264,7 @@ impl Tiers {
             }
         }
         drop(changes);
-        drop(swept);
+        drop(unquarantined);
         for (chunk, block) in admitted {
             self.placement.on_admit(Tier::Disk, chunk, block);
         }
@@ -291,7 +288,7 @@ impl Tiers {
     fn compact_log_if_needed(&self) {
         let files = &self.disk().files;
         if let Some(log) = files.log()
-            && !files.is_truncated()
+            && !files.is_quarantined()
             && log.compact_if_needed(&self.paths).is_err()
         {
             files.chunks().close();
@@ -319,77 +316,50 @@ impl Tiers {
         self.evict_disk_reader(victim)
     }
 
-    /// Returns `true` if the disk tier exists and every cache file keeps its expected size.
-    /// Otherwise runs the one-time truncation quarantine (or waits for it to finish) and returns
-    /// `false`.
-    pub(super) fn verify_disk_intact(&self) -> bool {
+    /// Returns `true` if the disk tier exists and every cache file retains its trailing guard
+    /// stamp. Otherwise runs the one-time truncation quarantine (or waits for it to finish) and
+    /// returns `false`.
+    fn verify_disk_intact(&self) -> bool {
         let Some(disk) = &self.disk else {
             return false;
         };
-        if disk.files.files_intact() {
+        if disk.files.verify_all_intact() {
             return true;
         }
-        self.quarantine_truncated_disk(None);
+        self.quarantine_disk();
         false
     }
 
-    /// Checks that the disk tier's files remain intact for `reader`, quarantining `reader` and
-    /// every remaining disk chunk if not.
-    pub(super) fn ensure_disk_reader_intact<'c>(
-        &self,
-        reader: DiskChunkReader<'c>,
-    ) -> Result<DiskChunkReader<'c>> {
-        if self.disk().files.files_intact() {
-            Ok(reader)
+    /// Verifies that `reader`'s serving drive retains its trailing guard stamp (and the disk tier
+    /// has not been quarantined), quarantining the disk tier if not.
+    pub(super) fn ensure_disk_reader_intact(&self, reader: &DiskChunkReader<'_>) -> Result<()> {
+        if self
+            .disk()
+            .files
+            .verify_drive_intact(reader.position().file())
+        {
+            Ok(())
         } else {
-            self.quarantine_truncated_disk(Some(reader));
+            self.quarantine_disk();
             Err(CacheFiles::truncated_error())
         }
     }
 
-    /// Evicts the disk chunk whose read failed. On a short read (`UnexpectedEof`), closes the
-    /// disk tier and atomically sweeps every published disk chunk under one log guard so no
+    /// Evicts the disk chunk whose read failed. On a short read (`UnexpectedEof`), quarantines
+    /// the disk tier and atomically sweeps every published disk chunk under one log guard so no
     /// later write can extend a shortened cache file across still-indexed chunks.
     pub(super) fn quarantine_disk_read_error(&self, victim: DiskChunkReader<'_>, err: &Error) {
         if matches!(err, Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof) {
-            self.quarantine_truncated_disk(Some(victim));
+            self.quarantine_disk();
         } else {
             self.evict_disk_reader(victim);
         }
     }
 
-    /// Marks the disk tier truncated, closes it, and runs the one-time sweep that unpublishes
-    /// `victim` and every remaining published disk chunk, removes their index entries, and
-    /// flushes `Free` records to the persistence log.
-    pub(super) fn quarantine_truncated_disk(&self, victim: Option<DiskChunkReader<'_>>) {
-        let files = &self.disk().files;
-        files.mark_truncated();
-        let mut swept = files.lock_quarantine_gate();
-        if *swept {
-            if let Some(victim) = victim {
-                let closed = self.evict_disk_reader_with(victim, None);
-                debug_assert!(!closed, "sweep already unpublished every disk chunk");
-            }
-            return;
-        }
-        let mut changes = files.log().map(|log| log.changes());
-        let first_chunk = victim.as_ref().map(DiskChunkReader::chunk);
-        if let Some(victim) = victim {
-            self.evict_disk_reader_with(victim, changes.as_mut());
-        }
-        for index in 0..files.chunks().chunk_count() {
-            let chunk = ChunkId::new(index);
-            if Some(chunk) == first_chunk {
-                continue;
-            }
-            if let Some(victim) = files.chunks().pin_for_eviction(chunk) {
-                self.evict_disk_reader_with(victim, changes.as_mut());
-            }
-        }
-        if let Some(log) = &mut changes {
-            let _ = log.flush();
-        }
-        *swept = true;
+    fn quarantine_disk(&self) {
+        self.disk().files.quarantine(|block, chunk| {
+            self.blocks.remove_if(block, Location::Disk(chunk));
+        });
     }
 
     /// Evicts the disk chunk pinned by `victim`, logging `Free` if this call closed it,
@@ -397,17 +367,9 @@ impl Tiers {
     fn evict_disk_reader(&self, victim: DiskChunkReader<'_>) -> bool {
         let files = &self.disk().files;
         let mut changes = files.log().map(|log| log.changes());
-        self.evict_disk_reader_with(victim, changes.as_mut())
-    }
-
-    fn evict_disk_reader_with(
-        &self,
-        victim: DiskChunkReader<'_>,
-        changes: Option<&mut LogChanges<'_>>,
-    ) -> bool {
         let chunk = victim.chunk();
         let closed = victim.unpublish();
-        if closed && let Some(log) = changes {
+        if closed && let Some(log) = &mut changes {
             log.free(victim.block().file_version(), chunk);
         }
         self.forget_if_closed(closed, victim.block(), Location::Disk(chunk))
