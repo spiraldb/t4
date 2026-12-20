@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use super::FileVersionId;
 use super::policy::{ReadIntent, ReadPolicy};
 #[cfg(any(
-    all(unix, test, not(feature = "shuttle")),
+    all(test, not(feature = "shuttle")),
     all(unix, test, feature = "object-store"),
     all(feature = "__fuzz", feature = "object-store")
 ))]
