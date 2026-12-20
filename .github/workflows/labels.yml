@@ -1,0 +1,66 @@
+name: PR Labels
+
+# Requires every ready-for-review pull request to carry exactly one `changelog/*` label,
+# matching `.github/release-drafter.yml`.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  check_changelog_label:
+    name: Validate Changelog Label
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Validate changelog label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          REQUIRED_LABELS=(
+            "changelog/break"
+            "changelog/deprecation"
+            "changelog/feature"
+            "changelog/performance"
+            "changelog/fix"
+            "changelog/docs"
+            "changelog/chore"
+            "changelog/ci"
+            "changelog/skip"
+          )
+          required_json="$(jq -n '$ARGS.positional' --args "${REQUIRED_LABELS[@]}")"
+          labels_json="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER" --jq '[.labels[].name]')"
+          echo "PR #$PR_NUMBER labels: $labels_json"
+
+          found_json="$(jq -ce --argjson req "$required_json" \
+            '[.[] | select(. as $l | $req | index($l) != null)] | unique' <<< "$labels_json")"
+          unknown_json="$(jq -ce --argjson req "$required_json" \
+            '[.[] | select(startswith("changelog/") and (. as $l | $req | index($l) == null))] | unique' <<< "$labels_json")"
+
+          unknown_count="$(jq 'length' <<< "$unknown_json")"
+          found_count="$(jq 'length' <<< "$found_json")"
+
+          if [ "$unknown_count" -gt 0 ]; then
+            echo "::error::Pull Request has unrecognized changelog label(s): $unknown_json. Use exactly one of: ${REQUIRED_LABELS[*]}."
+            exit 1
+          elif [ "$found_count" -eq 0 ]; then
+            echo "::error::Pull Request is missing a required changelog label. Add exactly one of: ${REQUIRED_LABELS[*]}."
+            exit 1
+          elif [ "$found_count" -gt 1 ]; then
+            echo "::error::Pull Request has multiple changelog labels: $found_json. Keep only one."
+            exit 1
+          else
+            echo "Pull Request has exactly one changelog label: $(jq -r '.[0]' <<< "$found_json")"
+          fi
