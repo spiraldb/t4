@@ -179,12 +179,11 @@ impl<'c> TierWork<'c> {
         let first = run.first;
         let located = run.located(&self.file, self.intent);
         let default;
-        let gets = if located.accepts(gets)
-            && !gets
-                .gets()
-                .iter()
-                .any(|get| read.overlaps_bypass(get.blocks()))
-        {
+        let gets = if located.validate(gets).is_some_and(|validated| {
+            !validated
+                .block_ranges()
+                .any(|blocks| read.overlaps_bypass(blocks))
+        }) {
             gets
         } else {
             default = FetchRuns::default().plan(&located);

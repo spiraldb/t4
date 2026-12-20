@@ -102,17 +102,70 @@ impl ChunkStriping {
         spec fn numbers_chunks_in_u32(self) -> bool {
             0 < self.files && self.files * self.chunks_per_file <= u32::MAX
         }
+
+        closed spec fn spec_files(self) -> u32 {
+            self.files
+        }
+
+        closed spec fn spec_chunks_per_file(self) -> u32 {
+            self.chunks_per_file
+        }
+
+        closed spec fn spec_chunk_count(self) -> u32 {
+            (self.files * self.chunks_per_file) as u32
+        }
+
+        closed spec fn spec_file(self, chunk: u32) -> int {
+            (chunk as int) % (self.files as int)
+        }
+
+        closed spec fn spec_offset(self, chunk: u32) -> int {
+            ((chunk as int) / (self.files as int)) * (BLOCK_SIZE_U64 as int)
+        }
+
+        /// Distinct chunks either land on different files or occupy non-overlapping byte intervals.
+        proof fn lemma_positions_disjoint(self, a: u32, b: u32)
+            requires
+                0 < self.spec_files(),
+                self.spec_files() * self.spec_chunks_per_file() <= u32::MAX,
+                a < self.chunk_count(),
+                b < self.chunk_count(),
+                a != b,
+            ensures
+                self.spec_file(a) != self.spec_file(b)
+                    || self.spec_offset(a) + BLOCK_SIZE_U64 <= self.spec_offset(b)
+                    || self.spec_offset(b) + BLOCK_SIZE_U64 <= self.spec_offset(a),
+        {
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a as int, self.files as int);
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod(b as int, self.files as int);
+        }
     }
 
+    #[cfg_attr(verus_only, verus_spec(striping =>
+        ensures
+            striping is Some <==> files.get() * chunks_per_file <= u32::MAX,
+            striping is Some ==> {
+                let s = striping->0;
+                &&& s.spec_files() == files.get()
+                &&& s.spec_chunks_per_file() == chunks_per_file
+                &&& s.chunk_count() == files.get() * chunks_per_file
+            },
+    ))]
     fn new(files: NonZeroU32, chunks_per_file: u32) -> Option<Self> {
-        let files = files.get();
-        files.checked_mul(chunks_per_file)?;
+        let file_count = files.get();
+        file_count.checked_mul(chunks_per_file)?;
         Some(Self {
-            files,
+            files: file_count,
             chunks_per_file,
         })
     }
 
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_chunk_count))]
+    #[cfg_attr(verus_only, verus_spec(count =>
+        ensures
+            count == self.spec_chunk_count(),
+            count == self.spec_files() * self.spec_chunks_per_file(),
+    ))]
     fn chunk_count(self) -> u32 {
         #[cfg(verus_only)]
         proof! {
@@ -123,11 +176,18 @@ impl ChunkStriping {
 
     #[cfg_attr(verus_only, verus_spec(position =>
         requires
-            chunk < self.files * self.chunks_per_file,
+            chunk < self.spec_files() * self.spec_chunks_per_file(),
         ensures
-            position.0 < self.files,
-            position.1 + BLOCK_SIZE_U64 <= self.chunks_per_file * BLOCK_SIZE_U64,
-            chunk == self.files * (position.1 / BLOCK_SIZE_U64) + position.0,
+            position.0 == self.spec_file(chunk),
+            position.1 == self.spec_offset(chunk),
+            position.0 < self.spec_files(),
+            position.1 + BLOCK_SIZE_U64 <= self.spec_chunks_per_file() * BLOCK_SIZE_U64,
+            position.1 % crate::PAGE_SIZE_U64 == 0,
+            (crate::PAGE_SIZE_U64 + position.1) % (crate::PAGE_SIZE_U64 as int) == 0,
+            crate::PAGE_SIZE_U64 <= crate::PAGE_SIZE_U64 + position.1,
+            (crate::PAGE_SIZE_U64 + position.1) + BLOCK_SIZE_U64
+                <= crate::PAGE_SIZE_U64 + self.spec_chunks_per_file() * BLOCK_SIZE_U64,
+            chunk == self.spec_files() * (position.1 / BLOCK_SIZE_U64) + position.0,
     ))]
     fn position(self, chunk: u32) -> (u32, u64) {
         #[cfg(verus_only)]
