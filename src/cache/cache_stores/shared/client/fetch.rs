@@ -63,13 +63,13 @@ impl<'c> CacheStoreFetch<'c> for ClientFetch {
     }
 
     /// Bytes past the span go in the frame: the owner refuses the fetch at the commit.
-    fn land<'a>(&'a mut self, piece: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+    fn land(&mut self, piece: Bytes) -> BoxFuture<'_, Result<()>> {
         let (read, fetch, at) = (self.read.number(), self.fetch, self.landed);
         let len = piece.len() as u64;
         let staged = (self.staged.as_mut()).filter(|span| at + len <= span.name().len());
         let frame = match staged {
             Some(span) => {
-                span.copy_in(at as usize, piece);
+                span.copy_in(at as usize, &piece);
                 let staged = SpanName::new(span.name().offset() + at, len);
                 ClientFrame::LandStaged {
                     read,
@@ -80,7 +80,7 @@ impl<'c> CacheStoreFetch<'c> for ClientFetch {
             None => ClientFrame::Land {
                 read,
                 fetch,
-                bytes: Bytes::copy_from_slice(piece),
+                bytes: piece,
             },
         };
         self.landed += len;

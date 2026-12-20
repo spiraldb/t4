@@ -373,14 +373,12 @@ impl<B> Cache<B> {
         }
     }
 
-    #[cfg(all(
-        unix,
-        any(
-            all(test, not(feature = "shuttle")),
-            all(
-                feature = "object-store",
-                any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
-            )
+    #[cfg(any(
+        all(test, not(feature = "shuttle")),
+        all(
+            unix,
+            feature = "object-store",
+            any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
         )
     ))]
     fn cache_store(&self) -> Arc<dyn CacheStore> {

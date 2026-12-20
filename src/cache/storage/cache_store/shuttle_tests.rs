@@ -1222,3 +1222,73 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         cache.check_at_rest().unwrap();
     });
 }
+
+fn read_discarded_in_pieces(
+    cache: &ObjectCache,
+    file: &CacheableFile<'static>,
+    range: std::ops::Range<u64>,
+    data: &bytes::Bytes,
+    abort_after_first: bool,
+) {
+    let reads = FetchRuns::default();
+    let (mut read, mut work) = cache
+        .start_planned_read(file, range.clone(), None, &reads)
+        .unwrap();
+    loop {
+        for fetch in read.fetches() {
+            let mut blocks = cache.receive(&mut read, fetch.clone()).unwrap();
+            let slice = data.slice(fetch.start as usize..fetch.end as usize);
+            let split1 = slice.len() / 3;
+            let split2 = (slice.len() * 2) / 3;
+            block_on(blocks.land(slice.slice(..split1))).unwrap();
+            thread::yield_now();
+            if abort_after_first {
+                drop(blocks);
+                return;
+            }
+            block_on(blocks.land(slice.slice(split1..split2))).unwrap();
+            thread::yield_now();
+            block_on(blocks.land(slice.slice(split2..))).unwrap();
+            block_on(blocks.finish()).unwrap();
+        }
+        let left = block_on(work.finish(&mut read)).unwrap();
+        if left.is_empty() {
+            let bytes = read.into_bytes().unwrap();
+            assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
+            assert_eq!(
+                bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+                range.start % crate::PAGE_SIZE_U64
+            );
+            return;
+        }
+        work = cache
+            .retry_planned(&mut read, file, range.clone(), None, left, &reads)
+            .unwrap();
+    }
+}
+
+#[test]
+fn concurrent_multi_piece_discarded_reads_handle_mid_stream_cancellation() {
+    explore(|| {
+        let (cache, policy) = cache(2, 1);
+        policy.set_admit(Admit::Discard);
+        let a = resolve(&cache, b"a");
+        let data = bytes::Bytes::from((0..FILE_SIZE as u8).collect::<Vec<_>>());
+        let d1 = data.clone();
+        let d2 = data.clone();
+        let d3 = data;
+        join_all([
+            spawn(&cache, move |cache| {
+                read_discarded_in_pieces(cache, &a, 0..10, &d1, true);
+            }),
+            spawn(&cache, move |cache| {
+                read_discarded_in_pieces(cache, &a, 5..FILE_SIZE, &d2, false);
+            }),
+            spawn(&cache, move |cache| {
+                read_discarded_in_pieces(cache, &a, 20..50, &d3, false);
+            }),
+        ]);
+        assert_eq!(location(&cache, &a), None, "nothing cached");
+        cache.check_at_rest().unwrap();
+    });
+}

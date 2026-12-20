@@ -83,7 +83,7 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
         let len = piece.len() as u64;
         self.joined.take_front(&mut piece);
         if !piece.is_empty() {
-            self.blocks.land(&piece).await.map_err(R::cache_error)?;
+            self.blocks.land(piece).await.map_err(R::cache_error)?;
         }
         self.landing += self.clock.now() - started;
         self.landed.fetch_add(len, Ordering::Relaxed);
@@ -172,7 +172,7 @@ impl Network {
                         continue;
                     };
                     for piece in pieces {
-                        blocks.land(&piece).await.map_err(R::cache_error)?;
+                        blocks.land(piece).await.map_err(R::cache_error)?;
                     }
                     return Ok(None);
                 }

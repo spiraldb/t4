@@ -82,7 +82,7 @@ pub(super) trait CacheStore: Send + Sync {
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>>;
 
     #[cfg(any(
-        all(unix, test, not(feature = "shuttle")),
+        all(test, not(feature = "shuttle")),
         all(unix, test, feature = "object-store"),
         all(feature = "__fuzz", feature = "object-store")
     ))]
@@ -151,7 +151,7 @@ pub(super) trait CacheStoreFetch<'s>: Send {
 
     fn late_race(&self) -> Option<Duration>;
 
-    fn land<'a>(&'a mut self, piece: &'a [u8]) -> BoxFuture<'a, Result<()>>;
+    fn land(&mut self, piece: Bytes) -> BoxFuture<'_, Result<()>>;
 
     fn finish(self: Box<Self>) -> BoxFuture<'s, Result<()>>;
 }

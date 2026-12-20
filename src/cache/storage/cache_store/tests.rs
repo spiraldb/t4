@@ -688,7 +688,7 @@ fn a_fetch_bringing_more_than_it_holds_is_refused() {
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
         let mut read = block_on(cache.read(&file, 0..MIB, None, &FetchRuns::default())).unwrap();
         let mut blocks = cache.receive(&mut read, 0..MIB).unwrap();
-        assert!(block_on(blocks.land(&file_bytes(MIB + 1))).is_err());
+        assert!(block_on(blocks.land(&file_bytes(MIB + 1)[..])).is_err());
     });
 }
 
@@ -1591,6 +1591,44 @@ fn bypass_survives_retry_and_rejects_widening_over_previously_bypassed_block() {
         assert_eq!(read.into_bytes().unwrap(), data[500..]);
         assert_eq!(location(&cache, &file, 0), None, "block 0 never cached");
         memory_chunk(&cache, &file, 1);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn discarded_block_coalesces_highly_fragmented_pieces_for_waiter() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (cache, policy) = cache(2, 1);
+        policy.set_admit(Admit::Discard);
+        let reads = FetchRuns::default();
+        let size = 4096u64;
+        let data = bytes::Bytes::from(file_bytes(size));
+        let file = cache.resolve(b"fragmented", Some("v1"), size).unwrap();
+
+        let mut fetching = block_on(cache.read(&file, 0..10, None, &reads)).unwrap();
+        assert_eq!(fetching.fetches(), [0..size]);
+        let (mut waiting, work) = cache
+            .start_planned_read(&file, 13..size, None, &reads)
+            .unwrap();
+        assert_eq!(waiting.fetches(), [], "waiter shares the in-flight fetch");
+
+        // Land more than 256 tiny pieces to exercise Passing's coalescing fallback.
+        let mut blocks = cache.receive(&mut fetching, 0..size).unwrap();
+        let mut at = 0usize;
+        while at < data.len() {
+            let end = (at + 10).min(data.len());
+            block_on(blocks.land(data.slice(at..end))).unwrap();
+            at = end;
+        }
+        block_on(blocks.finish()).unwrap();
+
+        let left = block_on(work.finish(&mut waiting)).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(fetching.into_bytes().unwrap(), data.slice(0..10));
+        let waiter_bytes = waiting.into_bytes().unwrap();
+        assert_eq!(waiter_bytes, data.slice(13..size as usize));
+        assert_eq!(waiter_bytes.as_ptr() as usize % crate::PAGE_SIZE, 13);
+        assert_eq!(location(&cache, &file, 0), None, "discarded, not cached");
         cache.check_at_rest().unwrap();
     });
 }

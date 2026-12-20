@@ -179,7 +179,7 @@ impl CacheStore for InProcessCacheStore {
     }
 
     #[cfg(any(
-        all(unix, test, not(feature = "shuttle")),
+        all(test, not(feature = "shuttle")),
         all(unix, test, feature = "object-store"),
         all(feature = "__fuzz", feature = "object-store")
     ))]
@@ -341,7 +341,7 @@ impl<'s> CacheStoreFetch<'s> for FetchedBlocks<'s> {
         FetchedBlocks::late_race(self)
     }
 
-    fn land<'a>(&'a mut self, piece: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+    fn land(&mut self, piece: Bytes) -> BoxFuture<'_, Result<()>> {
         Box::pin(FetchedBlocks::land(self, piece))
     }
 

@@ -73,7 +73,7 @@ impl ObjectCache {
         self
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(unix, not(feature = "shuttle"))))]
     pub(in crate::cache) fn waiting_reads(&self) -> usize {
         self.in_flight.waiting_reads()
     }

@@ -18,7 +18,7 @@ use object_store::{
 #[cfg(not(feature = "shuttle"))]
 use pollster::block_on;
 #[cfg(feature = "shuttle")]
-use shuttle::future::block_on;
+use shuttle::future::{block_on, yield_now};
 
 use super::*;
 use crate::cache::policy::{
@@ -846,11 +846,21 @@ fn overlapping_reads_of_a_discarded_block_send_one_get() {
         block_on(store.head(&path)).unwrap();
         inner.take_asked();
 
-        inner.answer_gets_late(true);
-        let (first, second) = block_on(join(
-            store.get_range(&path, 0..10),
-            store.get_range(&path, 5..MIB),
-        ));
+        // The second reader joins after the first piece and needs bytes from both.
+        inner.next_body(|mut body| {
+            let first = body.split_to(8193);
+            stream::iter([Ok(first)])
+                .chain(stream::once(async move {
+                    yield_now().await;
+                    Ok(body)
+                }))
+                .boxed()
+        });
+        let (first, second) = block_on(join(store.get_range(&path, 0..10), async {
+            // Cancel one waiter while the other still needs the whole response.
+            assert!(store.get_range(&path, 0..50).now_or_never().is_none());
+            store.get_range(&path, 5..MIB).await
+        }));
         assert_eq!(first.unwrap(), data.slice(0..10));
         assert_eq!(second.unwrap(), data.slice(5..MIB as usize));
         assert_eq!(inner.take_asked(), [bounded(0..MIB)]);
