@@ -507,7 +507,7 @@ impl MisbehavingClient {
     fn fresh_output(&mut self, range: &std::ops::Range<u64>, size: u64) -> Option<SpanName> {
         let start = range.start.min(size);
         let asked = start..range.end.clamp(start, size);
-        let span = self.fresh_span(ReadOutput::padded_len(&asked))?;
+        let span = self.fresh_span(ReadOutput::padded_len(&asked).ok()?)?;
         let name = span.name();
         self.spans.push(span);
         Some(name)

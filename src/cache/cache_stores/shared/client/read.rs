@@ -52,7 +52,9 @@ impl<'c> ClientRead<'c> {
             return Ok(None);
         }
         let number = ReadNumber::take(std::sync::Arc::clone(&owner));
-        let output = owner.span(ReadOutput::padded_len(&range));
+        let output = ReadOutput::padded_len(&range)
+            .ok()
+            .and_then(|len| owner.span(len));
         let output = number.lend_output(output);
         let asked = range.clone();
         let read = number.number;
