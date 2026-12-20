@@ -283,6 +283,7 @@ class TestCmdCompare(unittest.TestCase):
         fail_on_regression: bool = False,
         threshold: float = 10.0,
         min_abs_delta_ns: float = 15.0,
+        min_abs_delta_ms: float = 0.5,
     ) -> tuple[int, dict[str, Any], str]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -312,6 +313,8 @@ class TestCmdCompare(unittest.TestCase):
                 str(threshold),
                 "--min-abs-delta-ns",
                 str(min_abs_delta_ns),
+                "--min-abs-delta-ms",
+                str(min_abs_delta_ms),
             ]
             if fail_on_regression:
                 argv.append("--fail-on-regression")
@@ -391,17 +394,25 @@ class TestCmdCompare(unittest.TestCase):
                 "higher_is_better": False,
             },
         ]
-        # Case 1: tiny_jitter +12% (+12 ns < 15 ns) -> neutral; others unchanged -> rc=0.
+        # Case 1: tiny_jitter +12% (+12 ns < 15 ns) and sub-0.5ms rebuild jitter (+0.19 ms < 0.5 ms) -> neutral.
         head_clean = [
             dict(base[0], value=112.0),
             dict(base[1], value=105.0),
-            dict(base[2], value=5.2),
+            dict(base[2], value=1.78),
         ]
-        rc_clean, summary_clean, _ = self._run_compare(base, head_clean, fail_on_regression=True)
+        base_with_short_ms = [
+            base[0],
+            base[1],
+            dict(base[2], value=1.59),
+        ]
+        rc_clean, summary_clean, _ = self._run_compare(
+            base_with_short_ms, head_clean, fail_on_regression=True
+        )
         self.assertEqual(rc_clean, 0)
         self.assertEqual(summary_clean["regressions"], 0)
         statuses = {c["id"]: c["status"] for c in summary_clean["comparisons"]}
         self.assertEqual(statuses["micro/cache_paths/tiny_jitter"], "neutral")
+        self.assertEqual(statuses["nvme/disk_restart/64m-files/build_ms"], "neutral")
 
         # Case 2: real_regression +15 ns (+15% >= 10% and >= 15 ns) AND ms regression (+1 ms, +20%, not ns) -> both flagged.
         head_reg = [
@@ -417,12 +428,16 @@ class TestCmdCompare(unittest.TestCase):
         self.assertEqual(statuses["micro/cache_paths/real_regression"], "regression")
         self.assertEqual(statuses["nvme/disk_restart/64m-files/build_ms"], "regression")
 
-        # Case 3: custom --min-abs-delta-ns 0.0 flags tiny_jitter too.
+        # Case 3: custom --min-abs-delta-ns 0.0 and --min-abs-delta-ms 0.0 flags both sub-floor shifts.
         rc_zero, summary_zero, _ = self._run_compare(
-            base, head_clean, fail_on_regression=True, min_abs_delta_ns=0.0
+            base_with_short_ms,
+            head_clean,
+            fail_on_regression=True,
+            min_abs_delta_ns=0.0,
+            min_abs_delta_ms=0.0,
         )
         self.assertEqual(rc_zero, 1)
-        self.assertEqual(summary_zero["regressions"], 1)
+        self.assertEqual(summary_zero["regressions"], 2)
 
     def test_missing_benchmark_is_reported_and_fails_gate(self) -> None:
         base = [
@@ -480,6 +495,8 @@ class TestCmdCompare(unittest.TestCase):
                 self._run_compare(sample, sample, threshold=bad)
             with self.assertRaises(ValueError):
                 self._run_compare(sample, sample, min_abs_delta_ns=bad)
+            with self.assertRaises(ValueError):
+                self._run_compare(sample, sample, min_abs_delta_ms=bad)
 
     def test_zero_threshold_treats_equal_results_as_neutral_in_both_directions(self) -> None:
         records = [

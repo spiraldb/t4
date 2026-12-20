@@ -204,18 +204,25 @@ def collect_system_info(
                 kib = int(line.split()[1])
                 mem_gib = round(kib / (1024 * 1024), 1)
                 break
+    rustc_candidates = [shutil.which("rustc")]
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user:
+        rustc_candidates.append(os.path.expanduser(f"~{sudo_user}/.cargo/bin/rustc"))
+    rustc_candidates.append(str(Path.home() / ".cargo/bin/rustc"))
     rustc_version = "unknown"
-    if shutil.which("rustc"):
-        rustc_proc = subprocess.run(
-            ["rustc", "--version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if rustc_proc.returncode == 0 and rustc_proc.stdout.strip():
-            rustc_version = rustc_proc.stdout.strip()
+    for rustc_bin in rustc_candidates:
+        if rustc_bin and os.path.isfile(rustc_bin) and os.access(rustc_bin, os.X_OK):
+            rustc_proc = subprocess.run(
+                [rustc_bin, "--version"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if rustc_proc.returncode == 0 and rustc_proc.stdout.strip():
+                rustc_version = rustc_proc.stdout.strip()
+                break
     return {
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "commit": commit,
@@ -881,10 +888,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
     base_map = {rec["id"]: rec for rec in base_data["results"]}
     threshold = float(args.regression_threshold)
     min_abs_delta_ns = float(getattr(args, "min_abs_delta_ns", 15.0))
+    min_abs_delta_ms = float(getattr(args, "min_abs_delta_ms", 0.5))
     if not math.isfinite(threshold) or threshold < 0.0:
         raise ValueError(f"--regression-threshold must be finite and >= 0, got {threshold}")
     if not math.isfinite(min_abs_delta_ns) or min_abs_delta_ns < 0.0:
         raise ValueError(f"--min-abs-delta-ns must be finite and >= 0, got {min_abs_delta_ns}")
+    if not math.isfinite(min_abs_delta_ms) or min_abs_delta_ms < 0.0:
+        raise ValueError(f"--min-abs-delta-ms must be finite and >= 0, got {min_abs_delta_ms}")
     fail_on_regression = bool(getattr(args, "fail_on_regression", False))
 
     comparisons: list[dict[str, Any]] = []
@@ -920,7 +930,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
         delta_pct = ((head_val - base_val) / base_val * 100.0) if base_val != 0 else 0.0
         abs_delta = abs(head_val - base_val)
         higher = bool(head_rec["higher_is_better"])
-        above_noise_floor = head_rec["unit"] != "ns" or abs_delta >= min_abs_delta_ns
+        unit = head_rec["unit"]
+        if unit == "ns":
+            above_noise_floor = abs_delta >= min_abs_delta_ns
+        elif unit == "ms":
+            above_noise_floor = abs_delta >= min_abs_delta_ms
+        else:
+            above_noise_floor = True
         if abs_delta == 0.0 or delta_pct == 0.0 or not above_noise_floor:
             is_reg = False
             is_imp = False
@@ -1044,6 +1060,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "head_sha": head_sha,
         "threshold_pct": threshold,
         "min_abs_delta_ns": min_abs_delta_ns,
+        "min_abs_delta_ms": min_abs_delta_ms,
         "compared": compared,
         "regressions": regressions,
         "improvements": improvements,
@@ -1092,6 +1109,7 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--out-json", required=True)
     cmp_p.add_argument("--regression-threshold", type=float, default=10.0)
     cmp_p.add_argument("--min-abs-delta-ns", type=float, default=15.0)
+    cmp_p.add_argument("--min-abs-delta-ms", type=float, default=0.5)
     cmp_p.add_argument("--fail-on-regression", action="store_true")
     cmp_p.add_argument("--base-sha", default=None)
     cmp_p.add_argument("--head-sha", default=None)

@@ -235,7 +235,7 @@ jobs:
           BASE_SHA: ${{ steps.plan.outputs.base_sha }}
           HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
           THRESHOLD: ${{ inputs.regression_threshold || '10' }}
-          FAIL_ON_REGRESSION: ${{ (github.event_name == 'pull_request' || inputs.fail_on_regression) && 'true' || 'false' }}
+          FAIL_ON_REGRESSION: ${{ (github.event_name == 'pull_request' || inputs.fail_on_regression != false) && 'true' || 'false' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -Eeuo pipefail
