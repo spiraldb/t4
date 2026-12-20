@@ -8,6 +8,8 @@
 
 - Before implementing a new feature, identify similar existing features, and check if it's worth to refactor existing code so it's reusable.
 
+- Scope each PR to minimize total human review cognitive load across the stack. Use the single-sentence test to keep each PR to one cohesive mental model. Split unrelated fixes, and separate production logic from large test or verification harnesses. Do not split tightly coupled parts of one mechanism into micro-PRs that force a reviewer to reload the same context.
+
 - Whenever a change takes more than one round of review, after the review cycle converges, step back and explicitly assess the cumulative diff for over-engineering (defensive accretion or complexity disproportionate to the problem) and simplify before shipping.
 
 ## Engineering
