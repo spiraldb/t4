@@ -30,6 +30,13 @@ pub trait PlacementPolicy: Send + Sync {
     /// Also asked of blocks a GET fetches past the read ([`BlockRead::asked`]).
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit;
 
+    /// Where a newly written block goes when write-through admission caches it.
+    /// Defaults to [`Admit::Memory`] so recent writes stay hot in RAM.
+    fn on_write(&self, write: &BlockWrite<'_>) -> Admit {
+        let _ = write;
+        Admit::Memory
+    }
+
     fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey);
 
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim>;
@@ -120,6 +127,36 @@ impl<'a> BlockRead<'a> {
 
     pub fn read(&self) -> Range<u64> {
         self.read.clone()
+    }
+
+    pub fn path(&self) -> &'a [u8] {
+        self.path
+    }
+}
+
+/// Context passed to [`PlacementPolicy::on_write`] for each block of a write-through object.
+#[derive(Clone, Debug)]
+pub struct BlockWrite<'a> {
+    block: BlockKey,
+    file_size: u64,
+    path: &'a [u8],
+}
+
+impl<'a> BlockWrite<'a> {
+    pub(in crate::cache) fn new(block: BlockKey, file_size: u64, path: &'a [u8]) -> Self {
+        Self {
+            block,
+            file_size,
+            path: crate::cache::RemoteFile::policy_path(path),
+        }
+    }
+
+    pub fn block(&self) -> BlockKey {
+        self.block
+    }
+
+    pub fn file_size(&self) -> u64 {
+        self.file_size
     }
 
     pub fn path(&self) -> &'a [u8] {
