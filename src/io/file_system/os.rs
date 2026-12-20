@@ -138,6 +138,11 @@ impl OpenFile {
         })
     }
 
+    #[cfg(unix)]
+    pub(crate) fn unlock(&self) -> io::Result<()> {
+        self.0.unlock()
+    }
+
     pub(crate) fn size(&self) -> io::Result<u64> {
         Ok(self.0.metadata()?.len())
     }

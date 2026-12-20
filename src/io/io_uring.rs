@@ -129,6 +129,10 @@ impl IoDriver for UringDriver {
     fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
         let sqe = self.build_sqe(entry)?;
         let mut sq = self.ring.submission();
+        // SAFETY: `BackendLoop` keeps each operation's `InflightRequest` (and its `AlignedBuf` /
+        // `OutputMemory` backing pages) alive and untouched until the matching CQE is reaped, and
+        // `BackendLoop::drop` drains every submitted operation even on unwind. Every `fd` belongs
+        // to `self.files`, which outlives `self.ring` and all submitted operations.
         unsafe {
             sq.push(&sqe).map_err(|_| {
                 Error::Io(std::io::Error::new(
@@ -177,7 +181,14 @@ impl IoDriver for UringDriver {
         })
     }
 
-    /// Busy-waits: flushes deferred task work when pending, else hints the CPU spin loop.
+    /// Busy-waits while kernel I/O is actively in flight: flushes deferred task work when pending,
+    /// else hints the CPU spin loop.
+    ///
+    /// Cost model: `BackendLoop::run` parks the dedicated I/O worker thread on `receiver.recv()`
+    /// whenever `inflight_requests` is empty (so an idle worker burns zero CPU), and only calls
+    /// `wait_for_progress` while NVMe/kernel I/O is actively in flight. Spinning during active
+    /// in-flight windows avoids futex/interrupt wakeup latency per batch while keeping
+    /// the submission and completion rings hot on the single issuer core.
     fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {
         if !self.flush_taskrun() {
             std::hint::spin_loop();
@@ -403,5 +414,33 @@ mod tests {
             assert_eq!(read_buf.as_slice()[0], iteration);
             drop(worker);
         }
+    }
+
+    #[test]
+    fn dropping_uring_driver_keeps_shared_file_lock_while_clone_lives() {
+        use crate::io::file_system::FileSystem;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared-lock.cache");
+        let fs = FileSystem::default();
+
+        let file = fs.open_cache_file(&path, false).unwrap();
+        file.try_lock().unwrap();
+        let headroom_clone = file.try_clone().unwrap();
+
+        let driver = UringDriver::new(vec![file.into()], 4).unwrap();
+        drop(driver);
+
+        let probe = fs.open_existing(&path, true).unwrap();
+        assert!(
+            matches!(probe.try_lock(), Err(Error::Busy)),
+            "dropping UringDriver must not unlock a file still held by a live cache owner"
+        );
+
+        headroom_clone.unlock().unwrap();
+        drop(headroom_clone);
+        probe
+            .try_lock()
+            .expect("lock releases once the remaining owner descriptor unlocks and closes");
     }
 }
