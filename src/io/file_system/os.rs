@@ -88,7 +88,7 @@ impl FileSystem {
     }
 
     /// Made, or truncated: nothing the cache writes is synced (`doc/13-persistence.md`).
-    #[cfg(all(unix, any(test, feature = "__fuzz")))]
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::fs::write(path, bytes)
     }

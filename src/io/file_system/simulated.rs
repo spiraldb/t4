@@ -81,11 +81,6 @@ impl FileSystem {
         Ok(FileIdentity::new(Disk::DEVICE, disk.named(path)?))
     }
 
-    #[cfg(feature = "__fuzz")]
-    pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.write_and_open_read_append(path, bytes).map(|_| ())
-    }
-
     #[cfg(test)]
     pub(crate) fn fail_writes_to(&self, path: &Path) {
         self.disk().fail_writes_to.insert(path.to_owned());

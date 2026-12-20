@@ -90,7 +90,7 @@ impl ChunkTable {
     }
 
     pub(in crate::cache::storage) fn pin(&self, chunk: ChunkId) -> Option<ChunkPin<'_>> {
-        let slot = self.slot(chunk);
+        let slot = self.slots.get(chunk.index() as usize)?;
         let mut state = slot.state.load(Ordering::Relaxed);
         loop {
             if state & Self::PUBLISHED == 0 {
@@ -432,10 +432,143 @@ mod tests {
     }
 
     #[test]
+    fn pin_and_pin_block_return_none_for_out_of_bounds_chunk_ids() {
+        let table = ChunkTable::new(2);
+        let _published = table.allocate().unwrap().publish(block(1));
+        for out_of_bounds in [ChunkId::new(2), ChunkId::new(100), ChunkId::new(u32::MAX)] {
+            assert!(table.pin(out_of_bounds).is_none());
+            assert!(table.pin_block(out_of_bounds, block(1)).is_none());
+        }
+
+        let empty = ChunkTable::new(0);
+        for out_of_bounds in [ChunkId::new(0), ChunkId::new(u32::MAX)] {
+            assert!(empty.pin(out_of_bounds).is_none());
+            assert!(empty.pin_block(out_of_bounds, block(1)).is_none());
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "names the tier")]
     fn a_hold_on_another_tiers_chunk_panics() {
         let (table, other) = (ChunkTable::new(1), Arc::new(ChunkTable::new(1)));
         let lease = table.allocate().unwrap();
         let _hold = lease.hold_owned(&other);
+    }
+}
+
+#[cfg(all(loom, test, not(feature = "shuttle")))]
+mod loom_tests {
+    use loom::cell::UnsafeCell;
+    use loom::sync::Arc;
+    use loom::thread;
+
+    use super::*;
+    use crate::cache::FileVersionId;
+
+    fn block(file: u64) -> BlockKey {
+        BlockKey::new(FileVersionId::new(file), 0)
+    }
+
+    #[test]
+    fn loom_publish_pin_unpublish_and_reallocate_preserves_ownership() {
+        loom::model(|| {
+            let table = Arc::new(ChunkTable::new(1));
+            let payload = Arc::new(UnsafeCell::new(0u64));
+
+            let lease = table.allocate().unwrap();
+            let chunk = lease.chunk();
+            // SAFETY: exclusive lease holder before publishing.
+            payload.with_mut(|slot| unsafe { *slot = 1 });
+            drop(lease.publish(block(1)));
+
+            let reader_table = Arc::clone(&table);
+            let reader_payload = Arc::clone(&payload);
+            let reader = thread::spawn(move || {
+                if let Some(pin) = reader_table.pin(chunk) {
+                    // SAFETY: holding a pin prevents reuse and synchronizes with `publish`.
+                    let value = reader_payload.with(|slot| unsafe { *slot });
+                    let expected = if pin.block() == block(1) { 1 } else { 2 };
+                    assert_eq!(value, expected);
+                    drop(pin);
+                }
+            });
+
+            let evictor_table = Arc::clone(&table);
+            let evictor_payload = Arc::clone(&payload);
+            let evictor = thread::spawn(move || {
+                let pin = evictor_table.pin(chunk).unwrap();
+                assert!(pin.unpublish());
+                drop(pin);
+
+                if let Some(reused) = evictor_table.allocate() {
+                    assert_eq!(reused.chunk(), chunk);
+                    // SAFETY: allocation succeeds only after every prior reader has unpinned.
+                    evictor_payload.with_mut(|slot| unsafe { *slot = 2 });
+                    drop(reused.publish(block(2)));
+                }
+            });
+
+            reader.join().unwrap();
+            evictor.join().unwrap();
+
+            if let Some(pin) = table.pin(chunk) {
+                assert_eq!(pin.block(), block(2));
+                assert!(pin.unpublish());
+            }
+            assert_eq!(table.free_count(), 1);
+            assert_eq!(table.allocate().unwrap().chunk(), chunk);
+            assert_eq!(table.free_count(), 1);
+        });
+    }
+
+    #[test]
+    fn loom_concurrent_unpublish_and_reallocate_accounting() {
+        loom::model(|| {
+            let table = Arc::new(ChunkTable::new(1));
+            let payload = Arc::new(UnsafeCell::new(0u64));
+
+            let lease = table.allocate().unwrap();
+            let chunk = lease.chunk();
+            // SAFETY: exclusive lease holder before publishing.
+            payload.with_mut(|slot| unsafe { *slot = 1 });
+            drop(lease.publish(block(1)));
+
+            let t1_table = Arc::clone(&table);
+            let t1_payload = Arc::clone(&payload);
+            let t1 = thread::spawn(move || {
+                let unpublished = t1_table
+                    .pin(chunk)
+                    .map(|pin| pin.unpublish())
+                    .unwrap_or(false);
+                if let Some(lease) = t1_table.allocate() {
+                    assert_eq!(lease.chunk(), chunk);
+                    assert_eq!(t1_table.free_count(), 0);
+                    // SAFETY: exclusive ownership guaranteed by `allocate`.
+                    t1_payload.with_mut(|slot| unsafe { *slot = 10 });
+                }
+                unpublished
+            });
+
+            let t2_table = Arc::clone(&table);
+            let t2_payload = Arc::clone(&payload);
+            let t2 = thread::spawn(move || {
+                let unpublished = t2_table
+                    .pin(chunk)
+                    .map(|pin| pin.unpublish())
+                    .unwrap_or(false);
+                if let Some(lease) = t2_table.allocate() {
+                    assert_eq!(lease.chunk(), chunk);
+                    assert_eq!(t2_table.free_count(), 0);
+                    // SAFETY: exclusive ownership guaranteed by `allocate`.
+                    t2_payload.with_mut(|slot| unsafe { *slot = 20 });
+                }
+                unpublished
+            });
+
+            let u1 = t1.join().unwrap();
+            let u2 = t2.join().unwrap();
+            assert_ne!(u1, u2, "exactly one thread must win unpublish");
+            assert_eq!(table.free_count(), 1);
+        });
     }
 }

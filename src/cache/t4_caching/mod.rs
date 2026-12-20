@@ -58,6 +58,7 @@ pub struct CacheBuilder<T> {
     placement: Option<PlacementMaker>,
     reads: Option<Arc<dyn ReadPolicy>>,
     sleep: Option<Sleep>,
+    in_flight_wait_timeout: Option<Duration>,
     network_rate: (u64, Duration),
     merged_up_to: u64,
     sharing: bool,
@@ -85,6 +86,7 @@ impl<T> CacheBuilder<T> {
             placement: None,
             reads: None,
             sleep: None,
+            in_flight_wait_timeout: None,
             network_rate: (Self::DEFAULT_NETWORK_RATE, Self::DEFAULT_UNLOADED_GET_TIME),
             merged_up_to: Self::DEFAULT_MERGED_UP_TO,
             sharing: false,
@@ -213,13 +215,30 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// The timer a GET's late racer waits on, `tokio::time::sleep` boxed, say: t4 has no
-    /// runtime of its own. Without it no GET is raced late.
+    /// The timer a GET's late racer and [`Self::with_in_flight_wait_timeout`] wait on,
+    /// `tokio::time::sleep` boxed, say: t4 has no runtime of its own. Without it no GET is raced
+    /// late and [`Self::with_in_flight_wait_timeout`] cannot be enabled.
     pub fn with_sleep(
         mut self,
         sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static,
     ) -> Self {
         self.sleep = Some(Arc::new(sleep));
+        self
+    }
+
+    /// Bounds how long a reader waits on another reader's stalled in-flight claim.
+    /// When it fires, the waiter evicts the stalled claim and fetches the block itself.
+    ///
+    /// Requires [`Self::with_sleep`] and a non-zero `timeout`.
+    /// A stalled reader that later resumes or drops finishes cleanly without corrupting cached blocks.
+    ///
+    /// In multiprocess sharing, the active owner's timeout governs shared in-flight block waits.
+    /// A client's timeout takes effect for shared block waits only after it takes over ownership.
+    /// Each process's own timeout always governs its local network queue stall recovery.
+    ///
+    /// Without this setting, waiting readers block until the in-flight owner finishes or drops.
+    pub fn with_in_flight_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.in_flight_wait_timeout = Some(timeout);
         self
     }
 
@@ -270,6 +289,18 @@ impl<T> CacheBuilder<T> {
         });
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
+        if let Some(timeout) = self.in_flight_wait_timeout {
+            if timeout.is_zero() {
+                return Err(crate::Error::InvalidArgument(
+                    "in-flight wait timeout must be > 0",
+                ));
+            }
+            if self.sleep.is_none() {
+                return Err(crate::Error::InvalidArgument(
+                    "in-flight wait timeout requires with_sleep",
+                ));
+            }
+        }
         let (bytes_per_second, unloaded_get_time) = self.network_rate;
         let bytes = u128::from(bytes_per_second).saturating_mul(unloaded_get_time.as_nanos())
             / 1_000_000_000;
@@ -292,6 +323,8 @@ impl<T> CacheBuilder<T> {
         tiers.set_clock(self.clock.clone());
         tiers.set_max_log_bytes(max_log_bytes);
         tiers.set_max_tracked_paths(max_tracked_paths);
+        tiers.set_in_flight_wait_timeout(self.in_flight_wait_timeout);
+        tiers.set_sleep(self.sleep.clone());
         #[cfg(unix)]
         let cache_store: Arc<dyn CacheStore> = if self.sharing {
             let reads = Arc::clone(&reads);
@@ -313,6 +346,7 @@ impl<T> CacheBuilder<T> {
             bytes_in_flight,
             self.merged_up_to,
             self.sleep,
+            self.in_flight_wait_timeout,
             self.clock,
         );
         Ok((self.finish)(CacheResources {
@@ -340,6 +374,7 @@ impl<T> fmt::Debug for CacheBuilder<T> {
             .field("max_tracked_paths", &self.max_tracked_paths)
             .field("queue_depth", &self.queue_depth)
             .field("direct_io", &self.direct_io)
+            .field("in_flight_wait_timeout", &self.in_flight_wait_timeout)
             .field("network_rate", &self.network_rate)
             .field("merged_up_to", &self.merged_up_to)
             .field("sharing", &self.sharing)
@@ -473,6 +508,85 @@ pub use remote::{RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
     t4_simulated
 ))]
 pub use shared_scenario::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
+
+#[cfg(all(
+    test,
+    any(not(feature = "shuttle"), all(unix, feature = "object-store"))
+))]
+mod test_support {
+    use std::future::poll_fn;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Poll, Wake, Waker};
+
+    use crate::io::sync::Mutex;
+
+    #[derive(Default)]
+    pub(super) struct ManualGate {
+        state: Mutex<ManualGateState>,
+    }
+
+    #[derive(Default)]
+    struct ManualGateState {
+        open: bool,
+        wakers: Vec<Waker>,
+    }
+
+    impl ManualGate {
+        pub(super) async fn wait(&self) {
+            poll_fn(|cx| {
+                let mut state = self.state.lock().unwrap();
+                if state.open {
+                    Poll::Ready(())
+                } else {
+                    state.wakers.push(cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+
+        pub(super) fn open(&self) {
+            let wakers = {
+                let mut state = self.state.lock().unwrap();
+                state.open = true;
+                std::mem::take(&mut state.wakers)
+            };
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct CountingWaker(AtomicUsize);
+
+    impl CountingWaker {
+        pub(super) fn new() -> (std::sync::Arc<Self>, Waker) {
+            let counter = std::sync::Arc::new(Self::default());
+            let waker = Waker::from(std::sync::Arc::clone(&counter));
+            (counter, waker)
+        }
+
+        pub(super) fn waker() -> Waker {
+            Self::new().1
+        }
+
+        #[cfg(not(feature = "shuttle"))]
+        pub(super) fn take(&self) -> usize {
+            self.0.swap(0, Ordering::AcqRel)
+        }
+    }
+
+    impl Wake for CountingWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
 
 #[cfg(all(unix, test, feature = "object-store"))]
 #[allow(dead_code, unused_imports)] // OS process tests use a subset of these fixtures.
