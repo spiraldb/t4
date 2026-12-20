@@ -80,24 +80,37 @@ pub enum DiskCache {
 impl DiskCache {
     pub async fn build(
         kind: DiskCacheKind,
-        dir: &FsPath,
+        dirs: &[PathBuf],
         blocks: &Blocks,
         source: Arc<dyn ObjectStore>,
         io_depth: Option<u32>,
     ) -> Result<Self, Error> {
         let capacity = (blocks.count() + blocks.count() / 8 + 64) * Blocks::SIZE;
         Ok(match kind {
-            DiskCacheKind::T4 => Self::T4(T4Blocks::new(dir, capacity, blocks, source, io_depth)?),
+            DiskCacheKind::T4 => Self::T4(T4Blocks::new(dirs, capacity, blocks, source, io_depth)?),
             DiskCacheKind::Foyer | DiskCacheKind::FoyerTuned => {
+                let dir = Self::single_dir(kind, dirs)?;
                 let tuned = kind == DiskCacheKind::FoyerTuned;
                 Self::Foyer(FoyerBlocks::open(dir.join("foyer"), capacity, tuned, io_depth).await?)
             }
             // Random keys overfill some of Kismet's even shards: twice the room keeps every block.
             DiskCacheKind::Kismet => {
+                let dir = Self::single_dir(kind, dirs)?;
                 Self::Kismet(KismetBlocks::new(dir.join("kismet"), 2 * capacity)?)
             }
-            DiskCacheKind::PageCache => Self::PageCache(PageCacheBlocks::new(dir, blocks)?),
+            DiskCacheKind::PageCache => {
+                let dir = Self::single_dir(kind, dirs)?;
+                Self::PageCache(PageCacheBlocks::new(dir, blocks)?)
+            }
         })
+    }
+
+    fn single_dir(kind: DiskCacheKind, dirs: &[PathBuf]) -> Result<&FsPath, Error> {
+        match dirs {
+            [dir] => Ok(dir.as_path()),
+            [] => Err("at least one --dir is required".into()),
+            _ => Err(format!("{kind:?} supports a single --dir (got {})", dirs.len()).into()),
+        }
     }
 
     pub fn reads_memory(&self) -> bool {
@@ -161,16 +174,25 @@ impl T4Blocks {
     const MEMORY: u64 = 64 << 20;
 
     fn new(
-        dir: &FsPath,
+        dirs: &[PathBuf],
         capacity: u64,
         blocks: &Blocks,
         source: Arc<dyn ObjectStore>,
         io_depth: Option<u32>,
     ) -> Result<Self, Error> {
+        if dirs.is_empty() {
+            return Err("at least one --dir is required".into());
+        }
+        let per_file_capacity = capacity
+            .div_ceil(dirs.len() as u64)
+            .next_multiple_of(Blocks::SIZE);
         let mut builder = T4Caching::builder(source)
             .with_memory_capacity(Self::MEMORY)
-            .with_disk_file(dir.join("t4.cache"), capacity)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk));
+        for dir in dirs {
+            std::fs::create_dir_all(dir)?;
+            builder = builder.with_disk_file(dir.join("t4.cache"), per_file_capacity);
+        }
         if let Some(depth) = io_depth {
             builder = builder.with_queue_depth(depth);
         }
@@ -453,5 +475,83 @@ impl FreshRead {
             }
         }
         Ok(Some(buffer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request_cost::{CountedStore, RequestCounter};
+
+    #[tokio::test]
+    async fn t4_stripes_across_multiple_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs: Vec<PathBuf> = (0..3).map(|i| root.path().join(format!("d{i}"))).collect();
+        let blocks = Blocks::new(9);
+        let counter = Arc::new(RequestCounter::default());
+        let source = Arc::new(CountedStore::new(blocks.store(), Arc::clone(&counter)));
+
+        let cache = Arc::new(
+            DiskCache::build(DiskCacheKind::T4, &dirs, &blocks, source, None)
+                .await
+                .unwrap(),
+        );
+        for index in 0..blocks.count() {
+            cache.fill(index, &blocks).await.unwrap();
+        }
+        for dir in &dirs {
+            assert!(
+                dir.join("t4.cache").is_file(),
+                "expected striped cache file in {}",
+                dir.display()
+            );
+        }
+
+        let cache = Arc::new(
+            Arc::into_inner(cache)
+                .expect("unique owner")
+                .settled()
+                .await
+                .unwrap(),
+        );
+        let gets_before = counter.counts().gets();
+        for index in 0..blocks.count() {
+            let bytes = cache.read(index).await.unwrap().expect("cached on disk");
+            assert_eq!(bytes, blocks.bytes(index));
+        }
+        assert_eq!(
+            counter.counts().gets() - gets_before,
+            0,
+            "every striped block should hit disk without refetching"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_dir_caches_reject_multiple_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = vec![root.path().join("a"), root.path().join("b")];
+        let blocks = Blocks::new(2);
+
+        for kind in [
+            DiskCacheKind::Foyer,
+            DiskCacheKind::FoyerTuned,
+            DiskCacheKind::Kismet,
+            DiskCacheKind::PageCache,
+        ] {
+            let err = DiskCache::build(kind, &dirs, &blocks, blocks.store(), None)
+                .await
+                .err()
+                .expect("should reject multiple dirs");
+            assert!(
+                err.to_string().contains("supports a single --dir"),
+                "unexpected error for {kind:?}: {err}"
+            );
+        }
+
+        let err = DiskCache::build(DiskCacheKind::T4, &[], &blocks, blocks.store(), None)
+            .await
+            .err()
+            .expect("should reject empty dirs");
+        assert!(err.to_string().contains("at least one --dir"));
     }
 }

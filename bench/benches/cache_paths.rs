@@ -1,23 +1,33 @@
-//! Hot RAM paths (`FileHandle::read`, `FileHandle::try_read_memory`) and cold point-read bypass
-//! (`Admit::Bypass` vs `Admit::Discard`) measured with divan.
+//! Hot RAM paths (`FileHandle::read`, `FileHandle::try_read_memory`, `RemoteFile`,
+//! `T4Caching` `ObjectStore::get_range`, `CallerPins` copy fallback, and multi-thread hot-block
+//! contention) and cold point-read bypass (`Admit::Bypass` vs `Admit::Discard`) measured with
+//! divan.
 
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use divan::Bencher;
 use divan::counter::BytesCount;
+use futures_util::stream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use pollster::block_on;
 use t4::policy::{Admit, FixedPlacementPolicy};
-use t4::{FileHandle, PAGE_SIZE_U64, T4Caching};
+use t4::{
+    FileHandle, PAGE_SIZE_U64, RemoteByteStream, RemoteCache, RemoteFile, RemoteResult,
+    RemoteStorage, T4Caching,
+};
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 fn main() {
     divan::main();
 }
 
+const BLOCK_BYTES: u64 = 1 << 20;
 const FILE_BYTES: u64 = 4 << 20;
 const COLD_FILE_BYTES: u64 = 16 << 30;
 const UNALIGNED_OFFSET: u64 = 137;
@@ -25,10 +35,13 @@ const UNALIGNED_OFFSET: u64 = 137;
 const WARM_READ_SIZES: [u64; 4] = [4 << 10, 64 << 10, 1 << 20, 2 << 20];
 const TRY_READ_SIZES: [u64; 4] = [64, 4 << 10, 1 << 20, 2 << 20];
 const COLD_POINT_SIZES: [u64; 2] = [4 << 10, 64 << 10];
+const REMOTE_TRY_READ_SIZES: [u64; 3] = [64, 4 << 10, 1 << 20];
+const SINGLE_BLOCK_READ_SIZES: [u64; 2] = [4 << 10, 1 << 20];
 
 struct WarmFixture {
     _dir: tempfile::TempDir,
-    _cache: T4Caching,
+    cache: T4Caching,
+    hot_path: Path,
     hot: FileHandle,
     cold: FileHandle,
 }
@@ -39,7 +52,7 @@ impl WarmFixture {
         let store = Arc::new(InMemory::new());
         let hot_path = Path::from("hot");
         let cold_path = Path::from("cold");
-        let data: Bytes = (0..FILE_BYTES).map(|byte| (byte % 251) as u8).collect();
+        let data = Self::pattern_bytes(FILE_BYTES);
         block_on(store.put(&hot_path, data.clone().into())).unwrap();
         block_on(store.put(&cold_path, data.into())).unwrap();
         let hot_meta = block_on(store.head(&hot_path)).unwrap();
@@ -57,14 +70,19 @@ impl WarmFixture {
         let cold = cache.open_listed(cold_meta);
         Self {
             _dir: dir,
-            _cache: cache,
+            cache,
+            hot_path,
             hot,
             cold,
         }
     }
 
+    fn pattern_bytes(len: u64) -> Bytes {
+        (0..len).map(|byte| (byte % 251) as u8).collect()
+    }
+
     fn offset_for(len: u64) -> u64 {
-        if len == (1 << 20) {
+        if len == BLOCK_BYTES {
             0
         } else {
             UNALIGNED_OFFSET
@@ -99,6 +117,206 @@ impl WarmFixture {
             .try_read_memory(UNALIGNED_OFFSET..UNALIGNED_OFFSET + 4096);
         assert!(hit.is_none());
         divan::black_box(hit);
+    }
+
+    fn get_range_hot(&self, len: u64) {
+        let offset = Self::offset_for(len);
+        let bytes = block_on(self.cache.get_range(&self.hot_path, offset..offset + len)).unwrap();
+        Self::assert_aligned(&bytes, offset, len);
+        divan::black_box(bytes);
+    }
+}
+
+struct StaticRemoteStorage {
+    data: Bytes,
+    sealed: AtomicBool,
+    gets: AtomicUsize,
+    post_seal_gets: AtomicUsize,
+}
+
+impl StaticRemoteStorage {
+    fn new(data: Bytes) -> Self {
+        Self {
+            data,
+            sealed: AtomicBool::new(false),
+            gets: AtomicUsize::new(0),
+            post_seal_gets: AtomicUsize::new(0),
+        }
+    }
+
+    fn seal(&self) {
+        self.sealed.store(true, Ordering::Release);
+    }
+
+    fn get_count(&self) -> usize {
+        self.gets.load(Ordering::Acquire)
+    }
+
+    fn post_seal_gets(&self) -> usize {
+        self.post_seal_gets.load(Ordering::Acquire)
+    }
+}
+
+#[async_trait]
+impl RemoteStorage for StaticRemoteStorage {
+    async fn get(
+        &self,
+        _path: &str,
+        _version: Option<&str>,
+        range: Range<u64>,
+    ) -> RemoteResult<RemoteByteStream> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        if self.sealed.load(Ordering::Acquire) {
+            self.post_seal_gets.fetch_add(1, Ordering::Relaxed);
+            return Err("unexpected backing-store GET after warmup".into());
+        }
+        let slice = self.data.slice(range.start as usize..range.end as usize);
+        Ok(Box::pin(stream::iter([Ok(slice)])))
+    }
+}
+
+struct RemoteWarmFixture {
+    _dir: tempfile::TempDir,
+    _cache: RemoteCache,
+    storage: Arc<StaticRemoteStorage>,
+    versioned: RemoteFile,
+    immutable: RemoteFile,
+}
+
+impl RemoteWarmFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(StaticRemoteStorage::new(WarmFixture::pattern_bytes(
+            FILE_BYTES,
+        )));
+        let cache = RemoteCache::builder(Arc::clone(&storage) as Arc<dyn RemoteStorage>)
+            .with_memory_capacity(64 << 20)
+            .with_disk_file(dir.path().join("t4.cache"), 64 << 20)
+            .build()
+            .unwrap();
+        let versioned = cache.open("hot", Some("v1".into()), FILE_BYTES);
+        let immutable = cache.open("hot", None, FILE_BYTES);
+        block_on(versioned.read(0..FILE_BYTES, None)).unwrap();
+        block_on(immutable.read(0..FILE_BYTES, None)).unwrap();
+        assert!(
+            storage.get_count() >= 2,
+            "warmup must populate both versioned and immutable keys from backing storage"
+        );
+        // Seal backing storage so any unexpected cache miss after warmup fails immediately.
+        storage.seal();
+        Self {
+            _dir: dir,
+            _cache: cache,
+            storage,
+            versioned,
+            immutable,
+        }
+    }
+
+    fn try_read_versioned(&self, len: u64) {
+        Self::try_read_file(&self.versioned, len);
+    }
+
+    fn try_read_immutable(&self, len: u64) {
+        Self::try_read_file(&self.immutable, len);
+    }
+
+    fn read_versioned(&self, len: u64) {
+        Self::read_file(&self.versioned, len);
+    }
+
+    fn read_immutable(&self, len: u64) {
+        Self::read_file(&self.immutable, len);
+    }
+
+    fn try_read_file(file: &RemoteFile, len: u64) {
+        let offset = WarmFixture::offset_for(len);
+        let bytes = file.try_read_memory(offset..offset + len).unwrap();
+        WarmFixture::assert_aligned(&bytes, offset, len);
+        divan::black_box(bytes);
+    }
+
+    fn read_file(file: &RemoteFile, len: u64) {
+        let offset = WarmFixture::offset_for(len);
+        let bytes = block_on(file.read(offset..offset + len, None)).unwrap();
+        WarmFixture::assert_aligned(&bytes, offset, len);
+        divan::black_box(bytes);
+    }
+}
+
+impl Drop for RemoteWarmFixture {
+    fn drop(&mut self) {
+        assert_eq!(
+            self.storage.post_seal_gets(),
+            0,
+            "backing store must not be hit after warmup"
+        );
+    }
+}
+
+/// Exhausts the `CallerPins` budget on a 4-chunk (4 MiB) memory pool by holding zero-copy `Bytes`
+/// on 3 distinct chunks, forcing single-block reads of the 4th resident chunk onto the
+/// `ReadOutput` page-aligned copy fallback.
+struct PinsExhaustedFixture {
+    _pins: [Bytes; 3],
+    hot: FileHandle,
+    _cache: T4Caching,
+    _dir: tempfile::TempDir,
+}
+
+impl PinsExhaustedFixture {
+    const UNPINNED_BLOCK_START: u64 = 3 * BLOCK_BYTES;
+
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemory::new());
+        let hot_path = Path::from("hot");
+        let data = WarmFixture::pattern_bytes(FILE_BYTES);
+        block_on(store.put(&hot_path, data.into())).unwrap();
+        let hot_meta = block_on(store.head(&hot_path)).unwrap();
+
+        let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(FILE_BYTES)
+            .with_disk_file(dir.path().join("t4.cache"), 64 << 20)
+            .build()
+            .unwrap();
+        let hot = cache.open_listed(hot_meta);
+        block_on(hot.read(0..FILE_BYTES, None)).unwrap();
+        // Remove the file from the backing store so any eviction or miss fails immediately.
+        block_on(store.delete(&hot_path)).unwrap();
+
+        let pins = [
+            hot.try_read_memory(0..64).unwrap(),
+            hot.try_read_memory(BLOCK_BYTES..BLOCK_BYTES + 64).unwrap(),
+            hot.try_read_memory(2 * BLOCK_BYTES..2 * BLOCK_BYTES + 64)
+                .unwrap(),
+        ];
+
+        // Confirm the first 3 chunks are zero-copy pinned and the 4th falls back to copying.
+        let same_pin = hot.try_read_memory(0..64).unwrap();
+        assert_eq!(same_pin.as_ptr(), pins[0].as_ptr());
+        let probe_range = Self::UNPINNED_BLOCK_START..Self::UNPINNED_BLOCK_START + 64;
+        let copy_a = hot.try_read_memory(probe_range.clone()).unwrap();
+        let copy_b = hot.try_read_memory(probe_range).unwrap();
+        assert_ne!(
+            copy_a.as_ptr(),
+            copy_b.as_ptr(),
+            "4th chunk must take the ReadOutput copy fallback when CallerPins is exhausted"
+        );
+
+        Self {
+            _pins: pins,
+            hot,
+            _cache: cache,
+            _dir: dir,
+        }
+    }
+
+    fn read_unpinned_block(&self, len: u64) {
+        let offset = Self::UNPINNED_BLOCK_START + WarmFixture::offset_for(len);
+        let bytes = block_on(self.hot.read(offset..offset + len, None)).unwrap();
+        WarmFixture::assert_aligned(&bytes, offset, len);
+        divan::black_box(bytes);
     }
 }
 
@@ -175,4 +393,68 @@ fn cold_point_read_discard(bencher: Bencher, len: u64) {
     bencher
         .counter(BytesCount::new(len))
         .bench_local(|| fixture.read(len));
+}
+
+#[divan::bench(args = REMOTE_TRY_READ_SIZES)]
+fn remote_try_read_memory_hit(bencher: Bencher, len: u64) {
+    let fixture = RemoteWarmFixture::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .bench_local(|| fixture.try_read_versioned(len));
+}
+
+#[divan::bench(args = REMOTE_TRY_READ_SIZES)]
+fn remote_immutable_try_read_memory_hit(bencher: Bencher, len: u64) {
+    let fixture = RemoteWarmFixture::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .bench_local(|| fixture.try_read_immutable(len));
+}
+
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+fn remote_warm_ram_read(bencher: Bencher, len: u64) {
+    let fixture = RemoteWarmFixture::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .bench_local(|| fixture.read_versioned(len));
+}
+
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+fn remote_immutable_warm_ram_read(bencher: Bencher, len: u64) {
+    let fixture = RemoteWarmFixture::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .bench_local(|| fixture.read_immutable(len));
+}
+
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+fn object_store_get_range_warm(bencher: Bencher, len: u64) {
+    let fixture = WarmFixture::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .bench_local(|| fixture.get_range_hot(len));
+}
+
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
+    let fixture = PinsExhaustedFixture::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .bench_local(|| fixture.read_unpinned_block(len));
+}
+
+#[divan::bench(threads = [1, 16], args = SINGLE_BLOCK_READ_SIZES)]
+fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
+    let fixture = WarmFixture::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .bench(|| fixture.try_read_hot(len));
+}
+
+#[divan::bench(threads = [1, 16], args = SINGLE_BLOCK_READ_SIZES)]
+fn contended_warm_ram_read(bencher: Bencher, len: u64) {
+    let fixture = WarmFixture::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .bench(|| fixture.read_hot(len));
 }
