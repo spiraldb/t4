@@ -379,6 +379,35 @@ mod tests {
         });
     }
 
+    #[test]
+    fn memory_only_clock_drops_victims_and_disables_disk_spillover() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let policy = ClockPolicy::new(NonZeroU32::new(4).unwrap(), None);
+            assert!(!policy.spill_to_disk_when_memory_full());
+            assert!(policy.pick_disk_victims(4).is_empty());
+
+            admit(&policy, Tier::Memory, [0, 1, 2]);
+            hit(&policy, 0);
+
+            let first = policy.pick_memory_victims(2);
+            assert_eq!(first.len(), 2);
+            assert!(
+                first
+                    .iter()
+                    .all(|victim| victim.action() == VictimAction::Drop)
+            );
+            let mut first_chunks: Vec<_> = first.iter().map(|v| v.chunk().index()).collect();
+            first_chunks.sort_unstable();
+            assert_eq!(first_chunks, [1, 2]);
+
+            let second = policy.pick_memory_victims(2);
+            assert_eq!(second.len(), 1);
+            assert_eq!(second[0].chunk(), ChunkId::new(0));
+            assert_eq!(second[0].action(), VictimAction::Drop);
+            assert!(policy.pick_memory_victims(2).is_empty());
+        });
+    }
+
     #[cfg(feature = "shuttle")]
     #[test]
     fn concurrent_pickers_never_hold_one_chunk_at_once() {

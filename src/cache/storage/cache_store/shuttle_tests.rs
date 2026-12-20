@@ -1050,3 +1050,181 @@ fn concurrent_bypass_and_caching_reads_agree_with_file_bytes() {
         cache.check_at_rest().unwrap();
     });
 }
+
+#[test]
+fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
+    use crate::cache::policy::{BlockRead, MemoryVictim, Tier, VictimAction};
+    use crate::io::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct DisklessPolicy {
+        admit: crate::io::sync::Mutex<Admit>,
+        allow_victims: AtomicBool,
+        victims: crate::io::sync::Mutex<Vec<ChunkId>>,
+    }
+
+    impl PlacementPolicy for DisklessPolicy {
+        fn on_memory_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) {}
+
+        fn on_disk_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
+            unreachable!("no disk tier")
+        }
+
+        fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
+            *self.admit.lock().unwrap()
+        }
+
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, _block: BlockKey) {
+            assert_eq!(tier, Tier::Memory);
+            self.victims.lock().unwrap().push(chunk);
+        }
+
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            if !self.allow_victims.load(Ordering::Acquire) {
+                return Vec::new();
+            }
+            let mut victims = self.victims.lock().unwrap();
+            let taken = count.min(victims.len());
+            victims
+                .drain(..taken)
+                .map(|chunk| MemoryVictim::new(chunk, VictimAction::ToDisk))
+                .collect()
+        }
+
+        fn pick_disk_victims(&self, _count: usize) -> Vec<ChunkId> {
+            Vec::new()
+        }
+
+        fn spill_to_disk_when_memory_full(&self) -> bool {
+            true
+        }
+    }
+
+    explore(|| {
+        let policy = Arc::new(DisklessPolicy {
+            admit: crate::io::sync::Mutex::new(Admit::Memory),
+            allow_victims: AtomicBool::new(true),
+            victims: crate::io::sync::Mutex::new(Vec::new()),
+        });
+        let cache = Arc::new(
+            ObjectCache::new(
+                NonZeroU32::MIN,
+                None,
+                Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+            )
+            .unwrap(),
+        );
+        let a = resolve(&cache, b"a");
+        let b = resolve(&cache, b"b");
+        let c = resolve(&cache, b"c");
+
+        // 1. Fill memory with A, then evict A via VictimAction::ToDisk (drops cleanly with no disk).
+        let read_once = |cache: &ObjectCache, file: &CacheableFile<'static>| {
+            let mut read =
+                block_on(cache.read(file, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+            let fetches = read.fetches();
+            for fetch in &fetches {
+                let expected = &contents(file.path)[fetch.start as usize..fetch.end as usize];
+                block_on(cache.take_fetched(&mut read, fetch.clone(), expected)).unwrap();
+            }
+            assert_eq!(read.into_bytes().unwrap(), contents(file.path));
+            fetches.len()
+        };
+        assert_eq!(read_once(&cache, &a), 1);
+        assert_eq!(
+            cache
+                .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .unwrap(),
+            contents(b"a")
+        );
+        assert_eq!(read_once(&cache, &b), 1);
+        assert!(
+            cache
+                .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .is_none()
+        );
+        assert_eq!(
+            cache
+                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .unwrap(),
+            contents(b"b")
+        );
+
+        // 2. Admit::Bypass serves exact range without evicting B.
+        *policy.admit.lock().unwrap() = Admit::Bypass;
+        let mut bypass = block_on(cache.read(&c, 8..40, None, &FetchRuns::default())).unwrap();
+        let bypass_fetches = bypass.fetches();
+        assert_eq!(bypass_fetches.len(), 1);
+        assert_eq!(bypass_fetches[0], 8..40);
+        block_on(cache.take_fetched(&mut bypass, 8..40, &contents(b"c")[8..40])).unwrap();
+        assert_eq!(bypass.into_bytes().unwrap(), &contents(b"c")[8..40]);
+        assert!(
+            cache
+                .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .is_none()
+        );
+        assert_eq!(
+            cache
+                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .unwrap(),
+            contents(b"b")
+        );
+
+        // 3. Memory is full (holds B) and policy returns no victims while claiming spillover:
+        //    concurrent readers of C must share ONE GET via Landing::Passing.
+        *policy.admit.lock().unwrap() = Admit::Memory;
+        policy.allow_victims.store(false, Ordering::Release);
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = crate::io::sync::mpsc::channel();
+        let (release_tx, release_rx) = crate::io::sync::mpsc::channel();
+
+        let fetches_a = Arc::clone(&fetches);
+        let first = spawn(&cache, move |cache| {
+            let mut read =
+                block_on(cache.read(&c, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+            let planned = read.fetches();
+            assert_eq!(planned.len(), 1);
+            assert_eq!(planned[0], 0..FILE_SIZE);
+            fetches_a.fetch_add(1, Ordering::AcqRel);
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            block_on(cache.take_fetched(&mut read, 0..FILE_SIZE, &contents(b"c"))).unwrap();
+            assert_eq!(read.into_bytes().unwrap(), contents(b"c"));
+        });
+
+        started_rx.recv().unwrap();
+        let fetches_b = Arc::clone(&fetches);
+        let second = spawn(&cache, move |cache| {
+            let reads = FetchRuns::default();
+            let (mut read, work) = cache
+                .start_planned_read(&c, 0..FILE_SIZE, None, &reads)
+                .unwrap();
+            assert!(
+                read.fetches().is_empty(),
+                "second reader waits on the in-flight fetch"
+            );
+            release_tx.send(()).unwrap();
+            let retry = block_on(work.finish(&mut read)).unwrap();
+            assert!(
+                retry.is_empty(),
+                "waiter received passed bytes without retrying"
+            );
+            assert_eq!(fetches_b.load(Ordering::Acquire), 1);
+            assert_eq!(read.into_bytes().unwrap(), contents(b"c"));
+        });
+
+        join_all([first, second]);
+        assert_eq!(fetches.load(Ordering::Acquire), 1);
+        assert!(
+            cache
+                .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .is_none()
+        );
+        assert_eq!(
+            cache
+                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .unwrap(),
+            contents(b"b")
+        );
+        cache.check_at_rest().unwrap();
+    });
+}
