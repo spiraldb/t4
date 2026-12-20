@@ -84,6 +84,9 @@ struct Args {
     /// Do not drop the OS page cache before cold NVMe passes (no root required).
     #[arg(long)]
     keep_page_cache: bool,
+    /// Retain benchmark cache files after each scenario (used by paired CI runs to prevent LBA reuse).
+    #[arg(long)]
+    keep_files: bool,
     /// Disable `O_DIRECT` on cache files (default: direct I/O enabled).
     #[arg(long)]
     no_direct_io: bool,
@@ -99,6 +102,7 @@ struct WorkloadConfig {
     dirs: Vec<PathBuf>,
     direct_io: bool,
     keep_page_cache: bool,
+    keep_files: bool,
     spillover_ram_mib: u64,
     spillover_blocks: u64,
     spillover_file_blocks: u64,
@@ -136,6 +140,7 @@ impl WorkloadConfig {
                 dirs: args.dir.clone(),
                 direct_io: !args.no_direct_io,
                 keep_page_cache: args.keep_page_cache,
+                keep_files: args.keep_files,
                 spillover_ram_mib: 8,
                 spillover_blocks: 16,
                 spillover_file_blocks: 4,
@@ -169,6 +174,7 @@ impl WorkloadConfig {
                 dirs: args.dir.clone(),
                 direct_io: !args.no_direct_io,
                 keep_page_cache: args.keep_page_cache,
+                keep_files: args.keep_files,
                 spillover_ram_mib: 256,
                 spillover_blocks: 4_096,
                 spillover_file_blocks: 64,
@@ -212,6 +218,13 @@ impl WorkloadConfig {
             }
         }
         Ok(())
+    }
+
+    fn finish_files(&self, files: &[PathBuf]) -> Result<(), Error> {
+        if self.keep_files {
+            return Ok(());
+        }
+        Self::remove_files(files)
     }
 }
 
@@ -438,10 +451,10 @@ impl WarmRamFixture {
         })
     }
 
-    fn close(self) -> Result<(), Error> {
+    fn close(self, config: &WorkloadConfig) -> Result<(), Error> {
         drop(self.handle);
         drop(self.cache);
-        WorkloadConfig::remove_files(&self.cache_files)
+        config.finish_files(&self.cache_files)
     }
 }
 
@@ -679,17 +692,17 @@ impl<'a> WorkloadRunner<'a> {
 
         drop(handles);
         drop(cache);
-        WorkloadConfig::remove_files(&cache_files)?;
+        self.config.finish_files(&cache_files)?;
         Ok(results)
     }
 
     async fn run_cold_bypass(&self) -> Result<Vec<CaseResult>, Error> {
         let mut results = Vec::with_capacity(2);
-        for (bypass, name) in [
-            (true, "cold_point_4k_bypass"),
-            (false, "cold_point_4k_widen"),
+        for (bypass, name, cache_name) in [
+            (true, "cold_point_4k_bypass", "t4-bypass.cache"),
+            (false, "cold_point_4k_widen", "t4-widen.cache"),
         ] {
-            let cache_files = self.config.cache_files("t4-bypass.cache");
+            let cache_files = self.config.cache_files(cache_name);
             WorkloadConfig::remove_files(&cache_files)?;
 
             let path = Path::from("vectors/embeddings.vortex");
@@ -825,7 +838,7 @@ impl<'a> WorkloadRunner<'a> {
 
             drop(handle);
             drop(cache);
-            WorkloadConfig::remove_files(&cache_files)?;
+            self.config.finish_files(&cache_files)?;
         }
         Ok(results)
     }
@@ -972,7 +985,7 @@ impl<'a> WorkloadRunner<'a> {
 
         drop(handles);
         drop(cache);
-        WorkloadConfig::remove_files(&cache_files)?;
+        self.config.finish_files(&cache_files)?;
         Ok(vec![result])
     }
 
@@ -1060,7 +1073,7 @@ impl<'a> WorkloadRunner<'a> {
             });
         }
 
-        fixture.close()?;
+        fixture.close(self.config)?;
         Ok(results)
     }
 
@@ -1209,7 +1222,7 @@ impl<'a> WorkloadRunner<'a> {
             });
         }
 
-        fixture.close()?;
+        fixture.close(self.config)?;
         Ok(results)
     }
 
@@ -1338,7 +1351,7 @@ impl<'a> WorkloadRunner<'a> {
 
         drop(handle);
         drop(cache);
-        WorkloadConfig::remove_files(&cache_files)?;
+        self.config.finish_files(&cache_files)?;
 
         let samples = LatencySamples::from_unsorted(latencies);
         Ok(CaseResult {
@@ -1479,7 +1492,7 @@ impl<'a> WorkloadRunner<'a> {
 
         drop(handle);
         drop(cache);
-        WorkloadConfig::remove_files(&cache_files)?;
+        self.config.finish_files(&cache_files)?;
 
         let samples = LatencySamples::from_unsorted(latencies);
         Ok(CaseResult {
@@ -1603,5 +1616,33 @@ mod tests {
         })
         .join()
         .expect("pinned helper thread should not panic");
+    }
+
+    #[test]
+    fn finish_files_respects_keep_files_flag() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("t4-tail.cache");
+        std::fs::write(&cache, vec![1u8; 4096]).unwrap();
+
+        let keep_args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--smoke",
+            "--keep-files",
+        ]);
+        let keep_cfg = WorkloadConfig::from_args(&keep_args);
+        keep_cfg.finish_files(std::slice::from_ref(&cache)).unwrap();
+        assert_eq!(std::fs::metadata(&cache).unwrap().len(), 4096);
+
+        let drop_args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--smoke",
+        ]);
+        let drop_cfg = WorkloadConfig::from_args(&drop_args);
+        drop_cfg.finish_files(std::slice::from_ref(&cache)).unwrap();
+        assert!(!cache.exists());
     }
 }
