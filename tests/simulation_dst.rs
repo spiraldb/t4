@@ -223,17 +223,21 @@ impl PatternBuilder {
 struct ThreadInspector;
 
 impl ThreadInspector {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn assert_not_t4_thread(name: &str) {
+        assert!(
+            !matches!(name, "t4-io-worker" | "t4-disk-writer" | "t4-disk-waker"),
+            "found unexpected t4 background thread: {name}"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     fn assert_no_t4_background_threads() {
         let entries = std::fs::read_dir("/proc/self/task").expect("read /proc/self/task");
         for entry in entries.flatten() {
             let comm = entry.path().join("comm");
             if let Ok(name) = std::fs::read_to_string(comm) {
-                let name = name.trim();
-                assert!(
-                    name != "t4-io-worker" && name != "t4-disk-writer",
-                    "found unexpected t4 background thread: {name}"
-                );
+                Self::assert_not_t4_thread(name.trim());
             }
         }
     }
@@ -274,10 +278,7 @@ impl ThreadInspector {
             if unsafe { pthread_getname_np(pthread, buf.as_mut_ptr(), buf.len()) } == 0 {
                 // SAFETY: `pthread_getname_np` NUL-terminates `buf`.
                 let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
-                assert!(
-                    name != "t4-io-worker" && name != "t4-disk-writer",
-                    "found unexpected t4 background thread: {name}"
-                );
+                Self::assert_not_t4_thread(&name);
             }
         }
         // SAFETY: deallocates the Mach thread array returned by `task_threads`.

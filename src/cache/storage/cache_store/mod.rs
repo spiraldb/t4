@@ -79,61 +79,32 @@ impl ObjectCache {
         disk: impl Into<Option<CacheFiles>>,
         placement: Arc<dyn PlacementPolicy>,
     ) -> Result<Self> {
-        Self::new_with_clock(
-            memory_chunks,
-            disk,
-            placement,
-            crate::io::time::Clock::default(),
-        )
-    }
-
-    pub(in crate::cache) fn new_with_clock(
-        memory_chunks: NonZeroU32,
-        disk: impl Into<Option<CacheFiles>>,
-        placement: Arc<dyn PlacementPolicy>,
-        clock: crate::io::time::Clock,
-    ) -> Result<Self> {
-        Self::open_internal(
+        Self::open(
             memory_chunks,
             disk.into(),
             placement,
-            clock,
+            crate::io::time::Clock::default(),
             #[cfg(feature = "simulation")]
             None,
         )
     }
 
-    #[cfg(feature = "simulation")]
-    pub(in crate::cache) fn new_simulated(
-        memory_chunks: NonZeroU32,
-        disk: impl Into<Option<CacheFiles>>,
-        placement: Arc<dyn PlacementPolicy>,
-        clock: crate::io::time::Clock,
-        sim: crate::sim::Simulation,
-        open_epoch: u64,
-    ) -> Result<Self> {
-        if sim.core().process_epoch() != open_epoch {
-            return Err(crate::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "simulated process crashed or rebooted during cache open",
-            )));
-        }
-        Self::open_internal(
-            memory_chunks,
-            disk.into(),
-            placement,
-            clock,
-            Some((sim, open_epoch)),
-        )
-    }
-
-    fn open_internal(
+    pub(in crate::cache) fn open(
         memory_chunks: NonZeroU32,
         mut disk: Option<CacheFiles>,
         placement: Arc<dyn PlacementPolicy>,
         clock: crate::io::time::Clock,
         #[cfg(feature = "simulation")] sim: Option<(crate::sim::Simulation, u64)>,
     ) -> Result<Self> {
+        #[cfg(feature = "simulation")]
+        if let Some((sim, open_epoch)) = &sim
+            && sim.core().process_epoch() != *open_epoch
+        {
+            return Err(crate::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "simulated process crashed or rebooted during cache open",
+            )));
+        }
         let kept = disk.as_mut().and_then(CacheFiles::take_kept);
         let tiers = Arc::new(Tiers {
             paths: PathTable::new(),

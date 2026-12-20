@@ -358,3 +358,101 @@ impl FileIdentity {
         self.inode
     }
 }
+
+#[cfg(any(
+    feature = "simulation",
+    all(feature = "shuttle", any(test, t4_simulated))
+))]
+#[derive(Default)]
+pub(crate) struct SparsePages {
+    size: u64,
+    /// Only the pages written: a file is sized, never allocated.
+    pages: std::collections::BTreeMap<u64, Box<[u8]>>,
+}
+
+#[cfg(any(
+    feature = "simulation",
+    all(feature = "shuttle", any(test, t4_simulated))
+))]
+impl SparsePages {
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub(crate) fn read_all(&self) -> Vec<u8> {
+        let size = self.size as usize;
+        let mut bytes = Vec::with_capacity(size);
+        let read = self.read_at(&mut bytes.spare_capacity_mut()[..size], 0);
+        // SAFETY: `read_at` initialized `read` bytes at the start of `bytes`.
+        unsafe { bytes.set_len(read) };
+        bytes
+    }
+
+    /// As `pread`: short past the end; a page never written reads as zeros.
+    pub(crate) fn read_at(&self, buf: &mut [std::mem::MaybeUninit<u8>], offset: u64) -> usize {
+        let len = self.size.saturating_sub(offset).min(buf.len() as u64) as usize;
+        let mut done = 0;
+        while done < len {
+            let (page, within, n) = Self::span(offset + done as u64, len - done);
+            let into = &mut buf[done..done + n];
+            match self.pages.get(&page) {
+                Some(bytes) => {
+                    into.write_copy_of_slice(&bytes[within..within + n]);
+                }
+                None => into.fill(std::mem::MaybeUninit::new(0)),
+            }
+            done += n;
+        }
+        len
+    }
+
+    pub(crate) fn write_at(&mut self, bytes: &[u8], offset: u64) {
+        let mut done = 0;
+        while done < bytes.len() {
+            let (page, within, n) = Self::span(offset + done as u64, bytes.len() - done);
+            let stored = self
+                .pages
+                .entry(page)
+                .or_insert_with(|| vec![0; crate::PAGE_SIZE].into());
+            stored[within..within + n].copy_from_slice(&bytes[done..done + n]);
+            done += n;
+        }
+        self.size = self.size.max(offset + bytes.len() as u64);
+    }
+
+    /// Bytes cut off are gone: grown again, the file reads zeros there.
+    pub(crate) fn set_size(&mut self, size: u64) {
+        self.pages.split_off(&size.div_ceil(crate::PAGE_SIZE_U64));
+        if let Some(last) = self.pages.get_mut(&(size / crate::PAGE_SIZE_U64)) {
+            last[(size % crate::PAGE_SIZE_U64) as usize..].fill(0);
+        }
+        self.size = size;
+    }
+
+    pub(crate) fn allocated(&self) -> u64 {
+        self.pages.len() as u64 * crate::PAGE_SIZE_U64
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn new_allocation_bytes(&self, len: usize, offset: u64) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        let first_page = offset / crate::PAGE_SIZE_U64;
+        let last_page = (offset + len as u64 - 1) / crate::PAGE_SIZE_U64;
+        let new_pages = (first_page..=last_page)
+            .filter(|page| !self.pages.contains_key(page))
+            .count() as u64;
+        new_pages.saturating_mul(crate::PAGE_SIZE_U64)
+    }
+
+    /// The page `at` falls in, where in it, and how many of `left` bytes fit before its end.
+    fn span(at: u64, left: usize) -> (u64, usize, usize) {
+        let within = (at % crate::PAGE_SIZE_U64) as usize;
+        (
+            at / crate::PAGE_SIZE_U64,
+            within,
+            left.min(crate::PAGE_SIZE - within),
+        )
+    }
+}

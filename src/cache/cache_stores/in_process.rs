@@ -133,15 +133,14 @@ impl InProcessCacheStore {
         });
         let placement = tiers.placement(disk_chunks)?;
         let clock = tiers.clock.clone().unwrap_or_default();
-        #[cfg(feature = "simulation")]
-        let cache = match open_epoch {
-            Some((sim, epoch)) => {
-                ObjectCache::new_simulated(tiers.memory_chunks, disk, placement, clock, sim, epoch)?
-            }
-            None => ObjectCache::new_with_clock(tiers.memory_chunks, disk, placement, clock)?,
-        };
-        #[cfg(not(feature = "simulation"))]
-        let cache = ObjectCache::new_with_clock(tiers.memory_chunks, disk, placement, clock)?;
+        let cache = ObjectCache::open(
+            tiers.memory_chunks,
+            disk,
+            placement,
+            clock,
+            #[cfg(feature = "simulation")]
+            open_epoch,
+        )?;
         Ok(Self {
             cache: Arc::new(cache),
         })

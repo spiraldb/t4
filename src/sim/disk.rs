@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use super::SimCore;
 use super::faults::{FaultQueue, LogAppendFault};
+use crate::PAGE_SIZE_U64;
 use crate::io::error::{Error, Result};
-use crate::io::file_system::FileIdentity;
-use crate::{PAGE_SIZE, PAGE_SIZE_U64};
+use crate::io::file_system::{FileIdentity, SparsePages};
 
 /// A handle to the simulated machine's file system. Clones share the same disk.
 #[derive(Clone)]
@@ -166,17 +166,11 @@ impl SimDisk {
 
     pub(crate) fn file_size(&self, path: &Path) -> io::Result<u64> {
         let inode = self.named(path)?;
-        Ok(self.inode(inode).size)
+        Ok(self.inode(inode).data.size())
     }
 
     pub(crate) fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
-        let inode = self.inode(self.named(path)?);
-        let size = inode.size as usize;
-        let mut bytes = Vec::with_capacity(size);
-        let read = inode.read_at(&mut bytes.spare_capacity_mut()[..size], 0);
-        // SAFETY: `read_at` initialized `read` bytes at the start of `bytes`.
-        unsafe { bytes.set_len(read) };
-        Ok(bytes)
+        Ok(self.inode(self.named(path)?).data.read_all())
     }
 
     fn named(&self, path: &Path) -> io::Result<u64> {
@@ -196,8 +190,7 @@ impl SimDisk {
         self.inodes.insert(
             inode,
             SimInode {
-                size: 0,
-                pages: BTreeMap::new(),
+                data: SparsePages::default(),
                 locked_by: None,
                 opens: 0,
                 names: 1,
@@ -226,7 +219,7 @@ impl SimDisk {
             && gone.opens == 0
             && let Some(removed) = self.inodes.remove(&inode)
         {
-            self.credit_freed_bytes(removed.allocated());
+            self.credit_freed_bytes(removed.data.allocated());
         }
     }
 
@@ -253,7 +246,11 @@ impl SimDisk {
         match self.free_space_override {
             Some(free) => free,
             None => {
-                let allocated = self.inodes.values().map(SimInode::allocated).sum::<u64>();
+                let allocated = self
+                    .inodes
+                    .values()
+                    .map(|inode| inode.data.allocated())
+                    .sum::<u64>();
                 Self::CAPACITY.saturating_sub(allocated)
             }
         }
@@ -266,9 +263,9 @@ impl SimDisk {
     }
 
     fn set_inode_size(&mut self, inode_id: u64, size: u64) {
-        let before = self.inode(inode_id).allocated();
-        self.inode_mut(inode_id).set_size(size);
-        let after = self.inode(inode_id).allocated();
+        let before = self.inode(inode_id).data.allocated();
+        self.inode_mut(inode_id).data.set_size(size);
+        let after = self.inode(inode_id).data.allocated();
         self.credit_freed_bytes(before.saturating_sub(after));
     }
 
@@ -276,13 +273,14 @@ impl SimDisk {
         if let Some(free) = self.free_space_override {
             let needed = self
                 .inode(inode_id)
+                .data
                 .new_allocation_bytes(bytes.len(), offset);
             if needed > free {
                 return Err(FaultQueue::enospc());
             }
             self.free_space_override = Some(free - needed);
         }
-        self.inode_mut(inode_id).write_at(bytes, offset);
+        self.inode_mut(inode_id).data.write_at(bytes, offset);
         Ok(())
     }
 
@@ -293,77 +291,11 @@ impl SimDisk {
 }
 
 struct SimInode {
-    size: u64,
-    pages: BTreeMap<u64, Box<[u8]>>,
+    data: SparsePages,
     locked_by: Option<(u64, u64)>,
     opens: usize,
     names: usize,
     created: Duration,
-}
-
-impl SimInode {
-    fn read_at(&self, buf: &mut [MaybeUninit<u8>], offset: u64) -> usize {
-        let len = self.size.saturating_sub(offset).min(buf.len() as u64) as usize;
-        let mut done = 0;
-        while done < len {
-            let (page, within, n) = Self::span(offset + done as u64, len - done);
-            let into = &mut buf[done..done + n];
-            match self.pages.get(&page) {
-                Some(bytes) => {
-                    into.write_copy_of_slice(&bytes[within..within + n]);
-                }
-                None => into.fill(MaybeUninit::new(0)),
-            }
-            done += n;
-        }
-        len
-    }
-
-    fn new_allocation_bytes(&self, len: usize, offset: u64) -> u64 {
-        if len == 0 {
-            return 0;
-        }
-        let first_page = offset / PAGE_SIZE_U64;
-        let last_page = (offset + len as u64 - 1) / PAGE_SIZE_U64;
-        let mut new_pages = 0u64;
-        for page in first_page..=last_page {
-            if !self.pages.contains_key(&page) {
-                new_pages += 1;
-            }
-        }
-        new_pages.saturating_mul(PAGE_SIZE_U64)
-    }
-
-    fn write_at(&mut self, bytes: &[u8], offset: u64) {
-        let mut done = 0;
-        while done < bytes.len() {
-            let (page, within, n) = Self::span(offset + done as u64, bytes.len() - done);
-            let stored = self
-                .pages
-                .entry(page)
-                .or_insert_with(|| vec![0; PAGE_SIZE].into());
-            stored[within..within + n].copy_from_slice(&bytes[done..done + n]);
-            done += n;
-        }
-        self.size = self.size.max(offset + bytes.len() as u64);
-    }
-
-    fn set_size(&mut self, size: u64) {
-        self.pages.split_off(&size.div_ceil(PAGE_SIZE_U64));
-        if let Some(last) = self.pages.get_mut(&(size / PAGE_SIZE_U64)) {
-            last[(size % PAGE_SIZE_U64) as usize..].fill(0);
-        }
-        self.size = size;
-    }
-
-    fn allocated(&self) -> u64 {
-        self.pages.len() as u64 * PAGE_SIZE_U64
-    }
-
-    fn span(at: u64, left: usize) -> (u64, usize, usize) {
-        let within = (at % PAGE_SIZE_U64) as usize;
-        (at / PAGE_SIZE_U64, within, left.min(PAGE_SIZE - within))
-    }
 }
 
 pub(crate) struct SimOpenFile(Arc<SimOpenDescription>);
@@ -410,7 +342,7 @@ impl SimOpenFile {
     }
 
     pub(crate) fn size(&self) -> io::Result<u64> {
-        Ok(self.0.core.disk().inode(self.0.inode).size)
+        Ok(self.0.core.disk().inode(self.0.inode).data.size())
     }
 
     pub(crate) fn set_size(&self, size: u64) -> io::Result<()> {
@@ -460,7 +392,10 @@ impl SimOpenFile {
         let disk = self.0.core.disk();
         self.0.check_epoch(&disk)?;
         let cap = max_bytes.min(buf.len());
-        Ok(disk.inode(self.0.inode).read_at(&mut buf[..cap], offset))
+        Ok(disk
+            .inode(self.0.inode)
+            .data
+            .read_at(&mut buf[..cap], offset))
     }
 
     pub(crate) fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
@@ -489,7 +424,7 @@ impl SimOpenFile {
             }
             Some(LogAppendFault::Tear(keep_bytes)) => {
                 let keep = keep_bytes.min(bytes.len());
-                let end = disk.inode(self.0.inode).size;
+                let end = disk.inode(self.0.inode).data.size();
                 disk.write_inode_at(self.0.inode, &bytes[..keep], end)?;
                 Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -500,7 +435,7 @@ impl SimOpenFile {
                 ))
             }
             None => {
-                let end = disk.inode(self.0.inode).size;
+                let end = disk.inode(self.0.inode).data.size();
                 disk.write_inode_at(self.0.inode, bytes, end)
             }
         }

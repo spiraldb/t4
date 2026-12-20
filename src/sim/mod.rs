@@ -693,16 +693,7 @@ impl SimCore {
     }
 
     pub(crate) fn run_until_idle(&self) -> usize {
-        const MAX_STEPS: usize = 1_000_000;
-        let mut steps = 0;
-        while steps < MAX_STEPS && self.step() {
-            steps += 1;
-        }
-        assert!(
-            steps < MAX_STEPS,
-            "Simulation::run_until_idle exceeded {MAX_STEPS} steps (possible infinite loop)"
-        );
-        steps
+        self.run_bounded("run_until_idle", || self.step())
     }
 
     pub(crate) fn auto_step_if_enabled(&self) -> usize {
@@ -716,19 +707,23 @@ impl SimCore {
     /// Drains all live simulated `IoWorker`s without touching `DiskWriter` locks.
     /// Safe to invoke from inside `FileReadTask::poll` / `FileWriteTask::poll` in auto mode.
     pub(crate) fn drain_io_workers(&self) {
-        const MAX_IO_STEPS: usize = 1_000_000;
-        let mut steps = 0;
-        while steps < MAX_IO_STEPS {
+        self.run_bounded("drain_io_workers", || {
             self.intake_all_workers();
-            if !self.step_one_io() {
-                break;
-            }
+            self.step_one_io()
+        });
+    }
+
+    fn run_bounded(&self, caller: &str, mut step: impl FnMut() -> bool) -> usize {
+        const MAX_STEPS: usize = 1_000_000;
+        let mut steps = 0;
+        while steps < MAX_STEPS && step() {
             steps += 1;
         }
         assert!(
-            steps < MAX_IO_STEPS,
-            "Simulation::drain_io_workers exceeded {MAX_IO_STEPS} steps"
+            steps < MAX_STEPS,
+            "Simulation::{caller} exceeded {MAX_STEPS} steps (possible infinite loop)"
         );
+        steps
     }
 
     fn step_one_io(&self) -> bool {
