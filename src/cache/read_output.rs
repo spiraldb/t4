@@ -49,15 +49,7 @@ enum CopyError {
     OutOfBounds { copy_end: u64 },
 }
 
-#[cfg_attr(verus_only, verus_verify)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoanCopyError {
-    OverflowsU64,
-    OutOfBounds { copy_end: u64 },
-    BufferLenMismatch,
-}
-
-/// Verified page-rounded bounds and slice-offset arithmetic for [`ReadOutput`].
+/// Verified page-rounded bounds and slice-offset arithmetic for [`ReadOutput`] and [`OutputFill`].
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OutputLayout {
@@ -286,6 +278,45 @@ impl OutputLayout {
         (at, len)
     }
 
+    #[cfg_attr(verus_only, verus_spec(span =>
+        requires
+            window_start <= window_end,
+            window_end - window_start <= usize::MAX,
+        ensures
+            match span {
+                Ok((copy_end, offset)) => {
+                    &&& copy_end == at + bytes_len
+                    &&& window_start <= at
+                    &&& copy_end <= window_end
+                    &&& offset == at - window_start
+                    &&& offset + bytes_len <= window_end - window_start
+                }
+                Err(CopyError::OverflowsU64) => at + bytes_len > u64::MAX,
+                Err(CopyError::OutOfBounds { copy_end }) => {
+                    &&& copy_end == at + bytes_len
+                    &&& (at < window_start || copy_end > window_end)
+                }
+            },
+    ))]
+    fn checked_span_offset(
+        window_start: u64,
+        window_end: u64,
+        at: u64,
+        bytes_len: usize,
+    ) -> std::result::Result<(u64, usize), CopyError> {
+        let Ok(len_u64) = u64::try_from(bytes_len) else {
+            return Err(CopyError::OverflowsU64);
+        };
+        let Some(copy_end) = at.checked_add(len_u64) else {
+            return Err(CopyError::OverflowsU64);
+        };
+        if at < window_start || copy_end > window_end {
+            return Err(CopyError::OutOfBounds { copy_end });
+        }
+        let offset = (at - window_start) as usize;
+        Ok((copy_end, offset))
+    }
+
     #[cfg_attr(verus_only, verus_spec(copy =>
         ensures
             match copy {
@@ -312,17 +343,7 @@ impl OutputLayout {
         proof! {
             use_type_invariant(self);
         }
-        let Ok(len_u64) = u64::try_from(bytes_len) else {
-            return Err(CopyError::OverflowsU64);
-        };
-        let Some(copy_end) = at.checked_add(len_u64) else {
-            return Err(CopyError::OverflowsU64);
-        };
-        if at < self.start || copy_end > self.end {
-            return Err(CopyError::OutOfBounds { copy_end });
-        }
-        let dst_offset = (at - self.start) as usize;
-        Ok((copy_end, dst_offset))
+        Self::checked_span_offset(self.start, self.end, at, bytes_len)
     }
 
     #[cfg_attr(verus_only, verus_spec(loan =>
@@ -378,57 +399,6 @@ impl OutputLayout {
         }
         let offset = (pages_start - self.start) as usize;
         Ok((offset, len))
-    }
-
-    #[cfg_attr(verus_only, verus_spec(copy =>
-        ensures
-            match copy {
-                Ok((copy_end, buf_offset)) => {
-                    &&& copy_end == at + bytes_len
-                    &&& pages_start <= at
-                    &&& copy_end <= pages_end
-                    &&& pages_end - pages_start == buf_len
-                    &&& buf_offset == at - pages_start
-                    &&& buf_offset + bytes_len <= buf_len
-                }
-                Err(LoanCopyError::OverflowsU64) => at + bytes_len > u64::MAX,
-                Err(LoanCopyError::OutOfBounds { copy_end }) => {
-                    &&& copy_end == at + bytes_len
-                    &&& (at < pages_start || copy_end > pages_end)
-                }
-                Err(LoanCopyError::BufferLenMismatch) => {
-                    &&& at + bytes_len <= u64::MAX
-                    &&& pages_start <= at
-                    &&& at + bytes_len <= pages_end
-                    &&& pages_end - pages_start != buf_len
-                }
-            },
-    ))]
-    fn checked_loan_copy(
-        pages_start: u64,
-        pages_end: u64,
-        buf_len: usize,
-        at: u64,
-        bytes_len: usize,
-    ) -> std::result::Result<(u64, usize), LoanCopyError> {
-        let Ok(len_u64) = u64::try_from(bytes_len) else {
-            return Err(LoanCopyError::OverflowsU64);
-        };
-        let Some(copy_end) = at.checked_add(len_u64) else {
-            return Err(LoanCopyError::OverflowsU64);
-        };
-        if at < pages_start || copy_end > pages_end {
-            return Err(LoanCopyError::OutOfBounds { copy_end });
-        }
-        let span = pages_end - pages_start;
-        let Ok(buf_len_u64) = u64::try_from(buf_len) else {
-            return Err(LoanCopyError::BufferLenMismatch);
-        };
-        if span != buf_len_u64 {
-            return Err(LoanCopyError::BufferLenMismatch);
-        }
-        let buf_offset = (at - pages_start) as usize;
-        Ok((copy_end, buf_offset))
     }
 
     #[cfg_attr(verus_only, verus_spec(pages =>
@@ -758,28 +728,27 @@ impl OutputFill {
             .memory
             .as_ref()
             .expect("OutputFill::copy_in called after finish");
-        let (end, buf_offset) = match OutputLayout::checked_loan_copy(
+        // `checked_loan` validated `self.pages.start < self.pages.end` and
+        // `self.pages.end - self.pages.start <= alloc_len <= usize::MAX` when lent.
+        let (end, buf_offset) = match OutputLayout::checked_span_offset(
             self.pages.start,
             self.pages.end,
-            buf.len(),
             at,
             bytes.len(),
         ) {
             Ok(copy) => copy,
-            Err(LoanCopyError::OverflowsU64) => {
+            Err(CopyError::OverflowsU64) => {
                 panic!("OutputFill::copy_in range overflows u64");
             }
-            Err(LoanCopyError::OutOfBounds { copy_end }) => {
+            Err(CopyError::OutOfBounds { copy_end }) => {
                 panic!("{at}..{copy_end} lies within lent pages {:?}", self.pages);
             }
-            Err(LoanCopyError::BufferLenMismatch) => {
-                panic!(
-                    "lent buffer length ({}) must match OutputFill pages ({})",
-                    buf.len(),
-                    self.pages.end - self.pages.start,
-                );
-            }
         };
+        assert_eq!(
+            buf.len() as u64,
+            self.pages.end - self.pages.start,
+            "lent buffer length must match OutputFill pages"
+        );
         // SAFETY: `self.offset` was validated inside `memory` when this fill was lent.
         let expected_ptr = unsafe { memory.ptr.add(self.offset).as_ptr() };
         assert!(
