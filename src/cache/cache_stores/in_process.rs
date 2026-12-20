@@ -12,13 +12,17 @@ use super::{
     BoxedRoundEnd, CacheStore, CacheStoreFetch, FileVersionKey, ReadRound, RoundEnd, RoundFetches,
     ServedOutput, VersionIdSource,
 };
+use crate::cache::network::Sleep;
 use crate::cache::policy::{
     ClockPolicy, PlacementPolicy, ReadIntent, ReadPlan, ReadPolicy, TierSizes,
 };
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
+#[cfg(unix)]
+use crate::cache::storage::WaitDeadline;
 use crate::cache::storage::{
-    CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead, TierWork,
+    CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead,
+    TierWork, WaitTimer,
 };
 use crate::io::error::{Error, Result};
 use crate::io::file_system::FileSystem;
@@ -36,6 +40,8 @@ enum PlacementSource {
 
 pub(in crate::cache) struct TierSettings {
     clock: crate::io::time::Clock,
+    in_flight_wait_timeout: Option<Duration>,
+    sleep: Option<Sleep>,
     file_system: FileSystem,
     memory_chunks: NonZeroU32,
     disk_files: Vec<DiskFile>,
@@ -50,6 +56,14 @@ impl TierSettings {
         self.clock = clock;
     }
 
+    pub(in crate::cache) fn set_in_flight_wait_timeout(&mut self, timeout: Option<Duration>) {
+        self.in_flight_wait_timeout = timeout;
+    }
+
+    pub(in crate::cache) fn set_sleep(&mut self, sleep: Option<Sleep>) {
+        self.sleep = sleep;
+    }
+
     pub(in crate::cache) fn new(
         file_system: FileSystem,
         memory_chunks: NonZeroU32,
@@ -61,6 +75,8 @@ impl TierSettings {
     ) -> Self {
         Self {
             clock: Default::default(),
+            in_flight_wait_timeout: None,
+            sleep: None,
             file_system,
             memory_chunks,
             disk_files,
@@ -98,6 +114,7 @@ impl TierSettings {
 
 pub(in crate::cache) struct InProcessCacheStore {
     cache: Arc<ObjectCache>,
+    sleep: Option<Sleep>,
 }
 
 impl InProcessCacheStore {
@@ -118,10 +135,12 @@ impl InProcessCacheStore {
                 .expect("a disk file holds at least one chunk")
         });
         let placement = tiers.placement(disk_chunks)?;
-        let cache =
-            ObjectCache::new(tiers.memory_chunks, disk, placement)?.with_clock(tiers.clock.clone());
+        let cache = ObjectCache::new(tiers.memory_chunks, disk, placement)?
+            .with_clock(tiers.clock.clone())
+            .with_in_flight_wait_timeout(tiers.in_flight_wait_timeout);
         Ok(Self {
             cache: Arc::new(cache),
+            sleep: tiers.sleep.clone(),
         })
     }
 
@@ -157,7 +176,8 @@ impl CacheStore for InProcessCacheStore {
             let Ok(file) = self.cache.resolve(path, Some(e_tag), size) else {
                 return Ok(None);
             };
-            let round = InProcessRound::start(&self.cache, reads, file, range, intent);
+            let round =
+                InProcessRound::start(&self.cache, self.sleep.as_ref(), reads, file, range, intent);
             let round: Box<dyn ReadRound<'s> + 's> = Box::new(round);
             Ok(Some(round))
         })
@@ -171,6 +191,16 @@ impl CacheStore for InProcessCacheStore {
         range: Range<u64>,
     ) -> Option<Bytes> {
         self.cache.try_read_memory(path, e_tag, size, range)
+    }
+
+    fn admit_written<'s>(
+        &'s self,
+        path: &'s [u8],
+        e_tag: &'s str,
+        size: u64,
+        pieces: &'s [Bytes],
+    ) -> BoxFuture<'s, ()> {
+        Box::pin(self.cache.admit_written(path, e_tag, size, pieces))
     }
 
     #[cfg(feature = "object-store")]
@@ -195,6 +225,7 @@ impl CacheStore for InProcessCacheStore {
 /// The owner serves a client's read through it as well, with the client's plan.
 pub(in crate::cache::cache_stores) struct InProcessRound<'s> {
     cache: &'s ObjectCache,
+    sleep: Option<&'s Sleep>,
     reads: &'s dyn ReadPolicy,
     file: CacheableFile<'s>,
     range: Range<u64>,
@@ -206,6 +237,7 @@ pub(in crate::cache::cache_stores) struct InProcessRound<'s> {
 impl<'s> InProcessRound<'s> {
     pub(in crate::cache::cache_stores) fn start(
         cache: &'s ObjectCache,
+        sleep: Option<&'s Sleep>,
         reads: &'s dyn ReadPolicy,
         file: CacheableFile<'s>,
         range: Range<u64>,
@@ -214,6 +246,7 @@ impl<'s> InProcessRound<'s> {
         let (read, work) = cache.start_read(&file, range.clone(), intent, reads);
         Self {
             cache,
+            sleep,
             reads,
             file,
             range,
@@ -235,6 +268,7 @@ impl<'s> InProcessRound<'s> {
         let (read, work) = cache.start_read_into(&file, range.clone(), intent, reads, output)?;
         Ok(Self {
             cache,
+            sleep: None,
             reads,
             file,
             range,
@@ -287,11 +321,28 @@ pub(in crate::cache::cache_stores) struct FetchingRound<'s>(InProcessRound<'s>);
 
 impl<'s> FetchingRound<'s> {
     /// Done once the round's fetches and its reads from the tiers are.
-    pub(in crate::cache::cache_stores) async fn ended(
+    async fn ended(self) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
+        let timer = self.0.sleep.map(WaitTimer::sleep);
+        self.ended_with(timer).await
+    }
+
+    /// Done once the round's fetches and its reads from the tiers are, sharing the wait batch's
+    /// deadline with the calling session poll loop when configured.
+    #[cfg(unix)]
+    pub(in crate::cache::cache_stores) async fn ended_for_session(
         self,
+        deadline: Option<&WaitDeadline>,
+    ) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
+        self.ended_with(deadline.map(WaitTimer::session)).await
+    }
+
+    async fn ended_with(
+        self,
+        wait_timer: Option<WaitTimer<'_>>,
     ) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
         let InProcessRound {
             cache,
+            sleep,
             reads,
             file,
             range,
@@ -299,13 +350,14 @@ impl<'s> FetchingRound<'s> {
             mut read,
             work,
         } = self.0;
-        let left = work.finish(&mut read).await?;
+        let left = work.finish(&mut read, wait_timer).await?;
         if left.is_empty() {
             return Ok(RoundEnd::Served(read));
         }
         let work = cache.retry(&file, range.clone(), intent, left, reads);
         Ok(RoundEnd::Retry(InProcessRound {
             cache,
+            sleep,
             reads,
             file,
             range,
