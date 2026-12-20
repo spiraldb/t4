@@ -254,6 +254,19 @@ impl CacheStore for SharedCacheStore {
         owned.store.try_read_memory(path, e_tag, size, range)
     }
 
+    fn admit_written<'s>(
+        &'s self,
+        path: &'s [u8],
+        e_tag: &'s str,
+        size: u64,
+        pieces: &'s [Bytes],
+    ) -> BoxFuture<'s, ()> {
+        match self.owned.get() {
+            Some(owned) => owned.store.admit_written(path, e_tag, size, pieces),
+            None => Box::pin(std::future::ready(())),
+        }
+    }
+
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         match self.server() {

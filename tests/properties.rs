@@ -17,9 +17,9 @@ use futures_util::future::{join, join_all};
 use futures_util::stream;
 use pollster::block_on;
 use t4::policy::{
-    Admit, BlockKey, BlockRead, BlockSource, ChunkId, DiskHit, FetchRuns, Io, IoEvent, IoPhase,
-    LocatedRead, MemoryVictim, PlacementPolicy, PlannedGet, ReadIntent, ReadPlan, ReadPolicy, Tier,
-    TierSizes, VictimAction,
+    Admit, BlockKey, BlockRead, BlockSource, BlockWrite, ChunkId, DiskHit, FetchRuns, Io, IoEvent,
+    IoPhase, LocatedRead, MemoryVictim, PlacementPolicy, PlannedGet, ReadIntent, ReadPlan,
+    ReadPolicy, Tier, TierSizes, VictimAction,
 };
 use t4::{PAGE_SIZE_U64, RemoteByteStream, RemoteCache, RemoteFile, RemoteResult, RemoteStorage};
 use t4_models::{
@@ -101,6 +101,15 @@ impl PlacementPolicy for ScriptedPlacement {
     }
 
     fn on_remote_read(&self, _read: &BlockRead<'_>) -> Admit {
+        match self.script.next_byte() % 4 {
+            0 => Admit::Memory,
+            1 => Admit::Disk,
+            2 => Admit::Discard,
+            _ => Admit::Bypass,
+        }
+    }
+
+    fn on_write(&self, _write: &BlockWrite<'_>) -> Admit {
         match self.script.next_byte() % 4 {
             0 => Admit::Memory,
             1 => Admit::Disk,
@@ -1418,7 +1427,7 @@ mod t4_caching_properties {
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload};
-    use t4::{FileHandle, T4Caching};
+    use t4::{FileHandle, T4Caching, T4CachingBuilder};
     use t4_models::{
         FileName, Op, PolicyChoice, ReadOutcome, ReadRequest, ReadsChoice, ReferenceStore,
         Scenario, TierConfig,
@@ -1520,6 +1529,7 @@ mod t4_caching_properties {
         #[cfg(unix)]
         dir: Option<tempfile::TempDir>,
         config: TierConfig,
+        write_through_limit: u64,
         store: Arc<InMemory>,
         cache: Option<T4Caching>,
         model: ReferenceStore,
@@ -1527,12 +1537,22 @@ mod t4_caching_properties {
     }
 
     impl T4CachingHarness {
-        fn new(scenario: &Scenario) -> Self {
+        fn arbitrary_write_through_limit(u: &mut Unstructured<'_>) -> arbitrary::Result<u64> {
+            match u.int_in_range(0u8..=3)? {
+                0 => Ok(0),
+                1 => Ok(PAGE_SIZE),
+                2 => Ok(BLOCK_SIZE),
+                _ => Ok(T4CachingBuilder::DEFAULT_WRITE_THROUGH_LIMIT),
+            }
+        }
+
+        fn new(scenario: &Scenario, write_through_limit: u64) -> Self {
             let mut harness = Self {
                 #[cfg(unix)]
                 dir: (!scenario.config().is_memory_only())
                     .then(|| tempfile::tempdir().expect("tempdir")),
                 config: scenario.config().clone(),
+                write_through_limit,
                 store: Arc::new(InMemory::new()),
                 cache: None,
                 model: ReferenceStore::new(),
@@ -1558,6 +1578,9 @@ mod t4_caching_properties {
                 .with_memory_capacity(config.memory_blocks() * BLOCK_SIZE)
                 .with_queue_depth(config.queue_depth())
                 .with_direct_io(false);
+            if self.write_through_limit > 0 {
+                builder = builder.with_write_through_limit(self.write_through_limit);
+            }
 
             #[cfg(unix)]
             if let Some(dir) = &self.dir {
@@ -1860,7 +1883,8 @@ mod t4_caching_properties {
         let mut completed = 0usize;
         arbtest(|u| {
             let scenario = Scenario::arbitrary_bounded(u, 2, 12, true)?;
-            let mut harness = T4CachingHarness::new(&scenario);
+            let write_through_limit = T4CachingHarness::arbitrary_write_through_limit(u)?;
+            let mut harness = T4CachingHarness::new(&scenario, write_through_limit);
             block_on(harness.run(scenario.operations()));
             completed += 1;
             Ok(())
@@ -1884,22 +1908,24 @@ mod t4_caching_properties {
             0xCAFE_BAB3_0000_0200u64,
             0xCAFE_BAB4_0000_0200u64,
         ] {
-            arbtest(|u| {
-                let scenario = Scenario::arbitrary_bounded(u, 2, 12, true)?;
-                if scenario.config().is_memory_only() {
-                    saw_memory_only = true;
-                } else {
-                    saw_disk_requested = true;
-                }
-                let mut harness = T4CachingHarness::new(&scenario);
-                block_on(harness.run(scenario.operations()));
-                completed += 1;
-                Ok(())
-            })
-            .seed(seed)
-            .run();
+            for limit in [0, PAGE_SIZE, T4CachingBuilder::DEFAULT_WRITE_THROUGH_LIMIT] {
+                arbtest(|u| {
+                    let scenario = Scenario::arbitrary_bounded(u, 2, 12, true)?;
+                    if scenario.config().is_memory_only() {
+                        saw_memory_only = true;
+                    } else {
+                        saw_disk_requested = true;
+                    }
+                    let mut harness = T4CachingHarness::new(&scenario, limit);
+                    block_on(harness.run(scenario.operations()));
+                    completed += 1;
+                    Ok(())
+                })
+                .seed(seed)
+                .run();
+            }
         }
-        assert_eq!(completed, 4);
+        assert_eq!(completed, 12);
         assert!(
             saw_memory_only && saw_disk_requested,
             "deterministic T4Caching seeds must include both memory-only and disk-backed scenarios"
