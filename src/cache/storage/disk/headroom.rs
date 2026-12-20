@@ -131,4 +131,45 @@ mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
+
+    #[test]
+    fn retains_file_lock_after_worker_descriptor_closes_until_headroom_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let fs = FileSystem::default();
+        let expected_len = 2 * CacheFileOwner::PAGE;
+        let owner = CacheFileOwner::new([5; 16]);
+
+        let worker_file = fs.open_cache_file(&path, false).unwrap();
+        worker_file.try_lock().unwrap();
+        owner.claim(std::slice::from_ref(&worker_file)).unwrap();
+        worker_file.set_size(expected_len).unwrap();
+        owner
+            .stamp_guards(std::slice::from_ref(&worker_file), expected_len)
+            .unwrap();
+
+        let specs = [DiskFile::new(path.clone(), crate::cache::BLOCK_SIZE_U64)];
+        let headroom = DriveHeadroom::of(
+            &fs,
+            &specs,
+            std::slice::from_ref(&worker_file),
+            &[owner],
+            expected_len,
+        )
+        .unwrap();
+
+        // Simulate early worker exit closing the worker's own descriptor.
+        drop(worker_file);
+
+        let probe = fs.open_existing(&path, true).unwrap();
+        assert!(
+            matches!(probe.try_lock(), Err(crate::Error::Busy)),
+            "DriveHeadroom must retain the open-file-description flock while the cache lives"
+        );
+
+        drop(headroom);
+        probe
+            .try_lock()
+            .expect("flock releases once DriveHeadroom drops");
+    }
 }
