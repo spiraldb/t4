@@ -992,3 +992,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "teardown_tests.rs"]
+mod teardown_tests;
