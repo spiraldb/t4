@@ -402,3 +402,142 @@ fn failed_submit_snapshots_channel_before_retrying_waker_runs() {
         "expected queued snapshot to bound retry wakes, got {wakes}"
     );
 }
+
+#[test]
+fn panicking_waker_preserves_tracked_buffer_lifetimes_until_caller_drops() {
+    use std::task::Wake;
+
+    struct TestWaker {
+        woke: AtomicBool,
+        panic_on_wake: bool,
+    }
+
+    impl Wake for TestWaker {
+        fn wake(self: StdArc<Self>) {
+            self.woke.store(true, Ordering::Release);
+            if self.panic_on_wake {
+                panic!("foreign waker panicked");
+            }
+        }
+    }
+
+    struct CompletingReadDriver {
+        taken: VecDeque<(u64, u32)>,
+        completed: VecDeque<CompletionEvent>,
+    }
+
+    impl IoDriver for CompletingReadDriver {
+        fn available_submission_slots(&mut self) -> usize {
+            8
+        }
+
+        fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
+            let SubmissionEntry::Read {
+                buf_len, user_data, ..
+            } = entry
+            else {
+                panic!("the test only reads");
+            };
+            self.taken.push_back((user_data, buf_len));
+            Ok(())
+        }
+
+        fn submit(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn unsubmitted(&mut self) -> usize {
+            0
+        }
+
+        fn pop_completion(&mut self) -> Option<CompletionEvent> {
+            self.completed.pop_front()
+        }
+
+        fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {
+            if let Some((user_data, buf_len)) = self.taken.pop_front() {
+                self.completed.push_back(CompletionEvent {
+                    user_data,
+                    result: i32::try_from(buf_len).unwrap(),
+                });
+            }
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (tx, rx) = mpsc::channel();
+        let first_dropped = StdArc::new(AtomicBool::new(false));
+        let second_dropped = StdArc::new(AtomicBool::new(false));
+
+        let mut first = FileReadTask::new(
+            tx.clone(),
+            DropTracker::tracked_buf(StdArc::clone(&first_dropped)),
+            FilePosition::new(0, 0),
+        )
+        .unwrap();
+        let mut second = FileReadTask::new(
+            tx.clone(),
+            DropTracker::tracked_buf(StdArc::clone(&second_dropped)),
+            FilePosition::new(0, 4096),
+        )
+        .unwrap();
+        drop(tx);
+
+        let panic_waker = StdArc::new(TestWaker {
+            woke: AtomicBool::new(false),
+            panic_on_wake: true,
+        });
+        let ok_waker = StdArc::new(TestWaker {
+            woke: AtomicBool::new(false),
+            panic_on_wake: false,
+        });
+        assert!(
+            Pin::new(&mut first)
+                .poll(&mut Context::from_waker(&Waker::from(StdArc::clone(
+                    &panic_waker
+                ))))
+                .is_pending()
+        );
+        assert!(
+            Pin::new(&mut second)
+                .poll(&mut Context::from_waker(&Waker::from(StdArc::clone(
+                    &ok_waker
+                ))))
+                .is_pending()
+        );
+
+        let driver = CompletingReadDriver {
+            taken: VecDeque::new(),
+            completed: VecDeque::new(),
+        };
+        BackendLoop::new(8, rx, driver).run();
+
+        assert!(panic_waker.woke.load(Ordering::Acquire));
+        assert!(ok_waker.woke.load(Ordering::Acquire));
+        assert!(
+            !first_dropped.load(Ordering::Acquire),
+            "first buffer stays owned by its completion"
+        );
+        assert!(
+            !second_dropped.load(Ordering::Acquire),
+            "second buffer stays owned by its completion"
+        );
+
+        let Poll::Ready(Ok((buf1, n1))) =
+            Pin::new(&mut first).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("first read should complete cleanly");
+        };
+        let Poll::Ready(Ok((buf2, n2))) =
+            Pin::new(&mut second).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("second read should complete cleanly");
+        };
+        assert_eq!(n1, buf1.len());
+        assert_eq!(n2, buf2.len());
+        drop(buf1);
+        drop(buf2);
+        assert!(first_dropped.load(Ordering::Acquire));
+        assert!(second_dropped.load(Ordering::Acquire));
+    });
+}
