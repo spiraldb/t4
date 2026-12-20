@@ -1,7 +1,8 @@
 use std::num::NonZeroU32;
 
 use super::{
-    Admit, BlockRead, DiskHit, MemoryVictim, PlacementPolicy, ReadIntent, Tier, VictimAction,
+    Admit, BlockRead, BlockWrite, DiskHit, MemoryVictim, PlacementPolicy, ReadIntent, Tier,
+    VictimAction,
 };
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -68,6 +69,12 @@ impl PlacementPolicy for ClockPolicy {
         } else {
             Admit::Memory
         }
+    }
+
+    /// Admits writes into memory so recent writes stay hot, spilling to disk under pressure
+    /// when a disk tier is present (unaffected by [`Self::with_bypass_below`]).
+    fn on_write(&self, _write: &BlockWrite<'_>) -> Admit {
+        Admit::Memory
     }
 
     fn on_admit(&self, tier: Tier, chunk: ChunkId, _block: BlockKey) {
@@ -376,6 +383,10 @@ mod tests {
 
             let at_threshold = BlockRead::new(block(), 1024 * 1024, 0..threshold, b"a", None, true);
             assert_eq!(tuned.on_remote_read(&at_threshold), Admit::Memory);
+
+            let write = BlockWrite::new(block(), 512, b"a");
+            assert_eq!(default_policy.on_write(&write), Admit::Memory);
+            assert_eq!(tuned.on_write(&write), Admit::Memory);
         });
     }
 

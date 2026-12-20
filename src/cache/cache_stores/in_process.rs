@@ -217,6 +217,16 @@ impl CacheStore for InProcessCacheStore {
         self.cache.try_read_memory(path, e_tag, size, range)
     }
 
+    fn admit_written<'s>(
+        &'s self,
+        path: &'s [u8],
+        e_tag: &'s str,
+        size: u64,
+        pieces: &'s [Bytes],
+    ) -> BoxFuture<'s, ()> {
+        Box::pin(self.cache.admit_written(path, e_tag, size, pieces))
+    }
+
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         Box::pin(std::future::ready(self.cache.known_size(path)))
