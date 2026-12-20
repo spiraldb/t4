@@ -570,4 +570,73 @@ mod tests {
         assert_eq!(located.source(10), Some(BlockSource::Remote));
         assert_eq!(located.source(9), None);
     }
+
+    #[test]
+    fn accepts_matches_bitmap_oracle_directly() {
+        use t4_models::{ModelBlockSource, ReadPlanOracle};
+
+        arbtest::arbtest(|u| {
+            let total_blocks = u.int_in_range(0u32..=12)?;
+            let file_size = if total_blocks == 0 {
+                0
+            } else {
+                u64::from(total_blocks - 1) * MIB + u.int_in_range(1..=MIB)?
+            };
+            let first = if total_blocks == 0 {
+                0
+            } else {
+                u.int_in_range(0..=total_blocks - 1)?
+            };
+            let len = if total_blocks == 0 {
+                0
+            } else {
+                u.int_in_range(0..=total_blocks - first)? as usize
+            };
+            let mut model_sources = Vec::with_capacity(len);
+            let mut sources = Vec::with_capacity(len);
+            for _ in 0..len {
+                let (ms, bs) = match u.choose_index(4)? {
+                    0 => (ModelBlockSource::Memory, BlockSource::Memory),
+                    1 => (ModelBlockSource::Disk, BlockSource::Disk),
+                    2 => (ModelBlockSource::Remote, BlockSource::Remote),
+                    _ => {
+                        let requests = u.int_in_range(1u32..=4)?;
+                        (
+                            ModelBlockSource::InFlight { requests },
+                            BlockSource::InFlight { requests },
+                        )
+                    }
+                };
+                model_sources.push(ms);
+                sources.push(bs);
+            }
+            let oracle = ReadPlanOracle::new(file_size, first, model_sources);
+            let candidate = oracle.arbitrary_candidate_plan(u)?;
+            let expected = oracle.accepts_bitmap(&candidate);
+
+            let range_start = (u64::from(first) * MIB).min(file_size);
+            let range_end = (u64::from(first + len as u32) * MIB).min(file_size);
+            let located = LocatedRead::new(
+                b"f",
+                file_size,
+                range_start..range_end,
+                None,
+                first,
+                &sources,
+            );
+            let plan = ReadPlan::new(
+                candidate
+                    .iter()
+                    .map(|get| PlannedGet::new(get.blocks(), get.race()))
+                    .collect(),
+            );
+            assert_eq!(
+                located.accepts(&plan),
+                expected,
+                "oracle={oracle:?} candidate={candidate:?}"
+            );
+            Ok(())
+        })
+        .budget_ms(100);
+    }
 }

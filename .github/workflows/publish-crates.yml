@@ -1,14 +1,20 @@
 name: Publish crates.io
 
-on:
-  pull_request:
-    types:
-      - closed
-    branches:
-      - main
+# Publishes `t4` to crates.io whenever a GitHub Release is published.
+# Stamps the release tag's version into Cargo.toml at publish time without committing back to `main`.
 
-permissions:
-  contents: read
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published GitHub Release tag to publish (e.g. v0.4.0)"
+        required: true
+        type: string
+
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,22 +22,205 @@ env:
 
 jobs:
   publish:
-    if: github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'release')
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: publish-crates
+      queue: max
     environment: crates-io
+    permissions:
+      contents: read
     steps:
-      - name: Checkout merged commit
+      - name: Validate release
+        id: release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CURRENT_REF: ${{ github.ref }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          event_name = os.environ["EVENT_NAME"]
+          current_ref = os.environ["CURRENT_REF"]
+          if event_name == "workflow_dispatch" and current_ref != "refs/heads/main":
+              raise SystemExit(
+                  f"publish-crates.yml workflow_dispatch must run from refs/heads/main (got: {current_ref!r})"
+              )
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          semver_re = re.compile(
+              r"^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+              r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+              r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?)$"
+          )
+          match = semver_re.fullmatch(tag)
+          if not match:
+              raise SystemExit(f"release tag must be SemVer (e.g. v0.4.0), got: {tag!r}")
+          version = match.group(1)
+          has_prerelease_suffix = "-" in version
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          headers = {
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def api_get_json(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  if resp.status != 200:
+                      raise SystemExit(f"unexpected HTTP {resp.status} from {url}")
+                  return json.loads(resp.read().decode("utf-8"))
+
+          encoded_tag = urllib.parse.quote(tag, safe="")
+
+          # 1. Require a published (non-draft) GitHub Release whose prerelease flag matches SemVer.
+          release = api_get_json(f"https://api.github.com/repos/{repo}/releases/tags/{encoded_tag}")
+          if release.get("tag_name") != tag or release.get("draft") is not False:
+              raise SystemExit(f"expected a published GitHub Release for tag {tag!r}")
+          is_prerelease = release.get("prerelease")
+          if not isinstance(is_prerelease, bool):
+              raise SystemExit(f"unexpected prerelease field for tag {tag!r}: {is_prerelease!r}")
+          if is_prerelease != has_prerelease_suffix:
+              raise SystemExit(
+                  f"GitHub Release prerelease={is_prerelease} disagrees with SemVer tag {tag!r}"
+              )
+
+          # 2. Dereference the git tag (lightweight or annotated) to its target commit SHA.
+          ref = api_get_json(f"https://api.github.com/repos/{repo}/git/ref/tags/{encoded_tag}")
+          if ref.get("ref") != f"refs/tags/{tag}":
+              raise SystemExit(f"unexpected git ref for tag {tag!r}: {ref.get('ref')!r}")
+          obj = ref.get("object", {})
+          for _ in range(10):
+              if obj.get("type") == "commit":
+                  break
+              if obj.get("type") != "tag":
+                  raise SystemExit(f"unexpected git object type for tag {tag!r}: {obj.get('type')!r}")
+              tag_obj_sha = obj.get("sha", "")
+              if not re.fullmatch(r"[0-9a-f]{40}", tag_obj_sha):
+                  raise SystemExit(f"unexpected tag object sha: {tag_obj_sha!r}")
+              tag_obj = api_get_json(f"https://api.github.com/repos/{repo}/git/tags/{tag_obj_sha}")
+              obj = tag_obj.get("object", {})
+          else:
+              raise SystemExit(f"tag {tag!r} exceeded annotated tag dereference limit")
+
+          target_sha = obj.get("sha", "")
+          if not re.fullmatch(r"[0-9a-f]{40}", target_sha):
+              raise SystemExit(f"unexpected commit sha for tag {tag!r}: {target_sha!r}")
+
+          # 3. Require the tagged commit to be reachable from `main`.
+          compare = api_get_json(f"https://api.github.com/repos/{repo}/compare/{target_sha}...main")
+          status = compare.get("status")
+          if status not in ("identical", "ahead"):
+              raise SystemExit(
+                  f"tagged commit {target_sha} for {tag!r} is not on main (compare status: {status!r})"
+              )
+
+          # 4. Refuse to republish a version already present on crates.io.
+          try:
+              with urllib.request.urlopen("https://index.crates.io/2/t4", timeout=30) as resp:
+                  if resp.status != 200:
+                      raise SystemExit(f"unexpected HTTP {resp.status} from crates.io index")
+                  entries = [
+                      json.loads(line)
+                      for line in resp.read().decode("utf-8").splitlines()
+                      if line.strip()
+                  ]
+          except urllib.error.HTTPError as err:
+              if err.code == 404:
+                  entries = []
+              else:
+                  raise
+          if any(entry.get("vers") == version for entry in entries):
+              raise SystemExit(f"t4 {version} is already published on crates.io")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"sha={target_sha}\n")
+          print(f"Validated release {tag} -> t4 {version} at {target_sha}")
+          PY
+
+      - name: Checkout release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ steps.release.outputs.sha }}
 
       - name: Install Nix
         uses: ./.github/actions/nix
 
       - name: Verify proofs
-        run: nix develop -c cargo verus focus --features verus
+        run: nix build --no-link -L .#proofs
 
-      - name: Publish crates
+      - name: Stamp crate version
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          cargo_toml = Path("Cargo.toml")
+          cargo_lock = Path("Cargo.lock")
+
+          text = cargo_toml.read_text(encoding="utf-8")
+          old_version = tomllib.loads(text)["package"]["version"]
+          before_lock = tomllib.loads(cargo_lock.read_text(encoding="utf-8"))
+
+          if old_version != version:
+              pattern = re.compile(
+                  r'(^\[package\](?:\r?\n(?!\[).*)*?\r?\nversion\s*=\s*")'
+                  + re.escape(old_version)
+                  + r'(")',
+                  re.MULTILINE,
+              )
+              updated, count = pattern.subn(rf"\g<1>{version}\g<2>", text, count=1)
+              if count != 1 or tomllib.loads(updated)["package"]["version"] != version:
+                  raise SystemExit("failed to update [package].version in Cargo.toml")
+              cargo_toml.write_text(updated, encoding="utf-8")
+              subprocess.run(["cargo", "update", "--workspace"], check=True)
+              expected_status = [" M Cargo.lock", " M Cargo.toml"]
+          else:
+              expected_status = []
+
+          status = sorted(
+              line
+              for line in subprocess.check_output(
+                  ["git", "status", "--porcelain"], text=True
+              ).splitlines()
+              if line
+          )
+          if status != expected_status:
+              raise SystemExit(f"expected git status {expected_status}, got {status}")
+
+          after_lock = tomllib.loads(cargo_lock.read_text(encoding="utf-8"))
+          workspace_t4 = [
+              pkg
+              for pkg in before_lock.get("package", [])
+              if pkg.get("name") == "t4" and "source" not in pkg
+          ]
+          if len(workspace_t4) != 1:
+              raise SystemExit(f"expected exactly one workspace t4 package in Cargo.lock, found {len(workspace_t4)}")
+          workspace_t4[0]["version"] = version
+          if after_lock != before_lock:
+              raise SystemExit("Cargo.lock changed beyond updating workspace t4 version")
+          print(f"Stamped Cargo.toml and Cargo.lock to t4 {version}")
+          PY
+
+      - name: Publish crate
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --locked --no-verify -p t4
+        run: cargo publish --locked --allow-dirty -p t4
