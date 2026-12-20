@@ -227,6 +227,34 @@ impl T4Caching {
             extensions: Extensions::new(),
         }
     }
+
+    async fn forward_if_match_get(
+        &self,
+        location: &Path,
+        expected_e_tag: &str,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let since = self.inner.backend.known.write_epoch();
+        let result = self
+            .inner
+            .backend
+            .inner
+            .get_opts(location, options)
+            .await
+            .inspect_err(|error| {
+                self.inner
+                    .backend
+                    .known
+                    .forget_on_error(location, Some(expected_e_tag), error);
+            })?;
+        if result.meta.e_tag.as_deref() == Some(expected_e_tag) {
+            self.inner
+                .backend
+                .known
+                .remember(location, Arc::new(result.meta.clone()), since);
+        }
+        Ok(result)
+    }
 }
 
 #[async_trait]
@@ -272,14 +300,16 @@ impl ObjectStore for T4Caching {
             return self.inner.backend.inner.get_opts(location, options).await;
         }
         if !options.head
-            && let Some(expected) = options.if_match.as_deref()
+            && let Some(expected) = options.if_match.clone()
         {
-            let (meta, is_listed) = match self.inner.backend.known.get_if_match(location, expected)
+            let (meta, is_listed) = match self.inner.backend.known.get_if_match(location, &expected)
             {
                 Some(KnownEntry::Verified(meta)) => (meta, false),
                 Some(KnownEntry::Listed(meta)) if meta.size > 0 => (meta, true),
                 Some(KnownEntry::Listed(_)) | None => {
-                    return self.inner.backend.inner.get_opts(location, options).await;
+                    return self
+                        .forward_if_match_get(location, &expected, options)
+                        .await;
                 }
             };
             let range = match &options.range {
@@ -292,7 +322,9 @@ impl ObjectStore for T4Caching {
                     return Ok(Self::answer(&meta, range, bytes));
                 }
             }
-            return self.inner.backend.inner.get_opts(location, options).await;
+            return self
+                .forward_if_match_get(location, &expected, options)
+                .await;
         }
         let file = self.open(location).await?;
         let meta = file.meta();
@@ -465,6 +497,14 @@ enum KnownEntry {
     Listed(Arc<ObjectMeta>),
 }
 
+impl KnownEntry {
+    fn e_tag(&self) -> Option<&str> {
+        match self {
+            Self::Verified(meta) | Self::Listed(meta) => meta.e_tag.as_deref(),
+        }
+    }
+}
+
 /// One epoch for every path, plus bounded tracking of paths written through this [`T4Caching`]
 /// instance.
 ///
@@ -601,12 +641,35 @@ impl KnownFiles {
         drop(removed);
     }
 
-    fn forget_stale(&self, location: &Path) {
+    fn forget_stale(&self, location: &Path, expected_e_tag: Option<&str>) {
+        let key = Self::key(location);
         let mut writes = self.lock_writes();
+        if let Some(expected) = expected_e_tag {
+            let other_version = self
+                .metas
+                .read(key, |entry| entry.e_tag() != Some(expected))
+                .unwrap_or(false);
+            if other_version {
+                return;
+            }
+        }
         writes.epoch = writes.epoch.wrapping_add(1);
-        let removed = self.metas.remove(Self::key(location));
+        let removed = self.metas.remove(key);
         drop(writes);
         drop(removed);
+    }
+
+    fn forget_on_error(
+        &self,
+        location: &Path,
+        expected_e_tag: Option<&str>,
+        error: &object_store::Error,
+    ) {
+        match error {
+            object_store::Error::NotFound { .. } => self.forget_stale(location, None),
+            object_store::Error::Precondition { .. } => self.forget_stale(location, expected_e_tag),
+            _ => {}
+        }
     }
 
     fn remembering(
@@ -687,13 +750,11 @@ impl RangeReader for ObjectRead<'_> {
             && answer.meta.e_tag == self.meta.e_tag
             && answer.meta.size == self.meta.size
         {
-            let mut promoted = answer.meta.clone();
-            promoted.location = self.meta.location.clone();
-            self.cache
-                .inner
-                .backend
-                .known
-                .remember(&self.meta.location, Arc::new(promoted), since);
+            self.cache.inner.backend.known.remember(
+                &self.meta.location,
+                Arc::new(answer.meta.clone()),
+                since,
+            );
         }
         Ok(answer.into_stream())
     }
@@ -713,16 +774,11 @@ impl RangeReader for ObjectRead<'_> {
     }
 
     fn failed(&self, error: &object_store::Error) {
-        if matches!(
+        self.cache.inner.backend.known.forget_on_error(
+            &self.meta.location,
+            self.meta.e_tag.as_deref(),
             error,
-            object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. }
-        ) {
-            self.cache
-                .inner
-                .backend
-                .known
-                .forget_stale(&self.meta.location);
-        }
+        );
     }
 }
 
