@@ -75,6 +75,8 @@ jobs:
         run: cargo clippy --locked -p t4 --no-default-features --tests -- -D warnings
       - name: Run Clippy (shuttle)
         run: cargo clippy --locked -p t4 --features shuttle --tests -- -D warnings
+      - name: Run model tests
+        run: cargo test --locked -p t4-models
       - name: Run tests (default features)
         run: cargo test --locked -p t4
       - name: Run tests (no default features)
@@ -117,7 +119,7 @@ jobs:
         run: |
           # A push to main always checks.
           if [ "$GITHUB_EVENT_NAME" = push ] || ! git diff --quiet HEAD^ HEAD -- \
-            Cargo.lock '*Cargo.toml' src bench fuzz 'flake.*' .github; then
+            Cargo.lock '*Cargo.toml' src models bench fuzz 'flake.*' .github; then
             echo changed=true >> "$GITHUB_OUTPUT"
           fi
 

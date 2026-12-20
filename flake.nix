@@ -244,7 +244,10 @@
                 checkArgs
                 // {
                   inherit cargoArtifacts;
-                  postBuild = "cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features";
+                  postBuild = ''
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features
+                    cargoWithProfile test --locked --offline --package t4-models
+                  '';
                 }
               );
               proofs = craneLib.mkCargoDerivation (

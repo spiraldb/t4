@@ -17,6 +17,7 @@ object_store = { version = "0.14.2", default-features = false }
 pollster = "1.0"
 # `shuttle` only builds shuttle in: the library runs on it under `--cfg t4_simulated` alone.
 t4 = { path = "..", features = ["__fuzz", "shuttle"] }
+t4-models = { path = "../models" }
 tempfile = "3"
 
 [[bin]]
