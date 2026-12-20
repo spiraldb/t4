@@ -59,6 +59,9 @@ pollster = "1.0"
 t4-models = { path = "models" }
 tempfile = "3"
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 [package.metadata.verus]
 verify = true
 
@@ -66,7 +69,7 @@ verify = true
 # Verus sets `verus_only` while it verifies; ghost-only imports sit behind it.
 # `t4_simulated` builds the shuttle tests' simulated world outside the test binary, for the
 # `shared_owner` and `shared_mode` fuzz targets (`fuzz/README.md`).
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(t4_simulated)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(t4_simulated)', 'cfg(loom)'] }
 
 [lints.clippy]
 # A module with submodules is a `mod.rs` in its own directory, never a

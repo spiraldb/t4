@@ -24,8 +24,8 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -38,7 +38,7 @@ use t4::policy::{Admit, ClockPolicy, FetchRuns, FixedPlacementPolicy, RaceStragg
 use t4::{FileHandle, PAGE_SIZE_U64, T4Caching};
 use t4_bench::Error;
 use t4_bench::host_counters::{HostCounters, HostProbe};
-use t4_bench::request_cost::{CountedStore, RequestCounter};
+use t4_bench::request_cost::{CountedStore, RequestCounter, RequestCounts};
 use t4_bench::simulated_store::{NetworkModel, SimulatedStore};
 use t4_bench::synthetic_objects::SyntheticObjects;
 use tokio::sync::Barrier;
@@ -109,8 +109,9 @@ struct WorkloadConfig {
     spillover_in_flight: usize,
     bypass_warmup_reads: u64,
     bypass_reads: u64,
+    bypass_workers: usize,
     widen_reads: u64,
-    bypass_in_flight: usize,
+    widen_in_flight: usize,
     helper_memory_mib: u64,
     helper_disk_mib: u64,
     tail_warmup_files: u64,
@@ -150,8 +151,9 @@ impl WorkloadConfig {
                 spillover_in_flight: 8,
                 bypass_warmup_reads: 8,
                 bypass_reads: 32,
+                bypass_workers: 4,
                 widen_reads: 32,
-                bypass_in_flight: 8,
+                widen_in_flight: 8,
                 helper_memory_mib: 8,
                 helper_disk_mib: 16,
                 tail_warmup_files: 4,
@@ -187,8 +189,9 @@ impl WorkloadConfig {
                 spillover_in_flight: 64,
                 bypass_warmup_reads: 1_024,
                 bypass_reads: 65_536,
+                bypass_workers: 16,
                 widen_reads: 4_096,
-                bypass_in_flight: 64,
+                widen_in_flight: 64,
                 helper_memory_mib: 64,
                 helper_disk_mib: 128,
                 tail_warmup_files: 256,
@@ -412,6 +415,279 @@ impl CaseResult {
             self.fetched_bytes as f64 / (1 << 20) as f64,
             self.asked_bytes as f64 / (1 << 20) as f64,
         )
+    }
+}
+
+struct WorkerGateState {
+    ready: usize,
+    done: usize,
+    go: bool,
+    shutdown: bool,
+}
+
+/// Coordinates pinned worker threads across setup/warmup (`ready`), simultaneous measurement start
+/// (`go`), pre-shutdown measurement completion (`done`), and post-sampling teardown (`shutdown`)
+/// without deadlocking if any worker fails to spawn, returns an error, or panics.
+struct WorkerGate {
+    expected: usize,
+    aborted: AtomicBool,
+    state: Mutex<WorkerGateState>,
+    changed: Condvar,
+}
+
+impl WorkerGate {
+    fn new(expected: usize) -> Self {
+        Self {
+            expected,
+            aborted: AtomicBool::new(false),
+            state: Mutex::new(WorkerGateState {
+                ready: 0,
+                done: 0,
+                go: false,
+                shutdown: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, WorkerGateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ready_guard(&self) -> ReadyGuard<'_> {
+        ReadyGuard {
+            gate: self,
+            signaled: false,
+        }
+    }
+
+    fn done_guard(&self) -> DoneGuard<'_> {
+        DoneGuard {
+            gate: self,
+            signaled: false,
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    fn mark_aborted(&self) {
+        self.aborted.store(true, Ordering::Release);
+    }
+
+    fn mark_ready(&self) {
+        let mut state = self.lock_state();
+        state.ready += 1;
+        self.changed.notify_all();
+    }
+
+    fn mark_done(&self) {
+        let mut state = self.lock_state();
+        state.done += 1;
+        self.changed.notify_all();
+    }
+
+    fn wait_all_ready(&self) {
+        let mut state = self.lock_state();
+        while state.ready < self.expected {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release_go(&self) {
+        let mut state = self.lock_state();
+        state.go = true;
+        self.changed.notify_all();
+    }
+
+    fn abort_and_release(&self) {
+        self.mark_aborted();
+        let mut state = self.lock_state();
+        state.go = true;
+        state.shutdown = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_for_go(&self) {
+        let mut state = self.lock_state();
+        while !state.go {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn wait_all_done(&self) {
+        let mut state = self.lock_state();
+        while state.done < self.expected {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release_shutdown(&self) {
+        let mut state = self.lock_state();
+        state.shutdown = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_for_shutdown(&self) {
+        let mut state = self.lock_state();
+        while !state.shutdown {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+struct ReadyGuard<'a> {
+    gate: &'a WorkerGate,
+    signaled: bool,
+}
+
+impl ReadyGuard<'_> {
+    fn signal(mut self) {
+        self.signaled = true;
+        self.gate.mark_ready();
+    }
+}
+
+impl Drop for ReadyGuard<'_> {
+    fn drop(&mut self) {
+        if !self.signaled {
+            self.gate.mark_aborted();
+            self.gate.mark_ready();
+        }
+    }
+}
+
+struct DoneGuard<'a> {
+    gate: &'a WorkerGate,
+    signaled: bool,
+}
+
+impl DoneGuard<'_> {
+    fn signal(mut self) {
+        self.signaled = true;
+        self.gate.mark_done();
+    }
+}
+
+impl Drop for DoneGuard<'_> {
+    fn drop(&mut self) {
+        if !self.signaled {
+            self.gate.mark_aborted();
+            self.gate.mark_done();
+        }
+    }
+}
+
+struct ColdPointFixture {
+    cache_files: Vec<PathBuf>,
+    counter: Arc<RequestCounter>,
+    handle: Arc<FileHandle>,
+    cache: T4Caching,
+}
+
+impl ColdPointFixture {
+    async fn open(
+        config: &WorkloadConfig,
+        objects: &Arc<SyntheticObjects>,
+        cache_name: &str,
+        bypass_below: Option<u64>,
+    ) -> Result<Self, Error> {
+        let cache_files = config.cache_files(cache_name);
+        WorkloadConfig::remove_files(&cache_files)?;
+
+        let path = Path::from("vectors/embeddings.vortex");
+        let counter = Arc::new(RequestCounter::default());
+        let store = Arc::new(CountedStore::new(
+            Arc::clone(objects) as Arc<dyn ObjectStore>,
+            Arc::clone(&counter),
+        ));
+
+        let mut builder = T4Caching::builder(store as Arc<dyn ObjectStore>)
+            .with_memory_capacity(config.helper_memory_mib << 20)
+            .with_disk_file(&cache_files[0], config.helper_disk_mib << 20)
+            .with_direct_io(config.direct_io);
+        if let Some(threshold) = bypass_below {
+            builder = builder.with_placement_policy(move |sizes| {
+                ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks())
+                    .with_bypass_below(threshold)
+            });
+        }
+        let cache = match builder.build() {
+            Ok(cache) => cache,
+            Err(error) => {
+                let _ = config.finish_files(&cache_files);
+                return Err(error.into());
+            }
+        };
+        let meta = match objects.head(&path).await {
+            Ok(meta) => meta,
+            Err(error) => {
+                drop(cache);
+                let _ = config.finish_files(&cache_files);
+                return Err(error.into());
+            }
+        };
+        let handle = Arc::new(cache.open_listed(meta));
+
+        Ok(Self {
+            cache_files,
+            counter,
+            handle,
+            cache,
+        })
+    }
+
+    fn close(self, config: &WorkloadConfig) -> Result<(), Error> {
+        drop(self.handle);
+        drop(self.cache);
+        config.finish_files(&self.cache_files)
+    }
+
+    fn finish<T>(self, config: &WorkloadConfig, result: Result<T, Error>) -> Result<T, Error> {
+        let close_result = self.close(config);
+        match (result, close_result) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
+    fn build_result(
+        name: &'static str,
+        ops: u64,
+        counts: RequestCounts,
+        elapsed: Duration,
+        latencies: Vec<u64>,
+        moved: Option<HostCounters>,
+    ) -> CaseResult {
+        let samples = LatencySamples::from_unsorted(latencies);
+        CaseResult {
+            name,
+            ops,
+            asked_bytes: ops * POINT_BYTES,
+            fetched_bytes: counts.get_bytes(),
+            source_gets: counts.gets(),
+            elapsed,
+            p50_ns: samples.percentile(0.50),
+            p99_ns: samples.percentile(0.99),
+            max_ns: samples.percentile(1.00),
+            cpu_seconds: WorkloadRunner::cpu_seconds(moved.as_ref()),
+        }
     }
 }
 
@@ -745,156 +1021,317 @@ impl<'a> WorkloadRunner<'a> {
     }
 
     async fn run_cold_bypass(&self) -> Result<Vec<CaseResult>, Error> {
-        let mut results = Vec::with_capacity(2);
-        for (bypass, name, cache_name, warmup_reads, measured_reads) in [
-            (
-                true,
-                "cold_point_4k_bypass",
-                "t4-bypass.cache",
-                self.config.bypass_warmup_reads,
-                self.config.bypass_reads,
-            ),
-            (
-                false,
-                "cold_point_4k_widen",
-                "t4-widen.cache",
-                0,
-                self.config.widen_reads,
-            ),
-        ] {
-            let cache_files = self.config.cache_files(cache_name);
-            WorkloadConfig::remove_files(&cache_files)?;
+        Ok(vec![
+            self.run_cold_point_bypass().await?,
+            self.run_cold_point_widen().await?,
+        ])
+    }
 
-            let path = Path::from("vectors/embeddings.vortex");
-            let objects = Arc::clone(&self.objects);
-            let counter = Arc::new(RequestCounter::default());
-            let store = Arc::new(CountedStore::new(
-                Arc::clone(&objects) as Arc<dyn ObjectStore>,
-                Arc::clone(&counter),
-            ));
+    async fn run_cold_point_bypass(&self) -> Result<CaseResult, Error> {
+        let fixture = ColdPointFixture::open(
+            self.config,
+            &self.objects,
+            "t4-bypass.cache",
+            Some(64 << 10),
+        )
+        .await?;
+        let measured = self.measure_cold_point_bypass(&fixture).await;
+        fixture.finish(self.config, measured)
+    }
 
-            let mut builder = T4Caching::builder(store as Arc<dyn ObjectStore>)
-                .with_memory_capacity(self.config.helper_memory_mib << 20)
-                .with_disk_file(&cache_files[0], self.config.helper_disk_mib << 20)
-                .with_direct_io(self.config.direct_io);
-            if bypass {
-                builder = builder.with_placement_policy(|sizes| {
-                    ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks())
-                        .with_bypass_below(64 << 10)
-                });
+    async fn measure_cold_point_bypass(
+        &self,
+        fixture: &ColdPointFixture,
+    ) -> Result<CaseResult, Error> {
+        let probe = HostProbe::new(&[])?;
+        let (latencies, elapsed, moved, counts) =
+            self.run_pinned_point_bypass(&fixture.handle, &fixture.counter, &probe)?;
+
+        let warmup_reads = self.config.bypass_warmup_reads;
+        let measured_reads = self.config.bypass_reads;
+        let asked_bytes = measured_reads * POINT_BYTES;
+        if counts.gets() != measured_reads {
+            return Err(format!(
+                "cold_bypass expected {measured_reads} GETs, got {}",
+                counts.gets()
+            )
+            .into());
+        }
+        if counts.get_bytes() != asked_bytes {
+            return Err(format!(
+                "cold_bypass expected exact {asked_bytes} fetched bytes, got {}",
+                counts.get_bytes()
+            )
+            .into());
+        }
+        // Verify zero RAM pollution across every bypassed block (warmup + measured).
+        let total_bypassed = warmup_reads + measured_reads;
+        for block in 0..total_bypassed {
+            let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
+            if fixture
+                .handle
+                .try_read_memory(start..start + POINT_BYTES)
+                .is_some()
+            {
+                return Err(
+                    format!("cold_bypass unexpectedly cached block {block} in memory").into(),
+                );
             }
-            let cache = builder.build()?;
-            let meta = objects.head(&path).await?;
-            let handle = Arc::new(cache.open_listed(meta));
+        }
+        // Re-read first, middle, and last bypassed blocks to verify neither RAM nor disk
+        // admitted them (each re-read must issue a fresh exact-range source GET).
+        let probe_blocks = [0, warmup_reads + measured_reads / 2, total_bypassed - 1];
+        let probe_before = fixture.counter.counts();
+        for block in probe_blocks {
+            let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
+            let range = start..start + POINT_BYTES;
+            let bytes = fixture.handle.read(range.clone(), None).await?;
+            Self::verify_block(
+                &self.objects,
+                &fixture.handle.meta().location,
+                range,
+                &bytes,
+            )?;
+        }
+        let probe_counts = fixture.counter.counts().since(&probe_before);
+        if probe_counts.gets() != probe_blocks.len() as u64
+            || probe_counts.get_bytes() != probe_blocks.len() as u64 * POINT_BYTES
+        {
+            return Err(format!(
+                "cold_bypass re-read probe expected {} exact GETs, got {} GETs ({} bytes)",
+                probe_blocks.len(),
+                probe_counts.gets(),
+                probe_counts.get_bytes()
+            )
+            .into());
+        }
 
-            let warmup = usize::try_from(warmup_reads)?;
-            let measured = usize::try_from(measured_reads)?;
-            if warmup > 0 {
-                let warmup_before = counter.counts();
-                Self::run_point_batch(&handle, &objects, 0..warmup, self.config.bypass_in_flight)
-                    .await?;
+        Ok(ColdPointFixture::build_result(
+            "cold_point_4k_bypass",
+            measured_reads,
+            counts,
+            elapsed,
+            latencies,
+            moved,
+        ))
+    }
+
+    fn run_pinned_point_bypass(
+        &self,
+        handle: &Arc<FileHandle>,
+        counter: &Arc<RequestCounter>,
+        probe: &HostProbe,
+    ) -> Result<(Vec<u64>, Duration, Option<HostCounters>, RequestCounts), Error> {
+        let worker_count = self.config.bypass_workers;
+        let warmup_reads = self.config.bypass_warmup_reads;
+        let measured_reads = self.config.bypass_reads;
+        let warmup = usize::try_from(warmup_reads)?;
+        let measured = usize::try_from(measured_reads)?;
+        let measured_end = warmup + measured;
+        let affinity = CpuAffinity::from_process()?;
+        let objects = &self.objects;
+
+        // Run bypassed SyntheticObjects reads on deterministic pinned OS threads with per-thread
+        // current-thread Tokio runtimes so p50 does not flip on multi-thread Tokio worker-sharing
+        // cliffs on high-core-count hosts.
+        tokio::task::block_in_place(|| -> Result<_, Error> {
+            let warmup_next = AtomicUsize::new(0);
+            let measured_next = AtomicUsize::new(warmup);
+            let gate = WorkerGate::new(worker_count);
+            let warmup_before = counter.counts();
+
+            std::thread::scope(|scope| -> Result<_, Error> {
+                let mut workers = Vec::with_capacity(worker_count);
+                for worker_id in 0..worker_count {
+                    let warmup_next = &warmup_next;
+                    let measured_next = &measured_next;
+                    let gate = &gate;
+                    let affinity = &affinity;
+                    let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        // Create both unwind-safe guards up front so a panic at any stage (pin,
+                        // runtime build, warmup, or measured) marks the gate aborted and releases
+                        // both ready/done waiters without deadlocking.
+                        let done_guard = gate.done_guard();
+                        let ready_guard = gate.ready_guard();
+
+                        let read_block = |rt: &tokio::runtime::Runtime,
+                                          block: usize|
+                         -> Result<u64, Error> {
+                            let start = block as u64 * BLOCK_BYTES + UNALIGNED_OFFSET;
+                            let range = start..start + POINT_BYTES;
+                            let op_start = Instant::now();
+                            let bytes = rt.block_on(handle.read(range.clone(), None))?;
+                            let elapsed_ns =
+                                u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            Self::verify_block(objects, &handle.meta().location, range, &bytes)?;
+                            Ok(elapsed_ns)
+                        };
+
+                        let setup_result = affinity
+                            .pin_current_thread(worker_id)
+                            .and_then(|()| {
+                                tokio::runtime::Builder::new_current_thread()
+                                    .build()
+                                    .map_err(Error::from)
+                            })
+                            .and_then(|rt| {
+                                while !gate.is_aborted() {
+                                    let block = warmup_next.fetch_add(1, Ordering::Relaxed);
+                                    if block >= warmup {
+                                        break;
+                                    }
+                                    read_block(&rt, block)?;
+                                }
+                                Ok(rt)
+                            });
+                        if setup_result.is_err() {
+                            gate.mark_aborted();
+                        }
+
+                        let mut latencies = Vec::with_capacity(measured.div_ceil(worker_count));
+                        ready_guard.signal();
+                        gate.wait_for_go();
+
+                        let rt = match setup_result {
+                            Ok(rt) => rt,
+                            Err(error) => {
+                                done_guard.signal();
+                                return Err(error);
+                            }
+                        };
+                        while !gate.is_aborted() {
+                            let block = measured_next.fetch_add(1, Ordering::Relaxed);
+                            if block >= measured_end {
+                                break;
+                            }
+                            match read_block(&rt, block) {
+                                Ok(elapsed_ns) => latencies.push(elapsed_ns),
+                                Err(error) => {
+                                    gate.mark_aborted();
+                                    done_guard.signal();
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        // Mark measurement complete and wait until the coordinator captures elapsed
+                        // time and CPU counters before tearing down per-thread Tokio runtimes.
+                        done_guard.signal();
+                        gate.wait_for_shutdown();
+                        drop(rt);
+                        Ok(latencies)
+                    });
+                    match spawned {
+                        Ok(worker) => workers.push(worker),
+                        Err(error) => {
+                            gate.abort_and_release();
+                            for worker in workers {
+                                let _ = worker.join();
+                            }
+                            return Err(format!(
+                                "cold_point_4k_bypass: failed to spawn worker {worker_id}: {error}"
+                            )
+                            .into());
+                        }
+                    }
+                }
+
+                gate.wait_all_ready();
                 let warmup_counts = counter.counts().since(&warmup_before);
                 let warmup_bytes = warmup_reads * POINT_BYTES;
-                if warmup_counts.gets() != warmup_reads || warmup_counts.get_bytes() != warmup_bytes
+                let warmup_error = if warmup_reads > 0
+                    && !gate.is_aborted()
+                    && (warmup_counts.gets() != warmup_reads
+                        || warmup_counts.get_bytes() != warmup_bytes)
                 {
-                    return Err(format!(
-                        "{name}: warmup expected {warmup_reads} exact GETs ({warmup_bytes} bytes), \
+                    gate.mark_aborted();
+                    Some(format!(
+                        "cold_point_4k_bypass: warmup expected {warmup_reads} exact GETs ({warmup_bytes} bytes), \
                          got {} GETs ({} bytes)",
                         warmup_counts.gets(),
                         warmup_counts.get_bytes()
-                    )
-                    .into());
-                }
-            }
+                    ))
+                } else {
+                    None
+                };
 
-            let probe = HostProbe::new(&[])?;
-            let counts_before = counter.counts();
-            let counters_before = probe.sample();
-            let started = Instant::now();
-            let latencies = Self::run_point_batch(
-                &handle,
-                &objects,
-                warmup..warmup + measured,
-                self.config.bypass_in_flight,
-            )
-            .await?;
-            let elapsed = started.elapsed();
-            let counts = counter.counts().since(&counts_before);
-            let moved = probe
-                .sample()
-                .zip(counters_before)
-                .map(|(after, before)| after.since(&before));
+                let counts_before = counter.counts();
+                let counters_before = probe.sample();
+                let started = Instant::now();
+                gate.release_go();
+                gate.wait_all_done();
+                let elapsed = started.elapsed();
+                let counts = counter.counts().since(&counts_before);
+                let moved = probe
+                    .sample()
+                    .zip(counters_before)
+                    .map(|(after, before)| after.since(&before));
+                gate.release_shutdown();
 
-            let asked_bytes = measured_reads * POINT_BYTES;
-            if bypass {
-                if counts.gets() != measured_reads {
-                    return Err(format!(
-                        "cold_bypass expected {measured_reads} GETs, got {}",
-                        counts.gets()
-                    )
-                    .into());
-                }
-                if counts.get_bytes() != asked_bytes {
-                    return Err(format!(
-                        "cold_bypass expected exact {asked_bytes} fetched bytes, got {}",
-                        counts.get_bytes()
-                    )
-                    .into());
-                }
-                // Verify zero RAM pollution across every bypassed block (warmup + measured).
-                let total_bypassed = warmup_reads + measured_reads;
-                for block in 0..total_bypassed {
-                    let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
-                    if handle.try_read_memory(start..start + POINT_BYTES).is_some() {
-                        return Err(format!(
-                            "cold_bypass unexpectedly cached block {block} in memory"
-                        )
-                        .into());
+                let mut latencies = Vec::with_capacity(measured);
+                let mut first_error = None;
+                for worker in workers {
+                    match worker.join() {
+                        Ok(Ok(worker_latencies)) => latencies.extend(worker_latencies),
+                        Ok(Err(error)) if first_error.is_none() => first_error = Some(error),
+                        Ok(Err(_)) => {}
+                        Err(_) if first_error.is_none() => {
+                            first_error =
+                                Some("cold_point_4k_bypass: worker thread panicked".into());
+                        }
+                        Err(_) => {}
                     }
                 }
-                // Re-read first, middle, and last bypassed blocks to verify neither RAM nor disk
-                // admitted them (each re-read must issue a fresh exact-range source GET).
-                let probe_blocks = [0, warmup_reads + measured_reads / 2, total_bypassed - 1];
-                let probe_before = counter.counts();
-                for block in probe_blocks {
-                    let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
-                    let range = start..start + POINT_BYTES;
-                    let bytes = handle.read(range.clone(), None).await?;
-                    Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                if let Some(error) = first_error {
+                    return Err(error);
                 }
-                let probe_counts = counter.counts().since(&probe_before);
-                if probe_counts.gets() != probe_blocks.len() as u64
-                    || probe_counts.get_bytes() != probe_blocks.len() as u64 * POINT_BYTES
-                {
-                    return Err(format!(
-                        "cold_bypass re-read probe expected {} exact GETs, got {} GETs ({} bytes)",
-                        probe_blocks.len(),
-                        probe_counts.gets(),
-                        probe_counts.get_bytes()
-                    )
-                    .into());
+                if let Some(error) = warmup_error {
+                    return Err(error.into());
                 }
-            }
 
-            let samples = LatencySamples::from_unsorted(latencies);
-            results.push(CaseResult {
-                name,
-                ops: measured_reads,
-                asked_bytes,
-                fetched_bytes: counts.get_bytes(),
-                source_gets: counts.gets(),
-                elapsed,
-                p50_ns: samples.percentile(0.50),
-                p99_ns: samples.percentile(0.99),
-                max_ns: samples.percentile(1.00),
-                cpu_seconds: Self::cpu_seconds(moved.as_ref()),
-            });
+                Ok((latencies, elapsed, moved, counts))
+            })
+        })
+    }
 
-            drop(handle);
-            drop(cache);
-            self.config.finish_files(&cache_files)?;
-        }
-        Ok(results)
+    async fn run_cold_point_widen(&self) -> Result<CaseResult, Error> {
+        let fixture =
+            ColdPointFixture::open(self.config, &self.objects, "t4-widen.cache", None).await?;
+        let measured = self.measure_cold_point_widen(&fixture).await;
+        fixture.finish(self.config, measured)
+    }
+
+    async fn measure_cold_point_widen(
+        &self,
+        fixture: &ColdPointFixture,
+    ) -> Result<CaseResult, Error> {
+        let measured_reads = self.config.widen_reads;
+        let measured = usize::try_from(measured_reads)?;
+        let probe = HostProbe::new(&[])?;
+        let counts_before = fixture.counter.counts();
+        let counters_before = probe.sample();
+        let started = Instant::now();
+        let latencies = Self::run_point_batch(
+            &fixture.handle,
+            &self.objects,
+            0..measured,
+            self.config.widen_in_flight,
+        )
+        .await?;
+        let elapsed = started.elapsed();
+        let counts = fixture.counter.counts().since(&counts_before);
+        let moved = probe
+            .sample()
+            .zip(counters_before)
+            .map(|(after, before)| after.since(&before));
+
+        Ok(ColdPointFixture::build_result(
+            "cold_point_4k_widen",
+            measured_reads,
+            counts,
+            elapsed,
+            latencies,
+            moved,
+        ))
     }
 
     async fn run_tail_batch(
@@ -1763,8 +2200,15 @@ mod tests {
         let full_args = Args::parse_from(["tier_workload", "--dir", "/tmp/unused"]);
         let full_cfg = WorkloadConfig::from_args(&full_args);
         assert_eq!(full_cfg.contended_fixtures, 5);
+        assert_eq!(full_cfg.bypass_workers, 16);
+        assert_eq!(full_cfg.widen_in_flight, 64);
         assert!(full_cfg.bypass_warmup_reads > 0);
         assert!(full_cfg.bypass_reads > full_cfg.widen_reads);
+
+        let smoke_args = Args::parse_from(["tier_workload", "--dir", "/tmp/unused", "--smoke"]);
+        let smoke_cfg = WorkloadConfig::from_args(&smoke_args);
+        assert_eq!(smoke_cfg.bypass_workers, 4);
+        assert_eq!(smoke_cfg.widen_in_flight, 8);
 
         let objects = WorkloadRunner::build_objects(&full_cfg, ScenarioFilter::ColdBypass);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1777,5 +2221,138 @@ mod tests {
             meta.size,
             (full_cfg.bypass_warmup_reads + full_cfg.bypass_reads) * BLOCK_BYTES
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_bypass_pinned_workers_satisfy_invariants_and_keep_files() {
+        let root = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--scenario",
+            "cold-bypass",
+            "--smoke",
+            "--no-direct-io",
+            "--keep-files",
+        ]);
+        let config = WorkloadConfig::from_args(&args);
+        let runner = WorkloadRunner::new(&config, ScenarioFilter::ColdBypass);
+        let results = runner.run_cold_bypass().await.unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].name, "cold_point_4k_bypass");
+        assert_eq!(results[0].ops, config.bypass_reads);
+        assert_eq!(results[0].source_gets, config.bypass_reads);
+        assert_eq!(results[0].fetched_bytes, config.bypass_reads * POINT_BYTES);
+        assert_eq!(results[1].name, "cold_point_4k_widen");
+        assert_eq!(results[1].ops, config.widen_reads);
+        assert!(root.path().join("t4-bypass.cache").exists());
+        assert!(root.path().join("t4-widen.cache").exists());
+    }
+
+    #[test]
+    fn worker_gate_propagates_setup_panic_without_deadlocking() {
+        let gate = WorkerGate::new(4);
+        let measured_ran = AtomicUsize::new(0);
+        let panicked = std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(4);
+            for worker_id in 0..4 {
+                let gate = &gate;
+                let measured_ran = &measured_ran;
+                workers.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let done_guard = gate.done_guard();
+                            let ready_guard = gate.ready_guard();
+                            if worker_id == 1 {
+                                panic!("simulated worker setup panic");
+                            }
+                            ready_guard.signal();
+                            gate.wait_for_go();
+                            if !gate.is_aborted() {
+                                measured_ran.fetch_add(1, Ordering::Relaxed);
+                            }
+                            done_guard.signal();
+                            gate.wait_for_shutdown();
+                        })
+                        .expect("spawning test worker should succeed"),
+                );
+            }
+
+            gate.wait_all_ready();
+            assert!(gate.is_aborted());
+            gate.release_go();
+            gate.wait_all_done();
+            gate.release_shutdown();
+
+            workers
+                .into_iter()
+                .map(|worker| worker.join())
+                .filter(Result::is_err)
+                .count()
+        });
+        assert_eq!(panicked, 1);
+        assert_eq!(measured_ran.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_point_fixture_removes_cache_file_on_early_error() {
+        let root = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--scenario",
+            "cold-bypass",
+            "--smoke",
+            "--no-direct-io",
+        ]);
+        let config = WorkloadConfig::from_args(&args);
+        let objects = Arc::new(WorkloadRunner::build_objects(
+            &config,
+            ScenarioFilter::ColdBypass,
+        ));
+        let fixture = ColdPointFixture::open(&config, &objects, "t4-error.cache", Some(64 << 10))
+            .await
+            .unwrap();
+        let cache_path = root.path().join("t4-error.cache");
+        assert!(cache_path.exists());
+
+        let result: Result<(), Error> =
+            fixture.finish(&config, Err("simulated early benchmark error".into()));
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("simulated early benchmark error")
+        );
+        assert!(!cache_path.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_point_fixture_removes_cache_file_on_open_error() {
+        let root = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--scenario",
+            "cold-bypass",
+            "--smoke",
+            "--no-direct-io",
+        ]);
+        let config = WorkloadConfig::from_args(&args);
+        // Build objects without `vectors/embeddings.vortex` so builder.build() creates the cache
+        // file on disk and objects.head() then fails inside ColdPointFixture::open().
+        let objects = Arc::new(WorkloadRunner::build_objects(
+            &config,
+            ScenarioFilter::ColdTail,
+        ));
+        let err = ColdPointFixture::open(&config, &objects, "t4-open-err.cache", Some(64 << 10))
+            .await
+            .err()
+            .expect("open without vectors/embeddings.vortex should fail");
+        assert!(err.to_string().contains("embeddings.vortex"));
+        assert!(!root.path().join("t4-open-err.cache").exists());
     }
 }
