@@ -409,15 +409,6 @@ impl LogChanges<'_> {
             append.pending.push(LogEntry::Free(chunk.index()));
         }
     }
-
-    #[cfg(feature = "__fuzz")]
-    pub(in crate::cache::storage) fn free_raw(&mut self, chunk: ChunkId) {
-        if let Some(append) = self.0.as_mut()
-            && !append.failed
-        {
-            append.pending.push(LogEntry::Free(chunk.index()));
-        }
-    }
 }
 
 struct LogAppend {
