@@ -83,7 +83,7 @@ impl ObjectCache {
     /// A block bound for disk lands in pages of its own, outside the memory tier: every fetch
     /// in flight lands its blocks however small the tier. A memory-admitted block whose tier is
     /// still full after eviction falls back to disk when the placement policy allows spillover
-    /// and disk can take a block.
+    /// and disk can take a block, or passes its bytes to waiting reads when there is no disk tier.
     async fn landing(&self, key: BlockKey, admit: Admit, len: usize) -> Landing<'_> {
         if self.tiers.blocks.get(key).is_some() {
             return Landing::Nowhere;
@@ -103,6 +103,9 @@ impl ObjectCache {
                     Ok(Some(writer)) => {
                         let (chunk, lent) = writer.lend_for_read(&self.tiers.memory, pages);
                         Landing::Memory { chunk, lent }
+                    }
+                    Ok(None) if self.tiers.disk.is_none() => {
+                        Landing::Passing(Vec::with_capacity(len))
                     }
                     Ok(None) if self.tiers.placement.spill_to_disk_when_memory_full() => {
                         self.disk_landing(len)
