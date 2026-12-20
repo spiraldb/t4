@@ -79,7 +79,13 @@ impl EvictionQueue {
         let too_many_entries = self.entries.len() > entry_limit;
         let too_much_dead_bytes =
             self.bytes.len() > Self::COMPACT_BYTES_FLOOR && dead_prefix >= self.bytes.len() / 2;
-        if !too_many_entries && !too_much_dead_bytes {
+        if !too_many_entries {
+            if too_much_dead_bytes && dead_prefix > 0 {
+                self.bytes.drain(..dead_prefix);
+                for (_, start, _) in &mut self.entries {
+                    *start -= dead_prefix;
+                }
+            }
             return;
         }
         let mut next_entries = VecDeque::with_capacity(self.entries.len().min(entry_limit));
@@ -137,17 +143,30 @@ impl<V> BoundedPathMap<V> {
         self.entries.read(key, |_, slot| f(&slot.value))
     }
 
-    /// Batch-restores unique `(key, value)` pairs into an empty map under a single eviction lock.
+    /// Batch-restores pre-deduplicated `(key, value)` pairs (such as a persisted `LogBase`
+    /// snapshot in `PathTable::restore_versions`) into an empty map under a single eviction lock.
     ///
-    /// If `entries` exceeds capacity, older leading entries are skipped and dropped outside locks
-    /// so only the final `capacity` entries are inserted in FIFO order.
+    /// Callers must pass unique keys; in debug builds uniqueness is verified across all input
+    /// entries, including any skipped leading overflow prefix. If `entries` exceeds capacity,
+    /// older leading entries are skipped and dropped outside locks so only the final `capacity`
+    /// entries are inserted in FIFO order.
     pub(in crate::cache) fn restore_unique<'a>(
         &self,
         mut entries: impl ExactSizeIterator<Item = (&'a [u8], V)>,
     ) {
         let overflow = entries.len().saturating_sub(self.capacity.get());
+        #[cfg(debug_assertions)]
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
         if overflow > 0 {
-            let _ = entries.nth(overflow - 1);
+            #[cfg(debug_assertions)]
+            for (key, value) in entries.by_ref().take(overflow) {
+                drop(value);
+                assert!(seen.insert(key), "a base names a path once");
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                let _ = entries.nth(overflow - 1);
+            }
         }
         let kept_count = entries.len();
         let mut state = self.lock_state();
@@ -155,6 +174,12 @@ impl<V> BoundedPathMap<V> {
         state.queue.clear();
         state.queue.reserve(kept_count);
         for (key, value) in entries {
+            #[cfg(debug_assertions)]
+            if !seen.insert(key) {
+                drop(state);
+                drop(value);
+                panic!("a base names a path once");
+            }
             state.next_generation = state.next_generation.wrapping_add(1);
             let generation = state.next_generation;
             let previous = self
@@ -499,6 +524,93 @@ mod tests {
                 map.read(format!("path/{:060}", 199).as_bytes(), |v| *v),
                 Some(199)
             );
+        });
+    }
+
+    #[test]
+    fn eviction_queue_compacts_dead_prefix_with_zero_liveness_lookups() {
+        let mut queue = EvictionQueue::new();
+        let cap = 4usize;
+        let entry_limit = cap * 2;
+        let mut liveness_calls = 0usize;
+        let mut compacted_count = 0usize;
+
+        for i in 0..cap {
+            let key = format!("path/{i:060}");
+            queue.push_back(i as u64 + 1, key.as_bytes());
+        }
+        for i in cap..200 {
+            let popped = queue.pop_front_with(|generation, key| (generation, key.to_vec()));
+            let expected_idx = i - cap;
+            assert_eq!(
+                popped,
+                Some((
+                    expected_idx as u64 + 1,
+                    format!("path/{expected_idx:060}").into_bytes()
+                ))
+            );
+            let key = format!("path/{i:060}");
+            queue.push_back(i as u64 + 1, key.as_bytes());
+            let before = queue.bytes_len();
+            queue.compact_if_needed(entry_limit, |_, _| {
+                liveness_calls += 1;
+                true
+            });
+            if queue.bytes_len() < before {
+                compacted_count += 1;
+            }
+        }
+
+        assert!(
+            compacted_count > 0,
+            "expected dead-prefix byte slide compaction to trigger under FIFO churn"
+        );
+        assert_eq!(
+            liveness_calls, 0,
+            "dead-prefix byte slide must not invoke is_live when entries.len() <= entry_limit"
+        );
+        assert_eq!(queue.len(), cap);
+        for i in (200 - cap)..200 {
+            let popped = queue.pop_front_with(|generation, key| (generation, key.to_vec()));
+            assert_eq!(
+                popped,
+                Some((i as u64 + 1, format!("path/{i:060}").into_bytes()))
+            );
+        }
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.bytes_len(), 0);
+
+        // When entries exceed `entry_limit`, `compact_if_needed` filters stale entries via `is_live`.
+        for i in 0..(entry_limit + 2) {
+            queue.push_back(i as u64 + 1, format!("stale/{i}").as_bytes());
+        }
+        queue.compact_if_needed(entry_limit, |generation, _| {
+            liveness_calls += 1;
+            generation % 2 == 0
+        });
+        assert_eq!(liveness_calls, entry_limit + 2);
+        assert_eq!(queue.len(), (entry_limit + 2) / 2);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a base names a path once")]
+    fn restore_unique_panics_on_duplicate_key_in_overflow() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let map = BoundedPathMap::new(NonZeroUsize::new(2).unwrap());
+            let items: Vec<(&[u8], usize)> = vec![(b"dup", 1), (b"k1", 2), (b"dup", 3), (b"k2", 4)];
+            map.restore_unique(items.into_iter());
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a base names a path once")]
+    fn restore_unique_panics_on_duplicate_keys_within_overflow() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let map = BoundedPathMap::new(NonZeroUsize::new(2).unwrap());
+            let items: Vec<(&[u8], usize)> = vec![(b"dup", 1), (b"dup", 2), (b"k1", 3), (b"k2", 4)];
+            map.restore_unique(items.into_iter());
         });
     }
 }

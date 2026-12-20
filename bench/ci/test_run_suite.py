@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -1063,6 +1065,7 @@ print("╰─ hit       100 ns  │ 120 ns  │ 105 ns │ 106 ns │ 10 │ 10"
                     "--suite",
                     "micro",
                     "--smoke",
+                    "--keep-page-cache",
                     "--bench-cpus",
                     "2-95",
                 ]
@@ -1448,6 +1451,106 @@ Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8"
             del base_payload["system"]["temp_dirs_retained"]
             base_json.write_text(json.dumps(base_payload), encoding="utf-8")
             self.assertEqual(run_suite.cmd_compare(cmp_args), 0)
+
+
+class TestPrepareHostMemory(unittest.TestCase):
+    def test_skips_non_linux_and_non_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vm_dir = Path(tmp)
+            (vm_dir / "drop_caches").write_text("", encoding="utf-8")
+            (vm_dir / "compact_memory").write_text("", encoding="utf-8")
+            with (
+                mock.patch.object(run_suite.platform, "system", return_value="Darwin"),
+                mock.patch.object(run_suite.os, "geteuid", return_value=0, create=True),
+                mock.patch.object(run_suite.os, "sync", create=True) as sync_mock,
+            ):
+                self.assertEqual(run_suite.prepare_host_memory(vm_dir), [])
+                sync_mock.assert_not_called()
+
+            with (
+                mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+                mock.patch.object(run_suite.os, "geteuid", return_value=1000, create=True),
+                mock.patch.object(run_suite.os, "sync", create=True) as sync_mock,
+            ):
+                self.assertEqual(run_suite.prepare_host_memory(vm_dir), [])
+                sync_mock.assert_not_called()
+
+    def test_writes_drop_caches_and_compact_memory_as_linux_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vm_dir = Path(tmp)
+            drop = vm_dir / "drop_caches"
+            compact = vm_dir / "compact_memory"
+            drop.write_text("", encoding="utf-8")
+            compact.write_text("", encoding="utf-8")
+            with (
+                mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+                mock.patch.object(run_suite.os, "geteuid", return_value=0, create=True),
+                mock.patch.object(run_suite.os, "sync", create=True) as sync_mock,
+            ):
+                applied = run_suite.prepare_host_memory(vm_dir)
+                sync_mock.assert_called_once()
+            self.assertEqual(applied, ["drop_caches", "compact_memory"])
+            self.assertEqual(drop.read_text(encoding="utf-8"), "3\n")
+            self.assertEqual(compact.read_text(encoding="utf-8"), "1\n")
+
+    def test_warns_and_does_not_create_missing_sysctl_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vm_dir = Path(tmp)
+            drop = vm_dir / "drop_caches"
+            drop.write_text("", encoding="utf-8")
+            compact = vm_dir / "compact_memory"
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+                mock.patch.object(run_suite.os, "geteuid", return_value=0, create=True),
+                mock.patch.object(run_suite.os, "sync", create=True),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                applied = run_suite.prepare_host_memory(vm_dir)
+            self.assertEqual(applied, ["drop_caches"])
+            self.assertFalse(compact.exists())
+            self.assertIn("compact_memory", stderr_buf.getvalue())
+
+    def test_cmd_run_micro_respects_keep_page_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins = tmp_path / "bins"
+            bins.mkdir()
+            nvme0 = tmp_path / "nvme0"
+            nvme0.mkdir()
+            for name in ("bench-cache_paths", "bench-shared_reads"):
+                p = bins / name
+                p.write_text(
+                    f"#!{sys.executable}\n"
+                    "print('Timer precision: 30 ns')\n"
+                    "print('cache_paths  fastest │ slowest │ median │ mean │ samples │ iters')\n"
+                    "print('╰─ warm_ram_read  100 ns │ 120 ns │ 110 ns │ 110 ns │ 2 │ 4')\n",
+                    encoding="utf-8",
+                )
+                p.chmod(0o755)
+
+            for keep_flag, expected_calls in ((False, 2), (True, 0)):
+                out_dir = tmp_path / f"out-{keep_flag}"
+                argv = [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_dir),
+                    "--suite",
+                    "micro",
+                    "--smoke",
+                ]
+                if keep_flag:
+                    argv.append("--keep-page-cache")
+                args = run_suite.build_parser().parse_args(argv)
+                with mock.patch.object(
+                    run_suite, "prepare_host_memory", return_value=[]
+                ) as prep_mock:
+                    self.assertEqual(run_suite.cmd_run(args), 0)
+                self.assertEqual(prep_mock.call_count, expected_calls)
 
 
 if __name__ == "__main__":
