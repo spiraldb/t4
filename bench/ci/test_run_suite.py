@@ -532,6 +532,112 @@ class TestCmdCompare(unittest.TestCase):
         for comp in summary["comparisons"]:
             self.assertEqual(comp["status"], "neutral")
 
+    def test_informational_tail_and_drop_metrics_do_not_fail_gate(self) -> None:
+        base = [
+            {
+                "id": "nvme/cold_reads/t4/throughput",
+                "suite": "nvme",
+                "name": "cold_reads::t4 (throughput)",
+                "metric": "gb_per_s",
+                "value": 18.0,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            },
+            {
+                "id": "nvme/cold_reads/t4/p99_us",
+                "suite": "nvme",
+                "name": "cold_reads::t4 (p99)",
+                "metric": "p99_us",
+                "value": 9940.0,
+                "unit": "us",
+                "higher_is_better": False,
+            },
+            {
+                "id": "workloads/warm_try_read_memory_contended_4k/p99_ns",
+                "suite": "workloads",
+                "name": "tier_workload::warm_try_read_memory_contended_4k (p99)",
+                # Omit "metric" to verify ID-suffix fallback for older JSON payloads.
+                "value": 4610.0,
+                "unit": "ns",
+                "higher_is_better": False,
+            },
+            {
+                "id": "nvme/disk_restart/64m-files/drop_ms",
+                "suite": "nvme",
+                "name": "disk_restart::64m-files (drop)",
+                "metric": "drop_ms",
+                "value": 3.6,
+                "unit": "ms",
+                "higher_is_better": False,
+            },
+        ]
+        head = [
+            dict(base[0], value=18.2),
+            dict(base[1], value=12050.0),  # +21.2% tail jump -> informational only
+            dict(base[2], value=6950.0),  # +50.8% tail jump -> informational only
+            dict(base[3], value=1.5),  # -58.3% drop swing -> informational only
+        ]
+        rc, summary, md = self._run_compare(base, head, fail_on_regression=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(summary["regressions"], 0)
+        self.assertEqual(summary["improvements"], 0)
+        self.assertEqual(summary["compared"], 4)
+        self.assertEqual(summary["gated_compared"], 1)
+        self.assertEqual(summary["informational"], 3)
+        by_id = {c["id"]: c for c in summary["comparisons"]}
+        self.assertTrue(by_id["nvme/cold_reads/t4/throughput"]["gated"])
+        self.assertEqual(by_id["nvme/cold_reads/t4/throughput"]["status"], "neutral")
+        for info_id in (
+            "nvme/cold_reads/t4/p99_us",
+            "workloads/warm_try_read_memory_contended_4k/p99_ns",
+            "nvme/disk_restart/64m-files/drop_ms",
+        ):
+            self.assertFalse(by_id[info_id]["gated"])
+            self.assertEqual(by_id[info_id]["status"], "info")
+        self.assertIn("1 gated, 3 informational", md)
+        self.assertIn("ℹ️", md)
+        self.assertNotIn("🔴", md)
+
+        # Informational-only comparison does not claim gated pass.
+        rc_info_only, summary_info_only, md_info_only = self._run_compare(
+            [base[1]], [head[1]], fail_on_regression=True
+        )
+        self.assertEqual(rc_info_only, 0)
+        self.assertEqual(summary_info_only["gated_compared"], 0)
+        self.assertEqual(summary_info_only["informational"], 1)
+        self.assertIn("No gated benchmarks compared", md_info_only)
+
+        # Missing informational metric still fails --fail-on-regression (catches broken parsers).
+        rc_missing, summary_missing, _ = self._run_compare(
+            base[:2], [head[0]], fail_on_regression=True
+        )
+        self.assertEqual(rc_missing, 1)
+        self.assertEqual(summary_missing["missing"], 1)
+        missing_by_id = {c["id"]: c for c in summary_missing["comparisons"]}
+        self.assertFalse(missing_by_id["nvme/cold_reads/t4/p99_us"]["gated"])
+        self.assertEqual(missing_by_id["nvme/cold_reads/t4/p99_us"]["status"], "missing")
+
+        # Explicit non-informational "metric" must not be overridden by a colliding ID suffix.
+        colliding_base = [
+            {
+                "id": "micro/custom/p99_ns",
+                "suite": "micro",
+                "name": "custom::p99_ns",
+                "metric": "median_ns",
+                "value": 200.0,
+                "unit": "ns",
+                "higher_is_better": False,
+            }
+        ]
+        colliding_head = [dict(colliding_base[0], value=400.0)]
+        rc_colliding, summary_colliding, _ = self._run_compare(
+            colliding_base, colliding_head, fail_on_regression=True
+        )
+        self.assertEqual(rc_colliding, 1)
+        self.assertEqual(summary_colliding["regressions"], 1)
+        self.assertTrue(summary_colliding["comparisons"][0]["gated"])
+        self.assertEqual(summary_colliding["comparisons"][0]["status"], "regression")
+
 
 class TestColdReadsMultiDirProbing(unittest.TestCase):
     FAKE_DISK_RESTART_LEGACY = f"""\
