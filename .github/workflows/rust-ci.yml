@@ -5,12 +5,14 @@ on:
     branches:
       - main
   pull_request:
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
 
-# A new push to a PR cancels that PR's older run. A run on main is alone in its group, so it
-# always finishes.
+# A new push to a PR cancels that PR's older run. A run on main or merge_group is alone in its
+# group, so it always finishes.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
@@ -139,10 +141,23 @@ jobs:
 
       - name: Find changes to what the check is built from
         id: paths
+        env:
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
+          set -euo pipefail
+          paths=(Cargo.lock '*Cargo.toml' src models bench fuzz 'flake.*' .github)
           # A push to main always checks.
-          if [ "$GITHUB_EVENT_NAME" = push ] || ! git diff --quiet HEAD^ HEAD -- \
-            Cargo.lock '*Cargo.toml' src models bench fuzz 'flake.*' .github; then
+          if [ "${GITHUB_EVENT_NAME:-}" = push ]; then
+            echo changed=true >> "$GITHUB_OUTPUT"
+          elif [ "${GITHUB_EVENT_NAME:-}" = merge_group ]; then
+            # A merge group may batch multiple PRs, so diff against its base SHA.
+            # Fail open if the base SHA is missing, cannot be fetched, or diff errors.
+            if [ -z "${MERGE_GROUP_BASE_SHA:-}" ] || \
+              ! git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE_SHA" || \
+              ! git diff --quiet FETCH_HEAD..HEAD -- "${paths[@]}"; then
+              echo changed=true >> "$GITHUB_OUTPUT"
+            fi
+          elif ! git diff --quiet HEAD^ HEAD -- "${paths[@]}"; then
             echo changed=true >> "$GITHUB_OUTPUT"
           fi
 
@@ -159,7 +174,7 @@ jobs:
         run: nix build -L .#bench-smoke
 
   # Builds every dependency in an empty store and saves the store, once for each key. Only a
-  # push to main saves: a PR reads the stores main saved and cannot write one.
+  # push to main saves: a PR or merge group reads the stores main saved and cannot write one.
   nix-store:
     if: github.event_name == 'push'
     name: nix-store (${{ matrix.os }})
