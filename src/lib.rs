@@ -9,6 +9,8 @@ compile_error!("Enable the verus feature with cargo verus focus --features verus
 
 mod cache;
 mod io;
+#[cfg(feature = "simulation")]
+pub mod sim;
 
 use std::num::NonZeroU32;
 
