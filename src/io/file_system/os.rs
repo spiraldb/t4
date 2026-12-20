@@ -51,9 +51,16 @@ impl FileSystem {
         Ok(OpenFile(file))
     }
 
-    /// Every write through it lands at the file's end.
-    pub(crate) fn open_to_append(&self, path: &Path) -> io::Result<OpenFile> {
-        let file = File::options().append(true).open(path)?;
+    /// Creates or truncates `path`, writes `bytes`, and returns an append handle to that exact
+    /// inode so a subsequent `rename` retains the open descriptor without reopening by pathname.
+    pub(crate) fn write_and_open_to_append(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> io::Result<OpenFile> {
+        let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+        file.set_len(0)?;
+        file.write_all(bytes)?;
         Ok(OpenFile(file))
     }
 
@@ -66,6 +73,7 @@ impl FileSystem {
     }
 
     /// Made, or truncated: nothing the cache writes is synced (`doc/13-persistence.md`).
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::fs::write(path, bytes)
     }

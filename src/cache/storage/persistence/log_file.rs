@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -6,7 +8,8 @@ use super::log::{BootId, DiskLog, LogEntry};
 use super::{LogBase, LogReader, LogWriter, VersionOnDisk};
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::disk::CacheFileOwner;
-use crate::cache::{BlockKey, ChunkId};
+use crate::cache::storage::index::PathTable;
+use crate::cache::{BlockKey, ChunkId, FileVersionId};
 use crate::io::file_system::{FileIdentity, FileSystem, OpenFile};
 use crate::io::sync::{Mutex, MutexGuard};
 
@@ -15,10 +18,14 @@ pub(in crate::cache) struct PersistenceLog {
     path: PathBuf,
     layout: CacheLayout,
     boot: BootId,
+    max_log_bytes: NonZeroU64,
     append: Mutex<Option<LogAppend>>,
 }
 
 impl PersistenceLog {
+    /// Default appended record bytes before online log compaction (64 MiB).
+    pub(in crate::cache) const DEFAULT_MAX_LOG_BYTES: u64 = 64 << 20;
+
     pub(in crate::cache) fn at(
         file_system: &FileSystem,
         path: &Path,
@@ -27,6 +34,10 @@ impl PersistenceLog {
     ) -> io::Result<Option<Self>> {
         let boot = BootId::current(file_system).ok();
         Self::at_in_boot(file_system, path, opened, chunks_per_file, boot)
+    }
+
+    pub(in crate::cache) fn set_max_log_bytes(&mut self, max_log_bytes: NonZeroU64) {
+        self.max_log_bytes = max_log_bytes;
     }
 
     /// With no boot id, nothing could tell a log of another boot, and without a file's creation
@@ -38,6 +49,13 @@ impl PersistenceLog {
         chunks_per_file: u32,
         boot: Option<BootId>,
     ) -> io::Result<Option<Self>> {
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let path = if path.is_relative() {
+            std::env::current_dir()?.join(path)
+        } else {
+            path.to_owned()
+        };
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         let path = path.to_owned();
         let files = opened.iter().map(FileStamp::of).collect::<Option<_>>();
         let (Some(boot), Some(files)) = (boot, files) else {
@@ -56,6 +74,8 @@ impl PersistenceLog {
                 files,
             },
             boot,
+            max_log_bytes: NonZeroU64::new(Self::DEFAULT_MAX_LOG_BYTES)
+                .expect("default max log bytes is non-zero"),
             append: Mutex::new(None),
         }))
     }
@@ -74,25 +94,215 @@ impl PersistenceLog {
         self.replace_base(kept.unwrap_or(&empty))
     }
 
-    fn replace_base(&self, base: &LogBase) -> io::Result<()> {
+    fn write_base_file(&self, base: &LogBase) -> io::Result<(OpenFile, u64)> {
+        self.write_base_file_inner(base, None, || {})
+    }
+
+    fn write_base_file_inner<F: FnOnce()>(
+        &self,
+        base: &LogBase,
+        expected_target: Option<FileIdentity>,
+        after_rename: F,
+    ) -> io::Result<(OpenFile, u64)> {
         let mut temporary = self.path.as_os_str().to_owned();
         temporary.push(".tmp");
         let temporary = PathBuf::from(temporary);
-        let base = DiskLog::base(base, &self.layout, self.boot);
-        let written = (self.file_system)
-            .write(&temporary, &base)
-            .and_then(|()| self.file_system.rename(&temporary, &self.path));
-        if written.is_err() {
+        let encoded = DiskLog::base(base, &self.layout, self.boot);
+        let file = (self.file_system)
+            .write_and_open_to_append(&temporary, &encoded)
+            .and_then(|file| {
+                if let Some(expected) = expected_target {
+                    let matches = self
+                        .file_system
+                        .open_existing(&self.path, false)
+                        .and_then(|target| target.identity())
+                        .is_ok_and(|id| id == expected);
+                    if !matches {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "the persistence log pathname changed before publication",
+                        ));
+                    }
+                }
+                self.file_system.rename(&temporary, &self.path)?;
+                after_rename();
+                Ok(file)
+            });
+        if file.is_err() {
             let _ = self.file_system.remove(&temporary);
         }
-        written?;
-        let file = self.file_system.open_to_append(&self.path)?;
-        *self.append.lock().unwrap() = Some(LogAppend::new(file));
+        Ok((file?, encoded.len() as u64))
+    }
+
+    fn known_versions_of(base: &LogBase) -> HashSet<u64> {
+        base.versions()
+            .iter()
+            .map(|version| version.version().id().get())
+            .collect()
+    }
+
+    fn read_exact_len(file: &OpenFile, expected_bytes: u64) -> io::Result<Option<Vec<u8>>> {
+        if file.size()? != expected_bytes {
+            return Ok(None);
+        }
+        let len = usize::try_from(expected_bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "log file exceeds usize"))?;
+        let mut out = vec![0u8; len];
+        let mut offset = 0usize;
+        while offset < len {
+            match file.read_at(&mut out[offset..], offset as u64) {
+                Ok(0) => break,
+                Ok(read) => offset += read,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if offset != len {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    fn replace_base(&self, base: &LogBase) -> io::Result<()> {
+        let (file, base_bytes) = self.write_base_file(base)?;
+        *self.append.lock().unwrap() = Some(LogAppend::new(
+            file,
+            base_bytes,
+            Self::known_versions_of(base),
+        ));
         Ok(())
     }
 
     pub(in crate::cache) fn changes(&self) -> LogChanges<'_> {
         LogChanges(self.append.lock().unwrap())
+    }
+
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    pub(in crate::cache::storage) fn pending_metadata_counts(&self) -> (usize, usize) {
+        self.append
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or((0, 0), |append| {
+                (append.pending.len(), append.known_versions.len())
+            })
+    }
+
+    pub(in crate::cache) fn knows_version(&self, version: FileVersionId) -> bool {
+        self.append
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|append| !append.failed && append.known_versions.contains(&version.get()))
+    }
+
+    /// Atomically rebases the log in place once appended records reach
+    /// `max_log_bytes.max(base_bytes)`, amortizing base-rewrite bytes against appended records.
+    ///
+    /// Runs between disk writer batches while holding the append lock, retiring any version
+    /// omitted from the compacted base out of `paths` so future reads allocate a fresh version
+    /// id `>= compacted.next_id()`.
+    pub(in crate::cache) fn compact_if_needed(&self, paths: &PathTable) -> io::Result<bool> {
+        self.compact_if_needed_inner(paths, || {}, || {})
+    }
+
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    pub(super) fn compact_if_needed_with_hooks(
+        &self,
+        paths: &PathTable,
+        after_replay: impl FnOnce(),
+        after_rename: impl FnOnce(),
+    ) -> io::Result<bool> {
+        self.compact_if_needed_inner(paths, after_replay, after_rename)
+    }
+
+    fn compact_if_needed_inner(
+        &self,
+        paths: &PathTable,
+        after_replay: impl FnOnce(),
+        after_rename: impl FnOnce(),
+    ) -> io::Result<bool> {
+        let mut guard = self.append.lock().unwrap();
+        let Some(append) = guard.as_mut() else {
+            return Ok(false);
+        };
+        if append.abandoned {
+            return Ok(false);
+        }
+        if append.failed {
+            return Err(io::Error::other(
+                "the persistence log failed; disk writes are closed",
+            ));
+        }
+        let threshold = self.max_log_bytes.get().max(append.base_bytes);
+        if append.appended_bytes < threshold {
+            return Ok(false);
+        }
+        append.write_pending()?;
+        let Some(expected_bytes) = append.base_bytes.checked_add(append.appended_bytes) else {
+            let _ = append.file.set_size(0);
+            append.mark_failed();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the persistence log byte length overflowed",
+            ));
+        };
+        let open_identity = match append.file.identity() {
+            Ok(id) => id,
+            Err(error) => {
+                append.mark_failed();
+                return Err(error);
+            }
+        };
+        let verified = self
+            .file_system
+            .open_existing(&self.path, false)
+            .and_then(|current| {
+                if current.identity()? != open_identity {
+                    return Ok(None);
+                }
+                Self::read_exact_len(&current, expected_bytes)
+            });
+        let bytes = match verified {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                append.mark_failed();
+                return Err(error);
+            }
+        };
+        let Some(replayed) = bytes
+            .as_deref()
+            .and_then(|bytes| DiskLog::replay_complete(bytes, &self.layout, self.boot))
+        else {
+            let _ = append.file.set_size(0);
+            append.mark_failed();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the persistence log could not be replayed completely for compaction",
+            ));
+        };
+        after_replay();
+        let next_id = replayed.next_id().max(paths.next_id());
+        let compacted = LogBase::new(next_id, replayed.into_versions());
+        let (file, base_bytes) =
+            match self.write_base_file_inner(&compacted, Some(open_identity), after_rename) {
+                Ok(written) => written,
+                Err(error) => {
+                    if error.kind() == io::ErrorKind::InvalidData {
+                        let _ = append.file.set_size(0);
+                    }
+                    append.mark_failed();
+                    return Err(error);
+                }
+            };
+        let known_versions = Self::known_versions_of(&compacted);
+        append.file = file;
+        append.base_bytes = base_bytes;
+        append.appended_bytes = 0;
+        append.known_versions = known_versions;
+        paths.retain_versions(&append.known_versions);
+        Ok(true)
     }
 
     /// Appends what the last batch left pending, which a kill loses.
@@ -103,10 +313,7 @@ impl PersistenceLog {
         }
     }
 
-    #[cfg(all(
-        feature = "object-store",
-        any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
-    ))]
+    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
     pub(in crate::cache) fn abandon(&self) {
         if let Some(append) = self.append.lock().unwrap().as_mut() {
             append.abandoned = true;
@@ -149,8 +356,17 @@ impl LogChanges<'_> {
         append.write_pending()
     }
 
+    pub(in crate::cache) fn knows_version(&self, version: FileVersionId) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|append| !append.failed && append.known_versions.contains(&version.get()))
+    }
+
     pub(in crate::cache) fn path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
-        if let Some(append) = self.0.as_mut() {
+        if let Some(append) = self.0.as_mut()
+            && !append.failed
+        {
+            append.known_versions.insert(version.id().get());
             let named = VersionOnDisk::new(path.into(), e_tag.into(), version, Vec::new());
             append.pending.push(LogEntry::Path(named));
         }
@@ -158,7 +374,9 @@ impl LogChanges<'_> {
 
     /// The chunk table handed `chunk` out free, and the index names `block` there.
     pub(in crate::cache) fn add(&mut self, block: BlockKey, chunk: ChunkId) {
-        if let Some(append) = self.0.as_mut() {
+        if let Some(append) = self.0.as_mut()
+            && !append.failed
+        {
             append.pending.push(LogEntry::Add {
                 version: block.file_version().get(),
                 index: block.index(),
@@ -169,7 +387,9 @@ impl LogChanges<'_> {
 
     /// The index stopped naming `chunk`, under this lock, so each chunk is freed once.
     pub(in crate::cache) fn free(&mut self, chunk: ChunkId) {
-        if let Some(append) = self.0.as_mut() {
+        if let Some(append) = self.0.as_mut()
+            && !append.failed
+        {
             append.pending.push(LogEntry::Free(chunk.index()));
         }
     }
@@ -178,18 +398,30 @@ impl LogChanges<'_> {
 struct LogAppend {
     file: OpenFile,
     pending: Vec<LogEntry>,
+    base_bytes: u64,
+    appended_bytes: u64,
+    known_versions: HashSet<u64>,
     failed: bool,
     abandoned: bool,
 }
 
 impl LogAppend {
-    fn new(file: OpenFile) -> Self {
+    fn new(file: OpenFile, base_bytes: u64, known_versions: HashSet<u64>) -> Self {
         Self {
             file,
             pending: Vec::new(),
+            base_bytes,
+            appended_bytes: 0,
+            known_versions,
             failed: false,
             abandoned: false,
         }
+    }
+
+    fn mark_failed(&mut self) {
+        self.failed = true;
+        self.pending = Vec::new();
+        self.known_versions = HashSet::new();
     }
 
     fn write_pending(&mut self) -> io::Result<()> {
@@ -201,10 +433,12 @@ impl LogAppend {
         if self.pending.is_empty() {
             return Ok(());
         }
-        if let Err(error) = self.file.append(&DiskLog::record(&self.pending)) {
-            self.failed = true;
+        let record = DiskLog::record(&self.pending);
+        if let Err(error) = self.file.append(&record) {
+            self.mark_failed();
             return Err(error);
         }
+        self.appended_bytes = self.appended_bytes.saturating_add(record.len() as u64);
         self.pending.clear();
         Ok(())
     }
@@ -302,10 +536,14 @@ mod tests {
         let path = directory.path().join("log");
         let file_system = FileSystem::default();
         file_system.write(&path, &[]).unwrap();
-        let mut append = LogAppend::new(file_system.open_existing(&path, false).unwrap());
+        let mut append = LogAppend::new(
+            file_system.open_existing(&path, false).unwrap(),
+            0,
+            HashSet::new(),
+        );
         append.pending.push(LogEntry::Free(0));
         assert!(append.write_pending().is_err());
-        append.file = file_system.open_to_append(&path).unwrap();
+        append.file = file_system.write_and_open_to_append(&path, &[]).unwrap();
         assert!(append.write_pending().is_err());
         assert!(file_system.read(&path).unwrap().is_empty());
     }

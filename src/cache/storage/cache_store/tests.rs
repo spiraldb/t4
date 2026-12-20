@@ -2683,3 +2683,460 @@ fn no_room_promotion_fallback_quarantines_truncation_injected_on_disk_read_start
         }
     });
 }
+
+#[test]
+fn online_log_compaction_bounds_log_and_recovers_warm_across_restarts() {
+    use std::num::NonZeroU64;
+
+    const OBJECTS: usize = 72;
+    const MAX_LOG_BYTES: u64 = 4096;
+    let payloads: Vec<Vec<u8>> = (0..OBJECTS)
+        .map(|i| {
+            let mut bytes = vec![((i * 17 + 3) % 251) as u8; MIB as usize];
+            bytes[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            bytes
+        })
+        .collect();
+    let names: Vec<String> = (0..OBJECTS)
+        .map(|i| {
+            format!(
+                "compaction/churn/partition-0000/segment-{i:04}-padding-to-exercise-log-growth.parquet"
+            )
+        })
+        .collect();
+
+    crate::io::test_schedule::TestSchedule::check(move || {
+        for &abandon_on_restart in TruncationFixture::RESTART_MODES {
+            let file_system = FileSystem::default();
+            let open = || {
+                let file = DiskFile::new("cache".into(), 4 * MIB);
+                let disk = CacheFiles::open(
+                    &file_system,
+                    &[file],
+                    Some(Path::new("cache.log")),
+                    NonZeroU32::new(8).unwrap(),
+                    true,
+                )
+                .unwrap()
+                .with_max_log_bytes(NonZeroU64::new(MAX_LOG_BYTES).unwrap())
+                .keeping_free(0);
+                let policy = Arc::new(TestPolicy::new());
+                policy.set_admit(Admit::Disk);
+                let cache = ObjectCache::new(
+                    NonZeroU32::new(2).unwrap(),
+                    disk,
+                    Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+                )
+                .unwrap();
+                (cache, policy)
+            };
+
+            let (cache, _policy) = open();
+            let initial_base = file_system.read(Path::new("cache.log")).unwrap().len() as u64;
+            let mut prev_len = initial_base;
+            let mut max_len = initial_base;
+            let mut compactions = 0usize;
+
+            for i in 0..OBJECTS {
+                let file = cache.resolve(names[i].as_bytes(), Some("v1"), MIB).unwrap();
+                let (out, fetches) = read_through(&cache, &file, &payloads[i], 0..MIB);
+                assert_eq!(fetches, [0..MIB]);
+                assert_eq!(out, payloads[i]);
+
+                let len = file_system.read(Path::new("cache.log")).unwrap().len() as u64;
+                if len < prev_len {
+                    compactions += 1;
+                }
+                max_len = max_len.max(len);
+                prev_len = len;
+            }
+
+            assert!(
+                compactions >= 2,
+                "expected multiple online compactions, saw {compactions}"
+            );
+            let final_base = cache
+                .tiers
+                .disk()
+                .files
+                .log()
+                .unwrap()
+                .replay()
+                .expect("live log replays after online compaction");
+            // With 4 disk chunks, base_bytes is ~800 bytes and max_log_bytes is 4096.
+            assert!(
+                max_len <= MAX_LOG_BYTES + 2048,
+                "log size {max_len} exceeded bound near base_bytes + {MAX_LOG_BYTES}"
+            );
+            let persisted_before_close: Vec<usize> = final_base
+                .versions()
+                .iter()
+                .map(|v| {
+                    names
+                        .iter()
+                        .position(|name| name.as_bytes() == v.path())
+                        .expect("replayed path is one we wrote")
+                })
+                .collect();
+            if abandon_on_restart {
+                assert!(
+                    persisted_before_close.len() >= 3,
+                    "at least 3 of 4 resident disk blocks persisted before kill, got {}",
+                    persisted_before_close.len()
+                );
+            } else {
+                assert!(
+                    persisted_before_close.len() >= 3,
+                    "resident disk blocks persisted before clean drop"
+                );
+            }
+            cache.check_at_rest().unwrap();
+            TruncationFixture::close_for_restart(cache, abandon_on_restart);
+
+            let (restarted, _policy) = open();
+            let expected_warm: Vec<usize> = if abandon_on_restart {
+                persisted_before_close
+            } else {
+                (OBJECTS - 4..OBJECTS).collect()
+            };
+            for idx in expected_warm {
+                let file = restarted
+                    .resolve(names[idx].as_bytes(), Some("v1"), MIB)
+                    .unwrap();
+                let (out, fetches) = read_through(&restarted, &file, &payloads[idx], 0..MIB);
+                assert!(
+                    fetches.is_empty(),
+                    "abandon={abandon_on_restart}: object {idx} must recover warm with 0 fetches"
+                );
+                assert_eq!(out, payloads[idx]);
+            }
+            restarted.check_at_rest().unwrap();
+        }
+    });
+}
+
+#[test]
+fn pre_compaction_memory_only_version_never_poisons_compacted_log() {
+    use std::num::NonZeroU64;
+
+    let mem_data = vec![0xA5u8; MIB as usize];
+    let stale_data = vec![0x5Au8; MIB as usize];
+    let evictor_data = vec![0x33u8; MIB as usize];
+    let churn_data = vec![0xC3u8; MIB as usize];
+    let sentinel_data = vec![0x99u8; MIB as usize];
+
+    crate::io::test_schedule::TestSchedule::check(move || {
+        for &abandon_on_restart in TruncationFixture::RESTART_MODES {
+            let file_system = FileSystem::default();
+            let open = || {
+                let file = DiskFile::new("cache".into(), 4 * MIB);
+                let disk = CacheFiles::open(
+                    &file_system,
+                    &[file],
+                    Some(Path::new("cache.log")),
+                    NonZeroU32::new(8).unwrap(),
+                    true,
+                )
+                .unwrap()
+                .with_max_log_bytes(NonZeroU64::new(1024).unwrap())
+                .keeping_free(0);
+                let policy = Arc::new(TestPolicy::new());
+                let cache = ObjectCache::new(
+                    NonZeroU32::new(2).unwrap(),
+                    disk,
+                    Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+                )
+                .unwrap();
+                (cache, policy)
+            };
+
+            let (cache, policy) = open();
+
+            // 1. Cache `mem-only` in MemoryPool (0 disk blocks) and resolve a second handle
+            // (`stale-landed`) before compaction runs.
+            policy.set_admit(Admit::Memory);
+            policy.set_victim_action(VictimAction::ToDisk);
+            let mem_only_old = cache.resolve(b"mem-only", Some("v1"), MIB).unwrap();
+            let (out, _) = read_through(&cache, &mem_only_old, &mem_data, 0..MIB);
+            assert_eq!(out, mem_data);
+            assert!(matches!(
+                location(&cache, &mem_only_old, 0),
+                Some(Location::Memory(_))
+            ));
+            let stale_landed = cache.resolve(b"stale-landed", Some("v1"), MIB).unwrap();
+
+            // 2. Churn disk-admitted objects until online compaction runs while `mem-only` stays
+            // in MemoryPool with 0 disk blocks.
+            policy.set_admit(Admit::Disk);
+            let log = cache.tiers.disk().files.log().unwrap();
+            let mut step = 0usize;
+            while log.knows_version(mem_only_old.version().id()) {
+                let name = format!(
+                    "churn/disk-only-{step:04}-padding-to-trigger-compaction-quickly.parquet"
+                );
+                let f = cache.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
+                let (out, _) = read_through(&cache, &f, &churn_data, 0..MIB);
+                assert_eq!(out, churn_data);
+                step += 1;
+                assert!(step < 64, "compaction must fire within 64 disk writes");
+            }
+            assert!(!log.knows_version(mem_only_old.version().id()));
+            assert!(!log.knows_version(stale_landed.version().id()));
+            let compacted_next_id = log.replay().unwrap().next_id();
+
+            // 3a. Evict `mem-only`'s pre-compaction memory chunk via `VictimAction::ToDisk`:
+            // DiskWriter must drop it cleanly instead of logging an unlogged pre-compaction id.
+            policy.set_admit(Admit::Memory);
+            policy.set_victim_action(VictimAction::ToDisk);
+            for i in 0..2 {
+                let name = format!("mem-evictor-{i}");
+                let f = cache.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
+                let (out, _) = read_through(&cache, &f, &evictor_data, 0..MIB);
+                assert_eq!(out, evictor_data);
+            }
+            assert_eq!(
+                location(&cache, &mem_only_old, 0),
+                None,
+                "pre-compaction memory victim must be dropped, never written to disk"
+            );
+
+            // 3b. A pre-compaction DiskMove::Landed must serve bytes via `leave_uncached` without
+            // writing to disk or poisoning the log.
+            policy.set_admit(Admit::Disk);
+            let (out, _) = read_through(&cache, &stale_landed, &stale_data, 0..MIB);
+            assert_eq!(out, stale_data);
+            assert_eq!(location(&cache, &stale_landed, 0), None);
+            assert!(log.replay().is_some(), "log still replays cleanly");
+
+            // 3c. Re-resolve `mem-only`: must get a fresh id >= compacted.next_id() and spill to disk.
+            let mem_only_fresh = cache.resolve(b"mem-only", Some("v1"), MIB).unwrap();
+            assert!(
+                mem_only_fresh.version().id().get() >= compacted_next_id,
+                "retired path must get a fresh id >= {compacted_next_id}"
+            );
+            let (out, fetches) = read_through(&cache, &mem_only_fresh, &mem_data, 0..MIB);
+            assert_eq!(fetches, [0..MIB]);
+            assert_eq!(out, mem_data);
+            assert!(matches!(
+                location(&cache, &mem_only_fresh, 0),
+                Some(Location::Disk(_))
+            ));
+
+            // Write one more object to another disk chunk so `mem-only`'s Add is flushed even on kill.
+            let sentinel = cache.resolve(b"sentinel", Some("v1"), MIB).unwrap();
+            let (out, _) = read_through(&cache, &sentinel, &sentinel_data, 0..MIB);
+            assert_eq!(out, sentinel_data);
+
+            assert!(log.replay().is_some());
+            cache.check_at_rest().unwrap();
+            TruncationFixture::close_for_restart(cache, abandon_on_restart);
+
+            // 4. Restart and verify `mem-only` recovers warm with 0 fetches!
+            let (restarted, _policy) = open();
+            let mem_only_after = restarted.resolve(b"mem-only", Some("v1"), MIB).unwrap();
+            let (out, fetches) = read_through(&restarted, &mem_only_after, &mem_data, 0..MIB);
+            assert!(
+                fetches.is_empty(),
+                "abandon={abandon_on_restart}: mem-only must recover warm with 0 fetches"
+            );
+            assert_eq!(out, mem_data);
+            restarted.check_at_rest().unwrap();
+        }
+    });
+}
+
+#[test]
+fn replaced_version_disk_chunk_evicted_after_compaction_keeps_log_replayable() {
+    use std::num::NonZeroU64;
+
+    let v1_data = vec![0x11u8; MIB as usize];
+    let v2_data = vec![0x22u8; MIB as usize];
+    let churn_data = vec![0x44u8; MIB as usize];
+    let final_data = vec![0x88u8; MIB as usize];
+
+    crate::io::test_schedule::TestSchedule::check(move || {
+        let file_system = FileSystem::default();
+        let open = || {
+            // 16 disk chunks so compaction fires before `v1_chunk` is evicted.
+            let file = DiskFile::new("cache".into(), 16 * MIB);
+            let disk = CacheFiles::open(
+                &file_system,
+                &[file],
+                Some(Path::new("cache.log")),
+                NonZeroU32::new(8).unwrap(),
+                true,
+            )
+            .unwrap()
+            .with_max_log_bytes(NonZeroU64::new(512).unwrap())
+            .keeping_free(0);
+            let policy = Arc::new(TestPolicy::new());
+            policy.set_admit(Admit::Disk);
+            let cache = ObjectCache::new(
+                NonZeroU32::new(2).unwrap(),
+                disk,
+                Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+            )
+            .unwrap();
+            (cache, policy)
+        };
+
+        let (cache, policy) = open();
+        // 1. Put `target@v1` on disk chunk 0.
+        let v1 = cache.resolve(b"target", Some("v1"), MIB).unwrap();
+        let (out, _) = read_through(&cache, &v1, &v1_data, 0..MIB);
+        assert_eq!(out, v1_data);
+        let v1_chunk = disk_chunk(&cache, &v1, 0);
+
+        // 2. Replace `target` with `v2` (cached only in memory so `v1` stays on disk chunk 0).
+        policy.set_admit(Admit::Memory);
+        let v2 = cache.resolve(b"target", Some("v2"), MIB).unwrap();
+        let (out, _) = read_through(&cache, &v2, &v2_data, 0..MIB);
+        assert_eq!(out, v2_data);
+
+        // 3. Write enough distinct objects to trigger online compaction while `v1_chunk` is still
+        // published on disk.
+        policy.set_admit(Admit::Disk);
+        let log = cache.tiers.disk().files.log().unwrap();
+        let mut step = 0usize;
+        while log.knows_version(v1.version().id()) {
+            let name = format!(
+                "replace-churn-{step:04}-padding-to-trigger-online-compaction-before-eviction.parquet"
+            );
+            let f = cache.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
+            let (out, _) = read_through(&cache, &f, &churn_data, 0..MIB);
+            assert_eq!(out, churn_data);
+            step += 1;
+            assert!(step < 14, "compaction must fire before disk fills");
+        }
+        // `v1` was omitted from the compacted base even though `v1_chunk` is still published!
+        assert_eq!(location(&cache, &v1, 0), Some(Location::Disk(v1_chunk)));
+        assert!(cache.tiers.evict_from_disk(v1_chunk));
+
+        // Now write a fresh object into disk, forcing `flush()` of any pending entries.
+        let fresh = cache.resolve(b"after-evict", Some("v1"), MIB).unwrap();
+        let (out, _) = read_through(&cache, &fresh, &final_data, 0..MIB);
+        assert_eq!(out, final_data);
+        assert!(log.replay().is_some(), "log must remain replayable");
+        cache.check_at_rest().unwrap();
+        drop(cache);
+
+        let (restarted, _policy) = open();
+        let fresh = restarted.resolve(b"after-evict", Some("v1"), MIB).unwrap();
+        let (out, fetches) = read_through(&restarted, &fresh, &final_data, 0..MIB);
+        assert!(fetches.is_empty(), "restarted cache serves warm");
+        assert_eq!(out, final_data);
+    });
+}
+
+#[test]
+fn online_compaction_failure_closes_disk_writes_gracefully() {
+    use std::num::NonZeroU64;
+
+    let initial_data = vec![0x61u8; MIB as usize];
+    let churn_data = vec![0x62u8; MIB as usize];
+    let post_fail_data = vec![0x63u8; MIB as usize];
+
+    crate::io::test_schedule::TestSchedule::check(move || {
+        let file_system = FileSystem::default();
+        let open = || {
+            let file = DiskFile::new("cache".into(), 4 * MIB);
+            let disk = CacheFiles::open(
+                &file_system,
+                &[file],
+                Some(Path::new("cache.log")),
+                NonZeroU32::new(8).unwrap(),
+                true,
+            )
+            .unwrap()
+            .with_max_log_bytes(NonZeroU64::new(512).unwrap())
+            .keeping_free(0);
+            let policy = Arc::new(TestPolicy::new());
+            policy.set_admit(Admit::Disk);
+            let cache = ObjectCache::new(
+                NonZeroU32::new(2).unwrap(),
+                disk,
+                Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+            )
+            .unwrap();
+            (cache, policy)
+        };
+
+        let (cache, policy) = open();
+        let kept_file = cache.resolve(b"kept-on-disk", Some("v1"), MIB).unwrap();
+        let (out, _) = read_through(&cache, &kept_file, &initial_data, 0..MIB);
+        assert_eq!(out, initial_data);
+
+        // Inject ENOSPC on `cache.log.tmp` so the first online compaction fails.
+        file_system.fail_writes_to(Path::new("cache.log.tmp"));
+        let mut step = 0usize;
+        while !cache.tiers.disk().files.chunks().is_closed() {
+            let name = format!("fail-churn-{step:04}-padding-to-hit-cap.parquet");
+            let f = cache.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
+            let (out, _) = read_through(&cache, &f, &churn_data, 0..MIB);
+            assert_eq!(out, churn_data);
+            step += 1;
+            assert!(step < 64, "compaction failure must close disk writes");
+        }
+
+        // Disk writes are closed per Decision 12, but reads of disk, memory, and remote still work!
+        assert!(cache.tiers.disk().files.chunks().is_closed());
+        policy.set_admit(Admit::Memory);
+        let after = cache
+            .resolve(b"memory-still-works", Some("v1"), MIB)
+            .unwrap();
+        let (out, _) = read_through(&cache, &after, &post_fail_data, 0..MIB);
+        assert_eq!(out, post_fail_data);
+        let (out, fetches) = read_through(&cache, &after, &post_fail_data, 0..MIB);
+        assert!(fetches.is_empty(), "memory tier keeps serving hits");
+        assert_eq!(out, post_fail_data);
+
+        // The untouched pre-failure log still replays cleanly.
+        assert!(cache.tiers.disk().files.log().unwrap().replay().is_some());
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn consecutive_failed_data_writes_still_trigger_online_compaction() {
+    use std::num::NonZeroU64;
+
+    let block_data = vec![0x64u8; MIB as usize];
+    crate::io::test_schedule::TestSchedule::check(move || {
+        let file_system = FileSystem::default();
+        let file = DiskFile::new("cache".into(), 4 * MIB);
+        let disk = CacheFiles::open(
+            &file_system,
+            &[file],
+            Some(Path::new("cache.log")),
+            NonZeroU32::new(8).unwrap(),
+            true,
+        )
+        .unwrap()
+        .with_max_log_bytes(NonZeroU64::new(512).unwrap())
+        .keeping_free(0);
+        let policy = Arc::new(TestPolicy::new());
+        policy.set_admit(Admit::Disk);
+        let cache = ObjectCache::new(
+            NonZeroU32::new(2).unwrap(),
+            disk,
+            Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+        )
+        .unwrap();
+
+        file_system.fail_data_writes_to(Path::new("cache"));
+        for step in 0..64usize {
+            let name = format!("data-write-fail-{step:04}-padding-for-log-growth.parquet");
+            let f = cache.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
+            let (out, _) = read_through(&cache, &f, &block_data, 0..MIB);
+            assert_eq!(out, block_data);
+            cache.wait_for_disk_writes();
+        }
+
+        let log_len = file_system.read(Path::new("cache.log")).unwrap().len();
+        assert!(
+            log_len < 1024,
+            "expected online compaction across failed data writes, got {log_len} bytes"
+        );
+        assert!(cache.tiers.disk().files.log().unwrap().replay().is_some());
+    });
+}

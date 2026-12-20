@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
@@ -135,6 +135,13 @@ impl CacheFiles {
         self.kept.take()
     }
 
+    pub(in crate::cache) fn with_max_log_bytes(mut self, max_log_bytes: NonZeroU64) -> Self {
+        if let Some(log) = &mut self.log {
+            log.set_max_log_bytes(max_log_bytes);
+        }
+        self
+    }
+
     #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache) fn keeping_free(mut self, keep_free: u64) -> Self {
         if let Some(headroom) = &mut self.headroom {
@@ -206,6 +213,12 @@ impl CacheFiles {
     pub(in crate::cache::storage) fn mark_truncated(&self) {
         self.truncated.store(true, Ordering::Release);
         self.chunks.close();
+    }
+
+    pub(in crate::cache::storage) fn invalidate_owners_for_restart(&self) {
+        if let Some(headroom) = &self.headroom {
+            headroom.clear_leading_owners();
+        }
     }
 
     pub(in crate::cache::storage) fn lock_quarantine_gate(&self) -> MutexGuard<'_, bool> {

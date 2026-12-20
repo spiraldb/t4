@@ -56,6 +56,25 @@ impl DiskLog {
     /// A log of another boot starts cold: a machine crash may lose a record whose later chunk
     /// write landed.
     pub(super) fn replay(bytes: &[u8], layout: &CacheLayout, boot: BootId) -> Option<LogBase> {
+        Self::replay_records(bytes, layout, boot, true)
+    }
+
+    /// Strict replay for live online compaction: every appended record must be complete, with no
+    /// torn tail permitted.
+    pub(super) fn replay_complete(
+        bytes: &[u8],
+        layout: &CacheLayout,
+        boot: BootId,
+    ) -> Option<LogBase> {
+        Self::replay_records(bytes, layout, boot, false)
+    }
+
+    fn replay_records(
+        bytes: &[u8],
+        layout: &CacheLayout,
+        boot: BootId,
+        allow_torn_tail: bool,
+    ) -> Option<LogBase> {
         let mut input = LogReader { bytes };
         if input.take(8)? != Self::MAGIC
             || input.u32()? != Self::FORMAT
@@ -78,8 +97,8 @@ impl DiskLog {
                         replay.apply(LogEntry::decode(&mut record)?)?;
                     }
                 }
-                NextRecord::TornTail => break,
-                NextRecord::Corrupt => return None,
+                NextRecord::TornTail if allow_torn_tail => break,
+                NextRecord::TornTail | NextRecord::Corrupt => return None,
             }
         }
         Some(replay.into_base())

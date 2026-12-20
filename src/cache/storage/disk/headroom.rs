@@ -81,6 +81,12 @@ impl DriveHeadroom {
                 .is_ok_and(|free| free >= self.keep_free)
         })
     }
+
+    pub(super) fn clear_leading_owners(&self) {
+        for monitored in &self.drives {
+            CacheFileOwner::clear_leading_owners(std::slice::from_ref(&monitored.drive));
+        }
+    }
 }
 
 #[cfg(all(unix, test, not(feature = "shuttle")))]

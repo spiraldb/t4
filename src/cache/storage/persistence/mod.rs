@@ -73,6 +73,10 @@ impl LogBase {
         &self.versions
     }
 
+    pub(in crate::cache) fn into_versions(self) -> Vec<VersionOnDisk> {
+        self.versions
+    }
+
     fn encode(&self, layout: &CacheLayout) -> Vec<u8> {
         let mut out = LogWriter::default();
         Self::encode_header(layout, &mut out);

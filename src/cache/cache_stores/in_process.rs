@@ -1,4 +1,4 @@
-use std::num::{NonZeroU8, NonZeroU32};
+use std::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use std::ops::Range;
 #[cfg(unix)]
 use std::path::Path;
@@ -18,7 +18,8 @@ use crate::cache::policy::{
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::{
-    CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead, TierWork,
+    CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead,
+    PersistenceLog, TierWork,
 };
 use crate::io::error::{Error, Result};
 use crate::io::file_system::FileSystem;
@@ -40,6 +41,7 @@ pub(in crate::cache) struct TierSettings {
     memory_chunks: NonZeroU32,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
+    max_log_bytes: NonZeroU64,
     queue_depth: NonZeroU32,
     direct_io: bool,
     placement: PlacementSource,
@@ -48,6 +50,10 @@ pub(in crate::cache) struct TierSettings {
 impl TierSettings {
     pub(in crate::cache) fn set_clock(&mut self, clock: crate::io::time::Clock) {
         self.clock = clock;
+    }
+
+    pub(in crate::cache) fn set_max_log_bytes(&mut self, max_log_bytes: NonZeroU64) {
+        self.max_log_bytes = max_log_bytes;
     }
 
     pub(in crate::cache) fn new(
@@ -65,6 +71,8 @@ impl TierSettings {
             memory_chunks,
             disk_files,
             log_file,
+            max_log_bytes: NonZeroU64::new(PersistenceLog::DEFAULT_MAX_LOG_BYTES)
+                .expect("default max log bytes is non-zero"),
             queue_depth,
             direct_io,
             placement: placement.map_or(PlacementSource::Clock, PlacementSource::Given),
@@ -105,13 +113,16 @@ impl InProcessCacheStore {
         let disk = if tiers.disk_files.is_empty() {
             None
         } else {
-            Some(CacheFiles::open(
-                &tiers.file_system,
-                &tiers.disk_files,
-                tiers.log_file.as_deref(),
-                tiers.queue_depth,
-                tiers.direct_io,
-            )?)
+            Some(
+                CacheFiles::open(
+                    &tiers.file_system,
+                    &tiers.disk_files,
+                    tiers.log_file.as_deref(),
+                    tiers.queue_depth,
+                    tiers.direct_io,
+                )?
+                .with_max_log_bytes(tiers.max_log_bytes),
+            )
         };
         let disk_chunks = disk.as_ref().map(|files| {
             NonZeroU32::new(files.chunks().chunk_count())
