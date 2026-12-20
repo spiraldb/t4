@@ -27,9 +27,9 @@ struct Args {
     /// The cache to read.
     #[arg(long, value_enum)]
     cache: DiskCacheKind,
-    /// The directory the cache keeps its files in, on the drives measured.
-    #[arg(long)]
-    dir: PathBuf,
+    /// Directory for cache files (repeatable; one cache file per directory for multi-drive striping).
+    #[arg(long, required = true)]
+    dir: Vec<PathBuf>,
     /// The 1 MiB blocks the cache holds and each pass reads: 128 GiB unless set.
     #[arg(long, default_value_t = 128 << 10)]
     blocks: u64,
@@ -69,22 +69,51 @@ struct DriveSample {
 }
 
 impl DriveRequests {
-    fn new(dir: &std::path::Path) -> Result<Self, Error> {
+    fn new(dirs: &[PathBuf]) -> Result<Self, Error> {
         use std::os::unix::fs::MetadataExt;
-        let dev = std::fs::metadata(dir)?.dev();
-        // Linux's encoding of a device number.
+        let diskstats = std::fs::read_to_string("/proc/diskstats").unwrap_or_default();
+        let mut dev_numbers: Vec<(u64, u64)> = dirs
+            .iter()
+            .map(|dir| Ok(Self::device_numbers(std::fs::metadata(dir)?.dev())))
+            .collect::<Result<_, Error>>()?;
+        dev_numbers.sort_unstable();
+        dev_numbers.dedup();
+
+        let mut devices = Vec::new();
+        for numbers in dev_numbers {
+            if let Some(name) = Self::device_name(&diskstats, numbers) {
+                devices.extend(Self::leaf_devices(name));
+            }
+        }
+        devices.sort_unstable();
+        devices.dedup();
+        Ok(Self { devices })
+    }
+
+    /// Linux's encoding of a device number.
+    fn device_numbers(dev: u64) -> (u64, u64) {
         let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
         let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-        let name = std::fs::read_to_string("/proc/diskstats")
-            .unwrap_or_default()
-            .lines()
-            .find_map(|line| {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                let number = |at: usize| fields.get(at)?.parse::<u64>().ok();
-                (number(0)? == major && number(1)? == minor).then(|| fields[2].to_owned())
-            });
-        let devices = name.map_or_else(Vec::new, |name| {
-            let members: Vec<String> = std::fs::read_dir(format!("/sys/block/{name}/slaves"))
+        (major, minor)
+    }
+
+    fn device_name(diskstats: &str, (major, minor): (u64, u64)) -> Option<String> {
+        diskstats.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let number = |at: usize| fields.get(at)?.parse::<u64>().ok();
+            (number(0)? == major && number(1)? == minor).then(|| fields[2].to_owned())
+        })
+    }
+
+    fn leaf_devices(name: String) -> Vec<String> {
+        let mut stack = vec![name];
+        let mut visited = std::collections::HashSet::new();
+        let mut leaves = Vec::new();
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            let members: Vec<String> = std::fs::read_dir(format!("/sys/block/{current}/slaves"))
                 .map(|entries| {
                     entries
                         .filter_map(|entry| {
@@ -94,12 +123,12 @@ impl DriveRequests {
                 })
                 .unwrap_or_default();
             if members.is_empty() {
-                vec![name]
+                leaves.push(current);
             } else {
-                members
+                stack.extend(members);
             }
-        });
-        Ok(Self { devices })
+        }
+        leaves
     }
 
     fn sample(&self) -> Option<DriveSample> {
@@ -375,7 +404,9 @@ impl ColdReads {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args = Args::parse();
-    std::fs::create_dir_all(&args.dir)?;
+    for dir in &args.dir {
+        std::fs::create_dir_all(dir)?;
+    }
     let blocks = Arc::new(Blocks::new(args.blocks));
     let source = Arc::new(RequestCounter::default());
     let counted = Arc::new(CountedStore::new(blocks.store(), Arc::clone(&source)));
@@ -397,7 +428,7 @@ async fn main() -> Result<(), Error> {
     let cache = Arc::into_inner(reads.cache).expect("no read holds the cache between passes");
     reads.cache = Arc::new(cache.settled().await?);
 
-    let probe = HostProbe::new(std::slice::from_ref(&args.dir))?;
+    let probe = HostProbe::new(&args.dir)?;
     let drive_requests = DriveRequests::new(&args.dir)?;
     let variant = args
         .label
@@ -451,4 +482,68 @@ async fn main() -> Result<(), Error> {
         out.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn cli_accepts_single_and_repeated_dirs() {
+        let single = Args::parse_from([
+            "cold_reads",
+            "--cache",
+            "t4",
+            "--dir",
+            "/tmp/a",
+            "--out",
+            "/tmp/out.csv",
+        ]);
+        assert_eq!(single.dir, vec![PathBuf::from("/tmp/a")]);
+
+        let multi = Args::parse_from([
+            "cold_reads",
+            "--cache",
+            "t4",
+            "--dir",
+            "/tmp/a",
+            "--dir",
+            "/tmp/b",
+            "--dir",
+            "/tmp/c",
+            "--out",
+            "/tmp/out.csv",
+        ]);
+        assert_eq!(
+            multi.dir,
+            vec![
+                PathBuf::from("/tmp/a"),
+                PathBuf::from("/tmp/b"),
+                PathBuf::from("/tmp/c"),
+            ]
+        );
+
+        let help = Args::command().render_help().to_string();
+        assert!(
+            help.contains("repeatable"),
+            "--help should advertise repeatable --dir: {help}"
+        );
+    }
+
+    #[test]
+    fn drive_requests_resolves_diskstats_device_names() {
+        let diskstats = " 259       0 nvme0n1 10 0 80 5 0 0 0 0 0 5 5\n\
+                          259       1 nvme1n1 20 0 160 8 0 0 0 0 0 8 8\n";
+        assert_eq!(
+            DriveRequests::device_name(diskstats, (259, 0)).as_deref(),
+            Some("nvme0n1")
+        );
+        assert_eq!(
+            DriveRequests::device_name(diskstats, (259, 1)).as_deref(),
+            Some("nvme1n1")
+        );
+        assert_eq!(DriveRequests::device_name(diskstats, (259, 9)), None);
+    }
 }
