@@ -25,6 +25,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
+
 
 TIME_UNIT_TO_NS = {
     "ns": 1.0,
@@ -197,13 +202,32 @@ def find_executable(target_dir: Path, name: str, is_bench: bool = False) -> Path
     return candidates[0]
 
 
-@functools.lru_cache(maxsize=1)
-def can_prlimit_memlock() -> bool:
-    if platform.system() != "Linux" or os.geteuid() != 0 or not shutil.which("prlimit"):
-        return False
-    true_bin = shutil.which("true") or "/bin/true"
+# Raise soft RLIMIT_NOFILE to at least 65536 when lower (e.g. sudo's default 1024)
+# so multi-file competitors like foyer-tuned at 16k blocks never hit EMFILE.
+BENCH_NOFILE_LIMIT = 65536
+
+
+def prlimit_nofile_candidates() -> list[str]:
+    if resource is None:
+        return []
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or soft >= BENCH_NOFILE_LIMIT:
+        return []
+    if hard == resource.RLIM_INFINITY:
+        return [f"--nofile={BENCH_NOFILE_LIMIT}:unlimited"]
+    if hard >= BENCH_NOFILE_LIMIT:
+        return [f"--nofile={BENCH_NOFILE_LIMIT}:{hard}"]
+    candidates: list[str] = []
+    if os.geteuid() == 0:
+        candidates.append(f"--nofile={BENCH_NOFILE_LIMIT}:{BENCH_NOFILE_LIMIT}")
+    if hard > soft:
+        candidates.append(f"--nofile={hard}:{hard}")
+    return candidates
+
+
+def probe_prlimit_flag(flag: str, true_bin: str) -> bool:
     probe = subprocess.run(
-        ["prlimit", "--memlock=unlimited:unlimited", true_bin],
+        ["prlimit", flag, true_bin],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         timeout=5,
@@ -212,12 +236,28 @@ def can_prlimit_memlock() -> bool:
     return probe.returncode == 0
 
 
+@functools.lru_cache(maxsize=1)
+def prlimit_flags() -> tuple[str, ...]:
+    if platform.system() != "Linux" or not shutil.which("prlimit"):
+        return ()
+    true_bin = shutil.which("true") or "/bin/true"
+    flags: list[str] = []
+    if os.geteuid() == 0 and probe_prlimit_flag("--memlock=unlimited:unlimited", true_bin):
+        flags.append("--memlock=unlimited:unlimited")
+    for candidate in prlimit_nofile_candidates():
+        if probe_prlimit_flag(candidate, true_bin):
+            flags.append(candidate)
+            break
+    return tuple(flags)
+
+
 def wrap_command(cmd: list[str], bench_cpus: str | None) -> list[str]:
     wrapped = list(cmd)
     if bench_cpus and shutil.which("taskset"):
         wrapped = ["taskset", "-c", bench_cpus] + wrapped
-    if can_prlimit_memlock():
-        wrapped = ["prlimit", "--memlock=unlimited:unlimited"] + wrapped
+    flags = prlimit_flags()
+    if flags:
+        wrapped = ["prlimit", *flags] + wrapped
     return wrapped
 
 
