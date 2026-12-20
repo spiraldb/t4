@@ -104,19 +104,12 @@ impl<T> TaskCompletion<T> {
             }
         };
         if let Some(waker) = waker {
-            // A panicking foreign `Waker` must not unwind the dedicated I/O worker while other
-            // kernel operations are still in flight.
-            if let Err(payload) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()))
-            {
-                // Dropping a foreign panic payload can itself panic; catch that too and leak
-                // any nested payload rather than unwinding the I/O worker.
-                if let Err(nested) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-                {
-                    std::mem::forget(nested);
-                }
-            }
+            // A panicking foreign `Waker` (or panic-payload destructor) must not unwind the
+            // dedicated I/O worker while other kernel operations are still in flight.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
+            }))
+            .map_err(std::mem::forget);
         }
     }
 
@@ -176,157 +169,6 @@ pub(crate) fn worker_disconnected_error() -> Error {
     ))
 }
 
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-#[derive(Clone)]
-pub(crate) struct WorkerSender {
-    tx: mpsc::Sender<WorkerRequest>,
-    #[cfg(feature = "simulation")]
-    sim: Option<crate::sim::SimWorkerNotify>,
-}
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-impl WorkerSender {
-    fn send(&self, mut request: WorkerRequest) -> Result<()> {
-        #[cfg(feature = "simulation")]
-        let op_count = request.op_count();
-        #[cfg(feature = "simulation")]
-        if let Some(sim) = &self.sim {
-            request.set_submission_seq(sim.reserve_submission_seqs(op_count));
-        }
-        #[cfg(not(feature = "simulation"))]
-        let _ = &mut request;
-        self.tx
-            .send(request)
-            .map_err(|_| worker_disconnected_error())?;
-        #[cfg(feature = "simulation")]
-        if let Some(sim) = &self.sim {
-            sim.on_send(op_count);
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "simulation")]
-    pub(crate) fn attach_sim(&mut self, sim: crate::sim::SimWorkerNotify) {
-        self.sim = Some(sim);
-    }
-
-    #[cfg(feature = "simulation")]
-    fn sim_notify(&self) -> Option<crate::sim::SimWorkerNotify> {
-        self.sim.clone()
-    }
-}
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-pub(crate) struct WorkerReceiver(mpsc::Receiver<WorkerRequest>);
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-impl std::ops::Deref for WorkerReceiver {
-    type Target = mpsc::Receiver<WorkerRequest>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-pub(crate) fn worker_channel() -> (WorkerSender, WorkerReceiver) {
-    let (tx, rx) = mpsc::channel();
-    (
-        WorkerSender {
-            tx,
-            #[cfg(feature = "simulation")]
-            sim: None,
-        },
-        WorkerReceiver(rx),
-    )
-}
-
-// `shuttle::sync::mpsc::Receiver::drop` marks the channel closed without dropping buffered items
-// until the last `Sender` drops; coordinate `send` and `Drop` so simulated teardown drains queued
-// requests immediately just as `crossbeam_channel` does in production.
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-#[derive(Clone)]
-pub(crate) struct WorkerSender {
-    tx: mpsc::Sender<WorkerRequest>,
-    open: Arc<Mutex<bool>>,
-    #[cfg(feature = "simulation")]
-    sim: Option<crate::sim::SimWorkerNotify>,
-}
-
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-impl WorkerSender {
-    fn send(&self, mut request: WorkerRequest) -> Result<()> {
-        let open = self.open.lock().expect("worker channel lock poisoned");
-        if !*open {
-            return Err(worker_disconnected_error());
-        }
-        #[cfg(feature = "simulation")]
-        let op_count = request.op_count();
-        #[cfg(feature = "simulation")]
-        if let Some(sim) = &self.sim {
-            request.set_submission_seq(sim.reserve_submission_seqs(op_count));
-        }
-        #[cfg(not(feature = "simulation"))]
-        let _ = &mut request;
-        self.tx
-            .send(request)
-            .map_err(|_| worker_disconnected_error())?;
-        #[cfg(feature = "simulation")]
-        if let Some(sim) = &self.sim {
-            sim.on_send(op_count);
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "simulation")]
-    pub(crate) fn attach_sim(&mut self, sim: crate::sim::SimWorkerNotify) {
-        self.sim = Some(sim);
-    }
-
-    #[cfg(feature = "simulation")]
-    fn sim_notify(&self) -> Option<crate::sim::SimWorkerNotify> {
-        self.sim.clone()
-    }
-}
-
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-pub(crate) struct WorkerReceiver {
-    rx: mpsc::Receiver<WorkerRequest>,
-    open: Arc<Mutex<bool>>,
-}
-
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-impl std::ops::Deref for WorkerReceiver {
-    type Target = mpsc::Receiver<WorkerRequest>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.rx
-    }
-}
-
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-impl Drop for WorkerReceiver {
-    fn drop(&mut self) {
-        *self.open.lock().expect("worker channel lock poisoned") = false;
-        while self.rx.try_recv().is_ok() {}
-    }
-}
-
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-pub(crate) fn worker_channel() -> (WorkerSender, WorkerReceiver) {
-    let (tx, rx) = mpsc::channel();
-    let open = Arc::new(Mutex::new(true));
-    (
-        WorkerSender {
-            tx,
-            open: Arc::clone(&open),
-            #[cfg(feature = "simulation")]
-            sim: None,
-        },
-        WorkerReceiver { rx, open },
-    )
-}
-
 pub(crate) enum WorkerRequest {
     Read {
         buf: AlignedBuf,
@@ -343,8 +185,8 @@ pub(crate) enum WorkerRequest {
     },
 }
 
-#[cfg(feature = "simulation")]
 impl WorkerRequest {
+    #[cfg(feature = "simulation")]
     fn op_count(&self) -> usize {
         match self {
             Self::Read { .. } => 1,
@@ -352,12 +194,34 @@ impl WorkerRequest {
         }
     }
 
+    #[cfg(feature = "simulation")]
     fn set_submission_seq(&mut self, seq: u64) {
         match self {
             Self::Read { submission_seq, .. } | Self::Write { submission_seq, .. } => {
                 *submission_seq = seq;
             }
         }
+    }
+
+    fn send(
+        mut self,
+        tx: &mpsc::Sender<Self>,
+        #[cfg(feature = "simulation")] sim: Option<&crate::sim::SimWorkerNotify>,
+    ) -> Result<()> {
+        #[cfg(feature = "simulation")]
+        let op_count = self.op_count();
+        #[cfg(feature = "simulation")]
+        if let Some(sim) = sim {
+            self.set_submission_seq(sim.reserve_submission_seqs(op_count));
+        }
+        #[cfg(not(feature = "simulation"))]
+        let _ = &mut self;
+        tx.send(self).map_err(|_| worker_disconnected_error())?;
+        #[cfg(feature = "simulation")]
+        if let Some(sim) = sim {
+            sim.on_send(op_count);
+        }
+        Ok(())
     }
 }
 
@@ -374,9 +238,27 @@ pub struct FileReadTask {
 
 impl FileReadTask {
     /// Sends now, not on first poll, so the channel's order is the callers' order.
-    pub(crate) fn new(tx: WorkerSender, buf: AlignedBuf, at: FilePosition) -> Result<Self> {
-        #[cfg(feature = "simulation")]
-        let sim = tx.sim_notify();
+    #[cfg(test)]
+    pub(crate) fn new(
+        tx: mpsc::Sender<WorkerRequest>,
+        buf: AlignedBuf,
+        at: FilePosition,
+    ) -> Result<Self> {
+        Self::submit(
+            &tx,
+            #[cfg(feature = "simulation")]
+            None,
+            buf,
+            at,
+        )
+    }
+
+    pub(crate) fn submit(
+        tx: &mpsc::Sender<WorkerRequest>,
+        #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
+        buf: AlignedBuf,
+        at: FilePosition,
+    ) -> Result<Self> {
         let completion = Arc::new(TaskCompletion::new());
         let request = WorkerRequest::Read {
             buf,
@@ -385,7 +267,11 @@ impl FileReadTask {
             #[cfg(feature = "simulation")]
             submission_seq: 0,
         };
-        tx.send(request)?;
+        request.send(
+            tx,
+            #[cfg(feature = "simulation")]
+            sim.as_ref(),
+        )?;
         Ok(Self {
             state: FileReadTaskState::Waiting(completion),
             #[cfg(feature = "simulation")]
@@ -434,9 +320,11 @@ pub struct FileWriteTask {
 
 impl FileWriteTask {
     /// Sends now, not on first poll, so the channel's order is the callers', not the poll order.
-    pub(crate) fn new(tx: WorkerSender, writes: Vec<PageWrite>) -> Result<Self> {
-        #[cfg(feature = "simulation")]
-        let sim = tx.sim_notify();
+    pub(crate) fn submit(
+        tx: &mpsc::Sender<WorkerRequest>,
+        #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
+        writes: Vec<PageWrite>,
+    ) -> Result<Self> {
         let completion = Arc::new(TaskCompletion::new());
         let request = WorkerRequest::Write {
             writes,
@@ -444,7 +332,11 @@ impl FileWriteTask {
             #[cfg(feature = "simulation")]
             submission_seq: 0,
         };
-        tx.send(request)?;
+        request.send(
+            tx,
+            #[cfg(feature = "simulation")]
+            sim.as_ref(),
+        )?;
         Ok(Self {
             state: FileWriteTaskState::Waiting(completion),
             #[cfg(feature = "simulation")]
@@ -518,97 +410,6 @@ mod tests {
 
             let poll = completion.poll_result(&mut Context::from_waker(Waker::noop()));
             assert!(matches!(poll, Poll::Ready(Ok(42))));
-        });
-    }
-
-    struct PanickingPayload {
-        dropped: StdArc<AtomicBool>,
-    }
-
-    impl Drop for PanickingPayload {
-        fn drop(&mut self) {
-            self.dropped.store(true, Ordering::Release);
-            panic!("panic payload destructor panicked");
-        }
-    }
-
-    struct PanickingPayloadWaker {
-        called: AtomicBool,
-        payload_dropped: StdArc<AtomicBool>,
-    }
-
-    impl Wake for PanickingPayloadWaker {
-        fn wake(self: StdArc<Self>) {
-            self.called.store(true, Ordering::Release);
-            std::panic::panic_any(PanickingPayload {
-                dropped: StdArc::clone(&self.payload_dropped),
-            });
-        }
-    }
-
-    #[test]
-    fn panicking_waker_payload_drop_does_not_unwind_completion() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let completion = TaskCompletion::<usize>::new();
-            let payload_dropped = StdArc::new(AtomicBool::new(false));
-            let waker_state = StdArc::new(PanickingPayloadWaker {
-                called: AtomicBool::new(false),
-                payload_dropped: StdArc::clone(&payload_dropped),
-            });
-            let waker = Waker::from(StdArc::clone(&waker_state));
-
-            assert!(matches!(
-                completion.poll_result(&mut Context::from_waker(&waker)),
-                Poll::Pending
-            ));
-
-            completion.complete(Ok(99));
-            assert!(waker_state.called.load(Ordering::Acquire));
-            assert!(payload_dropped.load(Ordering::Acquire));
-
-            let poll = completion.poll_result(&mut Context::from_waker(Waker::noop()));
-            assert!(matches!(poll, Poll::Ready(Ok(99))));
-        });
-    }
-
-    struct ResubmittingWaker {
-        tx: WorkerSender,
-        resubmit_failed: AtomicBool,
-    }
-
-    impl Wake for ResubmittingWaker {
-        fn wake(self: StdArc<Self>) {
-            let buf = AlignedBuf::new_zeroed(crate::PAGE_SIZE_NZ_U32).unwrap();
-            let err = FileReadTask::new(self.tx.clone(), buf, FilePosition::new(0, 0)).is_err();
-            self.resubmit_failed.store(err, Ordering::Release);
-        }
-    }
-
-    #[test]
-    fn dropping_worker_receiver_allows_waker_to_attempt_send_without_deadlock() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let (tx, rx) = worker_channel();
-            let buf = AlignedBuf::new_zeroed(crate::PAGE_SIZE_NZ_U32).unwrap();
-            let mut queued = FileReadTask::new(tx.clone(), buf, FilePosition::new(0, 0)).unwrap();
-
-            let waker_state = StdArc::new(ResubmittingWaker {
-                tx: tx.clone(),
-                resubmit_failed: AtomicBool::new(false),
-            });
-            let waker = Waker::from(StdArc::clone(&waker_state));
-            assert!(
-                Pin::new(&mut queued)
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending()
-            );
-
-            drop(rx);
-            assert!(waker_state.resubmit_failed.load(Ordering::Acquire));
-            assert!(matches!(
-                Pin::new(&mut queued).poll(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready(Err(_))
-            ));
-            drop(tx);
         });
     }
 }

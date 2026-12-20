@@ -4,8 +4,8 @@ use std::any::Any;
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 
@@ -108,10 +108,7 @@ pub(super) struct ReadOutput {
     end: u64,
     asked: Range<u64>,
     padding_zeroed: bool,
-    /// Disjoint byte ranges claimed by `copy_in` or `lend` for overlap enforcement.
-    claimed: WrittenRanges,
-    /// Byte ranges synchronously initialized (`copy_in` and `new_zeroed_padding`).
-    /// Lent fills merge into this on `take_filled`.
+    /// Disjoint byte ranges covered by `copy_in`, `new_zeroed_padding`, or `lend`.
     written: WrittenRanges,
 }
 
@@ -134,12 +131,8 @@ impl ReadOutput {
             base.add(Self::index(asked.end - bounds.start))
                 .write_bytes(0, Self::index(bounds.end - asked.end));
         }
-        let head_padding = bounds.start..asked.start;
-        let tail_padding = asked.end..bounds.end;
         let mut output = Self::over_memory(asked, bounds, memory);
         output.padding_zeroed = true;
-        output.written.add(head_padding);
-        output.written.add(tail_padding);
         Ok(output)
     }
 
@@ -165,7 +158,6 @@ impl ReadOutput {
             len,
             place: OutputPlace::Kept { _keeper: keeper },
             incomplete: AtomicBool::new(false),
-            lent_written: Mutex::new(Vec::new()),
         };
         Ok(Self::over_memory(asked, bounds, memory))
     }
@@ -203,7 +195,6 @@ impl ReadOutput {
             end: bounds.end,
             asked,
             padding_zeroed: false,
-            claimed: WrittenRanges::default(),
             written: WrittenRanges::default(),
         }
     }
@@ -222,18 +213,20 @@ impl ReadOutput {
                 && pages.end <= self.end(),
             "{pages:?} are whole pages within the output"
         );
-        self.claimed.add_checked_non_overlapping(pages.clone());
+        self.written.add_checked_non_overlapping(pages.clone());
         let offset = Self::index(pages.start - self.start);
-        // SAFETY: whole pages inside the allocation, which no other write touches (`claimed`).
+        // SAFETY: whole pages inside the allocation, which no other write touches (`written`).
         let buffer = unsafe {
             let at = self.memory.ptr.add(offset);
             AlignedBuf::lent(at, len, Arc::clone(&self.memory) as _)
         };
+        let required = pages.start.max(self.asked.start)..pages.end.min(self.asked.end);
         let fill = OutputFill {
             memory: Some(Arc::clone(&self.memory)),
             pages,
+            required,
             offset,
-            written: WrittenRanges::default(),
+            filled: 0..0,
         };
         Ok((buffer, fill))
     }
@@ -277,23 +270,22 @@ impl ReadOutput {
             self.start <= range.start && range.end <= self.end(),
             "{range:?} lie within the output"
         );
-        self.claimed.add_checked_non_overlapping(range.clone());
-        // SAFETY: inside the allocation, and no other write touches the range (`claimed`).
+        self.written.add_checked_non_overlapping(range);
+        // SAFETY: inside the allocation, and no other write touches the range (`written`).
         unsafe {
             let to = self.memory.ptr.add(Self::index(at - self.start));
             to.as_ptr()
                 .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
         }
-        self.written.add(range);
     }
 
     #[cfg(any(unix, test))]
     pub(super) fn filled_in_place(self) -> bool {
-        self.take_filled(false).is_some()
+        self.take_filled().is_some()
     }
 
     pub(super) fn into_bytes(self) -> Option<Bytes> {
-        let (memory, at, len) = self.take_filled(false)?;
+        let (memory, at, len) = self.take_filled()?;
         if len == 0 {
             return Some(Bytes::new());
         }
@@ -307,28 +299,13 @@ impl ReadOutput {
             self.padding_zeroed,
             "into_padded_bytes requires zeroed padding"
         );
-        let (memory, _, _) = self.take_filled(true)?;
+        let (memory, _, _) = self.take_filled()?;
         Some(Bytes::from_owner(PaddedFilledOutput(memory)))
     }
 
-    fn take_filled(mut self, require_padded: bool) -> Option<(OutputMemory, usize, usize)> {
+    fn take_filled(self) -> Option<(OutputMemory, usize, usize)> {
         let mut memory = Arc::try_unwrap(self.memory).ok()?;
-        if *memory.incomplete.get_mut() {
-            return None;
-        }
-        let lent_written = memory
-            .lent_written
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for range in lent_written.drain(..) {
-            self.written.add(range);
-        }
-        let required = if require_padded {
-            self.start..self.end
-        } else {
-            self.asked.clone()
-        };
-        if !self.written.covers(&required) {
+        if *memory.incomplete.get_mut() || !self.written.covers(&self.asked) {
             return None;
         }
         let at = Self::index(self.asked.start - self.start);
@@ -349,14 +326,15 @@ impl ReadOutput {
     }
 }
 
-/// Tracks initialized bytes for a lent `AlignedBuf`; dropping without `finish` or
-/// `assume_filled` poisons the output.
+/// Tracks contiguous initialization of a lent `AlignedBuf`; dropping without covering `required`
+/// via `finish` or calling `assume_filled` marks the output incomplete.
 #[derive(Debug)]
 pub(super) struct OutputFill {
     memory: Option<Arc<OutputMemory>>,
     pages: Range<u64>,
+    required: Range<u64>,
     offset: usize,
-    written: WrittenRanges,
+    filled: Range<u64>,
 }
 
 impl OutputFill {
@@ -384,19 +362,28 @@ impl OutputFill {
             std::ptr::eq(buf.as_ptr(), expected_ptr),
             "OutputFill::copy_in must receive the AlignedBuf lent with this OutputFill"
         );
-        self.written.add_checked_non_overlapping(at..end);
-        buf.copy_in(ReadOutput::index(at - self.pages.start), bytes);
+        if !bytes.is_empty() {
+            assert!(
+                self.filled.is_empty() || self.filled.end == at,
+                "{at}..{end} must append contiguously to {:?}",
+                self.filled
+            );
+            self.filled = if self.filled.is_empty() {
+                at..end
+            } else {
+                self.filled.start..end
+            };
+            buf.copy_in(ReadOutput::index(at - self.pages.start), bytes);
+        }
     }
 
     pub(super) fn finish(mut self) {
-        if let Some(memory) = self.memory.take()
-            && !self.written.ranges.is_empty()
+        if self.required.is_empty()
+            || (!self.filled.is_empty()
+                && self.filled.start <= self.required.start
+                && self.required.end <= self.filled.end)
         {
-            let mut lent_written = memory
-                .lent_written
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            lent_written.extend(self.written.ranges.drain(..));
+            self.memory = None;
         }
     }
 
@@ -406,13 +393,7 @@ impl OutputFill {
     ///
     /// Every byte of the lent `AlignedBuf` (`self.pages`) must have been initialized.
     pub(super) unsafe fn assume_filled(mut self) {
-        if let Some(memory) = self.memory.take() {
-            let mut lent_written = memory
-                .lent_written
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            lent_written.push(self.pages.clone());
-        }
+        self.memory = None;
     }
 }
 
@@ -430,7 +411,6 @@ struct OutputMemory {
     len: usize,
     place: OutputPlace,
     incomplete: AtomicBool,
-    lent_written: Mutex<Vec<Range<u64>>>,
 }
 
 enum OutputPlace {
@@ -471,7 +451,6 @@ impl OutputMemory {
             len,
             place: OutputPlace::Allocated(layout),
             incomplete: AtomicBool::new(false),
-            lent_written: Mutex::new(Vec::new()),
         })
     }
 
@@ -953,7 +932,7 @@ mod tests {
         if omit_index.is_some() {
             assert!(output.into_bytes().is_none());
         } else {
-            assert_eq!(output.claimed.ranges, vec![start..end]);
+            assert_eq!(output.written.ranges, vec![start..end]);
             let expected_asked =
                 &expected_full[(asked.start - start) as usize..(asked.end - start) as usize];
             if zeroed && u.arbitrary::<bool>()? {

@@ -2176,6 +2176,147 @@ fn reboot_retires_dead_open_handles_immediately_without_double_credit_on_drop() 
     );
 }
 
+#[test]
+fn manual_simulation_writer_panic_recovers_slot_wakes_waiters_and_fails_shutdown() {
+    struct PanickingSimPolicy {
+        inner: FixedPlacementPolicy,
+        panic_on_disk: AtomicBool,
+    }
+
+    impl t4::policy::PlacementPolicy for PanickingSimPolicy {
+        fn on_memory_hit(&self, chunk: t4::policy::ChunkId, read: &t4::policy::BlockRead<'_>) {
+            self.inner.on_memory_hit(chunk, read);
+        }
+        fn on_disk_hit(
+            &self,
+            chunk: t4::policy::ChunkId,
+            read: &t4::policy::BlockRead<'_>,
+        ) -> t4::policy::DiskHit {
+            self.inner.on_disk_hit(chunk, read)
+        }
+        fn on_remote_read(&self, read: &t4::policy::BlockRead<'_>) -> Admit {
+            self.inner.on_remote_read(read)
+        }
+        fn on_admit(
+            &self,
+            tier: t4::policy::Tier,
+            chunk: t4::policy::ChunkId,
+            block: t4::policy::BlockKey,
+        ) {
+            if tier == t4::policy::Tier::Disk && self.panic_on_disk.load(Ordering::Acquire) {
+                panic!("simulated disk writer on_admit panic");
+            }
+            self.inner.on_admit(tier, chunk, block);
+        }
+        fn pick_memory_victims(&self, count: usize) -> Vec<t4::policy::MemoryVictim> {
+            self.inner.pick_memory_victims(count)
+        }
+        fn pick_disk_victims(&self, count: usize) -> Vec<t4::policy::ChunkId> {
+            self.inner.pick_disk_victims(count)
+        }
+    }
+
+    let sim = Simulation::manual(777);
+    let data = PatternBuilder::bytes(88, BLOCK as usize);
+    let store = ReferenceStore::new([
+        ("p0".into(), Some("v1".into()), data.clone()),
+        ("p1".into(), Some("v1".into()), data.clone()),
+        ("p2".into(), Some("v1".into()), data.clone()),
+    ]);
+    let cache = RemoteCache::builder(store)
+        .with_memory_capacity(4 * BLOCK)
+        .with_disk_file("sim_panic.cache", 2 * BLOCK)
+        .with_log_file("sim_panic.log")
+        .with_queue_depth(1)
+        .with_placement_policy(|sizes| PanickingSimPolicy {
+            inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
+            panic_on_disk: AtomicBool::new(true),
+        })
+        .with_simulation(&sim)
+        .build()
+        .unwrap();
+
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    // Fill the 1-slot DiskQueue (`p0`) so `p1` parks in `waiting_landings`.
+    let f0 = cache.open("p0", Some("v1".into()), BLOCK);
+    let mut fut0 = Box::pin(f0.read(0..4096, None));
+    assert_eq!(
+        match fut0.as_mut().poll(&mut noop_cx) {
+            Poll::Ready(Ok(bytes)) => bytes,
+            other => panic!("p0 should complete immediately from in-memory reference: {other:?}"),
+        },
+        data.slice(0..4096)
+    );
+    drop(fut0);
+    drop(f0);
+
+    let read_woken = Arc::new(WakeFlag(AtomicBool::new(false)));
+    let read_waker = Waker::from(Arc::clone(&read_woken));
+    let mut read_cx = Context::from_waker(&read_waker);
+    let f1 = cache.open("p1", Some("v1".into()), BLOCK);
+    let mut fut1 = Box::pin(f1.read(0..4096, None));
+    assert!(fut1.as_mut().poll(&mut read_cx).is_pending());
+
+    let shut_woken = Arc::new(WakeFlag(AtomicBool::new(false)));
+    let shut_waker = Waker::from(Arc::clone(&shut_woken));
+    let mut shut_cx = Context::from_waker(&shut_waker);
+    let mut shut_fut = Box::pin(cache.shutdown());
+    assert!(shut_fut.as_mut().poll(&mut shut_cx).is_pending());
+
+    // Step until `on_admit` panics inside `SimWriterSlot::step`.
+    let mut caught_panic = false;
+    for _ in 0..8 {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sim.step())) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => {
+                caught_panic = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        caught_panic,
+        "expected SimDiskWriter::step to unwind on on_admit panic"
+    );
+    assert!(
+        read_woken.0.load(Ordering::Acquire),
+        "SimWriterSlot::step unwind must wake waiting_landings"
+    );
+    assert!(
+        shut_woken.0.load(Ordering::Acquire),
+        "SimWriterSlot::step unwind must wake shutdown_wakers"
+    );
+
+    assert_eq!(
+        match fut1.as_mut().poll(&mut read_cx) {
+            Poll::Ready(Ok(bytes)) => bytes,
+            other => panic!("waiting read must complete after simulated writer panic: {other:?}"),
+        },
+        data.slice(0..4096)
+    );
+    assert!(
+        matches!(
+            shut_fut.as_mut().poll(&mut shut_cx),
+            Poll::Ready(Err(Error::Io(_)))
+        ),
+        "simulated shutdown() must report writer panic error"
+    );
+
+    // Log mutex must remain unpoisoned so subsequent new-path reads still succeed.
+    let exec = LocalExecutor::new(sim);
+    let f2 = cache.open("p2", Some("v1".into()), BLOCK);
+    assert_eq!(
+        exec.drive(f2.read(0..4096, None)).unwrap(),
+        data.slice(0..4096)
+    );
+    drop(shut_fut);
+    drop(fut1);
+    drop(f1);
+    drop(f2);
+    drop(cache);
+}
+
 #[cfg(feature = "object-store")]
 mod object_store_dst {
     use object_store::ObjectStoreExt;

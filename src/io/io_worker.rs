@@ -7,17 +7,10 @@ use crate::io::aligned_buf::AlignedBuf;
 use crate::io::common::BackendLoop;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::common::IoDriver;
-#[cfg(any(
-    unix,
-    feature = "simulation",
-    all(feature = "shuttle", any(test, t4_simulated))
-))]
-use crate::io::io_task::worker_channel;
-use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerSender};
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
-use crate::io::io_task::{WorkerReceiver, worker_disconnected_error};
+use crate::io::io_task::worker_disconnected_error;
+use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerRequest};
 use crate::io::sync::Arc;
-#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::sync::mpsc;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::sync::thread;
@@ -34,8 +27,10 @@ use crate::io::new_backend;
 #[derive(Clone)]
 pub struct IoWorker {
     // Before `_thread`, so it drops first: the worker sees its channel close before the join.
-    tx: WorkerSender,
+    tx: mpsc::Sender<WorkerRequest>,
     queue_depth: NonZeroU32,
+    #[cfg(feature = "simulation")]
+    sim: Option<crate::sim::SimWorkerNotify>,
     _thread: Arc<WorkerThread>,
 }
 
@@ -128,7 +123,7 @@ impl IoWorker {
             .collect::<Result<Vec<_>>>()?;
         let core = std::sync::Arc::clone(sim_files[0].core());
         let epoch = sim_files[0].process_epoch();
-        let (mut tx, rx) = worker_channel();
+        let (tx, rx) = mpsc::channel();
         let driver = crate::sim::SimDriver::new(
             std::sync::Arc::clone(&core),
             sim_files,
@@ -136,10 +131,10 @@ impl IoWorker {
         );
         let backend = BackendLoop::new(queue_depth.get() as usize, rx, driver);
         let (registration, notify) = core.register_io_worker(epoch, backend);
-        tx.attach_sim(notify);
         Ok(Self {
             tx,
             queue_depth,
+            sim: Some(notify),
             _thread: Arc::new(WorkerThread {
                 thread: None,
                 #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
@@ -158,9 +153,9 @@ impl IoWorker {
         queue_depth: NonZeroU32,
         #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
         unlock_on_drop: Vec<OpenFile>,
-        backend: impl FnOnce(WorkerReceiver) -> Result<BackendLoop<D>> + Send + 'static,
+        backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<BackendLoop<D>> + Send + 'static,
     ) -> Result<Self> {
-        let (tx, rx) = worker_channel();
+        let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
 
         let thread = thread::Builder::new()
@@ -183,6 +178,8 @@ impl IoWorker {
             Ok(Ok(())) => Ok(Self {
                 tx,
                 queue_depth,
+                #[cfg(feature = "simulation")]
+                sim: None,
                 _thread: Arc::new(WorkerThread {
                     thread: Some(thread),
                     #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
@@ -203,11 +200,22 @@ impl IoWorker {
     }
 
     pub fn read_at(&self, buf: AlignedBuf, at: FilePosition) -> Result<FileReadTask> {
-        FileReadTask::new(self.tx.clone(), buf, at)
+        FileReadTask::submit(
+            &self.tx,
+            #[cfg(feature = "simulation")]
+            self.sim.clone(),
+            buf,
+            at,
+        )
     }
 
     pub fn write(&self, writes: Vec<PageWrite>) -> Result<FileWriteTask> {
-        FileWriteTask::new(self.tx.clone(), writes)
+        FileWriteTask::submit(
+            &self.tx,
+            #[cfg(feature = "simulation")]
+            self.sim.clone(),
+            writes,
+        )
     }
 
     pub async fn read_exact_at(&self, buf: AlignedBuf, at: FilePosition) -> Result<AlignedBuf> {

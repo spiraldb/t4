@@ -7,7 +7,7 @@ use crate::cache::policy::Tier;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::Result;
 use crate::io::sync::thread::{self, Thread, ThreadId};
-use crate::io::sync::{Arc, Condvar, Mutex};
+use crate::io::sync::{Arc, Condvar, Mutex, mpsc};
 
 mod landed_block;
 
@@ -18,6 +18,7 @@ pub(super) struct PendingDisk {
     batch_size: usize,
     queue: Mutex<DiskQueue>,
     changed: Condvar,
+    waker_tx: Mutex<Option<mpsc::Sender<Vec<Waker>>>>,
     #[cfg(feature = "simulation")]
     sim: Option<crate::sim::Simulation>,
 }
@@ -213,8 +214,62 @@ impl PendingDisk {
             batch_size,
             queue: Mutex::default(),
             changed: Condvar::new(),
+            waker_tx: Mutex::new(None),
             #[cfg(feature = "simulation")]
             sim,
+        }
+    }
+
+    /// Invokes every waker with individual panic isolation. In threaded OS mode, dispatches
+    /// non-empty batches on a lazily spawned `t4-disk-waker` helper so an external `Waker::wake()`
+    /// blocked on an executor task mutex can never prevent `t4-disk-writer` from reaching
+    /// `writer_finished` during cancellation or final `Drop`.
+    fn wake_all(&self, wakers: Vec<Waker>) {
+        if wakers.is_empty() {
+            return;
+        }
+        #[cfg(feature = "simulation")]
+        if self.sim.is_some() {
+            Self::wake_batch(wakers);
+            return;
+        }
+        let sender = {
+            let mut guard = self
+                .waker_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                let (tx, rx) = mpsc::channel::<Vec<Waker>>();
+                if thread::Builder::new()
+                    .name("t4-disk-waker".into())
+                    .spawn(move || {
+                        while let Ok(batch) = rx.recv() {
+                            Self::wake_batch(batch);
+                        }
+                    })
+                    .is_ok()
+                {
+                    *guard = Some(tx);
+                }
+            }
+            guard.clone()
+        };
+        match sender {
+            Some(tx) => {
+                if let Err(err) = tx.send(wakers) {
+                    Self::wake_batch(err.0);
+                }
+            }
+            None => Self::wake_batch(wakers),
+        }
+    }
+
+    fn wake_batch(wakers: Vec<Waker>) {
+        for waker in wakers {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
+            }))
+            .map_err(std::mem::forget);
         }
     }
 
@@ -311,7 +366,7 @@ impl PendingDisk {
                     waiting_landings,
                 } => {
                     drop(queue);
-                    waiting_landings.into_iter().for_each(Waker::wake);
+                    self.wake_all(waiting_landings);
                     return Some(blocks);
                 }
                 QueueBatch::Stopped => return None,
@@ -337,7 +392,7 @@ impl PendingDisk {
                 blocks,
                 waiting_landings,
             } => {
-                waiting_landings.into_iter().for_each(Waker::wake);
+                self.wake_all(waiting_landings);
                 BatchPoll::Batch(blocks)
             }
             QueueBatch::Stopped => BatchPoll::Stopped,
@@ -360,15 +415,21 @@ impl PendingDisk {
         }
     }
 
-    fn mark_writer_finished(&self) {
+    fn finish_writer(&self, panicked: bool) {
         let wakers = {
             let mut queue = self.queue.lock().unwrap();
             queue.active = false;
+            queue.stopping = true;
+            if panicked {
+                queue.writer_panicked = true;
+            }
             queue.writer_finished = true;
             self.changed.notify_all();
-            queue.shutdown_wakers.take_all()
+            let mut wakers = queue.waiting_landings.take_all();
+            wakers.extend(queue.shutdown_wakers.take_all());
+            wakers
         };
-        wakers.into_iter().for_each(Waker::wake);
+        self.wake_all(wakers);
     }
 
     fn take_abandoned_on_panic(&self) -> Vec<PendingWrite> {
@@ -378,44 +439,24 @@ impl PendingDisk {
         std::mem::take(&mut queue.blocks)
     }
 
-    fn publish_writer_panicked(&self) {
-        let (waiting, shutdown) = {
-            let mut queue = self.queue.lock().unwrap();
-            queue.active = false;
-            queue.stopping = true;
-            queue.writer_panicked = true;
-            queue.writer_finished = true;
-            self.changed.notify_all();
-            (
-                queue.waiting_landings.take_all(),
-                queue.shutdown_wakers.take_all(),
-            )
-        };
-        for waker in waiting.into_iter().chain(shutdown) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
-        }
-    }
-
     pub(in crate::cache) fn has_panicked(&self) -> bool {
         self.queue.lock().unwrap().writer_panicked
     }
 
     #[cfg(feature = "simulation")]
     fn abort_for_crash(&self) -> Vec<PendingWrite> {
-        let (blocks, waiting, shutdown) = {
+        let (blocks, wakers) = {
             let mut queue = self.queue.lock().unwrap();
             queue.active = false;
             queue.stopping = true;
             queue.writer_finished = true;
             self.changed.notify_all();
-            (
-                std::mem::take(&mut queue.blocks),
-                queue.waiting_landings.take_all(),
-                queue.shutdown_wakers.take_all(),
-            )
+            let blocks = std::mem::take(&mut queue.blocks);
+            let mut wakers = queue.waiting_landings.take_all();
+            wakers.extend(queue.shutdown_wakers.take_all());
+            (blocks, wakers)
         };
-        waiting.into_iter().for_each(Waker::wake);
-        shutdown.into_iter().for_each(Waker::wake);
+        self.wake_all(wakers);
         blocks
     }
 
@@ -466,7 +507,7 @@ impl PendingDisk {
             let blocks = std::mem::take(&mut queue.blocks);
             (blocks, queue.waiting_landings.take_all())
         };
-        waiting.into_iter().for_each(Waker::wake);
+        self.wake_all(waiting);
         blocks
     }
 
@@ -587,11 +628,16 @@ impl DiskWriter {
                 }
                 let pending = &self.tiers.disk().pending;
                 pending.mark_stopping();
-                pending.wait_for_writer_finished().await;
+                let panicked = pending.wait_for_writer_finished().await;
                 if !sim.core().is_epoch_alive(*epoch) {
                     return Err(crashed_error());
                 }
                 sim.core().unregister_writer(*writer_id);
+                if panicked {
+                    return Err(crate::Error::Io(std::io::Error::other(
+                        "the disk writer panicked",
+                    )));
+                }
                 Ok(())
             }
         }
@@ -664,7 +710,7 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
                         }
                     }
                     self.finished = true;
-                    pending.mark_writer_finished();
+                    pending.finish_writer(false);
                     return true;
                 }
                 BatchPoll::Batch(batch) => {
@@ -711,6 +757,21 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
             }
         }
     }
+
+    fn on_panic(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.active_batch = None;
+        let pending = &self.tiers.disk().pending;
+        for write in pending.take_abandoned_on_panic() {
+            if let PendingWrite::Landed(landed) = write {
+                self.tiers.leave_uncached(landed);
+            }
+        }
+        pending.finish_writer(true);
+    }
 }
 
 impl Tiers {
@@ -723,10 +784,7 @@ impl Tiers {
 
         impl Drop for FinishGuard {
             fn drop(&mut self) {
-                if self.completed_normally {
-                    debug_assert!(self.tiers.is_none());
-                    self.pending.mark_writer_finished();
-                } else {
+                if !self.completed_normally {
                     let abandoned = self.pending.take_abandoned_on_panic();
                     if let Some(tiers) = self.tiers.take() {
                         for write in abandoned {
@@ -736,8 +794,9 @@ impl Tiers {
                         }
                         drop(tiers);
                     }
-                    self.pending.publish_writer_panicked();
                 }
+                debug_assert!(self.tiers.is_none());
+                self.pending.finish_writer(!self.completed_normally);
             }
         }
 

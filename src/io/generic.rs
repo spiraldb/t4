@@ -7,7 +7,7 @@ use crossbeam_channel::{Receiver, Select, Sender, unbounded};
 use crate::io::common::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
 use crate::io::file_system::OpenFile;
-use crate::io::io_task::{WorkerReceiver, WorkerRequest, worker_disconnected_error};
+use crate::io::io_task::{WorkerRequest, worker_disconnected_error};
 use crate::io::sync::mpsc;
 
 struct IoJob {
@@ -126,7 +126,7 @@ fn worker_loop(job_rx: Receiver<IoJob>, completion_tx: Sender<CompletionEvent>) 
 pub(crate) fn new_backend(
     files: Vec<OpenFile>,
     queue_depth: u32,
-    rx: WorkerReceiver,
+    rx: mpsc::Receiver<WorkerRequest>,
 ) -> Result<BackendLoop<GenericIoDriver>> {
     let queue_depth = queue_depth as usize;
     let driver = GenericIoDriver::new(files.into_iter().map(File::from).collect(), queue_depth)?;

@@ -48,16 +48,20 @@ impl ObjectCache {
             Location::Memory(in_memory.chunk()),
         );
         let mut changes = tiers.disk().files.log().map(|log| log.changes());
-        if tiers.blocks.replace_if(block, from, to) {
+        let replaced = tiers.blocks.replace_if(block, from, to);
+        if replaced {
             if let Some(log) = &mut changes {
                 log.free(on_disk.chunk());
             }
             on_disk.unpublish();
+        } else {
+            in_memory.unpublish();
+        }
+        drop(changes);
+        if replaced {
             tiers
                 .placement
                 .on_admit(Tier::Memory, in_memory.chunk(), block);
-        } else {
-            in_memory.unpublish();
         }
         Ok(Promotion::InMemory(in_memory))
     }
@@ -188,6 +192,7 @@ impl Tiers {
             }
             return kept;
         }
+        let mut admitted = Vec::with_capacity(moves.len());
         let mut changes = files.log().map(|log| log.changes());
         for (moving, writer) in moves {
             let block = moving.block();
@@ -207,13 +212,17 @@ impl Tiers {
                 if let DiskMove::Victim(victim) = &moving {
                     victim.unpublish();
                 }
-                self.placement.on_admit(Tier::Disk, on_disk.chunk(), block);
+                admitted.push((on_disk.chunk(), block));
             } else {
                 on_disk.unpublish();
             }
             if let DiskMove::Landed(landed) = moving {
                 self.leave_uncached(landed);
             }
+        }
+        drop(changes);
+        for (chunk, block) in admitted {
+            self.placement.on_admit(Tier::Disk, chunk, block);
         }
         kept
     }

@@ -863,7 +863,10 @@ mod tests {
             }
 
             fn wake_by_ref(self: &Arc<Self>) {
-                if std::thread::current().name() != Some("t4-disk-writer") {
+                if !matches!(
+                    std::thread::current().name(),
+                    Some("t4-disk-writer" | "t4-disk-waker")
+                ) {
                     return;
                 }
                 // Drop the live `waiting_landings` read once woken so `shutdown_fut` becomes the
@@ -1007,7 +1010,10 @@ mod tests {
             }
 
             fn wake_by_ref(self: &Arc<Self>) {
-                if std::thread::current().name() != Some("t4-disk-writer") {
+                if !matches!(
+                    std::thread::current().name(),
+                    Some("t4-disk-writer" | "t4-disk-waker")
+                ) {
                     return;
                 }
                 self.woke_on_writer.store(true, Ordering::Release);
@@ -1095,13 +1101,9 @@ mod tests {
             assert!(shutdown_fut.as_mut().poll(&mut cx).is_pending());
             drop(shutdown_fut);
 
-            let release_handle = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(15));
-                release_tx.send(()).unwrap();
-            });
+            release_tx.send(()).unwrap();
             drop(cache);
             drop(task_guard);
-            release_handle.join().unwrap();
             assert!(
                 !waker_state.woke_on_writer.load(Ordering::Acquire),
                 "cancelled shutdown future must remove its waker from shutdown_wakers"
@@ -1112,8 +1114,11 @@ mod tests {
         // `task_mutex`, cancels the read future, and drops the last `RemoteCache` while still
         // holding `task_mutex` BEFORE `t4-disk-writer` pops the next batch.
         {
-            let (cache, _, _, release_tx) =
-                GatedDiskEvict::build_and_park(dir.path(), "task-mutex-cancel-read", source);
+            let (cache, _, _, release_tx) = GatedDiskEvict::build_and_park(
+                dir.path(),
+                "task-mutex-cancel-read",
+                Arc::clone(&source),
+            );
             let mut noop_cx = Context::from_waker(Waker::noop());
             let f1 = cache.open("q-1", Some("v1".into()), mib);
             let mut fut1 = Box::pin(f1.read(0..4096, None));
@@ -1141,17 +1146,65 @@ mod tests {
             drop(fut2);
             drop(f2);
 
-            let release_handle = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(15));
-                release_tx.send(()).unwrap();
-            });
+            release_tx.send(()).unwrap();
             drop(cache);
             drop(task_guard);
-            release_handle.join().unwrap();
             assert!(
                 !waker_state.woke_on_writer.load(Ordering::Acquire),
                 "cancelled waiting_landings read must remove its waker before batch drain"
             );
+        }
+
+        // Sub-case D: `take_all()` transfers the `waiting_landings` waker and blocks inside
+        // `Waker::wake()` waiting for `task_mutex` BEFORE the executor cancels the read and drops
+        // the last `RemoteCache` under `task_mutex`. Because `t4-disk-waker` dispatches wakers off
+        // `t4-disk-writer`, `drop(cache)` finishes without deadlocking while `task_mutex` is held.
+        {
+            let (cache, _, _, release_tx) =
+                GatedDiskEvict::build_and_park(dir.path(), "task-mutex-post-take-cancel", source);
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            let f1 = cache.open("q-1", Some("v1".into()), mib);
+            let mut fut1 = Box::pin(f1.read(0..4096, None));
+            assert!(matches!(
+                fut1.as_mut().poll(&mut noop_cx),
+                Poll::Ready(Ok(_))
+            ));
+            drop(fut1);
+            drop(f1);
+
+            let task_mutex = Arc::new(Mutex::new(()));
+            let (wake_entered_tx, wake_entered_rx) = mpsc::channel();
+            let (wake_done_tx, wake_done_rx) = mpsc::channel();
+            let waker_state = Arc::new(TaskMutexWaker {
+                task_mutex: Arc::clone(&task_mutex),
+                woke_on_writer: AtomicBool::new(false),
+                wake_entered_tx: Mutex::new(Some(wake_entered_tx)),
+                wake_done_tx: Mutex::new(Some(wake_done_tx)),
+            });
+            let waker = Waker::from(Arc::clone(&waker_state));
+            let mut cx = Context::from_waker(&waker);
+
+            let task_guard = task_mutex.lock().unwrap();
+            let f2 = cache.open("q-2", Some("v1".into()), mib);
+            let mut fut2 = Box::pin(f2.read(0..4096, None));
+            assert!(fut2.as_mut().poll(&mut cx).is_pending());
+
+            // Unblock `t4-disk-writer` while holding `task_guard`: `take_all()` transfers `waker`
+            // to `t4-disk-waker`, which enters `wake_by_ref` and blocks on `task_mutex`.
+            release_tx.send(()).unwrap();
+            wake_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("waker entered after take_all() while executor holds task_mutex");
+
+            // Cancel `fut2` and drop the final `RemoteCache` handle under `task_mutex`.
+            drop(fut2);
+            drop(f2);
+            drop(cache);
+            drop(task_guard);
+
+            wake_done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("t4-disk-waker completes wake once task_mutex releases");
         }
     }
 
@@ -1301,10 +1354,88 @@ mod tests {
                 matches!(shut_res, Err(crate::Error::Io(_))),
                 "shutdown must report writer panic error, got {shut_res:?}"
             );
+
+            // Reading a brand-new path after `on_admit` panicked must succeed without encountering
+            // a poisoned `PersistenceLog` mutex.
+            let post_panic = cache.open("after-on-admit-panic", Some("v1".into()), mib);
+            assert_eq!(
+                block_on(post_panic.read(0..4096, None)).unwrap(),
+                data.slice(0..4096)
+            );
+            drop(post_panic);
+
             drop(shut_fut);
             drop(fut2);
             drop(f2);
             drop(cache);
+        }
+
+        // 3. A panicking waker registered in `waiting_landings` or `shutdown_wakers` during normal
+        // operation is isolated per waker so sibling waiters still receive their wakeups.
+        {
+            struct PanicWake(AtomicBool);
+            impl Wake for PanicWake {
+                fn wake(self: Arc<Self>) {
+                    self.0.store(true, Ordering::Release);
+                    panic!("injected waiting_landings / shutdown waker panic");
+                }
+            }
+
+            let (cache, _, _, release_tx) = GatedDiskEvict::build_and_park(
+                dir.path(),
+                "panicking-sibling-waker",
+                Arc::clone(&source),
+            );
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            let f1 = cache.open("q-1", Some("v1".into()), mib);
+            let mut fut1 = Box::pin(f1.read(0..4096, None));
+            assert!(matches!(
+                fut1.as_mut().poll(&mut noop_cx),
+                Poll::Ready(Ok(_))
+            ));
+            drop(fut1);
+            drop(f1);
+
+            let panic_read_flag = Arc::new(PanicWake(AtomicBool::new(false)));
+            let panic_read_waker = Waker::from(Arc::clone(&panic_read_flag));
+            let mut panic_read_cx = Context::from_waker(&panic_read_waker);
+            let f2 = cache.open("q-2", Some("v1".into()), mib);
+            let mut fut2 = Box::pin(f2.read(0..4096, None));
+            assert!(fut2.as_mut().poll(&mut panic_read_cx).is_pending());
+
+            let (sibling_read_tx, sibling_read_rx) = mpsc::channel();
+            let sibling_read_waker = Waker::from(Arc::new(SignalWake(sibling_read_tx)));
+            let mut sibling_read_cx = Context::from_waker(&sibling_read_waker);
+            let f3 = cache.open("q-3", Some("v1".into()), mib);
+            let mut fut3 = Box::pin(f3.read(0..4096, None));
+            assert!(fut3.as_mut().poll(&mut sibling_read_cx).is_pending());
+
+            let panic_shut_flag = Arc::new(PanicWake(AtomicBool::new(false)));
+            let panic_shut_waker = Waker::from(Arc::clone(&panic_shut_flag));
+            let mut panic_shut_cx = Context::from_waker(&panic_shut_waker);
+            let mut shut1 = Box::pin(cache.shutdown());
+            assert!(shut1.as_mut().poll(&mut panic_shut_cx).is_pending());
+
+            let (sibling_shut_tx, sibling_shut_rx) = mpsc::channel();
+            let sibling_shut_waker = Waker::from(Arc::new(SignalWake(sibling_shut_tx)));
+            let mut sibling_shut_cx = Context::from_waker(&sibling_shut_waker);
+            let mut shut2 = Box::pin(cache.shutdown());
+            assert!(shut2.as_mut().poll(&mut sibling_shut_cx).is_pending());
+
+            release_tx.send(()).unwrap();
+            sibling_read_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("sibling waiting_landings waker must fire despite panicking waker");
+            sibling_shut_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("sibling shutdown waker must fire despite panicking waker");
+            assert!(panic_read_flag.0.load(Ordering::Acquire));
+            assert!(panic_shut_flag.0.load(Ordering::Acquire));
+
+            assert_eq!(block_on(fut2).unwrap(), data.slice(0..4096));
+            assert_eq!(block_on(fut3).unwrap(), data.slice(0..4096));
+            assert!(block_on(shut1).is_ok());
+            assert!(block_on(shut2).is_ok());
         }
 
         // 2. Synchronous `Drop` without `shutdown()` also unblocks when the writer panics.

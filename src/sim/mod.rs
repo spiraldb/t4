@@ -47,6 +47,7 @@ pub(crate) trait SimWriterTask: Send {
     fn has_runnable_work(&self) -> bool;
     fn step(&mut self) -> bool;
     fn abort(&mut self);
+    fn on_panic(&mut self);
 }
 
 /// Deterministic simulated environment driving virtual time, in-memory disk storage,
@@ -461,9 +462,20 @@ impl SimWriterSlot {
         let Some(mut task) = self.checkout() else {
             return false;
         };
-        let progressed = task.has_runnable_work() && task.step();
-        self.checkin(task);
-        progressed
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            task.has_runnable_work() && task.step()
+        }));
+        match result {
+            Ok(progressed) => {
+                self.checkin(task);
+                progressed
+            }
+            Err(payload) => {
+                task.on_panic();
+                self.checkin(task);
+                std::panic::resume_unwind(payload)
+            }
+        }
     }
 
     fn abort(&self) {
