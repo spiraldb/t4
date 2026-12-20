@@ -1,0 +1,82 @@
+name-template: "v$RESOLVED_VERSION"
+tag-template: "v$RESOLVED_VERSION"
+categories:
+  - type: "pre-exclude"
+    when:
+      labels:
+        - "changelog/skip"
+        - "changelog/ci"
+        - "skip-changelog"
+
+  # Breaking changes and features trigger a minor bump while on 0.x.
+  - title: "⚠️ Breaking Changes"
+    semver-increment: "minor"
+    exclusive: true
+    when:
+      - conventional:
+          breaking: true
+      - label: "changelog/break"
+  - title: "✨ Features"
+    semver-increment: "minor"
+    when:
+      - conventional:
+          type: "feat"
+      - labels:
+          - "changelog/feature"
+          - "enhancement"
+  - title: "🚀 Performance"
+    when:
+      - conventional:
+          type: "perf"
+      - label: "changelog/performance"
+  - title: "🐛 Bug Fixes"
+    collapse-after: 8
+    when:
+      - conventional:
+          type: "fix"
+      - labels:
+          - "changelog/fix"
+          - "bug"
+  - title: "🛡️ Verification & Testing"
+    collapse-after: 8
+    when:
+      - conventional:
+          types:
+            - "verify"
+            - "test"
+      - label: "changelog/verify"
+  - title: "📖 Documentation"
+    collapse-after: 3
+    when:
+      - conventional:
+          type: "docs"
+      - labels:
+          - "changelog/docs"
+          - "documentation"
+  - title: "🧰 Maintenance"
+    collapse-after: 3
+    when:
+      - conventional:
+          types:
+            - "chore"
+            - "ci"
+            - "bench"
+            - "build"
+            - "refactor"
+      - labels:
+          - "changelog/chore"
+          - "chore"
+
+  # Require an explicit "major" label to trigger a major version bump.
+  - type: "version-resolver"
+    semver-increment: "major"
+    when:
+      label: "major"
+  - type: "version-resolver"
+    semver-increment: "patch"
+
+change-template: "- $TITLE (#$NUMBER) $AUTHORS"
+template: |
+  ## Changes
+
+  $CHANGES
