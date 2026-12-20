@@ -34,7 +34,6 @@ impl DiskFile {
 }
 
 pub(in crate::cache) struct CacheFiles {
-    io: IoWorker,
     chunks: Arc<DiskChunks>,
     /// Names its owner's address (`doc/11-shared-mode.md`, decision 6).
     #[cfg(unix)]
@@ -43,6 +42,9 @@ pub(in crate::cache) struct CacheFiles {
     /// The log's blocks, till the cache takes them.
     kept: Option<LogBase>,
     headroom: Option<DriveHeadroom>,
+    // Last, so `log` and `headroom` drop their duplicate descriptors before `io` joins the
+    // worker thread and releases file locks.
+    io: IoWorker,
 }
 
 impl CacheFiles {
@@ -133,13 +135,13 @@ impl CacheFiles {
         chunks_per_file: u32,
     ) -> Result<Self> {
         Ok(Self {
-            io,
             chunks: Arc::new(DiskChunks::new(files, chunks_per_file)?),
             #[cfg(unix)]
             first_file: None,
             log: None,
             kept: None,
             headroom: None,
+            io,
         })
     }
 
