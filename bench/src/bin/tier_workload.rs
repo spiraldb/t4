@@ -107,7 +107,9 @@ struct WorkloadConfig {
     spillover_blocks: u64,
     spillover_file_blocks: u64,
     spillover_in_flight: usize,
+    bypass_warmup_reads: u64,
     bypass_reads: u64,
+    widen_reads: u64,
     bypass_in_flight: usize,
     helper_memory_mib: u64,
     helper_disk_mib: u64,
@@ -117,6 +119,7 @@ struct WorkloadConfig {
     warm_blocks: u64,
     warm_4k_iters: u64,
     warm_1m_iters: u64,
+    contended_fixtures: usize,
     contended_workers: usize,
     contended_warmup_iters_per_worker: u64,
     contended_4k_iters_per_worker: u64,
@@ -145,7 +148,9 @@ impl WorkloadConfig {
                 spillover_blocks: 16,
                 spillover_file_blocks: 4,
                 spillover_in_flight: 8,
+                bypass_warmup_reads: 8,
                 bypass_reads: 32,
+                widen_reads: 32,
                 bypass_in_flight: 8,
                 helper_memory_mib: 8,
                 helper_disk_mib: 16,
@@ -155,6 +160,7 @@ impl WorkloadConfig {
                 warm_blocks: 4,
                 warm_4k_iters: 1_000,
                 warm_1m_iters: 128,
+                contended_fixtures: 1,
                 contended_workers: 4,
                 contended_warmup_iters_per_worker: 16,
                 contended_4k_iters_per_worker: 500,
@@ -179,7 +185,9 @@ impl WorkloadConfig {
                 spillover_blocks: 4_096,
                 spillover_file_blocks: 64,
                 spillover_in_flight: 64,
-                bypass_reads: 4_096,
+                bypass_warmup_reads: 1_024,
+                bypass_reads: 65_536,
+                widen_reads: 4_096,
                 bypass_in_flight: 64,
                 helper_memory_mib: 64,
                 helper_disk_mib: 128,
@@ -189,10 +197,11 @@ impl WorkloadConfig {
                 warm_blocks: 32,
                 warm_4k_iters: 100_000,
                 warm_1m_iters: 16_384,
+                contended_fixtures: 5,
                 contended_workers: 16,
                 contended_warmup_iters_per_worker: 256,
-                contended_4k_iters_per_worker: 32_768,
-                contended_1m_iters_per_worker: 16_384,
+                contended_4k_iters_per_worker: 8_192,
+                contended_1m_iters_per_worker: 4_096,
                 net_coalesce_readers: 64,
                 net_coalesce_blocks: 64,
                 net_coalesce_reads_per_reader: 4,
@@ -504,9 +513,11 @@ impl<'a> WorkloadRunner<'a> {
             entries.extend(Self::spillover_paths(config));
         }
         if scenario.includes(ScenarioFilter::ColdBypass) {
+            let max_blocks =
+                (config.bypass_warmup_reads + config.bypass_reads).max(config.widen_reads);
             entries.push((
                 Path::from("vectors/embeddings.vortex"),
-                config.bypass_reads * BLOCK_BYTES,
+                max_blocks * BLOCK_BYTES,
             ));
         }
         if scenario.includes(ScenarioFilter::ColdTail) {
@@ -696,11 +707,60 @@ impl<'a> WorkloadRunner<'a> {
         Ok(results)
     }
 
+    async fn run_point_batch(
+        handle: &Arc<FileHandle>,
+        objects: &Arc<SyntheticObjects>,
+        block_indices: Range<usize>,
+        in_flight: usize,
+    ) -> Result<Vec<u64>, Error> {
+        let next = Arc::new(AtomicUsize::new(block_indices.start));
+        let end = block_indices.end;
+        let workers: Vec<_> = (0..in_flight)
+            .map(|_| {
+                let (handle, objects, next) =
+                    (Arc::clone(handle), Arc::clone(objects), Arc::clone(&next));
+                tokio::spawn(async move {
+                    let mut latencies = Vec::new();
+                    loop {
+                        let block = next.fetch_add(1, Ordering::Relaxed);
+                        if block >= end {
+                            return Ok::<_, Error>(latencies);
+                        }
+                        let start = block as u64 * BLOCK_BYTES + UNALIGNED_OFFSET;
+                        let range = start..start + POINT_BYTES;
+                        let op_start = Instant::now();
+                        let bytes = handle.read(range.clone(), None).await?;
+                        latencies
+                            .push(u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                        Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                    }
+                })
+            })
+            .collect();
+        let mut latencies = Vec::with_capacity(end - block_indices.start);
+        for worker in workers {
+            latencies.extend(worker.await??);
+        }
+        Ok(latencies)
+    }
+
     async fn run_cold_bypass(&self) -> Result<Vec<CaseResult>, Error> {
         let mut results = Vec::with_capacity(2);
-        for (bypass, name, cache_name) in [
-            (true, "cold_point_4k_bypass", "t4-bypass.cache"),
-            (false, "cold_point_4k_widen", "t4-widen.cache"),
+        for (bypass, name, cache_name, warmup_reads, measured_reads) in [
+            (
+                true,
+                "cold_point_4k_bypass",
+                "t4-bypass.cache",
+                self.config.bypass_warmup_reads,
+                self.config.bypass_reads,
+            ),
+            (
+                false,
+                "cold_point_4k_widen",
+                "t4-widen.cache",
+                0,
+                self.config.widen_reads,
+            ),
         ] {
             let cache_files = self.config.cache_files(cache_name);
             WorkloadConfig::remove_files(&cache_files)?;
@@ -727,39 +787,37 @@ impl<'a> WorkloadRunner<'a> {
             let meta = objects.head(&path).await?;
             let handle = Arc::new(cache.open_listed(meta));
 
+            let warmup = usize::try_from(warmup_reads)?;
+            let measured = usize::try_from(measured_reads)?;
+            if warmup > 0 {
+                let warmup_before = counter.counts();
+                Self::run_point_batch(&handle, &objects, 0..warmup, self.config.bypass_in_flight)
+                    .await?;
+                let warmup_counts = counter.counts().since(&warmup_before);
+                let warmup_bytes = warmup_reads * POINT_BYTES;
+                if warmup_counts.gets() != warmup_reads || warmup_counts.get_bytes() != warmup_bytes
+                {
+                    return Err(format!(
+                        "{name}: warmup expected {warmup_reads} exact GETs ({warmup_bytes} bytes), \
+                         got {} GETs ({} bytes)",
+                        warmup_counts.gets(),
+                        warmup_counts.get_bytes()
+                    )
+                    .into());
+                }
+            }
+
             let probe = HostProbe::new(&[])?;
             let counts_before = counter.counts();
             let counters_before = probe.sample();
             let started = Instant::now();
-            let next = Arc::new(AtomicUsize::new(0));
-            let total = usize::try_from(self.config.bypass_reads)?;
-            let workers: Vec<_> = (0..self.config.bypass_in_flight)
-                .map(|_| {
-                    let (handle, objects, next) =
-                        (Arc::clone(&handle), Arc::clone(&objects), Arc::clone(&next));
-                    tokio::spawn(async move {
-                        let mut latencies = Vec::new();
-                        loop {
-                            let block = next.fetch_add(1, Ordering::Relaxed);
-                            if block >= total {
-                                return Ok::<_, Error>(latencies);
-                            }
-                            let start = block as u64 * BLOCK_BYTES + UNALIGNED_OFFSET;
-                            let range = start..start + POINT_BYTES;
-                            let op_start = Instant::now();
-                            let bytes = handle.read(range.clone(), None).await?;
-                            latencies.push(
-                                u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            );
-                            Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
-                        }
-                    })
-                })
-                .collect();
-            let mut latencies = Vec::with_capacity(total);
-            for worker in workers {
-                latencies.extend(worker.await??);
-            }
+            let latencies = Self::run_point_batch(
+                &handle,
+                &objects,
+                warmup..warmup + measured,
+                self.config.bypass_in_flight,
+            )
+            .await?;
             let elapsed = started.elapsed();
             let counts = counter.counts().since(&counts_before);
             let moved = probe
@@ -767,12 +825,11 @@ impl<'a> WorkloadRunner<'a> {
                 .zip(counters_before)
                 .map(|(after, before)| after.since(&before));
 
-            let asked_bytes = self.config.bypass_reads * POINT_BYTES;
+            let asked_bytes = measured_reads * POINT_BYTES;
             if bypass {
-                if counts.gets() != self.config.bypass_reads {
+                if counts.gets() != measured_reads {
                     return Err(format!(
-                        "cold_bypass expected {} GETs, got {}",
-                        self.config.bypass_reads,
+                        "cold_bypass expected {measured_reads} GETs, got {}",
                         counts.gets()
                     )
                     .into());
@@ -784,8 +841,9 @@ impl<'a> WorkloadRunner<'a> {
                     )
                     .into());
                 }
-                // Verify zero RAM pollution across every bypassed block.
-                for block in 0..self.config.bypass_reads {
+                // Verify zero RAM pollution across every bypassed block (warmup + measured).
+                let total_bypassed = warmup_reads + measured_reads;
+                for block in 0..total_bypassed {
                     let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
                     if handle.try_read_memory(start..start + POINT_BYTES).is_some() {
                         return Err(format!(
@@ -796,11 +854,7 @@ impl<'a> WorkloadRunner<'a> {
                 }
                 // Re-read first, middle, and last bypassed blocks to verify neither RAM nor disk
                 // admitted them (each re-read must issue a fresh exact-range source GET).
-                let probe_blocks = [
-                    0,
-                    self.config.bypass_reads / 2,
-                    self.config.bypass_reads - 1,
-                ];
+                let probe_blocks = [0, warmup_reads + measured_reads / 2, total_bypassed - 1];
                 let probe_before = counter.counts();
                 for block in probe_blocks {
                     let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
@@ -825,7 +879,7 @@ impl<'a> WorkloadRunner<'a> {
             let samples = LatencySamples::from_unsorted(latencies);
             results.push(CaseResult {
                 name,
-                ops: self.config.bypass_reads,
+                ops: measured_reads,
                 asked_bytes,
                 fetched_bytes: counts.get_bytes(),
                 source_gets: counts.gets(),
@@ -1078,8 +1132,48 @@ impl<'a> WorkloadRunner<'a> {
     }
 
     async fn run_warm_contended_reads(&self) -> Result<Vec<CaseResult>, Error> {
-        let fixture =
-            WarmRamFixture::open(self.config, &self.objects, "t4-warm-contended.cache").await?;
+        // Keep all fixtures live simultaneously so mimalloc assigns distinct heap/physical pages
+        // (and CMN-700 SLC/HN-F home-node slices on Graviton4) across fixtures instead of reusing
+        // one freed allocation.
+        let mut fixtures = Vec::with_capacity(self.config.contended_fixtures);
+        for index in 0..self.config.contended_fixtures {
+            match WarmRamFixture::open(
+                self.config,
+                &self.objects,
+                &format!("t4-warm-contended-{index}.cache"),
+            )
+            .await
+            {
+                Ok(fixture) => fixtures.push(fixture),
+                Err(error) => {
+                    for opened in fixtures {
+                        let _ = opened.close(self.config);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        let measured = self.measure_warm_contended_cases(&fixtures);
+        let mut close_error = None;
+        for fixture in fixtures {
+            if let Err(error) = fixture.close(self.config)
+                && close_error.is_none()
+            {
+                close_error = Some(error);
+            }
+        }
+        let results = measured?;
+        if let Some(error) = close_error {
+            return Err(error);
+        }
+        Ok(results)
+    }
+
+    fn measure_warm_contended_cases(
+        &self,
+        fixtures: &[WarmRamFixture],
+    ) -> Result<Vec<CaseResult>, Error> {
         let probe = HostProbe::new(&[])?;
         let mut results = Vec::with_capacity(2);
         let cases = [
@@ -1108,20 +1202,27 @@ impl<'a> WorkloadRunner<'a> {
             } else {
                 UNALIGNED_OFFSET
             };
-            let counts_before = fixture.counter.counts();
-            let total_ops = worker_count as u64 * iters_per_worker;
-            let handle = &fixture.handle;
-            let affinity = &affinity;
+            let ops_per_fixture = worker_count as u64 * iters_per_worker;
+            let total_ops = fixtures.len() as u64 * ops_per_fixture;
+            let mut all_latencies = Vec::with_capacity(usize::try_from(total_ops)?);
+            let mut total_elapsed = Duration::ZERO;
+            let mut total_fetched_bytes = 0u64;
+            let mut cpu_seconds_sum = 0.0_f64;
+            let mut cpu_seconds_valid = !fixtures.is_empty();
 
-            // Dedicated OS threads pinned to deterministic allowed CPUs guarantee repeatable
-            // multi-core atomic contention topology regardless of total host core count.
-            let (latencies, elapsed, moved) = tokio::task::block_in_place(
-                || -> Result<_, Error> {
-                    let ready_barrier = std::sync::Barrier::new(worker_count + 1);
-                    let start_barrier = std::sync::Barrier::new(worker_count + 1);
-                    std::thread::scope(|scope| -> Result<_, Error> {
-                        let workers: Vec<_> =
-                            (0..worker_count)
+            for fixture in fixtures {
+                let counts_before = fixture.counter.counts();
+                let handle = &fixture.handle;
+                let affinity = &affinity;
+
+                // Dedicated OS threads pinned to deterministic allowed CPUs guarantee repeatable
+                // multi-core atomic contention topology regardless of total host core count.
+                let (latencies, elapsed, moved) = tokio::task::block_in_place(
+                    || -> Result<_, Error> {
+                        let ready_barrier = std::sync::Barrier::new(worker_count + 1);
+                        let start_barrier = std::sync::Barrier::new(worker_count + 1);
+                        std::thread::scope(|scope| -> Result<_, Error> {
+                            let workers: Vec<_> = (0..worker_count)
                                 .map(|worker_id| {
                                     let ready = &ready_barrier;
                                     let go = &start_barrier;
@@ -1150,10 +1251,14 @@ impl<'a> WorkloadRunner<'a> {
                                                         )
                                                     })??
                                             };
-                                            let elapsed_ns = u64::try_from(op_start.elapsed().as_nanos())
-                                                .unwrap_or(u64::MAX);
                                             Self::assert_aligned(&bytes, start, len)?;
-                                            std::hint::black_box(bytes);
+                                            // Include Bytes drop (Arc::drop, CallerPins::release,
+                                            // ChunkTable::unpin) inside the timed span so pin/unpin
+                                            // contention shifts cannot distort p50 vs wall time.
+                                            drop(std::hint::black_box(bytes));
+                                            let elapsed_ns =
+                                                u64::try_from(op_start.elapsed().as_nanos())
+                                                    .unwrap_or(u64::MAX);
                                             Ok(elapsed_ns)
                                         };
                                         // Preserve any pin/warmup error until after both barriers release
@@ -1179,50 +1284,57 @@ impl<'a> WorkloadRunner<'a> {
                                 })
                                 .collect();
 
-                        ready_barrier.wait();
-                        let counters_before = probe.sample();
-                        let started = Instant::now();
-                        start_barrier.wait();
+                            ready_barrier.wait();
+                            let counters_before = probe.sample();
+                            let started = Instant::now();
+                            start_barrier.wait();
 
-                        let mut latencies = Vec::with_capacity(usize::try_from(total_ops)?);
-                        for worker in workers {
-                            let worker_latencies = worker.join().map_err(|_| {
-                                format!("{name}: contended worker thread panicked")
-                            })??;
-                            latencies.extend(worker_latencies);
-                        }
-                        let elapsed = started.elapsed();
-                        let moved = probe
-                            .sample()
-                            .zip(counters_before)
-                            .map(|(after, before)| after.since(&before));
-                        Ok((latencies, elapsed, moved))
-                    })
-                },
-            )?;
+                            let mut latencies =
+                                Vec::with_capacity(usize::try_from(ops_per_fixture)?);
+                            for worker in workers {
+                                let worker_latencies = worker.join().map_err(|_| {
+                                    format!("{name}: contended worker thread panicked")
+                                })??;
+                                latencies.extend(worker_latencies);
+                            }
+                            let elapsed = started.elapsed();
+                            let moved = probe
+                                .sample()
+                                .zip(counters_before)
+                                .map(|(after, before)| after.since(&before));
+                            Ok((latencies, elapsed, moved))
+                        })
+                    },
+                )?;
 
-            let counts = fixture.counter.counts().since(&counts_before);
-
-            if counts.gets() != 0 {
-                return Err(format!("{name}: unexpected {} source GETs", counts.gets()).into());
+                let counts = fixture.counter.counts().since(&counts_before);
+                if counts.gets() != 0 {
+                    return Err(format!("{name}: unexpected {} source GETs", counts.gets()).into());
+                }
+                total_fetched_bytes += counts.get_bytes();
+                total_elapsed += elapsed;
+                match Self::cpu_seconds(moved.as_ref()) {
+                    Some(secs) => cpu_seconds_sum += secs,
+                    None => cpu_seconds_valid = false,
+                }
+                all_latencies.extend(latencies);
             }
 
-            let samples = LatencySamples::from_unsorted(latencies);
+            let samples = LatencySamples::from_unsorted(all_latencies);
             results.push(CaseResult {
                 name,
                 ops: total_ops,
                 asked_bytes: total_ops * len,
-                fetched_bytes: counts.get_bytes(),
-                source_gets: counts.gets(),
-                elapsed,
+                fetched_bytes: total_fetched_bytes,
+                source_gets: 0,
+                elapsed: total_elapsed,
                 p50_ns: samples.percentile(0.50),
                 p99_ns: samples.percentile(0.99),
                 max_ns: samples.percentile(1.00),
-                cpu_seconds: Self::cpu_seconds(moved.as_ref()),
+                cpu_seconds: cpu_seconds_valid.then_some(cpu_seconds_sum),
             });
         }
 
-        fixture.close(self.config)?;
         Ok(results)
     }
 
@@ -1644,5 +1756,26 @@ mod tests {
         let drop_cfg = WorkloadConfig::from_args(&drop_args);
         drop_cfg.finish_files(std::slice::from_ref(&cache)).unwrap();
         assert!(!cache.exists());
+    }
+
+    #[test]
+    fn bypass_object_size_covers_warmup_measured_and_widen_blocks() {
+        let full_args = Args::parse_from(["tier_workload", "--dir", "/tmp/unused"]);
+        let full_cfg = WorkloadConfig::from_args(&full_args);
+        assert_eq!(full_cfg.contended_fixtures, 5);
+        assert!(full_cfg.bypass_warmup_reads > 0);
+        assert!(full_cfg.bypass_reads > full_cfg.widen_reads);
+
+        let objects = WorkloadRunner::build_objects(&full_cfg, ScenarioFilter::ColdBypass);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let meta = rt
+            .block_on(objects.head(&Path::from("vectors/embeddings.vortex")))
+            .unwrap();
+        assert_eq!(
+            meta.size,
+            (full_cfg.bypass_warmup_reads + full_cfg.bypass_reads) * BLOCK_BYTES
+        );
     }
 }
