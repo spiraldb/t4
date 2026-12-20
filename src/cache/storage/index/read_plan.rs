@@ -4,8 +4,8 @@ use std::ops::Range;
 use vstd::prelude::*;
 
 use super::blocks::Location;
+use super::file_version::FileVersion;
 use super::page_window::{PageWindow, RangeRequestU32};
-use super::paths::FileVersion;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 
 #[derive(Debug)]
