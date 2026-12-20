@@ -178,6 +178,7 @@ impl PathTable {
         })
     }
 
+    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
         self.paths.read(path, |_, entry| entry.size)
     }

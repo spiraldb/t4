@@ -63,6 +63,25 @@ jobs:
       - name: Run proof check
         run: nix build -L .#proofs
 
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Run Clippy (default features)
+        run: cargo clippy --locked -p t4 --tests -- -D warnings
+      - name: Run Clippy (no default features)
+        run: cargo clippy --locked -p t4 --no-default-features --tests -- -D warnings
+      - name: Run Clippy (shuttle)
+        run: cargo clippy --locked -p t4 --features shuttle --tests -- -D warnings
+      - name: Run tests (default features)
+        run: cargo test --locked -p t4
+      - name: Run tests (no default features)
+        run: cargo test --locked -p t4 --no-default-features
+      - name: Run Shuttle tests
+        run: cargo test --locked -p t4 --features shuttle --lib
+
   shuttle:
     # Independent of lint/proof jobs: a failure there must not hide a schedule failure.
     strategy:
@@ -155,7 +174,7 @@ jobs:
   # ruleset change.
   required:
     if: always()
-    needs: [ci, macos, shuttle, workspace, nix-store]
+    needs: [ci, macos, windows, shuttle, workspace, nix-store]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

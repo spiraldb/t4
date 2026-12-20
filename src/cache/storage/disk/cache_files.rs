@@ -9,7 +9,9 @@ use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::storage::persistence::{LogBase, PersistenceLog};
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
-use crate::io::file_system::{FileIdentity, FileSystem, OpenFile};
+#[cfg(unix)]
+use crate::io::file_system::FileIdentity;
+use crate::io::file_system::{FileSystem, OpenFile};
 use crate::io::io_task::PageWrite;
 use crate::io::io_worker::IoWorker;
 use crate::io::sync::Arc;
@@ -25,6 +27,7 @@ impl DiskFile {
         Self { path, capacity }
     }
 
+    #[cfg(unix)]
     pub(in crate::cache) fn path(&self) -> &Path {
         &self.path
     }
@@ -34,6 +37,7 @@ pub(in crate::cache) struct CacheFiles {
     io: IoWorker,
     chunks: Arc<DiskChunks>,
     /// Names its owner's address (`doc/11-shared-mode.md`, decision 6).
+    #[cfg(unix)]
     first_file: Option<FileIdentity>,
     log: Option<PersistenceLog>,
     /// The log's blocks, till the cache takes them.
@@ -82,10 +86,14 @@ impl CacheFiles {
         if let Some(log) = &log {
             log.rebase(kept.as_ref())?;
         }
+        #[cfg(unix)]
         let first_file = opened[0].identity()?;
         let headroom = DriveHeadroom::of(&opened)?;
         let mut files = Self::on(IoWorker::new(queue_depth, opened)?, count, chunks_per_file)?;
-        files.first_file = Some(first_file);
+        #[cfg(unix)]
+        {
+            files.first_file = Some(first_file);
+        }
         files.log = log;
         files.kept = kept;
         files.headroom = Some(headroom);
@@ -127,6 +135,7 @@ impl CacheFiles {
         Ok(Self {
             io,
             chunks: Arc::new(DiskChunks::new(files, chunks_per_file)?),
+            #[cfg(unix)]
             first_file: None,
             log: None,
             kept: None,
@@ -142,6 +151,7 @@ impl CacheFiles {
         self.io.queue_depth()
     }
 
+    #[cfg(unix)]
     pub(in crate::cache) fn first_file(&self) -> Option<FileIdentity> {
         self.first_file
     }
@@ -173,7 +183,7 @@ impl CacheFiles {
     /// The bytes `chunk` holds, whether or not the index names it.
     #[cfg(all(
         feature = "object-store",
-        any(all(test, feature = "shuttle"), feature = "__fuzz")
+        any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
     ))]
     pub(in crate::cache) async fn read_whole_chunk(
         &self,

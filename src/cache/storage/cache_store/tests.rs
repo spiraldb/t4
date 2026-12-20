@@ -56,7 +56,7 @@ fn read_through(
         let fetched = &data[fetch.start as usize..fetch.end as usize];
         block_on(cache.take_fetched(&mut read, fetch.clone(), fetched)).unwrap();
     }
-    cache.tiers.pending.wait_for_idle();
+    cache.tiers.disk().pending.wait_for_idle();
     (read.into_bytes().unwrap().to_vec(), fetches)
 }
 
@@ -115,7 +115,7 @@ fn the_default_policy_streams_blocks_through_both_tiers() {
                 );
             }
         }
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 0);
+        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 0);
         assert!(location(&cache, &file, 9).is_some());
         let (out, _) = read_through(&cache, &file, &data, 0..size);
         assert_eq!(out, data, "every read right, wherever its blocks were");
@@ -187,6 +187,7 @@ fn the_policy_hears_each_block_where_it_is() {
         assert!(
             cache
                 .tiers
+                .disk()
                 .pending
                 .enqueue(memory_chunk(&cache, &file, 1), key(&file, 1))
         );
@@ -308,12 +309,12 @@ fn blocks_moved_to_disk_read_back_from_disk() {
         read_through(&cache, &file, &data, 0..size);
         for index in 0..3 {
             let chunk = memory_chunk(&cache, &file, index);
-            assert!(cache.tiers.pending.enqueue(chunk, key(&file, index)));
+            assert!(cache.tiers.disk().pending.enqueue(chunk, key(&file, index)));
             cache.wait_for_disk_writes();
             disk_chunk(&cache, &file, index);
         }
         assert_eq!(cache.tiers.memory.free_count(), 4);
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 1);
+        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 1);
 
         for range in [0..size, 5000..5001, 4095..MIB + 4097, 2 * MIB + 10..size] {
             let (out, fetches) = read_through(&cache, &file, &data, range.clone());
@@ -360,7 +361,11 @@ fn a_dropped_victim_leaves_the_cache() {
         read_through(&cache, &file, &data, MIB..2 * MIB);
         assert_eq!(location(&cache, &file, 0), None);
         memory_chunk(&cache, &file, 1);
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 1, "nothing written");
+        assert_eq!(
+            cache.tiers.disk().files.chunks().free_count(),
+            1,
+            "nothing written"
+        );
     });
 }
 
@@ -437,7 +442,8 @@ fn a_block_for_disk_with_no_room_there_goes_uncached() {
         let on_disk = disk_chunk(&cache, &file, 0);
         let held = cache
             .tiers
-            .disk
+            .disk()
+            .files
             .chunks()
             .read(on_disk, key(&file, 0))
             .unwrap();
@@ -466,7 +472,7 @@ fn a_discarded_block_is_fetched_every_time() {
         }
         assert_eq!(location(&cache, &file, 0), None);
         assert_eq!(cache.tiers.memory.free_count(), 1);
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 1);
+        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 1);
     });
 }
 
@@ -487,7 +493,7 @@ fn a_promoted_block_moves_to_memory() {
         assert_eq!(out, data[5000..6000]);
         let in_memory = memory_chunk(&cache, &file, 0);
         assert_eq!(
-            cache.tiers.disk.chunks().free_count(),
+            cache.tiers.disk().files.chunks().free_count(),
             1,
             "the disk chunk went free"
         );
@@ -541,7 +547,8 @@ fn a_victim_kept_for_want_of_disk_goes_back_to_the_policy() {
         let on_disk = disk_chunk(&cache, &file, 0);
         let held = cache
             .tiers
-            .disk
+            .disk()
+            .files
             .chunks()
             .read(on_disk, key(&file, 0))
             .unwrap();
@@ -566,11 +573,11 @@ fn a_free_chunk_has_no_block_to_move_or_evict() {
         let (cache, _policy) = cache(1, 1);
         let free = ChunkId::new(0);
         let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
-        assert!(cache.tiers.pending.enqueue(free, key(&file, 0)));
+        assert!(cache.tiers.disk().pending.enqueue(free, key(&file, 0)));
         cache.wait_for_disk_writes();
         assert!(!cache.tiers.evict_from_memory(free));
         assert!(!cache.tiers.evict_from_disk(free));
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 1);
+        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 1);
     });
 }
 
@@ -590,7 +597,7 @@ fn a_block_evicted_from_disk_reads_as_remote_and_its_chunk_goes_free() {
             "one eviction of a chunk"
         );
         assert_eq!(location(&cache, &file, 0), None);
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 1);
+        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 1);
         let (out, fetches) = read_through(&cache, &file, &data, 0..MIB);
         assert_eq!(fetches, [0..MIB]);
         assert_eq!(out, data);
@@ -909,7 +916,7 @@ fn a_drive_short_of_room_takes_no_block_and_evicts_none() {
             let (cache, _policy) = disk_admitting_cache(&file_system, 4, 0);
             let file = cache.resolve(b"a", Some("v1"), 4 * MIB).unwrap();
             read_through(&cache, &file, &a, 0..4 * MIB);
-            assert_eq!(cache.tiers.disk.chunks().free_count(), 0);
+            assert_eq!(cache.tiers.disk().files.chunks().free_count(), 0);
         }
         let (cache, policy) = disk_admitting_cache(&file_system, 4, u64::MAX);
         let kept = policy.queued(Tier::Disk);
@@ -1026,7 +1033,13 @@ fn warm_multi_chunk_and_mixed_tier_reads_preserve_alignment() {
 
         // Move block 1 to disk and evict block 2 so a single read mixes RAM + disk + remote.
         let block1_chunk = memory_chunk(&cache, &file, 1);
-        assert!(cache.tiers.pending.enqueue(block1_chunk, key(&file, 1)));
+        assert!(
+            cache
+                .tiers
+                .disk()
+                .pending
+                .enqueue(block1_chunk, key(&file, 1))
+        );
         cache.wait_for_disk_writes();
         disk_chunk(&cache, &file, 1);
         assert!(
@@ -1178,7 +1191,11 @@ fn a_memory_admitted_block_goes_uncached_when_memory_is_full_and_drive_lacks_hea
         assert_eq!(out, data[MIB as usize..]);
         assert_eq!(location(&cache, &file, 1), None, "not cached");
         assert_eq!(memory_chunk(&cache, &file, 0), in_memory);
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 2, "disk untouched");
+        assert_eq!(
+            cache.tiers.disk().files.chunks().free_count(),
+            2,
+            "disk untouched"
+        );
         cache.check_at_rest().unwrap();
     });
 }
@@ -1200,13 +1217,17 @@ fn a_memory_admitted_block_goes_uncached_when_memory_is_full_and_disk_is_closed(
         assert_eq!(out, data[..MIB as usize]);
         let in_memory = memory_chunk(&cache, &file, 0);
 
-        cache.tiers.disk.chunks().close();
+        cache.tiers.disk().files.chunks().close();
         let (out, fetches) = read_through(&cache, &file, &data, MIB..2 * MIB);
         assert_eq!(fetches, [MIB..2 * MIB]);
         assert_eq!(out, data[MIB as usize..]);
         assert_eq!(location(&cache, &file, 1), None, "not cached");
         assert_eq!(memory_chunk(&cache, &file, 0), in_memory);
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 2, "disk untouched");
+        assert_eq!(
+            cache.tiers.disk().files.chunks().free_count(),
+            2,
+            "disk untouched"
+        );
         cache.check_at_rest().unwrap();
     });
 }
@@ -1253,7 +1274,11 @@ fn a_policy_returning_no_victims_does_not_spill_to_disk() {
         assert_eq!(out, data[MIB as usize..]);
         assert_eq!(location(&cache, &file, 1), None, "never spilled to disk");
         assert_eq!(memory_chunk(&cache, &file, 0), in_memory);
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 2, "disk untouched");
+        assert_eq!(
+            cache.tiers.disk().files.chunks().free_count(),
+            2,
+            "disk untouched"
+        );
         cache.check_at_rest().unwrap();
     });
 }
@@ -1276,7 +1301,11 @@ fn a_policy_dropping_a_pinned_memory_victim_does_not_spill_to_disk() {
         assert_eq!(out, data[MIB as usize..]);
         assert_eq!(location(&cache, &file, 0), None, "victim dropped");
         assert_eq!(location(&cache, &file, 1), None, "never spilled to disk");
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 2, "disk untouched");
+        assert_eq!(
+            cache.tiers.disk().files.chunks().free_count(),
+            2,
+            "disk untouched"
+        );
         drop(held);
         assert_eq!(cache.tiers.memory.free_count(), 1);
         cache.check_at_rest().unwrap();
@@ -1292,7 +1321,7 @@ fn fixed_placement_memory_policy_does_not_spill_to_disk() {
         let pause = disk_file.pausing_next_write();
         let io = IoWorker::new(NonZeroU32::new(4).unwrap(), vec![disk_file]).unwrap();
         let disk = CacheFiles::on(io, NonZeroU32::MIN, 2).unwrap();
-        let sizes = TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(2).unwrap());
+        let sizes = TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(2));
         let policy = Arc::new(FixedPlacementPolicy::new(sizes, Admit::Memory));
         assert!(!policy.spill_to_disk_when_memory_full());
         let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
@@ -1314,7 +1343,7 @@ fn fixed_placement_memory_policy_does_not_spill_to_disk() {
         disk_chunk(&cache, &file, 0);
         assert_eq!(location(&cache, &file, 1), None, "never spilled to disk");
         assert_eq!(
-            cache.tiers.disk.chunks().free_count(),
+            cache.tiers.disk().files.chunks().free_count(),
             1,
             "only the evicted victim moved to disk"
         );
@@ -1442,7 +1471,7 @@ fn bypass_fetches_exact_range_and_leaves_cache_empty() {
             assert_eq!(fetches, [range]);
         }
         assert_eq!(cache.tiers.memory.free_count(), 2);
-        assert_eq!(cache.tiers.disk.chunks().free_count(), 2);
+        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 2);
         cache.check_at_rest().unwrap();
     });
 }

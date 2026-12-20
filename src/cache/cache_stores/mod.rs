@@ -9,17 +9,20 @@ use super::FileVersionId;
 use super::policy::{ReadIntent, ReadPolicy};
 #[cfg(any(
     all(test, not(feature = "shuttle")),
-    all(feature = "object-store", any(test, feature = "__fuzz"))
+    all(unix, test, feature = "object-store"),
+    all(feature = "__fuzz", feature = "object-store")
 ))]
 use super::storage::ObjectCache;
 use crate::io::error::Result;
 
 mod in_process;
+#[cfg(unix)]
 mod shared;
 
-#[cfg(feature = "__fuzz")]
+#[cfg(all(unix, feature = "__fuzz"))]
 pub use shared::FuzzedFrame;
 #[cfg(all(
+    unix,
     feature = "__fuzz",
     feature = "shuttle",
     feature = "object-store",
@@ -27,16 +30,21 @@ pub use shared::FuzzedFrame;
 ))]
 pub use shared::{FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep};
 
+#[cfg(unix)]
 use in_process::InProcessRound;
 pub(super) use in_process::{InProcessCacheStore, PlacementMaker, TierSettings};
-#[cfg(any(
-    all(test, not(feature = "shuttle")),
-    all(
-        feature = "object-store",
-        any(test, all(feature = "shuttle", t4_simulated))
+#[cfg(all(
+    unix,
+    any(
+        all(test, not(feature = "shuttle")),
+        all(
+            feature = "object-store",
+            any(test, all(feature = "shuttle", t4_simulated))
+        )
     )
 ))]
 use shared::OwnerConnection;
+#[cfg(unix)]
 pub(super) use shared::SharedCacheStore;
 
 pub(super) trait CacheStore: Send + Sync {
@@ -75,22 +83,31 @@ pub(super) trait CacheStore: Send + Sync {
 
     #[cfg(any(
         all(test, not(feature = "shuttle")),
-        all(feature = "object-store", any(test, feature = "__fuzz"))
+        all(unix, test, feature = "object-store"),
+        all(feature = "__fuzz", feature = "object-store")
     ))]
     fn owned(&self) -> Option<&ObjectCache> {
         None
     }
 
-    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
+    #[cfg(all(
+        unix,
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, t4_simulated)
+    ))]
     fn live_sessions(&self) -> usize {
         0
     }
 
-    #[cfg(any(
-        all(test, not(feature = "shuttle")),
-        all(
-            feature = "object-store",
-            any(test, all(feature = "shuttle", t4_simulated))
+    #[cfg(all(
+        unix,
+        any(
+            all(test, not(feature = "shuttle")),
+            all(
+                feature = "object-store",
+                any(test, all(feature = "shuttle", t4_simulated))
+            )
         )
     ))]
     fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
@@ -157,10 +174,9 @@ impl FileVersionKey {
 pub(super) enum VersionIdSource {
     /// A process owns a cache once at most, and for good.
     OwnCache,
-    Owner {
-        connection: u64,
-    },
+    #[cfg(unix)]
+    Owner { connection: u64 },
 }
 
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+#[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
 pub(in crate::cache) use shared::TestTransport;

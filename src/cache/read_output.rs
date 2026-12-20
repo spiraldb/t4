@@ -1,4 +1,5 @@
 use std::alloc::{Layout, alloc, dealloc};
+#[cfg(any(unix, test))]
 use std::any::Any;
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -57,6 +58,7 @@ impl ReadOutput {
     ///
     /// `memory` is page-aligned, valid for `len` bytes while `keeper` lives,
     /// and touched by nothing else of this process meanwhile.
+    #[cfg(any(unix, test))]
     pub(super) unsafe fn over(
         asked: Range<u64>,
         memory: NonNull<u8>,
@@ -159,6 +161,7 @@ impl ReadOutput {
         }
     }
 
+    #[cfg(any(unix, test))]
     pub(super) fn filled_in_place(self) -> bool {
         self.take_filled().is_some()
     }
@@ -266,13 +269,17 @@ struct OutputMemory {
 
 enum OutputPlace {
     Allocated(Layout),
-    Kept { _keeper: Box<dyn Any + Send + Sync> },
+    #[cfg(any(unix, test))]
+    Kept {
+        _keeper: Box<dyn Any + Send + Sync>,
+    },
 }
 
 impl std::fmt::Debug for OutputPlace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Allocated(layout) => f.debug_tuple("Allocated").field(layout).finish(),
+            #[cfg(any(unix, test))]
             Self::Kept { .. } => f.debug_struct("Kept").finish_non_exhaustive(),
         }
     }
@@ -331,9 +338,11 @@ impl OutputMemory {
 
 impl Drop for OutputMemory {
     fn drop(&mut self) {
-        if let OutputPlace::Allocated(layout) = self.place {
+        match self.place {
             // SAFETY: allocated with this layout, and freed once, here.
-            unsafe { dealloc(self.ptr.as_ptr(), layout) };
+            OutputPlace::Allocated(layout) => unsafe { dealloc(self.ptr.as_ptr(), layout) },
+            #[cfg(any(unix, test))]
+            OutputPlace::Kept { .. } => {}
         }
     }
 }

@@ -19,6 +19,18 @@
 cargo add t4
 ```
 
+For an in-process cache in memory, set only the memory capacity.
+This works on Windows, macOS, and Linux. No cache file or disk worker is necessary.
+
+```rust
+let store = T4Caching::builder(s3)
+    .with_memory_capacity(256 << 20)
+    .build()?;
+```
+
+On Unix, add a disk tier to keep evicted blocks. A persistence log and
+multiprocess sharing both require a disk file.
+
 ```rust
 use std::sync::Arc;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};

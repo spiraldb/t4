@@ -7,9 +7,10 @@ use std::time::Duration;
 use super::BLOCK_SIZE_U64;
 #[cfg(all(feature = "__fuzz", feature = "object-store"))]
 use super::ChunkId;
+#[cfg(unix)]
+use super::cache_stores::SharedCacheStore;
 use super::cache_stores::{
-    CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches, SharedCacheStore,
-    TierSettings,
+    CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches, TierSettings,
 };
 use super::network::{Network, RangeReader, Sleep};
 #[cfg(all(feature = "__fuzz", feature = "object-store"))]
@@ -31,9 +32,11 @@ struct Cache<B> {
 }
 
 /// Configures a [`RemoteCache`] or (with `object-store`) a `T4Caching`.
+/// Set [`Self::with_memory_capacity`] alone for a memory-only cache.
+/// Add one or more [`Self::with_disk_file`] calls for a disk tier on Unix.
 pub struct CacheBuilder<T> {
     clock: crate::io::time::Clock,
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
     transport: crate::cache::cache_stores::TestTransport,
     file_system: FileSystem,
     builder_name: &'static str,
@@ -58,7 +61,7 @@ impl<T> CacheBuilder<T> {
     ) -> Self {
         Self {
             clock: Default::default(),
-            #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+            #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
             transport: Default::default(),
             file_system: Default::default(),
             builder_name,
@@ -77,13 +80,18 @@ impl<T> CacheBuilder<T> {
         }
     }
 
-    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
+    #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
     fn with_test_clock(mut self, clock: crate::io::time::Clock) -> Self {
         self.clock = clock;
         self
     }
 
-    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
+    #[cfg(all(
+        unix,
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, t4_simulated)
+    ))]
     pub(in crate::cache) fn with_test_transport(
         mut self,
         transport: crate::cache::cache_stores::TestTransport,
@@ -95,7 +103,12 @@ impl<T> CacheBuilder<T> {
 
     /// The simulated disk the cache's files and log live on, shared with the other
     /// processes a test builds, or built again, on its files.
-    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
+    #[cfg(all(
+        unix,
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, t4_simulated)
+    ))]
     pub(in crate::cache) fn with_test_file_system(mut self, file_system: FileSystem) -> Self {
         self.file_system = file_system;
         self
@@ -116,7 +129,7 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// A cache file of `capacity` bytes, one a drive, one at least. Each file holds as many
+    /// Adds a Unix cache file of `capacity` bytes, one per drive. Each file holds as many
     /// chunks as the smallest has room for. Files take room as blocks are written, and a block
     /// goes to disk only while every drive keeps 64 MiB and two blocks free.
     pub fn with_disk_file(mut self, path: impl Into<PathBuf>, capacity: u64) -> Self {
@@ -194,8 +207,14 @@ impl<T> CacheBuilder<T> {
 
     pub fn build(mut self) -> crate::Result<T> {
         let memory_chunks = Self::chunks(self.memory_capacity, "cache needs a memory capacity")?;
-        if self.disk_files.is_empty() {
-            return Err(crate::Error::InvalidArgument("cache needs a disk file"));
+        #[cfg(not(unix))]
+        if !self.disk_files.is_empty() {
+            return Err(crate::Error::InvalidArgument("the disk tier requires Unix"));
+        }
+        if self.disk_files.is_empty() && (self.sharing || self.log_file.is_some()) {
+            return Err(crate::Error::InvalidArgument(
+                "persistence and multiprocess sharing require a disk file",
+            ));
         }
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
@@ -219,6 +238,7 @@ impl<T> CacheBuilder<T> {
             self.placement,
         );
         tiers.set_clock(self.clock.clone());
+        #[cfg(unix)]
         let cache_store: Arc<dyn CacheStore> = if self.sharing {
             let reads = Arc::clone(&reads);
             Arc::new(SharedCacheStore::open(
@@ -232,6 +252,8 @@ impl<T> CacheBuilder<T> {
         } else {
             Arc::new(InProcessCacheStore::open(&mut tiers)?)
         };
+        #[cfg(not(unix))]
+        let cache_store: Arc<dyn CacheStore> = Arc::new(InProcessCacheStore::open(&mut tiers)?);
         let network = Network::new(
             reads,
             bytes_in_flight,
@@ -354,6 +376,7 @@ impl<B> Cache<B> {
     #[cfg(any(
         all(test, not(feature = "shuttle")),
         all(
+            unix,
             feature = "object-store",
             any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
         )
@@ -368,8 +391,12 @@ mod file_handle;
 #[cfg(feature = "object-store")]
 mod object_store_integration;
 mod remote;
-#[cfg(all(feature = "shuttle", any(test, all(feature = "__fuzz", t4_simulated))))]
-#[cfg(feature = "object-store")]
+#[cfg(all(
+    unix,
+    feature = "shuttle",
+    feature = "object-store",
+    any(test, all(feature = "__fuzz", t4_simulated))
+))]
 mod shared_scenario;
 
 #[cfg(feature = "object-store")]
@@ -378,6 +405,7 @@ pub use file_handle::FileHandle;
 pub use object_store_integration::{T4Caching, T4CachingBuilder};
 pub use remote::{RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
 #[cfg(all(
+    unix,
     feature = "__fuzz",
     feature = "shuttle",
     feature = "object-store",
@@ -385,6 +413,6 @@ pub use remote::{RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
 ))]
 pub use shared_scenario::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
 
-#[cfg(all(test, feature = "object-store"))]
+#[cfg(all(unix, test, feature = "object-store"))]
 #[allow(dead_code, unused_imports)] // OS process tests use a subset of these fixtures.
 mod tests;

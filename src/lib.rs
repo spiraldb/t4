@@ -1,4 +1,4 @@
-//! `t4`: a cache for object stores, in memory and on a local NVMe drive.
+//! `t4`: a cache for object stores, in memory and optionally on a local NVMe drive.
 //! Use [`RemoteCache`] for a range source or `T4Caching` with the `object-store` feature.
 
 // The loop in FreeChunks::word_with_a_free_chunk uses a Verus attribute on an expression.
@@ -7,7 +7,6 @@
 #[cfg(all(verus_only, not(feature = "verus")))]
 compile_error!("Enable the verus feature with cargo verus focus --features verus.");
 
-#[cfg(unix)]
 mod cache;
 mod io;
 
@@ -16,12 +15,11 @@ use std::num::NonZeroU32;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-#[cfg(unix)]
 pub use cache::{
     CacheBuilder, RemoteByteStream, RemoteCache, RemoteCacheBuilder, RemoteError, RemoteFile,
     RemoteResult, RemoteStorage, policy,
 };
-#[cfg(all(unix, feature = "object-store"))]
+#[cfg(feature = "object-store")]
 pub use cache::{FileHandle, T4Caching, T4CachingBuilder};
 pub use io::error::{Error, Result};
 

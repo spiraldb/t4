@@ -52,6 +52,7 @@ impl PartialRead {
         }
     }
 
+    #[cfg(unix)]
     pub(super) fn into_output(version: FileVersion, output: ReadOutput) -> Self {
         Self {
             version,
@@ -126,6 +127,7 @@ impl PartialRead {
         }
     }
 
+    #[cfg(unix)]
     pub(in crate::cache) fn filled_in_place(self) -> bool {
         match self.destination {
             ReadDestination::Output(output) => output.filled_in_place(),

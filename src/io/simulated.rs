@@ -69,9 +69,16 @@ impl SimOp {
                 files[at.file() as usize].write_at(bytes, at.offset())
             }
         };
+        #[cfg(unix)]
+        const EIO: i32 = libc::EIO;
+        #[cfg(windows)]
+        const EIO: i32 = 1117; // ERROR_IO_DEVICE
+        #[cfg(not(any(unix, windows)))]
+        const EIO: i32 = 5;
+
         match done {
             Ok(len) => len as i32,
-            Err(error) => -error.raw_os_error().unwrap_or(libc::EIO),
+            Err(error) => -error.raw_os_error().unwrap_or(EIO),
         }
     }
 }

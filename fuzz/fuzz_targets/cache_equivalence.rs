@@ -737,7 +737,7 @@ impl ScriptedPolicy {
     fn chunk_count(&self, tier: Tier) -> u32 {
         match tier {
             Tier::Memory => self.sizes.memory_chunks().get(),
-            Tier::Disk => self.sizes.disk_chunks().get(),
+            Tier::Disk => self.sizes.disk_chunks().map_or(0, |n| n.get()),
         }
     }
 

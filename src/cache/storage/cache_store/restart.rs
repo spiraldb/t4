@@ -13,7 +13,7 @@ impl Tiers {
             self.paths.restore(on_disk.path(), on_disk.e_tag(), version);
             for &(index, chunk) in on_disk.blocks() {
                 let key = BlockKey::new(version.id(), index);
-                self.disk.chunks().restore(chunk, key);
+                self.disk().files.chunks().restore(chunk, key);
                 let placed = self.blocks.insert_if_absent(key, Location::Disk(chunk));
                 assert!(placed, "a base names a block once");
                 self.placement.on_admit(Tier::Disk, chunk, key);
@@ -23,7 +23,7 @@ impl Tiers {
 }
 
 impl ObjectCache {
-    #[cfg(all(test, feature = "object-store", not(feature = "shuttle")))]
+    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
     pub(in crate::cache) fn replay_log(
         log: &std::path::Path,
         first: &std::path::Path,
@@ -39,14 +39,15 @@ impl ObjectCache {
 
     #[cfg(all(
         feature = "object-store",
-        any(all(test, feature = "shuttle"), feature = "__fuzz")
+        any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
     ))]
     pub(in crate::cache) fn abandon_persistence(&self) {
-        if let Some(log) = self.tiers.disk.log() {
+        if let Some(log) = self.tiers.disk.as_ref().and_then(|disk| disk.files.log()) {
             log.abandon();
         }
     }
 
+    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
         self.tiers.paths.known_size(path)
     }
@@ -56,10 +57,13 @@ impl ObjectCache {
 /// files' locks close, then appends its last adds.
 impl Drop for ObjectCache {
     fn drop(&mut self) {
-        let tiers = &self.tiers;
-        self.writer.stop();
-        tiers.disk.chunks().close();
-        if let Some(log) = tiers.disk.log() {
+        let Some(writer) = &self.writer else {
+            return;
+        };
+        writer.stop();
+        let files = &self.tiers.disk().files;
+        files.chunks().close();
+        if let Some(log) = files.log() {
             let _ = log.finish();
         }
     }

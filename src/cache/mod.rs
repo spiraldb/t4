@@ -3,12 +3,18 @@ mod io_report;
 mod network;
 pub mod policy;
 mod read_output;
-#[cfg(all(feature = "shuttle", any(test, all(feature = "__fuzz", t4_simulated))))]
+#[cfg(all(
+    unix,
+    feature = "shuttle",
+    feature = "object-store",
+    any(test, all(feature = "__fuzz", t4_simulated))
+))]
 mod seeded_bytes;
 mod storage;
 mod t4_caching;
 
 #[cfg(all(
+    unix,
     feature = "__fuzz",
     feature = "shuttle",
     feature = "object-store",
@@ -22,13 +28,14 @@ pub use t4_caching::{CacheBuilder, RemoteCache, RemoteCacheBuilder, RemoteFile, 
 #[cfg(feature = "object-store")]
 pub use t4_caching::{FileHandle, T4Caching, T4CachingBuilder};
 #[cfg(all(
+    unix,
     feature = "__fuzz",
     feature = "shuttle",
     feature = "object-store",
     t4_simulated
 ))]
 pub use t4_caching::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
-#[cfg(feature = "__fuzz")]
+#[cfg(all(unix, feature = "__fuzz"))]
 pub use {
     cache_stores::FuzzedFrame,
     storage::{FuzzedLogBase, FuzzedVersion},

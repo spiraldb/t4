@@ -1,10 +1,17 @@
+#[cfg(not(any(unix, windows)))]
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::any::Any;
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::ptr::NonNull;
 
 use bytes::Bytes;
+#[cfg(unix)]
 use rustix::mm::{MapFlags, ProtFlags};
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+};
 
 use super::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier, OwnedChunkHold};
 use crate::PAGE_SIZE;
@@ -254,10 +261,12 @@ impl AsRef<[u8]> for PinnedMemorySlice {
     }
 }
 
-/// An anonymous mapping, not `std::alloc`, whose zeroing would fault in the whole pool at once.
-/// Chunks start on a huge page: a cold pool faults 2 MiB at a time, not 4 KiB.
+/// On Unix and Windows, the OS supplies zeroed pages on first access.
 struct PoolMemory {
+    #[cfg(any(unix, windows))]
     mapping: NonNull<u8>,
+    #[cfg(not(any(unix, windows)))]
+    layout: Layout,
     start: NonNull<u8>,
     chunk_count: u32,
 }
@@ -273,27 +282,62 @@ impl PoolMemory {
     const HUGE_PAGE: usize = 2 << 20;
 
     fn map(chunk_count: NonZeroU32) -> Result<Self> {
-        let mapping_len = Self::mapping_len(chunk_count.get()).ok_or(Error::InvalidArgument(
-            "memory pool larger than the address space",
-        ))?;
-        // SAFETY: a new private mapping, at an address the kernel picks, aliases nothing.
-        let mapping = unsafe {
-            rustix::mm::mmap_anonymous(
-                std::ptr::null_mut(),
-                mapping_len,
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::PRIVATE,
-            )
-        }
-        .map_err(std::io::Error::from)?;
-        let mapping = NonNull::new(mapping.cast::<u8>()).expect("a mapping is never at address 0");
-        let skip = mapping.as_ptr().align_offset(Self::HUGE_PAGE);
-        // SAFETY: the mapping is a huge page longer than the chunks, and `skip` is less than one.
-        let start = unsafe { mapping.add(skip) };
-        let memory = Self {
-            mapping,
-            start,
-            chunk_count: chunk_count.get(),
+        #[cfg(any(unix, windows))]
+        let memory = {
+            let mapping_len = Self::mapping_len(chunk_count.get()).ok_or(
+                Error::InvalidArgument("memory pool larger than the address space"),
+            )?;
+            #[cfg(unix)]
+            // SAFETY: a new private mapping, at an address the kernel picks, aliases nothing.
+            let mapping = unsafe {
+                rustix::mm::mmap_anonymous(
+                    std::ptr::null_mut(),
+                    mapping_len,
+                    ProtFlags::READ | ProtFlags::WRITE,
+                    MapFlags::PRIVATE,
+                )
+            }
+            .map_err(std::io::Error::from)?;
+            #[cfg(unix)]
+            let mapping =
+                NonNull::new(mapping.cast::<u8>()).expect("a mapping is never at address 0");
+            #[cfg(windows)]
+            let mapping = {
+                // SAFETY: Windows selects an unused address range for this private allocation.
+                let ptr = unsafe {
+                    VirtualAlloc(
+                        std::ptr::null(),
+                        mapping_len,
+                        MEM_RESERVE | MEM_COMMIT,
+                        PAGE_READWRITE,
+                    )
+                };
+                NonNull::new(ptr.cast::<u8>()).ok_or_else(std::io::Error::last_os_error)?
+            };
+            let skip = mapping.as_ptr().align_offset(Self::HUGE_PAGE);
+            // SAFETY: the mapping is a huge page longer than the chunks, and `skip` is less than one.
+            let start = unsafe { mapping.add(skip) };
+            Self {
+                mapping,
+                start,
+                chunk_count: chunk_count.get(),
+            }
+        };
+        #[cfg(not(any(unix, windows)))]
+        let memory = {
+            let len = Self::len_of(chunk_count.get()).ok_or(Error::InvalidArgument(
+                "memory pool larger than the address space",
+            ))?;
+            let layout = Layout::from_size_align(len, Self::HUGE_PAGE)
+                .map_err(|_| Error::InvalidArgument("memory pool larger than the address space"))?;
+            // SAFETY: `len` is non-zero because `chunk_count` is `NonZeroU32` and `BLOCK_SIZE > 0`.
+            let start = NonNull::new(unsafe { alloc_zeroed(layout) })
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+            Self {
+                layout,
+                start,
+                chunk_count: chunk_count.get(),
+            }
         };
         memory.ask_for_huge_pages();
         Ok(memory)
@@ -321,8 +365,11 @@ impl PoolMemory {
     }
 
     /// A huge page more, to start the chunks at one's boundary.
+    #[cfg(any(unix, windows))]
     fn mapping_len(chunk_count: u32) -> Option<usize> {
-        Self::len_of(chunk_count)?.checked_add(Self::HUGE_PAGE)
+        Self::len_of(chunk_count)?
+            .checked_add(Self::HUGE_PAGE)
+            .filter(|&len| len <= isize::MAX as usize)
     }
 
     fn chunk_start(&self, chunk: ChunkId) -> NonNull<u8> {
@@ -330,16 +377,33 @@ impl PoolMemory {
             chunk.index() < self.chunk_count,
             "{chunk:?} is past the pool"
         );
-        // SAFETY: the chunk lies within the mapping, whose length `map` checked fits a `usize`.
+        // SAFETY: the chunk lies within the mapping, whose length fits in an `isize`.
         unsafe { self.start.add(chunk.index() as usize * BLOCK_SIZE) }
     }
 }
 
+#[cfg(unix)]
 impl Drop for PoolMemory {
     fn drop(&mut self) {
         let len = Self::mapping_len(self.chunk_count).expect("`map` checked the length");
         // SAFETY: the mapping is this struct's, and every writer and reader borrows the pool.
         let _ = unsafe { rustix::mm::munmap(self.mapping.as_ptr().cast(), len) };
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PoolMemory {
+    fn drop(&mut self) {
+        // SAFETY: all pool borrows have ended. MEM_RELEASE requires the original base and size zero.
+        let _ = unsafe { VirtualFree(self.mapping.as_ptr().cast(), 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl Drop for PoolMemory {
+    fn drop(&mut self) {
+        // SAFETY: allocated with `self.layout` in `PoolMemory::map`, and all pool borrows have ended.
+        unsafe { dealloc(self.start.as_ptr(), self.layout) };
     }
 }
 

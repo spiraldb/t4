@@ -251,9 +251,13 @@ mod tests {
     }
 
     impl Source {
-        fn builder(self: &Arc<Self>, dir: &tempfile::TempDir) -> RemoteCacheBuilder {
-            RemoteCache::builder(self.clone())
-                .with_memory_capacity(8 << 20)
+        fn builder(self: &Arc<Self>) -> RemoteCacheBuilder {
+            RemoteCache::builder(self.clone()).with_memory_capacity(8 << 20)
+        }
+
+        #[cfg(unix)]
+        fn disk_builder(self: &Arc<Self>, dir: &tempfile::TempDir) -> RemoteCacheBuilder {
+            self.builder()
                 .with_disk_file(dir.path().join("cache"), 8 << 20)
                 .with_log_file(dir.path().join("log"))
         }
@@ -261,9 +265,8 @@ mod tests {
 
     #[test]
     fn immutable_and_versioned_reads_use_distinct_keys() {
-        let dir = tempfile::tempdir().unwrap();
         let source = Arc::new(Source::default());
-        let builder = source.builder(&dir);
+        let builder = source.builder();
         assert!(format!("{builder:?}").starts_with("RemoteCacheBuilder"));
         let cache = builder.build().unwrap();
         assert!(format!("{cache:?}").starts_with("RemoteCache"));
@@ -314,13 +317,14 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn shared_cache_preserves_immutable_keys_across_restart() {
         let dir = tempfile::tempdir().unwrap();
         let source = Arc::new(Source::default());
         let build = || {
             source
-                .builder(&dir)
+                .disk_builder(&dir)
                 .with_multiprocess_sharing()
                 .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
                 .build()
@@ -381,7 +385,6 @@ mod tests {
 
     #[test]
     fn reads_preserve_page_offset_alignment_on_cached_and_fallback_paths() {
-        let dir = tempfile::tempdir().unwrap();
         let data = Bytes::from((0u32..8192).map(|i| (i % 251) as u8).collect::<Vec<_>>());
         let source = Arc::new(PatternSource {
             data: data.clone(),
@@ -389,7 +392,6 @@ mod tests {
         });
         let cache = RemoteCache::builder(source.clone())
             .with_memory_capacity(4 << 20)
-            .with_disk_file(dir.path().join("cache"), 8 << 20)
             .build()
             .unwrap();
         let offset = 13u64;
@@ -433,10 +435,8 @@ mod tests {
         assert_eq!(source.gets.load(Ordering::Relaxed), 3);
 
         // Admit::Bypass path also preserves page-offset alignment.
-        let bypass_dir = tempfile::tempdir().unwrap();
         let bypass_cache = RemoteCache::builder(source.clone())
             .with_memory_capacity(4 << 20)
-            .with_disk_file(bypass_dir.path().join("cache"), 8 << 20)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Bypass))
             .build()
             .unwrap();
@@ -478,7 +478,6 @@ mod tests {
 
     #[test]
     fn short_and_oversized_remote_bodies_fail_fast() {
-        let dir = tempfile::tempdir().unwrap();
         let polls = Arc::new(AtomicUsize::new(0));
         let source = Arc::new(MismatchedBodySource {
             chunks: Mutex::new(vec![Bytes::from_static(b"ab")]),
@@ -486,7 +485,6 @@ mod tests {
         });
         let cache = RemoteCache::builder(source.clone())
             .with_memory_capacity(4 << 20)
-            .with_disk_file(dir.path().join("cache"), 8 << 20)
             .build()
             .unwrap();
         // Force ReadOutput::collect_range fallback using a >1023-byte immutable path.
@@ -560,7 +558,6 @@ mod tests {
 
     #[test]
     fn policies_observe_unprefixed_path_for_immutable_files() {
-        let dir = tempfile::tempdir().unwrap();
         let data = Bytes::from_static(b"hello world");
         let source = Arc::new(PatternSource {
             data: data.clone(),
@@ -571,7 +568,6 @@ mod tests {
         let io_paths = Arc::new(Mutex::new(Vec::new()));
         let cache = RemoteCache::builder(source)
             .with_memory_capacity(4 << 20)
-            .with_disk_file(dir.path().join("cache"), 8 << 20)
             .with_placement_policy({
                 let paths = Arc::clone(&placement_paths);
                 move |sizes| RecordingPlacement {
@@ -649,7 +645,6 @@ mod tests {
 
     #[test]
     fn discarded_multi_piece_waiter_receives_aligned_bytes_from_single_get() {
-        let dir = tempfile::tempdir().unwrap();
         let mib = crate::cache::BLOCK_SIZE_U64;
         let data = Bytes::from((0..mib).map(|i| (i % 251) as u8).collect::<Vec<_>>());
         let (first_landed_tx, first_landed_rx) = std::sync::mpsc::channel();
@@ -661,7 +656,6 @@ mod tests {
         });
         let cache = RemoteCache::builder(source.clone())
             .with_memory_capacity(4 << 20)
-            .with_disk_file(dir.path().join("cache"), 8 << 20)
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
             .build()
             .unwrap();

@@ -1,6 +1,8 @@
 use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,6 +15,7 @@ use super::{
 use crate::cache::policy::{
     ClockPolicy, PlacementPolicy, ReadIntent, ReadPlan, ReadPolicy, TierSizes,
 };
+#[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::{
     CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead, TierWork,
@@ -68,15 +71,17 @@ impl TierSettings {
         }
     }
 
+    #[cfg(unix)]
     pub(super) fn file_system(&self) -> &FileSystem {
         &self.file_system
     }
 
+    #[cfg(unix)]
     pub(super) fn first_file(&self) -> &Path {
         self.disk_files[0].path()
     }
 
-    fn placement(&mut self, disk_chunks: NonZeroU32) -> Result<Arc<dyn PlacementPolicy>> {
+    fn placement(&mut self, disk_chunks: Option<NonZeroU32>) -> Result<Arc<dyn PlacementPolicy>> {
         let sizes = TierSizes::new(self.memory_chunks, disk_chunks);
         match std::mem::replace(&mut self.placement, PlacementSource::Spent) {
             PlacementSource::Clock => {
@@ -97,15 +102,21 @@ pub(in crate::cache) struct InProcessCacheStore {
 
 impl InProcessCacheStore {
     pub(in crate::cache) fn open(tiers: &mut TierSettings) -> Result<Self> {
-        let disk = CacheFiles::open(
-            &tiers.file_system,
-            &tiers.disk_files,
-            tiers.log_file.as_deref(),
-            tiers.queue_depth,
-            tiers.direct_io,
-        )?;
-        let disk_chunks = NonZeroU32::new(disk.chunks().chunk_count())
-            .expect("a disk file holds a chunk at least");
+        let disk = if tiers.disk_files.is_empty() {
+            None
+        } else {
+            Some(CacheFiles::open(
+                &tiers.file_system,
+                &tiers.disk_files,
+                tiers.log_file.as_deref(),
+                tiers.queue_depth,
+                tiers.direct_io,
+            )?)
+        };
+        let disk_chunks = disk.as_ref().map(|files| {
+            NonZeroU32::new(files.chunks().chunk_count())
+                .expect("a disk file holds at least one chunk")
+        });
         let placement = tiers.placement(disk_chunks)?;
         let cache =
             ObjectCache::new(tiers.memory_chunks, disk, placement)?.with_clock(tiers.clock.clone());
@@ -114,6 +125,7 @@ impl InProcessCacheStore {
         })
     }
 
+    #[cfg(unix)]
     pub(super) fn cache(&self) -> &Arc<ObjectCache> {
         &self.cache
     }
@@ -168,7 +180,8 @@ impl CacheStore for InProcessCacheStore {
 
     #[cfg(any(
         all(test, not(feature = "shuttle")),
-        all(feature = "object-store", any(test, feature = "__fuzz"))
+        all(unix, test, feature = "object-store"),
+        all(feature = "__fuzz", feature = "object-store")
     ))]
     fn owned(&self) -> Option<&ObjectCache> {
         Some(&self.cache)
@@ -206,6 +219,7 @@ impl<'s> InProcessRound<'s> {
         }
     }
 
+    #[cfg(unix)]
     pub(in crate::cache::cache_stores) fn start_into(
         cache: &'s ObjectCache,
         reads: &'s dyn ReadPolicy,
