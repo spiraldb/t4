@@ -85,6 +85,11 @@ impl T4Caching {
 
     /// Opens the file `listed` names with no HEAD; a path the cache knows keeps what it heard
     /// first. Without an ETag, reads bypass the cache because the object can change.
+    ///
+    /// This trusts caller-supplied metadata to be current: passing stale metadata captured
+    /// before a `put` or `delete` can repopulate `KnownFiles` with the older ETag. When writes
+    /// may race with listing, capture [`Self::write_epoch`] before listing and pass it to
+    /// [`Self::open_listed_since`].
     pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
         let listed = Arc::new(listed);
         let meta = self
@@ -92,6 +97,28 @@ impl T4Caching {
             .backend
             .known
             .remember(&listed.location, Arc::clone(&listed), None);
+        FileHandle::new(self.clone(), meta)
+    }
+
+    /// Returns the current write invalidation epoch for pairing with [`Self::open_listed_since`].
+    ///
+    /// Capture this before listing objects when concurrent writes or deletes through the cache
+    /// may race with the listing.
+    pub fn write_epoch(&self) -> u64 {
+        self.inner.backend.known.write_epoch()
+    }
+
+    /// Opens the file `listed` names with no HEAD, suppressing metadata caching if any write or
+    /// invalidation occurred since `write_epoch` was captured via [`Self::write_epoch`].
+    ///
+    /// Even when caching is suppressed, the returned [`FileHandle`] still refers to `listed`.
+    pub fn open_listed_since(&self, listed: ObjectMeta, write_epoch: u64) -> FileHandle {
+        let listed = Arc::new(listed);
+        let meta = self.inner.backend.known.remember(
+            &listed.location,
+            Arc::clone(&listed),
+            Some(write_epoch),
+        );
         FileHandle::new(self.clone(), meta)
     }
 
@@ -550,5 +577,70 @@ impl RangeReader for ObjectRead<'_> {
         ) {
             self.cache.inner.backend.known.forget(&self.meta.location);
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests {
+    use object_store::memory::InMemory;
+    use pollster::block_on;
+
+    use super::*;
+
+    #[test]
+    fn open_listed_since_suppresses_stale_metadata_after_concurrent_put() {
+        let inner = Arc::new(InMemory::new());
+        let store = T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(4 << 20)
+            .build()
+            .unwrap();
+        let path = Path::from("data/file.bin");
+
+        block_on(store.put(&path, PutPayload::from_static(b"version-1"))).unwrap();
+        let epoch_before_v2 = store.write_epoch();
+        let stale_v1 = block_on(inner.head(&path)).unwrap();
+
+        // A concurrent write lands between capturing the listing epoch and opening the listed entry.
+        block_on(store.put(&path, PutPayload::from_static(b"version-2-newer"))).unwrap();
+        let current_v2 = block_on(inner.head(&path)).unwrap();
+        assert_ne!(stale_v1.e_tag, current_v2.e_tag);
+
+        let handle = store.open_listed_since(stale_v1.clone(), epoch_before_v2);
+        assert_eq!(handle.meta().e_tag, stale_v1.e_tag);
+        assert!(
+            store.inner.backend.known.get(&path).is_none(),
+            "stale listing must not repopulate KnownFiles after a newer put"
+        );
+
+        let fetched = block_on(store.get(&path)).unwrap();
+        assert_eq!(fetched.meta.e_tag, current_v2.e_tag);
+        let bytes = block_on(fetched.bytes()).unwrap();
+        assert_eq!(&bytes[..], b"version-2-newer");
+    }
+
+    #[test]
+    fn open_listed_since_remembers_fresh_metadata_when_epoch_unchanged() {
+        let inner = Arc::new(InMemory::new());
+        let store = T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(4 << 20)
+            .build()
+            .unwrap();
+        let path = Path::from("data/fresh.bin");
+
+        block_on(store.put(&path, PutPayload::from_static(b"fresh-data"))).unwrap();
+        let epoch = store.write_epoch();
+        let fresh = block_on(inner.head(&path)).unwrap();
+
+        let handle = store.open_listed_since(fresh.clone(), epoch);
+        assert_eq!(handle.meta().e_tag, fresh.e_tag);
+        assert_eq!(
+            store
+                .inner
+                .backend
+                .known
+                .get(&path)
+                .and_then(|meta| meta.e_tag.clone()),
+            fresh.e_tag
+        );
     }
 }

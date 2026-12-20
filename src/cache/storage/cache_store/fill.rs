@@ -201,6 +201,10 @@ impl FetchedBlocks<'_> {
         self.late
     }
 
+    pub(in crate::cache) fn remaining_bytes(&self) -> u64 {
+        (self.range.end - self.range.start).saturating_sub(self.received)
+    }
+
     pub(in crate::cache) async fn land(&mut self, mut piece: impl Buf) -> Result<()> {
         let len = self.range.end - self.range.start;
         if self.received + piece.remaining() as u64 > len {
