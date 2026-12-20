@@ -80,7 +80,7 @@ impl AlignedBuf {
         self.ptr.as_ptr()
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(all(test, any(unix, feature = "shuttle")), feature = "__fuzz"))]
     pub fn as_slice(&self) -> &[u8] {
         debug_assert!(
             self.is_owned(),
@@ -89,7 +89,7 @@ impl AlignedBuf {
         unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len()) }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         debug_assert!(
             self.is_owned(),
@@ -114,7 +114,7 @@ impl AlignedBuf {
         }
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(all(test, any(unix, feature = "shuttle")), feature = "__fuzz"))]
     fn is_owned(&self) -> bool {
         matches!(self.memory, BufMemory::Owned(_))
     }

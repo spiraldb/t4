@@ -102,6 +102,15 @@ impl T4Caching {
         self.inner.cache_store.known_size(path).await
     }
 
+    /// Drains pending disk writes, closes disk allocation, and flushes the persistence log.
+    ///
+    /// In simulation mode this performs a clean shutdown, unlike `Drop` or
+    /// `Simulation::crash_process`. In multiprocess shared mode, only the owner can shut down
+    /// the disk tier; clients return [`crate::Error::InvalidArgument`].
+    pub async fn shutdown(&self) -> crate::Result<()> {
+        self.inner.shutdown().await
+    }
+
     pub(super) fn try_read_memory_cached(
         &self,
         path: &[u8],

@@ -130,37 +130,42 @@ impl<T> TaskCompletion<T> {
     }
 
     pub(crate) fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T>> {
-        let mut inner = self
-            .inner
-            .lock()
-            .expect("task completion mutex poisoned while polling");
-        match &mut *inner {
-            TaskCompletionState::PendingUnpolled => {
-                *inner = TaskCompletionState::Pending {
-                    waker: cx.waker().clone(),
-                };
-                drop(inner);
-                cooperative_yield();
-                Poll::Pending
-            }
-            TaskCompletionState::Pending { waker } => {
-                if !waker.will_wake(cx.waker()) {
-                    *waker = cx.waker().clone();
+        // Clone before acquiring `self.inner` so custom `RawWaker` vtables cannot deadlock.
+        let new_waker = cx.waker().clone();
+        let (poll, dropped_waker) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .expect("task completion mutex poisoned while polling");
+            match &mut *inner {
+                TaskCompletionState::PendingUnpolled => {
+                    *inner = TaskCompletionState::Pending { waker: new_waker };
+                    (Poll::Pending, None)
                 }
-                drop(inner);
-                cooperative_yield();
-                Poll::Pending
+                TaskCompletionState::Pending { waker } => {
+                    let old_waker = std::mem::replace(waker, new_waker);
+                    (Poll::Pending, Some(old_waker))
+                }
+                TaskCompletionState::Ready(_) => {
+                    let TaskCompletionState::Ready(result) =
+                        std::mem::replace(&mut *inner, TaskCompletionState::Consumed)
+                    else {
+                        unreachable!("state changed while polling completion");
+                    };
+                    (Poll::Ready(result), Some(new_waker))
+                }
+                TaskCompletionState::Consumed => {
+                    drop(inner);
+                    drop(new_waker);
+                    panic!("task completion polled after result consumed");
+                }
             }
-            TaskCompletionState::Ready(_) => {
-                let TaskCompletionState::Ready(result) =
-                    std::mem::replace(&mut *inner, TaskCompletionState::Consumed)
-                else {
-                    unreachable!("state changed while polling completion");
-                };
-                Poll::Ready(result)
-            }
-            TaskCompletionState::Consumed => panic!("task completion polled after result consumed"),
+        };
+        drop(dropped_waker);
+        if poll.is_pending() {
+            cooperative_yield();
         }
+        poll
     }
 }
 
@@ -173,14 +178,41 @@ pub(crate) fn worker_disconnected_error() -> Error {
 
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 #[derive(Clone)]
-pub(crate) struct WorkerSender(mpsc::Sender<WorkerRequest>);
+pub(crate) struct WorkerSender {
+    tx: mpsc::Sender<WorkerRequest>,
+    #[cfg(feature = "simulation")]
+    sim: Option<crate::sim::SimWorkerNotify>,
+}
 
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 impl WorkerSender {
-    fn send(&self, request: WorkerRequest) -> Result<()> {
-        self.0
+    fn send(&self, mut request: WorkerRequest) -> Result<()> {
+        #[cfg(feature = "simulation")]
+        let op_count = request.op_count();
+        #[cfg(feature = "simulation")]
+        if let Some(sim) = &self.sim {
+            request.set_submission_seq(sim.reserve_submission_seqs(op_count));
+        }
+        #[cfg(not(feature = "simulation"))]
+        let _ = &mut request;
+        self.tx
             .send(request)
-            .map_err(|_| worker_disconnected_error())
+            .map_err(|_| worker_disconnected_error())?;
+        #[cfg(feature = "simulation")]
+        if let Some(sim) = &self.sim {
+            sim.on_send(op_count);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn attach_sim(&mut self, sim: crate::sim::SimWorkerNotify) {
+        self.sim = Some(sim);
+    }
+
+    #[cfg(feature = "simulation")]
+    fn sim_notify(&self) -> Option<crate::sim::SimWorkerNotify> {
+        self.sim.clone()
     }
 }
 
@@ -199,7 +231,14 @@ impl std::ops::Deref for WorkerReceiver {
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 pub(crate) fn worker_channel() -> (WorkerSender, WorkerReceiver) {
     let (tx, rx) = mpsc::channel();
-    (WorkerSender(tx), WorkerReceiver(rx))
+    (
+        WorkerSender {
+            tx,
+            #[cfg(feature = "simulation")]
+            sim: None,
+        },
+        WorkerReceiver(rx),
+    )
 }
 
 // `shuttle::sync::mpsc::Receiver::drop` marks the channel closed without dropping buffered items
@@ -210,18 +249,43 @@ pub(crate) fn worker_channel() -> (WorkerSender, WorkerReceiver) {
 pub(crate) struct WorkerSender {
     tx: mpsc::Sender<WorkerRequest>,
     open: Arc<Mutex<bool>>,
+    #[cfg(feature = "simulation")]
+    sim: Option<crate::sim::SimWorkerNotify>,
 }
 
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 impl WorkerSender {
-    fn send(&self, request: WorkerRequest) -> Result<()> {
+    fn send(&self, mut request: WorkerRequest) -> Result<()> {
         let open = self.open.lock().expect("worker channel lock poisoned");
         if !*open {
             return Err(worker_disconnected_error());
         }
+        #[cfg(feature = "simulation")]
+        let op_count = request.op_count();
+        #[cfg(feature = "simulation")]
+        if let Some(sim) = &self.sim {
+            request.set_submission_seq(sim.reserve_submission_seqs(op_count));
+        }
+        #[cfg(not(feature = "simulation"))]
+        let _ = &mut request;
         self.tx
             .send(request)
-            .map_err(|_| worker_disconnected_error())
+            .map_err(|_| worker_disconnected_error())?;
+        #[cfg(feature = "simulation")]
+        if let Some(sim) = &self.sim {
+            sim.on_send(op_count);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn attach_sim(&mut self, sim: crate::sim::SimWorkerNotify) {
+        self.sim = Some(sim);
+    }
+
+    #[cfg(feature = "simulation")]
+    fn sim_notify(&self) -> Option<crate::sim::SimWorkerNotify> {
+        self.sim.clone()
     }
 }
 
@@ -256,6 +320,8 @@ pub(crate) fn worker_channel() -> (WorkerSender, WorkerReceiver) {
         WorkerSender {
             tx,
             open: Arc::clone(&open),
+            #[cfg(feature = "simulation")]
+            sim: None,
         },
         WorkerReceiver { rx, open },
     )
@@ -266,11 +332,33 @@ pub(crate) enum WorkerRequest {
         buf: AlignedBuf,
         at: FilePosition,
         completion: PendingReadCompletion,
+        #[cfg(feature = "simulation")]
+        submission_seq: u64,
     },
     Write {
         writes: Vec<PageWrite>,
         completion: PendingWriteCompletion,
+        #[cfg(feature = "simulation")]
+        submission_seq: u64,
     },
+}
+
+#[cfg(feature = "simulation")]
+impl WorkerRequest {
+    fn op_count(&self) -> usize {
+        match self {
+            Self::Read { .. } => 1,
+            Self::Write { writes, .. } => writes.len(),
+        }
+    }
+
+    fn set_submission_seq(&mut self, seq: u64) {
+        match self {
+            Self::Read { submission_seq, .. } | Self::Write { submission_seq, .. } => {
+                *submission_seq = seq;
+            }
+        }
+    }
 }
 
 enum FileReadTaskState {
@@ -280,20 +368,28 @@ enum FileReadTaskState {
 
 pub struct FileReadTask {
     state: FileReadTaskState,
+    #[cfg(feature = "simulation")]
+    sim: Option<crate::sim::SimWorkerNotify>,
 }
 
 impl FileReadTask {
     /// Sends now, not on first poll, so the channel's order is the callers' order.
     pub(crate) fn new(tx: WorkerSender, buf: AlignedBuf, at: FilePosition) -> Result<Self> {
+        #[cfg(feature = "simulation")]
+        let sim = tx.sim_notify();
         let completion = Arc::new(TaskCompletion::new());
         let request = WorkerRequest::Read {
             buf,
             at,
             completion: PendingCompletion::new(Arc::clone(&completion)),
+            #[cfg(feature = "simulation")]
+            submission_seq: 0,
         };
         tx.send(request)?;
         Ok(Self {
             state: FileReadTaskState::Waiting(completion),
+            #[cfg(feature = "simulation")]
+            sim,
         })
     }
 }
@@ -306,6 +402,15 @@ impl Future for FileReadTask {
         match &mut this.state {
             FileReadTaskState::Waiting(completion) => {
                 let poll = completion.poll_result(cx);
+                #[cfg(feature = "simulation")]
+                let poll = if poll.is_pending()
+                    && let Some(sim) = &this.sim
+                {
+                    sim.auto_drain_io_if_enabled();
+                    completion.poll_result(cx)
+                } else {
+                    poll
+                };
                 if poll.is_ready() {
                     this.state = FileReadTaskState::Done;
                 }
@@ -323,19 +428,27 @@ enum FileWriteTaskState {
 
 pub struct FileWriteTask {
     state: FileWriteTaskState,
+    #[cfg(feature = "simulation")]
+    sim: Option<crate::sim::SimWorkerNotify>,
 }
 
 impl FileWriteTask {
     /// Sends now, not on first poll, so the channel's order is the callers', not the poll order.
     pub(crate) fn new(tx: WorkerSender, writes: Vec<PageWrite>) -> Result<Self> {
+        #[cfg(feature = "simulation")]
+        let sim = tx.sim_notify();
         let completion = Arc::new(TaskCompletion::new());
         let request = WorkerRequest::Write {
             writes,
             completion: PendingCompletion::new(Arc::clone(&completion)),
+            #[cfg(feature = "simulation")]
+            submission_seq: 0,
         };
         tx.send(request)?;
         Ok(Self {
             state: FileWriteTaskState::Waiting(completion),
+            #[cfg(feature = "simulation")]
+            sim,
         })
     }
 }
@@ -348,6 +461,15 @@ impl Future for FileWriteTask {
         match &mut this.state {
             FileWriteTaskState::Waiting(completion) => {
                 let poll = completion.poll_result(cx);
+                #[cfg(feature = "simulation")]
+                let poll = if poll.is_pending()
+                    && let Some(sim) = &this.sim
+                {
+                    sim.auto_drain_io_if_enabled();
+                    completion.poll_result(cx)
+                } else {
+                    poll
+                };
                 if poll.is_ready() {
                     this.state = FileWriteTaskState::Done;
                 }

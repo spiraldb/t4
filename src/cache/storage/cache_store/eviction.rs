@@ -113,20 +113,31 @@ impl Tiers {
     }
 
     async fn evict_memory_victims(&self, victims: &[MemoryVictim]) -> Result<()> {
+        #[cfg(feature = "simulation")]
+        let mut enqueued_for_disk = false;
         for victim in victims {
             match (victim.action(), &self.disk) {
                 (VictimAction::Drop, _) | (_, None) => {
                     self.evict_from_memory(victim.chunk());
                 }
                 (VictimAction::ToDisk, Some(disk)) => {
-                    if let Some(held) = self.memory.pin_for_eviction(victim.chunk())
-                        && !disk.pending.enqueue(held.chunk(), held.block())
-                    {
-                        self.placement
-                            .on_admit(Tier::Memory, held.chunk(), held.block());
+                    if let Some(held) = self.memory.pin_for_eviction(victim.chunk()) {
+                        if !disk.pending.enqueue(held.chunk(), held.block()) {
+                            self.placement
+                                .on_admit(Tier::Memory, held.chunk(), held.block());
+                        } else {
+                            #[cfg(feature = "simulation")]
+                            {
+                                enqueued_for_disk = true;
+                            }
+                        }
                     }
                 }
             }
+        }
+        #[cfg(feature = "simulation")]
+        if enqueued_for_disk && let Some(disk) = &self.disk {
+            disk.pending.auto_step_if_enabled();
         }
         Ok(())
     }

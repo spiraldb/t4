@@ -81,6 +81,8 @@ pub(super) trait CacheStore: Send + Sync {
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>>;
 
+    fn shutdown(&self) -> BoxFuture<'_, Result<()>>;
+
     #[cfg(any(
         all(test, not(feature = "shuttle")),
         all(unix, test, feature = "object-store"),

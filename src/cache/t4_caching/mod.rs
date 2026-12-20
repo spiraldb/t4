@@ -35,10 +35,12 @@ struct Cache<B> {
 /// Set [`Self::with_memory_capacity`] alone for a memory-only cache.
 /// Add one or more [`Self::with_disk_file`] calls for a disk tier on Unix.
 pub struct CacheBuilder<T> {
-    clock: crate::io::time::Clock,
+    clock: Option<crate::io::time::Clock>,
     #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
     transport: crate::cache::cache_stores::TestTransport,
     file_system: FileSystem,
+    #[cfg(feature = "simulation")]
+    simulation: Option<crate::sim::Simulation>,
     builder_name: &'static str,
     finish: Box<dyn FnOnce(Arc<dyn CacheStore>, Network) -> T + Send>,
     memory_capacity: Option<u64>,
@@ -60,10 +62,12 @@ impl<T> CacheBuilder<T> {
         finish: impl FnOnce(Arc<dyn CacheStore>, Network) -> T + Send + 'static,
     ) -> Self {
         Self {
-            clock: Default::default(),
+            clock: None,
             #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
             transport: Default::default(),
             file_system: Default::default(),
+            #[cfg(feature = "simulation")]
+            simulation: None,
             builder_name,
             finish: Box::new(finish),
             memory_capacity: None,
@@ -82,7 +86,7 @@ impl<T> CacheBuilder<T> {
 
     #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
     fn with_test_clock(mut self, clock: crate::io::time::Clock) -> Self {
-        self.clock = clock;
+        self.clock = Some(clock);
         self
     }
 
@@ -96,7 +100,7 @@ impl<T> CacheBuilder<T> {
         mut self,
         transport: crate::cache::cache_stores::TestTransport,
     ) -> Self {
-        self.clock = transport.clock().clone();
+        self.clock = Some(transport.clock().clone());
         self.transport = transport;
         self
     }
@@ -205,10 +209,44 @@ impl<T> CacheBuilder<T> {
         self
     }
 
+    /// Runs this cache on a deterministic [`crate::sim::Simulation`]: zero background OS threads,
+    /// virtual clock and default sleep timer, deterministic file identities and boot IDs, and
+    /// fault-injectable in-memory disk I/O.
+    #[cfg(feature = "simulation")]
+    pub fn with_simulation(mut self, sim: &crate::sim::Simulation) -> Self {
+        self.clock = Some(sim.clock());
+        self.file_system = sim.file_system();
+        self.simulation = Some(sim.clone());
+        self
+    }
+
     pub fn build(mut self) -> crate::Result<T> {
         let memory_chunks = Self::chunks(self.memory_capacity, "cache needs a memory capacity")?;
+        #[cfg(feature = "simulation")]
+        if let Some(sim) = &self.simulation {
+            if self.sharing {
+                return Err(crate::Error::InvalidArgument(
+                    "multiprocess sharing is not supported in simulation mode",
+                ));
+            }
+            if self.sleep.is_none() {
+                let sim_for_sleep = sim.clone();
+                self.sleep = Some(Arc::new(move |duration| sim_for_sleep.sleep(duration)));
+            }
+        }
         #[cfg(not(unix))]
-        if !self.disk_files.is_empty() {
+        let allow_disk = {
+            #[cfg(feature = "simulation")]
+            {
+                self.simulation.is_some()
+            }
+            #[cfg(not(feature = "simulation"))]
+            {
+                false
+            }
+        };
+        #[cfg(not(unix))]
+        if !self.disk_files.is_empty() && !allow_disk {
             return Err(crate::Error::InvalidArgument("the disk tier requires Unix"));
         }
         if self.disk_files.is_empty() && (self.sharing || self.log_file.is_some()) {
@@ -224,6 +262,7 @@ impl<T> CacheBuilder<T> {
         let bytes_in_flight = NonZeroU64::new(u64::try_from(bytes).unwrap_or(u64::MAX)).ok_or(
             crate::Error::InvalidArgument("the network's bytes in flight must be > 0"),
         )?;
+        let clock = self.clock.unwrap_or_default();
         let reads = self
             .reads
             .take()
@@ -237,7 +276,9 @@ impl<T> CacheBuilder<T> {
             self.direct_io,
             self.placement,
         );
-        tiers.set_clock(self.clock.clone());
+        tiers.set_clock(clock.clone());
+        #[cfg(feature = "simulation")]
+        tiers.set_simulation(self.simulation.clone());
         #[cfg(unix)]
         let cache_store: Arc<dyn CacheStore> = if self.sharing {
             let reads = Arc::clone(&reads);
@@ -245,7 +286,7 @@ impl<T> CacheBuilder<T> {
                 tiers,
                 reads,
                 Self::OWNER_WAIT,
-                self.clock.clone(),
+                clock.clone(),
                 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
                 self.transport,
             )?)
@@ -254,13 +295,7 @@ impl<T> CacheBuilder<T> {
         };
         #[cfg(not(unix))]
         let cache_store: Arc<dyn CacheStore> = Arc::new(InProcessCacheStore::open(&mut tiers)?);
-        let network = Network::new(
-            reads,
-            bytes_in_flight,
-            self.merged_up_to,
-            self.sleep,
-            self.clock,
-        );
+        let network = Network::new(reads, bytes_in_flight, self.merged_up_to, self.sleep, clock);
         Ok((self.finish)(cache_store, network))
     }
 
@@ -293,6 +328,10 @@ impl<B> Cache<B> {
             cache_store,
             network,
         }
+    }
+
+    async fn shutdown(&self) -> crate::Result<()> {
+        self.cache_store.shutdown().await
     }
 
     fn try_read_resident_block(

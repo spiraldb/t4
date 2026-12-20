@@ -35,8 +35,10 @@ enum PlacementSource {
 }
 
 pub(in crate::cache) struct TierSettings {
-    clock: crate::io::time::Clock,
+    clock: Option<crate::io::time::Clock>,
     file_system: FileSystem,
+    #[cfg(feature = "simulation")]
+    simulation: Option<crate::sim::Simulation>,
     memory_chunks: NonZeroU32,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
@@ -47,7 +49,12 @@ pub(in crate::cache) struct TierSettings {
 
 impl TierSettings {
     pub(in crate::cache) fn set_clock(&mut self, clock: crate::io::time::Clock) {
-        self.clock = clock;
+        self.clock = Some(clock);
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(in crate::cache) fn set_simulation(&mut self, simulation: Option<crate::sim::Simulation>) {
+        self.simulation = simulation;
     }
 
     pub(in crate::cache) fn new(
@@ -60,8 +67,10 @@ impl TierSettings {
         placement: Option<PlacementMaker>,
     ) -> Self {
         Self {
-            clock: Default::default(),
+            clock: None,
             file_system,
+            #[cfg(feature = "simulation")]
+            simulation: None,
             memory_chunks,
             disk_files,
             log_file,
@@ -118,8 +127,16 @@ impl InProcessCacheStore {
                 .expect("a disk file holds at least one chunk")
         });
         let placement = tiers.placement(disk_chunks)?;
-        let cache =
-            ObjectCache::new(tiers.memory_chunks, disk, placement)?.with_clock(tiers.clock.clone());
+        let clock = tiers.clock.clone().unwrap_or_default();
+        #[cfg(feature = "simulation")]
+        let cache = match tiers.simulation.clone() {
+            Some(sim) => {
+                ObjectCache::new_simulated(tiers.memory_chunks, disk, placement, clock, sim)?
+            }
+            None => ObjectCache::new_with_clock(tiers.memory_chunks, disk, placement, clock)?,
+        };
+        #[cfg(not(feature = "simulation"))]
+        let cache = ObjectCache::new_with_clock(tiers.memory_chunks, disk, placement, clock)?;
         Ok(Self {
             cache: Arc::new(cache),
         })
@@ -176,6 +193,10 @@ impl CacheStore for InProcessCacheStore {
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         Box::pin(std::future::ready(self.cache.known_size(path)))
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.cache.shutdown())
     }
 
     #[cfg(any(
