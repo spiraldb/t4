@@ -107,12 +107,14 @@ struct WorkloadConfig {
     bypass_in_flight: usize,
     helper_memory_mib: u64,
     helper_disk_mib: u64,
+    tail_warmup_files: u64,
     tail_files: u64,
     tail_in_flight: usize,
     warm_blocks: u64,
     warm_4k_iters: u64,
     warm_1m_iters: u64,
     contended_workers: usize,
+    contended_warmup_iters_per_worker: u64,
     contended_4k_iters_per_worker: u64,
     contended_1m_iters_per_worker: u64,
     net_coalesce_readers: usize,
@@ -142,12 +144,14 @@ impl WorkloadConfig {
                 bypass_in_flight: 8,
                 helper_memory_mib: 8,
                 helper_disk_mib: 16,
+                tail_warmup_files: 4,
                 tail_files: 8,
                 tail_in_flight: 4,
                 warm_blocks: 4,
                 warm_4k_iters: 1_000,
                 warm_1m_iters: 128,
                 contended_workers: 4,
+                contended_warmup_iters_per_worker: 16,
                 contended_4k_iters_per_worker: 500,
                 contended_1m_iters_per_worker: 128,
                 net_coalesce_readers: 8,
@@ -173,14 +177,16 @@ impl WorkloadConfig {
                 bypass_in_flight: 64,
                 helper_memory_mib: 64,
                 helper_disk_mib: 128,
-                tail_files: 512,
+                tail_warmup_files: 256,
+                tail_files: 4_096,
                 tail_in_flight: 32,
                 warm_blocks: 32,
                 warm_4k_iters: 100_000,
                 warm_1m_iters: 16_384,
-                contended_workers: 32,
-                contended_4k_iters_per_worker: 8_192,
-                contended_1m_iters_per_worker: 2_048,
+                contended_workers: 16,
+                contended_warmup_iters_per_worker: 256,
+                contended_4k_iters_per_worker: 32_768,
+                contended_1m_iters_per_worker: 16_384,
                 net_coalesce_readers: 64,
                 net_coalesce_blocks: 64,
                 net_coalesce_reads_per_reader: 4,
@@ -216,6 +222,70 @@ impl PageCache {
         std::process::Command::new("sync").status()?;
         std::fs::write("/proc/sys/vm/drop_caches", "3")
             .map_err(|error| format!("dropping the page cache (run as root): {error}"))?;
+        Ok(())
+    }
+}
+
+/// Captures the process's allowed CPUs so contended worker threads can pin deterministically
+/// instead of drifting across arbitrary cores on high-core-count bare-metal hosts.
+struct CpuAffinity {
+    #[cfg(target_os = "linux")]
+    cpus: Vec<usize>,
+}
+
+impl CpuAffinity {
+    #[cfg(target_os = "linux")]
+    fn from_process() -> Result<Self, Error> {
+        // SAFETY: `cpu_set_t` is an opaque bitset zero-initialized by `CPU_ZERO`, and
+        // `sched_getaffinity(0, ...)` writes at most `size_of::<libc::cpu_set_t>()` bytes.
+        unsafe {
+            let mut set = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed().assume_init();
+            libc::CPU_ZERO(&mut set);
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+                return Err(format!(
+                    "sched_getaffinity failed: {}",
+                    std::io::Error::last_os_error()
+                )
+                .into());
+            }
+            let max_cpus = usize::try_from(libc::CPU_SETSIZE).unwrap_or(1024);
+            let cpus: Vec<usize> = (0..max_cpus)
+                .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
+                .collect();
+            if cpus.is_empty() {
+                return Err("sched_getaffinity returned an empty CPU set".into());
+            }
+            Ok(Self { cpus })
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn from_process() -> Result<Self, Error> {
+        Ok(Self {})
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pin_current_thread(&self, worker_id: usize) -> Result<(), Error> {
+        let cpu = self.cpus[worker_id % self.cpus.len()];
+        // SAFETY: `cpu` came from `CPU_ISSET` in `0..CPU_SETSIZE`, so `CPU_SET` is in bounds
+        // and `sched_setaffinity(0, ...)` updates only the calling thread's mask.
+        unsafe {
+            let mut set = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed().assume_init();
+            libc::CPU_ZERO(&mut set);
+            libc::CPU_SET(cpu, &mut set);
+            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+                return Err(format!(
+                    "sched_setaffinity(cpu={cpu}) failed: {}",
+                    std::io::Error::last_os_error()
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn pin_current_thread(&self, _worker_id: usize) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -406,7 +476,8 @@ impl<'a> WorkloadRunner<'a> {
     }
 
     fn tail_paths(config: &WorkloadConfig) -> Vec<Path> {
-        (0..config.tail_files)
+        let total_files = config.tail_warmup_files + config.tail_files;
+        (0..total_files)
             .map(|index| {
                 let ext = if index % 2 == 0 { "parquet" } else { "vortex" };
                 Path::from(format!("tables/part-{index:04}.{ext}"))
@@ -759,6 +830,52 @@ impl<'a> WorkloadRunner<'a> {
         Ok(results)
     }
 
+    async fn run_tail_batch(
+        handles: &Arc<Vec<FileHandle>>,
+        objects: &Arc<SyntheticObjects>,
+        range_indices: Range<usize>,
+        in_flight: usize,
+        tail_range: Range<u64>,
+    ) -> Result<Vec<u64>, Error> {
+        let next = Arc::new(AtomicUsize::new(range_indices.start));
+        let end = range_indices.end;
+        let workers: Vec<_> = (0..in_flight)
+            .map(|_| {
+                let (handles, objects, next, tail_range) = (
+                    Arc::clone(handles),
+                    Arc::clone(objects),
+                    Arc::clone(&next),
+                    tail_range.clone(),
+                );
+                tokio::spawn(async move {
+                    let mut latencies = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= end {
+                            return Ok::<_, Error>(latencies);
+                        }
+                        let handle = &handles[index];
+                        let op_start = Instant::now();
+                        let bytes = handle.read(tail_range.clone(), None).await?;
+                        latencies
+                            .push(u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                        Self::verify_block(
+                            &objects,
+                            &handle.meta().location,
+                            tail_range.clone(),
+                            &bytes,
+                        )?;
+                    }
+                })
+            })
+            .collect();
+        let mut latencies = Vec::with_capacity(end - range_indices.start);
+        for worker in workers {
+            latencies.extend(worker.await??);
+        }
+        Ok(latencies)
+    }
+
     async fn run_cold_tail_reads(&self) -> Result<Vec<CaseResult>, Error> {
         let cache_files = self.config.cache_files("t4-tail.cache");
         WorkloadConfig::remove_files(&cache_files)?;
@@ -784,48 +901,45 @@ impl<'a> WorkloadRunner<'a> {
             handles.push(cache.open_listed(meta));
         }
         let handles = Arc::new(handles);
+        let warmup_total = usize::try_from(self.config.tail_warmup_files)?;
+        let total = handles.len();
+        let tail_range = file_size - POINT_BYTES..file_size;
+
+        // Warm past the empty RAM + disk fill phase so measured p50 reflects steady-state
+        // cold footer reads instead of straddling the fill-to-eviction transition cliff.
+        if warmup_total > 0 {
+            let warmup_before = counter.counts();
+            Self::run_tail_batch(
+                &handles,
+                &objects,
+                0..warmup_total,
+                self.config.tail_in_flight,
+                tail_range.clone(),
+            )
+            .await?;
+            let warmup_counts = counter.counts().since(&warmup_before);
+            if warmup_counts.gets() != self.config.tail_warmup_files {
+                return Err(format!(
+                    "cold_tail_reads warmup expected strictly 1 GET/file ({}), got {}",
+                    self.config.tail_warmup_files,
+                    warmup_counts.gets()
+                )
+                .into());
+            }
+        }
 
         let probe = HostProbe::new(&[])?;
         let counts_before = counter.counts();
         let counters_before = probe.sample();
         let started = Instant::now();
-        let next = Arc::new(AtomicUsize::new(0));
-        let total = handles.len();
-        let tail_range = file_size - POINT_BYTES..file_size;
-        let workers: Vec<_> = (0..self.config.tail_in_flight)
-            .map(|_| {
-                let (handles, objects, next, tail_range) = (
-                    Arc::clone(&handles),
-                    Arc::clone(&objects),
-                    Arc::clone(&next),
-                    tail_range.clone(),
-                );
-                tokio::spawn(async move {
-                    let mut latencies = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= total {
-                            return Ok::<_, Error>(latencies);
-                        }
-                        let handle = &handles[index];
-                        let op_start = Instant::now();
-                        let bytes = handle.read(tail_range.clone(), None).await?;
-                        latencies
-                            .push(u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                        Self::verify_block(
-                            &objects,
-                            &handle.meta().location,
-                            tail_range.clone(),
-                            &bytes,
-                        )?;
-                    }
-                })
-            })
-            .collect();
-        let mut latencies = Vec::with_capacity(total);
-        for worker in workers {
-            latencies.extend(worker.await??);
-        }
+        let latencies = Self::run_tail_batch(
+            &handles,
+            &objects,
+            warmup_total..total,
+            self.config.tail_in_flight,
+            tail_range,
+        )
+        .await?;
         let elapsed = started.elapsed();
         let counts = counter.counts().since(&counts_before);
         let moved = probe
@@ -972,6 +1086,8 @@ impl<'a> WorkloadRunner<'a> {
 
         let worker_count = self.config.contended_workers;
         let warm_blocks = self.config.warm_blocks;
+        let warmup_iters = self.config.contended_warmup_iters_per_worker;
+        let affinity = CpuAffinity::from_process()?;
 
         for (name, sync_probe, len, iters_per_worker) in cases {
             let offset_within = if len == BLOCK_BYTES {
@@ -982,9 +1098,10 @@ impl<'a> WorkloadRunner<'a> {
             let counts_before = fixture.counter.counts();
             let total_ops = worker_count as u64 * iters_per_worker;
             let handle = &fixture.handle;
+            let affinity = &affinity;
 
-            // Dedicated OS threads (not Tokio tasks) guarantee true multi-core atomic contention
-            // on non-yielding RAM fast paths, regardless of Tokio worker thread count.
+            // Dedicated OS threads pinned to deterministic allowed CPUs guarantee repeatable
+            // multi-core atomic contention topology regardless of total host core count.
             let (latencies, elapsed, moved) = tokio::task::block_in_place(
                 || -> Result<_, Error> {
                     let ready_barrier = std::sync::Barrier::new(worker_count + 1);
@@ -996,43 +1113,56 @@ impl<'a> WorkloadRunner<'a> {
                                     let ready = &ready_barrier;
                                     let go = &start_barrier;
                                     scope.spawn(move || -> Result<Vec<u64>, Error> {
-                                let mut latencies =
-                                    Vec::with_capacity(usize::try_from(iters_per_worker)?);
-                                ready.wait();
-                                go.wait();
-                                for iter in 0..iters_per_worker {
-                                    // 50% hit block 0 (shared footer/dictionary), 50% stripe across all warm blocks.
-                                    let block = if iter % 2 == 0 {
-                                        0
-                                    } else {
-                                        (worker_id as u64 + iter / 2) % warm_blocks
-                                    };
-                                    let start = block * BLOCK_BYTES + offset_within;
-                                    let range = start..start + len;
-                                    let op_start = Instant::now();
-                                    let bytes = if sync_probe {
-                                        handle.try_read_memory(range.clone()).ok_or_else(|| {
-                                            format!("{name}: unexpected RAM miss at {range:?}")
-                                        })?
-                                    } else {
-                                        handle
-                                            .read(range.clone(), None)
-                                            .now_or_never()
-                                            .ok_or_else(|| {
-                                                format!(
-                                                    "{name}: warm RAM read unexpectedly yielded at {range:?}"
-                                                )
-                                            })??
-                                    };
-                                    latencies.push(
-                                        u64::try_from(op_start.elapsed().as_nanos())
-                                            .unwrap_or(u64::MAX),
-                                    );
-                                    Self::assert_aligned(&bytes, start, len)?;
-                                    std::hint::black_box(bytes);
-                                }
-                                Ok(latencies)
-                            })
+                                        let read_one = |iter: u64| -> Result<u64, Error> {
+                                            // 50% hit block 0 (shared footer/dictionary), 50% stripe across all warm blocks.
+                                            let block = if iter.is_multiple_of(2) {
+                                                0
+                                            } else {
+                                                (worker_id as u64 + iter / 2) % warm_blocks
+                                            };
+                                            let start = block * BLOCK_BYTES + offset_within;
+                                            let range = start..start + len;
+                                            let op_start = Instant::now();
+                                            let bytes = if sync_probe {
+                                                handle.try_read_memory(range.clone()).ok_or_else(|| {
+                                                    format!("{name}: unexpected RAM miss at {range:?}")
+                                                })?
+                                            } else {
+                                                handle
+                                                    .read(range.clone(), None)
+                                                    .now_or_never()
+                                                    .ok_or_else(|| {
+                                                        format!(
+                                                            "{name}: warm RAM read unexpectedly yielded at {range:?}"
+                                                        )
+                                                    })??
+                                            };
+                                            let elapsed_ns = u64::try_from(op_start.elapsed().as_nanos())
+                                                .unwrap_or(u64::MAX);
+                                            Self::assert_aligned(&bytes, start, len)?;
+                                            std::hint::black_box(bytes);
+                                            Ok(elapsed_ns)
+                                        };
+                                        // Preserve any pin/warmup error until after both barriers release
+                                        // so a failing worker never deadlocks the coordinator or sibling threads.
+                                        let setup_result = affinity
+                                            .pin_current_thread(worker_id)
+                                            .and_then(|()| {
+                                                for iter in 0..warmup_iters {
+                                                    read_one(iter)?;
+                                                }
+                                                Ok(())
+                                            });
+                                        let mut latencies =
+                                            Vec::with_capacity(usize::try_from(iters_per_worker)?);
+                                        ready.wait();
+                                        go.wait();
+                                        setup_result?;
+                                        for iter in 0..iters_per_worker {
+                                            latencies.push(read_one(iter)?);
+                                        }
+                                        Ok(latencies)
+                                    })
                                 })
                                 .collect();
 
@@ -1432,4 +1562,46 @@ async fn main() -> Result<(), Error> {
         ReportWriter::write_json(path, &results)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_paths_cover_warmup_and_measured_files() {
+        let args = Args::parse_from(["tier_workload", "--dir", "/tmp/unused", "--smoke"]);
+        let config = WorkloadConfig::from_args(&args);
+        let paths = WorkloadRunner::tail_paths(&config);
+        assert_eq!(
+            paths.len() as u64,
+            config.tail_warmup_files + config.tail_files
+        );
+        assert!(paths[0].as_ref().ends_with(".parquet"));
+        assert!(paths[1].as_ref().ends_with(".vortex"));
+    }
+
+    #[test]
+    fn cpu_affinity_captures_and_pins_without_error() {
+        let affinity =
+            CpuAffinity::from_process().expect("process CPU affinity should be readable");
+        #[cfg(target_os = "linux")]
+        let expected_cpu = *affinity
+            .cpus
+            .first()
+            .expect("Linux process should have at least one allowed CPU");
+        std::thread::spawn(move || {
+            affinity
+                .pin_current_thread(0)
+                .expect("pinning worker thread should succeed");
+            #[cfg(target_os = "linux")]
+            {
+                let pinned =
+                    CpuAffinity::from_process().expect("pinned thread affinity should be readable");
+                assert_eq!(pinned.cpus, vec![expected_cpu]);
+            }
+        })
+        .join()
+        .expect("pinned helper thread should not panic");
+    }
 }
