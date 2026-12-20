@@ -1,0 +1,25 @@
+# Tests run under Miri in CI (`.github/workflows/rust-ci.yml`).
+#
+# Per `AGENTS.md`, Miri runs only the tests named here rather than marking
+# incompatible tests `#[cfg_attr(miri, ignore)]`. Every filter must match real
+# pure-Rust unit tests in `package(t4)` under `--no-default-features --lib`
+# (avoiding Linux `io_uring` / `madvise(MADV_POPULATE_WRITE)`, sockets,
+# shared-memory `mmap` pools, and filesystem syscalls).
+
+[profile.default]
+default-filter = """
+package(t4) & (
+    test(/^cache::read_output::tests::/)
+  | test(/^cache::storage::chunks::free_chunks::tests::/)
+  | test(/^cache::storage::chunks::chunk_table::tests::/)
+  | test(/^cache::storage::memory::caller_pins::tests::/)
+  | test(/^cache::storage::index::blocks::tests::/)
+  | test(/^cache::storage::index::page_window::tests::/)
+  | test(/^cache::storage::index::paths::tests::/)
+  | test(/^cache::storage::index::read_plan::tests::/)
+  | test(/^cache::storage::disk::disk_chunks::tests::/)
+  | test(/^cache::policy::clock::tests::/)
+  | test(/^cache::cache_stores::shared::protocol::region::tests::spans_/)
+  | test(/^cache::tests::/)
+)
+"""

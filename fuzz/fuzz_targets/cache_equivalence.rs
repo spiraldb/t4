@@ -3,17 +3,14 @@
 //! A read may answer a version written over behind the cache's back: the cache may still trust
 //! it (`doc/03-cache.md`, decision 11).
 
-use std::collections::{BTreeSet, HashMap};
-use std::fmt;
+use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 use std::ops::Range;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
 use futures_util::future::join_all;
 use libfuzzer_sys::fuzz_target;
@@ -26,392 +23,60 @@ use t4::policy::{
     Admit, BlockKey, BlockRead, ChunkId, DiskHit, IoEvent, LocatedRead, MemoryVictim,
     PlacementPolicy, PlannedGet, ReadPlan, ReadPolicy, Tier, TierSizes, VictimAction,
 };
+use t4_models::{
+    BLOCK_SIZE, ByteRange, ByteScript, FileName, ObjectContent, Op, PolicyChoice, ReadOutcome,
+    ReadRequest, ReadsChoice, ReferenceStore, Scenario, TierConfig,
+};
 use tempfile::TempDir;
-
-const BLOCK: u64 = 1 << 20;
-const PAGE: u64 = 4096;
 
 fuzz_target!(|scenario: Scenario| {
     if let Some(mut harness) = Harness::new(&scenario) {
-        block_on(harness.run(&scenario.operations));
+        block_on(harness.run(scenario.operations()));
     }
 });
 
-#[derive(Debug)]
-struct Scenario {
-    settings: CacheSettings,
-    operations: Vec<Operation>,
-}
+struct StoreAdapter;
 
-#[derive(Clone, Debug)]
-struct CacheSettings {
-    memory_blocks: u64,
-    /// Cache file 0's; file n is n blocks larger, room a tier on a smaller file leaves unused.
-    disk_blocks: u64,
-    disk_files: CacheFileNames,
-    queue_depth: u32,
-    policy: PolicyChoice,
-    reads: ReadsChoice,
-}
+impl StoreAdapter {
+    fn path(file: FileName) -> Path {
+        Path::from(file.path_str())
+    }
 
-impl Scenario {
-    const MAX_OPERATIONS: usize = 32;
-}
+    fn payload(content: ObjectContent) -> PutPayload {
+        PutPayload::from(Bytes::from(content.whole_bytes()))
+    }
 
-impl<'a> Arbitrary<'a> for Scenario {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let memory_blocks = u.int_in_range(1..=4)?;
-        let disk_blocks = u.int_in_range(1..=6)?;
-        let disk_files = u.arbitrary()?;
-        let queue_depth = u.int_in_range(1..=8)?;
-        let policy = if u.arbitrary()? {
-            PolicyChoice::Clock
-        } else {
-            PolicyChoice::Scripted(u.arbitrary()?)
-        };
-        let reads = if u.arbitrary()? {
-            ReadsChoice::Default
-        } else {
-            ReadsChoice::Scripted(u.arbitrary()?)
-        };
-        let mut operations = Vec::new();
-        while !u.is_empty() && operations.len() < Self::MAX_OPERATIONS {
-            operations.push(u.arbitrary()?);
+    fn get_range(range: &ByteRange) -> Option<GetRange> {
+        match range {
+            ByteRange::Full => None,
+            ByteRange::Bounded(bounds) => Some(GetRange::Bounded(bounds.clone())),
+            ByteRange::Offset(offset) => Some(GetRange::Offset(*offset)),
+            ByteRange::Suffix(suffix) => Some(GetRange::Suffix(*suffix)),
         }
-        Ok(Self {
-            settings: CacheSettings {
-                memory_blocks,
-                disk_blocks,
-                disk_files,
-                queue_depth,
-                policy,
-                reads,
-            },
-            operations,
-        })
     }
-}
 
-#[derive(Clone, Debug)]
-enum PolicyChoice {
-    Clock,
-    Scripted(Vec<u8>),
-}
-
-#[derive(Clone, Debug)]
-enum ReadsChoice {
-    Default,
-    Scripted(Vec<u8>),
-}
-
-/// The cache files a build opens, by number, in order: its log lies beside the first.
-#[derive(Clone, Debug)]
-struct CacheFileNames(Vec<u64>);
-
-impl CacheFileNames {
-    const COUNT: u64 = 3;
-}
-
-impl<'a> Arbitrary<'a> for CacheFileNames {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let mut left: Vec<u64> = (0..Self::COUNT).collect();
-        let mut names = Vec::new();
-        for _ in 0..u.int_in_range(1..=Self::COUNT)? {
-            let picked = u.choose_index(left.len())?;
-            names.push(left.remove(picked));
-        }
-        Ok(Self(names))
-    }
-}
-
-#[derive(Debug)]
-enum Operation {
-    Put { file: FileName, size: FileSize },
-    PutMultipart { file: FileName, size: FileSize },
-    PutBehind { file: FileName, size: FileSize },
-    Delete { file: FileName },
-    DeleteBehind { file: FileName },
-    Copy { from: FileName, to: FileName },
-    Rename { from: FileName, to: FileName },
-    Head { file: FileName },
-    Get(Read),
-    GetAtOnce([Read; 3]),
-    GiveUp { read: Read, polls: u8 },
-    Restart { on: Option<CacheFileNames> },
-    Kill { on: Option<CacheFileNames> },
-}
-
-impl Operation {
-    /// One restart in three builds on the cache files it names, which another build may have
-    /// written.
-    fn moved_to(u: &mut Unstructured<'_>) -> arbitrary::Result<Option<CacheFileNames>> {
-        Ok(if u.ratio(1u8, 3u8)? {
-            Some(u.arbitrary()?)
-        } else {
-            None
-        })
-    }
-}
-
-impl<'a> Arbitrary<'a> for Operation {
-    /// Reads two times in five, as they fill, evict and promote.
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(match u.choose_index(19)? {
-            0 | 1 => Self::Put {
-                file: u.arbitrary()?,
-                size: u.arbitrary()?,
-            },
-            2 => Self::PutMultipart {
-                file: u.arbitrary()?,
-                size: u.arbitrary()?,
-            },
-            3 | 4 => Self::PutBehind {
-                file: u.arbitrary()?,
-                size: u.arbitrary()?,
-            },
-            5 => Self::Delete {
-                file: u.arbitrary()?,
-            },
-            6 => Self::DeleteBehind {
-                file: u.arbitrary()?,
-            },
-            7 => Self::Copy {
-                from: u.arbitrary()?,
-                to: u.arbitrary()?,
-            },
-            8 => Self::Rename {
-                from: u.arbitrary()?,
-                to: u.arbitrary()?,
-            },
-            9 => Self::Head {
-                file: u.arbitrary()?,
-            },
-            10..=12 => Self::Get(u.arbitrary()?),
-            13 | 14 => Self::GetAtOnce(u.arbitrary()?),
-            17 => Self::Restart {
-                on: Self::moved_to(u)?,
-            },
-            18 => Self::Kill {
-                on: Self::moved_to(u)?,
-            },
-            _ => Self::GiveUp {
-                read: u.arbitrary()?,
-                polls: u.int_in_range(1..=4)?,
-            },
-        })
-    }
-}
-
-/// One of a few files, so that operations meet.
-#[derive(Clone, Copy, Debug)]
-struct FileName(usize);
-
-impl FileName {
-    const COUNT: usize = 3;
-
-    fn path(self) -> Path {
-        Path::from(format!("file-{}", self.0))
-    }
-}
-
-impl<'a> Arbitrary<'a> for FileName {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(Self(u.choose_index(Self::COUNT)?))
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct FileSize(u64);
-
-impl<'a> Arbitrary<'a> for FileSize {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let blocks: u64 = u.int_in_range(0..=3)?;
-        let tail = match u.int_in_range(0..=3)? {
-            0 => 0,
-            1 => u.int_in_range(1..=2 * PAGE)?,
-            2 => u.int_in_range(BLOCK - 2 * PAGE..=BLOCK - 1)?,
-            _ => u.int_in_range(1..=BLOCK - 1)?,
-        };
-        Ok(Self(blocks * BLOCK + tail))
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Offset(u64);
-
-impl<'a> Arbitrary<'a> for Offset {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let block: u64 = u.int_in_range(0..=4)?;
-        let within = match u.int_in_range(0..=3)? {
-            0 => 0,
-            1 => u.int_in_range(1..=2 * PAGE)?,
-            2 => u.int_in_range(BLOCK - 2 * PAGE..=BLOCK - 1)?,
-            _ => u.int_in_range(0..=BLOCK - 1)?,
-        };
-        Ok(Self(block * BLOCK + within))
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Read {
-    file: FileName,
-    range: Option<GetRange>,
-}
-
-impl Read {
-    async fn answer(&self, store: &dyn ObjectStore) -> Answer {
+    async fn read(request: &ReadRequest, store: &dyn ObjectStore) -> ReadOutcome<Bytes> {
         let options = GetOptions {
-            range: self.range.clone(),
+            range: Self::get_range(request.range()),
             ..GetOptions::default()
         };
-        let Ok(got) = store.get_opts(&self.file.path(), options).await else {
-            return Answer::Failed;
+        let Ok(got) = store.get_opts(&Self::path(request.file()), options).await else {
+            return ReadOutcome::Failed;
         };
         let range = got.range.clone();
         match got.bytes().await {
-            Ok(bytes) => Answer::Bytes { range, bytes },
-            Err(_) => Answer::Failed,
+            Ok(bytes) => ReadOutcome::Bytes { range, bytes },
+            Err(_) => ReadOutcome::Failed,
         }
-    }
-}
-
-impl<'a> Arbitrary<'a> for Read {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let file = u.arbitrary()?;
-        let range = match u.int_in_range(0..=3)? {
-            0 => None,
-            1 => {
-                let (Offset(start), Offset(len)) = (u.arbitrary()?, u.arbitrary()?);
-                Some(GetRange::Bounded(start..start + len))
-            }
-            2 => Some(GetRange::Offset(u.arbitrary::<Offset>()?.0)),
-            _ => Some(GetRange::Suffix(u.arbitrary::<Offset>()?.0)),
-        };
-        Ok(Self { file, range })
-    }
-}
-
-/// Each byte is a hash of the id and offset, so no two contents agree for long.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Content {
-    id: u64,
-    size: u64,
-}
-
-impl Content {
-    fn bytes(self, range: Range<u64>) -> Bytes {
-        range.map(|offset| self.byte(offset)).collect()
-    }
-
-    fn byte(self, offset: u64) -> u8 {
-        let word = ((offset / 8) ^ self.id.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-            .wrapping_mul(0xD1B5_4A32_D192_ED03);
-        word.to_le_bytes()[(offset % 8) as usize]
-    }
-
-    fn payload(self) -> PutPayload {
-        PutPayload::from(self.bytes(0..self.size))
-    }
-}
-
-#[derive(PartialEq, Eq)]
-enum Answer {
-    Bytes { range: Range<u64>, bytes: Bytes },
-    Failed,
-}
-
-impl Answer {
-    fn of(content: Option<Content>, range: Option<&GetRange>) -> Self {
-        let Some(content) = content else {
-            return Self::Failed;
-        };
-        let range = match range.map(|range| range.as_range(content.size)) {
-            None => 0..content.size,
-            Some(Ok(range)) => range,
-            Some(Err(_)) => return Self::Failed,
-        };
-        Self::Bytes {
-            bytes: content.bytes(range.clone()),
-            range,
-        }
-    }
-}
-
-impl fmt::Debug for Answer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bytes { range, bytes } => f
-                .debug_struct("Bytes")
-                .field("range", range)
-                .field("len", &bytes.len())
-                .field("head", &&bytes[..bytes.len().min(16)])
-                .finish(),
-            Self::Failed => f.write_str("Failed"),
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct ModelFile {
-    current: Option<Content>,
-    /// Written over behind the cache's back since it last forgot the path: it may still trust them.
-    stale: Vec<Content>,
-}
-
-impl ModelFile {
-    fn readable(&self) -> impl Iterator<Item = Option<Content>> + '_ {
-        std::iter::once(self.current).chain(self.stale.iter().copied().map(Some))
-    }
-}
-
-#[derive(Debug, Default)]
-struct Model {
-    files: [ModelFile; FileName::COUNT],
-    next_content: u64,
-    /// Every version the store has held, by path and e-tag.
-    versions: HashMap<(String, String), Content>,
-}
-
-impl Model {
-    fn new_content(&mut self, FileSize(size): FileSize) -> Content {
-        self.next_content += 1;
-        Content {
-            id: self.next_content,
-            size,
-        }
-    }
-
-    fn file(&self, file: FileName) -> &ModelFile {
-        &self.files[file.0]
-    }
-
-    /// A write through the cache makes it forget the path.
-    fn write_through(&mut self, file: FileName, content: Option<Content>) {
-        let file = &mut self.files[file.0];
-        file.current = content;
-        file.stale.clear();
-    }
-
-    /// A rebuilt cache asks the store afresh, so it trusts no version written over.
-    fn restart(&mut self) {
-        for file in &mut self.files {
-            file.stale.clear();
-        }
-    }
-
-    fn write_behind(&mut self, file: FileName, content: Option<Content>) {
-        let file = &mut self.files[file.0];
-        let overwritten = std::mem::replace(&mut file.current, content);
-        file.stale.extend(overwritten);
     }
 }
 
 struct Harness {
     dir: TempDir,
-    settings: CacheSettings,
+    config: TierConfig,
     store: Arc<InMemory>,
     cache: Option<T4Caching>,
-    model: Model,
+    model: ReferenceStore,
     pickable: Option<Arc<PickableChunks>>,
 }
 
@@ -422,10 +87,10 @@ impl Harness {
     fn new(scenario: &Scenario) -> Option<Self> {
         let mut harness = Self {
             dir: tempfile::tempdir().unwrap(),
-            settings: scenario.settings.clone(),
+            config: scenario.config().clone(),
             store: Arc::new(InMemory::new()),
             cache: None,
-            model: Model::default(),
+            model: ReferenceStore::new(),
             pickable: None,
         };
         match harness.build() {
@@ -465,27 +130,34 @@ impl Harness {
     }
 
     fn build_once(&mut self) -> t4::Result<()> {
-        let settings = &self.settings;
-        let builder = (settings.disk_files.0.iter())
+        let config = &self.config;
+        let builder = config
+            .disk_files()
+            .indices()
+            .iter()
             .fold(
                 T4Caching::builder(Arc::clone(&self.store) as Arc<dyn ObjectStore>),
                 |builder, &file| {
                     let path = self.dir.path().join(format!("cache{file}"));
-                    builder.with_disk_file(path, (settings.disk_blocks + file) * BLOCK)
+                    builder.with_disk_file(path, (config.disk_blocks() + file) * BLOCK_SIZE)
                 },
             )
-            .with_log_file((self.dir.path()).join(format!("cache{}.log", settings.disk_files.0[0])))
-            .with_memory_capacity(settings.memory_blocks * BLOCK)
-            .with_queue_depth(settings.queue_depth)
+            .with_log_file(
+                self.dir
+                    .path()
+                    .join(format!("cache{}.log", config.disk_files().primary())),
+            )
+            .with_memory_capacity(config.memory_blocks() * BLOCK_SIZE)
+            .with_queue_depth(config.queue_depth())
             // So the cache files can be on tmpfs (`fuzz/README.md`).
             .with_direct_io(false);
-        let builder = match &settings.reads {
+        let builder = match config.reads() {
             ReadsChoice::Default => builder,
             ReadsChoice::Scripted(script) => builder.with_read_policy(ScriptedReads {
-                script: Script::new(script.clone()),
+                script: ByteScript::new(script.clone()),
             }),
         };
-        let (builder, pickable) = match &settings.policy {
+        let (builder, pickable) = match config.policy() {
             PolicyChoice::Clock => (builder, None),
             PolicyChoice::Scripted(script) => {
                 let script = script.clone();
@@ -507,7 +179,7 @@ impl Harness {
             .expect("a cache, but while it is built again")
     }
 
-    async fn run(&mut self, operations: &[Operation]) {
+    async fn run(&mut self, operations: &[Op]) {
         for operation in operations {
             self.apply(operation).await;
             self.check_model().await;
@@ -521,25 +193,25 @@ impl Harness {
     /// A read after an operation sees the store as it is then, so this learns every version
     /// the cache can name.
     async fn learn_versions(&mut self) {
-        for (index, file) in self.model.files.iter().enumerate() {
-            let (path, Some(content)) = (FileName(index).path(), file.current) else {
-                continue;
-            };
-            let meta = self.store.head(&path).await.unwrap();
+        let current_files: Vec<FileName> = self
+            .model
+            .files()
+            .filter_map(|(file, state)| state.current().map(|_| file))
+            .collect();
+        for file in current_files {
+            let meta = self.store.head(&StoreAdapter::path(file)).await.unwrap();
             let e_tag = meta.e_tag.expect("the store gives each version an e-tag");
-            self.model
-                .versions
-                .insert((path.to_string(), e_tag), content);
+            self.model.bind_current_etag(file, e_tag);
         }
     }
 
     /// Each block a build after a kill now would serve from disk is the block's own.
-    async fn check_what_a_kill_keeps(&self, after: &Operation) {
-        let versions = &self.model.versions;
+    async fn check_what_a_kill_keeps(&self, after: &Op) {
+        let model = &self.model;
         let expected = |path: &[u8], e_tag: &str, size: u64, range: Range<u64>| {
-            let path = std::str::from_utf8(path).ok()?.to_owned();
-            let content = versions.get(&(path, e_tag.to_owned()))?;
-            (content.size == size).then(|| content.bytes(range))
+            model
+                .expected_version_bytes(path, e_tag, size, range)
+                .map(Bytes::from)
         };
         if let Err(error) = self.cache().check_what_a_kill_keeps(&expected).await {
             panic!("after {after:?}, a build after a kill: {error}");
@@ -547,7 +219,7 @@ impl Harness {
     }
 
     /// Retries: a read given up on may leave I/O in flight, holding its chunks until it's done.
-    fn at_rest(&self, after: &Operation) -> Vec<(Tier, ChunkId)> {
+    fn at_rest(&self, after: &Op) -> Vec<(Tier, ChunkId)> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.cache().check_at_rest() {
@@ -561,7 +233,7 @@ impl Harness {
     }
 
     /// The cache gives each victim it doesn't free back to the policy.
-    fn check_policy_can_pick(&self, in_use: &[(Tier, ChunkId)], after: &Operation) {
+    fn check_policy_can_pick(&self, in_use: &[(Tier, ChunkId)], after: &Op) {
         let Some(pickable) = &self.pickable else {
             return;
         };
@@ -573,86 +245,88 @@ impl Harness {
         }
     }
 
-    async fn apply(&mut self, operation: &Operation) {
+    async fn apply(&mut self, operation: &Op) {
         match *operation {
-            Operation::Put { file, size } => {
-                let content = self.model.new_content(size);
+            Op::Put { file, size } => {
+                let content = self.model.next_content(size);
                 self.cache()
-                    .put(&file.path(), content.payload())
+                    .put(&StoreAdapter::path(file), StoreAdapter::payload(content))
                     .await
                     .unwrap();
                 self.model.write_through(file, Some(content));
             }
-            Operation::PutMultipart { file, size } => {
-                let content = self.model.new_content(size);
-                let bytes = content.bytes(0..content.size);
+            Op::PutMultipart { file, size } => {
+                let content = self.model.next_content(size);
+                let bytes = Bytes::from(content.whole_bytes());
                 let half = bytes.len() / 2;
-                let mut upload = self.cache().put_multipart(&file.path()).await.unwrap();
+                let mut upload = self
+                    .cache()
+                    .put_multipart(&StoreAdapter::path(file))
+                    .await
+                    .unwrap();
                 upload.put_part(bytes.slice(..half).into()).await.unwrap();
                 upload.put_part(bytes.slice(half..).into()).await.unwrap();
                 upload.complete().await.unwrap();
                 self.model.write_through(file, Some(content));
             }
-            Operation::PutBehind { file, size } => {
-                let content = self.model.new_content(size);
+            Op::PutBehind { file, size } => {
+                let content = self.model.next_content(size);
                 self.store
-                    .put(&file.path(), content.payload())
+                    .put(&StoreAdapter::path(file), StoreAdapter::payload(content))
                     .await
                     .unwrap();
                 self.model.write_behind(file, Some(content));
             }
-            Operation::Delete { file } => {
-                self.cache().delete(&file.path()).await.unwrap();
+            Op::Delete { file } => {
+                self.cache()
+                    .delete(&StoreAdapter::path(file))
+                    .await
+                    .unwrap();
                 self.model.write_through(file, None);
             }
-            Operation::DeleteBehind { file } => {
-                self.store.delete(&file.path()).await.unwrap();
+            Op::DeleteBehind { file } => {
+                self.store.delete(&StoreAdapter::path(file)).await.unwrap();
                 self.model.write_behind(file, None);
             }
-            Operation::Copy { from, to } => {
-                let copied = self.cache().copy(&from.path(), &to.path()).await;
-                let source = self.model.file(from).current;
-                assert_eq!(copied.is_ok(), source.is_some(), "{copied:?}");
-                // The cache forgets the target, copied or not.
-                let target = source.or(self.model.file(to).current);
-                self.model.write_through(to, target);
+            Op::Copy { from, to } => {
+                let copied = self
+                    .cache()
+                    .copy(&StoreAdapter::path(from), &StoreAdapter::path(to))
+                    .await;
+                assert!(
+                    self.model.apply_copy(from, to, copied.is_ok()),
+                    "{copied:?}"
+                );
             }
-            Operation::Rename { from, to } => {
-                let renamed = self.cache().rename(&from.path(), &to.path()).await;
-                let source = self.model.file(from).current;
-                assert_eq!(renamed.is_ok(), source.is_some(), "{renamed:?}");
-                // A copy then a delete of the source, which may be the target; the cache forgets both.
-                let target = source.or(self.model.file(to).current);
-                self.model.write_through(to, target);
-                let source = if source.is_some() {
-                    None
-                } else {
-                    self.model.file(from).current
-                };
-                self.model.write_through(from, source);
+            Op::Rename { from, to } => {
+                let renamed = self
+                    .cache()
+                    .rename(&StoreAdapter::path(from), &StoreAdapter::path(to))
+                    .await;
+                assert!(
+                    self.model.apply_rename(from, to, renamed.is_ok()),
+                    "{renamed:?}"
+                );
             }
-            Operation::Head { file } => {
+            Op::Head { file } => {
                 let size = self
                     .cache()
-                    .head(&file.path())
+                    .head(&StoreAdapter::path(file))
                     .await
                     .ok()
                     .map(|meta| meta.size);
-                let readable = self.model.file(file).readable();
                 assert!(
-                    readable
-                        .map(|content| content.map(|content| content.size))
-                        .any(|known| known == size),
+                    self.model.allows_head_size(file, size),
                     "{file:?}: head says {size:?}, the model {:?}",
                     self.model.file(file)
                 );
             }
-            Operation::Get(ref read) => {
-                let answer = read.answer(self.cache()).await;
+            Op::Get(ref read) => {
+                let answer = StoreAdapter::read(read, self.cache()).await;
                 self.check_answer(read, &answer);
             }
-            Operation::GiveUp { ref read, polls } => {
-                let mut answer = pin!(read.answer(self.cache()));
+            Op::GiveUp { ref read, polls } => {
+                let mut answer = pin!(StoreAdapter::read(read, self.cache()));
                 let mut cx = Context::from_waker(Waker::noop());
                 for _ in 0..polls {
                     if let Poll::Ready(answer) = answer.as_mut().poll(&mut cx) {
@@ -661,20 +335,25 @@ impl Harness {
                     }
                 }
             }
-            Operation::Restart { ref on } | Operation::Kill { ref on } => {
-                if matches!(operation, Operation::Kill { .. }) {
+            Op::Restart { ref on } | Op::Kill { ref on } => {
+                if matches!(operation, Op::Kill { .. }) {
                     self.cache().abandon_persistence();
                 }
                 // Dropped first, so its files' lock is free for the rebuild.
                 self.cache = None;
                 if let Some(on) = on {
-                    self.settings.disk_files = on.clone();
+                    self.config.set_disk_files(on.clone());
                 }
                 self.build().unwrap();
                 self.model.restart();
             }
-            Operation::GetAtOnce(ref reads) => {
-                let answers = join_all(reads.iter().map(|read| read.answer(self.cache()))).await;
+            Op::GetAtOnce(ref reads) => {
+                let answers = join_all(
+                    reads
+                        .iter()
+                        .map(|read| StoreAdapter::read(read, self.cache())),
+                )
+                .await;
                 for (read, answer) in reads.iter().zip(&answers) {
                     self.check_answer(read, answer);
                 }
@@ -682,27 +361,27 @@ impl Harness {
         }
     }
 
-    fn check_answer(&self, read: &Read, answer: &Answer) {
-        let file = self.model.file(read.file);
-        let allowed = file
-            .readable()
-            .any(|content| Answer::of(content, read.range.as_ref()) == *answer);
-        assert!(allowed, "{read:?} answered {answer:?}; the model: {file:?}");
+    fn check_answer(&self, read: &ReadRequest, answer: &ReadOutcome<Bytes>) {
+        assert!(
+            self.model.allows_path_read(read, answer),
+            "{read:?} answered {answer:?}; the model: {:?}",
+            self.model.file(read.file())
+        );
     }
 
     /// The harness's own check, so any other failure is the cache's.
     async fn check_model(&self) {
-        for (index, file) in self.model.files.iter().enumerate() {
-            let path = FileName(index).path();
+        for (file, state) in self.model.files() {
+            let path = StoreAdapter::path(file);
             let size = self.store.head(&path).await.ok().map(|meta| meta.size);
-            assert_eq!(size, file.current.map(|content| content.size), "{path}");
+            assert_eq!(size, state.current().map(ObjectContent::size), "{path}");
         }
     }
 }
 
 struct ScriptedPolicy {
     sizes: TierSizes,
-    script: Script,
+    script: ByteScript,
     pickable: Arc<PickableChunks>,
 }
 
@@ -725,7 +404,7 @@ impl ScriptedPolicy {
     fn new(sizes: TierSizes, script: Vec<u8>, pickable: Arc<PickableChunks>) -> Self {
         Self {
             sizes,
-            script: Script::new(script),
+            script: ByteScript::new(script),
             pickable,
         }
     }
@@ -821,31 +500,9 @@ impl PlacementPolicy for ScriptedPolicy {
     }
 }
 
-struct Script {
-    bytes: Vec<u8>,
-    next: AtomicUsize,
-}
-
-impl Script {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            next: AtomicUsize::new(0),
-        }
-    }
-
-    fn next_byte(&self) -> u8 {
-        if self.bytes.is_empty() {
-            return 0;
-        }
-        let at = self.next.fetch_add(1, Ordering::Relaxed) % self.bytes.len();
-        self.bytes[at]
-    }
-}
-
 /// Many of its plans are ones the cache must refuse: `LocatedRead::accepts` is under test.
 struct ScriptedReads {
-    script: Script,
+    script: ByteScript,
 }
 
 impl ReadPolicy for ScriptedReads {

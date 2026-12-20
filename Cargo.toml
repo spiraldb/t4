@@ -7,7 +7,7 @@ license = "Apache-2.0"
 repository = "https://github.com/spiraldb/t4"
 
 [workspace]
-members = [".", "bench", "fuzz"]
+members = [".", "bench", "fuzz", "models"]
 
 [features]
 default = ["io-uring", "object-store"]
@@ -53,7 +53,9 @@ rustix = { version = "1.1.6", features = ["event", "fs", "mm", "net", "process",
 windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
 
 [dev-dependencies]
+arbtest = "0.3"
 pollster = "1.0"
+t4-models = { path = "models" }
 tempfile = "3"
 
 [target.'cfg(loom)'.dev-dependencies]

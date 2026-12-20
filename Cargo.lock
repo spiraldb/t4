@@ -143,6 +143,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "arbtest"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a3be567977128c0f71ad1462d9624ccda712193d124e944252f0c5789a06d46"
+dependencies = [
+ "arbitrary",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4896,6 +4905,7 @@ dependencies = [
 name = "t4"
 version = "0.3.2"
 dependencies = [
+ "arbtest",
  "async-trait",
  "bbtree",
  "bytes",
@@ -4910,6 +4920,7 @@ dependencies = [
  "pollster",
  "rustix",
  "shuttle",
+ "t4-models",
  "tempfile",
  "vstd",
  "windows-sys 0.61.2",
@@ -4962,7 +4973,15 @@ dependencies = [
  "object_store",
  "pollster",
  "t4",
+ "t4-models",
  "tempfile",
+]
+
+[[package]]
+name = "t4-models"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
 ]
 
 [[package]]
