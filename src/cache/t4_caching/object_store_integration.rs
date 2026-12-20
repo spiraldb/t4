@@ -27,8 +27,8 @@ struct ObjectBackend {
     known: Arc<KnownFiles>,
 }
 
-/// A cache of an [`ObjectStore`]'s reads, in memory and on disk, and an [`ObjectStore`] itself.
-/// A clone shares the cache.
+/// A cache of an [`ObjectStore`]'s reads, in memory and optionally on disk, and an [`ObjectStore`]
+/// itself. A clone shares the cache.
 #[derive(Clone)]
 pub struct T4Caching {
     inner: Cache<ObjectBackend>,
@@ -164,12 +164,15 @@ impl T4Caching {
         self.inner.abandon_persistence();
     }
 
-    #[cfg(any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated)))]
+    #[cfg(all(
+        unix,
+        any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
+    ))]
     pub(in crate::cache) fn cache_store(&self) -> Arc<dyn crate::cache::cache_stores::CacheStore> {
         self.inner.cache_store()
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
+    #[cfg(all(unix, test, feature = "shuttle"))]
     pub(super) fn gets_waiting(&self) -> usize {
         self.inner.network.gets_waiting()
     }

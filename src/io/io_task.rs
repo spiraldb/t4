@@ -83,6 +83,7 @@ impl<T> TaskCompletion<T> {
     }
 
     /// Never blocks: a completion held by its completer just then reads as not ready.
+    #[cfg(unix)]
     pub(crate) fn is_ready(&self) -> bool {
         matches!(
             self.inner.try_lock().as_deref(),

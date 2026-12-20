@@ -61,7 +61,7 @@ struct DiskTier {
 }
 
 impl ObjectCache {
-    #[cfg(any(all(unix, test), feature = "__fuzz"))]
+    #[cfg(any(all(unix, test), all(test, feature = "shuttle"), feature = "__fuzz"))]
     pub(in crate::cache) fn wait_for_disk_writes(&self) {
         if let Some(disk) = &self.tiers.disk {
             disk.pending.wait_for_idle();
@@ -273,12 +273,13 @@ pub(in crate::cache) struct CacheableFile<'p> {
     version: FileVersion,
 }
 
-#[cfg(unix)]
 impl<'p> CacheableFile<'p> {
+    #[cfg(unix)]
     pub(in crate::cache) fn named(path: &'p [u8], version: FileVersion) -> Self {
         Self { path, version }
     }
 
+    #[cfg(any(unix, all(test, feature = "shuttle")))]
     pub(in crate::cache) fn version(&self) -> FileVersion {
         self.version
     }

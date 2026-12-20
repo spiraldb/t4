@@ -1,12 +1,18 @@
-// The disk types also describe reads in the common cache. Only the Unix worker
-// consumes their requests and uses the buffer helpers for disk tests.
-#[cfg_attr(not(unix), expect(dead_code))]
+// The disk types also describe reads in the common cache. Only the Unix or simulated
+// worker consumes their requests and uses the buffer helpers for disk tests.
+#[cfg_attr(
+    not(any(unix, all(feature = "shuttle", any(test, t4_simulated)))),
+    expect(dead_code)
+)]
 pub(crate) mod aligned_buf;
-#[cfg(unix)]
+#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 mod common;
 pub(crate) mod error;
 pub(crate) mod file_system;
-#[cfg_attr(not(unix), expect(dead_code))]
+#[cfg_attr(
+    not(any(unix, all(feature = "shuttle", any(test, t4_simulated)))),
+    expect(dead_code)
+)]
 pub(crate) mod io_task;
 pub(crate) mod io_worker;
 pub(crate) mod sync;

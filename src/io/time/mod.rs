@@ -20,6 +20,7 @@ pub(crate) struct Clock(std::sync::Arc<crate::io::sync::Mutex<ManualTime>>);
 #[derive(Default)]
 struct ManualTime {
     now: Duration,
+    #[cfg(unix)]
     timers: Vec<crate::io::sync::thread::Thread>,
 }
 
@@ -44,7 +45,7 @@ impl Clock {
             crate::io::sync::thread::yield_now();
         }
     }
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
     pub(crate) fn advance(&self, duration: Duration) {
         let timers = {
             let mut time = self.0.lock().unwrap();
@@ -55,11 +56,16 @@ impl Clock {
             timer.unpark();
         }
     }
-    #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
+    #[cfg(all(
+        unix,
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, t4_simulated)
+    ))]
     pub(crate) fn timers_waiting(&self) -> usize {
         self.0.lock().unwrap().timers.len()
     }
-    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
     pub(crate) fn register_timer(&self) {
         let thread = crate::io::sync::thread::current();
         let mut time = self.0.lock().unwrap();

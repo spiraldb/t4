@@ -1,12 +1,12 @@
 use crate::io::aligned_buf::AlignedBuf;
-#[cfg(unix)]
+#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::common::{BackendLoop, IoDriver};
-#[cfg(unix)]
+#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::io_task::worker_disconnected_error;
 use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerRequest};
 use crate::io::sync::Arc;
 use crate::io::sync::mpsc;
-#[cfg(unix)]
+#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::sync::thread;
 use crate::io::sync::thread::JoinHandle;
 use crate::{Error, Result};
@@ -14,7 +14,7 @@ use core::fmt;
 use std::num::NonZeroU32;
 
 use crate::io::file_system::OpenFile;
-#[cfg(unix)]
+#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::new_backend;
 
 /// The last clone's drop joins the thread, so its files are closed once the drop returns.
@@ -45,12 +45,12 @@ impl fmt::Debug for IoWorker {
 }
 
 impl IoWorker {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, all(feature = "shuttle", any(test, t4_simulated)))))]
     pub fn new(_queue_depth: NonZeroU32, _files: Vec<OpenFile>) -> Result<Self> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
     pub fn new(queue_depth: NonZeroU32, files: Vec<OpenFile>) -> Result<Self> {
         if files.is_empty() {
             return Err(Error::InvalidArgument("an I/O worker needs a file"));
@@ -64,7 +64,7 @@ impl IoWorker {
         self.queue_depth
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
     fn start<D: IoDriver>(
         queue_depth: NonZeroU32,
         backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<BackendLoop<D>> + Send + 'static,
@@ -120,7 +120,7 @@ impl IoWorker {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, feature = "shuttle")))]
 mod test {
     use std::cell::UnsafeCell;
     use std::mem::MaybeUninit;

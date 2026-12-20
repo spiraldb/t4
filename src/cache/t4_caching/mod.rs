@@ -238,21 +238,22 @@ impl<T> CacheBuilder<T> {
             self.placement,
         );
         tiers.set_clock(self.clock.clone());
-        let cache_store: Arc<dyn CacheStore> = match self.sharing {
-            #[cfg(unix)]
-            true => {
-                let reads = Arc::clone(&reads);
-                Arc::new(SharedCacheStore::open(
-                    tiers,
-                    reads,
-                    Self::OWNER_WAIT,
-                    self.clock.clone(),
-                    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
-                    self.transport,
-                )?)
-            }
-            _ => Arc::new(InProcessCacheStore::open(&mut tiers)?),
+        #[cfg(unix)]
+        let cache_store: Arc<dyn CacheStore> = if self.sharing {
+            let reads = Arc::clone(&reads);
+            Arc::new(SharedCacheStore::open(
+                tiers,
+                reads,
+                Self::OWNER_WAIT,
+                self.clock.clone(),
+                #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+                self.transport,
+            )?)
+        } else {
+            Arc::new(InProcessCacheStore::open(&mut tiers)?)
         };
+        #[cfg(not(unix))]
+        let cache_store: Arc<dyn CacheStore> = Arc::new(InProcessCacheStore::open(&mut tiers)?);
         let network = Network::new(
             reads,
             bytes_in_flight,

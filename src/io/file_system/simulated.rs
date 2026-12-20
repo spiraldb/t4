@@ -87,7 +87,7 @@ impl FileSystem {
     }
 
     /// Another name for the file `existing` names: a lock is the file's, by any name.
-    #[cfg(all(test, feature = "object-store"))]
+    #[cfg(all(unix, test, feature = "object-store"))]
     pub(crate) fn link(&self, existing: &Path, link: &Path) -> io::Result<()> {
         let mut disk = self.disk();
         let inode = disk.named(existing)?;
@@ -308,6 +308,7 @@ impl OpenFile {
         Ok(Self(Arc::clone(&self.0)))
     }
 
+    #[cfg(unix)]
     pub(crate) fn is_writable(&self) -> io::Result<bool> {
         Ok(self.0.writable)
     }
@@ -380,7 +381,10 @@ impl OpenDescription {
     fn check_writable(&self) -> io::Result<()> {
         match self.writable {
             true => Ok(()),
-            false => Err(io::Error::from_raw_os_error(libc::EBADF)),
+            false => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated file is not writable",
+            )),
         }
     }
 
@@ -391,7 +395,10 @@ impl OpenDescription {
             .all(|value| value.is_multiple_of(PAGE_SIZE_U64));
         match !self.direct_io || on_pages {
             true => Ok(()),
-            false => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            false => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unaligned direct I/O",
+            )),
         }
     }
 

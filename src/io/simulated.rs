@@ -71,7 +71,8 @@ impl SimOp {
         };
         match done {
             Ok(len) => len as i32,
-            Err(error) => -error.raw_os_error().unwrap_or(libc::EIO),
+            // EIO (5) when the error carries no errno.
+            Err(error) => -error.raw_os_error().unwrap_or(5),
         }
     }
 }

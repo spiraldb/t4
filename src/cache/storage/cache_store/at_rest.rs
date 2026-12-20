@@ -1,19 +1,19 @@
 #[cfg(all(
     feature = "object-store",
-    any(all(test, feature = "shuttle"), feature = "__fuzz")
+    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
 ))]
 use std::ops::Range;
 
 #[cfg(all(
     feature = "object-store",
-    any(all(test, feature = "shuttle"), feature = "__fuzz")
+    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
 ))]
 use bytes::Bytes;
 
 use super::ObjectCache;
 #[cfg(all(
     feature = "object-store",
-    any(all(test, feature = "shuttle"), feature = "__fuzz")
+    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
 ))]
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::ChunkId;
@@ -24,7 +24,7 @@ use crate::cache::storage::index::Location;
 /// never held.
 #[cfg(all(
     feature = "object-store",
-    any(all(test, feature = "shuttle"), feature = "__fuzz")
+    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
 ))]
 pub type VersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes> + 'a;
 
@@ -33,7 +33,7 @@ impl ObjectCache {
     /// that chunk must hold what `expected` gives for the block's version and range.
     #[cfg(all(
         feature = "object-store",
-        any(all(test, feature = "shuttle"), feature = "__fuzz")
+        any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
     ))]
     pub(in crate::cache) async fn check_what_a_kill_keeps(
         &self,

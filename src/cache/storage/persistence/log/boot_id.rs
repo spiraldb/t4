@@ -54,8 +54,11 @@ mod tests {
         ] {
             assert_eq!(BootId::parse(invalid), None);
         }
-        let file_system = FileSystem::default();
-        let current = || BootId::current(&file_system).unwrap();
-        assert_eq!(current(), current());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let file_system = FileSystem::default();
+            let current = || BootId::current(&file_system).unwrap();
+            assert_eq!(current(), current());
+        }
     }
 }

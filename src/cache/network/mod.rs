@@ -49,7 +49,7 @@ impl Network {
         &*self.reads
     }
 
-    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
+    #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
     pub(super) fn gets_waiting(&self) -> usize {
         self.gets.waiting()
     }
