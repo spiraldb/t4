@@ -3,6 +3,9 @@
   "extends": [
     "local>spiraldb/renovate-config"
   ],
+  "labels": [
+    "changelog/chore"
+  ],
   "osvVulnerabilityAlerts": true,
   "packageRules": [
     {
