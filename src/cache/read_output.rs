@@ -8,10 +8,504 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::{PAGE_SIZE, PAGE_SIZE_U64};
+
+/// Verified page-rounded bounds and slice-offset arithmetic for [`ReadOutput`].
+#[cfg_attr(verus_only, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutputLayout {
+    start: u64,
+    end: u64,
+    asked_start: u64,
+    asked_end: u64,
+    alloc_len: usize,
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl OutputLayout {
+    #[cfg(verus_only)]
+    verus_impl! {
+        #[verifier::type_invariant]
+        spec fn wf(self) -> bool {
+            &&& self.start <= self.asked_start <= self.asked_end <= self.end
+            &&& self.start % PAGE_SIZE_U64 == 0
+            &&& self.end % PAGE_SIZE_U64 == 0
+            &&& self.asked_start - self.start < PAGE_SIZE_U64
+            &&& self.end >= self.start + PAGE_SIZE_U64
+            &&& if self.asked_end == self.start {
+                self.end == self.start + PAGE_SIZE_U64
+            } else {
+                &&& self.end - self.asked_end < PAGE_SIZE_U64
+                &&& (self.asked_end % PAGE_SIZE_U64 == 0 ==> self.end == self.asked_end)
+            }
+            &&& self.end - self.start == self.alloc_len
+        }
+
+        spec fn spec_start(self) -> u64 {
+            self.start
+        }
+
+        spec fn spec_end(self) -> u64 {
+            self.end
+        }
+
+        spec fn spec_asked_start(self) -> u64 {
+            self.asked_start
+        }
+
+        spec fn spec_asked_end(self) -> u64 {
+            self.asked_end
+        }
+
+        spec fn spec_alloc_len(self) -> usize {
+            self.alloc_len
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(aligned =>
+        ensures
+            aligned <==> value % PAGE_SIZE_U64 == 0,
+    ))]
+    fn is_page_aligned(value: u64) -> bool {
+        let mask = PAGE_SIZE_U64 - 1;
+        let aligned = (value & mask) == 0;
+        #[cfg(verus_only)]
+        proof! {
+            assert((value & mask == 0) <==> (value % 4096 == 0)) by (bit_vector)
+                requires
+                    mask == 4095u64,
+            ;
+        }
+        aligned
+    }
+
+    #[cfg_attr(verus_only, verus_spec(result =>
+        ensures
+            result <= value,
+            result % PAGE_SIZE_U64 == 0,
+            value - result < PAGE_SIZE_U64,
+            value % PAGE_SIZE_U64 == 0 ==> result == value,
+    ))]
+    fn align_down_page(value: u64) -> u64 {
+        let mask = PAGE_SIZE_U64 - 1;
+        let result = value & !mask;
+        #[cfg(verus_only)]
+        proof! {
+            let page = PAGE_SIZE_U64;
+            assert(result <= value) by (bit_vector)
+                requires
+                    mask == 4095u64,
+                    result == value & !mask,
+            ;
+            assert(result & mask == 0) by (bit_vector)
+                requires
+                    mask == 4095u64,
+                    result == value & !mask,
+            ;
+            assert(result % 4096 == 0) by (bit_vector)
+                requires
+                    mask == 4095u64,
+                    result & mask == 0,
+            ;
+            assert(value - result < page) by (bit_vector)
+                requires
+                    page == 4096u64,
+                    mask == 4095u64,
+                    result == value & !mask,
+                    result <= value,
+            ;
+            assert((value & mask == 0) <==> (value % 4096 == 0)) by (bit_vector)
+                requires
+                    mask == 4095u64,
+            ;
+            assert(value & mask == 0 ==> result == value) by (bit_vector)
+                requires
+                    mask == 4095u64,
+                    result == value & !mask,
+            ;
+        }
+        result
+    }
+
+    #[cfg_attr(verus_only, verus_spec(result =>
+        ensures
+            match result {
+                Some(aligned) => {
+                    &&& aligned >= value
+                    &&& aligned % PAGE_SIZE_U64 == 0
+                    &&& aligned - value < PAGE_SIZE_U64
+                    &&& (value % PAGE_SIZE_U64 == 0 ==> aligned == value)
+                }
+                None => value + PAGE_SIZE_U64 - 1 > u64::MAX,
+            },
+    ))]
+    fn align_up_page(value: u64) -> Option<u64> {
+        let mask = PAGE_SIZE_U64 - 1;
+        let sum = value.checked_add(mask)?;
+        let result = sum & !mask;
+        #[cfg(verus_only)]
+        proof! {
+            let page = PAGE_SIZE_U64;
+            assert(result >= value) by (bit_vector)
+                requires
+                    mask == 4095u64,
+                    sum == add(value, mask),
+                    sum >= value,
+                    result == sum & !mask,
+            ;
+            assert(result & mask == 0) by (bit_vector)
+                requires
+                    mask == 4095u64,
+                    result == sum & !mask,
+            ;
+            assert(result % 4096 == 0) by (bit_vector)
+                requires
+                    mask == 4095u64,
+                    result & mask == 0,
+            ;
+            assert(result - value < page) by (bit_vector)
+                requires
+                    page == 4096u64,
+                    mask == 4095u64,
+                    sum == add(value, mask),
+                    sum >= value,
+                    result == sum & !mask,
+                    result >= value,
+            ;
+            assert((value & mask == 0) <==> (value % 4096 == 0)) by (bit_vector)
+                requires
+                    mask == 4095u64,
+            ;
+            assert(value & mask == 0 ==> result == value) by (bit_vector)
+                requires
+                    mask == 4095u64,
+                    sum == add(value, mask),
+                    sum >= value,
+                    result == sum & !mask,
+            ;
+        }
+        Some(result)
+    }
+
+    #[cfg_attr(verus_only, verus_spec(bounds =>
+        ensures
+            match bounds {
+                Some((start, end)) => {
+                    &&& start <= asked_start <= asked_end <= end
+                    &&& start % PAGE_SIZE_U64 == 0
+                    &&& end % PAGE_SIZE_U64 == 0
+                    &&& asked_start - start < PAGE_SIZE_U64
+                    &&& end >= start + PAGE_SIZE_U64
+                    &&& if asked_end == start {
+                        end == start + PAGE_SIZE_U64
+                    } else {
+                        &&& end - asked_end < PAGE_SIZE_U64
+                        &&& (asked_end % PAGE_SIZE_U64 == 0 ==> end == asked_end)
+                    }
+                }
+                None => {
+                    ||| asked_start > asked_end
+                    ||| asked_start + PAGE_SIZE_U64 > u64::MAX
+                    ||| asked_end + PAGE_SIZE_U64 - 1 > u64::MAX
+                }
+            },
+    ))]
+    fn padded_bounds(asked_start: u64, asked_end: u64) -> Option<(u64, u64)> {
+        if asked_start > asked_end {
+            return None;
+        }
+        let start = Self::align_down_page(asked_start);
+        let min_end = start.checked_add(PAGE_SIZE_U64)?;
+        let rounded_end = Self::align_up_page(asked_end)?;
+        let end = rounded_end.max(min_end);
+        #[cfg(verus_only)]
+        proof! {
+            if asked_end > start {
+                assert(rounded_end / 4096 > start / 4096);
+                assert(rounded_end >= min_end);
+            }
+        }
+        Some((start, end))
+    }
+
+    #[cfg_attr(verus_only, verus_spec(result =>
+        ensures
+            match result {
+                Some(layout) => {
+                    &&& layout.spec_asked_start() == asked_start
+                    &&& layout.spec_asked_end() == asked_end
+                    &&& layout.spec_start() <= asked_start <= asked_end <= layout.spec_end()
+                    &&& layout.spec_start() % PAGE_SIZE_U64 == 0
+                    &&& layout.spec_end() % PAGE_SIZE_U64 == 0
+                    &&& layout.spec_end() - layout.spec_start() == layout.spec_alloc_len()
+                }
+                None => {
+                    ||| asked_start > asked_end
+                    ||| asked_start + PAGE_SIZE_U64 > u64::MAX
+                    ||| asked_end + PAGE_SIZE_U64 - 1 > u64::MAX
+                    ||| asked_end - asked_start + PAGE_SIZE_U64 * 2 > usize::MAX
+                }
+            },
+    ))]
+    fn for_asked(asked_start: u64, asked_end: u64) -> Option<Self> {
+        let (start, end) = Self::padded_bounds(asked_start, asked_end)?;
+        let alloc_len = usize::try_from(end - start).ok()?;
+        Some(Self {
+            start,
+            end,
+            asked_start,
+            asked_end,
+            alloc_len,
+        })
+    }
+
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_start))]
+    #[cfg_attr(verus_only, verus_spec(start =>
+        ensures
+            start == self.spec_start(),
+    ))]
+    fn start(self) -> u64 {
+        self.start
+    }
+
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_end))]
+    #[cfg_attr(verus_only, verus_spec(end =>
+        ensures
+            end == self.spec_end(),
+    ))]
+    fn end(self) -> u64 {
+        self.end
+    }
+
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_asked_start))]
+    #[cfg_attr(verus_only, verus_spec(asked_start =>
+        ensures
+            asked_start == self.spec_asked_start(),
+    ))]
+    fn asked_start(self) -> u64 {
+        self.asked_start
+    }
+
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_asked_end))]
+    #[cfg_attr(verus_only, verus_spec(asked_end =>
+        ensures
+            asked_end == self.spec_asked_end(),
+    ))]
+    fn asked_end(self) -> u64 {
+        self.asked_end
+    }
+
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_alloc_len))]
+    #[cfg_attr(verus_only, verus_spec(alloc_len =>
+        ensures
+            alloc_len == self.spec_alloc_len(),
+    ))]
+    fn alloc_len(self) -> usize {
+        self.alloc_len
+    }
+
+    #[cfg_attr(verus_only, verus_spec(len =>
+        ensures
+            len == self.spec_asked_start() - self.spec_start(),
+            len < PAGE_SIZE,
+            len <= self.spec_alloc_len(),
+    ))]
+    fn head_padding_len(self) -> usize {
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(self);
+        }
+        (self.asked_start - self.start) as usize
+    }
+
+    #[cfg_attr(verus_only, verus_spec(tail =>
+        ensures
+            tail.0 == self.spec_asked_end() - self.spec_start(),
+            tail.1 == self.spec_end() - self.spec_asked_end(),
+            tail.0 + tail.1 == self.spec_alloc_len(),
+    ))]
+    fn tail_padding(self) -> (usize, usize) {
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(self);
+        }
+        let offset = (self.asked_end - self.start) as usize;
+        let len = (self.end - self.asked_end) as usize;
+        (offset, len)
+    }
+
+    #[cfg_attr(verus_only, verus_spec(slice =>
+        ensures
+            slice.0 == self.spec_asked_start() - self.spec_start(),
+            slice.1 == self.spec_asked_end() - self.spec_asked_start(),
+            slice.0 + slice.1 <= self.spec_alloc_len(),
+    ))]
+    fn asked_slice(self) -> (usize, usize) {
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(self);
+        }
+        let at = (self.asked_start - self.start) as usize;
+        let len = (self.asked_end - self.asked_start) as usize;
+        (at, len)
+    }
+
+    #[cfg_attr(verus_only, verus_spec(copy =>
+        ensures
+            match copy {
+                Some((copy_end, dst_offset)) => {
+                    &&& copy_end == at + bytes_len
+                    &&& self.spec_start() <= at
+                    &&& copy_end <= self.spec_end()
+                    &&& dst_offset == at - self.spec_start()
+                    &&& dst_offset + bytes_len <= self.spec_alloc_len()
+                }
+                None => {
+                    ||| at + bytes_len > u64::MAX
+                    ||| at < self.spec_start()
+                    ||| at + bytes_len > self.spec_end()
+                }
+            },
+    ))]
+    fn checked_copy(self, at: u64, bytes_len: usize) -> Option<(u64, usize)> {
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(self);
+        }
+        let len_u64 = u64::try_from(bytes_len).ok()?;
+        let copy_end = at.checked_add(len_u64)?;
+        if at < self.start || copy_end > self.end {
+            return None;
+        }
+        let dst_offset = (at - self.start) as usize;
+        Some((copy_end, dst_offset))
+    }
+
+    #[cfg_attr(verus_only, verus_spec(loan =>
+        ensures
+            match loan {
+                Some((offset, len)) => {
+                    &&& pages_start < pages_end
+                    &&& pages_start % PAGE_SIZE_U64 == 0
+                    &&& pages_end % PAGE_SIZE_U64 == 0
+                    &&& self.spec_start() <= pages_start
+                    &&& pages_end <= self.spec_end()
+                    &&& offset == pages_start - self.spec_start()
+                    &&& len == pages_end - pages_start
+                    &&& len > 0
+                    &&& offset + len <= self.spec_alloc_len()
+                }
+                None => {
+                    ||| pages_start >= pages_end
+                    ||| pages_end - pages_start > u32::MAX
+                    ||| pages_start % PAGE_SIZE_U64 != 0
+                    ||| pages_end % PAGE_SIZE_U64 != 0
+                    ||| pages_start < self.spec_start()
+                    ||| pages_end > self.spec_end()
+                }
+            },
+    ))]
+    fn checked_loan(self, pages_start: u64, pages_end: u64) -> Option<(usize, u32)> {
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(self);
+        }
+        let span = pages_end.checked_sub(pages_start)?;
+        if span == 0 {
+            return None;
+        }
+        let len = u32::try_from(span).ok()?;
+        if !Self::is_page_aligned(pages_start)
+            || !Self::is_page_aligned(pages_end)
+            || pages_start < self.start
+            || pages_end > self.end
+        {
+            return None;
+        }
+        let offset = (pages_start - self.start) as usize;
+        Some((offset, len))
+    }
+
+    #[cfg_attr(verus_only, verus_spec(copy =>
+        ensures
+            match copy {
+                Some((copy_end, buf_offset)) => {
+                    &&& copy_end == at + bytes_len
+                    &&& pages_start <= at
+                    &&& copy_end <= pages_end
+                    &&& pages_end - pages_start == buf_len
+                    &&& buf_offset == at - pages_start
+                    &&& buf_offset + bytes_len <= buf_len
+                }
+                None => {
+                    ||| at + bytes_len > u64::MAX
+                    ||| pages_start > pages_end
+                    ||| pages_end - pages_start != buf_len
+                    ||| at < pages_start
+                    ||| at + bytes_len > pages_end
+                }
+            },
+    ))]
+    fn checked_loan_copy(
+        pages_start: u64,
+        pages_end: u64,
+        buf_len: usize,
+        at: u64,
+        bytes_len: usize,
+    ) -> Option<(u64, usize)> {
+        let len_u64 = u64::try_from(bytes_len).ok()?;
+        let copy_end = at.checked_add(len_u64)?;
+        let span = pages_end.checked_sub(pages_start)?;
+        let buf_len_u64 = u64::try_from(buf_len).ok()?;
+        if span != buf_len_u64 || at < pages_start || copy_end > pages_end {
+            return None;
+        }
+        let buf_offset = (at - pages_start) as usize;
+        Some((copy_end, buf_offset))
+    }
+
+    #[cfg_attr(verus_only, verus_spec(pages =>
+        requires
+            bytes_start % PAGE_SIZE_U64 == 0,
+        ensures
+            match pages {
+                Some((p_start, p_end)) => {
+                    &&& self.spec_start() <= p_start < p_end <= self.spec_end()
+                    &&& p_start % PAGE_SIZE_U64 == 0
+                    &&& p_end % PAGE_SIZE_U64 == 0
+                    &&& p_start == vstd::math::max(bytes_start as int, self.spec_start() as int)
+                    &&& p_end >= vstd::math::min(bytes_end as int, self.spec_end() as int)
+                }
+                None => {
+                    ||| bytes_start >= self.spec_end()
+                    ||| bytes_end <= self.spec_start()
+                    ||| bytes_end <= bytes_start
+                }
+            },
+    ))]
+    fn pages_over(self, bytes_start: u64, bytes_end: u64) -> Option<(u64, u64)> {
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(self);
+        }
+        let start = bytes_start.max(self.start);
+        let rounded_end = match Self::align_up_page(bytes_end) {
+            Some(aligned) => aligned,
+            None => self.end,
+        };
+        let end = rounded_end.min(self.end);
+        if start < end {
+            Some((start, end))
+        } else {
+            None
+        }
+    }
+}
 
 /// Disjoint, sorted, coalesced non-empty byte ranges.
 #[derive(Debug, Default)]
@@ -104,9 +598,7 @@ impl WrittenRanges {
 #[derive(Debug)]
 pub(super) struct ReadOutput {
     memory: Arc<OutputMemory>,
-    start: u64,
-    end: u64,
-    asked: Range<u64>,
+    layout: OutputLayout,
     padding_zeroed: bool,
     /// Disjoint byte ranges claimed by `copy_in` or `lend` for overlap enforcement.
     claimed: WrittenRanges,
@@ -117,26 +609,28 @@ pub(super) struct ReadOutput {
 
 impl ReadOutput {
     pub(super) fn new(asked: Range<u64>) -> Result<Self> {
-        let bounds = Self::padded_bounds(&asked)?;
-        let memory = OutputMemory::new(Self::alloc_len(&bounds)?)?;
-        Ok(Self::over_memory(asked, bounds, memory))
+        let layout = Self::layout(&asked)?;
+        let memory = OutputMemory::new(layout.alloc_len())?;
+        Ok(Self::over_memory(layout, memory))
     }
 
     /// Allocates page-rounded output and zeroes its head and tail padding, for direct writes
     /// that flush whole pages to disk (`LandedBlock`).
     pub(super) fn new_zeroed_padding(asked: Range<u64>) -> Result<Self> {
-        let bounds = Self::padded_bounds(&asked)?;
-        let memory = OutputMemory::new(Self::alloc_len(&bounds)?)?;
-        // SAFETY: both runs lie within the allocation, which nothing else holds yet.
+        let layout = Self::layout(&asked)?;
+        let memory = OutputMemory::new(layout.alloc_len())?;
+        let head_len = layout.head_padding_len();
+        let (tail_offset, tail_len) = layout.tail_padding();
+        // SAFETY: `head_padding_len` proves `head_len <= alloc_len` and `tail_padding` proves
+        // `tail_offset + tail_len == alloc_len`; nothing else holds `memory` yet.
         unsafe {
             let base = memory.ptr.as_ptr();
-            base.write_bytes(0, Self::index(asked.start - bounds.start));
-            base.add(Self::index(asked.end - bounds.start))
-                .write_bytes(0, Self::index(bounds.end - asked.end));
+            base.write_bytes(0, head_len);
+            base.add(tail_offset).write_bytes(0, tail_len);
         }
-        let head_padding = bounds.start..asked.start;
-        let tail_padding = asked.end..bounds.end;
-        let mut output = Self::over_memory(asked, bounds, memory);
+        let head_padding = layout.start()..layout.asked_start();
+        let tail_padding = layout.asked_end()..layout.end();
+        let mut output = Self::over_memory(layout, memory);
         output.padding_zeroed = true;
         output.written.add(head_padding);
         output.written.add(tail_padding);
@@ -154,8 +648,19 @@ impl ReadOutput {
         len: usize,
         keeper: Box<dyn Any + Send + Sync>,
     ) -> Result<Self> {
-        let bounds = Self::padded_bounds(&asked)?;
-        if (len as u64) < bounds.end - bounds.start {
+        let layout = match OutputLayout::for_asked(asked.start, asked.end) {
+            Some(layout) => layout,
+            None => {
+                let (start, end) = Self::padded_bounds(&asked)?;
+                if (len as u64) < end - start {
+                    return Err(Error::InvalidArgument(
+                        "an output's memory is shorter than its bytes",
+                    ));
+                }
+                return Err(Error::InvalidArgument("an output too large to allocate"));
+            }
+        };
+        if len < layout.alloc_len() {
             return Err(Error::InvalidArgument(
                 "an output's memory is shorter than its bytes",
             ));
@@ -167,41 +672,38 @@ impl ReadOutput {
             incomplete: AtomicBool::new(false),
             lent_written: Mutex::new(Vec::new()),
         };
-        Ok(Self::over_memory(asked, bounds, memory))
+        Ok(Self::over_memory(layout, memory))
     }
 
     pub(super) fn padded_len(asked: &Range<u64>) -> Result<u64> {
-        let bounds = Self::padded_bounds(asked)?;
-        Ok(bounds.end - bounds.start)
+        let (start, end) = Self::padded_bounds(asked)?;
+        Ok(end - start)
     }
 
-    fn padded_bounds(asked: &Range<u64>) -> Result<Range<u64>> {
+    fn padded_bounds(asked: &Range<u64>) -> Result<(u64, u64)> {
         if asked.start > asked.end {
             return Err(Error::InvalidArgument("read range start exceeds end"));
         }
-        let start = asked.start / PAGE_SIZE_U64 * PAGE_SIZE_U64;
-        let min_end = start
-            .checked_add(PAGE_SIZE_U64)
-            .ok_or(Error::InvalidArgument("read range overflows u64"))?;
-        let rounded_end = asked
-            .end
-            .checked_next_multiple_of(PAGE_SIZE_U64)
-            .ok_or(Error::InvalidArgument("read range overflows u64"))?;
-        let end = rounded_end.max(min_end);
-        Ok(start..end)
+        OutputLayout::padded_bounds(asked.start, asked.end)
+            .ok_or(Error::InvalidArgument("read range overflows u64"))
     }
 
-    fn alloc_len(bounds: &Range<u64>) -> Result<usize> {
-        usize::try_from(bounds.end - bounds.start)
-            .map_err(|_| Error::InvalidArgument("an output too large to allocate"))
+    fn layout(asked: &Range<u64>) -> Result<OutputLayout> {
+        OutputLayout::for_asked(asked.start, asked.end).ok_or_else(|| {
+            if asked.start > asked.end {
+                Error::InvalidArgument("read range start exceeds end")
+            } else if OutputLayout::padded_bounds(asked.start, asked.end).is_none() {
+                Error::InvalidArgument("read range overflows u64")
+            } else {
+                Error::InvalidArgument("an output too large to allocate")
+            }
+        })
     }
 
-    fn over_memory(asked: Range<u64>, bounds: Range<u64>, memory: OutputMemory) -> Self {
+    fn over_memory(layout: OutputLayout, memory: OutputMemory) -> Self {
         Self {
             memory: Arc::new(memory),
-            start: bounds.start,
-            end: bounds.end,
-            asked,
+            layout,
             padding_zeroed: false,
             claimed: WrittenRanges::default(),
             written: WrittenRanges::default(),
@@ -209,22 +711,21 @@ impl ReadOutput {
     }
 
     pub(super) fn lend(&mut self, pages: Range<u64>) -> Result<(AlignedBuf, OutputFill)> {
-        let len = pages
-            .end
-            .checked_sub(pages.start)
-            .and_then(|n| u32::try_from(n).ok())
-            .and_then(NonZeroU32::new)
-            .ok_or(Error::InvalidArgument("a read fills a page or more"))?;
-        assert!(
-            pages.start.is_multiple_of(PAGE_SIZE_U64)
-                && pages.end.is_multiple_of(PAGE_SIZE_U64)
-                && self.start <= pages.start
-                && pages.end <= self.end(),
-            "{pages:?} are whole pages within the output"
-        );
+        let Some((offset, len)) = self.layout.checked_loan(pages.start, pages.end) else {
+            let valid_len = pages
+                .end
+                .checked_sub(pages.start)
+                .and_then(|n| u32::try_from(n).ok())
+                .and_then(NonZeroU32::new);
+            if valid_len.is_none() {
+                return Err(Error::InvalidArgument("a read fills a page or more"));
+            }
+            panic!("{pages:?} are whole pages within the output");
+        };
+        let len = NonZeroU32::new(len).expect("checked_loan guarantees non-zero len");
         self.claimed.add_checked_non_overlapping(pages.clone());
-        let offset = Self::index(pages.start - self.start);
-        // SAFETY: whole pages inside the allocation, which no other write touches (`claimed`).
+        // SAFETY: `checked_loan` proves `pages` are page-aligned with `offset + len <= alloc_len`,
+        // and `claimed` ensures no other write touches this range.
         let buffer = unsafe {
             let at = self.memory.ptr.add(offset);
             AlignedBuf::lent(at, len, Arc::clone(&self.memory) as _)
@@ -248,39 +749,37 @@ impl ReadOutput {
         &mut self,
         pages: Range<u64>,
     ) -> Result<(AlignedBuf, OutputFill)> {
-        let (lent, fill) = self.lend(pages.clone())?;
-        self.memory
-            .prepare_for_disk_read(Self::index(pages.start - self.start), lent.len());
+        let (lent, fill) = self.lend(pages)?;
+        self.memory.prepare_for_disk_read(fill.offset, lent.len());
         Ok((lent, fill))
     }
 
     pub(super) fn pages_over(&self, bytes: Range<u64>) -> Option<Range<u64>> {
         assert!(
-            bytes.start.is_multiple_of(PAGE_SIZE_U64),
+            OutputLayout::is_page_aligned(bytes.start),
             "{bytes:?} start on a page"
         );
-        let start = bytes.start.max(self.start);
-        let end = bytes
-            .end
-            .checked_next_multiple_of(PAGE_SIZE_U64)
-            .unwrap_or(self.end())
-            .min(self.end());
-        (start < end).then_some(start..end)
+        self.layout
+            .pages_over(bytes.start, bytes.end)
+            .map(|(start, end)| start..end)
     }
 
     pub(super) fn copy_in(&mut self, at: u64, bytes: &[u8]) {
-        let end = at
-            .checked_add(bytes.len() as u64)
-            .expect("copy_in range overflows u64");
+        let (end, dst_offset) = self
+            .layout
+            .checked_copy(at, bytes.len())
+            .unwrap_or_else(|| {
+                let end = at
+                    .checked_add(bytes.len() as u64)
+                    .expect("copy_in range overflows u64");
+                panic!("{at}..{end} lie within the output");
+            });
         let range = at..end;
-        assert!(
-            self.start <= range.start && range.end <= self.end(),
-            "{range:?} lie within the output"
-        );
         self.claimed.add_checked_non_overlapping(range.clone());
-        // SAFETY: inside the allocation, and no other write touches the range (`claimed`).
+        // SAFETY: `checked_copy` proves `dst_offset + bytes.len() <= alloc_len`, and
+        // `claimed` ensures no other write touches this range.
         unsafe {
-            let to = self.memory.ptr.add(Self::index(at - self.start));
+            let to = self.memory.ptr.add(dst_offset);
             to.as_ptr()
                 .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
         }
@@ -324,28 +823,29 @@ impl ReadOutput {
             self.written.add(range);
         }
         let required = if require_padded {
-            self.start..self.end
+            self.layout.start()..self.layout.end()
         } else {
-            self.asked.clone()
+            self.layout.asked_start()..self.layout.asked_end()
         };
         if !self.written.covers(&required) {
             return None;
         }
-        let at = Self::index(self.asked.start - self.start);
-        let len = Self::index(self.asked.end - self.asked.start);
+        let (at, len) = self.layout.asked_slice();
         Some((memory, at, len))
     }
 
     pub(super) fn asked(&self) -> Range<u64> {
-        self.asked.clone()
+        self.layout.asked_start()..self.layout.asked_end()
     }
 
+    #[cfg(test)]
+    fn start(&self) -> u64 {
+        self.layout.start()
+    }
+
+    #[cfg(test)]
     fn end(&self) -> u64 {
-        self.end
-    }
-
-    fn index(within: u64) -> usize {
-        usize::try_from(within).expect("an output fits in memory")
+        self.layout.end()
     }
 }
 
@@ -365,19 +865,29 @@ impl OutputFill {
             .memory
             .as_ref()
             .expect("OutputFill::copy_in called after finish");
-        let end = at
-            .checked_add(bytes.len() as u64)
-            .expect("OutputFill::copy_in range overflows u64");
-        assert!(
-            self.pages.start <= at && end <= self.pages.end,
-            "{at}..{end} lies within lent pages {:?}",
-            self.pages
-        );
-        assert_eq!(
-            buf.len() as u64,
-            self.pages.end - self.pages.start,
-            "lent buffer length must match OutputFill pages"
-        );
+        let (end, buf_offset) = OutputLayout::checked_loan_copy(
+            self.pages.start,
+            self.pages.end,
+            buf.len(),
+            at,
+            bytes.len(),
+        )
+        .unwrap_or_else(|| {
+            let end = at
+                .checked_add(bytes.len() as u64)
+                .expect("OutputFill::copy_in range overflows u64");
+            assert!(
+                self.pages.start <= at && end <= self.pages.end,
+                "{at}..{end} lies within lent pages {:?}",
+                self.pages
+            );
+            assert_eq!(
+                buf.len() as u64,
+                self.pages.end - self.pages.start,
+                "lent buffer length must match OutputFill pages"
+            );
+            unreachable!("checked_loan_copy rejected a valid loan copy")
+        });
         // SAFETY: `self.offset` was validated inside `memory` when this fill was lent.
         let expected_ptr = unsafe { memory.ptr.add(self.offset).as_ptr() };
         assert!(
@@ -385,7 +895,7 @@ impl OutputFill {
             "OutputFill::copy_in must receive the AlignedBuf lent with this OutputFill"
         );
         self.written.add_checked_non_overlapping(at..end);
-        buf.copy_in(ReadOutput::index(at - self.pages.start), bytes);
+        buf.copy_in(buf_offset, bytes);
     }
 
     pub(super) fn finish(mut self) {
@@ -837,7 +1347,7 @@ mod tests {
                 assert!(pages.start < pages.end);
                 assert!(pages.start.is_multiple_of(PAGE));
                 assert!(pages.end.is_multiple_of(PAGE));
-                assert!(output.start <= pages.start && pages.end <= output.end());
+                assert!(output.start() <= pages.start && pages.end <= output.end());
             }
         }
         Ok(())
@@ -862,7 +1372,7 @@ mod tests {
             ReadOutput::new(asked.clone()).unwrap()
         };
 
-        let start = output.start;
+        let start = output.start();
         let end = output.end();
         let total_pages = ((end - start) / PAGE) as usize;
         let expected_full: Vec<u8> = (0..(end - start) as usize)
