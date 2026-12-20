@@ -42,6 +42,10 @@ jobs:
         timeout-minutes: 15
         run: nix build -L .#tests
 
+      - name: Run Loom tests
+        timeout-minutes: 15
+        run: nix build -L .#loom
+
       - name: Run proof check
         run: nix build -L .#proofs
 
@@ -61,6 +65,10 @@ jobs:
       - name: Run tests
         timeout-minutes: 15
         run: nix build -L .#tests
+
+      - name: Run Loom tests
+        timeout-minutes: 15
+        run: nix build -L .#loom
 
       - name: Run proof check
         run: nix build -L .#proofs
@@ -177,12 +185,13 @@ jobs:
           - os: ubuntu-latest
             dependencies: >-
               .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
-              .#workspace.cargoArtifacts .#bench-smoke.cargoArtifacts
+              .#loom.cargoArtifacts .#workspace.cargoArtifacts .#bench-smoke.cargoArtifacts
               .#devShells.x86_64-linux.miri.inputDerivation
           # No job checks the workspace on macOS.
           - os: macos-latest
             dependencies: >-
               .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
+              .#loom.cargoArtifacts
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:

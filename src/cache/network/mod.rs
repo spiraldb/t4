@@ -19,7 +19,7 @@ mod get_queue;
 use get_queue::GetQueue;
 
 /// The caller's runtime's timer: t4 has no runtime of its own.
-pub(super) type Sleep = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
+pub(in crate::cache) type Sleep = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
 
 #[derive(Clone)]
 pub(super) struct Network {
@@ -27,6 +27,7 @@ pub(super) struct Network {
     reads: Arc<dyn ReadPolicy>,
     gets: Arc<GetQueue>,
     sleep: Option<Sleep>,
+    wait_timeout: Option<Duration>,
 }
 
 impl Network {
@@ -35,18 +36,34 @@ impl Network {
         bytes_in_flight: NonZeroU64,
         merged_up_to: u64,
         sleep: Option<Sleep>,
+        wait_timeout: Option<Duration>,
         clock: crate::io::time::Clock,
     ) -> Self {
         Self {
             clock,
             reads,
-            gets: Arc::new(GetQueue::new(bytes_in_flight, merged_up_to)),
+            gets: Arc::new(GetQueue::new(
+                bytes_in_flight,
+                merged_up_to,
+                wait_timeout.is_some(),
+            )),
             sleep,
+            wait_timeout,
         }
     }
 
     pub(super) fn read_policy(&self) -> &dyn ReadPolicy {
         &*self.reads
+    }
+
+    #[cfg(all(test, not(feature = "shuttle")))]
+    pub(super) fn bytes_in_flight(&self) -> u64 {
+        self.gets.in_flight()
+    }
+
+    #[cfg(all(test, not(feature = "shuttle")))]
+    pub(super) fn stalled_bytes_in_flight(&self) -> u64 {
+        self.gets.stalled_in_flight()
     }
 
     #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
