@@ -36,6 +36,12 @@
               "rustfmt"
             ];
           };
+          miriRustToolchain = rustNightly.minimal.override {
+            extensions = [
+              "miri"
+              "rust-src"
+            ];
+          };
           rustToolchain = rustNightly.default.override {
             extensions = [
               "rust-src"
@@ -244,7 +250,10 @@
                 checkArgs
                 // {
                   inherit cargoArtifacts;
-                  postBuild = "cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features";
+                  postBuild = ''
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features
+                    cargoWithProfile test --locked --offline --package t4-models
+                  '';
                 }
               );
               proofs = craneLib.mkCargoDerivation (
@@ -319,6 +328,13 @@
             packages = [
               ciRustToolchain
               verus
+            ];
+          };
+
+          devShells.miri = pkgs.mkShell {
+            packages = [
+              miriRustToolchain
+              pkgs.cargo-nextest
             ];
           };
 
