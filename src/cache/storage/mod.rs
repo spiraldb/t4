@@ -19,3 +19,5 @@ pub(in crate::cache) use cache_store::{
     CacheableFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead, TierWork,
 };
 pub(in crate::cache) use index::FileVersion;
+#[cfg(feature = "object-store")]
+pub(in crate::cache) use index::PathTable;

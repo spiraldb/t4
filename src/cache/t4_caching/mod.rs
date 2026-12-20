@@ -31,6 +31,13 @@ struct Cache<B> {
     network: Network,
 }
 
+struct CacheResources {
+    cache_store: Arc<dyn CacheStore>,
+    network: Network,
+    #[cfg(feature = "object-store")]
+    write_through_limit: u64,
+}
+
 /// Configures a [`RemoteCache`] or (with `object-store`) a `T4Caching`.
 /// Set [`Self::with_memory_capacity`] alone for a memory-only cache.
 /// Add one or more [`Self::with_disk_file`] calls for a disk tier on Unix.
@@ -40,7 +47,7 @@ pub struct CacheBuilder<T> {
     transport: crate::cache::cache_stores::TestTransport,
     file_system: FileSystem,
     builder_name: &'static str,
-    finish: Box<dyn FnOnce(Arc<dyn CacheStore>, Network) -> T + Send>,
+    finish: Box<dyn FnOnce(CacheResources) -> T + Send>,
     memory_capacity: Option<u64>,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
@@ -52,12 +59,14 @@ pub struct CacheBuilder<T> {
     network_rate: (u64, Duration),
     merged_up_to: u64,
     sharing: bool,
+    #[cfg(feature = "object-store")]
+    write_through_limit: Option<u64>,
 }
 
 impl<T> CacheBuilder<T> {
     fn new(
         builder_name: &'static str,
-        finish: impl FnOnce(Arc<dyn CacheStore>, Network) -> T + Send + 'static,
+        finish: impl FnOnce(CacheResources) -> T + Send + 'static,
     ) -> Self {
         Self {
             clock: Default::default(),
@@ -77,6 +86,8 @@ impl<T> CacheBuilder<T> {
             network_rate: (Self::DEFAULT_NETWORK_RATE, Self::DEFAULT_UNLOADED_GET_TIME),
             merged_up_to: Self::DEFAULT_MERGED_UP_TO,
             sharing: false,
+            #[cfg(feature = "object-store")]
+            write_through_limit: None,
         }
     }
 
@@ -261,7 +272,12 @@ impl<T> CacheBuilder<T> {
             self.sleep,
             self.clock,
         );
-        Ok((self.finish)(cache_store, network))
+        Ok((self.finish)(CacheResources {
+            cache_store,
+            network,
+            #[cfg(feature = "object-store")]
+            write_through_limit: self.write_through_limit.unwrap_or(0),
+        }))
     }
 
     fn chunks(capacity: Option<u64>, missing: &'static str) -> crate::Result<NonZeroU32> {
@@ -273,16 +289,20 @@ impl<T> CacheBuilder<T> {
 
 impl<T> fmt::Debug for CacheBuilder<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct(self.builder_name)
-            .field("memory_capacity", &self.memory_capacity)
+        let mut s = f.debug_struct(self.builder_name);
+        s.field("memory_capacity", &self.memory_capacity)
             .field("disk_files", &self.disk_files)
             .field("log_file", &self.log_file)
             .field("queue_depth", &self.queue_depth)
             .field("direct_io", &self.direct_io)
             .field("network_rate", &self.network_rate)
             .field("merged_up_to", &self.merged_up_to)
-            .field("sharing", &self.sharing)
-            .finish_non_exhaustive()
+            .field("sharing", &self.sharing);
+        #[cfg(feature = "object-store")]
+        if let Some(limit) = self.write_through_limit {
+            s.field("write_through_limit", &limit);
+        }
+        s.finish_non_exhaustive()
     }
 }
 
@@ -398,6 +418,8 @@ mod remote;
     any(test, all(feature = "__fuzz", t4_simulated))
 ))]
 mod shared_scenario;
+#[cfg(feature = "object-store")]
+mod write_staging;
 
 #[cfg(feature = "object-store")]
 pub use file_handle::FileHandle;

@@ -3,6 +3,7 @@
 //! contention) and cold point-read bypass (`Admit::Bypass` vs `Admit::Discard`) measured with
 //! divan.
 
+use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,10 +12,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use divan::Bencher;
 use divan::counter::BytesCount;
-use futures_util::stream;
+use futures_util::stream::{self, BoxStream};
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use pollster::block_on;
 use t4::policy::{Admit, FixedPlacementPolicy};
 use t4::{
@@ -461,10 +465,193 @@ fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
         .bench(|| fixture.try_read_hot(len));
 }
 
+struct RemoteWriteThroughFixture {
+    cache: RemoteCache,
+    storage: Arc<StaticRemoteStorage>,
+    payload: Bytes,
+    next_version: AtomicUsize,
+}
+
+impl RemoteWriteThroughFixture {
+    fn new(len: u64) -> Self {
+        let payload = WarmFixture::pattern_bytes(len);
+        let storage = Arc::new(StaticRemoteStorage::new(payload.clone()));
+        storage.seal();
+        let cache = RemoteCache::builder(Arc::clone(&storage) as Arc<dyn RemoteStorage>)
+            .with_memory_capacity(64 << 20)
+            .build()
+            .unwrap();
+        Self {
+            cache,
+            storage,
+            payload,
+            next_version: AtomicUsize::new(0),
+        }
+    }
+
+    fn next_version(&self) -> String {
+        let id = self.next_version.fetch_add(1, Ordering::Relaxed);
+        format!("v{id}")
+    }
+
+    fn admit_and_try_read(&self, version: String) {
+        let len = self.payload.len() as u64;
+        let file = block_on(
+            self.cache
+                .admit_committed("wt", Some(version), self.payload.clone()),
+        );
+        let bytes = file.try_read_memory(0..len).unwrap();
+        WarmFixture::assert_aligned(&bytes, 0, len);
+        divan::black_box(bytes);
+    }
+}
+
+impl Drop for RemoteWriteThroughFixture {
+    fn drop(&mut self) {
+        assert_eq!(
+            self.storage.get_count(),
+            0,
+            "admit_committed + try_read_memory must not hit backing storage"
+        );
+    }
+}
+
+#[derive(Debug, Default)]
+struct NoBodyGetStore {
+    inner: InMemory,
+    body_gets: AtomicUsize,
+}
+
+impl NoBodyGetStore {
+    fn body_gets(&self) -> usize {
+        self.body_gets.load(Ordering::Acquire)
+    }
+}
+
+impl fmt::Display for NoBodyGetStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no-body-get {}", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for NoBodyGetStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if !options.head {
+            self.body_gets.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+struct T4WriteThroughFixture {
+    store: Arc<NoBodyGetStore>,
+    cache: T4Caching,
+    path: Path,
+    payload: Bytes,
+}
+
+impl T4WriteThroughFixture {
+    fn new(len: u64) -> Self {
+        let store = Arc::new(NoBodyGetStore::default());
+        let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(64 << 20)
+            .with_write_through()
+            .build()
+            .unwrap();
+        Self {
+            store,
+            cache,
+            path: Path::from("wt"),
+            payload: WarmFixture::pattern_bytes(len),
+        }
+    }
+
+    fn put_and_read(&self) {
+        let len = self.payload.len() as u64;
+        block_on(self.cache.put(&self.path, self.payload.clone().into())).unwrap();
+        let bytes = block_on(self.cache.get_range(&self.path, 0..len)).unwrap();
+        WarmFixture::assert_aligned(&bytes, 0, len);
+        divan::black_box(bytes);
+    }
+}
+
+impl Drop for T4WriteThroughFixture {
+    fn drop(&mut self) {
+        assert_eq!(
+            self.store.body_gets(),
+            0,
+            "write-through put + read-after-write must issue zero body GETs"
+        );
+    }
+}
+
 #[divan::bench(threads = [1, 16], args = SINGLE_BLOCK_READ_SIZES)]
 fn contended_warm_ram_read(bencher: Bencher, len: u64) {
     let fixture = WarmFixture::new();
     bencher
         .counter(BytesCount::new(len))
         .bench(|| fixture.read_hot(len));
+}
+
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+fn remote_admit_committed_try_read(bencher: Bencher, len: u64) {
+    let fixture = RemoteWriteThroughFixture::new(len);
+    bencher
+        .counter(BytesCount::new(len))
+        .with_inputs(|| fixture.next_version())
+        .bench_local_values(|version| fixture.admit_and_try_read(version));
+}
+
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+fn t4_caching_write_through_put_read(bencher: Bencher, len: u64) {
+    let fixture = T4WriteThroughFixture::new(len);
+    bencher
+        .counter(BytesCount::new(len))
+        .bench_local(|| fixture.put_and_read());
 }
