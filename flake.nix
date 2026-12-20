@@ -36,6 +36,12 @@
               "rustfmt"
             ];
           };
+          miriRustToolchain = rustNightly.minimal.override {
+            extensions = [
+              "miri"
+              "rust-src"
+            ];
+          };
           rustToolchain = rustNightly.default.override {
             extensions = [
               "rust-src"
@@ -319,6 +325,13 @@
             packages = [
               ciRustToolchain
               verus
+            ];
+          };
+
+          devShells.miri = pkgs.mkShell {
+            packages = [
+              miriRustToolchain
+              pkgs.cargo-nextest
             ];
           };
 

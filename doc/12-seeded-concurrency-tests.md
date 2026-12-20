@@ -16,7 +16,7 @@ normal library consumers still get the real implementations.
 ## Schedules and replay
 
 `src/io/test_schedule/mod.rs` owns the corpus. Shuttle is pinned to exactly
-0.9.1, with the lockfile checked in. Every scheduler is PCT, depth 3,
+0.9.12, with the lockfile checked in. Every scheduler is PCT, depth 3,
 constructed with `PctScheduler::new_from_seed`, with seeds `0x57bf0283` and
 `0x0dc82a31`: PCT finds a bug of a few ordering constraints with a known
 probability per run, where random scheduling gives no bound. Each seed runs 16
@@ -220,12 +220,12 @@ window between two sessions' shutdowns, out of thousands of steps.
 ## CI and local validation
 
 An independent `shuttle` matrix job runs the entire feature build on Linux and
-macOS, regardless of the lint/proof jobs' result, with a five-minute step limit.
+macOS, regardless of the lint/proof jobs' result, with a 15-minute step limit.
 On Mondays, `.github/workflows/fuzz.yml` runs it on Linux on fresh seeds for
 50 minutes, and fuzzes `shared_mode` for an hour.
 Both platforms are useful: their production socket/region adapters differ,
 while the modeled protocol is required to work on each host. Ordinary test
-jobs retain real-OS coverage on both platforms, also with five-minute test-step
+jobs retain real-OS coverage on both platforms, also with 15-minute test-step
 limits so a missing OS acknowledgement cannot hang CI indefinitely.
 
 Locally on macOS arm64, the complete shuttle run passed 213 unit tests plus
