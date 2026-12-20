@@ -1049,6 +1049,119 @@ fn the_owner_lands_a_fetch_staged_in_its_clients_region() {
 }
 
 #[test]
+fn oversized_or_settled_staged_land_is_rejected_without_copying() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (_small_data, small_meta) = put_file(&inner, &Path::from("small"), 4 << 10);
+        let (multi_data, multi_meta) = put_file(&inner, &Path::from("multi"), 2 * MIB);
+        let _owner = shared(&inner, &dir).build().unwrap();
+        let (mut client, region) = RawClient::admitted_with_region(&dir);
+
+        // An oversized staged span (16 MiB for a 4 KiB fetch) transitions to Overflowed
+        // without copying, and a follow-up LandStaged while Overflowed is ignored.
+        let oversized = region.span(16 * MIB).unwrap();
+        client.start_remote_read(1, 10, &small_meta, 0..4 << 10, None);
+        for _ in 0..2 {
+            client.send(&ClientFrame::LandStaged {
+                read: 1,
+                fetch: 0,
+                staged: oversized.name(),
+            });
+        }
+        client.send(&ClientFrame::Commit {
+            call: 11,
+            read: 1,
+            fetch: 0,
+        });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 11 });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 10 });
+        assert!(client.quiet(), "overflowed fetch keeps the connection open");
+        client.send(&ClientFrame::EndRead { read: 1 });
+        assert_eq!(client.answer(), OwnerFrame::Ended { read: 1 });
+
+        // A valid multi-block LandStaged (> 1 MiB) lands accurately in bounded chunks.
+        client.send(&start_read(2, &multi_meta, 0..2 * MIB));
+        assert!(matches!(client.answer(), OwnerFrame::Started { .. }));
+        client.send(&ClientFrame::TakeGets {
+            call: 201,
+            read: 2,
+            plan: ReadPlan::new(vec![PlannedGet::once(0..2)]),
+        });
+        assert!(matches!(client.answer(), OwnerFrame::Next { .. }));
+        client.send(&ClientFrame::Finish { call: 20, read: 2 });
+        let mut multi_span = region.span(2 * MIB).unwrap();
+        multi_span.copy_in(0, &multi_data);
+        client.send(&ClientFrame::LandStaged {
+            read: 2,
+            fetch: 0,
+            staged: multi_span.name(),
+        });
+        client.send(&ClientFrame::Commit {
+            call: 21,
+            read: 2,
+            fetch: 0,
+        });
+        assert_eq!(client.answer(), OwnerFrame::Committed { call: 21 });
+        assert_eq!(
+            client.answer(),
+            OwnerFrame::Served {
+                call: 20,
+                bytes: Some(multi_data.clone()),
+            }
+        );
+        client.send(&ClientFrame::EndRead { read: 2 });
+        assert_eq!(client.answer(), OwnerFrame::Ended { read: 2 });
+        drop(multi_span);
+
+        // LandStaged after Settled (committed before Finish) closes the connection.
+        client.send(&start_read(3, &small_meta, 0..4 << 10));
+        assert!(matches!(client.answer(), OwnerFrame::Started { .. }));
+        client.send(&ClientFrame::TakeGets {
+            call: 301,
+            read: 3,
+            plan: ReadPlan::new(vec![PlannedGet::once(0..1)]),
+        });
+        assert!(matches!(client.answer(), OwnerFrame::Next { .. }));
+        client.send(&ClientFrame::LandStaged {
+            read: 3,
+            fetch: 0,
+            staged: oversized.name(),
+        });
+        client.send(&ClientFrame::Commit {
+            call: 31,
+            read: 3,
+            fetch: 0,
+        });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 31 });
+        client.send(&ClientFrame::LandStaged {
+            read: 3,
+            fetch: 0,
+            staged: oversized.name(),
+        });
+        assert!(client.closed());
+        drop(oversized);
+
+        // Out-of-region LandStaged while already Overflowed still breaks the protocol.
+        let (mut client, region) = RawClient::admitted_with_region(&dir);
+        let oversized = region.span(16 * MIB).unwrap();
+        client.start_remote_read(1, 40, &small_meta, 0..4 << 10, None);
+        client.send(&ClientFrame::LandStaged {
+            read: 1,
+            fetch: 0,
+            staged: oversized.name(),
+        });
+        client.send(&ClientFrame::LandStaged {
+            read: 1,
+            fetch: 0,
+            staged: SpanName::new(ClientRegion::BYTES - 10, 20),
+        });
+        assert!(client.closed());
+        drop(oversized);
+    });
+}
+
+#[test]
 fn staged_discarded_pieces_survive_region_span_reuse_for_waiters() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = TestDirectory::new();
