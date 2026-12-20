@@ -38,8 +38,59 @@ TIME_UNIT_TO_NS = {
 # letting them trip the hard regression gate.
 INFORMATIONAL_METRICS = frozenset({"p99_ns", "p99_us", "drop_ms"})
 
+# Cap microbenchmark process affinity to a fixed contiguous CPU subset so divan's
+# multi-threaded benches (`t=16` in cache_paths, `t=4` in shared_reads) map onto the
+# exact same cores on every run instead of scattering across 90+ host cores.
+MICRO_BENCH_MAX_CPUS = {
+    "cache_paths": 16,
+    "shared_reads": 8,
+}
+
 DIVAN_TIME_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(ns|µs|us|ms|s)\s*$")
 DIVAN_BRANCH_RE = re.compile(r"^(?P<prefix>[│\s]*)(?P<branch>[├╰]─)\s+(?P<rest>.*)$")
+
+
+def slice_cpu_list(cpu_spec: str, max_cpus: int) -> str:
+    """Return the first `max_cpus` CPUs from a Linux taskset cpulist spec (or cpu_spec unchanged)."""
+    if max_cpus <= 0 or not cpu_spec.strip():
+        return cpu_spec
+    cpus: list[int] = []
+    seen: set[int] = set()
+    for part in cpu_spec.split(","):
+        token = part.strip()
+        if not token:
+            return cpu_spec
+        stride = 1
+        if ":" in token:
+            range_part, stride_part = token.split(":", 1)
+            if not stride_part.isdigit():
+                return cpu_spec
+            stride = int(stride_part)
+            if stride <= 0:
+                return cpu_spec
+            token = range_part
+        if "-" in token:
+            start_s, end_s = token.split("-", 1)
+            if not (start_s.isdigit() and end_s.isdigit()):
+                return cpu_spec
+            start, end = int(start_s), int(end_s)
+            if end < start:
+                return cpu_spec
+            seq = range(start, end + 1, stride)
+        else:
+            if stride != 1 or not token.isdigit():
+                return cpu_spec
+            seq = (int(token),)
+        if len(cpus) <= max_cpus:
+            for cpu in seq:
+                if cpu not in seen:
+                    seen.add(cpu)
+                    cpus.append(cpu)
+                    if len(cpus) > max_cpus:
+                        break
+    if len(cpus) <= max_cpus:
+        return cpu_spec
+    return ",".join(str(cpu) for cpu in cpus[:max_cpus])
 
 
 def is_informational_record(rec: dict[str, Any]) -> bool:
@@ -697,9 +748,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 divan_args += ["--sample-count", "2", "--sample-size", "2"]
             else:
                 divan_args += ["--max-time", "2"]
+            bench_cpus = args.bench_cpus
+            max_cpus = MICRO_BENCH_MAX_CPUS.get(bench_name)
+            if bench_cpus and max_cpus is not None:
+                bench_cpus = slice_cpu_list(bench_cpus, max_cpus)
             stdout, _ = run_cmd(
                 [str(exe)] + divan_args,
-                bench_cpus=args.bench_cpus,
+                bench_cpus=bench_cpus,
                 timeout_s=120,
                 log_path=out_dir / f"divan-{bench_name}.log",
             )

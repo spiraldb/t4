@@ -954,5 +954,77 @@ class TestSetupMetalSyntax(unittest.TestCase):
             self.assertEqual(symlink_rc, 1)
 
 
+class TestMicroCpuSlicing(unittest.TestCase):
+    def test_slice_cpu_list_handles_lists_ranges_strides_and_fallbacks(self) -> None:
+        self.assertEqual(
+            run_suite.slice_cpu_list(",".join(str(i) for i in range(2, 96)), 16),
+            ",".join(str(i) for i in range(2, 18)),
+        )
+        self.assertEqual(run_suite.slice_cpu_list("2-95", 8), "2,3,4,5,6,7,8,9")
+        self.assertEqual(run_suite.slice_cpu_list("0-3,8-15", 6), "0,1,2,3,8,9")
+        self.assertEqual(run_suite.slice_cpu_list("0-15:2", 4), "0,2,4,6")
+        self.assertEqual(run_suite.slice_cpu_list("2,2,3,4,5", 3), "2,3,4")
+        # Huge ranges must stop expanding once max_cpus + 1 unique CPUs are found,
+        # while still validating subsequent tokens.
+        self.assertEqual(run_suite.slice_cpu_list("0-1000000000", 4), "0,1,2,3")
+        self.assertEqual(run_suite.slice_cpu_list("0-1000000000,bad", 4), "0-1000000000,bad")
+        # Leaves specs already within budget or malformed specs untouched.
+        self.assertEqual(run_suite.slice_cpu_list("2,3,4", 16), "2,3,4")
+        self.assertEqual(run_suite.slice_cpu_list("10-2", 4), "10-2")
+        self.assertEqual(run_suite.slice_cpu_list("bad-spec", 4), "bad-spec")
+        self.assertEqual(run_suite.slice_cpu_list("0-8:0", 4), "0-8:0")
+
+    def test_cmd_run_micro_caps_bench_cpus_per_benchmark(self) -> None:
+        fake_divan = f"""\
+#!{sys.executable}
+print("cache_paths  fastest │ slowest │ median │ mean │ samples │ iters")
+print("╰─ hit       100 ns  │ 120 ns  │ 105 ns │ 106 ns │ 10 │ 10")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins = tmp_path / "bins"
+            bins.mkdir()
+            nvme0 = tmp_path / "nvme0"
+            nvme0.mkdir()
+            out_dir = tmp_path / "out"
+            write_executable(bins / "bench-cache_paths", fake_divan)
+            write_executable(bins / "bench-shared_reads", fake_divan)
+
+            seen_cpus: dict[str, str | None] = {}
+            real_run_cmd = run_suite.run_cmd
+
+            def spy_run_cmd(cmd: list[str], *, bench_cpus: str | None = None, **kw: Any) -> Any:
+                seen_cpus[Path(cmd[0]).name] = bench_cpus
+                return real_run_cmd(cmd, bench_cpus=None, **kw)
+
+            args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_dir),
+                    "--suite",
+                    "micro",
+                    "--smoke",
+                    "--bench-cpus",
+                    "2-95",
+                ]
+            )
+            with mock.patch.object(run_suite, "run_cmd", side_effect=spy_run_cmd):
+                self.assertEqual(run_suite.cmd_run(args), 0)
+
+            self.assertEqual(
+                seen_cpus["bench-cache_paths"],
+                ",".join(str(i) for i in range(2, 18)),
+            )
+            self.assertEqual(
+                seen_cpus["bench-shared_reads"],
+                ",".join(str(i) for i in range(2, 10)),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

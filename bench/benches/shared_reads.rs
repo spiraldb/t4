@@ -13,6 +13,10 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use pollster::block_on;
 use t4::{FileHandle, T4Caching, T4CachingBuilder};
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     divan::main();
 }
@@ -96,7 +100,7 @@ fn client_reads_hot(bencher: Bencher, len: u64) {
     bencher.bench_local(|| HotFile::read(&hot.through_client, len));
 }
 
-#[divan::bench(threads = [4], args = READ_BYTES)]
+#[divan::bench(threads = [4], args = READ_BYTES, sample_size = 32)]
 fn client_reads_hot_contended(bencher: Bencher, len: u64) {
     let hot = HotFile::new();
     bencher.bench(|| HotFile::read(&hot.through_client, len));
