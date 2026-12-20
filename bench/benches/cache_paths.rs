@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -41,6 +41,13 @@ const TRY_READ_SIZES: [u64; 4] = [64, 4 << 10, 1 << 20, 2 << 20];
 const COLD_POINT_SIZES: [u64; 2] = [4 << 10, 64 << 10];
 const REMOTE_TRY_READ_SIZES: [u64; 3] = [64, 4 << 10, 1 << 20];
 const SINGLE_BLOCK_READ_SIZES: [u64; 2] = [4 << 10, 1 << 20];
+const CONTENDED_FIXTURES: usize = 5;
+const CONTENDED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
+const CONTENDED_MAX_THREADS: usize = 16;
+const CONTENDED_ROUNDS_PER_FIXTURE: usize = 2;
+const CONTENDED_SAMPLE_SIZE: u32 = 256;
+const CONTENDED_SAMPLE_COUNT: u32 =
+    (CONTENDED_FIXTURES * CONTENDED_ROUNDS_PER_FIXTURE * CONTENDED_MAX_THREADS) as u32;
 
 struct WarmFixture {
     _dir: tempfile::TempDir,
@@ -51,7 +58,13 @@ struct WarmFixture {
 }
 
 impl WarmFixture {
+    const DEFAULT_CAPACITY_BYTES: u64 = 64 << 20;
+
     fn new() -> Self {
+        Self::with_capacity(Self::DEFAULT_CAPACITY_BYTES)
+    }
+
+    fn with_capacity(capacity_bytes: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(InMemory::new());
         let hot_path = Path::from("hot");
@@ -63,8 +76,8 @@ impl WarmFixture {
         let cold_meta = block_on(store.head(&cold_path)).unwrap();
 
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(64 << 20)
-            .with_disk_file(dir.path().join("t4.cache"), 64 << 20)
+            .with_memory_capacity(capacity_bytes)
+            .with_disk_file(dir.path().join("t4.cache"), capacity_bytes)
             .build()
             .unwrap();
         let hot = cache.open_listed(hot_meta);
@@ -457,21 +470,114 @@ fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
         .bench_local(|| fixture.read_unpinned_block(len));
 }
 
-// Divan's auto-tuner stops as soon as any single thread exceeds 100× timer precision (~3 µs),
-// which leaves t=16 at sample_size=1..4 (dominated by barrier wakeup skew). Pin sample_size=256
-// so each sample measures steady-state contention; CLI `--sample-size` still overrides in --smoke.
-#[divan::bench(threads = [1, 16], args = SINGLE_BLOCK_READ_SIZES, sample_size = 256)]
-fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
-    let fixture = WarmFixture::new();
-    bencher
-        .counter(BytesCount::new(len))
-        .bench(|| fixture.try_read_hot(len));
+/// Keeps `CONTENDED_FIXTURES` live `WarmFixture` instances simultaneously so `mimalloc` assigns
+/// distinct heap/physical pages (and CMN-700 HN-F slices on Graviton4) across fixtures.
+///
+/// Divan invokes `with_inputs` `sample_size` times per thread before its start barrier (outside the
+/// timed loop), runs `bench_refs` over the stored `FixtureLease`s with zero atomics inside the
+/// timed loop, and drops every lease after `sync_threads(false)` before starting the next round.
+/// Tracking `(slot, live_leases)` in one `AtomicU64` (top 3 bits bounded slot index, low 61 bits
+/// live lease count) advances the fixture slot exactly once per round (whenever `live_leases`
+/// transitions `0 -> 1`), so all threads in every round hit the exact same fixture regardless of
+/// `--threads`, `--sample-size`, `--sample-count`, or `--smoke`.
+struct ContendedWarmPool {
+    fixtures: Vec<WarmFixture>,
+    state: AtomicU64,
 }
 
-#[divan::bench(threads = [1, 16], args = SINGLE_BLOCK_READ_SIZES, sample_size = 256)]
-fn contended_warm_ram_read(bencher: Bencher, len: u64) {
-    let fixture = WarmFixture::new();
+impl ContendedWarmPool {
+    const SLOT_SHIFT: u32 = 61;
+    const LIVE_MASK: u64 = (1u64 << Self::SLOT_SHIFT) - 1;
+
+    fn new() -> Self {
+        const { assert!(CONTENDED_FIXTURES > 0 && CONTENDED_FIXTURES <= (1 << (64 - Self::SLOT_SHIFT))) };
+        let fixtures = (0..CONTENDED_FIXTURES)
+            .map(|_| WarmFixture::with_capacity(CONTENDED_FIXTURE_CAPACITY_BYTES))
+            .collect();
+        // Start at the last slot so the very first `0 -> 1` transition advances to slot 0.
+        let initial_state = ((CONTENDED_FIXTURES - 1) as u64) << Self::SLOT_SHIFT;
+        Self {
+            fixtures,
+            state: AtomicU64::new(initial_state),
+        }
+    }
+
+    fn acquire(&self) -> FixtureLease<'_> {
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            let slot = (current >> Self::SLOT_SHIFT) as usize;
+            let live = current & Self::LIVE_MASK;
+            let (next_slot, next_live) = if live == 0 {
+                ((slot + 1) % self.fixtures.len(), 1)
+            } else {
+                assert!(live < Self::LIVE_MASK, "FixtureLease count overflowed");
+                (slot, live + 1)
+            };
+            let next = ((next_slot as u64) << Self::SLOT_SHIFT) | next_live;
+            match self.state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return FixtureLease {
+                        pool: self,
+                        fixture: &self.fixtures[next_slot],
+                    };
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+struct FixtureLease<'a> {
+    pool: &'a ContendedWarmPool,
+    fixture: &'a WarmFixture,
+}
+
+impl FixtureLease<'_> {
+    fn fixture(&self) -> &WarmFixture {
+        self.fixture
+    }
+}
+
+impl Drop for FixtureLease<'_> {
+    fn drop(&mut self) {
+        self.pool.state.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// Divan's auto-tuner stops as soon as any single thread exceeds 100× timer precision (~3 µs),
+// which leaves t=16 at sample_size=1..4 (dominated by barrier wakeup skew). Pin sample_size=256
+// and sample_count=160 (2 rounds × 16 threads per fixture across 5 live fixtures) so each sample
+// measures steady-state contention while averaging out physical-page placement shifts; CLI
+// `--sample-count` / `--sample-size` still override in `--smoke`.
+#[divan::bench(
+    threads = [1, CONTENDED_MAX_THREADS],
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = CONTENDED_SAMPLE_COUNT,
+    sample_size = CONTENDED_SAMPLE_SIZE,
+)]
+fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
+    let pool = ContendedWarmPool::new();
     bencher
         .counter(BytesCount::new(len))
-        .bench(|| fixture.read_hot(len));
+        .with_inputs(|| pool.acquire())
+        .bench_refs(|lease| lease.fixture().try_read_hot(len));
+}
+
+#[divan::bench(
+    threads = [1, CONTENDED_MAX_THREADS],
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = CONTENDED_SAMPLE_COUNT,
+    sample_size = CONTENDED_SAMPLE_SIZE,
+)]
+fn contended_warm_ram_read(bencher: Bencher, len: u64) {
+    let pool = ContendedWarmPool::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .with_inputs(|| pool.acquire())
+        .bench_refs(|lease| lease.fixture().read_hot(len));
 }

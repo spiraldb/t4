@@ -20,6 +20,7 @@ use pollster::block_on;
 #[cfg(feature = "shuttle")]
 use shuttle::future::{block_on, yield_now};
 
+use super::test_support::{CountingWaker, ManualGate};
 use super::*;
 use crate::cache::policy::{
     Admit, BlockKey, BlockRead, ChunkId, ClockPolicy, DiskHit, FetchRuns, FixedPlacementPolicy, Io,
@@ -3055,6 +3056,125 @@ fn an_unobserved_disk_truncation_and_size_restore_refetches_remote_bytes() {
                 read, data,
                 "direct_io={direct_io}: returned exact 0x77 bytes, never zeros"
             );
+        }
+    });
+}
+
+#[test]
+fn in_flight_wait_timeout_builder_validation_on_t4_caching() {
+    let dir = CacheDirectory::new();
+    let inner = Arc::new(CountingStore::default());
+
+    let zero = dir
+        .builder(&inner)
+        .with_sleep(|_| Box::pin(std::future::ready(())))
+        .with_in_flight_wait_timeout(Duration::ZERO)
+        .build();
+    assert!(matches!(
+        zero,
+        Err(crate::Error::InvalidArgument(
+            "in-flight wait timeout must be > 0"
+        ))
+    ));
+
+    let missing_sleep = dir
+        .builder(&inner)
+        .with_in_flight_wait_timeout(Duration::from_millis(10))
+        .build();
+    assert!(matches!(
+        missing_sleep,
+        Err(crate::Error::InvalidArgument(
+            "in-flight wait timeout requires with_sleep"
+        ))
+    ));
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn stalled_owner_reader_recovers_after_in_flight_wait_timeout() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        for resume_stalled in [true, false] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let path = Path::from("stalled");
+            let data = file_bytes(MIB, 31);
+            put(inner.as_ref(), &path, &data);
+            inner.take_asked();
+
+            let first_gate = Arc::new(ManualGate::default());
+            let sleep_gate = Arc::new(ManualGate::default());
+            let gate_for_body = Arc::clone(&first_gate);
+            inner.next_body(move |bytes| {
+                Box::pin(stream::unfold(Some(bytes), move |pending| {
+                    let gate = Arc::clone(&gate_for_body);
+                    async move {
+                        let bytes = pending?;
+                        gate.wait().await;
+                        Some((Ok(bytes), None))
+                    }
+                }))
+            });
+
+            let store = dir
+                .builder(&inner)
+                .with_read_policy(FetchRuns::default())
+                .with_sleep({
+                    let gate = Arc::clone(&sleep_gate);
+                    move |_| {
+                        let gate = Arc::clone(&gate);
+                        Box::pin(async move {
+                            gate.wait().await;
+                        })
+                    }
+                })
+                .with_in_flight_wait_timeout(Duration::from_millis(25))
+                .build()
+                .unwrap();
+
+            let file = block_on(store.open(&path)).unwrap();
+            inner.take_asked();
+
+            let mut reader1 = Box::pin(file.read(0..MIB, None));
+            let waker = futures_util::task::noop_waker_ref();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(reader1.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(inner.gets_out_now(), 1);
+
+            let waker2 = CountingWaker::waker();
+            let waker3 = CountingWaker::waker();
+            let mut reader2 = Box::pin(file.read(0..MIB, None));
+            let mut reader3 = Box::pin(file.read(0..MIB, None));
+            assert!(
+                reader2
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker2))
+                    .is_pending()
+            );
+            assert!(
+                reader3
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker3))
+                    .is_pending()
+            );
+
+            let cache_store = store.cache_store();
+            let owned = cache_store.owned().unwrap();
+            assert_eq!(owned.waiting_reads(), 2);
+
+            sleep_gate.open();
+            let (r2, r3) = block_on(join(reader2, reader3));
+            assert_eq!(r2.unwrap(), data);
+            assert_eq!(r3.unwrap(), data);
+            assert_eq!(inner.take_asked(), [bounded(0..MIB), bounded(0..MIB)]);
+
+            if resume_stalled {
+                first_gate.open();
+                assert_eq!(block_on(reader1).unwrap(), data);
+            } else {
+                drop(reader1);
+            }
+
+            owned.check_at_rest().unwrap();
         }
     });
 }
