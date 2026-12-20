@@ -113,8 +113,17 @@ def parse_time_to_ns(token: str) -> float | None:
     return float(match.group(1)) * TIME_UNIT_TO_NS[match.group(2)]
 
 
+def divan_uses_mean(full_name: str, leaf_name: str) -> bool:
+    """Use mean for multi-threaded contended Divan benches whose sample median sits on a
+    bimodal fast/slow mesh-tile cliff while pooled mean averages smoothly across fixtures."""
+    if not full_name.startswith("contended_") or not leaf_name.startswith("t="):
+        return False
+    threads = leaf_name[2:]
+    return threads.isdigit() and int(threads) > 1
+
+
 def parse_divan_output(suite_name: str, text: str) -> list[dict[str, Any]]:
-    """Parse `--color never` divan output into normalized latency records (median_ns)."""
+    """Parse `--color never` divan output into normalized latency records (median_ns or mean_ns)."""
     records: list[dict[str, Any]] = []
     group_stack: list[str] = []
 
@@ -154,18 +163,20 @@ def parse_divan_output(suite_name: str, text: str) -> list[dict[str, Any]]:
 
         samples = int(cols[4]) if cols[4].isdigit() else None
         iters = int(cols[5]) if cols[5].isdigit() else None
+        use_mean = divan_uses_mean(full_name, leaf_name)
         records.append(
             {
                 "id": f"micro/{suite_name}/{full_name}",
                 "suite": "micro",
                 "name": f"{suite_name}::{full_name}",
-                "metric": "median_ns",
-                "value": round(median_ns, 3),
+                "metric": "mean_ns" if use_mean else "median_ns",
+                "value": round(mean_ns if use_mean else median_ns, 3),
                 "unit": "ns",
                 "higher_is_better": False,
                 "details": {
                     "fastest_ns": round(fastest_ns, 3),
                     "slowest_ns": round(slowest_ns, 3),
+                    "median_ns": round(median_ns, 3),
                     "mean_ns": round(mean_ns, 3),
                     "samples": samples,
                     "iters": iters,
@@ -1131,6 +1142,59 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 0
 
 
+def resolve_comparable_values(
+    base_rec: dict[str, Any], head_rec: dict[str, Any]
+) -> tuple[float, float]:
+    """Return `(base_val, head_val)` measured on the same statistic.
+
+    Aligns legacy `median_ns` Divan records with `mean_ns` records using the
+    matching statistic stored in `details` so historical baseline comparisons
+    never mix medians and means. Rejects any other metric/unit/direction mismatch.
+    """
+    rec_id = head_rec["id"]
+    if base_rec.get("unit") != head_rec.get("unit") or bool(
+        base_rec.get("higher_is_better")
+    ) != bool(head_rec.get("higher_is_better")):
+        raise ValueError(
+            f"cannot compare incompatible units/directions for {rec_id}: "
+            f"base=({base_rec.get('unit')}, {base_rec.get('higher_is_better')}), "
+            f"head=({head_rec.get('unit')}, {head_rec.get('higher_is_better')})"
+        )
+    base_metric_raw = base_rec.get("metric")
+    head_metric_raw = head_rec.get("metric")
+    base_metric = (
+        base_metric_raw if isinstance(base_metric_raw, str) and base_metric_raw else None
+    )
+    head_metric = (
+        head_metric_raw if isinstance(head_metric_raw, str) and head_metric_raw else None
+    )
+    if base_metric is None or head_metric is None or base_metric == head_metric:
+        return float(base_rec["value"]), float(head_rec["value"])
+
+    def detail_float(rec: dict[str, Any], key: str) -> float | None:
+        details = rec.get("details")
+        if not isinstance(details, dict):
+            return None
+        val = details.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        val_f = float(val)
+        return val_f if math.isfinite(val_f) else None
+
+    if {base_metric, head_metric} == {"median_ns", "mean_ns"}:
+        aligned_base = detail_float(base_rec, head_metric)
+        if aligned_base is not None:
+            return aligned_base, float(head_rec["value"])
+        aligned_head = detail_float(head_rec, base_metric)
+        if aligned_head is not None:
+            return float(base_rec["value"]), aligned_head
+
+    raise ValueError(
+        f"cannot compare incompatible metrics for {rec_id}: "
+        f"base={base_metric}, head={head_metric}"
+    )
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
     base_data = json.loads(Path(args.base).read_text(encoding="utf-8"))
     head_data = json.loads(Path(args.head).read_text(encoding="utf-8"))
@@ -1190,8 +1254,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
             continue
 
         informational = is_informational_record(head_rec) or is_informational_record(base_rec)
-        base_val = float(base_rec["value"])
-        head_val = float(head_rec["value"])
+        base_val, head_val = resolve_comparable_values(base_rec, head_rec)
         delta_pct = ((head_val - base_val) / base_val * 100.0) if base_val != 0 else 0.0
         abs_delta = abs(head_val - base_val)
         higher = bool(head_rec["higher_is_better"])
