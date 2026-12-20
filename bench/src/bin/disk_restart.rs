@@ -148,10 +148,10 @@ impl PlacementPolicy for ChurnEvictPolicy {
         self.stats
             .selected_victims
             .fetch_add(picked.len() as u64, Ordering::Relaxed);
-        if take < count {
-            self.stats
-                .exhausted_victims
-                .fetch_add((count - take) as u64, Ordering::Relaxed);
+        // t4 requests batches of up to 8 victims and accepts any non-empty batch; only an empty
+        // return when count > 0 means scratch victims ran dry.
+        if count > 0 && picked.is_empty() {
+            self.stats.exhausted_victims.fetch_add(1, Ordering::Relaxed);
         }
         picked
     }
@@ -334,23 +334,44 @@ impl RestartBench {
         in_flight: u64,
     ) -> Result<Duration, Error> {
         let start = Instant::now();
+        self.for_each_block(count, in_flight, {
+            let cache = cache.clone();
+            let paths = Arc::clone(paths);
+            move |bench, block| {
+                let cache = cache.clone();
+                let paths = Arc::clone(&paths);
+                async move {
+                    let (path, range) = bench.block_range_in(&paths, block);
+                    cache.get_range(&path, range).await?;
+                    Ok(())
+                }
+            }
+        })
+        .await?;
+        Ok(start.elapsed())
+    }
+
+    async fn for_each_block<F, Fut>(
+        self: &Arc<Self>,
+        count: u64,
+        in_flight: u64,
+        visit: F,
+    ) -> Result<(), Error>
+    where
+        F: Fn(Arc<Self>, u64) -> Fut + Clone + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), Error>> + Send,
+    {
         let next = Arc::new(AtomicU64::new(0));
-        let workers: Vec<_> = (0..in_flight)
+        let workers: Vec<_> = (0..in_flight.max(1))
             .map(|_| {
-                let (bench, cache, paths, next) = (
-                    Arc::clone(self),
-                    cache.clone(),
-                    Arc::clone(paths),
-                    Arc::clone(&next),
-                );
+                let (bench, next, visit) = (Arc::clone(self), Arc::clone(&next), visit.clone());
                 tokio::spawn(async move {
                     loop {
                         let block = next.fetch_add(1, Ordering::Relaxed);
                         if block >= count {
                             return Ok::<_, Error>(());
                         }
-                        let (path, range) = bench.block_range_in(&paths, block);
-                        cache.get_range(&path, range).await?;
+                        visit(Arc::clone(&bench), block).await?;
                     }
                 })
             })
@@ -358,7 +379,7 @@ impl RestartBench {
         for worker in workers {
             worker.await??;
         }
-        Ok(start.elapsed())
+        Ok(())
     }
 
     /// Verify resident blocks after restart and return the number of remote refetches.
@@ -384,28 +405,19 @@ impl RestartBench {
                 }
             }
         } else {
-            let next = Arc::new(AtomicU64::new(0));
-            let workers: Vec<_> = (0..in_flight.max(1))
-                .map(|_| {
-                    let (bench, cache, next) = (Arc::clone(self), cache.clone(), Arc::clone(&next));
-                    tokio::spawn(async move {
-                        loop {
-                            let block = next.fetch_add(1, Ordering::Relaxed);
-                            if block >= bench.blocks {
-                                return Ok::<_, Error>(());
-                            }
-                            let (path, range) = bench.block_range(block);
-                            let read = cache.get_range(&path, range.clone()).await?;
-                            if read != bench.objects.bytes(&path, range) {
-                                return Err(format!("block {block} came back wrong").into());
-                            }
-                        }
-                    })
-                })
-                .collect();
-            for worker in workers {
-                worker.await??;
-            }
+            let cache = cache.clone();
+            self.for_each_block(self.blocks, in_flight, move |bench, block| {
+                let cache = cache.clone();
+                async move {
+                    let (path, range) = bench.block_range(block);
+                    let read = cache.get_range(&path, range.clone()).await?;
+                    if read != bench.objects.bytes(&path, range) {
+                        return Err(format!("block {block} came back wrong").into());
+                    }
+                    Ok(())
+                }
+            })
+            .await?;
         }
         Ok(self.gets.counts().gets() - gets_before)
     }
@@ -712,5 +724,29 @@ mod tests {
         assert!(bench.churn_evictions() >= 20);
         let r1 = rows.iter().find(|r| r.restart == "1").unwrap();
         assert_eq!(r1.gets_after_build, 0);
+    }
+
+    #[tokio::test]
+    async fn single_block_churn_handles_batched_victim_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("d0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut args = test_args(vec![dir], 32, 4);
+        args.churn_blocks = 1;
+        let bench = Arc::new(RestartBench::new(&args));
+        let mut rows = Vec::new();
+        bench
+            .run(args.restarts, args.in_flight, |row| {
+                rows.push(row);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(bench.churn_evictions(), 1);
+        for name in ["1", "2"] {
+            let row = rows.iter().find(|r| r.restart == name).unwrap();
+            assert_eq!(row.gets_after_build, 0);
+        }
     }
 }

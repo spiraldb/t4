@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
+use futures_util::FutureExt;
 use futures_util::future::try_join_all;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -984,8 +985,8 @@ impl<'a> WorkloadRunner<'a> {
 
             // Dedicated OS threads (not Tokio tasks) guarantee true multi-core atomic contention
             // on non-yielding RAM fast paths, regardless of Tokio worker thread count.
-            let (latencies, elapsed, moved) =
-                tokio::task::block_in_place(|| -> Result<_, Error> {
+            let (latencies, elapsed, moved) = tokio::task::block_in_place(
+                || -> Result<_, Error> {
                     let ready_barrier = std::sync::Barrier::new(worker_count + 1);
                     let start_barrier = std::sync::Barrier::new(worker_count + 1);
                     std::thread::scope(|scope| -> Result<_, Error> {
@@ -1014,7 +1015,14 @@ impl<'a> WorkloadRunner<'a> {
                                             format!("{name}: unexpected RAM miss at {range:?}")
                                         })?
                                     } else {
-                                        Self::poll_on_thread(handle.read(range.clone(), None))?
+                                        handle
+                                            .read(range.clone(), None)
+                                            .now_or_never()
+                                            .ok_or_else(|| {
+                                                format!(
+                                                    "{name}: warm RAM read unexpectedly yielded at {range:?}"
+                                                )
+                                            })??
                                     };
                                     latencies.push(
                                         u64::try_from(op_start.elapsed().as_nanos())
@@ -1047,7 +1055,8 @@ impl<'a> WorkloadRunner<'a> {
                             .map(|(after, before)| after.since(&before));
                         Ok((latencies, elapsed, moved))
                     })
-                })?;
+                },
+            )?;
 
             let counts = fixture.counter.counts().since(&counts_before);
 
@@ -1072,32 +1081,6 @@ impl<'a> WorkloadRunner<'a> {
 
         fixture.close()?;
         Ok(results)
-    }
-
-    fn poll_on_thread<F: std::future::Future>(future: F) -> F::Output {
-        struct ThreadWaker(std::thread::Thread);
-        impl std::task::Wake for ThreadWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.unpark();
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.unpark();
-            }
-        }
-
-        let mut future = std::pin::pin!(future);
-        let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
-        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut noop_cx) {
-            return output;
-        }
-        let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-        let mut cx = std::task::Context::from_waker(&waker);
-        loop {
-            match future.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(output) => return output,
-                std::task::Poll::Pending => std::thread::park(),
-            }
-        }
     }
 
     async fn run_simulated_network(&self) -> Result<Vec<CaseResult>, Error> {

@@ -479,6 +479,40 @@ class TestCmdCompare(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self._run_compare(sample, sample, min_abs_delta_ns=bad)
 
+    def test_zero_threshold_treats_equal_results_as_neutral_in_both_directions(self) -> None:
+        records = [
+            {
+                "id": "nvme/cold_reads/t4/throughput",
+                "suite": "nvme",
+                "name": "cold_reads::t4 (throughput)",
+                "metric": "gb_per_s",
+                "value": 10.0,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            },
+            {
+                "id": "micro/cache_paths/warm_ram_read/4096",
+                "suite": "micro",
+                "name": "cache_paths::warm_ram_read/4096",
+                "metric": "median_ns",
+                "value": 200.0,
+                "unit": "ns",
+                "higher_is_better": False,
+            },
+        ]
+        rc, summary, _ = self._run_compare(
+            records,
+            [dict(r) for r in records],
+            fail_on_regression=True,
+            threshold=0.0,
+            min_abs_delta_ns=0.0,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(summary["regressions"], 0)
+        self.assertEqual(summary["improvements"], 0)
+        for comp in summary["comparisons"]:
+            self.assertEqual(comp["status"], "neutral")
+
 
 class TestColdReadsMultiDirProbing(unittest.TestCase):
     FAKE_DISK_RESTART_LEGACY = f"""\
@@ -674,6 +708,44 @@ class TestSetupMetalSyntax(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_is_empty_filesystem_root_rejects_fake_or_nonempty_lost_and_found(self) -> None:
+        # Extract is_empty_filesystem_root from setup-metal.sh and test all directory states.
+        text = SETUP_METAL_PATH.read_text(encoding="utf-8")
+        start = text.index("is_empty_filesystem_root() {")
+        end = text.index("# Dismantle RunsOn's", start)
+        helper_fn = text[start:end]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mnt"
+            root.mkdir()
+            run_check = lambda: subprocess.run(
+                ["bash", "-c", f"set -Eeuo pipefail\n{helper_fn}\nis_empty_filesystem_root \"$1\"", "_", str(root)],
+                check=False,
+            ).returncode
+
+            # 1. Completely empty root -> allowed (0)
+            self.assertEqual(run_check(), 0)
+
+            # 2. Empty real lost+found directory -> allowed (0)
+            lf = root / "lost+found"
+            lf.mkdir()
+            self.assertEqual(run_check(), 0)
+
+            # 3. Non-empty lost+found directory -> rejected (1)
+            (lf / "orphan").write_text("data", encoding="utf-8")
+            self.assertEqual(run_check(), 1)
+
+            # 4. Regular file named lost+found -> rejected (1)
+            (lf / "orphan").unlink()
+            lf.rmdir()
+            lf.write_text("not a dir", encoding="utf-8")
+            self.assertEqual(run_check(), 1)
+            lf.unlink()
+
+            # 5. Hidden dotfile in root -> rejected (1)
+            (root / ".marker").write_text("x", encoding="utf-8")
+            self.assertEqual(run_check(), 1)
 
 
 if __name__ == "__main__":

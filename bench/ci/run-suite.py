@@ -909,16 +909,15 @@ def cmd_compare(args: argparse.Namespace) -> int:
         abs_delta = abs(head_val - base_val)
         higher = bool(head_rec["higher_is_better"])
         above_noise_floor = head_rec["unit"] != "ns" or abs_delta >= min_abs_delta_ns
-        if above_noise_floor:
-            if higher:
-                is_reg = delta_pct <= -threshold
-                is_imp = delta_pct >= threshold
-            else:
-                is_reg = delta_pct >= threshold
-                is_imp = delta_pct <= -threshold
-        else:
+        if abs_delta == 0.0 or delta_pct == 0.0 or not above_noise_floor:
             is_reg = False
             is_imp = False
+        elif higher:
+            is_reg = delta_pct <= -threshold
+            is_imp = delta_pct >= threshold
+        else:
+            is_reg = delta_pct >= threshold
+            is_imp = delta_pct <= -threshold
 
         if is_reg:
             status = "regression"

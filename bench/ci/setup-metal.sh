@@ -206,17 +206,49 @@ path_under_dir() {
     return 1
 }
 
+# Check that a mounted directory contains no files or subdirectories other than an optional
+# empty, non-symlink top-level `lost+found` directory.
+is_empty_filesystem_root() {
+    local root="$1"
+    [[ -d "$root" && ! -L "$root" && -r "$root" && -x "$root" ]] || return 1
+
+    local prev_shopt entry
+    prev_shopt="$(shopt -p nullglob dotglob || true)"
+    shopt -s nullglob dotglob
+    local entries=("$root"/*)
+    eval "$prev_shopt"
+
+    for entry in "${entries[@]+"${entries[@]}"}"; do
+        if [[ "$entry" == "$root/lost+found" && ! -L "$entry" && -d "$entry" && -r "$entry" && -x "$entry" ]]; then
+            prev_shopt="$(shopt -p nullglob dotglob || true)"
+            shopt -s nullglob dotglob
+            local lf_entries=("$entry"/*)
+            eval "$prev_shopt"
+            if [[ ${#lf_entries[@]} -eq 0 ]]; then
+                continue
+            fi
+        fi
+        return 1
+    done
+    return 0
+}
+
 # Dismantle RunsOn's pre-created /mnt/ephemeral md RAID0 when it is strictly backed by
-# EC2 NVMe Instance Storage, confirmed raid0, and completely empty/unused by the runner,
-# then format and mount each physical NVMe drive individually at /mnt/t4/<n> so t4 can
-# exercise multi-drive ChunkStriping + multi-fd io_uring. Falls back safely if any check fails.
+# EC2 NVMe Instance Storage, confirmed raid0, mounted at FSROOT=/, and completely empty/unused
+# by the runner, then format and mount each physical NVMe drive individually at /mnt/t4/<n> so
+# t4 can exercise multi-drive ChunkStriping + multi-fd io_uring.
 dismantle_unused_ephemeral_raid() {
     local ephemeral="/mnt/ephemeral"
     mountpoint -q "$ephemeral" 2>/dev/null || return 0
 
-    local src md_kname raid_level=""
+    local src fsroot md_kname raid_level=""
     src="$(findmnt --nofsroot -no SOURCE --mountpoint "$ephemeral" 2>/dev/null || true)"
+    fsroot="$(findmnt -no FSROOT --mountpoint "$ephemeral" 2>/dev/null || true)"
     [[ -n "$src" && -b "$src" ]] || return 0
+    if [[ "$fsroot" != "/" ]]; then
+        echo "setup-metal.sh: ${ephemeral} is a bind/sub-tree mount (FSROOT='${fsroot:-unknown}'); keeping existing mount" >&2
+        return 0
+    fi
     md_kname="$(lsblk -ndo KNAME "$src" 2>/dev/null || true)"
     [[ "$md_kname" == md* && -d "/sys/block/${md_kname}/slaves" ]] || return 0
 
@@ -273,14 +305,10 @@ dismantle_unused_ephemeral_raid() {
         return 0
     fi
 
-    # Require positive evidence that the mounted filesystem is readable and empty (ignoring ext4 lost+found).
-    local existing_entry=""
-    if ! existing_entry="$(find "$ephemeral" -mindepth 1 -maxdepth 2 -not -name 'lost+found' -print -quit 2>/dev/null)"; then
-        echo "setup-metal.sh: could not inspect ${ephemeral} contents; keeping existing mount" >&2
-        return 0
-    fi
-    if [[ -n "$existing_entry" ]]; then
-        echo "setup-metal.sh: ${ephemeral} is non-empty (found ${existing_entry}); keeping existing mount" >&2
+    # Require positive evidence that the mounted filesystem root is readable and empty
+    # (allowing only an empty, non-symlink top-level `lost+found` directory).
+    if ! is_empty_filesystem_root "$ephemeral"; then
+        echo "setup-metal.sh: ${ephemeral} is non-empty or unreadable; keeping existing mount" >&2
         return 0
     fi
 
@@ -322,12 +350,12 @@ dismantle_unused_ephemeral_raid() {
         mount_point="/mnt/t4/${next_idx}"
         next_idx=$((next_idx + 1))
         if ! mkfs.xfs -f -K "$slave_dev" >/dev/null || ! mkdir -p "$mount_point" || ! mount -o noatime "$slave_dev" "$mount_point"; then
-            echo "setup-metal.sh: failed formatting/mounting ${slave_dev} at ${mount_point}; rolling back partial mounts" >&2
+            echo "setup-metal.sh: fatal error formatting/mounting ${slave_dev} at ${mount_point} after stopping /dev/${md_kname}" >&2
             local m
             for m in "${staged_mounts[@]+"${staged_mounts[@]}"}"; do
                 umount "$m" 2>/dev/null || true
             done
-            return 0
+            exit 1
         fi
         chmod 1777 "$mount_point"
         staged_mounts+=("$mount_point")

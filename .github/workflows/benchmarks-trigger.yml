@@ -46,7 +46,6 @@ jobs:
 
           runs_json="$(gh api "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&per_page=50")"
           attempted_runs_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and .conclusion != "cancelled" and .conclusion != "skipped")'
-          succeeded_runs_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and .conclusion == "success")'
 
           already_ran="$(jq -r --arg sha "${head_sha}" \
             "[${attempted_runs_filter} | select(.head_sha == \$sha)] | any" \
@@ -56,11 +55,12 @@ jobs:
             exit 0
           fi
 
-          # Anchor both path-change detection and paired compare_base strictly to the last
-          # successful run so a failed build or regression gate never becomes the baseline.
+          # Query status=success directly so failed runs can never push the last successful
+          # main baseline out of the pagination window.
+          success_json="$(gh api "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&status=success&per_page=20")"
           last_sha="$(jq -r \
-            "[${succeeded_runs_filter}] | .[0].head_sha // \"\"" \
-            <<< "${runs_json}")"
+            '[.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "push")] | .[0].head_sha // ""' \
+            <<< "${success_json}")"
           if [[ -n "${last_sha}" ]]; then
             if compare_json="$(gh api "repos/${GH_REPO}/compare/${last_sha}...${head_sha}" 2>/dev/null)"; then
               changed_relevant="$(jq -r '
