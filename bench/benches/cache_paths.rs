@@ -24,6 +24,10 @@ use t4::{
 use t4_bench::request_cost::{CountedStore, RequestCounter};
 use t4_bench::synthetic_objects::SyntheticObjects;
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     divan::main();
 }
@@ -454,12 +458,23 @@ fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
         .bench_local(|| fixture.read_unpinned_block(len));
 }
 
-#[divan::bench(threads = [1, 16], args = SINGLE_BLOCK_READ_SIZES)]
+// Divan's auto-tuner stops as soon as any single thread exceeds 100× timer precision (~3 µs),
+// which leaves t=16 at sample_size=1..4 (dominated by barrier wakeup skew). Pin sample_size=256
+// so each sample measures steady-state contention; CLI `--sample-size` still overrides in --smoke.
+#[divan::bench(threads = [1, 16], args = SINGLE_BLOCK_READ_SIZES, sample_size = 256)]
 fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
     let fixture = WarmFixture::new();
     bencher
         .counter(BytesCount::new(len))
         .bench(|| fixture.try_read_hot(len));
+}
+
+#[divan::bench(threads = [1, 16], args = SINGLE_BLOCK_READ_SIZES, sample_size = 256)]
+fn contended_warm_ram_read(bencher: Bencher, len: u64) {
+    let fixture = WarmFixture::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .bench(|| fixture.read_hot(len));
 }
 
 struct RemoteWriteThroughFixture {
@@ -557,14 +572,6 @@ impl Drop for T4WriteThroughFixture {
             "write-through put + read-after-write must issue zero body GETs"
         );
     }
-}
-
-#[divan::bench(threads = [1, 16], args = SINGLE_BLOCK_READ_SIZES)]
-fn contended_warm_ram_read(bencher: Bencher, len: u64) {
-    let fixture = WarmFixture::new();
-    bencher
-        .counter(BytesCount::new(len))
-        .bench(|| fixture.read_hot(len));
 }
 
 #[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]

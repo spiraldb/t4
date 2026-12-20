@@ -254,20 +254,26 @@ decision 9).
    - **A fetch's bytes are staged in a span:** the client copies each
      piece of the GET's body into the fetch's span as it comes, and
      `Land` names the next bytes staged rather than carrying them. The
-     owner lands them from its mapping as its own fetches' land
-     (`FetchedBlocks`), into the output and the landing. A fetch's span
+     owner validates the span and remaining fetch length first, then
+     copies the staged bytes out of the peer-writable `MAP_SHARED`
+     mapping into owned memory in bounded chunks (at most 1 MiB at a
+     time, via `OwnerRegion::copy_staged` using raw volatile reads,
+     never forming a `&[u8]` over shared memory to avoid aliasing UB)
+     and lands each chunk into `FetchedBlocks`, into the output and the
+     landing. A fetch's span
      is the read's until the read ends, whatever becomes of the fetch:
      the fetch hands it over as it drops, before the read's end. A piece
      past the span, as of a GET that brings more bytes than it holds,
      goes in a frame, for the owner to refuse at the commit. A piece
      staged in its read's own output breaks the protocol: the owner would
-     copy it onto itself, undefined behavior, and an abort where debug
-     assertions check it (fixed 16 Nov 2026,
+     land it into the output span it is reading from (fixed 16 Nov 2026,
      `a_fetch_staged_in_its_reads_output_closes_the_connection`). A client's
-     fetched byte is copied once more than an owner's (into the span), in
-     place of twice over the socket; landing from the client's region
-     straight into a chunk at commit, which saves it, would need a
-     client's landing apart from `FetchedBlocks` (Later).
+     fetched byte is copied twice more than an owner's (once into the
+     staging span, and once out of shared memory into an owned snapshot
+     chunk before landing), in place of twice over the socket; landing
+     from the client's region straight into a chunk at commit, which
+     saves those extra copies, would need a client's landing apart from
+     `FetchedBlocks` (Later).
    - **A read's spans come back at its end.** Every read ends with
      `EndRead`, which the owner answers `Ended` once the read's task is
      dropped and every buffer over its spans with it: no I/O is left
@@ -592,11 +598,11 @@ spins.
 - **The owner reading sockets on its io_uring loop,** if the round trip
   measures too slow still (doc/02's step 4); polling first is built
   (Cost).
-- **A client's fetch landed from its region at commit,** saving the copy
-  into the staging span (decision 5): the client lands each piece in its
-  output and a block's buffer in its region, and the owner copies a
-  block for memory into its chunk, or writes one for disk straight from
-  the region. If a client's GET rate measures the copy.
+- **A client's fetch landed from its region at commit,** saving the
+  staging and snapshot copies (decision 5): the client lands each piece
+  in its output and a block's buffer in its region, and the owner copies
+  a block for memory into its chunk, or writes one for disk straight
+  from the region. If a client's GET rate measures the copy.
 
 ## Build order
 
@@ -733,10 +739,11 @@ spins.
       (`an_output_over_kept_memory_drops_its_keeper_last`);
    3. a fetch's bytes staged in a span. Built 29 Oct 2026: a fetch's
       span (`ClientFetch`), each GET piece copied in and named by
-      `LandStaged`, landed by the owner from its mapping
-      (`OwnerRegion::staged`). Tested: the owner landing and caching a
-      fetch staged in two pieces, and a staged span past the region
-      closing the connection
+      `LandStaged`, snapshot-copied out of the peer-writable shared
+      mapping in bounded <= 1 MiB chunks (`OwnerRegion::copy_staged`)
+      and landed by the owner into `FetchedBlocks`. Tested: the owner
+      landing and caching a fetch staged in two pieces, and a staged
+      span past the region closing the connection
       (`the_owner_lands_a_fetch_staged_in_its_clients_region`); a
       client's 2 MiB cold read moving under 64 KiB over its socket, the
       owner caching it, and, no span free, the bytes in the frames

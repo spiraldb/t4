@@ -4,6 +4,9 @@ use std::num::NonZeroU8;
 use std::ops::Range;
 use std::time::Duration;
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 use crate::cache::BLOCK_SIZE_U64;
 
 /// What a read is for, as its caller says through `GetOptions::extensions`.
@@ -96,32 +99,25 @@ impl<'r> LocatedRead<'r> {
         start.min(self.file_size)..(start + BLOCK_SIZE_U64).min(self.file_size)
     }
 
-    /// The walk of a plan's blocks comes last: only GETs apart and in the file bound it, by the
-    /// file's blocks, whatever a client's plan names (fuzzed: `shared_owner`).
-    pub(in crate::cache) fn accepts(&self, plan: &ReadPlan) -> bool {
-        let mut gets: Vec<Range<u32>> = plan.gets().iter().map(PlannedGet::blocks).collect();
-        gets.sort_unstable_by_key(|blocks| blocks.start);
-        let in_file = gets
+    /// Validates a policy's plan against the located blocks in `O(gets log gets + sources)` time,
+    /// regardless of how wide a client's GET ranges are (fuzzed: `shared_owner`).
+    pub(in crate::cache) fn validate(&self, plan: &ReadPlan) -> Option<ValidatedReadPlan> {
+        let mut gets: Vec<VerifiedGet> = plan
+            .gets()
             .iter()
-            .all(|blocks| blocks.start < blocks.end && blocks.end <= self.file_blocks());
-        let apart = gets.windows(2).all(|pair| pair[0].end <= pair[1].start);
-        let covered = || {
-            self.remote_runs().flatten().all(|block| {
-                let at = gets.partition_point(|blocks| blocks.start <= block);
-                at > 0 && gets[at - 1].contains(&block)
+            .map(|get| VerifiedGet {
+                start: get.blocks.start,
+                end: get.blocks.end,
+                race: u32::from(get.race.get()),
             })
-        };
-        let races_in_flight = || {
-            plan.gets().iter().all(|get| {
-                get.blocks().all(|block| match self.source(block) {
-                    Some(BlockSource::InFlight { requests }) => {
-                        requests < u32::from(get.race().get())
-                    }
-                    _ => true,
-                })
-            })
-        };
-        in_file && apart && covered() && races_in_flight()
+            .collect();
+        gets.sort_unstable_by_key(|get| get.start);
+        ValidatedReadPlan::validate(gets, self.first, self.sources, self.file_blocks())
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache) fn accepts(&self, plan: &ReadPlan) -> bool {
+        self.validate(plan).is_some()
     }
 
     pub fn remote_runs(&self) -> impl Iterator<Item = Range<u32>> + '_ {
@@ -140,12 +136,185 @@ impl<'r> LocatedRead<'r> {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockSource {
     Memory,
     Disk,
     Remote,
     InFlight { requests: u32 },
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifiedGet {
+    start: u32,
+    end: u32,
+    race: u32,
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+#[derive(Debug)]
+pub(in crate::cache) struct ValidatedReadPlan {
+    gets: Vec<VerifiedGet>,
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl ValidatedReadPlan {
+    #[cfg(verus_only)]
+    verus_impl! {
+        #[verifier::type_invariant]
+        spec fn non_empty_and_disjoint(self) -> bool {
+            &&& forall|i: int| #![trigger self.gets@[i]]
+                0 <= i < self.gets@.len() ==> self.gets@[i].start < self.gets@[i].end
+            &&& Self::gets_ordered_disjoint(self.gets@)
+        }
+
+        spec fn spec_gets(self) -> Seq<VerifiedGet> {
+            self.gets@
+        }
+
+        spec fn gets_in_file(gets: Seq<VerifiedGet>, file_blocks: u32) -> bool {
+            forall|i: int| #![trigger gets[i]]
+                0 <= i < gets.len() ==> gets[i].start < gets[i].end && gets[i].end <= file_blocks
+        }
+
+        spec fn gets_ordered_disjoint(gets: Seq<VerifiedGet>) -> bool {
+            forall|i: int, j: int| #![trigger gets[i], gets[j]]
+                0 <= i < j < gets.len() ==> gets[i].end <= gets[j].start
+        }
+
+        spec fn remote_blocks_covered(
+            gets: Seq<VerifiedGet>,
+            first: u32,
+            sources: Seq<BlockSource>,
+        ) -> bool {
+            forall|idx: int| #![trigger sources[idx]]
+                0 <= idx < sources.len() && sources[idx] == BlockSource::Remote ==> exists|k: int|
+                    #![trigger gets[k]]
+                    0 <= k < gets.len() && gets[k].start <= first + idx < gets[k].end
+        }
+
+        spec fn in_flight_blocks_raced(
+            gets: Seq<VerifiedGet>,
+            first: u32,
+            sources: Seq<BlockSource>,
+        ) -> bool {
+            forall|idx: int, k: int| #![trigger sources[idx], gets[k]]
+                0 <= idx < sources.len() && 0 <= k < gets.len()
+                    && gets[k].start <= first + idx < gets[k].end ==> match sources[idx] {
+                    BlockSource::InFlight { requests } => requests < gets[k].race,
+                    _ => true,
+                }
+        }
+    }
+
+    #[cfg_attr(verus_only, verifier::loop_isolation(false))]
+    #[cfg_attr(verus_only, verus_spec(plan =>
+        ensures
+            plan is Some ==> {
+                let validated = plan->0;
+                &&& validated.spec_gets() == gets@
+                &&& Self::gets_in_file(validated.spec_gets(), file_blocks)
+                &&& Self::gets_ordered_disjoint(validated.spec_gets())
+                &&& Self::remote_blocks_covered(validated.spec_gets(), first, sources@)
+                &&& Self::in_flight_blocks_raced(validated.spec_gets(), first, sources@)
+            },
+    ))]
+    fn validate(
+        gets: Vec<VerifiedGet>,
+        first: u32,
+        sources: &[BlockSource],
+        file_blocks: u32,
+    ) -> Option<Self> {
+        if sources.len() > u32::MAX as usize {
+            return None;
+        }
+        let source_count = sources.len() as u32;
+        first.checked_add(source_count)?;
+
+        let mut i: usize = 0;
+        let mut prev_end: u32 = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                i <= gets@.len(),
+                i == 0 ==> prev_end == 0,
+                i > 0 ==> prev_end == gets@[i - 1].end,
+                forall|a: int| #![trigger gets@[a]]
+                    0 <= a < i ==> gets@[a].start < gets@[a].end && gets@[a].end <= file_blocks,
+                forall|a: int, b: int| #![trigger gets@[a], gets@[b]]
+                    0 <= a < b < i ==> gets@[a].end <= gets@[b].start,
+            decreases gets@.len() - i,
+        ))]
+        while i < gets.len() {
+            let get = gets[i];
+            if get.start >= get.end || get.end > file_blocks {
+                return None;
+            }
+            if i > 0 && prev_end > get.start {
+                return None;
+            }
+            prev_end = get.end;
+            i += 1;
+        }
+
+        let mut idx: usize = 0;
+        let mut get_idx: usize = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                idx <= sources@.len(),
+                get_idx <= gets@.len(),
+                forall|k: int| #![trigger gets@[k]]
+                    0 <= k < get_idx ==> gets@[k].end <= first + idx,
+                forall|s: int| #![trigger sources@[s]]
+                    0 <= s < idx && sources@[s] == BlockSource::Remote ==> exists|k: int|
+                        #![trigger gets@[k]]
+                        0 <= k < gets@.len() && gets@[k].start <= first + s < gets@[k].end,
+                forall|s: int, k: int| #![trigger sources@[s], gets@[k]]
+                    0 <= s < idx && 0 <= k < gets@.len()
+                        && gets@[k].start <= first + s < gets@[k].end ==> match sources@[s] {
+                        BlockSource::InFlight { requests } => requests < gets@[k].race,
+                        _ => true,
+                    },
+            decreases sources@.len() - idx,
+        ))]
+        while idx < sources.len() {
+            let block = first + idx as u32;
+            #[cfg_attr(verus_only, verus_spec(
+                invariant
+                    get_idx <= gets@.len(),
+                    forall|k: int| #![trigger gets@[k]]
+                        0 <= k < get_idx ==> gets@[k].end <= block,
+                decreases gets@.len() - get_idx,
+            ))]
+            while get_idx < gets.len() && gets[get_idx].end <= block {
+                get_idx += 1;
+            }
+            let covered = get_idx < gets.len() && gets[get_idx].start <= block;
+            match sources[idx] {
+                BlockSource::Remote => {
+                    if !covered {
+                        return None;
+                    }
+                }
+                BlockSource::InFlight { requests } => {
+                    if covered && requests >= gets[get_idx].race {
+                        return None;
+                    }
+                }
+                BlockSource::Memory | BlockSource::Disk => {}
+            }
+            idx += 1;
+        }
+
+        Some(Self { gets })
+    }
+}
+
+impl ValidatedReadPlan {
+    pub(in crate::cache) fn block_ranges(&self) -> impl Iterator<Item = Range<u32>> + '_ {
+        self.gets.iter().map(|get| get.start..get.end)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

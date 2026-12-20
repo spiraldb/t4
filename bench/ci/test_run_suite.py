@@ -532,6 +532,112 @@ class TestCmdCompare(unittest.TestCase):
         for comp in summary["comparisons"]:
             self.assertEqual(comp["status"], "neutral")
 
+    def test_informational_tail_and_drop_metrics_do_not_fail_gate(self) -> None:
+        base = [
+            {
+                "id": "nvme/cold_reads/t4/throughput",
+                "suite": "nvme",
+                "name": "cold_reads::t4 (throughput)",
+                "metric": "gb_per_s",
+                "value": 18.0,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            },
+            {
+                "id": "nvme/cold_reads/t4/p99_us",
+                "suite": "nvme",
+                "name": "cold_reads::t4 (p99)",
+                "metric": "p99_us",
+                "value": 9940.0,
+                "unit": "us",
+                "higher_is_better": False,
+            },
+            {
+                "id": "workloads/warm_try_read_memory_contended_4k/p99_ns",
+                "suite": "workloads",
+                "name": "tier_workload::warm_try_read_memory_contended_4k (p99)",
+                # Omit "metric" to verify ID-suffix fallback for older JSON payloads.
+                "value": 4610.0,
+                "unit": "ns",
+                "higher_is_better": False,
+            },
+            {
+                "id": "nvme/disk_restart/64m-files/drop_ms",
+                "suite": "nvme",
+                "name": "disk_restart::64m-files (drop)",
+                "metric": "drop_ms",
+                "value": 3.6,
+                "unit": "ms",
+                "higher_is_better": False,
+            },
+        ]
+        head = [
+            dict(base[0], value=18.2),
+            dict(base[1], value=12050.0),  # +21.2% tail jump -> informational only
+            dict(base[2], value=6950.0),  # +50.8% tail jump -> informational only
+            dict(base[3], value=1.5),  # -58.3% drop swing -> informational only
+        ]
+        rc, summary, md = self._run_compare(base, head, fail_on_regression=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(summary["regressions"], 0)
+        self.assertEqual(summary["improvements"], 0)
+        self.assertEqual(summary["compared"], 4)
+        self.assertEqual(summary["gated_compared"], 1)
+        self.assertEqual(summary["informational"], 3)
+        by_id = {c["id"]: c for c in summary["comparisons"]}
+        self.assertTrue(by_id["nvme/cold_reads/t4/throughput"]["gated"])
+        self.assertEqual(by_id["nvme/cold_reads/t4/throughput"]["status"], "neutral")
+        for info_id in (
+            "nvme/cold_reads/t4/p99_us",
+            "workloads/warm_try_read_memory_contended_4k/p99_ns",
+            "nvme/disk_restart/64m-files/drop_ms",
+        ):
+            self.assertFalse(by_id[info_id]["gated"])
+            self.assertEqual(by_id[info_id]["status"], "info")
+        self.assertIn("1 gated, 3 informational", md)
+        self.assertIn("ℹ️", md)
+        self.assertNotIn("🔴", md)
+
+        # Informational-only comparison does not claim gated pass.
+        rc_info_only, summary_info_only, md_info_only = self._run_compare(
+            [base[1]], [head[1]], fail_on_regression=True
+        )
+        self.assertEqual(rc_info_only, 0)
+        self.assertEqual(summary_info_only["gated_compared"], 0)
+        self.assertEqual(summary_info_only["informational"], 1)
+        self.assertIn("No gated benchmarks compared", md_info_only)
+
+        # Missing informational metric still fails --fail-on-regression (catches broken parsers).
+        rc_missing, summary_missing, _ = self._run_compare(
+            base[:2], [head[0]], fail_on_regression=True
+        )
+        self.assertEqual(rc_missing, 1)
+        self.assertEqual(summary_missing["missing"], 1)
+        missing_by_id = {c["id"]: c for c in summary_missing["comparisons"]}
+        self.assertFalse(missing_by_id["nvme/cold_reads/t4/p99_us"]["gated"])
+        self.assertEqual(missing_by_id["nvme/cold_reads/t4/p99_us"]["status"], "missing")
+
+        # Explicit non-informational "metric" must not be overridden by a colliding ID suffix.
+        colliding_base = [
+            {
+                "id": "micro/custom/p99_ns",
+                "suite": "micro",
+                "name": "custom::p99_ns",
+                "metric": "median_ns",
+                "value": 200.0,
+                "unit": "ns",
+                "higher_is_better": False,
+            }
+        ]
+        colliding_head = [dict(colliding_base[0], value=400.0)]
+        rc_colliding, summary_colliding, _ = self._run_compare(
+            colliding_base, colliding_head, fail_on_regression=True
+        )
+        self.assertEqual(rc_colliding, 1)
+        self.assertEqual(summary_colliding["regressions"], 1)
+        self.assertTrue(summary_colliding["comparisons"][0]["gated"])
+        self.assertEqual(summary_colliding["comparisons"][0]["status"], "regression")
+
 
 class TestColdReadsMultiDirProbing(unittest.TestCase):
     FAKE_DISK_RESTART_LEGACY = f"""\
@@ -725,14 +831,17 @@ out.write_text(
 
 class TestWrapCommand(unittest.TestCase):
     def tearDown(self) -> None:
-        run_suite.can_prlimit_memlock.cache_clear()
+        run_suite.prlimit_flags.cache_clear()
 
     def test_skips_prlimit_when_container_lacks_cap_sys_resource(self) -> None:
-        run_suite.can_prlimit_memlock.cache_clear()
+        run_suite.prlimit_flags.cache_clear()
         with (
             mock.patch.object(run_suite.platform, "system", return_value="Linux"),
             mock.patch.object(run_suite.os, "geteuid", return_value=0),
             mock.patch.object(run_suite.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"),
+            mock.patch.object(
+                run_suite.resource, "getrlimit", return_value=(1024, 1024)
+            ),
             mock.patch.object(
                 run_suite.subprocess,
                 "run",
@@ -744,12 +853,41 @@ class TestWrapCommand(unittest.TestCase):
                 ["taskset", "-c", "0-7", "/bin/bench"],
             )
 
-    def test_adds_prlimit_when_probe_succeeds(self) -> None:
-        run_suite.can_prlimit_memlock.cache_clear()
+    def test_adds_memlock_and_nofile_when_probes_succeed(self) -> None:
+        run_suite.prlimit_flags.cache_clear()
         with (
             mock.patch.object(run_suite.platform, "system", return_value="Linux"),
             mock.patch.object(run_suite.os, "geteuid", return_value=0),
             mock.patch.object(run_suite.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"),
+            mock.patch.object(
+                run_suite.resource, "getrlimit", return_value=(1024, 1048576)
+            ),
+            mock.patch.object(
+                run_suite.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["prlimit"], 0),
+            ),
+        ):
+            self.assertEqual(
+                run_suite.wrap_command(["/bin/bench"], None),
+                [
+                    "prlimit",
+                    "--memlock=unlimited:unlimited",
+                    "--nofile=65536:1048576",
+                    "/bin/bench",
+                ],
+            )
+
+    def test_nofile_preserves_higher_limit_and_falls_back_to_hard_limit(self) -> None:
+        # Already >= 65536: never lower the existing soft limit.
+        run_suite.prlimit_flags.cache_clear()
+        with (
+            mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+            mock.patch.object(run_suite.os, "geteuid", return_value=0),
+            mock.patch.object(run_suite.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"),
+            mock.patch.object(
+                run_suite.resource, "getrlimit", return_value=(131072, 1048576)
+            ),
             mock.patch.object(
                 run_suite.subprocess,
                 "run",
@@ -759,6 +897,28 @@ class TestWrapCommand(unittest.TestCase):
             self.assertEqual(
                 run_suite.wrap_command(["/bin/bench"], None),
                 ["prlimit", "--memlock=unlimited:unlimited", "/bin/bench"],
+            )
+
+        # Unprivileged container (root without CAP_SYS_RESOURCE): --memlock and raising hard
+        # fail, but raising soft up to existing hard succeeds.
+        run_suite.prlimit_flags.cache_clear()
+
+        def selective_probe(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            rc = 0 if cmd[1] == "--nofile=4096:4096" else 1
+            return subprocess.CompletedProcess(cmd, rc)
+
+        with (
+            mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+            mock.patch.object(run_suite.os, "geteuid", return_value=0),
+            mock.patch.object(run_suite.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"),
+            mock.patch.object(
+                run_suite.resource, "getrlimit", return_value=(1024, 4096)
+            ),
+            mock.patch.object(run_suite.subprocess, "run", side_effect=selective_probe),
+        ):
+            self.assertEqual(
+                run_suite.wrap_command(["/bin/bench"], None),
+                ["prlimit", "--nofile=4096:4096", "/bin/bench"],
             )
 
 
@@ -846,6 +1006,448 @@ class TestSetupMetalSyntax(unittest.TestCase):
                 check=False,
             ).returncode
             self.assertEqual(symlink_rc, 1)
+
+
+class TestMicroCpuSlicing(unittest.TestCase):
+    def test_slice_cpu_list_handles_lists_ranges_strides_and_fallbacks(self) -> None:
+        self.assertEqual(
+            run_suite.slice_cpu_list(",".join(str(i) for i in range(2, 96)), 16),
+            ",".join(str(i) for i in range(2, 18)),
+        )
+        self.assertEqual(run_suite.slice_cpu_list("2-95", 8), "2,3,4,5,6,7,8,9")
+        self.assertEqual(run_suite.slice_cpu_list("0-3,8-15", 6), "0,1,2,3,8,9")
+        self.assertEqual(run_suite.slice_cpu_list("0-15:2", 4), "0,2,4,6")
+        self.assertEqual(run_suite.slice_cpu_list("2,2,3,4,5", 3), "2,3,4")
+        # Huge ranges must stop expanding once max_cpus + 1 unique CPUs are found,
+        # while still validating subsequent tokens.
+        self.assertEqual(run_suite.slice_cpu_list("0-1000000000", 4), "0,1,2,3")
+        self.assertEqual(run_suite.slice_cpu_list("0-1000000000,bad", 4), "0-1000000000,bad")
+        # Leaves specs already within budget or malformed specs untouched.
+        self.assertEqual(run_suite.slice_cpu_list("2,3,4", 16), "2,3,4")
+        self.assertEqual(run_suite.slice_cpu_list("10-2", 4), "10-2")
+        self.assertEqual(run_suite.slice_cpu_list("bad-spec", 4), "bad-spec")
+        self.assertEqual(run_suite.slice_cpu_list("0-8:0", 4), "0-8:0")
+
+    def test_cmd_run_micro_caps_bench_cpus_per_benchmark(self) -> None:
+        fake_divan = f"""\
+#!{sys.executable}
+print("cache_paths  fastest │ slowest │ median │ mean │ samples │ iters")
+print("╰─ hit       100 ns  │ 120 ns  │ 105 ns │ 106 ns │ 10 │ 10")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins = tmp_path / "bins"
+            bins.mkdir()
+            nvme0 = tmp_path / "nvme0"
+            nvme0.mkdir()
+            out_dir = tmp_path / "out"
+            write_executable(bins / "bench-cache_paths", fake_divan)
+            write_executable(bins / "bench-shared_reads", fake_divan)
+
+            seen_cpus: dict[str, str | None] = {}
+            real_run_cmd = run_suite.run_cmd
+
+            def spy_run_cmd(cmd: list[str], *, bench_cpus: str | None = None, **kw: Any) -> Any:
+                seen_cpus[Path(cmd[0]).name] = bench_cpus
+                return real_run_cmd(cmd, bench_cpus=None, **kw)
+
+            args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_dir),
+                    "--suite",
+                    "micro",
+                    "--smoke",
+                    "--bench-cpus",
+                    "2-95",
+                ]
+            )
+            with mock.patch.object(run_suite, "run_cmd", side_effect=spy_run_cmd):
+                self.assertEqual(run_suite.cmd_run(args), 0)
+
+            self.assertEqual(
+                seen_cpus["bench-cache_paths"],
+                ",".join(str(i) for i in range(2, 18)),
+            )
+            self.assertEqual(
+                seen_cpus["bench-shared_reads"],
+                ",".join(str(i) for i in range(2, 10)),
+            )
+
+
+class TestKeepTempDirs(unittest.TestCase):
+    FAKE_TIER_WORKLOAD_KEEP = f"""\
+#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: tier_workload --dir <DIR> --keep-files --out-json <JSON>")
+    sys.exit(0)
+dirs = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--dir"]
+out_json = Path(args[args.index("--out-json") + 1])
+cache = dirs[0] / "t4-tail.cache"
+cache.write_bytes(b"x" * 4096)
+if "--keep-files" not in args:
+    cache.unlink()
+out_json.write_text(json.dumps([{{
+    "case": "cold_tail_default_4k",
+    "ops": 8,
+    "asked_bytes": 32768,
+    "fetched_bytes": 8388608,
+    "source_gets": 8,
+    "elapsed_ms": 1.0,
+    "gb_per_s": 0.03,
+    "ops_per_s": 8000.0,
+    "p50_ns": 100000,
+    "p99_ns": 200000,
+    "max_ns": 300000,
+}}]), encoding="utf-8")
+"""
+
+    FAKE_COLD_WRITES_CACHE = f"""\
+#!{sys.executable}
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--cache" in args and args[args.index("--cache") + 1] == "__t4_probe_invalid__":
+    sys.stderr.write("error: invalid value '__t4_probe_invalid__' for '--cache <CACHE>'\\n")
+    sys.exit(2)
+dirs = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--dir"]
+for d in dirs:
+    (d / "t4.cache").write_bytes(b"c" * 8192)
+out = Path(args[args.index("--out") + 1])
+label = args[args.index("--label") + 1]
+blocks = args[args.index("--blocks") + 1]
+out.write_text(
+    "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,misses,wrong,source_gets\\n"
+    f"T4,{{label}},1,{{blocks}},4,0.500,4.200,100.0,250.0,400.0,0,0,0\\n",
+    encoding="utf-8",
+)
+"""
+
+    FAKE_DISK_RESTART_KEEP = f"""\
+#!{sys.executable}
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: disk_restart --dir <DIR> --keep-files --out <OUT>")
+    sys.exit(0)
+dirs = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--dir"]
+cache = dirs[0] / "t4-restart.cache"
+cache.write_bytes(b"r" * 4096)
+if "--keep-files" not in args:
+    cache.unlink()
+out = Path(args[args.index("--out") + 1])
+label = args[args.index("--label") + 1]
+out.write_text(
+    "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\\n"
+    f"{{label}},1,8,4,1,1024,1.500,3.250,0\\n",
+    encoding="utf-8",
+)
+"""
+
+    def test_keep_temp_dirs_retains_non_empty_cache_files_across_suites(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins = tmp_path / "bins"
+            bins.mkdir()
+            nvme0 = tmp_path / "nvme0"
+            nvme0.mkdir()
+            out_dir = tmp_path / "out"
+            write_executable(bins / "tier_workload", self.FAKE_TIER_WORKLOAD_KEEP)
+            write_executable(bins / "cold_reads", self.FAKE_COLD_WRITES_CACHE)
+            write_executable(bins / "disk_restart", self.FAKE_DISK_RESTART_KEEP)
+            args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_dir),
+                    "--suite",
+                    "all",
+                    "--allow-missing",
+                    "--smoke",
+                    "--keep-temp-dirs",
+                ]
+            )
+            ample_usage = mock.Mock(total=200 << 30, used=10 << 30, free=190 << 30)
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample_usage):
+                self.assertEqual(run_suite.cmd_run(args), 0)
+            retained_files = {p.name: p.stat().st_size for p in nvme0.rglob("*.cache")}
+            self.assertEqual(
+                retained_files,
+                {"t4-tail.cache": 4096, "t4.cache": 8192, "t4-restart.cache": 4096},
+            )
+
+    def test_keep_temp_dirs_rolls_back_all_retained_dirs_on_later_parse_or_mkdtemp_failure(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins = tmp_path / "bins"
+            bins.mkdir()
+            nvme0 = tmp_path / "nvme0"
+            nvme1 = tmp_path / "nvme1"
+            nvme0.mkdir()
+            nvme1.mkdir()
+            out_dir = tmp_path / "out"
+            ample_usage = mock.Mock(total=200 << 30, used=10 << 30, free=190 << 30)
+
+            # 1. Low disk space aborts a retention-enabled run and cleans up immediately.
+            write_executable(bins / "cold_reads", self.FAKE_COLD_WRITES_CACHE)
+            write_executable(bins / "disk_restart", self.FAKE_DISK_RESTART_KEEP)
+            args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    f"{nvme0}:{nvme1}",
+                    "--out-dir",
+                    str(out_dir),
+                    "--suite",
+                    "nvme",
+                    "--smoke",
+                    "--keep-temp-dirs",
+                ]
+            )
+            low_usage = mock.Mock(total=100 << 30, used=80 << 30, free=20 << 30)
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=low_usage):
+                with self.assertRaisesRegex(RuntimeError, "100 GiB"):
+                    run_suite.cmd_run(args)
+            self.assertEqual(list(nvme0.iterdir()), [])
+            self.assertEqual(list(nvme1.iterdir()), [])
+
+            # 2. Failure in a later phase (disk_restart) cleans up earlier retained cold_reads dirs.
+            write_executable(
+                bins / "disk_restart",
+                f"#!{sys.executable}\nimport sys\nif '--help' in sys.argv: sys.exit(0)\nsys.exit(7)\n",
+            )
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample_usage):
+                with self.assertRaisesRegex(RuntimeError, "exit 7"):
+                    run_suite.cmd_run(args)
+            self.assertEqual(list(nvme0.iterdir()), [])
+            self.assertEqual(list(nvme1.iterdir()), [])
+
+            # 3. Parse failure after cold_reads exits 0 cleans up its directory.
+            write_executable(
+                bins / "cold_reads",
+                f"""\
+#!{sys.executable}
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+if "--cache" in args and args[args.index("--cache") + 1] == "__t4_probe_invalid__":
+    sys.exit(2)
+Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8")
+""",
+            )
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample_usage):
+                with self.assertRaises(RuntimeError):
+                    run_suite.cmd_run(args)
+            self.assertEqual(list(nvme0.iterdir()), [])
+            self.assertEqual(list(nvme1.iterdir()), [])
+
+            # 4. Partial mkdtemp failure cleans up the first created directory.
+            real_mkdtemp = tempfile.mkdtemp
+            calls = 0
+
+            def flaky_mkdtemp(*a: Any, **kw: Any) -> str:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("simulated ENOSPC on second dir")
+                return real_mkdtemp(*a, **kw)
+
+            with mock.patch.object(run_suite.tempfile, "mkdtemp", side_effect=flaky_mkdtemp):
+                with self.assertRaisesRegex(OSError, "ENOSPC"):
+                    run_suite.make_temp_dirs([str(nvme0), str(nvme1)], "t4-bench-test-")
+            self.assertEqual(list(nvme0.iterdir()), [])
+            self.assertEqual(list(nvme1.iterdir()), [])
+
+            # 5. Failure during final report write rolls back all retained directories.
+            write_executable(bins / "cold_reads", self.FAKE_COLD_WRITES_CACHE)
+            write_executable(bins / "disk_restart", self.FAKE_DISK_RESTART_KEEP)
+            with (
+                mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample_usage),
+                mock.patch.object(
+                    run_suite,
+                    "render_summary_markdown",
+                    side_effect=OSError("simulated summary failure"),
+                ),
+            ):
+                with self.assertRaisesRegex(OSError, "simulated summary failure"):
+                    run_suite.cmd_run(args)
+            self.assertEqual(list(nvme0.iterdir()), [])
+            self.assertEqual(list(nvme1.iterdir()), [])
+
+    def test_paired_retention_requires_binary_parity_and_combined_headroom(self) -> None:
+        fake_no_keep = f"#!{sys.executable}\nprint('Usage: bin --dir <DIR>')\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            base_bins = tmp_path / "base_bins"
+            head_bins = tmp_path / "head_bins"
+            nvme0 = tmp_path / "nvme0"
+            base_bins.mkdir()
+            head_bins.mkdir()
+            nvme0.mkdir()
+            write_executable(base_bins / "tier_workload", self.FAKE_TIER_WORKLOAD_KEEP)
+            write_executable(base_bins / "disk_restart", self.FAKE_DISK_RESTART_KEEP)
+            write_executable(head_bins / "tier_workload", self.FAKE_TIER_WORKLOAD_KEEP)
+            write_executable(head_bins / "disk_restart", self.FAKE_DISK_RESTART_KEEP)
+
+            ample = mock.Mock(total=500 << 30, used=10 << 30, free=300 << 30)
+            mid = mock.Mock(total=300 << 30, used=120 << 30, free=180 << 30)
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample):
+                self.assertTrue(
+                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "all")
+                )
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=mid):
+                self.assertFalse(
+                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "all")
+                )
+
+            # Mixed revisions (old base lacking --keep-files vs new head) disable paired retention.
+            write_executable(base_bins / "tier_workload", fake_no_keep)
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample):
+                self.assertFalse(
+                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "all")
+                )
+                self.assertFalse(
+                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "workloads")
+                )
+                self.assertTrue(
+                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "nvme")
+                )
+
+            # Symmetric legacy revisions (neither supports --keep-files) still allow paired retention.
+            write_executable(head_bins / "tier_workload", fake_no_keep)
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample):
+                self.assertTrue(
+                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "all")
+                )
+
+    def test_cmd_compare_rejects_unequal_temp_dir_retention_and_mid_run_drop_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins = tmp_path / "bins"
+            nvme0 = tmp_path / "nvme0"
+            out_dir = tmp_path / "out"
+            bins.mkdir()
+            nvme0.mkdir()
+            write_executable(bins / "cold_reads", self.FAKE_COLD_WRITES_CACHE)
+            write_executable(bins / "disk_restart", self.FAKE_DISK_RESTART_KEEP)
+
+            ample = mock.Mock(total=200 << 30, used=10 << 30, free=190 << 30)
+            low = mock.Mock(total=200 << 30, used=150 << 30, free=50 << 30)
+            # First two disk_usage checks (cold_reads before/after) pass; third (disk_restart) drops.
+            # The run must abort rather than continue with partial retention, and clean up all dirs.
+            usage_seq = [ample, ample, low]
+            args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_dir),
+                    "--suite",
+                    "nvme",
+                    "--smoke",
+                    "--keep-temp-dirs",
+                ]
+            )
+            with mock.patch.object(run_suite.shutil, "disk_usage", side_effect=usage_seq):
+                with self.assertRaisesRegex(RuntimeError, "100 GiB"):
+                    run_suite.cmd_run(args)
+            self.assertEqual(list(nvme0.iterdir()), [])
+
+            # Without --keep-temp-dirs, results record temp_dirs_retained=False.
+            no_keep_args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_dir),
+                    "--suite",
+                    "nvme",
+                    "--smoke",
+                ]
+            )
+            self.assertEqual(run_suite.cmd_run(no_keep_args), 0)
+            results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertFalse(results["system"]["temp_dirs_retained"])
+
+            base_json = tmp_path / "base.json"
+            head_json = tmp_path / "head.json"
+            base_payload = {
+                "system": {
+                    "arch": "aarch64",
+                    "cpu_count": 96,
+                    "cpu_model": "Neoverse-V2",
+                    "nvme_backed": True,
+                    "commit": "1111111111",
+                    "temp_dirs_retained": True,
+                },
+                "results": [
+                    {
+                        "id": "cold_reads::t4::gb_per_s",
+                        "suite": "nvme",
+                        "name": "cold_reads::t4 (throughput)",
+                        "metric": "gb_per_s",
+                        "value": 18.0,
+                        "unit": "GB/s",
+                        "higher_is_better": True,
+                    }
+                ],
+            }
+            head_payload = json.loads(json.dumps(base_payload))
+            head_payload["system"]["commit"] = "2222222222"
+            head_payload["system"]["temp_dirs_retained"] = False
+            base_json.write_text(json.dumps(base_payload), encoding="utf-8")
+            head_json.write_text(json.dumps(head_payload), encoding="utf-8")
+
+            cmp_args = run_suite.build_parser().parse_args(
+                [
+                    "compare",
+                    "--base",
+                    str(base_json),
+                    "--head",
+                    str(head_json),
+                    "--out-md",
+                    str(tmp_path / "cmp.md"),
+                    "--out-json",
+                    str(tmp_path / "cmp.json"),
+                ]
+            )
+            with self.assertRaisesRegex(ValueError, "unequal temp-dir retention"):
+                run_suite.cmd_compare(cmp_args)
+
+            # Matching retention (or legacy baseline without the key) succeeds.
+            head_payload["system"]["temp_dirs_retained"] = True
+            head_json.write_text(json.dumps(head_payload), encoding="utf-8")
+            self.assertEqual(run_suite.cmd_compare(cmp_args), 0)
+
+            del base_payload["system"]["temp_dirs_retained"]
+            base_json.write_text(json.dumps(base_payload), encoding="utf-8")
+            self.assertEqual(run_suite.cmd_compare(cmp_args), 0)
 
 
 if __name__ == "__main__":
