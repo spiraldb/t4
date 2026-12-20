@@ -100,20 +100,37 @@ impl FileVersionId {
         spec fn below_limit(self) -> bool {
             self.0 < Self::LIMIT
         }
+
+        pub closed spec fn spec_get(self) -> u64 {
+            self.0
+        }
     }
 
     const LIMIT: u64 = 0x100_0000_0000;
 
-    #[cfg_attr(verus_only, verus_spec(
+    #[cfg_attr(verus_only, verus_spec(version =>
         requires
             id < Self::LIMIT,
+        ensures
+            version.get() == id,
     ))]
     fn new(id: u64) -> Self {
         assert!(id < Self::LIMIT, "file version ids ran out: 2^40 of them");
         Self(id)
     }
 
+    // `0x100_0000_0000` equals `Self::LIMIT`, which is private to `crate::cache`.
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_get))]
+    #[cfg_attr(verus_only, verus_spec(id =>
+        ensures
+            id == self.spec_get(),
+            id < 0x100_0000_0000u64,
+    ))]
     pub fn get(self) -> u64 {
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(self);
+        }
         self.0
     }
 }
@@ -140,6 +157,16 @@ impl View for BlockKey {
 impl BlockKey {
     #[cfg(verus_only)]
     verus_impl! {
+        pub(in crate::cache) closed spec fn spec_packed(self) -> u64 {
+            self.0
+        }
+
+        pub(in crate::cache) proof fn lemma_packed_injective(a: BlockKey, b: BlockKey)
+            ensures
+                (a.spec_packed() == b.spec_packed()) <==> (a == b),
+        {
+        }
+
         /// A scan of the index between two keys of a version finds that
         /// version's blocks between them, and nothing else.
         proof fn lemma_scan_between(start: BlockKey, end: BlockKey, key: BlockKey)
@@ -174,7 +201,12 @@ impl BlockKey {
         Self(packed)
     }
 
-    fn packed(self) -> u64 {
+    #[cfg_attr(verus_only, verifier::when_used_as_spec(spec_packed))]
+    #[cfg_attr(verus_only, verus_spec(packed =>
+        ensures
+            packed == self.spec_packed(),
+    ))]
+    pub(in crate::cache) fn packed(self) -> u64 {
         self.0
     }
 
