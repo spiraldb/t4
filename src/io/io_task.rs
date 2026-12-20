@@ -10,6 +10,32 @@ use crate::io::sync::{Arc, Mutex};
 
 pub(crate) type ReadCompletion = Arc<TaskCompletion<(AlignedBuf, usize)>>;
 pub(crate) type WriteCompletion = Arc<TaskCompletion<()>>;
+pub(crate) type PendingReadCompletion = PendingCompletion<(AlignedBuf, usize)>;
+pub(crate) type PendingWriteCompletion = PendingCompletion<()>;
+
+/// Ensures every request accepted onto the worker channel completes even if the worker unwinds or
+/// drops its receiver concurrently with `Sender::send`.
+pub(crate) struct PendingCompletion<T>(Option<Arc<TaskCompletion<T>>>);
+
+impl<T> PendingCompletion<T> {
+    fn new(completion: Arc<TaskCompletion<T>>) -> Self {
+        Self(Some(completion))
+    }
+
+    pub(crate) fn complete(mut self, result: Result<T>) {
+        if let Some(completion) = self.0.take() {
+            completion.complete(result);
+        }
+    }
+}
+
+impl<T> Drop for PendingCompletion<T> {
+    fn drop(&mut self) {
+        if let Some(completion) = self.0.take() {
+            completion.complete(Err(worker_disconnected_error()));
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilePosition {
@@ -78,7 +104,12 @@ impl<T> TaskCompletion<T> {
             }
         };
         if let Some(waker) = waker {
-            waker.wake();
+            // A panicking foreign `Waker` (or panic-payload destructor) must not unwind the
+            // dedicated I/O worker while other kernel operations are still in flight.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
+            }))
+            .map_err(std::mem::forget);
         }
     }
 
@@ -137,11 +168,11 @@ pub(crate) enum WorkerRequest {
     Read {
         buf: AlignedBuf,
         at: FilePosition,
-        completion: ReadCompletion,
+        completion: PendingReadCompletion,
     },
     Write {
         writes: Vec<PageWrite>,
-        completion: WriteCompletion,
+        completion: PendingWriteCompletion,
     },
 }
 
@@ -165,7 +196,7 @@ impl FileReadTask {
         let request = WorkerRequest::Read {
             buf,
             at,
-            completion: Arc::clone(&completion),
+            completion: PendingCompletion::new(Arc::clone(&completion)),
         };
         tx.send(request).map_err(|_| worker_disconnected_error())?;
         Ok(Self {
@@ -207,7 +238,7 @@ impl FileWriteTask {
         let completion = Arc::new(TaskCompletion::new());
         let request = WorkerRequest::Write {
             writes,
-            completion: Arc::clone(&completion),
+            completion: PendingCompletion::new(Arc::clone(&completion)),
         };
         tx.send(request).map_err(|_| worker_disconnected_error())?;
         Ok(Self {
@@ -231,5 +262,47 @@ impl Future for FileWriteTask {
             }
             FileWriteTaskState::Done => panic!("FileWriteTask polled after completion"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Wake;
+
+    use super::*;
+
+    struct PanickingWaker {
+        called: AtomicBool,
+    }
+
+    impl Wake for PanickingWaker {
+        fn wake(self: StdArc<Self>) {
+            self.called.store(true, Ordering::Release);
+            panic!("foreign waker panicked");
+        }
+    }
+
+    #[test]
+    fn panicking_waker_does_not_unwind_or_poison_completion() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let completion = TaskCompletion::<usize>::new();
+            let flag = StdArc::new(PanickingWaker {
+                called: AtomicBool::new(false),
+            });
+            let waker = Waker::from(StdArc::clone(&flag));
+
+            assert!(matches!(
+                completion.poll_result(&mut Context::from_waker(&waker)),
+                Poll::Pending
+            ));
+
+            completion.complete(Ok(42));
+            assert!(flag.called.load(Ordering::Acquire));
+
+            let poll = completion.poll_result(&mut Context::from_waker(Waker::noop()));
+            assert!(matches!(poll, Poll::Ready(Ok(42))));
+        });
     }
 }
