@@ -1,11 +1,10 @@
 use crate::io::aligned_buf::AlignedBuf;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::common::{BackendLoop, IoDriver};
-use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerSender};
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
-use crate::io::io_task::{WorkerReceiver, worker_channel, worker_disconnected_error};
+use crate::io::io_task::worker_disconnected_error;
+use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerRequest};
 use crate::io::sync::Arc;
-#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::sync::mpsc;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::sync::thread;
@@ -22,7 +21,7 @@ use crate::io::new_backend;
 #[derive(Clone)]
 pub struct IoWorker {
     // Before `_thread`, so it drops first: the worker sees its channel close before the join.
-    tx: WorkerSender,
+    tx: mpsc::Sender<WorkerRequest>,
     queue_depth: NonZeroU32,
     _thread: Arc<WorkerThread>,
 }
@@ -92,9 +91,9 @@ impl IoWorker {
         queue_depth: NonZeroU32,
         #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
         unlock_on_drop: Vec<OpenFile>,
-        backend: impl FnOnce(WorkerReceiver) -> Result<BackendLoop<D>> + Send + 'static,
+        backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<BackendLoop<D>> + Send + 'static,
     ) -> Result<Self> {
-        let (tx, rx) = worker_channel();
+        let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
 
         let thread = thread::Builder::new()
