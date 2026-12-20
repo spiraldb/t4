@@ -765,7 +765,7 @@ class TestSetupMetalSyntax(unittest.TestCase):
                     "os.scandir = _faulty_scandir\n",
                     encoding="utf-8",
                 )
-                env = dict(**os.environ, PYTHONPATH=str(site_dir))
+                env = {**os.environ, "PYTHONPATH": str(site_dir)}
                 fault_rc = subprocess.run(
                     ["bash", "-c", f"set -Eeuo pipefail\n{helper_fn}\nis_empty_filesystem_root \"$1\"", "_", str(root)],
                     env=env,
