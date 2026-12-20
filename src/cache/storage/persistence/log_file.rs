@@ -453,7 +453,7 @@ impl LogChanges<'_> {
             .is_some_and(|append| !append.failed && append.known_versions.contains(&version.get()))
     }
 
-    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    #[cfg(any(all(unix, test, not(feature = "shuttle")), feature = "__fuzz"))]
     pub(in crate::cache) fn path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
         if let Some(append) = self.append.as_mut()
             && !append.failed
@@ -507,6 +507,15 @@ impl LogChanges<'_> {
         if let Some(append) = self.append.as_mut()
             && !append.failed
             && append.known_versions.contains(&version.get())
+        {
+            append.pending.push(LogEntry::Free(chunk.index()));
+        }
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(in crate::cache::storage) fn free_raw(&mut self, chunk: ChunkId) {
+        if let Some(append) = self.append.as_mut()
+            && !append.failed
         {
             append.pending.push(LogEntry::Free(chunk.index()));
         }
