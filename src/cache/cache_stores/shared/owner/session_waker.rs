@@ -1,17 +1,48 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Wake;
 use std::thread::{self, ThreadId};
+use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec};
 
 use crate::cache::cache_stores::shared::protocol::FrameSocket;
 use crate::cache::cache_stores::shared::spin_wait::SpinWait;
+use crate::io::sync::atomic::{AtomicBool, Ordering};
+
+struct BellLatch {
+    rung: AtomicBool,
+}
+
+impl BellLatch {
+    fn new() -> Self {
+        Self {
+            rung: AtomicBool::new(false),
+        }
+    }
+
+    /// Marks the bell as rung and returns `true` if the caller should write a wake byte.
+    ///
+    /// `SeqCst` pairs with [`Self::rearm`] so a producer queueing work before `try_ring`
+    /// and the consumer checking queued work after `rearm` cannot both miss each other on
+    /// weak memory architectures (e.g. ARM64 Store-Load reordering).
+    fn try_ring(&self) -> bool {
+        !self.rung.swap(true, Ordering::SeqCst)
+    }
+
+    /// Rearms the bell after draining it so subsequent wakes write a fresh wake byte.
+    ///
+    /// Uses `swap(..., SeqCst)` rather than `store(..., Release)` so this write cannot be
+    /// reordered after the consumer's subsequent check of queued work and synchronizes with
+    /// a racing `try_ring` that observed the bell already rung.
+    fn rearm(&self) {
+        self.rung.swap(false, Ordering::SeqCst);
+    }
+}
 
 pub(super) struct SessionWaker {
     session: ThreadId,
-    rung: AtomicBool,
+    latch: BellLatch,
     ring: UnixStream,
     bell: UnixStream,
 }
@@ -23,20 +54,31 @@ impl SessionWaker {
         bell.set_nonblocking(true)?;
         Ok(Self {
             session: thread::current().id(),
-            rung: AtomicBool::new(false),
+            latch: BellLatch::new(),
             ring,
             bell,
         })
     }
 
-    pub(super) fn wait_for(&self, socket: &FrameSocket) -> io::Result<bool> {
+    pub(super) fn wait_for(
+        &self,
+        socket: &FrameSocket,
+        wait_limit: Option<Duration>,
+    ) -> io::Result<bool> {
         let mut ready = [
             PollFd::new(socket, PollFlags::IN),
             PollFd::new(&self.bell, PollFlags::IN),
         ];
         let now = Timespec::default();
         if !SpinWait::BEFORE_SLEEP.until(|| Self::poll(&mut ready, &now))? {
-            Self::poll(&mut ready, &FrameSocket::recheck())?;
+            let timeout = match wait_limit {
+                Some(limit) if limit < FrameSocket::RECHECK => Timespec {
+                    tv_sec: limit.as_secs().try_into().expect("smaller than RECHECK"),
+                    tv_nsec: limit.subsec_nanos().into(),
+                },
+                _ => FrameSocket::recheck(),
+            };
+            Self::poll(&mut ready, &timeout)?;
         }
         let [socket, bell] = ready.map(|ready| !ready.revents().is_empty());
         if bell {
@@ -45,7 +87,7 @@ impl SessionWaker {
             while matches!((&self.bell).read(&mut rung), Ok(read) if read > 0) {}
         }
         // Wakes from here on ring again; those before are the session's to run next.
-        self.rung.store(false, Ordering::Release);
+        self.latch.rearm();
         Ok(socket)
     }
 
@@ -74,9 +116,80 @@ impl Wake for SessionWaker {
     }
 
     fn wake_by_ref(self: &std::sync::Arc<Self>) {
-        if !self.rung.swap(true, Ordering::AcqRel) {
+        if self.latch.try_ring() {
             // A full bell has a byte to wake the thread already.
             let _ = (&self.ring).write(&[1]);
         }
+    }
+}
+
+#[cfg(all(loom, test, not(feature = "shuttle")))]
+mod loom_tests {
+    use loom::sync::Arc;
+    use loom::thread;
+
+    use super::*;
+
+    #[test]
+    fn bell_latch_prevents_lost_wakeup_when_already_rung() {
+        loom::model(|| {
+            let latch = Arc::new(BellLatch::new());
+            let work_queued = Arc::new(AtomicBool::new(false));
+            // Simulate a prior wake that woke the consumer and is now being drained.
+            assert!(latch.try_ring());
+
+            let producer_latch = Arc::clone(&latch);
+            let producer_work = Arc::clone(&work_queued);
+            let producer = thread::spawn(move || {
+                producer_work.store(true, Ordering::Release);
+                producer_latch.try_ring()
+            });
+
+            // Consumer drains the bell, rearms the latch, and checks for queued work.
+            latch.rearm();
+            let saw_work = work_queued.load(Ordering::Acquire);
+            let rang = producer.join().unwrap();
+
+            assert!(
+                saw_work || rang,
+                "lost wakeup: consumer missed queued work and producer did not ring"
+            );
+        });
+    }
+
+    #[test]
+    fn bell_latch_prevents_lost_wakeup_with_two_producers() {
+        loom::model(|| {
+            let latch = Arc::new(BellLatch::new());
+            let work_a = Arc::new(AtomicBool::new(false));
+            let work_b = Arc::new(AtomicBool::new(false));
+            assert!(latch.try_ring());
+
+            let latch_a = Arc::clone(&latch);
+            let flag_a = Arc::clone(&work_a);
+            let producer_a = thread::spawn(move || {
+                flag_a.store(true, Ordering::Release);
+                latch_a.try_ring()
+            });
+
+            let latch_b = Arc::clone(&latch);
+            let flag_b = Arc::clone(&work_b);
+            let producer_b = thread::spawn(move || {
+                flag_b.store(true, Ordering::Release);
+                latch_b.try_ring()
+            });
+
+            latch.rearm();
+            let saw_a = work_a.load(Ordering::Acquire);
+            let saw_b = work_b.load(Ordering::Acquire);
+
+            let rang_a = producer_a.join().unwrap();
+            let rang_b = producer_b.join().unwrap();
+
+            assert!(
+                (saw_a && saw_b) || rang_a || rang_b,
+                "lost wakeup: missed queued work with no fresh ring"
+            );
+        });
     }
 }
