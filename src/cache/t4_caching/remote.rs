@@ -1926,7 +1926,7 @@ mod tests {
         // 1. A occupies the 1 MiB cap and stalls; B and C queue behind A.
         let mut reader_a = Box::pin(file_a.read(0..mib, None));
         let mut reader_b = Box::pin(file_b.read(0..mib, None));
-        let mut reader_c = Box::pin(file_c.read(0..mib, None));
+        let mut reader_c = std::pin::pin!(file_c.read(0..mib, None));
         assert!(reader_a.as_mut().poll(&mut noop_cx).is_pending());
         assert!(reader_b.as_mut().poll(&mut noop_cx).is_pending());
         assert!(reader_c.as_mut().poll(&mut c_cx).is_pending());
