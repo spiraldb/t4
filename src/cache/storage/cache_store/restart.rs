@@ -76,20 +76,10 @@ impl Drop for ObjectCache {
         let Some(writer) = &self.writer else {
             return;
         };
-        #[cfg(feature = "simulation")]
-        if writer.is_simulated() {
-            // Never block or flush un-awaited writes/log tail on synchronous Drop in simulation
-            // mode; callers perform clean shutdown via `shutdown().await`.
-            writer.abort_simulated();
-            self.tiers.disk().files.chunks().close();
-            return;
-        }
-        writer.stop();
-        let disk = self.tiers.disk();
-        disk.files.chunks().close();
-        if !disk.pending.has_panicked()
-            && let Some(log) = disk.files.log()
-        {
+        let flush_log = writer.stop();
+        let files = &self.tiers.disk().files;
+        files.chunks().close();
+        if flush_log && let Some(log) = files.log() {
             let _ = log.finish();
         }
     }

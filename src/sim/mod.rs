@@ -31,7 +31,7 @@ use futures_util::future::BoxFuture;
 pub(crate) use clock::SimClock;
 pub(crate) use disk::{SimFileSystem, SimOpenFile};
 pub(crate) use driver::SimDriver;
-pub use faults::{DiskFaults, IoCompletionOrder, SimIoStats};
+pub use faults::{IoCompletionOrder, SimIoStats};
 
 use disk::SimDisk;
 use faults::{ChunkReadFault, FaultQueue, LogAppendFault};
@@ -165,25 +165,21 @@ impl Simulation {
         self.core.scheduler().completion_order = order;
     }
 
+    /// Returns the current [`IoCompletionOrder`] used by [`Self::step`].
+    pub fn completion_order(&self) -> IoCompletionOrder {
+        self.core.scheduler().completion_order
+    }
+
     /// Overrides the simulated free disk space (`None` restores the default 1 TiB virtual drive;
     /// `Some(bytes)` simulates low disk headroom and `ENOSPC` once exhausted).
     pub fn set_free_space(&self, bytes: Option<u64>) {
         self.core.disk().set_free_space_override(bytes);
     }
 
-    /// Applies a [`DiskFaults`] configuration snapshot to this simulation.
-    pub fn apply_faults(&self, faults: DiskFaults) {
-        self.set_completion_order(faults.completion_order());
-        self.set_free_space(faults.free_space());
-    }
-
-    /// Returns the current [`DiskFaults`] configuration snapshot.
-    pub fn faults(&self) -> DiskFaults {
-        let order = self.core.scheduler().completion_order;
-        let free_space = self.core.disk().free_space_override();
-        DiskFaults::new()
-            .with_completion_order(order)
-            .with_free_space(free_space)
+    /// Returns the current simulated free disk space override, or `None` when using the default
+    /// virtual drive capacity.
+    pub fn free_space(&self) -> Option<u64> {
+        self.core.disk().free_space_override()
     }
 
     /// Injects an error of `kind` into the next simulated async chunk read.
@@ -250,13 +246,13 @@ impl Simulation {
     /// I/Os and unflushed log records, and releases all `flock` file locks while preserving
     /// `boot_id` and already-landed disk/log bytes.
     pub fn crash_process(&self) {
-        self.core.crash_process();
+        self.core.crash_process(false);
     }
 
     /// Simulates a host reboot: crashes the current process via [`Self::crash_process`] and
     /// rotates the virtual `boot_id` UUID so the next cache built on this simulation starts cold.
     pub fn reboot_host(&self) {
-        self.core.reboot_host();
+        self.core.crash_process(true);
     }
 
     pub(crate) fn core(&self) -> &Arc<SimCore> {
@@ -282,13 +278,47 @@ pub(crate) struct SimCore {
     scheduler: Mutex<SimScheduler>,
 }
 
+struct SlotRegistry<S> {
+    next_id: u64,
+    slots: BTreeMap<u64, Arc<S>>,
+}
+
+impl<S> SlotRegistry<S> {
+    fn new() -> Self {
+        Self {
+            next_id: 0,
+            slots: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, slot: Arc<S>) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.slots.insert(id, slot);
+        id
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Arc<S>> {
+        self.slots.remove(&id)
+    }
+
+    fn snapshot(&self) -> Vec<Arc<S>> {
+        self.slots.values().cloned().collect()
+    }
+
+    fn drain_epoch(&mut self, epoch: u64, epoch_of: impl Fn(&S) -> u64) -> Vec<Arc<S>> {
+        self.slots
+            .extract_if(.., |_, slot| epoch_of(slot) == epoch)
+            .map(|(_, slot)| slot)
+            .collect()
+    }
+}
+
 struct SimScheduler {
     rng: SimRng,
     completion_order: IoCompletionOrder,
-    next_worker_id: u64,
-    next_writer_id: u64,
-    workers: BTreeMap<u64, Arc<SimIoWorkerSlot>>,
-    writers: BTreeMap<u64, Arc<SimWriterSlot>>,
+    workers: SlotRegistry<SimIoWorkerSlot>,
+    writers: SlotRegistry<SimWriterSlot>,
 }
 
 impl SimScheduler {
@@ -296,105 +326,180 @@ impl SimScheduler {
         Self {
             rng,
             completion_order: IoCompletionOrder::Fifo,
-            next_worker_id: 0,
-            next_writer_id: 0,
-            workers: BTreeMap::new(),
-            writers: BTreeMap::new(),
+            workers: SlotRegistry::new(),
+            writers: SlotRegistry::new(),
         }
+    }
+
+    fn select_io(
+        &mut self,
+        ready: &[(Arc<SimIoWorkerSlot>, Vec<u64>)],
+    ) -> (Arc<SimIoWorkerSlot>, usize) {
+        let mut candidates = ready.iter().flat_map(|(slot, seqs)| {
+            seqs.iter()
+                .enumerate()
+                .map(move |(op_index, &seq)| (slot, op_index, seq))
+        });
+        let (slot, op_index, _) = match self.completion_order {
+            IoCompletionOrder::Fifo => candidates.min_by_key(|&(_, _, seq)| seq),
+            IoCompletionOrder::Lifo => candidates.max_by_key(|&(_, _, seq)| seq),
+            IoCompletionOrder::SeededRandom => {
+                let total = ready.iter().map(|(_, seqs)| seqs.len()).sum();
+                let target = self.rng.next_usize(total);
+                candidates.nth(target)
+            }
+        }
+        .expect("ready is non-empty");
+        (Arc::clone(slot), op_index)
     }
 }
 
-struct SimIoWorkerSlot {
+trait SimAborted {
+    fn abort_item(self);
+}
+
+struct SimSlot<T> {
     epoch: u64,
-    queued_in_channel: Arc<AtomicUsize>,
-    inflight_ops: AtomicUsize,
-    aborted: AtomicBool,
-    backend: Mutex<Option<BackendLoop<SimDriver>>>,
+    state: Mutex<SimSlotState<T>>,
 }
 
-impl SimIoWorkerSlot {
-    fn checkout(&self) -> Option<BackendLoop<SimDriver>> {
-        let mut guard = self.backend.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.aborted.load(Ordering::Acquire) {
-            return None;
+struct SimSlotState<T> {
+    aborted: bool,
+    item: Option<T>,
+}
+
+impl<T: SimAborted> SimSlot<T> {
+    fn new(epoch: u64, item: T) -> Self {
+        Self {
+            epoch,
+            state: Mutex::new(SimSlotState {
+                aborted: false,
+                item: Some(item),
+            }),
         }
-        guard.take()
     }
 
-    fn checkin(&self, backend: BackendLoop<SimDriver>) {
+    fn checkout(&self) -> Option<T> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (!state.aborted).then(|| state.item.take()).flatten()
+    }
+
+    fn checkin(&self, item: T) -> bool {
         let to_abort = {
-            let mut guard = self.backend.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.aborted.load(Ordering::Acquire) {
-                Some(backend)
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.aborted {
+                Some(item)
             } else {
-                *guard = Some(backend);
+                state.item = Some(item);
                 None
             }
         };
-        if let Some(backend) = to_abort {
-            Self::abort_backend(backend);
+        if let Some(item) = to_abort {
+            item.abort_item();
+            false
+        } else {
+            true
         }
     }
 
-    fn abort_backend(mut backend: BackendLoop<SimDriver>) {
-        let _ = backend.driver_mut().discard_all();
+    fn inspect<R>(&self, f: impl FnOnce(Option<&T>) -> R) -> R {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        f(state.item.as_ref())
+    }
+
+    fn abort(&self) {
+        let taken = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.aborted = true;
+            state.item.take()
+        };
+        if let Some(item) = taken {
+            item.abort_item();
+        }
+    }
+}
+
+impl SimAborted for BackendLoop<SimDriver> {
+    fn abort_item(mut self) {
         let err = Error::Io(io::Error::new(
             io::ErrorKind::BrokenPipe,
             "simulated process crashed",
         ));
         let mut deferred = Vec::new();
-        backend.abort_all(err, &mut deferred);
+        self.abort_all(err, &mut deferred);
         // Drop the backend (closing its receiver) before running user wakers and dropping buffers.
-        drop(backend);
-        Self::complete_deferred(deferred);
+        drop(self);
+        SimIoWorkerSlot::complete_deferred(deferred);
     }
+}
 
+impl SimAborted for Box<dyn SimWriterTask> {
+    fn abort_item(mut self) {
+        self.abort();
+    }
+}
+
+struct SimIoWorkerSlot {
+    queued_in_channel: Arc<AtomicUsize>,
+    inflight_ops: AtomicUsize,
+    slot: SimSlot<BackendLoop<SimDriver>>,
+}
+
+impl SimIoWorkerSlot {
     fn complete_deferred(deferred: Vec<DeferredCompletion>) {
         for completion in deferred {
             completion.complete();
         }
     }
 
-    fn intake(&self) {
-        let Some(mut backend) = self.checkout() else {
-            if self.aborted.load(Ordering::Acquire) {
-                self.inflight_ops.store(0, Ordering::Release);
-            }
-            return;
-        };
-        let mut deferred = Vec::new();
-        let popped = backend.intake_submissions(&mut deferred);
+    fn reset_counts(&self) {
+        self.queued_in_channel.store(0, Ordering::Release);
+        self.inflight_ops.store(0, Ordering::Release);
+    }
+
+    fn checkin(&self, backend: BackendLoop<SimDriver>) {
+        if !self.slot.checkin(backend) {
+            self.reset_counts();
+        }
+    }
+
+    fn sync_backend(
+        &self,
+        backend: &mut BackendLoop<SimDriver>,
+        deferred: &mut Vec<DeferredCompletion>,
+    ) {
+        backend.poll_ready_completions(deferred);
+        let popped = backend.intake_submissions(deferred);
         if popped > 0 {
             self.queued_in_channel.fetch_sub(popped, Ordering::AcqRel);
         }
-        let _ = backend.poll_ready_completions(&mut deferred);
         self.inflight_ops
             .store(backend.total_pending_ops(), Ordering::Release);
+    }
+
+    fn intake(&self) {
+        let Some(mut backend) = self.slot.checkout() else {
+            return;
+        };
+        let mut deferred = Vec::new();
+        self.sync_backend(&mut backend, &mut deferred);
         self.checkin(backend);
         Self::complete_deferred(deferred);
     }
 
     fn inflight_seqs(&self) -> Vec<u64> {
-        let guard = self.backend.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .as_ref()
-            .map_or_else(Vec::new, |b| b.driver().inflight_seqs())
+        self.slot
+            .inspect(|b| b.map_or_else(Vec::new, |b| b.driver().inflight_seqs()))
     }
 
     fn execute_at(&self, index: usize) -> bool {
-        let Some(mut backend) = self.checkout() else {
+        let Some(mut backend) = self.slot.checkout() else {
             return false;
         };
         let mut deferred = Vec::new();
         let ran = backend.driver_mut().execute_at(index);
         if ran {
-            let _ = backend.poll_ready_completions(&mut deferred);
-            let popped = backend.intake_submissions(&mut deferred);
-            if popped > 0 {
-                self.queued_in_channel.fetch_sub(popped, Ordering::AcqRel);
-            }
-            self.inflight_ops
-                .store(backend.total_pending_ops(), Ordering::Release);
+            self.sync_backend(&mut backend, &mut deferred);
         }
         self.checkin(backend);
         Self::complete_deferred(deferred);
@@ -402,16 +507,8 @@ impl SimIoWorkerSlot {
     }
 
     fn abort(&self) {
-        let taken = {
-            let mut guard = self.backend.lock().unwrap_or_else(PoisonError::into_inner);
-            self.aborted.store(true, Ordering::Release);
-            guard.take()
-        };
-        self.queued_in_channel.store(0, Ordering::Release);
-        self.inflight_ops.store(0, Ordering::Release);
-        if let Some(backend) = taken {
-            Self::abort_backend(backend);
-        }
+        self.reset_counts();
+        self.slot.abort();
     }
 
     fn pending_count(&self) -> usize {
@@ -419,36 +516,9 @@ impl SimIoWorkerSlot {
     }
 }
 
-struct SimWriterSlot {
-    epoch: u64,
-    aborted: AtomicBool,
-    task: Mutex<Option<Box<dyn SimWriterTask>>>,
-}
+type SimWriterSlot = SimSlot<Box<dyn SimWriterTask>>;
 
 impl SimWriterSlot {
-    fn checkout(&self) -> Option<Box<dyn SimWriterTask>> {
-        let mut guard = self.task.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.aborted.load(Ordering::Acquire) {
-            return None;
-        }
-        guard.take()
-    }
-
-    fn checkin(&self, task: Box<dyn SimWriterTask>) {
-        let to_abort = {
-            let mut guard = self.task.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.aborted.load(Ordering::Acquire) {
-                Some(task)
-            } else {
-                *guard = Some(task);
-                None
-            }
-        };
-        if let Some(mut task) = to_abort {
-            task.abort();
-        }
-    }
-
     fn has_runnable_work(&self) -> bool {
         let Some(task) = self.checkout() else {
             return false;
@@ -475,17 +545,6 @@ impl SimWriterSlot {
                 self.checkin(task);
                 std::panic::resume_unwind(payload)
             }
-        }
-    }
-
-    fn abort(&self) {
-        let taken = {
-            let mut guard = self.task.lock().unwrap_or_else(PoisonError::into_inner);
-            self.aborted.store(true, Ordering::Release);
-            guard.take()
-        };
-        if let Some(mut task) = taken {
-            task.abort();
         }
     }
 }
@@ -548,19 +607,11 @@ impl SimCore {
     ) -> (SimIoWorkerRegistration, SimWorkerNotify) {
         let queued_in_channel = Arc::new(AtomicUsize::new(0));
         let slot = Arc::new(SimIoWorkerSlot {
-            epoch,
             queued_in_channel: Arc::clone(&queued_in_channel),
             inflight_ops: AtomicUsize::new(0),
-            aborted: AtomicBool::new(false),
-            backend: Mutex::new(Some(backend)),
+            slot: SimSlot::new(epoch, backend),
         });
-        let worker_id = {
-            let mut scheduler = self.scheduler();
-            scheduler.next_worker_id = scheduler.next_worker_id.wrapping_add(1);
-            let id = scheduler.next_worker_id;
-            scheduler.workers.insert(id, slot);
-            id
-        };
+        let worker_id = self.scheduler().workers.insert(slot);
         let registration = SimIoWorkerRegistration {
             core: Arc::clone(self),
             worker_id,
@@ -573,7 +624,7 @@ impl SimCore {
     }
 
     fn unregister_io_worker(&self, worker_id: u64) {
-        let removed = self.scheduler().workers.remove(&worker_id);
+        let removed = self.scheduler().workers.remove(worker_id);
         if let Some(slot) = removed {
             slot.abort();
         }
@@ -581,20 +632,13 @@ impl SimCore {
 
     pub(crate) fn register_writer(&self, task: Box<dyn SimWriterTask>) -> (u64, u64) {
         let epoch = self.process_epoch();
-        let slot = Arc::new(SimWriterSlot {
-            epoch,
-            aborted: AtomicBool::new(false),
-            task: Mutex::new(Some(task)),
-        });
-        let mut scheduler = self.scheduler();
-        scheduler.next_writer_id = scheduler.next_writer_id.wrapping_add(1);
-        let id = scheduler.next_writer_id;
-        scheduler.writers.insert(id, slot);
+        let slot = Arc::new(SimSlot::new(epoch, task));
+        let id = self.scheduler().writers.insert(slot);
         (id, epoch)
     }
 
     pub(crate) fn unregister_writer(&self, writer_id: u64) {
-        let removed = self.scheduler().writers.remove(&writer_id);
+        let removed = self.scheduler().writers.remove(writer_id);
         if let Some(slot) = removed {
             slot.abort();
         }
@@ -602,21 +646,18 @@ impl SimCore {
 
     pub(crate) fn pending_io_count(&self) -> usize {
         self.intake_all_workers();
-        let workers = self.snapshot_workers();
-        workers.iter().map(|slot| slot.pending_count()).sum()
+        self.snapshot_workers()
+            .iter()
+            .map(|slot| slot.pending_count())
+            .sum()
     }
 
     pub(crate) fn has_pending_work(&self) -> bool {
-        if self.pending_io_count() > 0 {
-            return true;
-        }
-        let writers = self.snapshot_writers();
-        for slot in writers {
-            if slot.has_runnable_work() {
-                return true;
-            }
-        }
-        false
+        self.pending_io_count() > 0
+            || self
+                .snapshot_writers()
+                .iter()
+                .any(|slot| slot.has_runnable_work())
     }
 
     pub(crate) fn step(&self) -> bool {
@@ -675,8 +716,8 @@ impl SimCore {
     }
 
     fn step_one_io(&self) -> bool {
-        let workers = self.snapshot_workers();
-        let ready: Vec<(Arc<SimIoWorkerSlot>, Vec<u64>)> = workers
+        let ready: Vec<(Arc<SimIoWorkerSlot>, Vec<u64>)> = self
+            .snapshot_workers()
             .into_iter()
             .filter_map(|slot| {
                 let seqs = slot.inflight_seqs();
@@ -686,50 +727,7 @@ impl SimCore {
         if ready.is_empty() {
             return false;
         }
-
-        let (chosen_slot, chosen_index) = {
-            let mut scheduler = self.scheduler();
-            match scheduler.completion_order {
-                IoCompletionOrder::Fifo => {
-                    let (slot, op_index, _) = ready
-                        .iter()
-                        .flat_map(|(slot, seqs)| {
-                            seqs.iter()
-                                .enumerate()
-                                .map(move |(op_index, &seq)| (slot, op_index, seq))
-                        })
-                        .min_by_key(|&(_, _, seq)| seq)
-                        .expect("ready is non-empty");
-                    (Arc::clone(slot), op_index)
-                }
-                IoCompletionOrder::Lifo => {
-                    let (slot, op_index, _) = ready
-                        .iter()
-                        .flat_map(|(slot, seqs)| {
-                            seqs.iter()
-                                .enumerate()
-                                .map(move |(op_index, &seq)| (slot, op_index, seq))
-                        })
-                        .max_by_key(|&(_, _, seq)| seq)
-                        .expect("ready is non-empty");
-                    (Arc::clone(slot), op_index)
-                }
-                IoCompletionOrder::SeededRandom => {
-                    let total: usize = ready.iter().map(|(_, seqs)| seqs.len()).sum();
-                    let mut target = scheduler.rng.next_usize(total);
-                    let mut picked = None;
-                    for (slot, seqs) in &ready {
-                        if target < seqs.len() {
-                            picked = Some((Arc::clone(slot), target));
-                            break;
-                        }
-                        target -= seqs.len();
-                    }
-                    picked.expect("target < total")
-                }
-            }
-        };
-
+        let (chosen_slot, chosen_index) = self.scheduler().select_io(&ready);
         chosen_slot.execute_at(chosen_index)
     }
 
@@ -740,22 +738,14 @@ impl SimCore {
     }
 
     fn snapshot_workers(&self) -> Vec<Arc<SimIoWorkerSlot>> {
-        self.scheduler().workers.values().cloned().collect()
+        self.scheduler().workers.snapshot()
     }
 
     fn snapshot_writers(&self) -> Vec<Arc<SimWriterSlot>> {
-        self.scheduler().writers.values().cloned().collect()
+        self.scheduler().writers.snapshot()
     }
 
-    fn crash_process(&self) {
-        self.crash_process_inner(false);
-    }
-
-    fn reboot_host(&self) {
-        self.crash_process_inner(true);
-    }
-
-    fn crash_process_inner(&self, rotate_boot_id: bool) {
+    fn crash_process(&self, rotate_boot_id: bool) {
         // Rotate boot_id (when rebooting), advance process_epoch, release simulated flocks,
         // and detach dead writers/workers BEFORE any abort callback or waker executes.
         let next_boot_id = rotate_boot_id.then(|| self.scheduler().rng.next_uuid());
@@ -770,27 +760,12 @@ impl SimCore {
 
         let (dead_writers, dead_workers) = {
             let mut scheduler = self.scheduler();
-            let dead_writer_ids: Vec<u64> = scheduler
-                .writers
-                .iter()
-                .filter_map(|(&id, slot)| (slot.epoch == crashed_epoch).then_some(id))
-                .collect();
-            let dead_writers: Vec<_> = dead_writer_ids
-                .into_iter()
-                .filter_map(|id| scheduler.writers.remove(&id))
-                .collect();
-
-            let dead_worker_ids: Vec<u64> = scheduler
-                .workers
-                .iter()
-                .filter_map(|(&id, slot)| (slot.epoch == crashed_epoch).then_some(id))
-                .collect();
-            let dead_workers: Vec<_> = dead_worker_ids
-                .into_iter()
-                .filter_map(|id| scheduler.workers.remove(&id))
-                .collect();
-
-            (dead_writers, dead_workers)
+            (
+                scheduler.writers.drain_epoch(crashed_epoch, |s| s.epoch),
+                scheduler
+                    .workers
+                    .drain_epoch(crashed_epoch, |s| s.slot.epoch),
+            )
         };
 
         for writer in dead_writers {
@@ -805,7 +780,7 @@ impl SimCore {
         self.disk.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn faults(&self) -> MutexGuard<'_, FaultQueue> {
+    pub(super) fn faults(&self) -> MutexGuard<'_, FaultQueue> {
         self.faults.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -813,29 +788,5 @@ impl SimCore {
         self.scheduler
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(super) fn take_chunk_read_fault(&self) -> Option<ChunkReadFault> {
-        self.faults().take_chunk_read()
-    }
-
-    pub(super) fn take_chunk_write_fault(&self) -> Option<io::ErrorKind> {
-        self.faults().take_chunk_write()
-    }
-
-    pub(super) fn take_log_append_fault(&self) -> Option<LogAppendFault> {
-        self.faults().take_log_append()
-    }
-
-    pub(super) fn record_chunk_read(&self, bytes: usize) {
-        self.faults().record_chunk_read(bytes);
-    }
-
-    pub(super) fn record_chunk_write(&self, bytes: usize) {
-        self.faults().record_chunk_write(bytes);
-    }
-
-    pub(super) fn record_log_append(&self) {
-        self.faults().record_log_append();
     }
 }

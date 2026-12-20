@@ -8,8 +8,6 @@ use crate::io::sync::cooperative_yield;
 use crate::io::sync::mpsc;
 use crate::io::sync::{Arc, Mutex};
 
-pub(crate) type ReadCompletion = Arc<TaskCompletion<(AlignedBuf, usize)>>;
-pub(crate) type WriteCompletion = Arc<TaskCompletion<()>>;
 pub(crate) type PendingReadCompletion = PendingCompletion<(AlignedBuf, usize)>;
 pub(crate) type PendingWriteCompletion = PendingCompletion<()>;
 
@@ -22,7 +20,7 @@ impl<T> PendingCompletion<T> {
         Self(Some(completion))
     }
 
-    pub(crate) fn complete(mut self, result: Result<T>) {
+    pub(super) fn complete(mut self, result: Result<T>) {
         if let Some(completion) = self.0.take() {
             completion.complete(result);
         }
@@ -186,11 +184,27 @@ pub(crate) enum WorkerRequest {
 }
 
 impl WorkerRequest {
-    #[cfg(feature = "simulation")]
-    fn op_count(&self) -> usize {
+    pub(super) fn op_count(&self) -> usize {
         match self {
             Self::Read { .. } => 1,
             Self::Write { writes, .. } => writes.len(),
+        }
+    }
+
+    pub(super) fn fail(self, err: Error) {
+        match self {
+            Self::Read {
+                buf, completion, ..
+            } => {
+                drop(buf);
+                completion.complete(Err(err));
+            }
+            Self::Write {
+                writes, completion, ..
+            } => {
+                drop(writes);
+                completion.complete(Err(err));
+            }
         }
     }
 
@@ -225,16 +239,54 @@ impl WorkerRequest {
     }
 }
 
-enum FileReadTaskState {
-    Waiting(ReadCompletion),
-    Done,
-}
-
-pub struct FileReadTask {
-    state: FileReadTaskState,
+struct WorkerTask<T> {
+    completion: Option<Arc<TaskCompletion<T>>>,
     #[cfg(feature = "simulation")]
     sim: Option<crate::sim::SimWorkerNotify>,
 }
+
+impl<T> WorkerTask<T> {
+    fn submit(
+        tx: &mpsc::Sender<WorkerRequest>,
+        #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
+        make_request: impl FnOnce(PendingCompletion<T>) -> WorkerRequest,
+    ) -> Result<Self> {
+        let completion = Arc::new(TaskCompletion::new());
+        make_request(PendingCompletion::new(Arc::clone(&completion))).send(
+            tx,
+            #[cfg(feature = "simulation")]
+            sim.as_ref(),
+        )?;
+        Ok(Self {
+            completion: Some(completion),
+            #[cfg(feature = "simulation")]
+            sim,
+        })
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>, name: &str) -> Poll<Result<T>> {
+        let completion = self
+            .completion
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} polled after completion"));
+        let poll = completion.poll_result(cx);
+        #[cfg(feature = "simulation")]
+        let poll = if poll.is_pending()
+            && let Some(sim) = &self.sim
+        {
+            sim.auto_drain_io_if_enabled();
+            completion.poll_result(cx)
+        } else {
+            poll
+        };
+        if poll.is_ready() {
+            self.completion = None;
+        }
+        poll
+    }
+}
+
+pub struct FileReadTask(WorkerTask<(AlignedBuf, usize)>);
 
 impl FileReadTask {
     /// Sends now, not on first poll, so the channel's order is the callers' order.
@@ -259,24 +311,18 @@ impl FileReadTask {
         buf: AlignedBuf,
         at: FilePosition,
     ) -> Result<Self> {
-        let completion = Arc::new(TaskCompletion::new());
-        let request = WorkerRequest::Read {
-            buf,
-            at,
-            completion: PendingCompletion::new(Arc::clone(&completion)),
-            #[cfg(feature = "simulation")]
-            submission_seq: 0,
-        };
-        request.send(
+        Ok(Self(WorkerTask::submit(
             tx,
             #[cfg(feature = "simulation")]
-            sim.as_ref(),
-        )?;
-        Ok(Self {
-            state: FileReadTaskState::Waiting(completion),
-            #[cfg(feature = "simulation")]
             sim,
-        })
+            |completion| WorkerRequest::Read {
+                buf,
+                at,
+                completion,
+                #[cfg(feature = "simulation")]
+                submission_seq: 0,
+            },
+        )?))
     }
 }
 
@@ -284,39 +330,11 @@ impl Future for FileReadTask {
     type Output = Result<(AlignedBuf, usize)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        match &mut this.state {
-            FileReadTaskState::Waiting(completion) => {
-                let poll = completion.poll_result(cx);
-                #[cfg(feature = "simulation")]
-                let poll = if poll.is_pending()
-                    && let Some(sim) = &this.sim
-                {
-                    sim.auto_drain_io_if_enabled();
-                    completion.poll_result(cx)
-                } else {
-                    poll
-                };
-                if poll.is_ready() {
-                    this.state = FileReadTaskState::Done;
-                }
-                poll
-            }
-            FileReadTaskState::Done => panic!("FileReadTask polled after completion"),
-        }
+        self.get_mut().0.poll(cx, "FileReadTask")
     }
 }
 
-enum FileWriteTaskState {
-    Waiting(WriteCompletion),
-    Done,
-}
-
-pub struct FileWriteTask {
-    state: FileWriteTaskState,
-    #[cfg(feature = "simulation")]
-    sim: Option<crate::sim::SimWorkerNotify>,
-}
+pub struct FileWriteTask(WorkerTask<()>);
 
 impl FileWriteTask {
     /// Sends now, not on first poll, so the channel's order is the callers', not the poll order.
@@ -325,23 +343,17 @@ impl FileWriteTask {
         #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
         writes: Vec<PageWrite>,
     ) -> Result<Self> {
-        let completion = Arc::new(TaskCompletion::new());
-        let request = WorkerRequest::Write {
-            writes,
-            completion: PendingCompletion::new(Arc::clone(&completion)),
-            #[cfg(feature = "simulation")]
-            submission_seq: 0,
-        };
-        request.send(
+        Ok(Self(WorkerTask::submit(
             tx,
             #[cfg(feature = "simulation")]
-            sim.as_ref(),
-        )?;
-        Ok(Self {
-            state: FileWriteTaskState::Waiting(completion),
-            #[cfg(feature = "simulation")]
             sim,
-        })
+            |completion| WorkerRequest::Write {
+                writes,
+                completion,
+                #[cfg(feature = "simulation")]
+                submission_seq: 0,
+            },
+        )?))
     }
 }
 
@@ -349,26 +361,7 @@ impl Future for FileWriteTask {
     type Output = Result<()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        match &mut this.state {
-            FileWriteTaskState::Waiting(completion) => {
-                let poll = completion.poll_result(cx);
-                #[cfg(feature = "simulation")]
-                let poll = if poll.is_pending()
-                    && let Some(sim) = &this.sim
-                {
-                    sim.auto_drain_io_if_enabled();
-                    completion.poll_result(cx)
-                } else {
-                    poll
-                };
-                if poll.is_ready() {
-                    this.state = FileWriteTaskState::Done;
-                }
-                poll
-            }
-            FileWriteTaskState::Done => panic!("FileWriteTask polled after completion"),
-        }
+        self.get_mut().0.poll(cx, "FileWriteTask")
     }
 }
 

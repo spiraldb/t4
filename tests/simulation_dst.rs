@@ -14,7 +14,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream;
 use t4::policy::{Admit, FixedPlacementPolicy, RaceStragglers, ReadIntent};
-use t4::sim::{DiskFaults, IoCompletionOrder, Simulation};
+use t4::sim::{IoCompletionOrder, Simulation};
 use t4::{Error, PAGE_SIZE, RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
 
 const BLOCK: u64 = 1 << 20;
@@ -357,8 +357,8 @@ fn zero_background_threads_across_full_lifecycle_auto_mode() {
 fn manual_stepping_reorders_concurrent_disk_io_lifo_and_seeded_random() {
     let run_order = |order: IoCompletionOrder| -> Vec<usize> {
         let sim = Simulation::manual(99);
-        sim.apply_faults(DiskFaults::new().with_completion_order(order));
-        assert_eq!(sim.faults().completion_order(), order);
+        sim.set_completion_order(order);
+        assert_eq!(sim.completion_order(), order);
 
         let files_data: Vec<(String, Bytes)> = (0..4u8)
             .map(|i| {
@@ -2031,20 +2031,20 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
 
     // Owner header page is already allocated; set free space budget to 100 MiB.
     sim.set_free_space(Some(budget));
-    assert_eq!(sim.faults().free_space(), Some(budget));
+    assert_eq!(sim.free_space(), Some(budget));
 
     // Write 1 MiB block to disk -> free space drops by exactly 1 MiB.
     pollster::block_on(async {
         let f0 = cache.open("b0", Some("v1".into()), BLOCK);
         assert_eq!(f0.read(0..4096, None).await.unwrap(), data0.slice(0..4096));
-        assert_eq!(sim.faults().free_space(), Some(budget - BLOCK));
+        assert_eq!(sim.free_space(), Some(budget - BLOCK));
         cache.shutdown().await.unwrap();
     });
     drop(cache);
 
     // Truncate back to the 1-page owner header -> 1 MiB chunk pages are credited back.
     sim.truncate_file("space.cache", PAGE_SIZE as u64).unwrap();
-    assert_eq!(sim.faults().free_space(), Some(budget));
+    assert_eq!(sim.free_space(), Some(budget));
 
     // Verify ENOSPC when free space is smaller than 1 MiB, then recovery after truncating `b0`.
     let sim_enospc = Simulation::manual(606);
@@ -2063,7 +2063,7 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
         data0.slice(0..4096)
     );
     sim_enospc.run_until_idle();
-    assert_eq!(sim_enospc.faults().free_space(), Some(budget - BLOCK));
+    assert_eq!(sim_enospc.free_space(), Some(budget - BLOCK));
     // Submit `b1`'s 1 MiB write, then shrink remaining free space below 1 MiB -> ENOSPC leaves free space intact.
     let f1 = cache_enospc.open("b1", Some("v1".into()), BLOCK);
     assert_eq!(
@@ -2074,14 +2074,14 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
     assert!(sim_enospc.pending_io_count() > 0);
     sim_enospc.set_free_space(Some(BLOCK / 2));
     sim_enospc.run_until_idle();
-    assert_eq!(sim_enospc.faults().free_space(), Some(BLOCK / 2));
+    assert_eq!(sim_enospc.free_space(), Some(BLOCK / 2));
     exec.drive(cache_enospc.shutdown()).unwrap();
     drop(cache_enospc);
     // Truncating the 1 MiB chunk recovers 1 MiB of free space.
     sim_enospc
         .truncate_file("enospc_recover.cache", PAGE_SIZE as u64)
         .unwrap();
-    assert_eq!(sim_enospc.faults().free_space(), Some(BLOCK / 2 + BLOCK));
+    assert_eq!(sim_enospc.free_space(), Some(BLOCK / 2 + BLOCK));
 
     // Also verify log removal on reboot recovers the log's allocated pages.
     let sim_log = Simulation::new(605);
@@ -2102,7 +2102,7 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
         cache_with_log.shutdown().await.unwrap();
     });
     drop(cache_with_log);
-    assert!(sim_log.faults().free_space().unwrap() < budget - 2 * BLOCK);
+    assert!(sim_log.free_space().unwrap() < budget - 2 * BLOCK);
 
     // Truncate cache file to 0 and reboot so cold restart removes the old log file,
     // then truncate both files to 0 after shutdown to confirm zero leaked bytes.
@@ -2120,7 +2120,7 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
     drop(cold);
     sim_log.truncate_file("space_log.cache", 0).unwrap();
     sim_log.truncate_file("space_log.log", 0).unwrap();
-    assert_eq!(sim_log.faults().free_space(), Some(budget));
+    assert_eq!(sim_log.free_space(), Some(budget));
 }
 
 #[test]
@@ -2150,7 +2150,7 @@ fn reboot_retires_dead_open_handles_immediately_without_double_credit_on_drop() 
         data.slice(0..4096)
     );
     pollster::block_on(dead_cache.shutdown()).unwrap();
-    let free_before_reboot = sim.faults().free_space().unwrap();
+    let free_before_reboot = sim.free_space().unwrap();
 
     // Keep `dead_cache` alive across reboot and reopen the same files.
     sim.reboot_host();
@@ -2162,7 +2162,7 @@ fn reboot_retires_dead_open_handles_immediately_without_double_credit_on_drop() 
     );
     pollster::block_on(reopened.shutdown()).unwrap();
 
-    let free_while_dead_held = sim.faults().free_space().unwrap();
+    let free_while_dead_held = sim.free_space().unwrap();
     assert_eq!(
         free_while_dead_held, free_before_reboot,
         "replaced log allocation from crashed epoch must be reclaimed immediately"
@@ -2170,7 +2170,7 @@ fn reboot_retires_dead_open_handles_immediately_without_double_credit_on_drop() 
 
     drop((f, dead_cache));
     assert_eq!(
-        sim.faults().free_space().unwrap(),
+        sim.free_space().unwrap(),
         free_while_dead_held,
         "dropping a post-crash handle must not credit free space a second time"
     );

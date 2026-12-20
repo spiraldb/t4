@@ -64,9 +64,19 @@ impl WakerSlots {
     }
 }
 
+#[derive(Clone, Copy)]
 enum WaiterKind {
     Landing,
     Shutdown,
+}
+
+impl WaiterKind {
+    fn slots(self, queue: &mut DiskQueue) -> &mut WakerSlots {
+        match self {
+            Self::Landing => &mut queue.waiting_landings,
+            Self::Shutdown => &mut queue.shutdown_wakers,
+        }
+    }
 }
 
 struct QueueWaiter<'a> {
@@ -83,19 +93,39 @@ impl<'a> QueueWaiter<'a> {
             slot: None,
         }
     }
+
+    fn register(&mut self, queue: &mut DiskQueue, waker: Waker) -> Option<Waker> {
+        self.kind.slots(queue).register(&mut self.slot, waker)
+    }
 }
 
 impl Drop for QueueWaiter<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.slot.take() {
-            let removed = {
-                let mut queue = self.pending.queue.lock().unwrap();
-                match self.kind {
-                    WaiterKind::Landing => queue.waiting_landings.remove(id),
-                    WaiterKind::Shutdown => queue.shutdown_wakers.remove(id),
-                }
-            };
+            let removed = self
+                .kind
+                .slots(&mut self.pending.queue.lock().unwrap())
+                .remove(id);
             drop(removed);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum WriterLifecycle {
+    #[default]
+    Running,
+    Stopping,
+    Finished,
+    Panicked,
+}
+
+impl WriterLifecycle {
+    fn finished_panicked(self) -> Option<bool> {
+        match self {
+            Self::Running | Self::Stopping => None,
+            Self::Finished => Some(false),
+            Self::Panicked => Some(true),
         }
     }
 }
@@ -104,11 +134,9 @@ impl Drop for QueueWaiter<'_> {
 struct DiskQueue {
     blocks: Vec<PendingWrite>,
     active: bool,
-    stopping: bool,
+    lifecycle: WriterLifecycle,
     /// Landings waiting for room in the queue; removed on future cancellation.
     waiting_landings: WakerSlots,
-    writer_finished: bool,
-    writer_panicked: bool,
     shutdown_wakers: WakerSlots,
 }
 
@@ -128,10 +156,7 @@ impl PendingWrite {
 }
 
 enum QueueBatch {
-    Ready {
-        blocks: Vec<PendingWrite>,
-        waiting_landings: Vec<Waker>,
-    },
+    Ready(Vec<PendingWrite>),
     Stopped,
     Empty,
 }
@@ -143,8 +168,20 @@ enum EnqueueOutcome {
 }
 
 impl DiskQueue {
+    fn request_stop(&mut self) {
+        if self.lifecycle == WriterLifecycle::Running {
+            self.lifecycle = WriterLifecycle::Stopping;
+        }
+    }
+
+    fn take_all_wakers(&mut self) -> Vec<Waker> {
+        let mut wakers = self.waiting_landings.take_all();
+        wakers.extend(self.shutdown_wakers.take_all());
+        wakers
+    }
+
     fn try_push_landed(&mut self, block: LandedBlock, max_batch: usize) -> EnqueueOutcome {
-        if self.stopping {
+        if self.lifecycle != WriterLifecycle::Running {
             return EnqueueOutcome::Stopped(block);
         }
         if self.blocks.len() < max_batch {
@@ -154,43 +191,36 @@ impl DiskQueue {
         EnqueueOutcome::Full(block)
     }
 
-    fn try_take_batch(&mut self, batch_size: usize, max_batch: usize) -> QueueBatch {
-        if self.stopping && self.blocks.is_empty() {
-            return QueueBatch::Stopped;
+    fn try_take_batch(&mut self, batch_size: usize, max_batch: usize) -> (QueueBatch, Vec<Waker>) {
+        let stopping = self.lifecycle != WriterLifecycle::Running;
+        if stopping && self.blocks.is_empty() {
+            return (QueueBatch::Stopped, Vec::new());
         }
         let landed = self.blocks.iter().any(PendingWrite::is_landed);
-        if self.stopping || self.blocks.len() >= batch_size || landed {
+        if stopping || self.blocks.len() >= batch_size || landed {
             self.active = true;
-            let most = if landed || self.stopping {
+            let most = if landed || stopping {
                 max_batch
             } else {
                 batch_size
             };
             let size = self.blocks.len().min(most);
             let blocks = self.blocks.drain(..size).collect();
-            let waiting_landings = self.waiting_landings.take_all();
-            return QueueBatch::Ready {
-                blocks,
-                waiting_landings,
-            };
+            return (QueueBatch::Ready(blocks), self.waiting_landings.take_all());
         }
-        QueueBatch::Empty
+        (QueueBatch::Empty, Vec::new())
     }
 
     #[cfg(feature = "simulation")]
     fn has_ready_work(&self, batch_size: usize) -> bool {
-        !self.writer_finished
-            && (self.stopping
-                || self.blocks.len() >= batch_size
-                || self.blocks.iter().any(PendingWrite::is_landed))
+        match self.lifecycle {
+            WriterLifecycle::Running => {
+                self.blocks.len() >= batch_size || self.blocks.iter().any(PendingWrite::is_landed)
+            }
+            WriterLifecycle::Stopping => true,
+            WriterLifecycle::Finished | WriterLifecycle::Panicked => false,
+        }
     }
-}
-
-#[cfg(feature = "simulation")]
-enum BatchPoll {
-    Batch(Vec<PendingWrite>),
-    Stopped,
-    Empty,
 }
 
 impl PendingDisk {
@@ -270,7 +300,7 @@ impl PendingDisk {
     /// A victim is queued once: the policy that picked it forgets it until it is admitted again.
     pub(super) fn enqueue(&self, chunk: ChunkId, block: BlockKey) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        if queue.stopping || queue.blocks.len() >= self.max_batch {
+        if queue.lifecycle != WriterLifecycle::Running || queue.blocks.len() >= self.max_batch {
             return false;
         }
         queue.blocks.push(PendingWrite::Victim { chunk, block });
@@ -319,7 +349,7 @@ impl PendingDisk {
                         EnqueueOutcome::Stopped(block) => (Poll::Ready(Err(block)), Some(waker)),
                         EnqueueOutcome::Full(block) => {
                             landed = Some(block);
-                            let old = queue.waiting_landings.register(&mut waiter.slot, waker);
+                            let old = waiter.register(&mut queue, waker);
                             (Poll::Pending, old)
                         }
                     }
@@ -342,16 +372,13 @@ impl PendingDisk {
         let mut queue = self.queue.lock().unwrap();
         loop {
             match queue.try_take_batch(self.batch_size, self.max_batch) {
-                QueueBatch::Ready {
-                    blocks,
-                    waiting_landings,
-                } => {
+                (QueueBatch::Ready(blocks), waiting_landings) => {
                     drop(queue);
                     self.wake_all(waiting_landings);
                     return Some(blocks);
                 }
-                QueueBatch::Stopped => return None,
-                QueueBatch::Empty => queue = self.changed.wait(queue).unwrap(),
+                (QueueBatch::Stopped, _) => return None,
+                (QueueBatch::Empty, _) => queue = self.changed.wait(queue).unwrap(),
             }
         }
     }
@@ -362,36 +389,30 @@ impl PendingDisk {
     }
 
     #[cfg(feature = "simulation")]
-    fn try_take_batch(&self) -> BatchPoll {
-        let batch = self
+    fn try_take_batch(&self) -> QueueBatch {
+        let (batch, waiting_landings) = self
             .queue
             .lock()
             .unwrap()
             .try_take_batch(self.batch_size, self.max_batch);
-        match batch {
-            QueueBatch::Ready {
-                blocks,
-                waiting_landings,
-            } => {
-                self.wake_all(waiting_landings);
-                BatchPoll::Batch(blocks)
-            }
-            QueueBatch::Stopped => BatchPoll::Stopped,
-            QueueBatch::Empty => BatchPoll::Empty,
-        }
+        self.wake_all(waiting_landings);
+        batch
     }
 
     fn mark_stopping(&self) {
         let mut queue = self.queue.lock().unwrap();
-        queue.stopping = true;
+        queue.request_stop();
         self.changed.notify_all();
     }
 
-    fn stop_and_wait_for_writer_finished(&self) {
+    fn stop_and_wait_for_writer_finished(&self) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        queue.stopping = true;
+        queue.request_stop();
         self.changed.notify_all();
-        while !queue.writer_finished {
+        loop {
+            if let Some(panicked) = queue.lifecycle.finished_panicked() {
+                return panicked;
+            }
             queue = self.changed.wait(queue).unwrap();
         }
     }
@@ -400,15 +421,13 @@ impl PendingDisk {
         let wakers = {
             let mut queue = self.queue.lock().unwrap();
             queue.active = false;
-            queue.stopping = true;
-            if panicked {
-                queue.writer_panicked = true;
-            }
-            queue.writer_finished = true;
+            queue.lifecycle = if panicked {
+                WriterLifecycle::Panicked
+            } else {
+                WriterLifecycle::Finished
+            };
             self.changed.notify_all();
-            let mut wakers = queue.waiting_landings.take_all();
-            wakers.extend(queue.shutdown_wakers.take_all());
-            wakers
+            queue.take_all_wakers()
         };
         self.wake_all(wakers);
     }
@@ -416,12 +435,12 @@ impl PendingDisk {
     fn take_abandoned_on_panic(&self) -> Vec<PendingWrite> {
         let mut queue = self.queue.lock().unwrap();
         queue.active = false;
-        queue.stopping = true;
+        queue.request_stop();
         std::mem::take(&mut queue.blocks)
     }
 
-    pub(in crate::cache) fn has_panicked(&self) -> bool {
-        self.queue.lock().unwrap().writer_panicked
+    fn has_panicked(&self) -> bool {
+        self.queue.lock().unwrap().lifecycle == WriterLifecycle::Panicked
     }
 
     #[cfg(feature = "simulation")]
@@ -429,13 +448,9 @@ impl PendingDisk {
         let (blocks, wakers) = {
             let mut queue = self.queue.lock().unwrap();
             queue.active = false;
-            queue.stopping = true;
-            queue.writer_finished = true;
+            queue.lifecycle = WriterLifecycle::Finished;
             self.changed.notify_all();
-            let blocks = std::mem::take(&mut queue.blocks);
-            let mut wakers = queue.waiting_landings.take_all();
-            wakers.extend(queue.shutdown_wakers.take_all());
-            (blocks, wakers)
+            (std::mem::take(&mut queue.blocks), queue.take_all_wakers())
         };
         self.wake_all(wakers);
         blocks
@@ -445,11 +460,9 @@ impl PendingDisk {
         let mut waiter = QueueWaiter::new(self, WaiterKind::Shutdown);
         poll_fn(|context| {
             loop {
-                {
-                    let queue = self.queue.lock().unwrap();
-                    if queue.writer_finished {
-                        return Poll::Ready(queue.writer_panicked);
-                    }
+                let finished = self.queue.lock().unwrap().lifecycle.finished_panicked();
+                if let Some(panicked) = finished {
+                    return Poll::Ready(panicked);
                 }
                 if self.auto_step_if_enabled() > 0 {
                     continue;
@@ -458,11 +471,10 @@ impl PendingDisk {
                 let waker = context.waker().clone();
                 let (ready_panicked, displaced_waker) = {
                     let mut queue = self.queue.lock().unwrap();
-                    if queue.writer_finished {
-                        (Some(queue.writer_panicked), Some(waker))
+                    if let Some(panicked) = queue.lifecycle.finished_panicked() {
+                        (Some(panicked), Some(waker))
                     } else {
-                        let old = queue.shutdown_wakers.register(&mut waiter.slot, waker);
-                        (None, old)
+                        (None, waiter.register(&mut queue, waker))
                     }
                 };
                 drop(displaced_waker);
@@ -479,17 +491,6 @@ impl PendingDisk {
         let mut queue = self.queue.lock().unwrap();
         queue.active = false;
         self.changed.notify_all();
-    }
-
-    fn abandon(&self) -> Vec<PendingWrite> {
-        let (blocks, waiting) = {
-            let mut queue = self.queue.lock().unwrap();
-            self.changed.notify_all();
-            let blocks = std::mem::take(&mut queue.blocks);
-            (blocks, queue.waiting_landings.take_all())
-        };
-        self.wake_all(waiting);
-        blocks
     }
 
     #[cfg(any(all(unix, test), all(test, feature = "shuttle"), feature = "__fuzz"))]
@@ -555,82 +556,66 @@ impl DiskWriter {
         }
     }
 
-    #[cfg(feature = "simulation")]
-    pub(super) fn is_simulated(&self) -> bool {
-        matches!(self.mode, DiskWriterMode::Simulated { .. })
-    }
-
-    #[cfg(feature = "simulation")]
-    pub(super) fn abort_simulated(&self) {
-        if let DiskWriterMode::Simulated { sim, writer_id, .. } = &self.mode {
-            sim.core().unregister_writer(*writer_id);
-        }
-    }
-
-    pub(super) fn stop(&self) {
+    /// Stops the writer synchronously on `Drop` and returns whether the persistence log should be
+    /// flushed on exit (`true` when a threaded writer finished without panicking).
+    pub(super) fn stop(&self) -> bool {
         match &self.mode {
             DiskWriterMode::Threaded(writer_thread) => {
-                // `run_writer_thread` drops its `Arc<Tiers>` before setting `writer_finished` and
-                // invoking `shutdown_wakers`, so `writer_finished` is the completion boundary:
-                // avoiding `JoinHandle::join` prevents cross-thread deadlocks with executor task
-                // locks held across `shutdown()` polls or final `Drop`, and skipping the wait on
-                // `t4-disk-writer` prevents self-deadlock when a waker drops the last handle.
+                // `run_writer_thread` drops its `Arc<Tiers>` before publishing terminal lifecycle
+                // and invoking `shutdown_wakers`: avoiding `JoinHandle::join` prevents cross-thread
+                // deadlocks with executor task locks held across `shutdown()` polls or final `Drop`,
+                // and skipping the wait on `t4-disk-writer` prevents self-deadlock.
                 let pending = &self.tiers.disk().pending;
                 if thread::current().id() == *writer_thread {
                     pending.mark_stopping();
+                    !pending.has_panicked()
                 } else {
-                    pending.stop_and_wait_for_writer_finished();
+                    !pending.stop_and_wait_for_writer_finished()
                 }
             }
             #[cfg(feature = "simulation")]
-            DiskWriterMode::Simulated { .. } => {
-                self.abort_simulated();
+            DiskWriterMode::Simulated { sim, writer_id, .. } => {
+                // Never block or flush un-awaited writes/log tail on synchronous Drop in
+                // simulation mode; callers perform clean shutdown via `shutdown().await`.
+                sim.core().unregister_writer(*writer_id);
+                false
             }
         }
     }
 
-    pub(super) async fn shutdown(&self) -> Result<()> {
-        match &self.mode {
-            DiskWriterMode::Threaded(_) => {
-                let pending = &self.tiers.disk().pending;
-                pending.mark_stopping();
-                if pending.wait_for_writer_finished().await {
-                    return Err(crate::Error::Io(std::io::Error::other(
-                        "the disk writer panicked",
-                    )));
-                }
-                Ok(())
-            }
-            #[cfg(feature = "simulation")]
-            DiskWriterMode::Simulated {
-                sim,
-                writer_id,
-                epoch,
-            } => {
-                let crashed_error = || {
-                    crate::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "simulated process crashed",
-                    ))
-                };
-                if !sim.core().is_epoch_alive(*epoch) {
-                    return Err(crashed_error());
-                }
-                let pending = &self.tiers.disk().pending;
-                pending.mark_stopping();
-                let panicked = pending.wait_for_writer_finished().await;
-                if !sim.core().is_epoch_alive(*epoch) {
-                    return Err(crashed_error());
-                }
-                sim.core().unregister_writer(*writer_id);
-                if panicked {
-                    return Err(crate::Error::Io(std::io::Error::other(
-                        "the disk writer panicked",
-                    )));
-                }
-                Ok(())
-            }
+    #[cfg(feature = "simulation")]
+    fn check_simulated_epoch(&self) -> Result<()> {
+        if let DiskWriterMode::Simulated { sim, epoch, .. } = &self.mode
+            && !sim.core().is_epoch_alive(*epoch)
+        {
+            return Err(crate::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated process crashed",
+            )));
         }
+        Ok(())
+    }
+
+    pub(super) async fn shutdown(&self) -> Result<()> {
+        #[cfg(feature = "simulation")]
+        self.check_simulated_epoch()?;
+
+        let pending = &self.tiers.disk().pending;
+        pending.mark_stopping();
+        let panicked = pending.wait_for_writer_finished().await;
+
+        #[cfg(feature = "simulation")]
+        if let DiskWriterMode::Simulated { sim, writer_id, .. } = &self.mode {
+            self.check_simulated_epoch()?;
+            sim.core().unregister_writer(*writer_id);
+        }
+
+        if panicked {
+            return Err(crate::Error::Io(std::io::Error::other(
+                "the disk writer panicked",
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -689,21 +674,13 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
         if self.active_batch.is_none() {
             let pending = &self.tiers.disk().pending;
             match pending.try_take_batch() {
-                BatchPoll::Empty => return false,
-                BatchPoll::Stopped => {
-                    for write in pending.abandon() {
-                        match write {
-                            PendingWrite::Victim { chunk, block } => {
-                                self.tiers.keep_in_memory(chunk, block);
-                            }
-                            PendingWrite::Landed(landed) => self.tiers.leave_uncached(landed),
-                        }
-                    }
+                QueueBatch::Empty => return false,
+                QueueBatch::Stopped => {
                     self.finished = true;
                     pending.finish_writer(false);
                     return true;
                 }
-                BatchPoll::Batch(batch) => {
+                QueueBatch::Ready(batch) => {
                     let tiers = Arc::clone(&self.tiers);
                     self.active_batch =
                         Some(Box::pin(async move { tiers.write_disk_batch(batch).await }));
@@ -741,11 +718,8 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
         }
         self.finished = true;
         self.active_batch = None;
-        for write in self.tiers.disk().pending.abort_for_crash() {
-            if let PendingWrite::Landed(landed) = write {
-                self.tiers.leave_uncached(landed);
-            }
-        }
+        self.tiers
+            .release_unwritten(self.tiers.disk().pending.abort_for_crash());
     }
 
     fn on_panic(&mut self) {
@@ -755,11 +729,8 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
         self.finished = true;
         self.active_batch = None;
         let pending = &self.tiers.disk().pending;
-        for write in pending.take_abandoned_on_panic() {
-            if let PendingWrite::Landed(landed) = write {
-                self.tiers.leave_uncached(landed);
-            }
-        }
+        self.tiers
+            .release_unwritten(pending.take_abandoned_on_panic());
         pending.finish_writer(true);
     }
 }
@@ -777,11 +748,7 @@ impl Tiers {
                 if !self.completed_normally {
                     let abandoned = self.pending.take_abandoned_on_panic();
                     if let Some(tiers) = self.tiers.take() {
-                        for write in abandoned {
-                            if let PendingWrite::Landed(landed) = write {
-                                tiers.leave_uncached(landed);
-                            }
-                        }
+                        tiers.release_unwritten(abandoned);
                         drop(tiers);
                     }
                 }
@@ -790,7 +757,7 @@ impl Tiers {
             }
         }
 
-        // Release the writer's `Arc<Tiers>` before publishing `writer_finished` (both on normal
+        // Release the writer's `Arc<Tiers>` before publishing terminal lifecycle (both on normal
         // completion and on unwind): if a waker drops the last `ObjectCache` inline on
         // `t4-disk-writer`, `CacheFiles` and its file locks drop synchronously inside that `Drop`.
         let pending = Arc::clone(&tiers.disk().pending);
@@ -825,10 +792,12 @@ impl Tiers {
             }
             pending.completed();
         }
-        for write in pending.abandon() {
-            match write {
-                PendingWrite::Victim { chunk, block } => self.keep_in_memory(chunk, block),
-                PendingWrite::Landed(landed) => self.leave_uncached(landed),
+    }
+
+    fn release_unwritten(&self, writes: Vec<PendingWrite>) {
+        for write in writes {
+            if let PendingWrite::Landed(landed) = write {
+                self.leave_uncached(landed);
             }
         }
     }

@@ -15,37 +15,6 @@ pub enum IoCompletionOrder {
     SeededRandom,
 }
 
-/// Configurable simulated disk fault and ordering settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DiskFaults {
-    completion_order: IoCompletionOrder,
-    free_space: Option<u64>,
-}
-
-impl DiskFaults {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_completion_order(mut self, order: IoCompletionOrder) -> Self {
-        self.completion_order = order;
-        self
-    }
-
-    pub fn with_free_space(mut self, bytes: Option<u64>) -> Self {
-        self.free_space = bytes;
-        self
-    }
-
-    pub fn completion_order(&self) -> IoCompletionOrder {
-        self.completion_order
-    }
-
-    pub fn free_space(&self) -> Option<u64> {
-        self.free_space
-    }
-}
-
 /// Deterministic I/O counters accumulated by a [`super::Simulation`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SimIoStats {
@@ -104,7 +73,11 @@ impl FaultQueue {
     }
 
     pub(crate) fn take_chunk_read(&mut self) -> Option<ChunkReadFault> {
-        self.chunk_reads.pop_front()
+        let fault = self.chunk_reads.pop_front();
+        if matches!(fault, Some(ChunkReadFault::Error(_))) {
+            self.record_chunk_read(0);
+        }
+        fault
     }
 
     pub(crate) fn push_chunk_write(&mut self, kind: io::ErrorKind) {
@@ -112,7 +85,11 @@ impl FaultQueue {
     }
 
     pub(crate) fn take_chunk_write(&mut self) -> Option<io::ErrorKind> {
-        self.chunk_writes.pop_front()
+        let fault = self.chunk_writes.pop_front();
+        if fault.is_some() {
+            self.record_chunk_write(0);
+        }
+        fault
     }
 
     pub(crate) fn push_log_append(&mut self, fault: LogAppendFault) {
@@ -120,6 +97,7 @@ impl FaultQueue {
     }
 
     pub(crate) fn take_log_append(&mut self) -> Option<LogAppendFault> {
+        self.stats.log_appends += 1;
         self.log_appends.pop_front()
     }
 
@@ -131,10 +109,6 @@ impl FaultQueue {
     pub(crate) fn record_chunk_write(&mut self, bytes: usize) {
         self.stats.chunk_writes += 1;
         self.stats.bytes_written += bytes as u64;
-    }
-
-    pub(crate) fn record_log_append(&mut self) {
-        self.stats.log_appends += 1;
     }
 
     pub(crate) fn stats(&self) -> SimIoStats {

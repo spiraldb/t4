@@ -2,6 +2,7 @@
 //! with configurable completion ordering and fault injection.
 
 use std::collections::VecDeque;
+use std::io;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
@@ -23,26 +24,8 @@ pub(crate) struct SimDriver {
 
 struct SimInflightOp {
     submission_seq: u64,
-    op: SimOp,
-    user_data: u64,
+    entry: SubmissionEntry,
 }
-
-enum SimOp {
-    Read {
-        buf_ptr: *mut u8,
-        buf_len: u32,
-        at: FilePosition,
-    },
-    Write {
-        buf_ptr: *const u8,
-        buf_len: u32,
-        at: FilePosition,
-    },
-}
-
-// SAFETY: `SimDriver` is owned behind a mutex inside `SimCore`, and `BackendLoop` keeps
-// all read/write buffers alive until their completion events are reaped or aborted.
-unsafe impl Send for SimOp {}
 
 impl SimDriver {
     pub(crate) fn new(core: Arc<SimCore>, files: Vec<SimOpenFile>, queue_depth: usize) -> Self {
@@ -65,20 +48,82 @@ impl SimDriver {
             return false;
         }
         let op = self.inflight.remove(index);
-        let result = op.op.complete(&self.core, &self.files);
+        let result = self.complete_op(&op.entry);
         self.completions.push_back(CompletionEvent {
-            user_data: op.user_data,
+            user_data: op.entry.user_data(),
             result,
         });
         true
     }
 
-    /// Discards all unexecuted operations (used on process crash or abrupt teardown).
-    pub(crate) fn discard_all(&mut self) -> usize {
-        let count = self.inflight.len();
-        self.inflight.clear();
+    /// Discards all unexecuted operations and returns their `user_data` tags ordered by
+    /// `submission_seq` so `BackendLoop::abort_all` fails in-flight requests deterministically.
+    pub(crate) fn discard_all(&mut self) -> Vec<u64> {
         self.completions.clear();
-        count
+        let mut ops = std::mem::take(&mut self.inflight);
+        ops.sort_unstable_by_key(|op| op.submission_seq);
+        ops.into_iter().map(|op| op.entry.user_data()).collect()
+    }
+
+    fn complete_op(&self, entry: &SubmissionEntry) -> i32 {
+        match *entry {
+            SubmissionEntry::Read {
+                buf_ptr,
+                buf_len,
+                at,
+                ..
+            } => {
+                let fault = self.core.faults().take_chunk_read();
+                let max_bytes = match fault {
+                    Some(ChunkReadFault::Error(kind)) => return -FaultQueue::raw_os_error(kind),
+                    Some(ChunkReadFault::ShortRead(max_bytes)) => max_bytes,
+                    None => buf_len as usize,
+                };
+                // SAFETY: `BackendLoop` owns the read buffer until this completion is reaped.
+                let buf = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        buf_ptr.cast::<MaybeUninit<u8>>(),
+                        buf_len as usize,
+                    )
+                };
+                match self.files[at.file() as usize].read_at_uninit_capped(
+                    buf,
+                    at.offset(),
+                    max_bytes,
+                ) {
+                    Ok(n) => {
+                        self.core.faults().record_chunk_read(n);
+                        n as i32
+                    }
+                    Err(err) => Self::encode_io_error(&err),
+                }
+            }
+            SubmissionEntry::Write {
+                buf_ptr,
+                buf_len,
+                at,
+                ..
+            } => {
+                let fault = self.core.faults().take_chunk_write();
+                if let Some(kind) = fault {
+                    return -FaultQueue::raw_os_error(kind);
+                }
+                // SAFETY: `BackendLoop` owns the write buffer until this completion is reaped.
+                let bytes = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len as usize) };
+                match self.files[at.file() as usize].write_at(bytes, at.offset()) {
+                    Ok(n) => {
+                        self.core.faults().record_chunk_write(n);
+                        n as i32
+                    }
+                    Err(err) => Self::encode_io_error(&err),
+                }
+            }
+        }
+    }
+
+    fn encode_io_error(err: &io::Error) -> i32 {
+        -err.raw_os_error()
+            .unwrap_or_else(|| FaultQueue::raw_os_error(err.kind()))
     }
 
     fn file(&self, at: FilePosition) -> Result<&SimOpenFile> {
@@ -87,91 +132,6 @@ impl SimDriver {
             .ok_or(Error::InvalidArgument(
                 "an I/O names a file the worker hasn't",
             ))
-    }
-}
-
-impl SimOp {
-    fn complete(&self, core: &SimCore, files: &[SimOpenFile]) -> i32 {
-        match *self {
-            Self::Read {
-                buf_ptr,
-                buf_len,
-                at,
-            } => {
-                let fault = core.take_chunk_read_fault();
-                match fault {
-                    Some(ChunkReadFault::Error(kind)) => {
-                        core.record_chunk_read(0);
-                        -FaultQueue::raw_os_error(kind)
-                    }
-                    Some(ChunkReadFault::ShortRead(max_bytes)) => {
-                        // SAFETY: `BackendLoop` owns the read buffer until this completion is reaped.
-                        let buf = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                buf_ptr.cast::<MaybeUninit<u8>>(),
-                                buf_len as usize,
-                            )
-                        };
-                        match files[at.file() as usize].read_at_uninit_capped(
-                            buf,
-                            at.offset(),
-                            max_bytes,
-                        ) {
-                            Ok(n) => {
-                                core.record_chunk_read(n);
-                                n as i32
-                            }
-                            Err(err) => -err
-                                .raw_os_error()
-                                .unwrap_or_else(|| FaultQueue::raw_os_error(err.kind())),
-                        }
-                    }
-                    None => {
-                        // SAFETY: `BackendLoop` owns the read buffer until this completion is reaped.
-                        let buf = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                buf_ptr.cast::<MaybeUninit<u8>>(),
-                                buf_len as usize,
-                            )
-                        };
-                        match files[at.file() as usize].read_at_uninit_capped(
-                            buf,
-                            at.offset(),
-                            buf_len as usize,
-                        ) {
-                            Ok(n) => {
-                                core.record_chunk_read(n);
-                                n as i32
-                            }
-                            Err(err) => -err
-                                .raw_os_error()
-                                .unwrap_or_else(|| FaultQueue::raw_os_error(err.kind())),
-                        }
-                    }
-                }
-            }
-            Self::Write {
-                buf_ptr,
-                buf_len,
-                at,
-            } => {
-                if let Some(kind) = core.take_chunk_write_fault() {
-                    core.record_chunk_write(0);
-                    return -FaultQueue::raw_os_error(kind);
-                }
-                // SAFETY: `BackendLoop` owns the write buffer until this completion is reaped.
-                let bytes = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len as usize) };
-                match files[at.file() as usize].write_at(bytes, at.offset()) {
-                    Ok(n) => {
-                        core.record_chunk_write(n);
-                        n as i32
-                    }
-                    Err(err) => -err
-                        .raw_os_error()
-                        .unwrap_or_else(|| FaultQueue::raw_os_error(err.kind())),
-                }
-            }
-        }
     }
 }
 
@@ -185,40 +145,7 @@ impl IoDriver for SimDriver {
     }
 
     fn push_with_seq(&mut self, entry: SubmissionEntry, submission_seq: u64) -> Result<()> {
-        let (op, user_data) = match entry {
-            SubmissionEntry::Read {
-                buf_ptr,
-                buf_len,
-                at,
-                user_data,
-            } => {
-                self.file(at)?;
-                (
-                    SimOp::Read {
-                        buf_ptr,
-                        buf_len,
-                        at,
-                    },
-                    user_data,
-                )
-            }
-            SubmissionEntry::Write {
-                buf_ptr,
-                buf_len,
-                at,
-                user_data,
-            } => {
-                self.file(at)?;
-                (
-                    SimOp::Write {
-                        buf_ptr,
-                        buf_len,
-                        at,
-                    },
-                    user_data,
-                )
-            }
-        };
+        self.file(entry.position())?;
         let submission_seq = if submission_seq != 0 {
             submission_seq
         } else {
@@ -226,8 +153,7 @@ impl IoDriver for SimDriver {
         };
         self.inflight.push(SimInflightOp {
             submission_seq,
-            op,
-            user_data,
+            entry,
         });
         Ok(())
     }

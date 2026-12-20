@@ -474,8 +474,7 @@ impl SimOpenFile {
 
     pub(crate) fn append(&self, bytes: &[u8]) -> io::Result<()> {
         self.0.check_writable()?;
-        let fault = self.0.core.take_log_append_fault();
-        self.0.core.record_log_append();
+        let fault = self.0.core.faults().take_log_append();
         let mut disk = self.0.core.disk();
         self.0.check_epoch(&disk)?;
         match fault {
@@ -574,30 +573,30 @@ mod tests {
 
         // Write 2 pages -> free drops by 2 pages.
         fs.write(Path::new("a"), &two_pages).unwrap();
-        assert_eq!(sim.faults().free_space(), Some(budget - 2 * PAGE_SIZE_U64));
+        assert_eq!(sim.free_space(), Some(budget - 2 * PAGE_SIZE_U64));
 
         // Truncate to 1 page -> credits 1 page back.
         sim.truncate_file("a", PAGE_SIZE_U64).unwrap();
-        assert_eq!(sim.faults().free_space(), Some(budget - PAGE_SIZE_U64));
+        assert_eq!(sim.free_space(), Some(budget - PAGE_SIZE_U64));
 
         // Truncate to 0 -> recovers full budget.
         sim.truncate_file("a", 0).unwrap();
-        assert_eq!(sim.faults().free_space(), Some(budget));
+        assert_eq!(sim.free_space(), Some(budget));
 
         // Write 2 pages while keeping an open handle, then unlink: space stays allocated until close.
         let handle = fs.open_cache_file(Path::new("open"), false).unwrap();
         handle.write_at(&two_pages, 0).unwrap();
-        assert_eq!(sim.faults().free_space(), Some(budget - 2 * PAGE_SIZE_U64));
+        assert_eq!(sim.free_space(), Some(budget - 2 * PAGE_SIZE_U64));
 
         fs.remove(Path::new("open")).unwrap();
         assert_eq!(
-            sim.faults().free_space(),
+            sim.free_space(),
             Some(budget - 2 * PAGE_SIZE_U64),
             "unlinked open file must hold its pages until last handle drops"
         );
         drop(handle);
         assert_eq!(
-            sim.faults().free_space(),
+            sim.free_space(),
             Some(budget),
             "dropping last handle of unlinked file credits its pages once"
         );
@@ -605,13 +604,13 @@ mod tests {
         // Rename overwriting a target credits the replaced inode's pages.
         fs.write(Path::new("src"), &one_page).unwrap();
         fs.write(Path::new("dst"), &two_pages).unwrap();
-        assert_eq!(sim.faults().free_space(), Some(budget - 3 * PAGE_SIZE_U64));
+        assert_eq!(sim.free_space(), Some(budget - 3 * PAGE_SIZE_U64));
 
         fs.rename(Path::new("src"), Path::new("dst")).unwrap();
-        assert_eq!(sim.faults().free_space(), Some(budget - PAGE_SIZE_U64));
+        assert_eq!(sim.free_space(), Some(budget - PAGE_SIZE_U64));
 
         // Removing the remaining file recovers the full budget.
         fs.remove(Path::new("dst")).unwrap();
-        assert_eq!(sim.faults().free_space(), Some(budget));
+        assert_eq!(sim.free_space(), Some(budget));
     }
 }
