@@ -1,4 +1,5 @@
 pub mod disk_caches;
+pub mod fixture_pool;
 pub mod host_counters;
 pub mod io_latency;
 // Only Linux builds `ktls_transport`, its user; it is tested everywhere.

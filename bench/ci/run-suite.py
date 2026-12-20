@@ -251,6 +251,19 @@ def prlimit_flags() -> tuple[str, ...]:
     return tuple(flags)
 
 
+NVME_WORKLOAD_SETTLE_SECONDS = 20
+
+
+def settle_nvme_before_workloads(nvme_backed: bool, smoke: bool) -> None:
+    """Flush dirty buffers and let SSD background garbage collection settle symmetrically before tier_workload."""
+    if not nvme_backed or smoke:
+        return
+    sync_fn = getattr(os, "sync", None)
+    if sync_fn is not None:
+        sync_fn()
+    time.sleep(NVME_WORKLOAD_SETTLE_SECONDS)
+
+
 def prepare_host_memory(proc_vm_dir: Path = Path("/proc/sys/vm")) -> list[str]:
     """Flush clean page cache and compact buddy pages on Linux (root) before microbenches.
 
@@ -964,6 +977,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     raise
                 print("Skipping absent binary tier_workload (--allow-missing)", flush=True)
             if exe is not None:
+                settle_nvme_before_workloads(nvme_backed=args.nvme_backed, smoke=args.smoke)
                 wl_json = out_dir / "tier_workload.json"
                 wl_csv = out_dir / "tier_workload.csv"
                 with phase_temp_dirs(nvme_dirs, "t4-bench-workload-") as wl_dirs:

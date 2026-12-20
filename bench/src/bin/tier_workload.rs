@@ -110,6 +110,7 @@ struct WorkloadConfig {
     bypass_warmup_reads: u64,
     bypass_reads: u64,
     bypass_workers: usize,
+    widen_warmup_reads: u64,
     widen_reads: u64,
     widen_in_flight: usize,
     helper_memory_mib: u64,
@@ -152,6 +153,7 @@ impl WorkloadConfig {
                 bypass_warmup_reads: 8,
                 bypass_reads: 32,
                 bypass_workers: 4,
+                widen_warmup_reads: 8,
                 widen_reads: 32,
                 widen_in_flight: 8,
                 helper_memory_mib: 8,
@@ -190,6 +192,7 @@ impl WorkloadConfig {
                 bypass_warmup_reads: 1_024,
                 bypass_reads: 65_536,
                 bypass_workers: 16,
+                widen_warmup_reads: 256,
                 widen_reads: 4_096,
                 widen_in_flight: 64,
                 helper_memory_mib: 64,
@@ -789,8 +792,8 @@ impl<'a> WorkloadRunner<'a> {
             entries.extend(Self::spillover_paths(config));
         }
         if scenario.includes(ScenarioFilter::ColdBypass) {
-            let max_blocks =
-                (config.bypass_warmup_reads + config.bypass_reads).max(config.widen_reads);
+            let max_blocks = (config.bypass_warmup_reads + config.bypass_reads)
+                .max(config.widen_warmup_reads + config.widen_reads);
             entries.push((
                 Path::from("vectors/embeddings.vortex"),
                 max_blocks * BLOCK_BYTES,
@@ -1304,8 +1307,35 @@ impl<'a> WorkloadRunner<'a> {
         &self,
         fixture: &ColdPointFixture,
     ) -> Result<CaseResult, Error> {
+        let warmup_reads = self.config.widen_warmup_reads;
         let measured_reads = self.config.widen_reads;
+        let warmup = usize::try_from(warmup_reads)?;
         let measured = usize::try_from(measured_reads)?;
+
+        // Warm past the empty RAM + disk fill phase so measured p50 reflects steady-state
+        // widened reads + eviction instead of straddling the cold-cache fill transition.
+        if warmup > 0 {
+            let warmup_before = fixture.counter.counts();
+            Self::run_point_batch(
+                &fixture.handle,
+                &self.objects,
+                0..warmup,
+                self.config.widen_in_flight,
+            )
+            .await?;
+            let warmup_counts = fixture.counter.counts().since(&warmup_before);
+            let warmup_bytes = warmup_reads * BLOCK_BYTES;
+            if warmup_counts.gets() != warmup_reads || warmup_counts.get_bytes() != warmup_bytes {
+                return Err(format!(
+                    "cold_point_4k_widen warmup expected {warmup_reads} widened GETs ({warmup_bytes} bytes), \
+                     got {} GETs ({} bytes)",
+                    warmup_counts.gets(),
+                    warmup_counts.get_bytes()
+                )
+                .into());
+            }
+        }
+
         let probe = HostProbe::new(&[])?;
         let counts_before = fixture.counter.counts();
         let counters_before = probe.sample();
@@ -1313,7 +1343,7 @@ impl<'a> WorkloadRunner<'a> {
         let latencies = Self::run_point_batch(
             &fixture.handle,
             &self.objects,
-            0..measured,
+            warmup..warmup + measured,
             self.config.widen_in_flight,
         )
         .await?;
@@ -1323,6 +1353,17 @@ impl<'a> WorkloadRunner<'a> {
             .sample()
             .zip(counters_before)
             .map(|(after, before)| after.since(&before));
+
+        let expected_bytes = measured_reads * BLOCK_BYTES;
+        if counts.gets() != measured_reads || counts.get_bytes() != expected_bytes {
+            return Err(format!(
+                "cold_point_4k_widen expected {measured_reads} widened GETs ({expected_bytes} bytes), \
+                 got {} GETs ({} bytes)",
+                counts.gets(),
+                counts.get_bytes()
+            )
+            .into());
+        }
 
         Ok(ColdPointFixture::build_result(
             "cold_point_4k_widen",
@@ -2201,6 +2242,7 @@ mod tests {
         let full_cfg = WorkloadConfig::from_args(&full_args);
         assert_eq!(full_cfg.contended_fixtures, 5);
         assert_eq!(full_cfg.bypass_workers, 16);
+        assert_eq!(full_cfg.widen_warmup_reads, 256);
         assert_eq!(full_cfg.widen_in_flight, 64);
         assert!(full_cfg.bypass_warmup_reads > 0);
         assert!(full_cfg.bypass_reads > full_cfg.widen_reads);
@@ -2208,18 +2250,34 @@ mod tests {
         let smoke_args = Args::parse_from(["tier_workload", "--dir", "/tmp/unused", "--smoke"]);
         let smoke_cfg = WorkloadConfig::from_args(&smoke_args);
         assert_eq!(smoke_cfg.bypass_workers, 4);
+        assert_eq!(smoke_cfg.widen_warmup_reads, 8);
         assert_eq!(smoke_cfg.widen_in_flight, 8);
 
-        let objects = WorkloadRunner::build_objects(&full_cfg, ScenarioFilter::ColdBypass);
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        let objects = WorkloadRunner::build_objects(&full_cfg, ScenarioFilter::ColdBypass);
         let meta = rt
             .block_on(objects.head(&Path::from("vectors/embeddings.vortex")))
             .unwrap();
         assert_eq!(
             meta.size,
             (full_cfg.bypass_warmup_reads + full_cfg.bypass_reads) * BLOCK_BYTES
+        );
+
+        let mut widen_heavy_cfg = WorkloadConfig::from_args(&smoke_args);
+        widen_heavy_cfg.bypass_warmup_reads = 4;
+        widen_heavy_cfg.bypass_reads = 8;
+        widen_heavy_cfg.widen_warmup_reads = 16;
+        widen_heavy_cfg.widen_reads = 32;
+        let widen_objects =
+            WorkloadRunner::build_objects(&widen_heavy_cfg, ScenarioFilter::ColdBypass);
+        let widen_meta = rt
+            .block_on(widen_objects.head(&Path::from("vectors/embeddings.vortex")))
+            .unwrap();
+        assert_eq!(
+            widen_meta.size,
+            (widen_heavy_cfg.widen_warmup_reads + widen_heavy_cfg.widen_reads) * BLOCK_BYTES
         );
     }
 
@@ -2246,6 +2304,8 @@ mod tests {
         assert_eq!(results[0].fetched_bytes, config.bypass_reads * POINT_BYTES);
         assert_eq!(results[1].name, "cold_point_4k_widen");
         assert_eq!(results[1].ops, config.widen_reads);
+        assert_eq!(results[1].source_gets, config.widen_reads);
+        assert_eq!(results[1].fetched_bytes, config.widen_reads * BLOCK_BYTES);
         assert!(root.path().join("t4-bypass.cache").exists());
         assert!(root.path().join("t4-widen.cache").exists());
     }

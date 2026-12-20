@@ -1553,5 +1553,142 @@ class TestPrepareHostMemory(unittest.TestCase):
                 self.assertEqual(prep_mock.call_count, expected_calls)
 
 
+class TestSettleNvmeBeforeWorkloads(unittest.TestCase):
+    def test_skips_when_not_nvme_backed_or_smoke(self) -> None:
+        for nvme_backed, smoke in ((False, False), (True, True), (False, True)):
+            with (
+                mock.patch.object(run_suite.os, "sync", create=True) as sync_mock,
+                mock.patch.object(run_suite.time, "sleep") as sleep_mock,
+            ):
+                run_suite.settle_nvme_before_workloads(nvme_backed=nvme_backed, smoke=smoke)
+                sync_mock.assert_not_called()
+                sleep_mock.assert_not_called()
+
+    def test_syncs_then_sleeps_when_nvme_backed_and_not_smoke(self) -> None:
+        events: list[tuple[str, Any]] = []
+        with (
+            mock.patch.object(
+                run_suite.os,
+                "sync",
+                side_effect=lambda: events.append(("sync", None)),
+                create=True,
+            ),
+            mock.patch.object(
+                run_suite.time,
+                "sleep",
+                side_effect=lambda secs: events.append(("sleep", secs)),
+            ),
+        ):
+            run_suite.settle_nvme_before_workloads(nvme_backed=True, smoke=False)
+        self.assertEqual(
+            events,
+            [("sync", None), ("sleep", run_suite.NVME_WORKLOAD_SETTLE_SECONDS)],
+        )
+
+    def test_cmd_run_workloads_settles_only_when_nvme_backed_non_smoke_and_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins = tmp_path / "bins"
+            bins.mkdir()
+            nvme0 = tmp_path / "nvme0"
+            nvme0.mkdir()
+            write_executable(bins / "tier_workload", TestKeepTempDirs.FAKE_TIER_WORKLOAD_KEEP)
+
+            # 1. Full NVMe-backed workloads run: sync -> sleep(20) -> tier_workload.
+            events: list[str] = []
+            real_run_cmd = run_suite.run_cmd
+
+            def spy_run_cmd(cmd: list[str], **kw: Any) -> Any:
+                events.append(f"run:{Path(cmd[0]).name}")
+                return real_run_cmd(cmd, **kw)
+
+            full_args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(tmp_path / "out-full"),
+                    "--suite",
+                    "workloads",
+                    "--nvme-backed",
+                ]
+            )
+            with (
+                mock.patch.object(
+                    run_suite.os,
+                    "sync",
+                    side_effect=lambda: events.append("sync"),
+                    create=True,
+                ),
+                mock.patch.object(
+                    run_suite.time,
+                    "sleep",
+                    side_effect=lambda secs: events.append(f"sleep:{secs}"),
+                ),
+                mock.patch.object(run_suite, "run_cmd", side_effect=spy_run_cmd),
+            ):
+                self.assertEqual(run_suite.cmd_run(full_args), 0)
+            self.assertEqual(
+                events,
+                ["sync", f"sleep:{run_suite.NVME_WORKLOAD_SETTLE_SECONDS}", "run:tier_workload"],
+            )
+
+            # 2. Smoke or non-NVMe runs skip settle.
+            for extra_flags, tag in (
+                (["--nvme-backed", "--smoke"], "smoke"),
+                ([], "non-nvme"),
+            ):
+                args = run_suite.build_parser().parse_args(
+                    [
+                        "run",
+                        "--target-dir",
+                        str(bins),
+                        "--nvme-dirs",
+                        str(nvme0),
+                        "--out-dir",
+                        str(tmp_path / f"out-{tag}"),
+                        "--suite",
+                        "workloads",
+                        *extra_flags,
+                    ]
+                )
+                with (
+                    mock.patch.object(run_suite.os, "sync", create=True) as sync_mock,
+                    mock.patch.object(run_suite.time, "sleep") as sleep_mock,
+                ):
+                    self.assertEqual(run_suite.cmd_run(args), 0)
+                sync_mock.assert_not_called()
+                sleep_mock.assert_not_called()
+
+            # 3. Missing tier_workload with --allow-missing skips settle.
+            empty_bins = tmp_path / "empty-bins"
+            empty_bins.mkdir()
+            missing_args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(empty_bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(tmp_path / "out-missing"),
+                    "--suite",
+                    "workloads",
+                    "--nvme-backed",
+                    "--allow-missing",
+                ]
+            )
+            with (
+                mock.patch.object(run_suite.os, "sync", create=True) as sync_mock,
+                mock.patch.object(run_suite.time, "sleep") as sleep_mock,
+            ):
+                self.assertEqual(run_suite.cmd_run(missing_args), 0)
+            sync_mock.assert_not_called()
+            sleep_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

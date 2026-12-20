@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -21,6 +21,7 @@ use t4::{
     FileHandle, PAGE_SIZE_U64, RemoteByteStream, RemoteCache, RemoteFile, RemoteResult,
     RemoteStorage, T4Caching,
 };
+use t4_bench::fixture_pool::FixturePool;
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 #[cfg(feature = "mimalloc")]
@@ -469,89 +470,6 @@ fn object_store_get_range_warm(bencher: Bencher, len: u64) {
     bencher
         .counter(BytesCount::new(len))
         .bench_local(|| fixture.get_range_hot(len));
-}
-
-/// Keeps `count` live fixtures simultaneously so `mimalloc` assigns distinct heap/physical pages
-/// (and CMN-700 HN-F slices on Graviton4) across fixtures, and rotates away from single-fixture
-/// L2 cache-capacity cliffs (such as 1 MiB -> 1 MiB copies sitting at Neoverse V2's 2 MiB L2).
-///
-/// Divan invokes `with_inputs` `sample_size` times per thread before its start barrier (outside the
-/// timed loop), runs `bench_refs` / `bench_local_refs` over the stored `FixtureLease`s with zero
-/// atomics inside the timed loop, and drops every lease after `sync_threads(false)` before starting
-/// the next round. Tracking `(slot, live_leases)` in one `AtomicU64` (top 3 bits bounded slot
-/// index, low 61 bits live lease count) advances the fixture slot exactly once per round (whenever
-/// `live_leases` transitions `0 -> 1`), so all threads in every round hit the exact same fixture
-/// regardless of `--threads`, `--sample-size`, `--sample-count`, or `--smoke`.
-struct FixturePool<T> {
-    fixtures: Vec<T>,
-    state: AtomicU64,
-}
-
-impl<T> FixturePool<T> {
-    const SLOT_SHIFT: u32 = 61;
-    const LIVE_MASK: u64 = (1u64 << Self::SLOT_SHIFT) - 1;
-    const MAX_FIXTURES: usize = 1 << (64 - Self::SLOT_SHIFT);
-
-    fn new(count: usize, mut build: impl FnMut() -> T) -> Self {
-        assert!(
-            count > 0 && count <= Self::MAX_FIXTURES,
-            "FixturePool count {count} must be in 1..={}",
-            Self::MAX_FIXTURES
-        );
-        let fixtures = (0..count).map(|_| build()).collect();
-        // Start at the last slot so the very first `0 -> 1` transition advances to slot 0.
-        let initial_state = ((count - 1) as u64) << Self::SLOT_SHIFT;
-        Self {
-            fixtures,
-            state: AtomicU64::new(initial_state),
-        }
-    }
-
-    fn acquire(&self) -> FixtureLease<'_, T> {
-        let mut current = self.state.load(Ordering::Acquire);
-        loop {
-            let slot = (current >> Self::SLOT_SHIFT) as usize;
-            let live = current & Self::LIVE_MASK;
-            let (next_slot, next_live) = if live == 0 {
-                ((slot + 1) % self.fixtures.len(), 1)
-            } else {
-                assert!(live < Self::LIVE_MASK, "FixtureLease count overflowed");
-                (slot, live + 1)
-            };
-            let next = ((next_slot as u64) << Self::SLOT_SHIFT) | next_live;
-            match self.state.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return FixtureLease {
-                        pool: self,
-                        fixture: &self.fixtures[next_slot],
-                    };
-                }
-                Err(observed) => current = observed,
-            }
-        }
-    }
-}
-
-struct FixtureLease<'a, T> {
-    pool: &'a FixturePool<T>,
-    fixture: &'a T,
-}
-
-impl<T> FixtureLease<'_, T> {
-    fn fixture(&self) -> &T {
-        self.fixture
-    }
-}
-
-impl<T> Drop for FixtureLease<'_, T> {
-    fn drop(&mut self) {
-        self.pool.state.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 // Pool 5 live PinsExhaustedFixture instances (5 × 1 MiB unpinned source chunks) so the 1 MiB copy
