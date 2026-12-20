@@ -120,10 +120,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential pkg-config clang libclang-dev xfsprogs
 
-      - name: Install stable Rust toolchain
+      - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
+          toolchain: "1.99.1"
 
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -284,8 +284,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           regressions="$(jq -r '.regressions' "$RUNNER_TEMP/results/comparison.json")"
+          missing="$(jq -r '.missing // 0' "$RUNNER_TEMP/results/comparison.json")"
           threshold="$(jq -r '.threshold_pct' "$RUNNER_TEMP/results/comparison.json")"
-          echo "::error::Paired benchmark comparison detected ${regressions} regression(s) exceeding ${threshold}% threshold."
+          echo "::error::Paired benchmark comparison failed: ${regressions} regression(s) exceeding ${threshold}% threshold and ${missing} missing benchmark(s)."
           exit 1
 
   comment:

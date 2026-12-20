@@ -274,9 +274,14 @@
                 benchSmokeArgs
                 // {
                   cargoArtifacts = benchSmokeArtifacts;
+                  nativeBuildInputs = (benchSmokeArgs.nativeBuildInputs or [ ]) ++ [
+                    pkgs.bash
+                    pkgs.python3
+                  ];
                   doCheck = false;
                   doInstallCargoArtifacts = false;
                   buildPhaseCargoCommand = ''
+                    python3 -B -m unittest discover -s bench/ci -p 'test_*.py'
                     cargoWithProfile test --locked --offline --package t4-bench --lib --benches
                     cargoWithProfile build --locked --offline --package t4-bench --bin tier_workload --bin cold_reads --bin disk_restart
                     bin_dir="''${CARGO_TARGET_DIR:-target}/debug"

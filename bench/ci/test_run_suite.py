@@ -7,6 +7,7 @@ import importlib.util
 import json
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,6 +86,41 @@ cache_paths                   fastest       │ slowest       │ median        
         self.assertEqual(by_id["micro/cache_paths/cold_lookup/miss_ms"]["value"], 2_500_000.0)
         self.assertEqual(by_id["micro/cache_paths/tail_sec"]["value"], 1_000_000_000.0)
         self.assertFalse(by_id["micro/cache_paths/warm_ram_4k"]["higher_is_better"])
+
+    def test_parses_two_level_threads_and_args_hierarchy_without_collision(self) -> None:
+        sample = """\
+Timer precision: 41 ns
+cache_paths                       fastest       │ slowest       │ median        │ mean          │ samples │ iters
+├─ contended_try_read_memory_hit                │               │               │               │         │
+│  ├─ 4096                                      │               │               │               │         │
+│  │  ├─ t=1                      6.082 µs      │ 6.082 µs      │ 6.082 µs      │ 6.082 µs      │ 1       │ 1
+│  │  │                           673.3 MB/s    │ 673.3 MB/s    │ 673.3 MB/s    │ 673.3 MB/s    │         │
+│  │  ╰─ t=16                     332.7 ns      │ 3.457 µs      │ 833.2 ns      │ 1.413 µs      │ 16      │ 16
+│  ╰─ 1048576                                   │               │               │               │         │
+│     ╰─ t=16                     166.7 ns      │ 4.166 µs      │ 1.166 µs      │ 1.244 µs      │ 16      │ 16
+╰─ contended_warm_ram_read                      │               │               │               │         │
+   ╰─ 4096                                      │               │               │               │         │
+      ╰─ t=16                     499.7 ns      │ 14.33 µs      │ 2.52 µs       │ 4.054 µs      │ 16      │ 16
+"""
+        records = run_suite.parse_divan_output("cache_paths", sample)
+        by_id = {r["id"]: r for r in records}
+        self.assertEqual(
+            set(by_id),
+            {
+                "micro/cache_paths/contended_try_read_memory_hit/4096/t=1",
+                "micro/cache_paths/contended_try_read_memory_hit/4096/t=16",
+                "micro/cache_paths/contended_try_read_memory_hit/1048576/t=16",
+                "micro/cache_paths/contended_warm_ram_read/4096/t=16",
+            },
+        )
+        self.assertEqual(
+            by_id["micro/cache_paths/contended_try_read_memory_hit/4096/t=16"]["value"],
+            833.2,
+        )
+        self.assertEqual(
+            by_id["micro/cache_paths/contended_warm_ram_read/4096/t=16"]["value"],
+            2520.0,
+        )
 
 
 class TestParseDiskRestartCsv(unittest.TestCase):
@@ -386,25 +422,89 @@ class TestCmdCompare(unittest.TestCase):
         self.assertEqual(rc_zero, 1)
         self.assertEqual(summary_zero["regressions"], 1)
 
+    def test_missing_benchmark_is_reported_and_fails_gate(self) -> None:
+        base = [
+            {
+                "id": "nvme/cold_reads/t4/throughput",
+                "suite": "nvme",
+                "name": "cold_reads::t4 (throughput)",
+                "metric": "gb_per_s",
+                "value": 10.0,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            },
+            {
+                "id": "micro/cache_paths/warm_ram_read/4096",
+                "suite": "micro",
+                "name": "cache_paths::warm_ram_read/4096",
+                "metric": "median_ns",
+                "value": 180.0,
+                "unit": "ns",
+                "higher_is_better": False,
+            },
+        ]
+        # Head drops warm_ram_read/4096 while cold_reads is unchanged.
+        head = [dict(base[0], value=10.0)]
+        rc_fail, summary_fail, md_fail = self._run_compare(base, head, fail_on_regression=True)
+        self.assertEqual(rc_fail, 1)
+        self.assertEqual(summary_fail["regressions"], 0)
+        self.assertEqual(summary_fail["missing"], 1)
+        self.assertEqual(summary_fail["compared"], 1)
+        by_id = {c["id"]: c for c in summary_fail["comparisons"]}
+        self.assertEqual(by_id["micro/cache_paths/warm_ram_read/4096"]["status"], "missing")
+        self.assertIsNone(by_id["micro/cache_paths/warm_ram_read/4096"]["head"])
+        self.assertIn("❌", md_fail)
+        self.assertIn("1 missing benchmark(s)", md_fail)
+
+        # Without --fail-on-regression, exit code remains 0 while still reporting missing.
+        rc_no_gate, summary_no_gate, _ = self._run_compare(base, head, fail_on_regression=False)
+        self.assertEqual(rc_no_gate, 0)
+        self.assertEqual(summary_no_gate["missing"], 1)
+
 
 class TestColdReadsMultiDirProbing(unittest.TestCase):
-    FAKE_DISK_RESTART = """\
-#!/usr/bin/env python3
+    FAKE_DISK_RESTART_LEGACY = f"""\
+#!{sys.executable}
 import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: disk_restart --dir <DIR> --out <OUT>")
+    sys.exit(0)
+if "--churn" in args:
+    sys.stderr.write("error: unexpected argument '--churn'\\n")
+    sys.exit(2)
 out = Path(args[args.index("--out") + 1])
 label = args[args.index("--label") + 1]
 out.write_text(
     "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\\n"
-    f"{label},1,8,4,2,4096,1.500,3.250,0\\n",
+    f"{{label}},1,8,4,2,4096,1.500,3.250,0\\n",
     encoding="utf-8",
 )
 """
 
-    FAKE_COLD_SINGLE_DIR = """\
-#!/usr/bin/env python3
+    FAKE_DISK_RESTART_CHURN = f"""\
+#!{sys.executable}
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: disk_restart --dir <DIR> --churn --out <OUT>")
+    sys.exit(0)
+out = Path(args[args.index("--out") + 1])
+label = args[args.index("--label") + 1]
+log_bytes = 8192 if "--churn" in args else 4096
+out.write_text(
+    "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\\n"
+    f"{{label}},1,8,4,2,{{log_bytes}},1.500,3.250,0\\n",
+    encoding="utf-8",
+)
+"""
+
+    FAKE_COLD_SINGLE_DIR = f"""\
+#!{sys.executable}
 import sys
 from pathlib import Path
 
@@ -420,13 +520,13 @@ label = args[args.index("--label") + 1]
 blocks = args[args.index("--blocks") + 1]
 out.write_text(
     "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,misses,wrong,source_gets\\n"
-    f"T4,{label},1,{blocks},4,0.500,4.200,100.0,250.0,400.0,0,0,0\\n",
+    f"T4,{{label}},1,{{blocks}},4,0.500,4.200,100.0,250.0,400.0,0,0,0\\n",
     encoding="utf-8",
 )
 """
 
-    FAKE_COLD_MULTI_DIR = """\
-#!/usr/bin/env python3
+    FAKE_COLD_MULTI_DIR = f"""\
+#!{sys.executable}
 import sys
 from pathlib import Path
 
@@ -441,26 +541,34 @@ dirs = [args[i + 1] for i, a in enumerate(args) if a == "--dir"]
 gb_per_s = 12.600 if len(dirs) > 1 else 4.200
 out.write_text(
     "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,misses,wrong,source_gets\\n"
-    f"T4,{label},1,{blocks},4,0.500,{gb_per_s:.3f},100.0,250.0,400.0,0,0,0\\n",
+    f"T4,{{label}},1,{{blocks}},4,0.500,{{gb_per_s:.3f}},100.0,250.0,400.0,0,0,0\\n",
     encoding="utf-8",
 )
 """
 
-    def test_supports_multi_dir_detection(self) -> None:
+    def test_supports_multi_dir_and_churn_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             single = write_executable(tmp_path / "cold_single", self.FAKE_COLD_SINGLE_DIR)
             multi = write_executable(tmp_path / "cold_multi", self.FAKE_COLD_MULTI_DIR)
+            legacy_restart = write_executable(
+                tmp_path / "restart_legacy", self.FAKE_DISK_RESTART_LEGACY
+            )
+            churn_restart = write_executable(
+                tmp_path / "restart_churn", self.FAKE_DISK_RESTART_CHURN
+            )
             self.assertFalse(run_suite.supports_multi_dir(single))
             self.assertTrue(run_suite.supports_multi_dir(multi))
+            self.assertFalse(run_suite.supports_churn_flag(legacy_restart))
+            self.assertTrue(run_suite.supports_churn_flag(churn_restart))
 
-    def test_cmd_run_nvme_single_dir_binary_skips_striped_cleanly(self) -> None:
+    def test_cmd_run_nvme_single_dir_binary_skips_striped_and_churn_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             bin_dir = tmp_path / "bins"
             bin_dir.mkdir()
             write_executable(bin_dir / "cold_reads", self.FAKE_COLD_SINGLE_DIR)
-            write_executable(bin_dir / "disk_restart", self.FAKE_DISK_RESTART)
+            write_executable(bin_dir / "disk_restart", self.FAKE_DISK_RESTART_LEGACY)
             nvme0, nvme1 = tmp_path / "nvme0", tmp_path / "nvme1"
             out_dir = tmp_path / "out"
 
@@ -486,14 +594,16 @@ out.write_text(
             ids = {r["id"] for r in payload["results"]}
             self.assertIn("nvme/cold_reads/t4/throughput", ids)
             self.assertNotIn("nvme/cold_reads/t4-striped/throughput", ids)
+            self.assertIn("nvme/disk_restart/smoke-4m/build_ms", ids)
+            self.assertNotIn("nvme/disk_restart/smoke-churn/build_ms", ids)
 
-    def test_cmd_run_nvme_multi_dir_binary_runs_both_single_and_striped(self) -> None:
+    def test_cmd_run_nvme_multi_dir_binary_runs_both_single_striped_and_churn(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             bin_dir = tmp_path / "bins"
             bin_dir.mkdir()
             write_executable(bin_dir / "cold_reads", self.FAKE_COLD_MULTI_DIR)
-            write_executable(bin_dir / "disk_restart", self.FAKE_DISK_RESTART)
+            write_executable(bin_dir / "disk_restart", self.FAKE_DISK_RESTART_CHURN)
             nvme0, nvme1 = tmp_path / "nvme0", tmp_path / "nvme1"
             out_dir = tmp_path / "out"
 
@@ -519,6 +629,11 @@ out.write_text(
             self.assertIn("nvme/cold_reads/t4/throughput", by_id)
             self.assertIn("nvme/cold_reads/t4-striped/throughput", by_id)
             self.assertIn("nvme/cold_reads/t4-striped/p99_us", by_id)
+            self.assertIn("nvme/disk_restart/64m-churn/log_replay_ms", by_id)
+            self.assertEqual(
+                by_id["nvme/disk_restart/64m-churn/log_replay_ms"]["details"]["log_bytes"],
+                8192,
+            )
             self.assertEqual(by_id["nvme/cold_reads/t4/throughput"]["value"], 4.2)
             self.assertEqual(by_id["nvme/cold_reads/t4-striped/throughput"]["value"], 12.6)
             # Non-smoke cold_reads uses 16384 blocks (16 GiB).

@@ -45,20 +45,22 @@ def parse_time_to_ns(token: str) -> float | None:
 def parse_divan_output(suite_name: str, text: str) -> list[dict[str, Any]]:
     """Parse `--color never` divan output into normalized latency records (median_ns)."""
     records: list[dict[str, Any]] = []
-    current_group: str | None = None
+    group_stack: list[str] = []
 
     for raw_line in text.splitlines():
         match = DIVAN_BRANCH_RE.match(raw_line)
         if not match:
             continue
         prefix = match.group("prefix")
+        depth = len(prefix) // 3
         rest = match.group("rest")
         cols = [part.strip() for part in rest.split("│")]
         head = cols[0]
 
         # Group header lines have no timing columns (all remaining columns are blank).
         if len(cols) >= 4 and all(col == "" for col in cols[1:]):
-            current_group = head
+            del group_stack[depth:]
+            group_stack.append(head)
             continue
 
         if len(cols) < 6:
@@ -76,12 +78,8 @@ def parse_divan_output(suite_name: str, text: str) -> list[dict[str, Any]]:
             continue
 
         leaf_name = " ".join(head_parts[:-2])
-        nested = len(prefix) > 0
-        if nested and current_group:
-            full_name = f"{current_group}/{leaf_name}"
-        else:
-            current_group = None
-            full_name = leaf_name
+        del group_stack[depth:]
+        full_name = "/".join([*group_stack, leaf_name])
 
         samples = int(cols[4]) if cols[4].isdigit() else None
         iters = int(cols[5]) if cols[5].isdigit() else None
@@ -193,9 +191,22 @@ def collect_system_info(
                 kib = int(line.split()[1])
                 mem_gib = round(kib / (1024 * 1024), 1)
                 break
+    rustc_version = "unknown"
+    if shutil.which("rustc"):
+        rustc_proc = subprocess.run(
+            ["rustc", "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if rustc_proc.returncode == 0 and rustc_proc.stdout.strip():
+            rustc_version = rustc_proc.stdout.strip()
     return {
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "commit": commit,
+        "rustc_version": rustc_version,
         "hostname": platform.node(),
         "os": platform.system(),
         "kernel": platform.release(),
@@ -346,7 +357,9 @@ def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
     for item in data:
         case = item["case"]
         cpu_seconds = item.get("cpu_seconds")
-        is_latency_primary = case.startswith(("warm_", "cold_point_", "cold_tail_"))
+        is_latency_primary = case.startswith(
+            ("warm_", "cold_point_", "cold_tail_", "net_straggler_")
+        )
         if is_latency_primary:
             details: dict[str, Any] = {
                 "p99_ns": item["p99_ns"],
@@ -603,6 +616,19 @@ def supports_multi_dir(cold_exe: Path) -> bool:
     )
 
 
+def supports_churn_flag(restart_exe: Path) -> bool:
+    """Return True when disk_restart accepts --churn (post-v0.3.2)."""
+    help_proc = subprocess.run(
+        [str(restart_exe), "--help"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    return "--churn" in help_proc.stdout
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     started_all = time.monotonic()
     target_dir = Path(args.target_dir).resolve()
@@ -765,12 +791,26 @@ def cmd_run(args: argparse.Namespace) -> int:
                 )
 
         restart_exe = find_executable(target_dir, "disk_restart")
-        restart_cases = (
-            [("smoke-4m", 8, 4, 1, 4, 4)]
+        restart_cases: list[tuple[str, int, int, int, int, int, bool]] = (
+            [("smoke-4m", 8, 4, 1, 4, 4, False)]
             if args.smoke
-            else [("64m-files", 8192, 64, 2, 64, 64), ("1m-files", 2048, 1, 2, 64, 64)]
+            else [
+                ("64m-files", 8192, 64, 2, 64, 64, False),
+                ("1m-files", 2048, 1, 2, 64, 64, False),
+            ]
         )
-        for case_name, blocks, file_blocks, restarts, in_flight, mem_mib in restart_cases:
+        if supports_churn_flag(restart_exe):
+            if args.smoke:
+                restart_cases.append(("smoke-churn", 8, 4, 1, 4, 4, True))
+            else:
+                restart_cases.append(("64m-churn", 4096, 64, 2, 64, 64, True))
+        else:
+            print(
+                "Skipping churn disk_restart case (binary does not support --churn)",
+                flush=True,
+            )
+
+        for case_name, blocks, file_blocks, restarts, in_flight, mem_mib, churn in restart_cases:
             restart_csv = out_dir / f"disk_restart-{case_name}.csv"
             restart_dirs = [
                 Path(tempfile.mkdtemp(prefix=f"t4-bench-restart-{case_name}-", dir=d))
@@ -795,6 +835,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "--out",
                 str(restart_csv),
             ]
+            if churn:
+                cmd.append("--churn")
             try:
                 run_cmd(
                     cmd,
@@ -829,12 +871,15 @@ def cmd_compare(args: argparse.Namespace) -> int:
     fail_on_regression = bool(getattr(args, "fail_on_regression", False))
 
     comparisons: list[dict[str, Any]] = []
+    seen_head_ids: set[str] = set()
     regressions = 0
     improvements = 0
     new_benches = 0
+    missing_benches = 0
 
     for head_rec in head_data["results"]:
         rec_id = head_rec["id"]
+        seen_head_ids.add(rec_id)
         base_rec = base_map.get(rec_id)
         if base_rec is None:
             new_benches += 1
@@ -893,20 +938,49 @@ def cmd_compare(args: argparse.Namespace) -> int:
             }
         )
 
+    for base_rec in base_data["results"]:
+        rec_id = base_rec["id"]
+        if rec_id in seen_head_ids:
+            continue
+        missing_benches += 1
+        comparisons.append(
+            {
+                "id": rec_id,
+                "suite": base_rec["suite"],
+                "name": base_rec["name"],
+                "unit": base_rec["unit"],
+                "higher_is_better": bool(base_rec["higher_is_better"]),
+                "base": float(base_rec["value"]),
+                "head": None,
+                "delta_pct": None,
+                "status": "missing",
+            }
+        )
+
     system = head_data["system"]
     base_sha = (args.base_sha or base_data["system"].get("commit", "base"))[:10]
     head_sha = (args.head_sha or system.get("commit", "head"))[:10]
-    compared = len(comparisons) - new_benches
-    if compared == 0:
-        status_badge = f"ℹ️ Insufficient baseline coverage (0 comparable, {new_benches} new)"
+    compared = len(comparisons) - new_benches - missing_benches
+    if regressions > 0 and missing_benches > 0:
+        status_badge = (
+            f"⚠️ {regressions} regression(s) (> {threshold:.0f}%), "
+            f"{missing_benches} missing benchmark(s)"
+        )
     elif regressions > 0:
         status_badge = f"⚠️ {regressions} regression(s) (> {threshold:.0f}%)"
+    elif missing_benches > 0:
+        status_badge = f"⚠️ {missing_benches} missing benchmark(s)"
+    elif compared == 0:
+        status_badge = f"ℹ️ Insufficient baseline coverage (0 comparable, {new_benches} new)"
     else:
         status_badge = f"✅ No regressions > {threshold:.0f}% ({compared} compared)"
     lines = [
         f"## t4 Benchmark Comparison: `{base_sha}` → `{head_sha}`",
         "",
-        f"**{status_badge}** · {improvements} improvement(s) · {new_benches} new benchmark(s)",
+        (
+            f"**{status_badge}** · {improvements} improvement(s) · "
+            f"{new_benches} new · {missing_benches} missing"
+        ),
         "",
         (
             f"- **Host:** `{system['arch']}` · `{system['cpu_count']}` CPUs "
@@ -930,6 +1004,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
         lines.append("| Benchmark | Base | Head | Delta | Status |")
         lines.append("| --- | ---: | ---: | ---: | --- |")
         for c in group:
+            if c["head"] is None:
+                base_str = format_value(c["base"], c["unit"])
+                lines.append(f"| `{c['name']}` | {base_str} | **—** | missing | ❌ |")
+                continue
             head_str = format_value(c["head"], c["unit"])
             if c["base"] is None:
                 base_str = "—"
@@ -954,11 +1032,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "regressions": regressions,
         "improvements": improvements,
         "new": new_benches,
+        "missing": missing_benches,
         "comparisons": comparisons,
     }
     Path(args.out_json).write_text(json.dumps(summary_json, indent=2) + "\n", encoding="utf-8")
     print(markdown)
-    if fail_on_regression and regressions > 0:
+    if fail_on_regression and (regressions > 0 or missing_benches > 0):
         return 1
     return 0
 
