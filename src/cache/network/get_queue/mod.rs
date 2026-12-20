@@ -19,6 +19,7 @@ use crate::io::sync::{Arc, Mutex, MutexGuard};
 pub(super) struct GetQueue {
     most: u64,
     merged_up_to: u64,
+    track_stalls: bool,
     progress_epoch: AtomicU64,
     state: Mutex<QueueState>,
 }
@@ -38,10 +39,11 @@ pub(super) enum JoinedOutcome {
 }
 
 impl GetQueue {
-    pub(super) fn new(most: NonZeroU64, merged_up_to: u64) -> Self {
+    pub(super) fn new(most: NonZeroU64, merged_up_to: u64, track_stalls: bool) -> Self {
         Self {
             most: most.get(),
             merged_up_to,
+            track_stalls,
             progress_epoch: AtomicU64::new(1),
             state: Mutex::default(),
         }
@@ -59,6 +61,10 @@ impl GetQueue {
         allow_merge: bool,
         wait: Option<(Duration, &Sleep)>,
     ) -> GetTurn {
+        debug_assert!(
+            wait.is_none() || self.track_stalls,
+            "wait timeout requires stall tracking on GetQueue"
+        );
         let cost = (bytes.end - bytes.start) * u64::from(requests.get());
         let waiting = {
             let mut state = self.state();
@@ -82,23 +88,37 @@ impl GetQueue {
     }
 
     fn start_place(self: &Arc<Self>, state: &mut QueueState, cost: u64) -> GetPlace {
+        let active = if self.track_stalls {
+            ActivePermit::Tracked(state.start_active(cost))
+        } else {
+            state.in_flight += cost;
+            ActivePermit::Untracked(cost)
+        };
         GetPlace {
             queue: Arc::clone(self),
-            active: state.start_active(cost),
+            active,
         }
     }
 
-    fn give_back(self: &Arc<Self>, done: &Arc<ActiveGet>) {
+    fn give_back(self: &Arc<Self>, done: &ActivePermit) {
         let turns = {
             let mut state = self.state();
-            if let Some(at) = state.active.iter().position(|a| Arc::ptr_eq(a, done)) {
-                state.active.swap_remove(at);
+            match done {
+                ActivePermit::Untracked(cost) => {
+                    state.in_flight -= *cost;
+                    self.admit(&mut state)
+                }
+                ActivePermit::Tracked(done) => {
+                    if let Some(at) = state.active.iter().position(|a| Arc::ptr_eq(a, done)) {
+                        state.active.swap_remove(at);
+                    }
+                    let turns = self.admit(&mut state);
+                    if !done.is_stalled() || !turns.is_empty() {
+                        self.progress_epoch.fetch_add(1, Ordering::AcqRel);
+                    }
+                    turns
+                }
             }
-            let turns = self.admit(&mut state);
-            if !done.is_stalled() || !turns.is_empty() {
-                self.progress_epoch.fetch_add(1, Ordering::AcqRel);
-            }
-            turns
         };
         for (slot, turn) in turns {
             slot.hand(turn);
@@ -201,7 +221,7 @@ impl GetQueue {
         let mut turns = Vec::with_capacity(members.len() + 1);
         let mut parts = VecDeque::with_capacity(members.len());
         for member in members {
-            let handoff = Arc::new(Handoff::new(Arc::clone(&place.active)));
+            let handoff = Arc::new(Handoff::new(place.active.tracked()));
             let bytes = member.merged_bytes().expect("merged").clone();
             parts.push_back(JoinedPart::new(bytes, Arc::clone(&handoff)));
             turns.push((member.turn, GetTurn::Joined(JoinedGet { handoff })));
@@ -219,7 +239,7 @@ impl GetQueue {
             }
             // A GET too big for the room left held up those behind it.
             let turns = self.admit(&mut state);
-            if !turns.is_empty() {
+            if self.track_stalls && !turns.is_empty() {
                 self.progress_epoch.fetch_add(1, Ordering::AcqRel);
             }
             turns
@@ -258,6 +278,21 @@ impl GetQueue {
 }
 
 #[derive(Debug)]
+enum ActivePermit {
+    Untracked(u64),
+    Tracked(Arc<ActiveGet>),
+}
+
+impl ActivePermit {
+    fn tracked(&self) -> Option<Arc<ActiveGet>> {
+        match self {
+            Self::Untracked(_) => None,
+            Self::Tracked(active) => Some(Arc::clone(active)),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct ActiveGet {
     cost: u64,
     stalled_at: AtomicU64,
@@ -273,6 +308,7 @@ impl ActiveGet {
 
 #[derive(Debug, Default)]
 struct QueueState {
+    in_flight: u64,
     active: Vec<Arc<ActiveGet>>,
     next: u64,
     /// A GET that left stays here until it reaches the front.
@@ -294,11 +330,16 @@ impl QueueState {
     }
 
     fn unfrozen_in_flight(&self) -> u64 {
-        self.active
-            .iter()
-            .filter(|active| !active.is_stalled())
-            .map(|active| active.cost)
-            .sum()
+        if self.active.is_empty() {
+            return self.in_flight;
+        }
+        self.in_flight
+            + self
+                .active
+                .iter()
+                .filter(|active| !active.is_stalled())
+                .map(|active| active.cost)
+                .sum::<u64>()
     }
 
     /// A GET bigger than the cap goes alone, or it would never go.
@@ -490,15 +531,15 @@ impl TurnSlot {
 
 pub(super) struct GetPlace {
     queue: Arc<GetQueue>,
-    active: Arc<ActiveGet>,
+    active: ActivePermit,
 }
 
 impl GetPlace {
     pub(super) fn note_progress(&self) {
-        let epoch = self.queue.progress_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        self.active
-            .last_progress
-            .fetch_max(epoch, Ordering::Release);
+        if let ActivePermit::Tracked(active) = &self.active {
+            let epoch = self.queue.progress_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            active.last_progress.fetch_max(epoch, Ordering::Release);
+        }
     }
 }
 
@@ -613,7 +654,7 @@ impl JoinedGet {
 #[derive(Debug)]
 struct Handoff {
     state: Mutex<Handed>,
-    sender: Arc<ActiveGet>,
+    sender: Option<Arc<ActiveGet>>,
 }
 
 #[derive(Debug)]
@@ -624,7 +665,7 @@ enum Handed {
 }
 
 impl Handoff {
-    fn new(sender: Arc<ActiveGet>) -> Self {
+    fn new(sender: Option<Arc<ActiveGet>>) -> Self {
         Self {
             state: Mutex::new(Handed::Not(None)),
             sender,
@@ -632,7 +673,9 @@ impl Handoff {
     }
 
     fn progress(&self) -> u64 {
-        self.sender.last_progress.load(Ordering::Acquire)
+        self.sender
+            .as_ref()
+            .map_or(0, |sender| sender.last_progress.load(Ordering::Acquire))
     }
 
     fn poll_ready(&self, waker: Option<&Waker>) -> Option<JoinedOutcome> {

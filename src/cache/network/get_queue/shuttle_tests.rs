@@ -57,7 +57,11 @@ async fn fetch(queue: &Arc<GetQueue>, block: u64) -> Bytes {
 #[test]
 fn shuttle_gets_take_turns_merge_and_hand_their_bytes_over() {
     explore(|| {
-        let queue = Arc::new(GetQueue::new(NonZeroU64::new(MOST).unwrap(), 2 * BLOCK));
+        let queue = Arc::new(GetQueue::new(
+            NonZeroU64::new(MOST).unwrap(),
+            2 * BLOCK,
+            false,
+        ));
         let fetches: Vec<_> = (0..4)
             .map(|block| {
                 let queue = Arc::clone(&queue);
@@ -88,7 +92,11 @@ fn shuttle_gets_take_turns_merge_and_hand_their_bytes_over() {
 #[test]
 fn shuttle_timed_out_turns_and_joined_waits_never_leak_in_flight() {
     explore(|| {
-        let queue = Arc::new(GetQueue::new(NonZeroU64::new(MOST).unwrap(), 2 * BLOCK));
+        let queue = Arc::new(GetQueue::new(
+            NonZeroU64::new(MOST).unwrap(),
+            2 * BLOCK,
+            true,
+        ));
         let timeout = Duration::from_millis(1);
         let sleep: Sleep = Arc::new(|_| {
             Box::pin(async {

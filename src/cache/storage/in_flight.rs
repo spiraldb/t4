@@ -305,6 +305,8 @@ impl<'a> WaitTimer<'a> {
         sampled_now: Option<Duration>,
         cx: &mut Context<'_>,
     ) -> bool {
+        #[cfg(not(unix))]
+        let _ = (clock, sampled_now);
         match &mut self.0 {
             TimerState::Sleep(make, active) => active
                 .get_or_insert_with(|| make(timeout))

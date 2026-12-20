@@ -12,7 +12,19 @@ const MIB: u64 = 1 << 20;
 const ONE: NonZeroU8 = NonZeroU8::MIN;
 
 fn queue(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
-    Arc::new(GetQueue::new(NonZeroU64::new(most).unwrap(), merged_up_to))
+    Arc::new(GetQueue::new(
+        NonZeroU64::new(most).unwrap(),
+        merged_up_to,
+        false,
+    ))
+}
+
+fn tracked_queue(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
+    Arc::new(GetQueue::new(
+        NonZeroU64::new(most).unwrap(),
+        merged_up_to,
+        true,
+    ))
 }
 
 fn file(number: u64) -> FileVersionKey {
@@ -294,7 +306,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         let panic_sleep: Sleep = Arc::new(|_| panic!("fast path must not invoke sleep"));
 
         // Fast path: room available skips sleep.
-        let capped = queue(MIB, 0);
+        let capped = tracked_queue(MIB, 0);
         let first = sent(
             capped
                 .turn(file(1), 0..MIB, ONE, true, Some((timeout, &panic_sleep)))
@@ -392,7 +404,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         // Merged GET: sender progress on an earlier part resets JoinedGet's timer, whereas an
         // unrelated GET's progress never resets it, and a frozen sender times out.
         gates.lock().unwrap().clear();
-        let merged = queue(4 * MIB, 3 * MIB);
+        let merged = tracked_queue(4 * MIB, 3 * MIB);
         let blocker = at_once(&merged, file(9), 0..4 * MIB);
         let mut low = merged.turn(file(1), 0..MIB, ONE, true, None).boxed();
         let mut mid = merged.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();

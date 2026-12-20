@@ -795,6 +795,7 @@ mod tests {
             assert_eq!(self.inner.network.stalled_bytes_in_flight(), 0);
             let store = self.inner.cache_store();
             let owned = store.owned().unwrap();
+            #[cfg(unix)]
             owned.wait_for_disk_writes();
             assert!(owned.in_flight_is_empty());
             assert_eq!(owned.waiting_reads(), 0);
