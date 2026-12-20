@@ -107,9 +107,13 @@ struct WorkloadConfig {
     spillover_blocks: u64,
     spillover_file_blocks: u64,
     spillover_in_flight: usize,
+    bypass_fixtures: usize,
     bypass_warmup_reads: u64,
-    bypass_reads: u64,
+    bypass_reads_per_fixture: u64,
     bypass_workers: usize,
+    bypass_memory_mib: u64,
+    bypass_disk_mib: u64,
+    widen_warmup_reads: u64,
     widen_reads: u64,
     widen_in_flight: usize,
     helper_memory_mib: u64,
@@ -149,9 +153,13 @@ impl WorkloadConfig {
                 spillover_blocks: 16,
                 spillover_file_blocks: 4,
                 spillover_in_flight: 8,
+                bypass_fixtures: 2,
                 bypass_warmup_reads: 8,
-                bypass_reads: 32,
+                bypass_reads_per_fixture: 32,
                 bypass_workers: 4,
+                bypass_memory_mib: 8,
+                bypass_disk_mib: 16,
+                widen_warmup_reads: 8,
                 widen_reads: 32,
                 widen_in_flight: 8,
                 helper_memory_mib: 8,
@@ -187,15 +195,19 @@ impl WorkloadConfig {
                 spillover_blocks: 4_096,
                 spillover_file_blocks: 64,
                 spillover_in_flight: 64,
+                bypass_fixtures: 5,
                 bypass_warmup_reads: 1_024,
-                bypass_reads: 65_536,
+                bypass_reads_per_fixture: 16_384,
                 bypass_workers: 16,
-                widen_reads: 4_096,
-                widen_in_flight: 64,
+                bypass_memory_mib: 16,
+                bypass_disk_mib: 16,
+                widen_warmup_reads: 256,
+                widen_reads: 8_192,
+                widen_in_flight: 32,
                 helper_memory_mib: 64,
                 helper_disk_mib: 128,
                 tail_warmup_files: 256,
-                tail_files: 4_096,
+                tail_files: 8_192,
                 tail_in_flight: 32,
                 warm_blocks: 32,
                 warm_4k_iters: 100_000,
@@ -605,6 +617,8 @@ impl ColdPointFixture {
         config: &WorkloadConfig,
         objects: &Arc<SyntheticObjects>,
         cache_name: &str,
+        memory_mib: u64,
+        disk_mib: u64,
         bypass_below: Option<u64>,
     ) -> Result<Self, Error> {
         let cache_files = config.cache_files(cache_name);
@@ -618,8 +632,8 @@ impl ColdPointFixture {
         ));
 
         let mut builder = T4Caching::builder(store as Arc<dyn ObjectStore>)
-            .with_memory_capacity(config.helper_memory_mib << 20)
-            .with_disk_file(&cache_files[0], config.helper_disk_mib << 20)
+            .with_memory_capacity(memory_mib << 20)
+            .with_disk_file(&cache_files[0], disk_mib << 20)
             .with_direct_io(config.direct_io);
         if let Some(threshold) = bypass_below {
             builder = builder.with_placement_policy(move |sizes| {
@@ -670,23 +684,24 @@ impl ColdPointFixture {
     fn build_result(
         name: &'static str,
         ops: u64,
-        counts: RequestCounts,
+        source_gets: u64,
+        fetched_bytes: u64,
         elapsed: Duration,
         latencies: Vec<u64>,
-        moved: Option<HostCounters>,
+        cpu_seconds: Option<f64>,
     ) -> CaseResult {
         let samples = LatencySamples::from_unsorted(latencies);
         CaseResult {
             name,
             ops,
             asked_bytes: ops * POINT_BYTES,
-            fetched_bytes: counts.get_bytes(),
-            source_gets: counts.gets(),
+            fetched_bytes,
+            source_gets,
             elapsed,
             p50_ns: samples.percentile(0.50),
             p99_ns: samples.percentile(0.99),
             max_ns: samples.percentile(1.00),
-            cpu_seconds: WorkloadRunner::cpu_seconds(moved.as_ref()),
+            cpu_seconds,
         }
     }
 }
@@ -789,8 +804,8 @@ impl<'a> WorkloadRunner<'a> {
             entries.extend(Self::spillover_paths(config));
         }
         if scenario.includes(ScenarioFilter::ColdBypass) {
-            let max_blocks =
-                (config.bypass_warmup_reads + config.bypass_reads).max(config.widen_reads);
+            let max_blocks = (config.bypass_warmup_reads + config.bypass_reads_per_fixture)
+                .max(config.widen_warmup_reads + config.widen_reads);
             entries.push((
                 Path::from("vectors/embeddings.vortex"),
                 max_blocks * BLOCK_BYTES,
@@ -1028,91 +1043,142 @@ impl<'a> WorkloadRunner<'a> {
     }
 
     async fn run_cold_point_bypass(&self) -> Result<CaseResult, Error> {
-        let fixture = ColdPointFixture::open(
-            self.config,
-            &self.objects,
-            "t4-bypass.cache",
-            Some(64 << 10),
-        )
-        .await?;
-        let measured = self.measure_cold_point_bypass(&fixture).await;
-        fixture.finish(self.config, measured)
-    }
-
-    async fn measure_cold_point_bypass(
-        &self,
-        fixture: &ColdPointFixture,
-    ) -> Result<CaseResult, Error> {
-        let probe = HostProbe::new(&[])?;
-        let (latencies, elapsed, moved, counts) =
-            self.run_pinned_point_bypass(&fixture.handle, &fixture.counter, &probe)?;
-
-        let warmup_reads = self.config.bypass_warmup_reads;
-        let measured_reads = self.config.bypass_reads;
-        let asked_bytes = measured_reads * POINT_BYTES;
-        if counts.gets() != measured_reads {
-            return Err(format!(
-                "cold_bypass expected {measured_reads} GETs, got {}",
-                counts.gets()
+        // Keep all bypass fixtures live simultaneously so mimalloc assigns distinct physical pages
+        // (and CMN-700 HN-F home-node slices on Graviton4) across each fixture's T4Caching and
+        // RequestCounter instead of letting 16 pinned workers contend on one unlucky slice.
+        let mut fixtures = Vec::with_capacity(self.config.bypass_fixtures);
+        for index in 0..self.config.bypass_fixtures {
+            match ColdPointFixture::open(
+                self.config,
+                &self.objects,
+                &format!("t4-bypass-{index}.cache"),
+                self.config.bypass_memory_mib,
+                self.config.bypass_disk_mib,
+                Some(64 << 10),
             )
-            .into());
-        }
-        if counts.get_bytes() != asked_bytes {
-            return Err(format!(
-                "cold_bypass expected exact {asked_bytes} fetched bytes, got {}",
-                counts.get_bytes()
-            )
-            .into());
-        }
-        // Verify zero RAM pollution across every bypassed block (warmup + measured).
-        let total_bypassed = warmup_reads + measured_reads;
-        for block in 0..total_bypassed {
-            let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
-            if fixture
-                .handle
-                .try_read_memory(start..start + POINT_BYTES)
-                .is_some()
+            .await
             {
-                return Err(
-                    format!("cold_bypass unexpectedly cached block {block} in memory").into(),
-                );
+                Ok(fixture) => fixtures.push(fixture),
+                Err(error) => {
+                    for opened in fixtures {
+                        let _ = opened.close(self.config);
+                    }
+                    return Err(error);
+                }
             }
         }
-        // Re-read first, middle, and last bypassed blocks to verify neither RAM nor disk
-        // admitted them (each re-read must issue a fresh exact-range source GET).
-        let probe_blocks = [0, warmup_reads + measured_reads / 2, total_bypassed - 1];
-        let probe_before = fixture.counter.counts();
-        for block in probe_blocks {
-            let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
-            let range = start..start + POINT_BYTES;
-            let bytes = fixture.handle.read(range.clone(), None).await?;
-            Self::verify_block(
-                &self.objects,
-                &fixture.handle.meta().location,
-                range,
-                &bytes,
-            )?;
+
+        let measured = self.measure_cold_point_bypass_fixtures(&fixtures).await;
+        let mut close_error = None;
+        for fixture in fixtures {
+            if let Err(error) = fixture.close(self.config)
+                && close_error.is_none()
+            {
+                close_error = Some(error);
+            }
         }
-        let probe_counts = fixture.counter.counts().since(&probe_before);
-        if probe_counts.gets() != probe_blocks.len() as u64
-            || probe_counts.get_bytes() != probe_blocks.len() as u64 * POINT_BYTES
-        {
-            return Err(format!(
-                "cold_bypass re-read probe expected {} exact GETs, got {} GETs ({} bytes)",
-                probe_blocks.len(),
-                probe_counts.gets(),
-                probe_counts.get_bytes()
-            )
-            .into());
+        let result = measured?;
+        if let Some(error) = close_error {
+            return Err(error);
+        }
+        Ok(result)
+    }
+
+    async fn measure_cold_point_bypass_fixtures(
+        &self,
+        fixtures: &[ColdPointFixture],
+    ) -> Result<CaseResult, Error> {
+        let probe = HostProbe::new(&[])?;
+        let warmup_reads = self.config.bypass_warmup_reads;
+        let reads_per_fixture = self.config.bypass_reads_per_fixture;
+        let asked_per_fixture = reads_per_fixture * POINT_BYTES;
+        let total_reads = fixtures.len() as u64 * reads_per_fixture;
+        let total_bypassed = warmup_reads + reads_per_fixture;
+        let probe_blocks = [0, warmup_reads + reads_per_fixture / 2, total_bypassed - 1];
+
+        let mut all_latencies = Vec::with_capacity(usize::try_from(total_reads)?);
+        let mut total_elapsed = Duration::ZERO;
+        let mut total_gets = 0u64;
+        let mut total_fetched_bytes = 0u64;
+        let mut cpu_seconds_sum = 0.0_f64;
+        let mut cpu_seconds_valid = !fixtures.is_empty();
+
+        for fixture in fixtures {
+            let (latencies, elapsed, moved, counts) =
+                self.run_pinned_point_bypass(&fixture.handle, &fixture.counter, &probe)?;
+
+            if counts.gets() != reads_per_fixture {
+                return Err(format!(
+                    "cold_bypass expected {reads_per_fixture} GETs, got {}",
+                    counts.gets()
+                )
+                .into());
+            }
+            if counts.get_bytes() != asked_per_fixture {
+                return Err(format!(
+                    "cold_bypass expected exact {asked_per_fixture} fetched bytes, got {}",
+                    counts.get_bytes()
+                )
+                .into());
+            }
+            // Verify zero RAM pollution across every bypassed block (warmup + measured).
+            for block in 0..total_bypassed {
+                let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
+                if fixture
+                    .handle
+                    .try_read_memory(start..start + POINT_BYTES)
+                    .is_some()
+                {
+                    return Err(
+                        format!("cold_bypass unexpectedly cached block {block} in memory").into(),
+                    );
+                }
+            }
+            // Re-read first, middle, and last bypassed blocks to verify neither RAM nor disk
+            // admitted them (each re-read must issue a fresh exact-range source GET).
+            let probe_before = fixture.counter.counts();
+            for block in probe_blocks {
+                let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
+                let range = start..start + POINT_BYTES;
+                let bytes = fixture.handle.read(range.clone(), None).await?;
+                Self::verify_block(
+                    &self.objects,
+                    &fixture.handle.meta().location,
+                    range,
+                    &bytes,
+                )?;
+            }
+            let probe_counts = fixture.counter.counts().since(&probe_before);
+            if probe_counts.gets() != probe_blocks.len() as u64
+                || probe_counts.get_bytes() != probe_blocks.len() as u64 * POINT_BYTES
+            {
+                return Err(format!(
+                    "cold_bypass re-read probe expected {} exact GETs, got {} GETs ({} bytes)",
+                    probe_blocks.len(),
+                    probe_counts.gets(),
+                    probe_counts.get_bytes()
+                )
+                .into());
+            }
+
+            all_latencies.extend(latencies);
+            total_elapsed += elapsed;
+            total_gets += counts.gets();
+            total_fetched_bytes += counts.get_bytes();
+            match Self::cpu_seconds(moved.as_ref()) {
+                Some(seconds) => cpu_seconds_sum += seconds,
+                None => cpu_seconds_valid = false,
+            }
         }
 
         Ok(ColdPointFixture::build_result(
             "cold_point_4k_bypass",
-            measured_reads,
-            counts,
-            elapsed,
-            latencies,
-            moved,
+            total_reads,
+            total_gets,
+            total_fetched_bytes,
+            total_elapsed,
+            all_latencies,
+            cpu_seconds_valid.then_some(cpu_seconds_sum),
         ))
     }
 
@@ -1124,7 +1190,7 @@ impl<'a> WorkloadRunner<'a> {
     ) -> Result<(Vec<u64>, Duration, Option<HostCounters>, RequestCounts), Error> {
         let worker_count = self.config.bypass_workers;
         let warmup_reads = self.config.bypass_warmup_reads;
-        let measured_reads = self.config.bypass_reads;
+        let measured_reads = self.config.bypass_reads_per_fixture;
         let warmup = usize::try_from(warmup_reads)?;
         let measured = usize::try_from(measured_reads)?;
         let measured_end = warmup + measured;
@@ -1294,8 +1360,15 @@ impl<'a> WorkloadRunner<'a> {
     }
 
     async fn run_cold_point_widen(&self) -> Result<CaseResult, Error> {
-        let fixture =
-            ColdPointFixture::open(self.config, &self.objects, "t4-widen.cache", None).await?;
+        let fixture = ColdPointFixture::open(
+            self.config,
+            &self.objects,
+            "t4-widen.cache",
+            self.config.helper_memory_mib,
+            self.config.helper_disk_mib,
+            None,
+        )
+        .await?;
         let measured = self.measure_cold_point_widen(&fixture).await;
         fixture.finish(self.config, measured)
     }
@@ -1304,8 +1377,32 @@ impl<'a> WorkloadRunner<'a> {
         &self,
         fixture: &ColdPointFixture,
     ) -> Result<CaseResult, Error> {
+        let warmup_reads = self.config.widen_warmup_reads;
         let measured_reads = self.config.widen_reads;
+        let warmup = usize::try_from(warmup_reads)?;
         let measured = usize::try_from(measured_reads)?;
+
+        // Warm past the empty RAM + disk fill phase so measured p50 reflects steady-state
+        // widened admission instead of straddling the fill-to-eviction transition cliff.
+        if warmup > 0 {
+            let warmup_before = fixture.counter.counts();
+            Self::run_point_batch(
+                &fixture.handle,
+                &self.objects,
+                0..warmup,
+                self.config.widen_in_flight,
+            )
+            .await?;
+            let warmup_counts = fixture.counter.counts().since(&warmup_before);
+            if warmup_counts.gets() != warmup_reads {
+                return Err(format!(
+                    "cold_point_4k_widen warmup expected {warmup_reads} GETs, got {}",
+                    warmup_counts.gets()
+                )
+                .into());
+            }
+        }
+
         let probe = HostProbe::new(&[])?;
         let counts_before = fixture.counter.counts();
         let counters_before = probe.sample();
@@ -1313,7 +1410,7 @@ impl<'a> WorkloadRunner<'a> {
         let latencies = Self::run_point_batch(
             &fixture.handle,
             &self.objects,
-            0..measured,
+            warmup..warmup + measured,
             self.config.widen_in_flight,
         )
         .await?;
@@ -1327,10 +1424,11 @@ impl<'a> WorkloadRunner<'a> {
         Ok(ColdPointFixture::build_result(
             "cold_point_4k_widen",
             measured_reads,
-            counts,
+            counts.gets(),
+            counts.get_bytes(),
             elapsed,
             latencies,
-            moved,
+            Self::cpu_seconds(moved.as_ref()),
         ))
     }
 
@@ -2200,13 +2298,17 @@ mod tests {
         let full_args = Args::parse_from(["tier_workload", "--dir", "/tmp/unused"]);
         let full_cfg = WorkloadConfig::from_args(&full_args);
         assert_eq!(full_cfg.contended_fixtures, 5);
+        assert_eq!(full_cfg.bypass_fixtures, 5);
         assert_eq!(full_cfg.bypass_workers, 16);
-        assert_eq!(full_cfg.widen_in_flight, 64);
+        assert_eq!(full_cfg.widen_in_flight, 32);
         assert!(full_cfg.bypass_warmup_reads > 0);
-        assert!(full_cfg.bypass_reads > full_cfg.widen_reads);
+        assert!(full_cfg.widen_warmup_reads > 0);
+        assert!(full_cfg.bypass_reads_per_fixture > full_cfg.widen_reads);
+        assert!(full_cfg.tail_warmup_files + full_cfg.tail_files < 10_000);
 
         let smoke_args = Args::parse_from(["tier_workload", "--dir", "/tmp/unused", "--smoke"]);
         let smoke_cfg = WorkloadConfig::from_args(&smoke_args);
+        assert_eq!(smoke_cfg.bypass_fixtures, 2);
         assert_eq!(smoke_cfg.bypass_workers, 4);
         assert_eq!(smoke_cfg.widen_in_flight, 8);
 
@@ -2219,7 +2321,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             meta.size,
-            (full_cfg.bypass_warmup_reads + full_cfg.bypass_reads) * BLOCK_BYTES
+            (full_cfg.bypass_warmup_reads + full_cfg.bypass_reads_per_fixture)
+                .max(full_cfg.widen_warmup_reads + full_cfg.widen_reads)
+                * BLOCK_BYTES
         );
     }
 
@@ -2239,14 +2343,21 @@ mod tests {
         let config = WorkloadConfig::from_args(&args);
         let runner = WorkloadRunner::new(&config, ScenarioFilter::ColdBypass);
         let results = runner.run_cold_bypass().await.unwrap();
+        let expected_bypass_ops = config.bypass_fixtures as u64 * config.bypass_reads_per_fixture;
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].name, "cold_point_4k_bypass");
-        assert_eq!(results[0].ops, config.bypass_reads);
-        assert_eq!(results[0].source_gets, config.bypass_reads);
-        assert_eq!(results[0].fetched_bytes, config.bypass_reads * POINT_BYTES);
+        assert_eq!(results[0].ops, expected_bypass_ops);
+        assert_eq!(results[0].source_gets, expected_bypass_ops);
+        assert_eq!(results[0].fetched_bytes, expected_bypass_ops * POINT_BYTES);
         assert_eq!(results[1].name, "cold_point_4k_widen");
         assert_eq!(results[1].ops, config.widen_reads);
-        assert!(root.path().join("t4-bypass.cache").exists());
+        for index in 0..config.bypass_fixtures {
+            assert!(
+                root.path()
+                    .join(format!("t4-bypass-{index}.cache"))
+                    .exists()
+            );
+        }
         assert!(root.path().join("t4-widen.cache").exists());
     }
 
@@ -2312,9 +2423,16 @@ mod tests {
             &config,
             ScenarioFilter::ColdBypass,
         ));
-        let fixture = ColdPointFixture::open(&config, &objects, "t4-error.cache", Some(64 << 10))
-            .await
-            .unwrap();
+        let fixture = ColdPointFixture::open(
+            &config,
+            &objects,
+            "t4-error.cache",
+            config.bypass_memory_mib,
+            config.bypass_disk_mib,
+            Some(64 << 10),
+        )
+        .await
+        .unwrap();
         let cache_path = root.path().join("t4-error.cache");
         assert!(cache_path.exists());
 
@@ -2348,10 +2466,17 @@ mod tests {
             &config,
             ScenarioFilter::ColdTail,
         ));
-        let err = ColdPointFixture::open(&config, &objects, "t4-open-err.cache", Some(64 << 10))
-            .await
-            .err()
-            .expect("open without vectors/embeddings.vortex should fail");
+        let err = ColdPointFixture::open(
+            &config,
+            &objects,
+            "t4-open-err.cache",
+            config.bypass_memory_mib,
+            config.bypass_disk_mib,
+            Some(64 << 10),
+        )
+        .await
+        .err()
+        .expect("open without vectors/embeddings.vortex should fail");
         assert!(err.to_string().contains("embeddings.vortex"));
         assert!(!root.path().join("t4-open-err.cache").exists());
     }
