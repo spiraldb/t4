@@ -155,10 +155,11 @@ impl PersistenceLog {
     }
 
     fn known_versions_of(base: &LogBase) -> HashSet<u64> {
-        base.versions()
-            .iter()
-            .map(|version| version.version().id().get())
-            .collect()
+        let mut versions = HashSet::with_capacity(base.versions().len());
+        for version in base.versions() {
+            versions.insert(version.version().id().get());
+        }
+        versions
     }
 
     fn read_exact_len(file: &OpenFile, expected_bytes: u64) -> io::Result<Option<Vec<u8>>> {
@@ -327,18 +328,15 @@ impl PersistenceLog {
                 }
             };
         let known_versions = Self::known_versions_of(&compacted);
-        let logged_paths = compacted
-            .versions()
-            .iter()
-            .map(|version| version.path().into())
-            .collect();
+        let unindexed_base_paths = UnindexedPaths::from_base(&compacted);
         append.file = file;
         append.base_bytes = base_bytes;
         append.appended_bytes = 0;
         append.base_versions = known_versions.len();
         append.flushed_versions = known_versions.len();
         append.known_versions = known_versions;
-        append.logged_paths = logged_paths;
+        append.unindexed_base_paths = unindexed_base_paths;
+        append.logged_paths = HashSet::new();
         paths.retain_versions(&append.known_versions);
         Ok(())
     }
@@ -522,6 +520,43 @@ impl LogChanges<'_> {
     }
 }
 
+/// Base paths stored in a single contiguous byte buffer so startup (`LogAppend::from_base`) and
+/// online compaction avoid per-path heap allocations and hashing until pruning actually needs
+/// `logged_paths`.
+#[derive(Default)]
+struct UnindexedPaths {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl UnindexedPaths {
+    fn from_base(base: &LogBase) -> Self {
+        let versions = base.versions();
+        let total_bytes: usize = versions.iter().map(|version| version.path().len()).sum();
+        let mut bytes = Vec::with_capacity(total_bytes);
+        let mut ends = Vec::with_capacity(versions.len());
+        for version in versions {
+            bytes.extend_from_slice(version.path());
+            ends.push(bytes.len());
+        }
+        Self { bytes, ends }
+    }
+
+    fn drain_into(&mut self, dest: &mut HashSet<Box<[u8]>>) {
+        if self.ends.is_empty() {
+            return;
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        let ends = std::mem::take(&mut self.ends);
+        dest.reserve(ends.len());
+        let mut start = 0;
+        for end in ends {
+            dest.insert(Box::from(&bytes[start..end]));
+            start = end;
+        }
+    }
+}
+
 struct LogAppend {
     file: OpenFile,
     pending: Vec<LogEntry>,
@@ -533,6 +568,7 @@ struct LogAppend {
     base_versions: usize,
     flushed_versions: usize,
     known_versions: HashSet<u64>,
+    unindexed_base_paths: UnindexedPaths,
     logged_paths: HashSet<Box<[u8]>>,
     failed: bool,
     abandoned: bool,
@@ -558,6 +594,7 @@ impl LogAppend {
             base_versions,
             flushed_versions: base_versions,
             known_versions,
+            unindexed_base_paths: UnindexedPaths::default(),
             logged_paths: HashSet::new(),
             failed: false,
             abandoned: false,
@@ -567,11 +604,7 @@ impl LogAppend {
     fn from_base(file: OpenFile, base_bytes: u64, base: &LogBase) -> Self {
         let known_versions = PersistenceLog::known_versions_of(base);
         let base_versions = known_versions.len();
-        let logged_paths = base
-            .versions()
-            .iter()
-            .map(|version| version.path().into())
-            .collect();
+        let unindexed_base_paths = UnindexedPaths::from_base(base);
         Self {
             file,
             pending: Vec::new(),
@@ -583,10 +616,15 @@ impl LogAppend {
             base_versions,
             flushed_versions: base_versions,
             known_versions,
-            logged_paths,
+            unindexed_base_paths,
+            logged_paths: HashSet::new(),
             failed: false,
             abandoned: false,
         }
+    }
+
+    fn ensure_base_paths_indexed(&mut self) {
+        self.unindexed_base_paths.drain_into(&mut self.logged_paths);
     }
 
     fn pending_allowance(paths_capacity: usize) -> usize {
@@ -625,6 +663,7 @@ impl LogAppend {
             self.retained_after_prune = 0;
             return;
         }
+        self.ensure_base_paths_indexed();
         #[cfg(all(unix, test, not(feature = "shuttle")))]
         {
             self.prune_scans = self.prune_scans.saturating_add(1);
@@ -682,6 +721,7 @@ impl LogAppend {
         self.base_versions = 0;
         self.flushed_versions = 0;
         self.known_versions = HashSet::new();
+        self.unindexed_base_paths = UnindexedPaths::default();
         self.logged_paths = HashSet::new();
     }
 
@@ -847,5 +887,47 @@ mod tests {
         append.file = file_system.write_and_open_read_append(&path, &[]).unwrap();
         assert!(append.write_pending().is_err());
         assert!(file_system.read(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn base_paths_stay_unindexed_until_pruning_needs_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("log");
+        let file_system = FileSystem::default();
+        let file = file_system.write_and_open_read_append(&path, &[]).unwrap();
+
+        let v0 = FileVersion::named(FileVersionId::new(0), 64).unwrap();
+        let base = LogBase::new(
+            1,
+            vec![VersionOnDisk::new(
+                b"base/path".as_slice().into(),
+                "e0".into(),
+                v0,
+                Vec::new(),
+            )],
+        );
+        let mut append = LogAppend::from_base(file, 0, &base);
+        assert!(append.logged_paths.is_empty());
+        assert!(!append.unindexed_base_paths.ends.is_empty());
+
+        // Pruning an empty pending queue keeps base paths unindexed.
+        let paths = PathTable::new();
+        append.prune_unreferenced_pending(&paths, &[]);
+        assert!(append.logged_paths.is_empty());
+
+        // A pending overwrite of a base path triggers lazy indexing and retains the overwrite so
+        // replay cannot resurrect the stale base entry even after the path is evicted from RAM.
+        let v1 = FileVersion::named(FileVersionId::new(1), 64).unwrap();
+        append.known_versions.insert(v1.id().get());
+        append.pending.push(LogEntry::Path(VersionOnDisk::new(
+            b"base/path".as_slice().into(),
+            "e1".into(),
+            v1,
+            Vec::new(),
+        )));
+        append.prune_unreferenced_pending(&paths, &[]);
+        assert!(append.unindexed_base_paths.ends.is_empty());
+        assert!(append.logged_paths.contains(b"base/path".as_slice()));
+        assert_eq!(append.pending.len(), 1);
     }
 }

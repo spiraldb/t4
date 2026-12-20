@@ -13,6 +13,90 @@ struct Slot<V> {
     value: V,
 }
 
+/// Compact FIFO queue storing `(generation, start, len)` slices into a contiguous byte buffer.
+///
+/// Keeping `entries` keyed by `Box<[u8]>` preserves `BBTreeMap`'s `Auto` inline-key acceleration
+/// for borrowed `&[u8]` lookups on the hot read path, while this buffer avoids a second per-key
+/// heap allocation in the eviction queue.
+struct EvictionQueue {
+    entries: VecDeque<(u64, usize, usize)>,
+    bytes: Vec<u8>,
+}
+
+impl EvictionQueue {
+    const COMPACT_BYTES_FLOOR: usize = 4096;
+
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            bytes: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes.clear();
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
+    fn push_back(&mut self, generation: u64, key: &[u8]) {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(key);
+        self.entries.push_back((generation, start, key.len()));
+    }
+
+    fn pop_front_with<R>(&mut self, visit: impl FnOnce(u64, &[u8]) -> R) -> Option<R> {
+        let (generation, start, len) = self.entries.pop_front()?;
+        let out = visit(generation, &self.bytes[start..start + len]);
+        if self.entries.is_empty() {
+            self.bytes.clear();
+        }
+        Some(out)
+    }
+
+    fn compact_if_needed(
+        &mut self,
+        entry_limit: usize,
+        mut is_live: impl FnMut(u64, &[u8]) -> bool,
+    ) {
+        let dead_prefix = self
+            .entries
+            .front()
+            .map_or(self.bytes.len(), |&(_, start, _)| start);
+        let too_many_entries = self.entries.len() > entry_limit;
+        let too_much_dead_bytes =
+            self.bytes.len() > Self::COMPACT_BYTES_FLOOR && dead_prefix >= self.bytes.len() / 2;
+        if !too_many_entries && !too_much_dead_bytes {
+            return;
+        }
+        let mut next_entries = VecDeque::with_capacity(self.entries.len().min(entry_limit));
+        let mut next_bytes = Vec::with_capacity(self.bytes.len().saturating_sub(dead_prefix));
+        for (generation, start, len) in self.entries.drain(..) {
+            let key = &self.bytes[start..start + len];
+            if is_live(generation, key) {
+                let next_start = next_bytes.len();
+                next_bytes.extend_from_slice(key);
+                next_entries.push_back((generation, next_start, len));
+            }
+        }
+        self.entries = next_entries;
+        self.bytes = next_bytes;
+    }
+}
+
 /// Concurrent path-keyed map with lock-free reads over [`BBTreeMap`] and a bounded FIFO eviction
 /// queue serialized by a single mutex.
 ///
@@ -26,7 +110,7 @@ pub(in crate::cache) struct BoundedPathMap<V> {
 }
 
 struct EvictionState {
-    queue: VecDeque<(u64, Box<[u8]>)>,
+    queue: EvictionQueue,
     live: usize,
     next_generation: u64,
 }
@@ -37,7 +121,7 @@ impl<V> BoundedPathMap<V> {
             entries: BBTreeMap::new(),
             capacity,
             eviction: Mutex::new(EvictionState {
-                queue: VecDeque::new(),
+                queue: EvictionQueue::new(),
                 live: 0,
                 next_generation: 0,
             }),
@@ -53,9 +137,44 @@ impl<V> BoundedPathMap<V> {
         self.entries.read(key, |_, slot| f(&slot.value))
     }
 
+    /// Batch-restores unique `(key, value)` pairs into an empty map under a single eviction lock.
+    ///
+    /// If `entries` exceeds capacity, older leading entries are skipped and dropped outside locks
+    /// so only the final `capacity` entries are inserted in FIFO order.
+    pub(in crate::cache) fn restore_unique<'a>(
+        &self,
+        mut entries: impl ExactSizeIterator<Item = (&'a [u8], V)>,
+    ) {
+        let overflow = entries.len().saturating_sub(self.capacity.get());
+        if overflow > 0 {
+            let _ = entries.nth(overflow - 1);
+        }
+        let kept_count = entries.len();
+        let mut state = self.lock_state();
+        assert_eq!(state.live, 0, "restore_unique requires an empty map");
+        state.queue.clear();
+        state.queue.reserve(kept_count);
+        for (key, value) in entries {
+            state.next_generation = state.next_generation.wrapping_add(1);
+            let generation = state.next_generation;
+            let previous = self
+                .entries
+                .insert(Box::from(key), Slot { generation, value })
+                .or_abort();
+            if previous.is_some() {
+                drop(state);
+                drop(previous);
+                panic!("a base names a path once");
+            }
+            state.live += 1;
+            state.queue.push_back(generation, key);
+        }
+    }
+
     /// Inserts or updates `key` in place, evicting the oldest FIFO entries if `key` is absent and
     /// the map is at capacity. Updating an existing key preserves its FIFO slot without pushing a
     /// duplicate queue entry.
+    #[cfg(any(test, feature = "object-store"))]
     pub(in crate::cache) fn insert(&self, key: &[u8], value: V) -> Option<V> {
         let mut state = self.lock_state();
         let existing_gen = self.entries.read(key, |_, slot| slot.generation);
@@ -124,7 +243,11 @@ impl<V> BoundedPathMap<V> {
                 removed.push(slot.value);
             }
         }
-        self.compact_queue_if_needed(&mut state);
+        if state.live == 0 {
+            state.queue.clear();
+        } else {
+            self.compact_queue_if_needed(&mut state);
+        }
         drop(state);
         drop(removed);
     }
@@ -139,6 +262,11 @@ impl<V> BoundedPathMap<V> {
         self.lock_state().queue.len()
     }
 
+    #[cfg(test)]
+    pub(in crate::cache) fn queue_bytes_len(&self) -> usize {
+        self.lock_state().queue.bytes_len()
+    }
+
     fn store_locked(
         &self,
         state: &mut EvictionState,
@@ -149,7 +277,7 @@ impl<V> BoundedPathMap<V> {
         if let Some(generation) = existing_gen {
             let previous = self
                 .entries
-                .insert(key.into(), Slot { generation, value })
+                .insert(Box::from(key), Slot { generation, value })
                 .or_abort()
                 .map(|slot| slot.value);
             debug_assert!(previous.is_some());
@@ -157,41 +285,38 @@ impl<V> BoundedPathMap<V> {
         }
         let mut evicted = Vec::new();
         while state.live >= self.capacity.get() {
-            let Some((generation, oldest)) = state.queue.pop_front() else {
+            let Some(removed) = state.queue.pop_front_with(|generation, oldest| {
+                self.entries
+                    .remove_if(oldest, |_, slot| slot.generation == generation)
+            }) else {
                 break;
             };
-            if let Some((_, removed)) = self
-                .entries
-                .remove_if(oldest.as_ref(), |_, slot| slot.generation == generation)
-            {
+            if let Some((_, removed)) = removed {
                 state.live -= 1;
                 evicted.push(removed.value);
             }
         }
         state.next_generation = state.next_generation.wrapping_add(1);
         let generation = state.next_generation;
-        let boxed_key: Box<[u8]> = key.into();
         let previous = self
             .entries
-            .insert(boxed_key.clone(), Slot { generation, value })
+            .insert(Box::from(key), Slot { generation, value })
             .or_abort()
             .map(|slot| slot.value);
         debug_assert!(previous.is_none());
         state.live += 1;
-        state.queue.push_back((generation, boxed_key));
+        state.queue.push_back(generation, key);
         self.compact_queue_if_needed(state);
         (previous, evicted)
     }
 
     fn compact_queue_if_needed(&self, state: &mut EvictionState) {
         let limit = self.capacity.get().saturating_mul(2).max(16);
-        if state.queue.len() > limit {
-            state.queue.retain(|(generation, key)| {
-                self.entries
-                    .read(key.as_ref(), |_, slot| slot.generation == *generation)
-                    == Some(true)
-            });
-        }
+        state.queue.compact_if_needed(limit, |generation, key| {
+            self.entries
+                .read(key, |_, slot| slot.generation == generation)
+                == Some(true)
+        });
     }
 
     fn lock_state(&self) -> MutexGuard<'_, EvictionState> {
@@ -293,6 +418,87 @@ mod tests {
             map.insert(b"c", val());
             map.retain(|_, _| false); // retained-out value drop
             assert_eq!(map.len(), 0);
+        });
+    }
+
+    #[test]
+    fn restore_unique_keeps_fifo_tail_and_drops_overflow_outside_locks() {
+        struct ReentrantOnDrop {
+            id: usize,
+            map: Arc<BoundedPathMap<ReentrantOnDrop>>,
+        }
+
+        impl Drop for ReentrantOnDrop {
+            fn drop(&mut self) {
+                let _ = self.map.len();
+                let _ = self.map.read(b"k4", |_| ());
+            }
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let map: Arc<BoundedPathMap<ReentrantOnDrop>> =
+                Arc::new(BoundedPathMap::new(NonZeroUsize::new(2).unwrap()));
+            let keys: Vec<Vec<u8>> = (0..5).map(|i| format!("k{i}").into_bytes()).collect();
+            let items: Vec<(&[u8], ReentrantOnDrop)> = keys
+                .iter()
+                .enumerate()
+                .map(|(id, key)| {
+                    (
+                        key.as_slice(),
+                        ReentrantOnDrop {
+                            id,
+                            map: Arc::clone(&map),
+                        },
+                    )
+                })
+                .collect();
+            map.restore_unique(items.into_iter());
+            assert_eq!(map.len(), 2);
+            assert_eq!(map.queue_len(), 2);
+            assert_eq!(map.read(b"k0", |v| v.id), None);
+            assert_eq!(map.read(b"k2", |v| v.id), None);
+            assert_eq!(map.read(b"k3", |v| v.id), Some(3));
+            assert_eq!(map.read(b"k4", |v| v.id), Some(4));
+
+            // Next insert evicts `k3` (oldest of the kept FIFO tail).
+            map.insert(
+                b"k5",
+                ReentrantOnDrop {
+                    id: 5,
+                    map: Arc::clone(&map),
+                },
+            );
+            assert_eq!(map.read(b"k3", |v| v.id), None);
+            assert_eq!(map.read(b"k4", |v| v.id), Some(4));
+            assert_eq!(map.read(b"k5", |v| v.id), Some(5));
+
+            map.retain(|_, _| false);
+            assert_eq!(map.len(), 0);
+        });
+    }
+
+    #[test]
+    fn eviction_queue_compacts_dead_key_bytes_under_churn() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let map = BoundedPathMap::new(NonZeroUsize::new(2).unwrap());
+            for i in 0..200usize {
+                let key = format!("path/{i:060}");
+                assert_eq!(map.insert(key.as_bytes(), i), None);
+                assert!(
+                    map.queue_bytes_len() <= EvictionQueue::COMPACT_BYTES_FLOOR + key.len() * 2,
+                    "queue_bytes_len={} grew unbounded at step {i}",
+                    map.queue_bytes_len()
+                );
+            }
+            assert_eq!(map.len(), 2);
+            assert_eq!(
+                map.read(format!("path/{:060}", 198).as_bytes(), |v| *v),
+                Some(198)
+            );
+            assert_eq!(
+                map.read(format!("path/{:060}", 199).as_bytes(), |v| *v),
+                Some(199)
+            );
         });
     }
 }

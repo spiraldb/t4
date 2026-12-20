@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 pub(super) use super::file_version::FileVersion;
 use crate::cache::FileVersionId;
 use crate::cache::bounded_path_map::BoundedPathMap;
+use crate::cache::storage::persistence::VersionOnDisk;
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,15 +133,17 @@ impl PathTable {
         self.next_id.load(Ordering::Relaxed)
     }
 
-    /// Only as the cache opens, before any read resolves a path.
-    pub(in crate::cache) fn restore(&self, path: &[u8], e_tag: &str, version: FileVersion) {
-        let entry = FileEntry {
-            id: version.id(),
-            e_tag: e_tag.into(),
-            size: version.size(),
-        };
-        let held = self.paths.insert(path, entry);
-        assert!(held.is_none(), "a base names a path once");
+    /// Batch-restores persisted versions as the cache opens, before any read resolves a path.
+    pub(in crate::cache::storage) fn restore_versions(&self, versions: &[VersionOnDisk]) {
+        self.paths.restore_unique(versions.iter().map(|on_disk| {
+            let version = on_disk.version();
+            let entry = FileEntry {
+                id: version.id(),
+                e_tag: on_disk.e_tag().into(),
+                size: version.size(),
+            };
+            (on_disk.path(), entry)
+        }));
     }
 
     pub(in crate::cache) fn resume_ids_at(&self, next_id: u64) {
@@ -348,13 +351,18 @@ mod tests {
             // Restoring more versions than capacity enforces the cap as well.
             let restored = PathTable::with_capacity(NonZeroUsize::new(2).unwrap());
             restored.resume_ids_at(10);
-            for i in 0..5u64 {
-                let name = format!("restored-{i}");
-                let v = FileVersion::named(FileVersionId::new(i), 64).unwrap();
-                restored.restore(name.as_bytes(), "e", v);
-            }
+            let versions: Vec<VersionOnDisk> = (0..5u64)
+                .map(|i| {
+                    let name = format!("restored-{i}");
+                    let v = FileVersion::named(FileVersionId::new(i), 64).unwrap();
+                    VersionOnDisk::new(name.into_bytes().into(), "e".into(), v, Vec::new())
+                })
+                .collect();
+            restored.restore_versions(&versions);
             assert_eq!(restored.len(), 2);
             assert_eq!(restored.find(b"restored-0", "e", 64), None);
+            assert_eq!(restored.find(b"restored-2", "e", 64), None);
+            assert!(restored.find(b"restored-3", "e", 64).is_some());
             assert!(restored.find(b"restored-4", "e", 64).is_some());
         });
     }
