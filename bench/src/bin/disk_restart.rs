@@ -63,6 +63,9 @@ struct Args {
     /// Shorthand for `--churn-blocks (blocks / 4).max(1)`.
     #[arg(long)]
     churn: bool,
+    /// Retain benchmark cache files on exit (used by paired CI runs to prevent LBA reuse).
+    #[arg(long)]
+    keep_files: bool,
 }
 
 impl Args {
@@ -175,6 +178,7 @@ struct RestartBench {
     gets: Arc<RequestCounter>,
     store: Arc<dyn ObjectStore>,
     memory: u64,
+    keep_files: bool,
 }
 
 impl RestartBench {
@@ -232,6 +236,7 @@ impl RestartBench {
             gets,
             store,
             memory: args.memory_mib << 20,
+            keep_files: args.keep_files,
         }
     }
 
@@ -558,7 +563,10 @@ impl RestartBench {
             gets_after_build: self.gets.counts().gets() - gets_before,
         })?;
         drop(cache);
-        self.remove_files()
+        if !self.keep_files {
+            self.remove_files()?;
+        }
+        Ok(())
     }
 }
 
@@ -630,6 +638,7 @@ mod tests {
             memory_mib: 4,
             churn_blocks: 0,
             churn: false,
+            keep_files: false,
         }
     }
 
@@ -748,5 +757,24 @@ mod tests {
             let row = rows.iter().find(|r| r.restart == name).unwrap();
             assert_eq!(row.gets_after_build, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn keep_files_retains_allocated_cache_files_on_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("d0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut args = test_args(vec![dir.clone()], 8, 4);
+        args.restarts = 1;
+        args.keep_files = true;
+        let bench = Arc::new(RestartBench::new(&args));
+        bench
+            .run(args.restarts, args.in_flight, |_| Ok(()))
+            .await
+            .unwrap();
+
+        let cache_file = dir.join("t4-restart.cache");
+        let meta = std::fs::metadata(&cache_file).expect("cache file should be retained");
+        assert!(meta.len() > 0, "retained cache file should be non-empty");
     }
 }
