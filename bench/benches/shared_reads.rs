@@ -95,3 +95,9 @@ fn client_reads_hot(bencher: Bencher, len: u64) {
     let hot = HotFile::new();
     bencher.bench_local(|| HotFile::read(&hot.through_client, len));
 }
+
+#[divan::bench(threads = [4], args = READ_BYTES)]
+fn client_reads_hot_contended(bencher: Bencher, len: u64) {
+    let hot = HotFile::new();
+    bencher.bench(|| HotFile::read(&hot.through_client, len));
+}
