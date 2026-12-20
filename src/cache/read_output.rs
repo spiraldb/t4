@@ -476,12 +476,13 @@ struct WrittenRanges {
 }
 
 impl WrittenRanges {
-    fn add(&mut self, range: Range<u64>) {
+    fn add_checked_non_overlapping(&mut self, range: Range<u64>) {
         if range.is_empty() {
             return;
         }
+        // Fast path: sequential or forward writes append in O(1).
         match self.ranges.last_mut() {
-            Some(last) if last.end < range.start => {
+            None => {
                 self.ranges.push(range);
                 return;
             }
@@ -489,59 +490,44 @@ impl WrittenRanges {
                 last.end = range.end;
                 return;
             }
-            None => {
+            Some(last) if last.end < range.start => {
                 self.ranges.push(range);
                 return;
             }
             Some(_) => {}
         }
 
-        let pos = self.ranges.partition_point(|other| other.end < range.start);
-        let mut merged = range;
-        let mut end_idx = pos;
-        while let Some(existing) = self.ranges.get(end_idx) {
-            if existing.start > merged.end {
-                break;
-            }
-            merged.start = merged.start.min(existing.start);
-            merged.end = merged.end.max(existing.end);
-            end_idx += 1;
-        }
-        if end_idx == pos {
-            self.ranges.insert(pos, merged);
-        } else {
-            self.ranges[pos] = merged;
-            if end_idx > pos + 1 {
-                self.ranges.drain(pos + 1..end_idx);
-            }
-        }
-    }
-
-    fn add_checked_non_overlapping(&mut self, range: Range<u64>) {
-        if range.is_empty() {
-            return;
-        }
-        // Fast path: appending at or past the end covers normal sequential reads in O(1).
-        let pos = match self.ranges.last() {
-            Some(last) if last.end <= range.start => self.ranges.len(),
-            None => 0,
-            Some(_) => self
-                .ranges
-                .partition_point(|other| other.start < range.start),
-        };
-        if let Some(prev) = pos.checked_sub(1).and_then(|i| self.ranges.get(i)) {
+        let pos = self
+            .ranges
+            .partition_point(|existing| existing.start < range.start);
+        let merge_prev = if let Some(prev) = pos.checked_sub(1).and_then(|i| self.ranges.get(i)) {
             assert!(
                 prev.end <= range.start,
                 "{range:?} overlaps a write before it"
             );
-        }
-        if let Some(next) = self.ranges.get(pos) {
+            prev.end == range.start
+        } else {
+            false
+        };
+        let merge_next = if let Some(next) = self.ranges.get(pos) {
             assert!(
                 range.end <= next.start,
                 "{range:?} overlaps a write before it"
             );
+            range.end == next.start
+        } else {
+            false
+        };
+
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_end = self.ranges.remove(pos).end;
+                self.ranges[pos - 1].end = next_end;
+            }
+            (true, false) => self.ranges[pos - 1].end = range.end,
+            (false, true) => self.ranges[pos].start = range.start,
+            (false, false) => self.ranges.insert(pos, range),
         }
-        self.add(range);
     }
 
     /// Because `self.ranges` coalesces adjacent intervals, `range` is 100% covered iff it
@@ -1109,6 +1095,14 @@ mod tests {
     fn overlapping_writes_are_refused() {
         let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
         let (_lent, _fill) = output.lend(0..PAGE).unwrap();
+        output.copy_in(PAGE - 1, &[0; 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps a write before it")]
+    fn overlapping_higher_offset_write_is_refused() {
+        let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
+        let (_lent, _fill) = output.lend(PAGE..2 * PAGE).unwrap();
         output.copy_in(PAGE - 1, &[0; 2]);
     }
 
