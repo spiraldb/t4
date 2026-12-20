@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -746,6 +747,42 @@ class TestSetupMetalSyntax(unittest.TestCase):
             # 5. Hidden dotfile in root -> rejected (1)
             (root / ".marker").write_text("x", encoding="utf-8")
             self.assertEqual(run_check(), 1)
+            (root / ".marker").unlink()
+
+            # 6. Enumeration failure (os.scandir raising OSError on root or on lost+found) -> fails closed (1)
+            lf = root / "lost+found"
+            lf.mkdir()
+            site_dir = Path(tmp) / "site_inject"
+            site_dir.mkdir()
+            for fail_target in (str(root), str(lf)):
+                (site_dir / "sitecustomize.py").write_text(
+                    "import errno, os\n"
+                    "_real_scandir = os.scandir\n"
+                    f"def _faulty_scandir(p):\n"
+                    f"    if os.path.abspath(p) == os.path.abspath({fail_target!r}):\n"
+                    "        raise OSError(errno.EMFILE, 'simulated EMFILE')\n"
+                    "    return _real_scandir(p)\n"
+                    "os.scandir = _faulty_scandir\n",
+                    encoding="utf-8",
+                )
+                env = dict(**os.environ, PYTHONPATH=str(site_dir))
+                fault_rc = subprocess.run(
+                    ["bash", "-c", f"set -Eeuo pipefail\n{helper_fn}\nis_empty_filesystem_root \"$1\"", "_", str(root)],
+                    env=env,
+                    check=False,
+                ).returncode
+                self.assertEqual(fault_rc, 1)
+
+            # 7. Symlink pointing to an empty directory -> rejected (1)
+            empty_target = Path(tmp) / "empty_target"
+            empty_target.mkdir()
+            symlink_root = Path(tmp) / "symlink_mnt"
+            symlink_root.symlink_to(empty_target)
+            symlink_rc = subprocess.run(
+                ["bash", "-c", f"set -Eeuo pipefail\n{helper_fn}\nis_empty_filesystem_root \"$1\"", "_", str(symlink_root)],
+                check=False,
+            ).returncode
+            self.assertEqual(symlink_rc, 1)
 
 
 if __name__ == "__main__":

@@ -207,30 +207,26 @@ path_under_dir() {
 }
 
 # Check that a mounted directory contains no files or subdirectories other than an optional
-# empty, non-symlink top-level `lost+found` directory.
+# empty, non-symlink top-level `lost+found` directory, failing closed on any stat/readdir error.
 is_empty_filesystem_root() {
-    local root="$1"
-    [[ -d "$root" && ! -L "$root" && -r "$root" && -x "$root" ]] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$1" <<'PY'
+import os, stat, sys
 
-    local prev_shopt entry
-    prev_shopt="$(shopt -p nullglob dotglob || true)"
-    shopt -s nullglob dotglob
-    local entries=("$root"/*)
-    eval "$prev_shopt"
-
-    for entry in "${entries[@]+"${entries[@]}"}"; do
-        if [[ "$entry" == "$root/lost+found" && ! -L "$entry" && -d "$entry" && -r "$entry" && -x "$entry" ]]; then
-            prev_shopt="$(shopt -p nullglob dotglob || true)"
-            shopt -s nullglob dotglob
-            local lf_entries=("$entry"/*)
-            eval "$prev_shopt"
-            if [[ ${#lf_entries[@]} -eq 0 ]]; then
-                continue
-            fi
-        fi
-        return 1
-    done
-    return 0
+root = sys.argv[1]
+try:
+    if not stat.S_ISDIR(os.lstat(root).st_mode):
+        sys.exit(1)
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name != "lost+found" or not entry.is_dir(follow_symlinks=False):
+                sys.exit(1)
+            with os.scandir(entry.path) as lf_entries:
+                if any(True for _ in lf_entries):
+                    sys.exit(1)
+except OSError:
+    sys.exit(1)
+PY
 }
 
 # Dismantle RunsOn's pre-created /mnt/ephemeral md RAID0 when it is strictly backed by
