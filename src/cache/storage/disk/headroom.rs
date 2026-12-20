@@ -10,6 +10,16 @@ struct MonitoredDrive {
     expected_stamp: [u8; CacheFileOwner::GUARD_STAMP_LEN],
 }
 
+impl MonitoredDrive {
+    fn is_intact(&self, expected_size: u64) -> bool {
+        CacheFileOwner::guard_matches_on_buffered_fd(
+            &self.guard,
+            expected_size,
+            &self.expected_stamp,
+        )
+    }
+}
+
 /// Cache files are sized, never allocated, so a block goes to disk only while every drive keeps
 /// room for it and every file retains its trailing guard stamp at `expected_size`.
 pub(super) struct DriveHeadroom {
@@ -63,14 +73,16 @@ impl DriveHeadroom {
         self.drives[drive].drive.pausing_next_write()
     }
 
+    pub(super) fn verify_drive_intact(&self, file_idx: u32) -> bool {
+        self.drives
+            .get(file_idx as usize)
+            .is_some_and(|monitored| monitored.is_intact(self.expected_size))
+    }
+
     pub(super) fn all_intact(&self) -> bool {
-        self.drives.iter().all(|monitored| {
-            CacheFileOwner::guard_matches_on_buffered_fd(
-                &monitored.guard,
-                self.expected_size,
-                &monitored.expected_stamp,
-            )
-        })
+        self.drives
+            .iter()
+            .all(|monitored| monitored.is_intact(self.expected_size))
     }
 
     pub(super) fn has_free_space(&self) -> bool {
@@ -165,5 +177,36 @@ mod tests {
         probe
             .try_lock()
             .expect("flock releases once DriveHeadroom drops");
+    }
+
+    #[test]
+    fn verify_drive_intact_checks_only_requested_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FileSystem::default();
+        let expected_len = 2 * CacheFileOwner::PAGE;
+        let owner = CacheFileOwner::new([7; 16]);
+        let specs: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|name| DiskFile::new(dir.path().join(name), crate::cache::BLOCK_SIZE_U64))
+            .collect();
+        let opened: Vec<_> = specs
+            .iter()
+            .map(|spec| fs.open_cache_file(spec.path(), false).unwrap())
+            .collect();
+        owner.claim(&opened).unwrap();
+        for file in &opened {
+            file.set_size(expected_len).unwrap();
+        }
+        owner.stamp_guards(&opened, expected_len).unwrap();
+
+        let headroom =
+            DriveHeadroom::of(&fs, &specs, &opened, &[owner, owner], expected_len).unwrap();
+        assert!(headroom.verify_drive_intact(0) && headroom.verify_drive_intact(1));
+        assert!(!headroom.verify_drive_intact(2));
+
+        opened[1].set_size(expected_len - 1).unwrap();
+        opened[1].set_size(expected_len).unwrap();
+        assert!(headroom.verify_drive_intact(0));
+        assert!(!headroom.verify_drive_intact(1) && !headroom.all_intact());
     }
 }

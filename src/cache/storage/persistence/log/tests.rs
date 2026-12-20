@@ -1,6 +1,7 @@
 use super::*;
 use crate::cache::storage::disk::CacheFileOwner;
 use crate::cache::storage::persistence::PersistenceLog;
+use crate::cache::storage::persistence::replay_oracle::{CommittedLogPrefixes, LogMutation};
 use crate::io::file_system::FileSystem;
 
 struct LogFixture {
@@ -302,8 +303,7 @@ fn paths_can_arrive_out_of_id_order_but_ids_never_repeat() {
 
 struct GeneratedLog {
     bytes: Vec<u8>,
-    base_len: usize,
-    prefixes: Vec<(usize, LogBase)>,
+    prefixes: CommittedLogPrefixes,
 }
 
 impl GeneratedLog {
@@ -314,8 +314,7 @@ impl GeneratedLog {
         u: &mut arbtest::arbitrary::Unstructured<'_>,
     ) -> arbtest::arbitrary::Result<Self> {
         let mut bytes = fixture.base();
-        let base_len = bytes.len();
-        let mut prefixes = vec![(base_len, LogFixture::sample_base())];
+        let mut prefixes = CommittedLogPrefixes::new(bytes.len(), Some(LogFixture::sample_base()));
         let mut next_id = 3u64;
         let mut versions: Vec<(u64, u32)> = vec![(1, 2)];
         let mut chunks: [Option<(u64, u32)>; Self::CHUNKS] = [Some((1, 0)), None, None, None];
@@ -326,8 +325,7 @@ impl GeneratedLog {
             let entry_count = u.int_in_range(1..=5)?;
             let mut entries = Vec::with_capacity(entry_count);
             for _ in 0..entry_count {
-                let kind = u.int_in_range(0..=2)?;
-                let entry = match kind {
+                let entry = match u.int_in_range(0..=2)? {
                     0 => {
                         let id = next_id + u.int_in_range(0..=2)?;
                         next_id = id + 1;
@@ -397,29 +395,10 @@ impl GeneratedLog {
             let state = fixture
                 .replay(&bytes)
                 .expect("generated valid multi-record log must replay");
-            prefixes.push((bytes.len(), state));
+            prefixes.push_valid(bytes.len(), state);
         }
 
-        Ok(Self {
-            bytes,
-            base_len,
-            prefixes,
-        })
-    }
-
-    fn expected_prefix(&self, cut: usize) -> Option<&LogBase> {
-        if cut < self.base_len {
-            return None;
-        }
-        self.prefixes
-            .iter()
-            .rev()
-            .find(|(end, _)| *end <= cut)
-            .map(|(_, state)| state)
-    }
-
-    fn contains_state(&self, state: &LogBase) -> bool {
-        self.prefixes.iter().any(|(_, expected)| expected == state)
+        Ok(Self { bytes, prefixes })
     }
 }
 
@@ -431,54 +410,59 @@ fn arbtest_multi_record_log_mutations_replay_valid_prefix_or_cold() {
 
         // 1. Arbitrary tail truncation replays the exact last committed prefix (or None before base).
         let cut = u.int_in_range(0..=log.bytes.len())?;
-        assert_eq!(
+        log.prefixes.verify_replay(
+            &log.bytes,
+            &log.bytes[..cut],
+            false,
             fixture.replay(&log.bytes[..cut]).as_ref(),
-            log.expected_prefix(cut),
-            "truncation at {cut} of {}",
-            log.bytes.len()
         );
 
         // 2. Any 1-bit flip in an untruncated log must start cold.
-        let flip_at = u.int_in_range(0..=log.bytes.len() - 1)?;
-        let flip_bit = u.int_in_range(0..=7)?;
         let mut flipped = log.bytes.clone();
-        flipped[flip_at] ^= 1u8 << flip_bit;
-        assert_eq!(
-            fixture.replay(&flipped),
-            None,
-            "1-bit flip at byte {flip_at} bit {flip_bit} must start cold"
+        LogMutation::BitFlip {
+            offset: u.int_in_range(0..=log.bytes.len() - 1)?,
+            bit: u.int_in_range(0..=7)?,
+        }
+        .apply(&mut flipped);
+        log.prefixes.verify_replay(
+            &log.bytes,
+            &flipped,
+            true,
+            fixture.replay(&flipped).as_ref(),
         );
 
         // 3. Zeroing any non-empty slice either starts cold or preserves a valid prefix state.
         let start = u.int_in_range(0..=log.bytes.len() - 1)?;
-        let end = u.int_in_range(start + 1..=log.bytes.len())?;
+        let len = u.int_in_range(1..=log.bytes.len() - start)?;
         let mut zeroed = log.bytes.clone();
-        zeroed[start..end].fill(0);
-        if let Some(replayed) = fixture.replay(&zeroed) {
-            assert!(
-                log.contains_state(&replayed),
-                "zeroed {start}..{end} replayed unexpected state {replayed:?}"
-            );
+        LogMutation::ZeroRun { offset: start, len }.apply(&mut zeroed);
+        let replayed_zeroed = fixture.replay(&zeroed);
+        log.prefixes
+            .verify_replay(&log.bytes, &zeroed, false, replayed_zeroed.as_ref());
+        if let Some(replayed) = &replayed_zeroed {
+            assert!(log.prefixes.contains_state(replayed));
         }
 
         // 4. Combining truncation with a bit flip or zeroed slice never fabricates a non-prefix state.
-        let mut combined = log.bytes[..cut].to_vec();
-        if !combined.is_empty() {
-            if u.arbitrary()? {
-                let at = u.int_in_range(0..=combined.len() - 1)?;
-                let bit = u.int_in_range(0..=7)?;
-                combined[at] ^= 1u8 << bit;
-            } else {
-                let s = u.int_in_range(0..=combined.len() - 1)?;
-                let e = u.int_in_range(s + 1..=combined.len())?;
-                combined[s..e].fill(0);
+        let mut combined = log.bytes.clone();
+        LogMutation::Truncate { len: cut }.apply(&mut combined);
+        let tail_mutation = if u.arbitrary()? {
+            LogMutation::BitFlip {
+                offset: usize::from(u.arbitrary::<u16>()?),
+                bit: u.int_in_range(0..=7)?,
             }
-        }
-        if let Some(replayed) = fixture.replay(&combined) {
-            assert!(
-                log.contains_state(&replayed),
-                "combined mutation replayed unexpected state {replayed:?}"
-            );
+        } else {
+            LogMutation::ZeroRun {
+                offset: usize::from(u.arbitrary::<u16>()?),
+                len: usize::from(u.int_in_range(1u16..=64)?),
+            }
+        };
+        tail_mutation.apply(&mut combined);
+        let replayed_combined = fixture.replay(&combined);
+        log.prefixes
+            .verify_replay(&log.bytes, &combined, false, replayed_combined.as_ref());
+        if let Some(replayed) = &replayed_combined {
+            assert!(log.prefixes.contains_state(replayed));
         }
 
         Ok(())

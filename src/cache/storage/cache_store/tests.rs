@@ -1781,7 +1781,7 @@ fn a_live_truncation_invalidates_sibling_chunks_on_the_same_drive() {
             assert_eq!(location(&cache, &file, 1), None, "block_b evicted");
             assert_eq!(location(&cache, &file, 0), None, "sibling block_a evicted");
             assert_eq!(cache.tiers.disk().files.chunks().free_count(), 2);
-            assert!(cache.tiers.disk().files.is_truncated());
+            assert!(cache.tiers.disk().files.is_quarantined());
             assert!(cache.tiers.disk().files.chunks().is_closed());
 
             // Refetching block_b and block_a serves remote bytes without re-extending the file.
@@ -1918,10 +1918,17 @@ impl TruncationFixture {
     }
 
     fn open(&self) -> (ObjectCache, Arc<TestPolicy>) {
-        let file = DiskFile::new("cache".into(), u64::from(self.disk_chunks) * MIB);
+        self.open_drives(&["cache"])
+    }
+
+    fn open_drives(&self, names: &[&str]) -> (ObjectCache, Arc<TestPolicy>) {
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| DiskFile::new((*name).into(), u64::from(self.disk_chunks) * MIB))
+            .collect();
         let disk = CacheFiles::open(
             &self.file_system,
-            &[file],
+            &files,
             Some(Path::new("cache.log")),
             NonZeroU32::new(8).unwrap(),
             true,
@@ -2072,7 +2079,7 @@ fn an_unrelated_disk_write_after_live_truncation_never_extends_the_file() {
                         owner_page,
                         "unrelated write must not extend truncated cache file across chunk 0"
                     );
-                    assert!(cache.tiers.disk().files.is_truncated());
+                    assert!(cache.tiers.disk().files.is_quarantined());
                     assert!(cache.tiers.disk().files.chunks().is_closed());
 
                     // Reading block_a live must never serve zeros; it refetches remote bytes.
@@ -2288,7 +2295,7 @@ fn an_in_flight_disk_write_racing_live_truncation_never_hides_truncation_or_serv
                         "mode {mode:?}: write to highest chunk cannot reach the trailing guard page"
                     );
                     assert!(owner_page + 2 * MIB < expected_len);
-                    assert!(cache.tiers.disk().files.is_truncated());
+                    assert!(cache.tiers.disk().files.is_quarantined());
                     assert_eq!(
                         location(&cache, &file, 0),
                         None,
@@ -2394,7 +2401,7 @@ fn a_direct_disk_admission_after_live_truncation_flushes_frees_before_external_r
                     None,
                     "chunk 0 immediately quarantined on direct admission"
                 );
-                assert!(cache.tiers.disk().files.is_truncated());
+                assert!(cache.tiers.disk().files.is_quarantined());
                 assert!(cache.tiers.disk().files.chunks().is_closed());
                 assert_eq!(
                     TruncationFixture::persisted_version_count(&cache),
@@ -2473,7 +2480,7 @@ fn a_failed_quarantine_log_append_still_starts_cold_after_external_size_restore(
                     let file_c = cache.resolve(b"c", Some("v1"), MIB).unwrap();
                     let (out_c, _) = read_through(&cache, &file_c, &data_c, 0..MIB);
                     assert_eq!(out_c, data_c);
-                    assert!(cache.tiers.disk().files.is_truncated());
+                    assert!(cache.tiers.disk().files.is_quarantined());
                     assert_eq!(location(&cache, &file_a, 0), None);
                     assert_eq!(
                         fixture.file_system.read(Path::new("cache.log")).unwrap(),
@@ -2485,7 +2492,7 @@ fn a_failed_quarantine_log_append_still_starts_cold_after_external_size_restore(
                     // monotonic truncation latching + cold restart in both restart modes.
                     fixture.set_cache_size(expected_len);
                     assert!(
-                        !cache.tiers.disk().files.files_intact(),
+                        !cache.tiers.disk().files.verify_all_intact(),
                         "truncation observation stays latched after external size restore"
                     );
                     TruncationFixture::close_for_restart(cache, abandon_on_restart);
@@ -2559,7 +2566,7 @@ fn an_unobserved_truncation_and_restore_before_live_read_never_serves_or_promote
                     ),
                     "mode {mode:?}: expected UnexpectedEof, got {err:?}"
                 );
-                assert!(cache.tiers.disk().files.is_truncated());
+                assert!(cache.tiers.disk().files.is_quarantined());
                 assert_eq!(
                     location(&cache, &file_a, 0),
                     None,
@@ -2637,10 +2644,10 @@ fn no_room_promotion_fallback_quarantines_truncation_injected_on_disk_read_start
             );
             assert!(memory_pin.is_some());
 
-            // `promote` sees an intact guard at entry, fails to allocate memory, and returns
-            // `Promotion::NoRoom(on_disk)`. Its fallback then fires `Io::DiskRead` `Started`,
-            // where we inject either a short truncation (`Err` branch) or a truncate+zero-extend
-            // (`Ok(())` post-read guard check branch).
+            // `promote` fails to allocate memory and returns `Promotion::NoRoom(on_disk)`. Its
+            // fallback then fires `Io::DiskRead` `Started`, where we inject either a short
+            // truncation (`Err` branch) or a truncate+zero-extend (`Ok(())` post-read guard check
+            // branch).
             let fs = fixture.file_system.clone();
             let triggered = Arc::new(crate::io::sync::atomic::AtomicBool::new(false));
             let triggered_in_hook = Arc::clone(&triggered);
@@ -2667,7 +2674,7 @@ fn no_room_promotion_fallback_quarantines_truncation_injected_on_disk_read_start
                 ),
                 "restore_size={restore_size}: expected UnexpectedEof, got {err:?}"
             );
-            assert!(cache.tiers.disk().files.is_truncated());
+            assert!(cache.tiers.disk().files.is_quarantined());
             assert_eq!(location(&cache, &file_a, 0), None);
             assert_eq!(
                 TruncationFixture::persisted_version_count(&cache),
@@ -2681,5 +2688,53 @@ fn no_room_promotion_fallback_quarantines_truncation_injected_on_disk_read_start
             assert_eq!(out_a, data_a);
             cache.check_at_rest().unwrap();
         }
+    });
+}
+
+#[test]
+fn disk_reads_check_only_serving_drive_until_corrupt_drive_triggers_global_quarantine() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let fixture = TruncationFixture::new(1);
+        let expected_len = CacheFiles::expected_file_len(1);
+        let (cache, policy) = fixture.open_drives(&["drive_a", "drive_b"]);
+        policy.set_disk_hit(DiskHit::Stay);
+
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"striped", Some("v1"), 2 * MIB).unwrap();
+        read_through(&cache, &file, &data, 0..MIB);
+        read_through(&cache, &file, &data, MIB..2 * MIB);
+        assert_eq!(disk_chunk(&cache, &file, 0), ChunkId::new(0));
+        assert_eq!(disk_chunk(&cache, &file, 1), ChunkId::new(1));
+        cache
+            .tiers
+            .disk()
+            .files
+            .log()
+            .unwrap()
+            .changes()
+            .flush()
+            .unwrap();
+
+        // Corrupt only drive_b's trailing guard stamp via 1-byte truncation + zero-extension.
+        let drive_b = fixture
+            .file_system
+            .open_existing(Path::new("drive_b"), true)
+            .unwrap();
+        drive_b.set_size(expected_len - 1).unwrap();
+        drive_b.set_size(expected_len).unwrap();
+
+        // Reading chunk 0 on drive_a inspects only drive_a's guard stamp and succeeds from disk.
+        let (out_0, fetches_0) = read_through(&cache, &file, &data, 0..MIB);
+        assert!(fetches_0.is_empty());
+        assert_eq!(out_0, data[..MIB as usize]);
+        assert!(!cache.tiers.disk().files.is_quarantined());
+
+        // Reading chunk 1 on drive_b detects drive_b's missing guard stamp and quarantines globally.
+        assert!(block_on(cache.read(&file, MIB..2 * MIB, None, &FetchRuns::default())).is_err());
+        assert!(cache.tiers.disk().files.is_quarantined());
+        assert_eq!(location(&cache, &file, 0), None);
+        assert_eq!(location(&cache, &file, 1), None);
+        assert_eq!(TruncationFixture::persisted_version_count(&cache), 0);
+        cache.check_at_rest().unwrap();
     });
 }

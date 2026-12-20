@@ -17,7 +17,7 @@ impl DiskLog {
     const MAGIC: [u8; 8] = *b"t4 log\n\0";
     /// 2: each record carries a 12-byte checksummed header `[len, body_crc32c, header_crc32c]`.
     const FORMAT: u32 = 2;
-    const RECORD_HEADER_LEN: usize = 12;
+    pub(super) const RECORD_HEADER_LEN: usize = 12;
 
     pub(super) fn base(log_base: &LogBase, layout: &CacheLayout, boot: BootId) -> Vec<u8> {
         let mut out = LogWriter::default();

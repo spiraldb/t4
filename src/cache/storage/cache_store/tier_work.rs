@@ -335,15 +335,8 @@ impl<'c> TierWork<'c> {
                 Promotion::NoRoom(on_disk) => {
                     let report = self.report_disk_read(&on_disk, &block);
                     let pages = cache.read_pages(read, &on_disk, &block)?;
-                    match report.awaiting(pages).await {
-                        Ok(()) => {
-                            let _ = self.cache.tiers.ensure_disk_reader_intact(on_disk)?;
-                        }
-                        Err(err) => {
-                            self.cache.tiers.quarantine_disk_read_error(on_disk, &err);
-                            return Err(err);
-                        }
-                    }
+                    Self::finish_page_read(&self.cache.tiers, on_disk, report.awaiting(pages))
+                        .await?;
                 }
             }
         }
@@ -356,18 +349,28 @@ impl<'c> TierWork<'c> {
         tiers: &Tiers,
         page_reads: Vec<(DiskChunkReader<'c>, BoxFuture<'c, Result<()>>)>,
     ) -> Result<()> {
-        join_all(page_reads.into_iter().map(|(held, pages)| async move {
-            match pages.await {
-                Ok(()) => tiers.ensure_disk_reader_intact(held).map(|_| ()),
-                Err(err) => {
-                    tiers.quarantine_disk_read_error(held, &err);
-                    Err(err)
-                }
-            }
-        }))
+        join_all(
+            page_reads
+                .into_iter()
+                .map(|(held, pages)| Self::finish_page_read(tiers, held, pages)),
+        )
         .await
         .into_iter()
         .collect()
+    }
+
+    async fn finish_page_read(
+        tiers: &Tiers,
+        held: DiskChunkReader<'c>,
+        pages: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        match pages.await {
+            Ok(()) => tiers.ensure_disk_reader_intact(&held),
+            Err(err) => {
+                tiers.quarantine_disk_read_error(held, &err);
+                Err(err)
+            }
+        }
     }
 }
 
