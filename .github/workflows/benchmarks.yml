@@ -3,10 +3,14 @@ name: Benchmarks
 # Main-branch runs are debounced by `.github/workflows/benchmarks-trigger.yml` (at most once
 # per 15-minute window when code or benchmark paths change). PRs opt in via the `benchmark`
 # label — once labeled, subsequent pushes (`synchronize`) and reopens automatically re-run
-# paired bare-metal verification. Ad-hoc / paired historical runs use `workflow_dispatch`.
+# paired bare-metal verification. Merge Queue runs (`merge_group`) execute paired bare-metal
+# verification when benchmark-relevant paths change. Ad-hoc / paired historical runs use
+# `workflow_dispatch`.
 on:
   pull_request:
-    types: [labeled, synchronize, reopened]
+    types: [opened, labeled, synchronize, reopened]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
     inputs:
       suite:
@@ -47,20 +51,25 @@ permissions:
   contents: read
 
 concurrency:
-  # Only eligible `benchmark`-labeled internal PR events share `benchmarks-pr-<N>` so a new push
-  # supersedes an older benchmark run, while unrelated label events get a unique `run_id` group
-  # and cannot cancel an active benchmark.
+  # Eligible `benchmark`-labeled internal PR events share `benchmarks-pr-<N>` with cancellation
+  # so a newer event supersedes an older run; `merge_group` runs use per-head-SHA groups without
+  # cancellation; all other events (`workflow_dispatch`, unlabeled or fork PR events) get a
+  # unique `run_id` group without cancellation.
   group: >-
     benchmarks-${{
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      ((github.event.action == 'labeled' && github.event.label.name == 'benchmark') ||
-       ((github.event.action == 'synchronize' || github.event.action == 'reopened') &&
-        contains(github.event.pull_request.labels.*.name, 'benchmark'))) &&
+      contains(github.event.pull_request.labels.*.name, 'benchmark') &&
       format('pr-{0}', github.event.pull_request.number) ||
+      (github.event_name == 'merge_group' && format('mq-{0}', github.event.merge_group.head_sha)) ||
       github.run_id
     }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: >-
+    ${{
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'benchmark')
+    }}
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -68,24 +77,132 @@ env:
   RUSTFLAGS: "-C target-cpu=native"
 
 jobs:
+  plan:
+    name: Plan benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.plan.outputs.should_run }}
+      paired: ${{ steps.plan.outputs.paired }}
+      base_ref: ${{ steps.plan.outputs.base_ref }}
+      head_sha: ${{ steps.plan.outputs.head_sha }}
+      fail_on_regression: ${{ steps.plan.outputs.fail_on_regression }}
+    steps:
+      - name: Decide whether benchmarks should run and resolve commits
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          # Never run untrusted fork PR code on self-hosted RunsOn AWS instances; only run PRs
+          # when opted in via the `benchmark` label. Any event on a `benchmark`-labeled internal
+          # PR stays eligible so an unrelated label cannot overwrite a failed check with a skip.
+          PR_ELIGIBLE: >-
+            ${{
+              github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              contains(github.event.pull_request.labels.*.name, 'benchmark') &&
+              'true' || 'false'
+            }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha || '' }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha || '' }}
+          INPUT_COMPARE_BASE: ${{ inputs.compare_base || '' }}
+          INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail_on_regression != false && 'true' || 'false' }}
+        run: |
+          set -Eeuo pipefail
+
+          should_run="false"
+          paired="false"
+          base_ref=""
+          head_sha="${GITHUB_SHA}"
+          fail_on_regression="true"
+
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            head_sha="${PR_HEAD_SHA:-$GITHUB_SHA}"
+            if [[ "${PR_ELIGIBLE}" == "true" ]]; then
+              should_run="true"
+              paired="true"
+              base_ref="${PR_BASE_SHA}"
+              fail_on_regression="true"
+            fi
+          elif [[ "${EVENT_NAME}" == "merge_group" ]]; then
+            base_ref="${MG_BASE_SHA}"
+            head_sha="${MG_HEAD_SHA}"
+            paired="true"
+            fail_on_regression="true"
+            if [[ -z "${base_ref}" || -z "${head_sha}" ]]; then
+              echo "::error::merge_group event missing base_sha or head_sha"
+              exit 1
+            fi
+            if compare_json="$(gh api "repos/${GH_REPO}/compare/${base_ref}...${head_sha}" 2>/dev/null)" && \
+               changed_relevant="$(jq -r '
+                 if (.files | type) != "array" or
+                    (.files | length) >= 300 or
+                    any(.files[]; (type != "object") or ((.filename | type) != "string") or ((.filename | length) == 0)) then
+                   true
+                 else
+                   [.files[] | (.filename, .previous_filename) | select(type == "string") | select(
+                     . == "Cargo.toml" or
+                     . == "Cargo.lock" or
+                     startswith("src/") or
+                     (startswith("bench/") and (startswith("bench/baselines/") | not)) or
+                     . == ".github/workflows/benchmarks.yml"
+                   )] | length > 0
+                 end
+               ' <<< "${compare_json}" 2>/dev/null)"; then
+              if [[ "${changed_relevant}" == "false" ]]; then
+                echo "No benchmark-relevant files changed between ${base_ref} and ${head_sha}; skipping bare-metal benchmarks."
+                should_run="false"
+              else
+                if [[ "${changed_relevant}" != "true" ]]; then
+                  echo "Unexpected compare filter output '${changed_relevant}'; failing open (should_run=true)."
+                fi
+                should_run="true"
+              fi
+            else
+              echo "Compare API failed or returned unparseable JSON; failing open (should_run=true)."
+              should_run="true"
+            fi
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            should_run="true"
+            head_sha="${GITHUB_SHA}"
+            base_ref="${INPUT_COMPARE_BASE}"
+            if [[ "${base_ref}" == *$'\n'* || "${base_ref}" == *$'\r'* ]]; then
+              echo "::error::Invalid multiline compare_base input"
+              exit 1
+            fi
+            if [[ -n "${base_ref}" ]]; then
+              paired="true"
+            else
+              paired="false"
+            fi
+            fail_on_regression="${INPUT_FAIL_ON_REGRESSION}"
+          else
+            echo "::error::Unsupported event: ${EVENT_NAME}"
+            exit 1
+          fi
+
+          echo "plan: event=${EVENT_NAME} should_run=${should_run} paired=${paired} base_ref=${base_ref} head_sha=${head_sha} fail_on_regression=${fail_on_regression}"
+          {
+            echo "should_run=${should_run}"
+            echo "paired=${paired}"
+            echo "base_ref=${base_ref}"
+            echo "head_sha=${head_sha}"
+            echo "fail_on_regression=${fail_on_regression}"
+          } >> "$GITHUB_OUTPUT"
+
   benchmark:
     name: >-
       Spot Metal Benchmarks (${{ inputs.machine_family || 'c8gd.metal-24xl' }})
-    # Never run untrusted fork PR code on self-hosted RunsOn AWS instances; only run PRs when
-    # opted in via the `benchmark` label (on initial labeling, or on subsequent pushes/reopens
-    # while the label is present).
-    if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       ((github.event.action == 'labeled' && github.event.label.name == 'benchmark') ||
-        ((github.event.action == 'synchronize' || github.event.action == 'reopened') &&
-         contains(github.event.pull_request.labels.*.name, 'benchmark'))))
+    needs: [plan]
+    if: needs.plan.outputs.should_run == 'true'
     runs-on: >-
       runs-on=${{ github.run_id }}-${{ github.run_attempt }}-t4-bench/family=${{ inputs.machine_family || 'c8gd.metal-24xl' }}/image=${{ (startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'r8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'i8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c7g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm7g')) && 'ubuntu24-full-arm64' || 'ubuntu24-full-x64' }}/extras=s3-cache+real-fsync/volume=120gb:gp3${{ inputs.region != '' && format('/region={0}', inputs.region) || '' }}
     timeout-minutes: 35
-    outputs:
-      paired: ${{ steps.plan.outputs.paired }}
-      head_sha: ${{ steps.plan.outputs.head_sha }}
     steps:
       - name: Initialize RunsOn s3-cache and sccache
         uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670 # v2.7.1
@@ -98,36 +215,20 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
-      - name: Resolve benchmark mode and commits
-        id: plan
+      - name: Resolve base commit
+        id: resolve
+        if: needs.plan.outputs.paired == 'true'
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
-          INPUT_COMPARE_BASE: ${{ inputs.compare_base || '' }}
+          BASE_REF: ${{ needs.plan.outputs.base_ref }}
         run: |
           set -Eeuo pipefail
-          head_sha="${PR_HEAD_SHA:-$GITHUB_SHA}"
-          base_ref=""
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            base_ref="$PR_BASE_SHA"
-          elif [[ -n "$INPUT_COMPARE_BASE" ]]; then
-            base_ref="$INPUT_COMPARE_BASE"
-          fi
-          echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
-          if [[ -n "$base_ref" ]]; then
-            if [[ "$base_ref" =~ ^[0-9a-fA-F]{40}$ ]] && git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
-              base_sha="$(git rev-parse "${base_ref}^{commit}")"
-            else
-              git fetch --no-tags --depth=1 origin "$base_ref"
-              base_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
-            fi
-            echo "base_sha=${base_sha}" >> "$GITHUB_OUTPUT"
-            echo "paired=true" >> "$GITHUB_OUTPUT"
+          if [[ "$BASE_REF" =~ ^[0-9a-fA-F]{40}$ ]] && git rev-parse --verify --quiet "${BASE_REF}^{commit}" >/dev/null; then
+            base_sha="$(git rev-parse "${BASE_REF}^{commit}")"
           else
-            echo "base_sha=" >> "$GITHUB_OUTPUT"
-            echo "paired=false" >> "$GITHUB_OUTPUT"
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            base_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
           fi
+          echo "base_sha=${base_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Install native build dependencies
         run: |
@@ -175,10 +276,10 @@ jobs:
           fi
 
       - name: Build base benchmark binaries (paired mode)
-        if: steps.plan.outputs.paired == 'true'
+        if: needs.plan.outputs.paired == 'true'
         env:
-          BASE_SHA: ${{ steps.plan.outputs.base_sha }}
-          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
         run: |
           set -Eeuo pipefail
           trap 'git checkout --force "$HEAD_SHA"' EXIT
@@ -201,20 +302,78 @@ jobs:
           sudo -E bash "$RUNNER_TEMP/bench-ci/setup-metal.sh"
           cat /tmp/t4-benchmark.env >> "$GITHUB_ENV"
 
-      - name: Run base benchmarks (paired mode)
-        if: steps.plan.outputs.paired == 'true'
+      - name: Prepare paired NVMe directories
+        if: needs.plan.outputs.paired == 'true'
         env:
-          BASE_SHA: ${{ steps.plan.outputs.base_sha }}
+          SUITE: ${{ inputs.suite || 'all' }}
+        run: |
+          set -Eeuo pipefail
+          IFS=':' read -r -a raw_dirs <<< "$T4_BENCH_NVME_DIRS"
+          resolved_dirs=()
+          base_dirs=()
+          head_dirs=()
+          cleanup_dirs=()
+          cleanup_partial() {
+            for c in "${cleanup_dirs[@]+"${cleanup_dirs[@]}"}"; do
+              if [[ -n "$c" && "$c" != "/" && "$(basename -- "$c")" == t4-bench-paired-* ]]; then
+                sudo rm -rf -- "$c" || true
+              fi
+            done
+          }
+          trap cleanup_partial EXIT
+          for d in "${raw_dirs[@]}"; do
+            [[ -n "$d" ]] || continue
+            resolved="$(readlink -f -- "$d")"
+            if [[ -z "$resolved" || "$resolved" == "/" || ! -d "$resolved" ]]; then
+              echo "Refusing unsafe or missing NVMe directory: '$d' -> '$resolved'" >&2
+              exit 1
+            fi
+            resolved_dirs+=("$resolved")
+            bdir="$(sudo mktemp -d "${resolved}/t4-bench-paired-${GITHUB_RUN_ID}-base-XXXXXX")"
+            cleanup_dirs+=("$bdir")
+            hdir="$(sudo mktemp -d "${resolved}/t4-bench-paired-${GITHUB_RUN_ID}-head-XXXXXX")"
+            cleanup_dirs+=("$hdir")
+            base_dirs+=("$bdir")
+            head_dirs+=("$hdir")
+          done
+          if [[ "${#base_dirs[@]}" -eq 0 ]]; then
+            echo "No valid NVMe directories resolved from T4_BENCH_NVME_DIRS='$T4_BENCH_NVME_DIRS'" >&2
+            exit 1
+          fi
+          keep_temp_dirs="$(python3 "$RUNNER_TEMP/bench-ci/run-suite.py" check-paired-retention \
+            --base-target-dir "$RUNNER_TEMP/bins-base" \
+            --head-target-dir "$RUNNER_TEMP/bins-head" \
+            --nvme-dirs "$(IFS=':'; echo "${resolved_dirs[*]}")" \
+            --suite "$SUITE")"
+          {
+            echo "T4_BENCH_BASE_DIRS=$(IFS=':'; echo "${base_dirs[*]}")"
+            echo "T4_BENCH_HEAD_DIRS=$(IFS=':'; echo "${head_dirs[*]}")"
+            echo "T4_BENCH_PAIRED_CLEANUP_DIRS=$(IFS=':'; echo "${cleanup_dirs[*]}")"
+            echo "T4_BENCH_KEEP_TEMP_DIRS=$keep_temp_dirs"
+          } >> "$GITHUB_ENV"
+          trap - EXIT
+
+      - name: Run base benchmarks (paired mode)
+        if: needs.plan.outputs.paired == 'true'
+        env:
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
           SUITE: ${{ inputs.suite || 'all' }}
           INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
         run: |
           set -Eeuo pipefail
           extra=()
-          [[ "$INCLUDE_COMPETITORS" == "true" ]] && extra+=(--include-competitors)
-          [[ "$T4_BENCH_NVME_BACKED" == "true" ]] && extra+=(--nvme-backed)
+          if [[ "${T4_BENCH_KEEP_TEMP_DIRS:-false}" == "true" ]]; then
+            extra+=(--keep-temp-dirs)
+          fi
+          if [[ "$INCLUDE_COMPETITORS" == "true" ]]; then
+            extra+=(--include-competitors)
+          fi
+          if [[ "$T4_BENCH_NVME_BACKED" == "true" ]]; then
+            extra+=(--nvme-backed)
+          fi
           sudo -E python3 "$RUNNER_TEMP/bench-ci/run-suite.py" run \
             --target-dir "$RUNNER_TEMP/bins-base" \
-            --nvme-dirs "$T4_BENCH_NVME_DIRS" \
+            --nvme-dirs "$T4_BENCH_BASE_DIRS" \
             --out-dir "$RUNNER_TEMP/results/base" \
             --suite "$SUITE" \
             --bench-cpus "$BENCH_CPUS" \
@@ -225,17 +384,29 @@ jobs:
 
       - name: Run head benchmarks
         env:
-          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+          PAIRED: ${{ needs.plan.outputs.paired }}
           SUITE: ${{ inputs.suite || 'all' }}
           INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
         run: |
           set -Eeuo pipefail
+          head_nvme_dirs="$T4_BENCH_NVME_DIRS"
           extra=()
-          [[ "$INCLUDE_COMPETITORS" == "true" ]] && extra+=(--include-competitors)
-          [[ "$T4_BENCH_NVME_BACKED" == "true" ]] && extra+=(--nvme-backed)
+          if [[ "$PAIRED" == "true" ]]; then
+            head_nvme_dirs="$T4_BENCH_HEAD_DIRS"
+            if [[ "${T4_BENCH_KEEP_TEMP_DIRS:-false}" == "true" ]]; then
+              extra+=(--keep-temp-dirs)
+            fi
+          fi
+          if [[ "$INCLUDE_COMPETITORS" == "true" ]]; then
+            extra+=(--include-competitors)
+          fi
+          if [[ "$T4_BENCH_NVME_BACKED" == "true" ]]; then
+            extra+=(--nvme-backed)
+          fi
           sudo -E python3 "$RUNNER_TEMP/bench-ci/run-suite.py" run \
             --target-dir "$RUNNER_TEMP/bins-head" \
-            --nvme-dirs "$T4_BENCH_NVME_DIRS" \
+            --nvme-dirs "$head_nvme_dirs" \
             --out-dir "$RUNNER_TEMP/results/head" \
             --suite "$SUITE" \
             --bench-cpus "$BENCH_CPUS" \
@@ -243,14 +414,25 @@ jobs:
             "${extra[@]}"
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results/head"
 
+      - name: Clean up paired NVMe directories
+        if: always() && needs.plan.outputs.paired == 'true' && env.T4_BENCH_PAIRED_CLEANUP_DIRS != ''
+        run: |
+          set -Eeuo pipefail
+          IFS=':' read -r -a cleanup_dirs <<< "$T4_BENCH_PAIRED_CLEANUP_DIRS"
+          for d in "${cleanup_dirs[@]}"; do
+            if [[ -n "$d" && "$d" != "/" && "$(basename -- "$d")" == t4-bench-paired-* ]]; then
+              sudo rm -rf -- "$d"
+            fi
+          done
+
       - name: Compare base and head (paired mode)
         id: compare
-        if: steps.plan.outputs.paired == 'true'
+        if: needs.plan.outputs.paired == 'true'
         env:
-          BASE_SHA: ${{ steps.plan.outputs.base_sha }}
-          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
           THRESHOLD: ${{ inputs.regression_threshold || '10' }}
-          FAIL_ON_REGRESSION: ${{ (github.event_name == 'pull_request' || inputs.fail_on_regression != false) && 'true' || 'false' }}
+          FAIL_ON_REGRESSION: ${{ needs.plan.outputs.fail_on_regression }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -Eeuo pipefail
@@ -275,8 +457,69 @@ jobs:
             echo "regression_failed=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Compare head against checked-in main baseline (informational)
+        id: baseline_drift
+        if: (inputs.suite || 'all') == 'all'
+        continue-on-error: true
+        env:
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+          THRESHOLD: ${{ inputs.regression_threshold || '10' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -Eeuo pipefail
+          head_results="$RUNNER_TEMP/results/head/results.json"
+          if [[ ! -f "$head_results" ]]; then
+            echo "Head results not found at ${head_results}; skipping informational baseline drift comparison."
+            exit 0
+          fi
+
+          shopt -s nullglob
+          candidates=(bench/baselines/*-main-*.json)
+          if [[ "${#candidates[@]}" -eq 0 ]]; then
+            echo "No checked-in main baseline found under bench/baselines/*-main-*.json; skipping informational drift comparison."
+            exit 0
+          fi
+
+          baseline_file="$(
+            for f in "${candidates[@]}"; do
+              base_name="$(basename -- "$f")"
+              date_suffix="${base_name#*-main-}"
+              date_part="${date_suffix%.json}"
+              ts="$(jq -r '.system.timestamp_utc // ""' "$f" 2>/dev/null || true)"
+              printf '%s\t%s\t%s\n' "$date_part" "$ts" "$f"
+            done | LC_ALL=C sort | tail -n 1 | cut -f3-
+          )"
+          if [[ -z "$baseline_file" || ! -f "$baseline_file" ]]; then
+            echo "Failed to select a checked-in main baseline; skipping informational drift comparison."
+            exit 0
+          fi
+
+          baseline_name="$(basename -- "$baseline_file")"
+          base_retained="$(jq -r '(.system.temp_dirs_retained | if . == null then "" else tostring end)' "$baseline_file" 2>/dev/null || true)"
+          head_retained="$(jq -r '(.system.temp_dirs_retained | if . == null then "" else tostring end)' "$head_results" 2>/dev/null || true)"
+          if [[ -n "$base_retained" && -n "$head_retained" && "$base_retained" != "$head_retained" ]]; then
+            echo "Skipping informational drift comparison against ${baseline_name}: temp_dirs_retained mismatch (baseline=${base_retained}, head=${head_retained})."
+            exit 0
+          fi
+
+          if python3 "$RUNNER_TEMP/bench-ci/run-suite.py" compare \
+            --base "$baseline_file" \
+            --head "$head_results" \
+            --out-md "$RUNNER_TEMP/results/baseline-drift.md" \
+            --out-json "$RUNNER_TEMP/results/baseline-drift.json" \
+            --regression-threshold "$THRESHOLD" \
+            --head-sha "$HEAD_SHA" \
+            --run-url "$RUN_URL"; then
+            echo "baseline_name=${baseline_name}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Informational drift comparison against ${baseline_name} failed; continuing without failing CI."
+            rm -f "$RUNNER_TEMP/results/baseline-drift.md" "$RUNNER_TEMP/results/baseline-drift.json"
+          fi
+
       - name: Publish GitHub Step Summary
         if: always()
+        env:
+          BASELINE_NAME: ${{ steps.baseline_drift.outputs.baseline_name }}
         run: |
           set -Eeuo pipefail
           if [[ -f "$RUNNER_TEMP/results/comparison.md" ]]; then
@@ -284,12 +527,23 @@ jobs:
           elif [[ -f "$RUNNER_TEMP/results/head/summary.md" ]]; then
             cat "$RUNNER_TEMP/results/head/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
+          if [[ -f "$RUNNER_TEMP/results/baseline-drift.md" ]]; then
+            {
+              echo ""
+              echo "<details>"
+              echo "<summary>Informational drift vs checked-in main baseline (${BASELINE_NAME:-main})</summary>"
+              echo ""
+              cat "$RUNNER_TEMP/results/baseline-drift.md"
+              echo ""
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload benchmark artifacts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: t4-benchmarks-${{ steps.plan.outputs.head_sha }}
+          name: t4-benchmarks-${{ needs.plan.outputs.head_sha }}
           path: ${{ runner.temp }}/results/
           retention-days: ${{ github.ref_name == 'main' && github.event_name == 'workflow_dispatch' && 90 || 14 }}
           if-no-files-found: ignore
@@ -304,10 +558,42 @@ jobs:
           echo "::error::Paired benchmark comparison failed: ${regressions} regression(s) exceeding ${threshold}% threshold and ${missing} missing benchmark(s)."
           exit 1
 
+  # Stable required check target for branch rulesets / GitHub Merge Queue so bare-metal runner
+  # names or path-filtered skips never require ruleset updates.
+  benchmarks-required:
+    name: benchmarks-required
+    if: always()
+    needs: [plan, benchmark]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Verify plan and benchmark results
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          BENCHMARK_RESULT: ${{ needs.benchmark.result }}
+        run: |
+          set -Eeuo pipefail
+          echo "plan=${PLAN_RESULT}, benchmark=${BENCHMARK_RESULT}"
+          if [[ "${PLAN_RESULT}" != "success" ]]; then
+            echo "::error::Benchmark plan job did not succeed (result=${PLAN_RESULT})."
+            exit 1
+          fi
+          if [[ "${BENCHMARK_RESULT}" != "success" && "${BENCHMARK_RESULT}" != "skipped" ]]; then
+            echo "::error::Benchmark job did not pass or skip cleanly (result=${BENCHMARK_RESULT})."
+            exit 1
+          fi
+
   comment:
     name: Comment benchmark comparison on PR
-    needs: benchmark
-    if: always() && github.event_name == 'pull_request' && needs.benchmark.outputs.paired == 'true'
+    needs: [plan, benchmark]
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      needs.plan.outputs.should_run == 'true' &&
+      needs.plan.outputs.paired == 'true' &&
+      needs.benchmark.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -319,12 +605,13 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: t4-benchmarks-${{ needs.benchmark.outputs.head_sha }}
+          name: t4-benchmarks-${{ needs.plan.outputs.head_sha }}
           path: ${{ runner.temp }}/results/
 
       - name: Check comparison report exists
         id: check
         run: |
+          set -Eeuo pipefail
           if [[ -f "$RUNNER_TEMP/results/comparison.md" ]]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else

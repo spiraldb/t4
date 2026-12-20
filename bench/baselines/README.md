@@ -6,11 +6,13 @@ Future runs can compare directly against any JSON file here with:
 
 ```bash
 python3 bench/ci/run-suite.py compare \
-  --base bench/baselines/07d4248-main-2026-12-19.json \
+  --base bench/baselines/30c5915-main-2026-12-20.json \
   --head <new-results.json> \
   --out-md comparison.md \
   --out-json comparison.json
 ```
+
+*(Note: `30c5915-main-2026-12-20.json` was captured with symmetric paired temp-dir retention (`temp_dirs_retained=true`), matching paired CI `head/results.json`.)*
 
 ## Snapshots
 
@@ -18,6 +20,33 @@ python3 bench/ci/run-suite.py compare \
 | --- | --- | --- | --- | --- |
 | [`c781563-v0.3.2.json`](c781563-v0.3.2.json) | `c781563ecab85f8b7f782321e469908592a7d00f` | 2026-11-19 | Last `v0.3.2` commit prior to Phase 1 (pre-zero-copy warm hits, pre-spillover, pre-bypass, pre-footer-race fix) | [#50502145450](https://github.com/spiraldb/t4/actions/runs/50502145450) |
 | [`07d4248-main-2026-12-19.json`](07d4248-main-2026-12-19.json) | `07d424886a429c00e98af64c9b9f5378c5209595` | 2026-12-19 | Post-Phase 1 `main` baseline (`#114`, `#115`, `#116`, `#117`, `#120` + benchmark suite `#121`, `#122`) | [#50502145450](https://github.com/spiraldb/t4/actions/runs/50502145450) |
+| [`30c5915-main-2026-12-20.json`](30c5915-main-2026-12-20.json) | `30c5915a0a682503a6be4d7f00f62cd303dfacbb` | 2026-12-20 | Post-stabilization `main` baseline (`#130`, `#149`, `#150`, `#158`; 80 metrics: 63 gated + 17 informational, `temp_dirs_retained=true`) | [#50678799228](https://github.com/spiraldb/t4/actions/runs/50678799228) |
+
+## Current `main` Baseline: `30c5915` (2026-12-20)
+
+Key metrics from [`30c5915-main-2026-12-20.json`](30c5915-main-2026-12-20.json) (`rustc 1.99.1`, `temp_dirs_retained=true`, `14.3s` total runtime; see JSON for all 80 records):
+
+| Suite | Benchmark | Result | Metric |
+| --- | --- | ---: | --- |
+| Micro | `cache_paths::try_read_memory_hit/4096` | **177.2 ns** | `median_ns` |
+| Micro | `cache_paths::warm_ram_read/4096` | **240.4 ns** | `median_ns` |
+| Micro | `cache_paths::cold_point_read_bypass/4096` | **2.58 µs** | `median_ns` |
+| Micro | `cache_paths::contended_try_read_memory_hit/4096/t=16` | **2.90 µs** | `median_ns` |
+| Micro | `shared_reads::owner_reads_hot/4096` | **245.6 ns** | `median_ns` |
+| Micro | `shared_reads::client_reads_hot/4096` | **8.91 µs** | `median_ns` |
+| Workloads | `tier_workload::spillover_scan_pass1_cold` | **9.59 GB/s** | `gb_per_s` |
+| Workloads | `tier_workload::spillover_scan_pass2_warm` | **20.94 GB/s** | `gb_per_s` |
+| Workloads | `tier_workload::cold_point_4k_bypass` | **26.38 µs** | `p50_ns` |
+| Workloads | `tier_workload::cold_point_4k_widen` | **10.92 ms** | `p50_ns` |
+| Workloads | `tier_workload::cold_tail_default_4k` | **5.14 ms** | `p50_ns` |
+| Workloads | `tier_workload::warm_try_read_memory_contended_4k` | **1.33 µs** | `p50_ns` |
+| Workloads | `tier_workload::warm_file_read_contended_1m` | **1.37 µs** | `p50_ns` |
+| Workloads | `tier_workload::net_coalesce_and_merge` | **2.19 GB/s** | `gb_per_s` |
+| Workloads | `tier_workload::net_straggler_raced` | **3.19 ms** | `p50_ns` |
+| NVMe | `cold_reads::t4` | **18.88 GB/s** | `gb_per_s` |
+| NVMe | `disk_restart::64m-files (rebuild / log replay)` | **1.87 ms / 1.95 ms** | `build_ms` / `log_replay_ms` |
+| NVMe | `disk_restart::1m-files (rebuild / log replay)` | **2.29 ms / 2.20 ms** | `build_ms` / `log_replay_ms` |
+| NVMe | `disk_restart::64m-churn (rebuild / log replay)` | **0.98 ms / 1.19 ms** | `build_ms` / `log_replay_ms` |
 
 ## Paired Same-Host Comparison: `c781563` (`v0.3.2`) → `07d4248` (`main`)
 
