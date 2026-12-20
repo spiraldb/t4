@@ -541,7 +541,7 @@ fn virtual_clock_drives_race_stragglers_late_racer_without_wall_clock_wait() {
 
     // Issue read on stalled_path: primary GET stalls, late racer must trigger ONLY at +10ms.
     let slow_file = cache.open("slow_object", Some("v1".into()), data.len() as u64);
-    let mut read_fut = Box::pin(slow_file.read(0..8192, Some(ReadIntent::Latency)));
+    let mut read_fut = std::pin::pin!(slow_file.read(0..8192, Some(ReadIntent::Latency)));
     let woken = Arc::new(WakeFlag(AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&woken));
     let mut cx = Context::from_waker(&waker);
@@ -1599,8 +1599,8 @@ fn global_submission_sequence_orders_fifo_and_lifo_across_caches() {
         let wakes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (flag_b, waker_b) = RecordingWaker::pair(1, Arc::clone(&wakes));
         let (flag_a, waker_a) = RecordingWaker::pair(0, Arc::clone(&wakes));
-        let mut fut_b = Box::pin(fb.read(0..4096, None));
-        let mut fut_a = Box::pin(fa.read(0..4096, None));
+        let mut fut_b = std::pin::pin!(fb.read(0..4096, None));
+        let mut fut_a = std::pin::pin!(fa.read(0..4096, None));
         assert!(
             fut_b
                 .as_mut()
@@ -1764,7 +1764,7 @@ fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spi
             // while the writer is checked out so the queue is completely full.
             for name in ["c0", "c1"] {
                 let file = self.cache.open(name, Some("v1".into()), BLOCK);
-                let mut fut = Box::pin(file.read(0..4096, None));
+                let mut fut = std::pin::pin!(file.read(0..4096, None));
                 let Poll::Ready(Ok(_)) = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()))
                 else {
                     panic!("{name} should enqueue into available queue slot without blocking");
@@ -1959,7 +1959,7 @@ fn custom_raw_waker_clone_and_drop_reentering_sim_never_deadlock() {
     );
     sim.run_until_idle();
 
-    let mut read_fut = Box::pin(file.read(0..4096, None));
+    let mut read_fut = std::pin::pin!(file.read(0..4096, None));
     {
         let w1 = make_waker(&state);
         assert!(
@@ -1986,7 +1986,7 @@ fn custom_raw_waker_clone_and_drop_reentering_sim_never_deadlock() {
         assert_eq!(res.unwrap(), data.slice(0..4096));
     }
 
-    let mut shutdown_fut = Box::pin(cache.shutdown());
+    let mut shutdown_fut = std::pin::pin!(cache.shutdown());
     {
         let w1 = make_waker(&state);
         assert!(
