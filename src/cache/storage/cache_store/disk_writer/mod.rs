@@ -8,7 +8,7 @@ use crate::cache::policy::Tier;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::Result;
 use crate::io::sync::thread::{self, Thread, ThreadId};
-use crate::io::sync::{Arc, Condvar, Mutex, mpsc};
+use crate::io::sync::{Arc, Condvar, Mutex, catch_foreign_unwind, mpsc};
 
 mod landed_block;
 
@@ -253,10 +253,7 @@ impl PendingDisk {
 
     fn wake_batch(wakers: Vec<Waker>) {
         for waker in wakers {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
-            }))
-            .map_err(std::mem::forget);
+            catch_foreign_unwind(|| waker.wake());
         }
     }
 
@@ -571,15 +568,7 @@ impl Tiers {
     }
 
     pub(super) fn keep_in_memory_on_unwind(&self, chunk: ChunkId, block: BlockKey) {
-        let readmitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.keep_in_memory(chunk, block);
-            }))
-            .is_ok()
-        }))
-        .map_err(std::mem::forget)
-        .unwrap_or(false);
-        if !readmitted {
+        if catch_foreign_unwind(|| self.keep_in_memory(chunk, block)).is_none() {
             self.drop_memory_block(chunk, block);
         }
     }
