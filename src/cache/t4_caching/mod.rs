@@ -49,6 +49,7 @@ pub struct CacheBuilder<T> {
     placement: Option<PlacementMaker>,
     reads: Option<Arc<dyn ReadPolicy>>,
     sleep: Option<Sleep>,
+    in_flight_wait_timeout: Option<Duration>,
     network_rate: (u64, Duration),
     merged_up_to: u64,
     sharing: bool,
@@ -74,6 +75,7 @@ impl<T> CacheBuilder<T> {
             placement: None,
             reads: None,
             sleep: None,
+            in_flight_wait_timeout: None,
             network_rate: (Self::DEFAULT_NETWORK_RATE, Self::DEFAULT_UNLOADED_GET_TIME),
             merged_up_to: Self::DEFAULT_MERGED_UP_TO,
             sharing: false,
@@ -174,13 +176,30 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// The timer a GET's late racer waits on, `tokio::time::sleep` boxed, say: t4 has no
-    /// runtime of its own. Without it no GET is raced late.
+    /// The timer a GET's late racer and [`Self::with_in_flight_wait_timeout`] wait on,
+    /// `tokio::time::sleep` boxed, say: t4 has no runtime of its own. Without it no GET is raced
+    /// late and [`Self::with_in_flight_wait_timeout`] cannot be enabled.
     pub fn with_sleep(
         mut self,
         sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static,
     ) -> Self {
         self.sleep = Some(Arc::new(sleep));
+        self
+    }
+
+    /// Bounds how long a reader waits on another reader's stalled in-flight claim.
+    /// When it fires, the waiter evicts the stalled claim and fetches the block itself.
+    ///
+    /// Requires [`Self::with_sleep`] and a non-zero `timeout`.
+    /// A stalled reader that later resumes or drops finishes cleanly without corrupting cached blocks.
+    ///
+    /// In multiprocess sharing, the active owner's timeout governs shared in-flight block waits.
+    /// A client's timeout takes effect for shared block waits only after it takes over ownership.
+    /// Each process's own timeout always governs its local network queue stall recovery.
+    ///
+    /// Without this setting, waiting readers block until the in-flight owner finishes or drops.
+    pub fn with_in_flight_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.in_flight_wait_timeout = Some(timeout);
         self
     }
 
@@ -218,6 +237,18 @@ impl<T> CacheBuilder<T> {
         }
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
+        if let Some(timeout) = self.in_flight_wait_timeout {
+            if timeout.is_zero() {
+                return Err(crate::Error::InvalidArgument(
+                    "in-flight wait timeout must be > 0",
+                ));
+            }
+            if self.sleep.is_none() {
+                return Err(crate::Error::InvalidArgument(
+                    "in-flight wait timeout requires with_sleep",
+                ));
+            }
+        }
         let (bytes_per_second, unloaded_get_time) = self.network_rate;
         let bytes = u128::from(bytes_per_second).saturating_mul(unloaded_get_time.as_nanos())
             / 1_000_000_000;
@@ -238,6 +269,8 @@ impl<T> CacheBuilder<T> {
             self.placement,
         );
         tiers.set_clock(self.clock.clone());
+        tiers.set_in_flight_wait_timeout(self.in_flight_wait_timeout);
+        tiers.set_sleep(self.sleep.clone());
         #[cfg(unix)]
         let cache_store: Arc<dyn CacheStore> = if self.sharing {
             let reads = Arc::clone(&reads);
@@ -259,6 +292,7 @@ impl<T> CacheBuilder<T> {
             bytes_in_flight,
             self.merged_up_to,
             self.sleep,
+            self.in_flight_wait_timeout,
             self.clock,
         );
         Ok((self.finish)(cache_store, network))
@@ -279,6 +313,7 @@ impl<T> fmt::Debug for CacheBuilder<T> {
             .field("log_file", &self.log_file)
             .field("queue_depth", &self.queue_depth)
             .field("direct_io", &self.direct_io)
+            .field("in_flight_wait_timeout", &self.in_flight_wait_timeout)
             .field("network_rate", &self.network_rate)
             .field("merged_up_to", &self.merged_up_to)
             .field("sharing", &self.sharing)

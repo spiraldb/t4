@@ -2,9 +2,12 @@
 
 use std::num::NonZeroU32;
 use std::ops::Range;
+use std::time::Duration;
 
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
+#[cfg(all(test, feature = "shuttle"))]
+use super::in_flight::WaitTimer;
 use super::index::{BlockTable, FileVersion, PathTable, PlannedBlock, UncacheableObject};
 use super::memory::MemoryPool;
 use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
@@ -41,6 +44,7 @@ pub(in crate::cache) use tier_work::{HeldRun, TierWork};
 
 pub(in crate::cache) struct ObjectCache {
     clock: crate::io::time::Clock,
+    in_flight_wait_timeout: Option<Duration>,
     tiers: Arc<Tiers>,
     in_flight: Arc<InFlight>,
     writer: Option<DiskWriter>,
@@ -71,6 +75,29 @@ impl ObjectCache {
     pub(in crate::cache) fn with_clock(mut self, clock: crate::io::time::Clock) -> Self {
         self.clock = clock;
         self
+    }
+
+    pub(in crate::cache) fn with_in_flight_wait_timeout(
+        mut self,
+        timeout: Option<Duration>,
+    ) -> Self {
+        self.in_flight_wait_timeout = timeout;
+        self
+    }
+
+    #[cfg(unix)]
+    pub(in crate::cache) fn clock(&self) -> &crate::io::time::Clock {
+        &self.clock
+    }
+
+    #[cfg(unix)]
+    pub(in crate::cache) fn in_flight_wait_timeout(&self) -> Option<Duration> {
+        self.in_flight_wait_timeout
+    }
+
+    #[cfg(all(test, not(feature = "shuttle")))]
+    pub(in crate::cache) fn in_flight_is_empty(&self) -> bool {
+        self.in_flight.is_empty()
     }
 
     #[cfg(all(test, any(unix, not(feature = "shuttle"))))]
@@ -105,6 +132,7 @@ impl ObjectCache {
         }
         Ok(Self {
             clock: Default::default(),
+            in_flight_wait_timeout: None,
             tiers,
             in_flight: Arc::default(),
             writer,
@@ -225,7 +253,7 @@ impl ObjectCache {
     ) -> Result<PartialRead> {
         let (mut read, mut work) = self.start_planned_read(file, range.clone(), intent, reads)?;
         loop {
-            let retry = work.finish(&mut read).await?;
+            let retry = work.finish(&mut read, WaitTimer::Clock).await?;
             if retry.is_empty() {
                 return Ok(read);
             }

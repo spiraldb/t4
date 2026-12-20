@@ -18,29 +18,29 @@ fn a_session_waits_for_its_socket_or_a_wake() {
 
         waker.wake_by_ref();
         assert!(
-            !waker.wait_for(&socket).unwrap(),
+            !waker.wait_for(&socket, None).unwrap(),
             "woken, the socket not ready"
         );
         let waking = std::sync::Arc::clone(&waker);
         let woken = crate::io::sync::thread::spawn(move || {
             waking.wake_by_ref();
         });
-        assert!(!waker.wait_for(&socket).unwrap());
+        assert!(!waker.wait_for(&socket, None).unwrap());
         woken.join().unwrap();
 
         for _ in 0..3 {
             waker.wake_by_ref();
         }
-        assert!(!waker.wait_for(&socket).unwrap());
+        assert!(!waker.wait_for(&socket, None).unwrap());
         let sending = crate::io::sync::thread::spawn(move || {
             client
                 .write_all(&ClientFrame::EndRead { read: 1 }.encode())
                 .unwrap();
             client
         });
-        assert!(waker.wait_for(&socket).unwrap(), "the frame came");
+        assert!(waker.wait_for(&socket, None).unwrap(), "the frame came");
         drop(sending.join().unwrap());
-        assert!(waker.wait_for(&socket).unwrap(), "the close came");
+        assert!(waker.wait_for(&socket, None).unwrap(), "the close came");
     });
 }
 
@@ -56,7 +56,7 @@ fn a_frame_queued_wakes_the_session_from_another_thread_only() {
             .join()
             .unwrap();
         assert!(
-            !waker.wait_for(&socket).unwrap(),
+            !waker.wait_for(&socket, None).unwrap(),
             "woken from another thread"
         );
         waker.wake_to_send();
@@ -66,7 +66,10 @@ fn a_frame_queued_wakes_the_session_from_another_thread_only() {
                 .unwrap();
             client
         });
-        assert!(waker.wait_for(&socket).unwrap(), "not woken by its own");
+        assert!(
+            waker.wait_for(&socket, None).unwrap(),
+            "not woken by its own"
+        );
         drop(sending.join().unwrap());
     });
 }

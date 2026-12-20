@@ -3,6 +3,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Wake;
 use std::thread::{self, ThreadId};
+use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec};
 
@@ -29,14 +30,25 @@ impl SessionWaker {
         })
     }
 
-    pub(super) fn wait_for(&self, socket: &FrameSocket) -> io::Result<bool> {
+    pub(super) fn wait_for(
+        &self,
+        socket: &FrameSocket,
+        wait_limit: Option<Duration>,
+    ) -> io::Result<bool> {
         let mut ready = [
             PollFd::new(socket, PollFlags::IN),
             PollFd::new(&self.bell, PollFlags::IN),
         ];
         let now = Timespec::default();
         if !SpinWait::BEFORE_SLEEP.until(|| Self::poll(&mut ready, &now))? {
-            Self::poll(&mut ready, &FrameSocket::recheck())?;
+            let timeout = match wait_limit {
+                Some(limit) if limit < FrameSocket::RECHECK => Timespec {
+                    tv_sec: limit.as_secs().try_into().expect("smaller than RECHECK"),
+                    tv_nsec: limit.subsec_nanos().into(),
+                },
+                _ => FrameSocket::recheck(),
+            };
+            Self::poll(&mut ready, &timeout)?;
         }
         let [socket, bell] = ready.map(|ready| !ready.revents().is_empty());
         if bell {

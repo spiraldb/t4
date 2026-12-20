@@ -11,7 +11,7 @@ use crate::cache::policy::{
     Admit, BlockRead, BlockSource, DiskHit, FetchRuns, Io, ReadIntent, ReadPlan, ReadPolicy,
 };
 use crate::cache::storage::disk::DiskChunkReader;
-use crate::cache::storage::in_flight::{BlockFetch, FetchClaim, FetchEnd, InFlight};
+use crate::cache::storage::in_flight::{BlockFetch, FetchClaim, FetchEnd, InFlight, WaitTimer};
 use crate::cache::storage::index::PlannedBlock;
 use crate::cache::storage::memory::MemoryChunkReader;
 use crate::io::error::Result;
@@ -290,14 +290,34 @@ impl<'c> TierWork<'c> {
     pub(in crate::cache) async fn finish(
         mut self,
         read: &mut PartialRead,
+        wait_timer: WaitTimer<'_>,
     ) -> Result<BlocksToFetch> {
         let waits = std::mem::take(&mut self.waits);
         let page_reads = Self::page_reads_done(std::mem::take(&mut self.page_reads));
-        let ends = join_all(waits.iter().map(|(_, fetch)| fetch.ended()));
-        let (pages_read, ends) = join(page_reads, ends).await;
+        let (pages_read, waited) = match self.cache.in_flight_wait_timeout {
+            None => {
+                let ends = join_all(waits.into_iter().map(|(block, fetch)| async move {
+                    let end = fetch.ended().await;
+                    (block, end)
+                }));
+                join(page_reads, ends).await
+            }
+            Some(timeout) => {
+                let (blocks, fetches): (Vec<_>, Vec<_>) = waits.into_iter().unzip();
+                let ends = async {
+                    let ends = self
+                        .cache
+                        .in_flight
+                        .wait_all(&fetches, timeout, wait_timer, &self.cache.clock)
+                        .await;
+                    blocks.into_iter().zip(ends).collect()
+                };
+                join(page_reads, ends).await
+            }
+        };
         pages_read?;
         let mut retry = Vec::new();
-        for ((block, _), end) in waits.into_iter().zip(ends) {
+        for (block, end) in waited {
             let held = match end {
                 FetchEnd::Cached(location) => self.cache.hold(block.key(), Some(location)),
                 FetchEnd::Passed(bytes) => {

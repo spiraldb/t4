@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::PoisonError;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use futures_util::FutureExt;
@@ -17,10 +18,10 @@ use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, FetchSpec, FrameReader, MOST_READ_BYTES, NextStep, OwnerFrame, OwnerRegion,
     SpanName,
 };
-use crate::cache::cache_stores::{InProcessRound, RoundEnd};
+use crate::cache::cache_stores::{FetchingRound, InProcessRound, RoundEnd};
 use crate::cache::policy::{FetchRuns, Io, IoEvent, LocatedRead, ReadIntent, ReadPlan, ReadPolicy};
 use crate::cache::storage::FileVersion;
-use crate::cache::storage::{FetchedBlocks, ObjectCache};
+use crate::cache::storage::{FetchedBlocks, ObjectCache, PartialRead, WaitDeadline};
 use crate::io::error::Result;
 
 pub(super) struct ClientReads<'c> {
@@ -71,6 +72,11 @@ impl<'c> ClientReads<'c> {
                 };
                 let (abort, registration) = AbortHandle::new_pair();
                 let frames = Rc::default();
+                let wait_deadline = self
+                    .cache
+                    .in_flight_wait_timeout()
+                    .is_some()
+                    .then(|| Rc::new(WaitDeadline::default()));
                 let end = std::sync::Arc::new(ReadEnd {
                     read,
                     outbox: self.outbox.clone(),
@@ -80,6 +86,7 @@ impl<'c> ClientReads<'c> {
                     region: self.region.clone(),
                     outbox: self.outbox.clone(),
                     frames: Rc::clone(&frames),
+                    wait_deadline: wait_deadline.clone(),
                     end: std::sync::Arc::clone(&end),
                 };
                 let start = ReadStart {
@@ -95,6 +102,7 @@ impl<'c> ClientReads<'c> {
                 self.tasks.push(Abortable::new(task, registration));
                 let inbox = ReadInbox {
                     frames,
+                    wait_deadline,
                     abort,
                     _end: end,
                 };
@@ -128,7 +136,22 @@ impl<'c> ClientReads<'c> {
     }
 
     pub(super) fn run(&mut self, cx: &mut Context<'_>) {
+        if self.cache.in_flight_wait_timeout().is_some() {
+            let now = self.cache.clock().now();
+            for inbox in self.reads.values() {
+                inbox.wake_if_due(now);
+            }
+        }
         while let Poll::Ready(Some(_)) = self.tasks.poll_next_unpin(cx) {}
+    }
+
+    pub(super) fn next_wait_timeout(&self) -> Option<Duration> {
+        self.cache.in_flight_wait_timeout()?;
+        let now = self.cache.clock().now();
+        self.reads
+            .values()
+            .filter_map(|inbox| inbox.remaining_wait(now))
+            .min()
     }
 
     pub(super) fn take_outgoing(&self) -> Result<Vec<OwnerFrame>> {
@@ -142,6 +165,7 @@ impl<'c> ClientReads<'c> {
 
 struct ReadInbox {
     frames: Rc<RefCell<ReadFrames>>,
+    wait_deadline: Option<Rc<WaitDeadline>>,
     abort: AbortHandle,
     _end: std::sync::Arc<ReadEnd>,
 }
@@ -159,12 +183,37 @@ impl ReadInbox {
             waker.wake();
         }
     }
+
+    fn wake_if_due(&self, now: Duration) {
+        if Rc::strong_count(&self.frames) == 1 {
+            return;
+        }
+        let Some(deadline) = self.wait_deadline.as_ref().and_then(|d| d.get()) else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        let waker = self.frames.borrow_mut().wait_waker.take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn remaining_wait(&self, now: Duration) -> Option<Duration> {
+        if Rc::strong_count(&self.frames) == 1 {
+            return None;
+        }
+        let deadline = self.wait_deadline.as_ref()?.get()?;
+        Some(deadline.saturating_sub(now))
+    }
 }
 
 #[derive(Default)]
 struct ReadFrames {
     queued: VecDeque<ClientFrame>,
     waker: Option<Waker>,
+    wait_waker: Option<Waker>,
 }
 
 /// Its last holder may be a buffer over the read's spans, dropped by I/O on another thread.
@@ -290,6 +339,7 @@ struct ServedRead<'c> {
     region: Option<std::sync::Arc<OwnerRegion>>,
     outbox: Outbox,
     frames: Rc<RefCell<ReadFrames>>,
+    wait_deadline: Option<Rc<WaitDeadline>>,
     end: std::sync::Arc<ReadEnd>,
 }
 
@@ -332,7 +382,7 @@ impl<'c> ServedRead<'c> {
                 })
             }
             None => Ok(InProcessRound::start(
-                self.cache, &reads, file, range, intent,
+                self.cache, None, &reads, file, range, intent,
             )),
         };
         let mut round = match started {
@@ -370,7 +420,7 @@ impl<'c> ServedRead<'c> {
                 .collect();
             (self.outbox).send(answer_fetches.with(NextStep::Fetch(specs)));
             let landed = self.land(fetches, finish, output_span);
-            let (landed, ended) = join(landed, fetching.ended()).await;
+            let (landed, ended) = join(landed, self.await_round(fetching)).await;
             let Some(landed) = landed else {
                 return;
             };
@@ -404,6 +454,28 @@ impl<'c> ServedRead<'c> {
                 }
             }
         }
+    }
+
+    async fn await_round(
+        &self,
+        fetching: FetchingRound<'c>,
+    ) -> Result<RoundEnd<InProcessRound<'c>, PartialRead>> {
+        let Some(wait_deadline) = &self.wait_deadline else {
+            return fetching.ended().await;
+        };
+        let mut ended = std::pin::pin!(fetching.ended_for_session(wait_deadline));
+        poll_fn(|cx| match ended.as_mut().poll(cx) {
+            Poll::Ready(result) => {
+                self.frames.borrow_mut().wait_waker = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                self.frames.borrow_mut().wait_waker =
+                    wait_deadline.get().is_some().then(|| cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
     }
 
     /// The answer the round's fetches go in: a run's GETs are taken in a call of their own.

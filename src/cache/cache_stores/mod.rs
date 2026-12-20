@@ -31,7 +31,7 @@ pub use shared::FuzzedFrame;
 pub use shared::{FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep};
 
 #[cfg(unix)]
-use in_process::InProcessRound;
+use in_process::{FetchingRound, InProcessRound};
 pub(super) use in_process::{InProcessCacheStore, PlacementMaker, TierSettings};
 #[cfg(all(
     unix,

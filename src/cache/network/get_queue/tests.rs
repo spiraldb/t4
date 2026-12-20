@@ -12,7 +12,19 @@ const MIB: u64 = 1 << 20;
 const ONE: NonZeroU8 = NonZeroU8::MIN;
 
 fn queue(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
-    Arc::new(GetQueue::new(NonZeroU64::new(most).unwrap(), merged_up_to))
+    Arc::new(GetQueue::new(
+        NonZeroU64::new(most).unwrap(),
+        merged_up_to,
+        false,
+    ))
+}
+
+fn queue_with_timeouts(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
+    Arc::new(GetQueue::new(
+        NonZeroU64::new(most).unwrap(),
+        merged_up_to,
+        true,
+    ))
 }
 
 fn file(number: u64) -> FileVersionKey {
@@ -50,7 +62,7 @@ fn at_once(
 ) -> (GetPlace, JoinedParts) {
     sent(
         queue
-            .turn(file, bytes, ONE)
+            .turn(file, bytes, ONE, true, None)
             .now_or_never()
             .expect("room free"),
     )
@@ -73,8 +85,10 @@ fn gets_past_the_cap_wait_their_turn_first_come_first_served() {
         let queue = queue(2 * MIB, 0);
         let first = at_once(&queue, file(1), 0..MIB);
         let second = at_once(&queue, file(1), 4 * MIB..5 * MIB);
-        let mut third = queue.turn(file(1), 8 * MIB..9 * MIB, ONE).boxed();
-        let mut fourth = queue.turn(file(2), 0..MIB, ONE).boxed();
+        let mut third = queue
+            .turn(file(1), 8 * MIB..9 * MIB, ONE, true, None)
+            .boxed();
+        let mut fourth = queue.turn(file(2), 0..MIB, ONE, true, None).boxed();
         assert!(polled(&mut third).is_none());
         assert!(polled(&mut fourth).is_none());
         assert_eq!((queue.in_flight(), queue.waiting()), (2 * MIB, 2));
@@ -96,8 +110,13 @@ fn a_gets_bytes_count_once_for_each_racer() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let two = NonZeroU8::new(2).unwrap();
         let queue = queue(3 * MIB, 0);
-        let first = sent(queue.turn(file(1), 0..MIB, two).now_or_never().unwrap());
-        let mut second = queue.turn(file(1), MIB..2 * MIB, two).boxed();
+        let first = sent(
+            queue
+                .turn(file(1), 0..MIB, two, true, None)
+                .now_or_never()
+                .unwrap(),
+        );
+        let mut second = queue.turn(file(1), MIB..2 * MIB, two, true, None).boxed();
         assert!(polled(&mut second).is_none(), "2 + 2 MiB past 3");
         drop(first);
         let second = sent(polled(&mut second).unwrap());
@@ -115,8 +134,10 @@ fn a_get_given_up_on_leaves_the_queue_or_gives_its_place_back() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let queue = queue(MIB, 0);
         let first = at_once(&queue, file(1), 0..MIB);
-        let mut second = queue.turn(file(1), MIB..2 * MIB, ONE).boxed();
-        let mut third = queue.turn(file(1), 4 * MIB..5 * MIB, ONE).boxed();
+        let mut second = queue.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
+        let mut third = queue
+            .turn(file(1), 4 * MIB..5 * MIB, ONE, true, None)
+            .boxed();
         assert!(polled(&mut second).is_none());
         assert!(polled(&mut third).is_none());
 
@@ -135,10 +156,14 @@ fn waiting_gets_of_adjacent_bytes_go_as_one() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let queue = queue(4 * MIB, 4 * MIB);
         let first = at_once(&queue, file(9), 0..4 * MIB);
-        let mut middle = queue.turn(file(1), MIB..2 * MIB, ONE).boxed();
-        let mut low = queue.turn(file(1), 0..MIB, ONE).boxed();
-        let mut high = queue.turn(file(1), 2 * MIB..3 * MIB, ONE).boxed();
-        let mut other_file = queue.turn(file(2), 3 * MIB..4 * MIB, ONE).boxed();
+        let mut middle = queue.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
+        let mut low = queue.turn(file(1), 0..MIB, ONE, true, None).boxed();
+        let mut high = queue
+            .turn(file(1), 2 * MIB..3 * MIB, ONE, true, None)
+            .boxed();
+        let mut other_file = queue
+            .turn(file(2), 3 * MIB..4 * MIB, ONE, true, None)
+            .boxed();
         for waiting in [&mut middle, &mut low, &mut high, &mut other_file] {
             assert!(polled(waiting).is_none());
         }
@@ -180,9 +205,11 @@ fn waiting_gets_merge_up_to_a_size_and_the_room_left() {
         for (most, merged_up_to) in [(4 * MIB, 2 * MIB), (2 * MIB, 4 * MIB)] {
             let queue = queue(most, merged_up_to);
             let first = at_once(&queue, file(9), 0..most);
-            let mut low = queue.turn(file(1), 0..MIB, ONE).boxed();
-            let mut middle = queue.turn(file(1), MIB..2 * MIB, ONE).boxed();
-            let mut high = queue.turn(file(1), 2 * MIB..3 * MIB, ONE).boxed();
+            let mut low = queue.turn(file(1), 0..MIB, ONE, true, None).boxed();
+            let mut middle = queue.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
+            let mut high = queue
+                .turn(file(1), 2 * MIB..3 * MIB, ONE, true, None)
+                .boxed();
             for waiting in [&mut low, &mut middle, &mut high] {
                 assert!(polled(waiting).is_none());
             }
@@ -202,9 +229,15 @@ fn waiting_gets_merge_up_to_a_size_and_the_room_left() {
 
         let queue = queue(MIB, 4 * MIB);
         let first = at_once(&queue, file(9), 0..MIB);
-        let mut low = queue.turn(file(1), 0..MIB, ONE).boxed();
+        let mut low = queue.turn(file(1), 0..MIB, ONE, true, None).boxed();
         let mut racing = queue
-            .turn(file(1), MIB..2 * MIB, NonZeroU8::new(2).unwrap())
+            .turn(
+                file(1),
+                MIB..2 * MIB,
+                NonZeroU8::new(2).unwrap(),
+                true,
+                None,
+            )
             .boxed();
         assert!(polled(&mut low).is_none());
         assert!(polled(&mut racing).is_none());
@@ -222,8 +255,8 @@ fn a_merged_get_given_up_on_leaves_its_joined_gets_to_wait_again() {
         for taken in [true, false] {
             let queue = queue(2 * MIB, 4 * MIB);
             let first = at_once(&queue, file(9), 0..2 * MIB);
-            let mut low = queue.turn(file(1), 0..MIB, ONE).boxed();
-            let mut high = queue.turn(file(1), MIB..2 * MIB, ONE).boxed();
+            let mut low = queue.turn(file(1), 0..MIB, ONE, true, None).boxed();
+            let mut high = queue.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
             assert!(polled(&mut low).is_none());
             assert!(polled(&mut high).is_none());
 
@@ -249,8 +282,8 @@ fn a_merged_get_waits_for_room_for_all_its_bytes() {
         let queue = queue(4 * MIB, 4 * MIB);
         let big = at_once(&queue, file(9), 0..3 * MIB);
         let small = at_once(&queue, file(9), 3 * MIB..4 * MIB);
-        let mut low = queue.turn(file(1), 0..MIB, ONE).boxed();
-        let mut high = queue.turn(file(1), MIB..2 * MIB, ONE).boxed();
+        let mut low = queue.turn(file(1), 0..MIB, ONE, true, None).boxed();
+        let mut high = queue.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
         assert!(polled(&mut low).is_none());
         assert!(polled(&mut high).is_none());
 
@@ -263,5 +296,167 @@ fn a_merged_get_waits_for_room_for_all_its_bytes() {
         let _low = joined(polled(&mut low).unwrap());
         assert_eq!(queue.in_flight(), 2 * MIB);
         drop((place, parts));
+    });
+}
+
+#[test]
+fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let timeout = Duration::from_millis(25);
+        let panic_sleep: Sleep = Arc::new(|_| panic!("fast path must not invoke sleep"));
+
+        // Fast path: room available skips sleep.
+        let capped = queue_with_timeouts(MIB, 0);
+        let first = sent(
+            capped
+                .turn(file(1), 0..MIB, ONE, true, Some((timeout, &panic_sleep)))
+                .now_or_never()
+                .expect("room free"),
+        );
+
+        let gates = Arc::new(Mutex::new(VecDeque::<
+            Arc<crate::io::sync::atomic::AtomicBool>,
+        >::new()));
+        let sleep_gates = Arc::clone(&gates);
+        let sleep: Sleep = Arc::new(move |_| {
+            let fired = Arc::new(crate::io::sync::atomic::AtomicBool::new(false));
+            sleep_gates.lock().unwrap().push_back(Arc::clone(&fired));
+            Box::pin(poll_fn(move |_| {
+                if fired.load(crate::io::sync::atomic::Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }))
+        });
+
+        let mut second = capped
+            .turn(file(1), MIB..2 * MIB, ONE, true, Some((timeout, &sleep)))
+            .boxed();
+        let mut third = capped
+            .turn(
+                file(1),
+                2 * MIB..3 * MIB,
+                ONE,
+                true,
+                Some((timeout, &sleep)),
+            )
+            .boxed();
+        assert!(polled(&mut second).is_none());
+        assert!(polled(&mut third).is_none());
+        assert_eq!((capped.in_flight(), capped.waiting()), (MIB, 2));
+        assert_eq!(gates.lock().unwrap().len(), 2);
+
+        // Active queue progress resets both timers instead of entering recovery.
+        first.0.note_progress();
+        gates
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap()
+            .store(true, crate::io::sync::atomic::Ordering::Release);
+        gates
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap()
+            .store(true, crate::io::sync::atomic::Ordering::Release);
+        assert!(polled(&mut second).is_none());
+        assert!(polled(&mut third).is_none());
+        assert_eq!(capped.stalled_in_flight(), 0);
+        assert_eq!(gates.lock().unwrap().len(), 2);
+
+        // Zero progress across a full timeout marks `first` stalled and admits `second`.
+        let second_retry_gate = gates.lock().unwrap().pop_front().unwrap();
+        let third_retry_gate = gates.lock().unwrap().pop_front().unwrap();
+        second_retry_gate.store(true, crate::io::sync::atomic::Ordering::Release);
+        let (second_place, _) = sent(polled(&mut second).expect("bounded recovery admitted"));
+        assert_eq!(
+            (
+                capped.in_flight(),
+                capped.stalled_in_flight(),
+                capped.waiting()
+            ),
+            (MIB, MIB, 1)
+        );
+
+        // The stall sweep bumped the progress epoch so `third` arms a fresh window without stampeding.
+        third_retry_gate.store(true, crate::io::sync::atomic::Ordering::Release);
+        assert!(polled(&mut third).is_none());
+        assert_eq!((capped.in_flight(), capped.stalled_in_flight()), (MIB, MIB));
+
+        // Returning `second`'s active place frees the unfrozen cap and admits `third` while `first` stays stalled.
+        drop(second_place);
+        let (third_place, _) = sent(polled(&mut third).expect("next waiter admitted"));
+        assert_eq!(
+            (
+                capped.in_flight(),
+                capped.stalled_in_flight(),
+                capped.waiting()
+            ),
+            (MIB, MIB, 0)
+        );
+        drop(third_place);
+        assert_eq!((capped.in_flight(), capped.stalled_in_flight()), (0, MIB));
+        drop(first);
+        assert_eq!((capped.in_flight(), capped.stalled_in_flight()), (0, 0));
+
+        // Merged GET: progress on an earlier part resets JoinedGet's timer; frozen sender times out.
+        gates.lock().unwrap().clear();
+        let merged = queue_with_timeouts(3 * MIB, 3 * MIB);
+        let blocker = at_once(&merged, file(9), 0..3 * MIB);
+        let mut low = merged.turn(file(1), 0..MIB, ONE, true, None).boxed();
+        let mut mid = merged.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
+        let mut high = merged
+            .turn(file(1), 2 * MIB..3 * MIB, ONE, true, None)
+            .boxed();
+        assert!(polled(&mut low).is_none());
+        assert!(polled(&mut mid).is_none());
+        assert!(polled(&mut high).is_none());
+        drop(blocker);
+
+        let (place, mut parts) = sent(polled(&mut high).expect("sender admitted"));
+        let _low_get = joined(polled(&mut low).expect("low joined"));
+        let mid_get = joined(polled(&mut mid).expect("mid joined"));
+        let mut mid_wait = mid_get.wait_bytes(Some((timeout, &sleep))).boxed();
+        assert!(polled(&mut mid_wait).is_none());
+        assert_eq!(gates.lock().unwrap().len(), 1);
+
+        // Landing bytes for `low` (an earlier part) counts as forward progress for `mid`.
+        let mut chunk = body(MIB / 2);
+        parts.take_front(&mut chunk);
+        gates
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap()
+            .store(true, crate::io::sync::atomic::Ordering::Release);
+        assert!(polled(&mut mid_wait).is_none(), "progress reset wait timer");
+        assert_eq!(gates.lock().unwrap().len(), 1);
+
+        // With no further progress, the refreshed timer fires and times out cleanly.
+        gates
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap()
+            .store(true, crate::io::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            polled(&mut mid_wait),
+            Some(JoinedOutcome::TimedOut)
+        ));
+
+        // Late sender completion drops handoff bytes cleanly and frees cap.
+        let mut rest = body(5 * MIB / 2);
+        parts.take_front(&mut rest);
+        drop((place, parts));
+        assert_eq!(
+            (
+                merged.in_flight(),
+                merged.stalled_in_flight(),
+                merged.waiting()
+            ),
+            (0, 0, 0)
+        );
     });
 }

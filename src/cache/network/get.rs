@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::Network;
 use super::RangeReader;
-use super::get_queue::{GetPlace, GetTurn, JoinedParts};
+use super::get_queue::{GetPlace, GetTurn, JoinedOutcome, JoinedParts};
 use crate::cache::cache_stores::CacheStoreFetch;
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::Io;
@@ -18,6 +18,7 @@ use futures_util::future::{Either, FutureExt, pending, select, select_ok};
 use futures_util::stream::TryStreamExt;
 
 struct BodyLanding<'c, 'f> {
+    place: &'f GetPlace,
     joined: JoinedParts,
     blocks: Box<dyn CacheStoreFetch<'c> + 'c>,
     clock: &'f Clock,
@@ -28,18 +29,24 @@ struct BodyLanding<'c, 'f> {
 
 impl<'c, 'f> BodyLanding<'c, 'f> {
     fn new(
+        place: &'f GetPlace,
         joined: JoinedParts,
         blocks: Box<dyn CacheStoreFetch<'c> + 'c>,
         clock: &'f Clock,
         landed: &'f AtomicU64,
     ) -> Self {
         Self {
+            place,
             joined,
             blocks,
             clock,
             landed,
             landing: Duration::ZERO,
         }
+    }
+
+    fn into_parts(self) -> (Box<dyn CacheStoreFetch<'c> + 'c>, Duration) {
+        (self.blocks, self.landing)
     }
 
     /// Only the waits race the late request: a piece dropped half landed would leave `landed`
@@ -81,6 +88,9 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
     async fn land<R: RangeReader>(&mut self, mut piece: Bytes) -> Result<(), R::Error> {
         let started = self.clock.now();
         let len = piece.len() as u64;
+        if len > 0 {
+            self.place.note_progress();
+        }
         self.joined.take_front(&mut piece);
         if !piece.is_empty() {
             self.blocks.land(piece).await.map_err(R::cache_error)?;
@@ -110,7 +120,7 @@ impl Network {
         let late_race = blocks.late_race().zip(self.sleep.clone());
         let racers = blocks.race();
         let landed = AtomicU64::new(0);
-        let mut body = BodyLanding::new(joined, blocks, &self.clock, &landed);
+        let mut body = BodyLanding::new(&place, joined, blocks, &self.clock, &landed);
         // Never answers if there is no late request or it fails: the first goes on alone.
         let late = async {
             let Some((after, sleep)) = late_race else {
@@ -149,10 +159,11 @@ impl Network {
                 report
             }
         };
+        let (blocks, landing) = body.into_parts();
         // The cap is on bytes in flight: give the place back before caching the blocks.
         drop(place);
-        body.blocks.finish().await.map_err(R::cache_error)?;
-        report.landed(body.landing, waited);
+        blocks.finish().await.map_err(R::cache_error)?;
+        report.landed(landing, waited);
         Ok(())
     }
 
@@ -160,22 +171,34 @@ impl Network {
         &self,
         blocks: &mut dyn CacheStoreFetch<'_>,
     ) -> Result<Option<(GetPlace, JoinedParts)>, R::Error> {
+        let wait = self.wait_timeout.zip(self.sleep.as_ref());
+        let mut allow_merge = true;
         loop {
             match self
                 .gets
-                .turn(blocks.file(), blocks.range(), blocks.race())
+                .turn(
+                    blocks.file(),
+                    blocks.range(),
+                    blocks.race(),
+                    allow_merge,
+                    wait,
+                )
                 .await
             {
                 GetTurn::Send { place, joined } => return Ok(Some((place, joined))),
-                GetTurn::Joined(get) => {
-                    let Some(pieces) = get.bytes().await else {
-                        continue;
-                    };
-                    for piece in pieces {
-                        blocks.land(piece).await.map_err(R::cache_error)?;
+                GetTurn::Joined(get) => match get.wait_bytes(wait).await {
+                    JoinedOutcome::Bytes(pieces) => {
+                        for piece in pieces {
+                            blocks.land(piece).await.map_err(R::cache_error)?;
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
-                }
+                    JoinedOutcome::Abandoned => continue,
+                    JoinedOutcome::TimedOut => {
+                        allow_merge = false;
+                        continue;
+                    }
+                },
             }
         }
     }
