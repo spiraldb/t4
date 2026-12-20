@@ -831,14 +831,17 @@ out.write_text(
 
 class TestWrapCommand(unittest.TestCase):
     def tearDown(self) -> None:
-        run_suite.can_prlimit_memlock.cache_clear()
+        run_suite.prlimit_flags.cache_clear()
 
     def test_skips_prlimit_when_container_lacks_cap_sys_resource(self) -> None:
-        run_suite.can_prlimit_memlock.cache_clear()
+        run_suite.prlimit_flags.cache_clear()
         with (
             mock.patch.object(run_suite.platform, "system", return_value="Linux"),
             mock.patch.object(run_suite.os, "geteuid", return_value=0),
             mock.patch.object(run_suite.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"),
+            mock.patch.object(
+                run_suite.resource, "getrlimit", return_value=(1024, 1024)
+            ),
             mock.patch.object(
                 run_suite.subprocess,
                 "run",
@@ -850,12 +853,41 @@ class TestWrapCommand(unittest.TestCase):
                 ["taskset", "-c", "0-7", "/bin/bench"],
             )
 
-    def test_adds_prlimit_when_probe_succeeds(self) -> None:
-        run_suite.can_prlimit_memlock.cache_clear()
+    def test_adds_memlock_and_nofile_when_probes_succeed(self) -> None:
+        run_suite.prlimit_flags.cache_clear()
         with (
             mock.patch.object(run_suite.platform, "system", return_value="Linux"),
             mock.patch.object(run_suite.os, "geteuid", return_value=0),
             mock.patch.object(run_suite.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"),
+            mock.patch.object(
+                run_suite.resource, "getrlimit", return_value=(1024, 1048576)
+            ),
+            mock.patch.object(
+                run_suite.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["prlimit"], 0),
+            ),
+        ):
+            self.assertEqual(
+                run_suite.wrap_command(["/bin/bench"], None),
+                [
+                    "prlimit",
+                    "--memlock=unlimited:unlimited",
+                    "--nofile=65536:1048576",
+                    "/bin/bench",
+                ],
+            )
+
+    def test_nofile_preserves_higher_limit_and_falls_back_to_hard_limit(self) -> None:
+        # Already >= 65536: never lower the existing soft limit.
+        run_suite.prlimit_flags.cache_clear()
+        with (
+            mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+            mock.patch.object(run_suite.os, "geteuid", return_value=0),
+            mock.patch.object(run_suite.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"),
+            mock.patch.object(
+                run_suite.resource, "getrlimit", return_value=(131072, 1048576)
+            ),
             mock.patch.object(
                 run_suite.subprocess,
                 "run",
@@ -865,6 +897,28 @@ class TestWrapCommand(unittest.TestCase):
             self.assertEqual(
                 run_suite.wrap_command(["/bin/bench"], None),
                 ["prlimit", "--memlock=unlimited:unlimited", "/bin/bench"],
+            )
+
+        # Unprivileged container (root without CAP_SYS_RESOURCE): --memlock and raising hard
+        # fail, but raising soft up to existing hard succeeds.
+        run_suite.prlimit_flags.cache_clear()
+
+        def selective_probe(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            rc = 0 if cmd[1] == "--nofile=4096:4096" else 1
+            return subprocess.CompletedProcess(cmd, rc)
+
+        with (
+            mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+            mock.patch.object(run_suite.os, "geteuid", return_value=0),
+            mock.patch.object(run_suite.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"),
+            mock.patch.object(
+                run_suite.resource, "getrlimit", return_value=(1024, 4096)
+            ),
+            mock.patch.object(run_suite.subprocess, "run", side_effect=selective_probe),
+        ):
+            self.assertEqual(
+                run_suite.wrap_command(["/bin/bench"], None),
+                ["prlimit", "--nofile=4096:4096", "/bin/bench"],
             )
 
 
