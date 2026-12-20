@@ -597,3 +597,304 @@ fn online_compaction_resolves_relative_path_and_preserves_replaced_unrelated_fil
         b"replaced-after-rename"
     );
 }
+
+#[test]
+fn write_pending_splits_entries_across_multiple_records_within_body_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = opened(dir.path(), &["split0", "split1"]);
+    let log_path = dir.path().join("split.log");
+    let log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
+        .unwrap()
+        .unwrap();
+    log.rebase(None).unwrap();
+    let base_len = std::fs::metadata(&log_path).unwrap().len() as usize;
+
+    let paths = PathTable::new();
+    for step in 0..12u32 {
+        let name = format!("split/batch/entry-{step:02}-with-padding-bytes.parquet");
+        let (version, _) = paths.name(name.as_bytes(), "etag-v1", MIB);
+        let mut changes = log.changes();
+        changes.path(name.as_bytes(), "etag-v1", version);
+        if step < 4 {
+            changes.add(
+                crate::cache::BlockKey::new(version.id(), 0),
+                ChunkId::new(step),
+            );
+        }
+    }
+
+    // Cap = 140 bytes: each ~80-byte `Path` entry (+ optional 17-byte `Add`) fits in <= 140 bytes,
+    // while two `Path` entries (~160 bytes) cannot share a single record.
+    let cap = 140usize;
+    log.flush_pending_chunked(cap).unwrap();
+    let raw = std::fs::read(&log_path).unwrap();
+    let mut cursor = &raw[base_len..];
+    let mut record_count = 0usize;
+    while !cursor.is_empty() {
+        assert!(cursor.len() >= 12, "complete 12-byte record header");
+        let body_len = u32::from_le_bytes(cursor[0..4].try_into().unwrap()) as usize;
+        assert!(
+            body_len > 0 && body_len <= cap,
+            "record {record_count} body_len={body_len} exceeded cap={cap}"
+        );
+        cursor = &cursor[12 + body_len..];
+        record_count += 1;
+    }
+    assert_eq!(
+        record_count, 12,
+        "two ~80-byte Path entries exceed 140-byte cap"
+    );
+    let replayed = log.replay().expect("multi-record flush replays cleanly");
+    assert_eq!(replayed.versions().len(), 4);
+    assert_eq!(replayed.next_id(), 12);
+
+    // An individual entry whose encoded size exceeds `cap` is rejected before encoding.
+    let oversized_etag = "e".repeat(cap);
+    let (v_big, _) = paths.name(b"oversized-entry", &oversized_etag, MIB);
+    log.changes()
+        .path(b"oversized-entry", &oversized_etag, v_big);
+    let err = log.flush_pending_chunked(cap).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn slow_writer_prunes_unreferenced_pending_versions_while_preserving_logged_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = opened(dir.path(), &["slow0", "slow1"]);
+    let log_path = dir.path().join("slow.log");
+    let mut log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
+        .unwrap()
+        .unwrap();
+    log.set_paths_capacity(4);
+    let base = sample_base();
+    log.rebase(Some(&base)).unwrap();
+
+    let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(4).unwrap());
+    paths.resume_ids_at(base.next_id());
+    for on_disk in base.versions() {
+        paths.restore(on_disk.path(), on_disk.e_tag(), on_disk.version());
+    }
+    let replaced_path = base.versions()[0].path().to_vec();
+
+    // Replace a logged base path without adding disk chunks, then churn 400 evicted paths while
+    // `DiskWriter` makes zero progress (no flush or compaction).
+    let (v_replaced, named) = paths.name(&replaced_path, "etag-replaced", MIB);
+    assert!(named);
+    log.changes()
+        .record_path(&replaced_path, "etag-replaced", v_replaced, &paths);
+
+    for step in 0..400u32 {
+        let churn = format!("slow-writer/churn-{step:04}.parquet");
+        let (v, named) = paths.name(churn.as_bytes(), "v1", MIB);
+        assert!(named);
+        log.changes().record_path(churn.as_bytes(), "v1", v, &paths);
+        let (pending_len, known_len) = log.pending_metadata_counts();
+        assert!(
+            pending_len < 132 && known_len < 140,
+            "step={step}: pending={pending_len}, known={known_len}"
+        );
+    }
+
+    // Flushing and replaying must still retire `replaced_path`'s pre-replacement base chunks.
+    log.changes().flush().unwrap();
+    let replayed = log.replay().expect("pruned pending log replays cleanly");
+    assert!(
+        replayed
+            .versions()
+            .iter()
+            .all(|v| v.path() != replaced_path.as_slice()),
+        "replacement Path entry for logged base path must survive pending pruning"
+    );
+}
+
+#[test]
+fn pending_metadata_pruning_scales_with_retained_entries_and_bounds_scans() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Warm restart with 255 persisted versions + capacity 256 + 512 discarded paths:
+    // pruning threshold must advance past the 256 retained live entries so 512 reads perform at
+    // most 2 pruning scans (amortized O(1) work per miss) and request zero compactions.
+    {
+        let files = opened(dir.path(), &["warm_cache"]);
+        let mut log = PersistenceLog::at(
+            &FileSystem::default(),
+            &dir.path().join("warm.log"),
+            &files,
+            256,
+        )
+        .unwrap()
+        .unwrap();
+        log.set_paths_capacity(256);
+        let base = LogBase::new(
+            255,
+            (0..255)
+                .map(|i| on_disk(format!("base-{i:03}").as_bytes(), i, MIB, &[(0, i as u32)]))
+                .collect(),
+        );
+        log.rebase(Some(&base)).unwrap();
+        let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(256).unwrap());
+        paths.resume_ids_at(base.next_id());
+        for v in base.versions() {
+            paths.restore(v.path(), v.e_tag(), v.version());
+        }
+        for i in 0..512u32 {
+            let p = format!("discard-{i:03}");
+            let (v, _) = paths.name(p.as_bytes(), "tag", MIB);
+            log.changes().record_path(p.as_bytes(), "tag", v, &paths);
+        }
+        assert_eq!(log.pending_prune_scans(), 2);
+        assert_eq!(log.pending_metadata_counts(), (256, 511));
+        assert!(!log.compact_if_needed(&paths).unwrap());
+        assert_eq!(log.replay().unwrap(), base);
+    }
+
+    // 2. Replacing 256 persisted base paths under a tiny PathTable capacity (2) + 128 discards:
+    // retained replacement entries must expand `next_prune_len` geometrically instead of scanning
+    // on every subsequent `record_path`.
+    {
+        let files = opened(dir.path(), &["replace_cache"]);
+        let mut log = PersistenceLog::at(
+            &FileSystem::default(),
+            &dir.path().join("replace.log"),
+            &files,
+            512,
+        )
+        .unwrap()
+        .unwrap();
+        log.set_paths_capacity(2);
+        let base = LogBase::new(
+            512,
+            (0..512)
+                .map(|i| on_disk(format!("base-{i:03}").as_bytes(), i, MIB, &[(0, i as u32)]))
+                .collect(),
+        );
+        log.rebase(Some(&base)).unwrap();
+        let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(2).unwrap());
+        paths.resume_ids_at(base.next_id());
+        for v in base.versions() {
+            paths.restore(v.path(), v.e_tag(), v.version());
+        }
+        for i in 0..256u32 {
+            let p = format!("base-{i:03}");
+            let (v, _) = paths.name(p.as_bytes(), "new", MIB);
+            log.changes().record_path(p.as_bytes(), "new", v, &paths);
+        }
+        for i in 0..128u32 {
+            let p = format!("discard-{i:03}");
+            let (v, _) = paths.name(p.as_bytes(), "tag", MIB);
+            log.changes().record_path(p.as_bytes(), "tag", v, &paths);
+        }
+        assert!(
+            log.pending_prune_scans() <= 4,
+            "expected <= 4 scans across 384 record_path calls, got {}",
+            log.pending_prune_scans()
+        );
+        log.changes().flush_for_batch(&paths, &[]).unwrap();
+        assert_eq!(log.replay().unwrap().versions().len(), 256);
+
+        let mut ids = Vec::new();
+        for i in 0..4u32 {
+            let p = format!("disk-{i:03}");
+            let (v, _) = paths.name(p.as_bytes(), "tag", MIB);
+            log.changes().record_path(p.as_bytes(), "tag", v, &paths);
+            ids.push(v.id().get());
+        }
+        for i in 0..4u64 {
+            log.changes()
+                .free(FileVersionId::new(i), ChunkId::new(i as u32));
+        }
+        log.changes().flush_for_batch(&paths, &ids).unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            assert!(log.knows_version(FileVersionId::new(*id)));
+            log.changes().add(
+                crate::cache::BlockKey::new(FileVersionId::new(*id), 0),
+                ChunkId::new(i as u32),
+            );
+        }
+        log.finish().unwrap();
+        assert_eq!(log.replay().unwrap().versions().len(), 260);
+    }
+}
+
+#[test]
+fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_versions() {
+    use std::num::NonZeroU64;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. One persisted version owning 65,536 blocks (~524 KiB base) + capacity 2:
+    // 198 single-block replacements (~8 KiB appended) must NOT trigger premature base rewrites.
+    {
+        let files = opened(dir.path(), &["large_base_cache"]);
+        let file = dir.path().join("large_base.log");
+        let n = 65_536u32;
+        let mut log = PersistenceLog::at(&FileSystem::default(), &file, &files, n + 1)
+            .unwrap()
+            .unwrap();
+        log.set_paths_capacity(2);
+        let blocks: Vec<(u32, u32)> = (0..n).map(|i| (i, i)).collect();
+        let base = LogBase::new(1, vec![on_disk(b"large", 0, u64::from(n) * MIB, &blocks)]);
+        log.rebase(Some(&base)).unwrap();
+        let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(2).unwrap());
+        paths.resume_ids_at(1);
+        for v in base.versions() {
+            paths.restore(v.path(), v.e_tag(), v.version());
+        }
+        let mut old = None;
+        for i in 1..=198u32 {
+            let tag = format!("{i:03}");
+            let (v, _) = paths.name(b"x", &tag, MIB);
+            let mut changes = log.changes();
+            changes.record_path(b"x", &tag, v, &paths);
+            if let Some(id) = old {
+                changes.free(id, ChunkId::new(n));
+            }
+            changes.flush_for_batch(&paths, &[v.id().get()]).unwrap();
+            changes.add(crate::cache::BlockKey::new(v.id(), 0), ChunkId::new(n));
+            old = Some(v.id());
+            drop(changes);
+            assert!(
+                !log.compact_if_needed(&paths).unwrap(),
+                "replacement {i} must not rewrite 524 KiB base after ~8 KiB of appends"
+            );
+        }
+    }
+
+    // 2. Small base + huge `max_log_bytes` (1 GiB) + capacity 2: flushed version bound still
+    // compacts logged versions once `flushed_versions` crosses the base-proportional threshold.
+    {
+        let files = opened(dir.path(), &["huge_cap_cache"]);
+        let file = dir.path().join("huge_cap.log");
+        let mut log = PersistenceLog::at(&FileSystem::default(), &file, &files, 4)
+            .unwrap()
+            .unwrap();
+        log.set_max_log_bytes(NonZeroU64::new(1 << 30).unwrap());
+        log.set_paths_capacity(2);
+        log.rebase(None).unwrap();
+        let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(2).unwrap());
+        let mut old = None;
+        let mut compacted_at = None;
+        for i in 1..=96u32 {
+            let tag = format!("{i:03}");
+            let (v, _) = paths.name(b"x", &tag, MIB);
+            let mut changes = log.changes();
+            changes.record_path(b"x", &tag, v, &paths);
+            if let Some(id) = old {
+                changes.free(id, ChunkId::new(0));
+            }
+            changes.flush_for_batch(&paths, &[v.id().get()]).unwrap();
+            changes.add(crate::cache::BlockKey::new(v.id(), 0), ChunkId::new(0));
+            old = Some(v.id());
+            drop(changes);
+            if log.compact_if_needed(&paths).unwrap() {
+                compacted_at = Some(i);
+                break;
+            }
+        }
+        assert!(
+            compacted_at.is_some(),
+            "flushed version bound must compact even when max_log_bytes is 1 GiB"
+        );
+        assert_eq!(log.pending_metadata_counts(), (0, 1));
+    }
+}

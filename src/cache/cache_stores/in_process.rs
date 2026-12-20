@@ -1,4 +1,4 @@
-use std::num::{NonZeroU8, NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU8, NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 #[cfg(unix)]
 use std::path::Path;
@@ -42,6 +42,7 @@ pub(in crate::cache) struct TierSettings {
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
     max_log_bytes: NonZeroU64,
+    max_tracked_paths: Option<NonZeroUsize>,
     queue_depth: NonZeroU32,
     direct_io: bool,
     placement: PlacementSource,
@@ -54,6 +55,13 @@ impl TierSettings {
 
     pub(in crate::cache) fn set_max_log_bytes(&mut self, max_log_bytes: NonZeroU64) {
         self.max_log_bytes = max_log_bytes;
+    }
+
+    pub(in crate::cache) fn set_max_tracked_paths(
+        &mut self,
+        max_tracked_paths: Option<NonZeroUsize>,
+    ) {
+        self.max_tracked_paths = max_tracked_paths;
     }
 
     pub(in crate::cache) fn new(
@@ -73,6 +81,7 @@ impl TierSettings {
             log_file,
             max_log_bytes: NonZeroU64::new(PersistenceLog::DEFAULT_MAX_LOG_BYTES)
                 .expect("default max log bytes is non-zero"),
+            max_tracked_paths: None,
             queue_depth,
             direct_io,
             placement: placement.map_or(PlacementSource::Clock, PlacementSource::Given),
@@ -129,8 +138,13 @@ impl InProcessCacheStore {
                 .expect("a disk file holds at least one chunk")
         });
         let placement = tiers.placement(disk_chunks)?;
-        let cache =
-            ObjectCache::new(tiers.memory_chunks, disk, placement)?.with_clock(tiers.clock.clone());
+        let cache = ObjectCache::with_tracked_paths(
+            tiers.memory_chunks,
+            disk,
+            placement,
+            tiers.max_tracked_paths,
+        )?
+        .with_clock(tiers.clock.clone());
         Ok(Self {
             cache: Arc::new(cache),
         })

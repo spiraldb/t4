@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::PoisonError;
 
 use async_trait::async_trait;
-use bbtree::BBTreeMap;
 use bytes::Bytes;
 use futures_util::future::ready;
 use futures_util::stream::{self, BoxStream, StreamExt};
@@ -16,7 +17,7 @@ use object_store::{
 };
 
 use super::{Cache, CacheBuilder, FileHandle};
-use crate::cache::InsertOrAbort;
+use crate::cache::bounded_path_map::BoundedPathMap;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 use crate::io::sync::{Arc, Mutex, MutexGuard};
@@ -65,14 +66,14 @@ impl fmt::Display for T4Caching {
 
 impl T4Caching {
     pub fn builder(inner: Arc<dyn ObjectStore>) -> T4CachingBuilder {
-        CacheBuilder::new("T4CachingBuilder", |cache_store, network| Self {
+        CacheBuilder::new("T4CachingBuilder", |resources| Self {
             inner: Cache::new(
                 ObjectBackend {
                     inner,
-                    known: Arc::new(KnownFiles::new()),
+                    known: Arc::new(KnownFiles::with_capacity(resources.known_files_capacity)),
                 },
-                cache_store,
-                network,
+                resources.cache_store,
+                resources.network,
             ),
         })
     }
@@ -80,19 +81,16 @@ impl T4Caching {
     /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
     pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
         let meta = self.meta_of(location).await?;
-        Ok(FileHandle::new(self.clone(), meta))
+        Ok(FileHandle::new(self.clone(), meta, false))
     }
 
-    /// Opens the file `listed` names with no HEAD; a path the cache knows keeps what it heard
-    /// first. Without an ETag, reads bypass the cache because the object can change.
+    /// Opens the file `listed` names with no `HEAD`; a path with store-verified metadata cached
+    /// keeps that cached metadata, and otherwise the handle uses `listed` (whereas `open`, `head`,
+    /// and unconditional `get` consult the store whenever store-verified metadata is absent).
+    /// Without an `e_tag`, reads bypass the cache because the object can change.
     pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
-        let listed = Arc::new(listed);
-        let meta = self
-            .inner
-            .backend
-            .known
-            .remember(&listed.location, Arc::clone(&listed), None);
-        FileHandle::new(self.clone(), meta)
+        let (meta, bypass_cache) = self.inner.backend.known.remember_listed(Arc::new(listed));
+        FileHandle::new(self.clone(), meta, bypass_cache)
     }
 
     /// The size of the version of `location` the cache holds, asking the inner store nothing: a
@@ -177,6 +175,21 @@ impl T4Caching {
         self.inner.network.gets_waiting()
     }
 
+    #[cfg(all(unix, test))]
+    pub(super) fn known_files_len(&self) -> usize {
+        self.inner.backend.known.len()
+    }
+
+    #[cfg(all(unix, test))]
+    pub(super) fn known_files_queue_len(&self) -> usize {
+        self.inner.backend.known.queue_len()
+    }
+
+    #[cfg(all(unix, test))]
+    pub(super) fn known_files_capacity(&self) -> usize {
+        self.inner.backend.known.capacity()
+    }
+
     pub(super) fn bytes_of(range: &GetRange, file_size: u64) -> object_store::Result<Range<u64>> {
         range
             .as_range(file_size)
@@ -192,11 +205,7 @@ impl T4Caching {
         }
         let since = self.inner.backend.known.write_epoch();
         let meta = Arc::new(self.inner.backend.inner.head(location).await?);
-        Ok(self
-            .inner
-            .backend
-            .known
-            .remember(location, meta, Some(since)))
+        Ok(self.inner.backend.known.remember(location, meta, since))
     }
 
     /// `If-Match` on a non-HEAD read is missing on purpose: `get_opts` checks it.
@@ -262,6 +271,29 @@ impl ObjectStore for T4Caching {
         if !Self::serves(&options) {
             return self.inner.backend.inner.get_opts(location, options).await;
         }
+        if !options.head
+            && let Some(expected) = options.if_match.as_deref()
+        {
+            let (meta, is_listed) = match self.inner.backend.known.get_if_match(location, expected)
+            {
+                Some(KnownEntry::Verified(meta)) => (meta, false),
+                Some(KnownEntry::Listed(meta)) if meta.size > 0 => (meta, true),
+                Some(KnownEntry::Listed(_)) | None => {
+                    return self.inner.backend.inner.get_opts(location, options).await;
+                }
+            };
+            let range = match &options.range {
+                Some(range) => Self::bytes_of(range, meta.size)?,
+                None => 0..meta.size,
+            };
+            if !is_listed || !range.is_empty() {
+                let file = FileHandle::new(self.clone(), Arc::clone(&meta), false);
+                if let Some(bytes) = file.read_cached(range.clone(), &options.extensions).await? {
+                    return Ok(Self::answer(&meta, range, bytes));
+                }
+            }
+            return self.inner.backend.inner.get_opts(location, options).await;
+        }
         let file = self.open(location).await?;
         let meta = file.meta();
         if options.head {
@@ -304,7 +336,7 @@ impl ObjectStore for T4Caching {
             .delete_stream(locations)
             .map(move |deleted| {
                 if let Ok(location) = &deleted {
-                    forget.known.forget(location);
+                    forget.known.forget_write(location);
                 }
                 deleted
             })
@@ -338,7 +370,7 @@ impl ObjectStore for T4Caching {
             self.inner
                 .backend
                 .known
-                .remember(&meta.location, Arc::new(meta.clone()), Some(since));
+                .remember(&meta.location, Arc::new(meta.clone()), since);
         }
         Ok(listed)
     }
@@ -395,7 +427,7 @@ impl ForgetOnDrop {
 impl Drop for ForgetOnDrop {
     fn drop(&mut self) {
         for path in self.paths().iter() {
-            self.known.forget(path);
+            self.known.forget_write(path);
         }
     }
 }
@@ -422,50 +454,164 @@ impl MultipartUpload for ForgettingUpload {
         self.upload.abort().await
     }
 }
+
+#[derive(Clone)]
+enum KnownEntry {
+    /// Store-verified metadata (`HEAD`, `LIST`, or `GET` response).
+    Verified(Arc<ObjectMeta>),
+    /// Caller-supplied metadata from `open_listed`: satisfies HEAD-free `If-Match` reads on
+    /// unwritten paths while requiring `HEAD` for ordinary `open`, `head`, and unconditional
+    /// `get_opts`.
+    Listed(Arc<ObjectMeta>),
+}
+
+/// One epoch for every path, plus bounded tracking of paths written through this [`T4Caching`]
+/// instance.
+///
+/// Once more than `capacity` distinct paths are locally written on this instance, `overflowed`
+/// latches `true` and caller-supplied `Listed` metadata conservatively bypasses cached blocks
+/// until a store read, `HEAD`, or listing re-establishes `Verified` metadata for that path.
+struct WriteState {
+    epoch: u64,
+    capacity: usize,
+    overflowed: bool,
+    written_paths: HashSet<Box<[u8]>>,
+}
+
+impl WriteState {
+    fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            epoch: 0,
+            capacity: capacity.get(),
+            overflowed: false,
+            written_paths: HashSet::new(),
+        }
+    }
+
+    fn is_written(&self, key: &[u8]) -> bool {
+        self.overflowed || self.written_paths.contains(key)
+    }
+
+    fn record_write(&mut self, key: &[u8]) {
+        if !self.overflowed && !self.written_paths.contains(key) {
+            if self.written_paths.len() >= self.capacity {
+                self.written_paths.clear();
+                self.overflowed = true;
+            } else {
+                self.written_paths.insert(key.into());
+            }
+        }
+    }
+}
+
+/// Lock order invariant: whenever both `writes` and `metas` are touched, `writes` is always
+/// acquired first (`writes` -> `BoundedPathMap::eviction` -> `BBTreeMap` leaf latch).
 struct KnownFiles {
-    metas: BBTreeMap<Box<[u8]>, Arc<ObjectMeta>>,
-    /// One epoch for every path, not one per path: a write or invalidation anywhere may suppress
-    /// caching a HEAD or listing running meanwhile, which can cause extra HEADs.
-    writes: Mutex<u64>,
+    metas: BoundedPathMap<KnownEntry>,
+    writes: Mutex<WriteState>,
 }
 
 impl KnownFiles {
-    fn new() -> Self {
+    fn with_capacity(capacity: NonZeroUsize) -> Self {
         Self {
-            metas: BBTreeMap::new(),
-            writes: Mutex::new(0),
+            metas: BoundedPathMap::new(capacity),
+            writes: Mutex::new(WriteState::new(capacity)),
         }
     }
 
     fn get(&self, location: &Path) -> Option<Arc<ObjectMeta>> {
         self.metas
-            .read(Self::key(location), |_, meta| Arc::clone(meta))
+            .read(Self::key(location), |entry| match entry {
+                KnownEntry::Verified(meta) => Some(Arc::clone(meta)),
+                KnownEntry::Listed(_) => None,
+            })
+            .flatten()
+    }
+
+    fn get_if_match(&self, location: &Path, expected_e_tag: &str) -> Option<KnownEntry> {
+        let key = Self::key(location);
+        let writes = self.lock_writes();
+        let written = writes.is_written(key);
+        let entry = self.metas.read(key, Clone::clone);
+        drop(writes);
+        match entry {
+            Some(KnownEntry::Verified(meta)) if meta.e_tag.as_deref() == Some(expected_e_tag) => {
+                Some(KnownEntry::Verified(meta))
+            }
+            Some(KnownEntry::Listed(meta))
+                if !written && meta.e_tag.as_deref() == Some(expected_e_tag) =>
+            {
+                Some(KnownEntry::Listed(meta))
+            }
+            _ => None,
+        }
     }
 
     fn write_epoch(&self) -> u64 {
-        *self.writes()
+        self.lock_writes().epoch
     }
 
-    /// `since` is `None` only for caller-supplied metadata in `open_listed`.
-    fn remember(
-        &self,
-        location: &Path,
-        meta: Arc<ObjectMeta>,
-        since: Option<u64>,
-    ) -> Arc<ObjectMeta> {
-        let epoch = self.writes();
-        if since.is_some_and(|since| *epoch != since) {
+    fn epoch_if_unwritten(&self, location: &Path) -> Option<u64> {
+        let writes = self.lock_writes();
+        (!writes.is_written(Self::key(location))).then_some(writes.epoch)
+    }
+
+    fn remember(&self, location: &Path, mut meta: Arc<ObjectMeta>, since: u64) -> Arc<ObjectMeta> {
+        if meta.location != *location {
+            let mut normalized = (*meta).clone();
+            normalized.location = location.clone();
+            meta = Arc::new(normalized);
+        }
+        let writes = self.lock_writes();
+        if writes.epoch != since {
             return meta;
         }
-        self.metas
-            .get_or_insert(Self::key(location).into(), meta, |_, kept| Arc::clone(kept))
-            .or_abort()
+        if let Some(kept) = self.get(location) {
+            drop(writes);
+            drop(meta);
+            return kept;
+        }
+        let previous = self
+            .metas
+            .insert(Self::key(location), KnownEntry::Verified(Arc::clone(&meta)));
+        drop(writes);
+        drop(previous);
+        meta
     }
 
-    fn forget(&self, location: &Path) {
-        let mut epoch = self.writes();
-        *epoch = epoch.wrapping_add(1);
-        self.metas.remove(Self::key(location));
+    fn remember_listed(&self, meta: Arc<ObjectMeta>) -> (Arc<ObjectMeta>, bool) {
+        let writes = self.lock_writes();
+        let key = Self::key(&meta.location);
+        let bypass_cache = writes.is_written(key);
+        if let Some(kept) = self.get(&meta.location) {
+            drop(writes);
+            drop(meta);
+            return (kept, false);
+        }
+        let previous = self
+            .metas
+            .insert(key, KnownEntry::Listed(Arc::clone(&meta)));
+        drop(writes);
+        drop(previous);
+        (meta, bypass_cache)
+    }
+
+    fn forget_write(&self, location: &Path) {
+        let key = Self::key(location);
+        let mut writes = self.lock_writes();
+        writes.record_write(key);
+        writes.epoch = writes.epoch.wrapping_add(1);
+        let removed = self.metas.remove(key);
+        drop(writes);
+        drop(removed);
+    }
+
+    fn forget_stale(&self, location: &Path) {
+        let mut writes = self.lock_writes();
+        writes.epoch = writes.epoch.wrapping_add(1);
+        let removed = self.metas.remove(Self::key(location));
+        drop(writes);
+        drop(removed);
     }
 
     fn remembering(
@@ -477,14 +623,29 @@ impl KnownFiles {
         listed
             .inspect(move |listed| {
                 if let Ok(meta) = listed {
-                    known.remember(&meta.location, Arc::new(meta.clone()), Some(since));
+                    known.remember(&meta.location, Arc::new(meta.clone()), since);
                 }
             })
             .boxed()
     }
 
-    fn writes(&self) -> MutexGuard<'_, u64> {
+    fn lock_writes(&self) -> MutexGuard<'_, WriteState> {
         self.writes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(all(unix, test))]
+    fn len(&self) -> usize {
+        self.metas.len()
+    }
+
+    #[cfg(all(unix, test))]
+    fn queue_len(&self) -> usize {
+        self.metas.queue_len()
+    }
+
+    #[cfg(all(unix, test))]
+    fn capacity(&self) -> usize {
+        self.metas.capacity().get()
     }
 
     fn key(location: &Path) -> &[u8] {
@@ -513,6 +674,12 @@ impl RangeReader for ObjectRead<'_> {
     }
 
     async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body> {
+        let since = self
+            .cache
+            .inner
+            .backend
+            .known
+            .epoch_if_unwritten(&self.meta.location);
         let options = GetOptions {
             range: Some(GetRange::Bounded(range)),
             if_match: self.meta.e_tag.clone(),
@@ -526,6 +693,19 @@ impl RangeReader for ObjectRead<'_> {
             .inner
             .get_opts(&self.meta.location, options)
             .await?;
+        if let Some(since) = since
+            && self.meta.e_tag.is_some()
+            && answer.meta.e_tag == self.meta.e_tag
+            && answer.meta.size == self.meta.size
+        {
+            let mut promoted = answer.meta.clone();
+            promoted.location = self.meta.location.clone();
+            self.cache
+                .inner
+                .backend
+                .known
+                .remember(&self.meta.location, Arc::new(promoted), since);
+        }
         Ok(answer.into_stream())
     }
 
@@ -548,7 +728,44 @@ impl RangeReader for ObjectRead<'_> {
             error,
             object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. }
         ) {
-            self.cache.inner.backend.known.forget(&self.meta.location);
+            self.cache
+                .inner
+                .backend
+                .known
+                .forget_stale(&self.meta.location);
         }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_unit_tests {
+    use super::*;
+
+    #[test]
+    fn listed_if_match_read_concurrent_with_forget_write_never_deadlocks() {
+        shuttle::check_dfs(
+            || {
+                let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(1).unwrap()));
+                let meta = |path: &str| {
+                    Arc::new(ObjectMeta {
+                        location: Path::from(path),
+                        size: 42,
+                        e_tag: Some("t".to_string()),
+                        last_modified: std::time::UNIX_EPOCH.into(),
+                        version: None,
+                    })
+                };
+                files.remember_listed(meta("a"));
+                files.remember_listed(meta("b"));
+                files.remember_listed(meta("a"));
+                let reader = Arc::clone(&files);
+                let job = shuttle::thread::spawn(move || {
+                    let _ = reader.get_if_match(&Path::from("a"), "t");
+                });
+                files.forget_write(&Path::from("a"));
+                job.join().unwrap();
+            },
+            Some(100),
+        );
     }
 }

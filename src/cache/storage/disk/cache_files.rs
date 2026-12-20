@@ -146,6 +146,12 @@ impl CacheFiles {
         self
     }
 
+    pub(in crate::cache) fn set_paths_capacity(&mut self, max_paths: std::num::NonZeroUsize) {
+        if let Some(log) = &mut self.log {
+            log.set_paths_capacity(max_paths.get());
+        }
+    }
+
     #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache) fn keeping_free(mut self, keep_free: u64) -> Self {
         if let Some(headroom) = &mut self.headroom {
