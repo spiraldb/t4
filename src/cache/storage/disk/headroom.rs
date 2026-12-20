@@ -1,12 +1,20 @@
 use std::io;
 
+use super::{CacheFileOwner, DiskFile};
 use crate::cache::BLOCK_SIZE_U64;
-use crate::io::file_system::OpenFile;
+use crate::io::file_system::{FileSystem, OpenFile};
 
-/// Cache files are sized, never allocated, so a block goes to disk only while
-/// every drive keeps room for it.
+struct MonitoredDrive {
+    drive: OpenFile,
+    guard: OpenFile,
+    expected_stamp: [u8; CacheFileOwner::GUARD_STAMP_LEN],
+}
+
+/// Cache files are sized, never allocated, so a block goes to disk only while every drive keeps
+/// room for it and every file retains its trailing guard stamp at `expected_size`.
 pub(super) struct DriveHeadroom {
-    drives: Vec<OpenFile>,
+    drives: Vec<MonitoredDrive>,
+    expected_size: u64,
     keep_free: u64,
 }
 
@@ -14,12 +22,33 @@ impl DriveHeadroom {
     /// Kismet's rule: 64 MiB free, and twice the block a write may take.
     const KEEP_FREE: u64 = (64 << 20) + 2 * BLOCK_SIZE_U64;
 
-    pub(super) fn of(opened: &[OpenFile]) -> io::Result<Self> {
+    pub(super) fn of(
+        file_system: &FileSystem,
+        specs: &[DiskFile],
+        opened: &[OpenFile],
+        owners: &[CacheFileOwner],
+        expected_size: u64,
+    ) -> io::Result<Self> {
+        debug_assert_eq!(specs.len(), opened.len());
+        debug_assert_eq!(opened.len(), owners.len());
+        let mut drives = Vec::with_capacity(opened.len());
+        for ((spec, file), &owner) in specs.iter().zip(opened).zip(owners) {
+            let guard = file_system.open_existing(spec.path(), false)?;
+            if guard.identity()? != file.identity()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cache file was replaced during open",
+                ));
+            }
+            drives.push(MonitoredDrive {
+                drive: file.try_clone()?,
+                guard,
+                expected_stamp: owner.guard_stamp(),
+            });
+        }
         Ok(Self {
-            drives: opened
-                .iter()
-                .map(OpenFile::try_clone)
-                .collect::<io::Result<_>>()?,
+            drives,
+            expected_size,
             keep_free: Self::KEEP_FREE,
         })
     }
@@ -29,8 +58,71 @@ impl DriveHeadroom {
         self.keep_free = keep_free;
     }
 
-    pub(super) fn allows_a_block(&self) -> bool {
-        (self.drives.iter())
-            .all(|drive| drive.free_bytes().is_ok_and(|free| free >= self.keep_free))
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(super) fn pause_next_write(&self, drive: usize) -> crate::io::file_system::WritePause {
+        self.drives[drive].drive.pausing_next_write()
+    }
+
+    pub(super) fn all_intact(&self) -> bool {
+        self.drives.iter().all(|monitored| {
+            CacheFileOwner::guard_matches_on_buffered_fd(
+                &monitored.guard,
+                self.expected_size,
+                &monitored.expected_stamp,
+            )
+        })
+    }
+
+    pub(super) fn has_free_space(&self) -> bool {
+        self.drives.iter().all(|monitored| {
+            monitored
+                .drive
+                .free_bytes()
+                .is_ok_and(|free| free >= self.keep_free)
+        })
+    }
+}
+
+#[cfg(all(unix, test, not(feature = "shuttle")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_guard_when_cache_pathname_was_replaced_during_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let replacement = dir.path().join("cache.replacement");
+        let fs = FileSystem::default();
+        let expected_len = 2 * CacheFileOwner::PAGE;
+        let owner = CacheFileOwner::new([9; 16]);
+
+        let data_file = fs.open_cache_file(&path, false).unwrap();
+        owner.claim(std::slice::from_ref(&data_file)).unwrap();
+        data_file.set_size(expected_len).unwrap();
+        owner
+            .stamp_guards(std::slice::from_ref(&data_file), expected_len)
+            .unwrap();
+
+        let decoy = fs.open_cache_file(&replacement, false).unwrap();
+        owner.claim(std::slice::from_ref(&decoy)).unwrap();
+        decoy.set_size(expected_len).unwrap();
+        owner
+            .stamp_guards(std::slice::from_ref(&decoy), expected_len)
+            .unwrap();
+        drop(decoy);
+        fs.rename(&replacement, &path).unwrap();
+
+        let specs = [DiskFile::new(path, crate::cache::BLOCK_SIZE_U64)];
+        let err = match DriveHeadroom::of(
+            &fs,
+            &specs,
+            std::slice::from_ref(&data_file),
+            &[owner],
+            expected_len,
+        ) {
+            Ok(_) => panic!("replaced pathname must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -404,6 +404,21 @@ impl CacheDirectory {
         builder
     }
 
+    fn open_existing(
+        &self,
+        path: &std::path::Path,
+        writable: bool,
+    ) -> std::io::Result<crate::io::file_system::OpenFile> {
+        #[cfg(not(feature = "shuttle"))]
+        {
+            crate::io::file_system::FileSystem::default().open_existing(path, writable)
+        }
+        #[cfg(feature = "shuttle")]
+        {
+            self.file_system.open_existing(path, writable)
+        }
+    }
+
     #[cfg(feature = "shuttle")]
     fn holds_log(&self) -> bool {
         self.holds(&self.log())
@@ -632,8 +647,8 @@ fn the_disk_tier_stripes_over_its_files() {
         assert_eq!(tiers.disk_chunks().unwrap().get(), 6);
         for file in [&small, &large] {
             let opened = dir.file_system.open_existing(file, false).unwrap();
-            // Its owner's page, then its chunks.
-            assert_eq!(opened.size().unwrap(), crate::PAGE_SIZE_U64 + 3 * MIB);
+            // Its owner's page, its chunks, and a trailing guard page.
+            assert_eq!(opened.size().unwrap(), 2 * crate::PAGE_SIZE_U64 + 3 * MIB);
         }
 
         // More blocks than memory holds, so most go to disk.
@@ -2984,6 +2999,63 @@ fn bypass_rejects_read_policy_plan_overlapping_bypassed_block() {
 
         assert_eq!(file.try_read_memory(500..600), None);
         assert!(file.try_read_memory(MIB..MIB + 64).is_some());
+    });
+}
+
+#[test]
+fn an_unobserved_disk_truncation_and_size_restore_refetches_remote_bytes() {
+    let data = Bytes::from(vec![0x77u8; MIB as usize]);
+    crate::io::test_schedule::TestSchedule::check(move || {
+        for direct_io in [false, true] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let cache_path = dir.path().join("cache");
+            let store = dir
+                .holding(T4Caching::builder(
+                    Arc::clone(&inner) as Arc<dyn ObjectStore>
+                ))
+                .with_memory_capacity(MIB)
+                .with_disk_file(&cache_path, 2 * MIB)
+                .with_direct_io(direct_io)
+                .with_placement_policy(|tiers: TierSizes| {
+                    FixedPlacementPolicy::new(tiers, Admit::Disk)
+                })
+                .build()
+                .unwrap();
+
+            let path = Path::from("block_77");
+            put(inner.as_ref(), &path, &data);
+
+            // 1. Cache the 1 MiB `0x77` block on disk and confirm a normal disk hit issues 0 GETs.
+            assert_eq!(get_range(&store, &path, 0..MIB), data);
+            inner.take_asked();
+            assert_eq!(get_range(&store, &path, 0..MIB), data);
+            assert!(
+                inner.take_asked().is_empty(),
+                "direct_io={direct_io}: warm disk hit issued no remote GET"
+            );
+
+            // 2. Truncate the cache file to its owner page and immediately restore its original
+            // length before any other cache operation observes the shortened file.
+            let cache_file = dir.open_existing(&cache_path, true).unwrap();
+            let original_len = cache_file.size().unwrap();
+            cache_file.set_size(crate::PAGE_SIZE_U64).unwrap();
+            cache_file.set_size(original_len).unwrap();
+            drop(cache_file);
+
+            // 3. Reading the block must detect the destroyed guard stamp, refetch from remote,
+            // and return 1,048,576 bytes of `0x77` instead of zeros.
+            let read = get_range(&store, &path, 0..MIB);
+            assert_eq!(
+                inner.take_asked(),
+                [bounded(0..MIB)],
+                "direct_io={direct_io}: refetched from remote after unobserved truncate+restore"
+            );
+            assert_eq!(
+                read, data,
+                "direct_io={direct_io}: returned exact 0x77 bytes, never zeros"
+            );
+        }
     });
 }
 

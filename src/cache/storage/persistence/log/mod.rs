@@ -12,7 +12,9 @@ pub(super) struct DiskLog;
 
 impl DiskLog {
     const MAGIC: [u8; 8] = *b"t4 log\n\0";
-    const FORMAT: u32 = 1;
+    /// 2: each record carries a 12-byte checksummed header `[len, body_crc32c, header_crc32c]`.
+    const FORMAT: u32 = 2;
+    const RECORD_HEADER_LEN: usize = 12;
 
     pub(super) fn base(log_base: &LogBase, layout: &CacheLayout, boot: BootId) -> Vec<u8> {
         let mut out = LogWriter::default();
@@ -27,13 +29,23 @@ impl DiskLog {
     }
 
     pub(super) fn record(entries: &[LogEntry]) -> Vec<u8> {
+        assert!(
+            !entries.is_empty(),
+            "a log record carries at least one entry"
+        );
         let mut body = LogWriter::default();
         for entry in entries {
             entry.encode(&mut body);
         }
+        let len = u32::try_from(body.0.len()).expect("a log record fits in 4 GiB");
+        let body_crc = crc32c::crc32c(&body.0);
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&len.to_le_bytes());
+        header[4..8].copy_from_slice(&body_crc.to_le_bytes());
+        let header_crc = crc32c::crc32c(&header);
         let mut out = LogWriter::default();
-        out.u32(u32::try_from(body.0.len()).expect("a log record fits in 4 GiB"));
-        out.u32(crc32c::crc32c(&body.0));
+        out.raw(&header);
+        out.u32(header_crc);
         out.raw(&body.0);
         out.0
     }
@@ -56,26 +68,44 @@ impl DiskLog {
         }
         let mut replay = LogReplay::new(LogBase::decode(base, layout)?, layout.chunk_count()?);
         while !input.bytes.is_empty() {
-            let Some((checksum, body)) = Self::take_record(&mut input) else {
-                break;
-            };
-            if crc32c::crc32c(body) != checksum {
-                return None;
-            }
-            let mut record = LogReader { bytes: body };
-            while !record.bytes.is_empty() {
-                replay.apply(LogEntry::decode(&mut record)?)?;
+            match Self::take_record(&mut input) {
+                NextRecord::Complete(body) => {
+                    let mut record = LogReader { bytes: body };
+                    while !record.bytes.is_empty() {
+                        replay.apply(LogEntry::decode(&mut record)?)?;
+                    }
+                }
+                NextRecord::TornTail => break,
+                NextRecord::Corrupt => return None,
             }
         }
         Some(replay.into_base())
     }
 
-    fn take_record<'b>(input: &mut LogReader<'b>) -> Option<(u32, &'b [u8])> {
-        let len = input.u32()? as usize;
-        let checksum = input.u32()?;
-        let body = input.take(len)?;
-        Some((checksum, body))
+    fn take_record<'b>(input: &mut LogReader<'b>) -> NextRecord<'b> {
+        let Some(header) = input.take(Self::RECORD_HEADER_LEN) else {
+            return NextRecord::TornTail;
+        };
+        let len = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let body_crc = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let header_crc = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        if crc32c::crc32c(&header[0..8]) != header_crc || len == 0 {
+            return NextRecord::Corrupt;
+        }
+        let Some(body) = input.take(len as usize) else {
+            return NextRecord::TornTail;
+        };
+        if crc32c::crc32c(body) != body_crc {
+            return NextRecord::Corrupt;
+        }
+        NextRecord::Complete(body)
     }
+}
+
+enum NextRecord<'b> {
+    Complete(&'b [u8]),
+    TornTail,
+    Corrupt,
 }
 
 pub(super) enum LogEntry {

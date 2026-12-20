@@ -33,7 +33,7 @@ bytes.
 |---|---|
 | **Log** | the file `with_log_file` names, if it names one: a header, a base, then records |
 | **Base** | the index's disk half, whole, in stage 1's snapshot format: each file version with blocks on disk, each of those blocks' chunk, and the next file version id |
-| **Record** | entries appended together: its length, a CRC32C, its entries |
+| **Record** | entries appended together: its length, body CRC32C, header CRC32C, and entries |
 | **Entry** | a path's version (path, e_tag, size, id), a block added (version id, block, chunk), or a chunk freed (chunk) |
 | **Batch** | 16 blocks written to disk together, one batch at a time |
 | **Owner** | a cache file's first page: 16 bytes naming the build that last claimed the file; its chunks follow |
@@ -106,8 +106,9 @@ bytes.
    13). An add must find its
    chunk free, a free its chunk held, a path a version id never given
    before. No base is written while the cache runs (decision 8), so no
-   entry races one. A record whose 8-byte header or declared body runs
-   past the file's end ends replay there: a kill can cut the last write.
+   entry races one. A record whose 12-byte header (non-zero 32-bit length,
+   body CRC32C, and header CRC32C) or declared body runs past the file's
+   end ends replay there: a kill can cut the last write.
    A complete record failing its CRC starts cold, even the last one:
    records after corruption may hold frees. Any other failed check starts
    cold too: a cold start costs refills, never wrong bytes.
@@ -165,10 +166,12 @@ bytes.
 11. **The base is checked too.** The header is a magic, format and a
     16-byte boot UUID, then the base's 64-bit byte length, CRC32C and
     bytes. The base reuses stage 1's complete encoding and decoder.
-    Records have a 32-bit byte length and CRC32C before their entries;
-    integers are little endian. A bad base or complete record starts cold;
-    a record cut short ends replay before any of its entries. Unknown
-    entries start cold.
+    Records have a non-zero 32-bit byte length, body CRC32C and header
+    CRC32C (over the length and body CRC32C) before their entries;
+    integers are little endian. A bad base, damaged record header, zero
+    record length, bad complete record or shortened cache file starts cold;
+    a final record cut short in its header or after an intact header ends
+    replay before any of its entries. Unknown entries start cold.
     A path may replace a path, in record order, but never reuse an id,
     including any id below the base's next id. An id a racing resolution
     wasted, or one whose path a kill lost, may be given again after a
@@ -191,7 +194,14 @@ bytes.
     alone finds no `b.log`, starts cold and writes over `b`'s chunks; a
     third on `a` and `b` again found `a.log` matching and served `b`'s new
     bytes as its old blocks, with no GET. So each cache file starts with
-    a page naming its owner, 16 random bytes, and its chunks follow. A
+    a page naming its owner, 16 random bytes, and its chunks follow,
+    with one trailing guard page past the last chunk that repeats the
+    owner stamp at the end of the page: no in-flight chunk write can
+    extend a live-truncated file back to its expected length, and any
+    truncation destroys the trailing stamp (checked through a buffered
+    descriptor during live reads/writes and again at open) even if the
+    file is zero-extended before the next operation or after a failed
+    log append. A
     build that takes back no log writes a fresh owner into each of its
     files before it writes a chunk, and its base records each file's owner
     (decision 7). A log then matches only files that no other build has

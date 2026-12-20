@@ -3,11 +3,11 @@ use std::num::NonZeroU32;
 use crate::PAGE_SIZE_U32;
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::{Io, MemoryVictim, ReadPolicy, Tier, VictimAction};
-use crate::cache::storage::disk::{DiskChunkReader, DiskChunkWriter};
+use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
 use crate::cache::storage::index::{Location, PlannedBlock};
 use crate::cache::storage::memory::{MemoryChunkReader, MemoryChunkWriter};
 use crate::cache::{BlockKey, ChunkId};
-use crate::io::error::Result;
+use crate::io::error::{Error, Result};
 
 use super::disk_writer::{LandedBlock, PendingWrite};
 use super::{ObjectCache, Tiers};
@@ -21,6 +21,7 @@ impl ObjectCache {
         reads: &dyn ReadPolicy,
     ) -> Result<Promotion<'c>> {
         let tiers = &*self.tiers;
+        let on_disk = tiers.ensure_disk_reader_intact(on_disk)?;
         let Some(writer) = tiers.allocate_memory().await? else {
             return Ok(Promotion::NoRoom(on_disk));
         };
@@ -38,9 +39,17 @@ impl ObjectCache {
             },
             &self.clock,
         );
-        let filled = report
+        let filled = match report
             .awaiting(tiers.disk().files.read_chunk_start(&on_disk, buffer))
-            .await?;
+            .await
+        {
+            Ok(filled) => filled,
+            Err(err) => {
+                tiers.quarantine_disk_read_error(on_disk, &err);
+                return Err(err);
+            }
+        };
+        let on_disk = tiers.ensure_disk_reader_intact(on_disk)?;
         let block = on_disk.block();
         let in_memory = lent.publish(filled, block);
         let (from, to) = (
@@ -48,6 +57,12 @@ impl ObjectCache {
             Location::Memory(in_memory.chunk()),
         );
         let mut changes = tiers.disk().files.log().map(|log| log.changes());
+        if tiers.disk().files.is_truncated() {
+            in_memory.unpublish();
+            drop(changes);
+            tiers.quarantine_truncated_disk(Some(on_disk));
+            return Err(CacheFiles::truncated_error());
+        }
         if tiers.blocks.replace_if(block, from, to) {
             if let Some(log) = &mut changes {
                 log.free(on_disk.chunk());
@@ -58,6 +73,11 @@ impl ObjectCache {
                 .on_admit(Tier::Memory, in_memory.chunk(), block);
         } else {
             in_memory.unpublish();
+            if tiers.disk().files.is_truncated() {
+                drop(changes);
+                tiers.quarantine_truncated_disk(Some(on_disk));
+                return Err(CacheFiles::truncated_error());
+            }
         }
         Ok(Promotion::InMemory(in_memory))
     }
@@ -85,12 +105,18 @@ impl Tiers {
         Ok(self.memory.allocate())
     }
 
+    /// Checks that the disk tier exists, its cache files remain intact (quarantining and flushing
+    /// `Free`s if truncated), and every drive retains headroom for a block.
+    pub(super) fn takes_disk_block(&self) -> bool {
+        self.verify_disk_intact() && self.disk().files.takes_a_block()
+    }
+
     /// Evicts nothing if the tier takes no block: a freed chunk keeps its room in the file.
     pub(super) fn allocate_disk(&self) -> Option<DiskChunkWriter<'_>> {
-        let files = &self.disk.as_ref()?.files;
-        if !files.takes_a_block() {
+        if !self.takes_disk_block() {
             return None;
         }
+        let files = &self.disk.as_ref()?.files;
         for _ in 0..Self::EVICTION_ROUNDS {
             if let Some(writer) = files.chunks().allocate() {
                 return Some(writer);
@@ -140,6 +166,15 @@ impl Tiers {
         let mut moves = Vec::new();
         let mut writes = Vec::new();
         let mut kept = Vec::new();
+        if !self.verify_disk_intact() {
+            for write in batch {
+                match write {
+                    PendingWrite::Victim { chunk, block } => kept.push((chunk, block)),
+                    PendingWrite::Landed(landed) => self.leave_uncached(landed),
+                }
+            }
+            return kept;
+        }
         for write in batch {
             let moving = match write {
                 PendingWrite::Victim { chunk, block } => match self.memory.read(chunk, block) {
@@ -167,14 +202,30 @@ impl Tiers {
             });
             moves.push((moving, writer));
         }
+        let leave_all = |moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>)>,
+                         kept: &mut Vec<(ChunkId, BlockKey)>| {
+            for (moving, _) in moves {
+                self.leave_unmoved(moving, kept);
+            }
+        };
         let frees_logged = files.log().is_none_or(|log| log.changes().flush().is_ok());
         if !frees_logged {
             files.chunks().close();
         }
-        if !frees_logged || writes.is_empty() || files.write_batch(writes).await.is_err() {
-            for (moving, _) in moves {
-                self.leave_unmoved(moving, &mut kept);
-            }
+        if !self.verify_disk_intact() || !frees_logged || writes.is_empty() {
+            leave_all(moves, &mut kept);
+            return kept;
+        }
+        let write_ok = files.write_batch(writes).await.is_ok();
+        if !self.verify_disk_intact() || !write_ok {
+            leave_all(moves, &mut kept);
+            return kept;
+        }
+        let swept = files.lock_quarantine_gate();
+        if *swept || files.is_truncated() {
+            drop(swept);
+            self.quarantine_truncated_disk(None);
+            leave_all(moves, &mut kept);
             return kept;
         }
         let mut changes = files.log().map(|log| log.changes());
@@ -222,14 +273,114 @@ impl Tiers {
     }
 
     pub(super) fn evict_from_disk(&self, chunk: ChunkId) -> bool {
-        let files = &self.disk().files;
-        let Some(victim) = files.chunks().pin_for_eviction(chunk) else {
+        let Some(victim) = self.disk().files.chunks().pin_for_eviction(chunk) else {
             return false;
         };
+        self.evict_disk_reader(victim)
+    }
+
+    /// Returns `true` if the disk tier exists and every cache file keeps its expected size.
+    /// Otherwise runs the one-time truncation quarantine (or waits for it to finish) and returns
+    /// `false`.
+    pub(super) fn verify_disk_intact(&self) -> bool {
+        let Some(disk) = &self.disk else {
+            return false;
+        };
+        if disk.files.files_intact() {
+            return true;
+        }
+        self.quarantine_truncated_disk(None);
+        false
+    }
+
+    /// Checks that the disk tier's files remain intact for `reader`, quarantining `reader` and
+    /// every remaining disk chunk if not.
+    pub(super) fn ensure_disk_reader_intact<'c>(
+        &self,
+        reader: DiskChunkReader<'c>,
+    ) -> Result<DiskChunkReader<'c>> {
+        if self.disk().files.files_intact() {
+            Ok(reader)
+        } else {
+            self.quarantine_truncated_disk(Some(reader));
+            Err(CacheFiles::truncated_error())
+        }
+    }
+
+    /// Evicts the disk chunk whose read failed. On a short read (`UnexpectedEof`), closes the
+    /// disk tier and atomically sweeps every published disk chunk under one log guard so no
+    /// later write can extend a shortened cache file across still-indexed chunks.
+    pub(super) fn quarantine_disk_read_error(&self, victim: DiskChunkReader<'_>, err: &Error) {
+        if matches!(err, Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof) {
+            self.quarantine_truncated_disk(Some(victim));
+        } else {
+            self.evict_disk_reader(victim);
+        }
+    }
+
+    /// Marks the disk tier truncated, closes it, and runs the one-time sweep that unpublishes
+    /// `victim` and every remaining published disk chunk, removes their index entries, and
+    /// flushes `Free` records to the persistence log.
+    pub(super) fn quarantine_truncated_disk(&self, victim: Option<DiskChunkReader<'_>>) {
+        let files = &self.disk().files;
+        files.mark_truncated();
+        let mut swept = files.lock_quarantine_gate();
+        if *swept {
+            if let Some(victim) = victim {
+                let closed = self.evict_disk_reader_with(victim, |_| {});
+                debug_assert!(!closed, "sweep already unpublished every disk chunk");
+            }
+            return;
+        }
         let mut changes = files.log().map(|log| log.changes());
+        let first_chunk = victim.as_ref().map(DiskChunkReader::chunk);
+        if let Some(victim) = victim {
+            self.evict_disk_reader_with(victim, |chunk| {
+                if let Some(log) = &mut changes {
+                    log.free(chunk);
+                }
+            });
+        }
+        for index in 0..files.chunks().chunk_count() {
+            let chunk = ChunkId::new(index);
+            if Some(chunk) == first_chunk {
+                continue;
+            }
+            if let Some(victim) = files.chunks().pin_for_eviction(chunk) {
+                self.evict_disk_reader_with(victim, |chunk| {
+                    if let Some(log) = &mut changes {
+                        log.free(chunk);
+                    }
+                });
+            }
+        }
+        if let Some(log) = &mut changes {
+            let _ = log.flush();
+        }
+        *swept = true;
+    }
+
+    /// Evicts the disk chunk pinned by `victim`, logging `Free` if this call closed it,
+    /// and releases the reader pin.
+    fn evict_disk_reader(&self, victim: DiskChunkReader<'_>) -> bool {
+        let files = &self.disk().files;
+        let mut changes = files.log().map(|log| log.changes());
+        self.evict_disk_reader_with(victim, |chunk| {
+            if let Some(log) = &mut changes {
+                log.free(chunk);
+            }
+        })
+    }
+
+    fn evict_disk_reader_with(
+        &self,
+        victim: DiskChunkReader<'_>,
+        on_close: impl FnOnce(ChunkId),
+    ) -> bool {
+        let chunk = victim.chunk();
         let closed = victim.unpublish();
-        if closed && let Some(log) = &mut changes {
-            log.free(chunk);
+        if closed {
+            on_close(chunk);
         }
         self.forget_if_closed(closed, victim.block(), Location::Disk(chunk))
     }

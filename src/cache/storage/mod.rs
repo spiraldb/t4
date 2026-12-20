@@ -9,7 +9,7 @@ mod persistence;
 #[cfg(all(feature = "__fuzz", feature = "object-store"))]
 pub use cache_store::VersionBytes;
 #[cfg(all(unix, feature = "__fuzz"))]
-pub use cache_store::{FuzzedLogBase, FuzzedVersion};
+pub use cache_store::{FuzzedLogBase, FuzzedLogEntry, FuzzedLogRecords, FuzzedVersion};
 
 pub(in crate::cache) use disk::{CacheFiles, DiskFile};
 

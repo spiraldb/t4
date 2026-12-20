@@ -38,7 +38,7 @@ pub use t4_caching::{ScenarioRead, SharedOperation, SharedScenario, SharedSettin
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use {
     cache_stores::FuzzedFrame,
-    storage::{FuzzedLogBase, FuzzedVersion},
+    storage::{FuzzedLogBase, FuzzedLogEntry, FuzzedLogRecords, FuzzedVersion},
 };
 
 use std::fmt;
