@@ -8,6 +8,8 @@
 
 - Before implementing a new feature, identify similar existing features, and check if it's worth to refactor existing code so it's reusable.
 
+- Break changes into logical units based on what makes sense to describe in a single clear sentence, not only by line count (LOC).
+
 - Whenever a change takes more than one round of review, after the review cycle converges, step back and explicitly assess the cumulative diff for over-engineering (defensive accretion or complexity disproportionate to the problem) and simplify before shipping.
 
 ## Engineering
