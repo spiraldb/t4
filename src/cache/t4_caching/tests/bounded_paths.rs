@@ -372,3 +372,215 @@ fn bounded_evicted_replacement_retires_spilling_older_memory_victim_across_resta
         );
     });
 }
+
+#[test]
+fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_max_tracked_paths(2)
+            .with_direct_io(false)
+            .build()
+            .unwrap();
+
+        let if_match_range =
+            |store: &T4Caching, path: &Path, etag: &str, range: std::ops::Range<u64>| {
+                block_on(async {
+                    store
+                        .get_opts(
+                            path,
+                            GetOptions {
+                                if_match: Some(etag.to_owned()),
+                                range: Some(GetRange::Bounded(range)),
+                                ..GetOptions::default()
+                            },
+                        )
+                        .await?
+                        .bytes()
+                        .await
+                })
+            };
+
+        let (path_a, path_b, path_c, path_d) = (
+            Path::from("if-match/a"),
+            Path::from("if-match/b"),
+            Path::from("if-match/c"),
+            Path::from("if-match/d"),
+        );
+        let (a1, a2, a3) = (
+            file_bytes(4096, 11),
+            file_bytes(4096, 12),
+            file_bytes(4096, 13),
+        );
+        let (b1, c1, d1) = (
+            file_bytes(4096, 14),
+            file_bytes(4096, 15),
+            file_bytes(4096, 16),
+        );
+
+        put(inner.as_ref(), &path_a, &a1);
+        let meta_a1 = block_on(inner.head(&path_a)).unwrap();
+        let tag_a1 = meta_a1.e_tag.clone().unwrap();
+        assert_eq!(get_range(&store, &path_a, 0..4096), a1);
+
+        // (a) Local overwrite of `path_a`: stale `open_listed(meta_a1)` + `get_opts(If-Match)`
+        // fails `Precondition` without promoting, while fresh `open_listed(meta_a2)` promotes on
+        // the 1st conditional GET, fills `CacheStore` on the 2nd, and serves the 3rd, 4th, and
+        // subsequent `head()` from cache with 0 HEADs.
+        block_on(store.put(&path_a, a2.clone().into())).unwrap();
+        let meta_a2 = block_on(inner.head(&path_a)).unwrap();
+        let tag_a2 = meta_a2.e_tag.clone().unwrap();
+        assert_ne!(tag_a1, tag_a2);
+        inner.take_asked();
+
+        let _ = store.open_listed(meta_a1);
+        assert!(matches!(
+            if_match_range(&store, &path_a, &tag_a1, 0..64),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        assert_eq!(inner.take_asked(), [bounded(0..64)]);
+
+        let _ = store.open_listed(meta_a2.clone());
+        for range in [0..64, 64..128, 128..192, 192..256] {
+            assert_eq!(
+                if_match_range(&store, &path_a, &tag_a2, range.clone()).unwrap(),
+                a2.slice(range.start as usize..range.end as usize)
+            );
+        }
+        assert_eq!(inner.take_asked(), [bounded(0..64), bounded(0..4096)]);
+        assert_eq!(block_on(store.head(&path_a)).unwrap(), meta_a2);
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+
+        // A stale `If-Match` against a path with fresh `Verified` metadata fails `Precondition`
+        // without evicting the valid `Verified` entry.
+        assert!(matches!(
+            if_match_range(&store, &path_a, &tag_a1, 0..64),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        assert_eq!(inner.take_asked(), [bounded(0..64)]);
+        assert_eq!(block_on(store.head(&path_a)).unwrap(), meta_a2);
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+
+        // (b) Unwritten `open_listed` path after `WriteState::overflowed` (capacity 2 -> 3rd
+        // distinct written path latches overflow): promotes and hits cache with 0 HEADs.
+        put(inner.as_ref(), &path_d, &d1);
+        let meta_d1 = block_on(inner.head(&path_d)).unwrap();
+        let tag_d1 = meta_d1.e_tag.clone().unwrap();
+        block_on(store.put(&path_b, b1.into())).unwrap();
+        block_on(store.put(&path_c, c1.into())).unwrap();
+        inner.take_asked();
+
+        let _ = store.open_listed(meta_d1.clone());
+        for range in [0..64, 64..128, 128..192, 192..256] {
+            assert_eq!(
+                if_match_range(&store, &path_d, &tag_d1, range.clone()).unwrap(),
+                d1.slice(range.start as usize..range.end as usize)
+            );
+        }
+        assert_eq!(inner.take_asked(), [bounded(0..64), bounded(0..4096)]);
+        assert_eq!(block_on(store.head(&path_d)).unwrap(), meta_d1);
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+
+        // (c) Concurrent `put` arriving while `get_opts(If-Match)` is in flight (after the store
+        // already read pre-write `meta_a2`): epoch advances past `since`, rejecting promotion so
+        // subsequent `head()` and `get()` see `a3`, never pre-write `a2`.
+        block_on(store.head(&path_b)).unwrap();
+        block_on(store.head(&path_c)).unwrap();
+        let _ = store.open_listed(meta_a2);
+        let (captured_tx, captured_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        inner.next_body(move |bytes| {
+            let _ = captured_tx.send(());
+            let _ = release_rx.recv();
+            stream::once(async move { Ok(bytes) }).boxed()
+        });
+        let reader_store = store.clone();
+        let reader_path = path_a.clone();
+        let reader_tag = tag_a2.clone();
+        let reader = thread::spawn(move || {
+            block_on(async {
+                reader_store
+                    .get_opts(
+                        &reader_path,
+                        GetOptions {
+                            if_match: Some(reader_tag),
+                            range: Some(GetRange::Bounded(0..64)),
+                            ..GetOptions::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+            })
+        });
+        captured_rx.recv().unwrap();
+        block_on(store.put(&path_a, a3.clone().into())).unwrap();
+        drop(release_tx);
+        assert_eq!(reader.join().unwrap(), a2.slice(0..64));
+
+        let meta_a3 = block_on(inner.head(&path_a)).unwrap();
+        assert_ne!(meta_a3.e_tag.as_deref(), Some(tag_a2.as_str()));
+        inner.take_asked();
+        assert_eq!(block_on(store.head(&path_a)).unwrap(), meta_a3);
+        assert_eq!(inner.take_asked(), [Asked::Head]);
+        assert_eq!(get_range(&store, &path_a, 0..64), a3.slice(0..64));
+
+        // (d) Scoped-path normalization on `forward_if_match_get` promotion with a rewriting
+        // GET-only router: promotes under the requested scoped path (not raw `"table"`), serves
+        // `head()` without hitting the unsupported `HEAD`, and avoids cross-digest collisions.
+        let router = Arc::new(RewritingGetOnlyRouter::default());
+        let raw = Path::from("table");
+        block_on(router.first.put(&raw, Bytes::from_static(b"AAA").into())).unwrap();
+        block_on(router.second.put(&raw, Bytes::from_static(b"BBB").into())).unwrap();
+        let tag = block_on(router.first.head(&raw)).unwrap().e_tag.unwrap();
+        let routed = T4Caching::builder(Arc::clone(&router) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(4 * MIB)
+            .with_max_tracked_paths(4)
+            .build()
+            .unwrap();
+
+        for (scoped, expected, promote_gets, warm_gets) in [
+            ("digest1/table", b"AAA".as_slice(), 1usize, 2usize),
+            ("digest2/table", b"BBB".as_slice(), 3, 4),
+        ] {
+            let path = Path::from(scoped);
+            assert_eq!(
+                if_match_range(&routed, &path, &tag, 0..3).unwrap().as_ref(),
+                expected
+            );
+            assert_eq!(router.gets.load(Ordering::Relaxed), promote_gets);
+            let head = block_on(routed.head(&path)).unwrap();
+            assert_eq!(head.location, path);
+
+            let second = block_on(routed.get_opts(
+                &path,
+                GetOptions {
+                    if_match: Some(tag.clone()),
+                    range: Some(GetRange::Bounded(0..3)),
+                    ..GetOptions::default()
+                },
+            ))
+            .unwrap();
+            assert_eq!(second.meta.location, path);
+            assert_eq!(block_on(second.bytes()).unwrap().as_ref(), expected);
+            assert_eq!(router.gets.load(Ordering::Relaxed), warm_gets);
+
+            assert_eq!(
+                if_match_range(&routed, &path, &tag, 0..3).unwrap().as_ref(),
+                expected
+            );
+            assert_eq!(router.gets.load(Ordering::Relaxed), warm_gets);
+        }
+        assert_eq!(
+            if_match_range(&routed, &Path::from("digest1/table"), &tag, 0..3)
+                .unwrap()
+                .as_ref(),
+            b"AAA"
+        );
+        assert_eq!(router.gets.load(Ordering::Relaxed), 4);
+    });
+}
