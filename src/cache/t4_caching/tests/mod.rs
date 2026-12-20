@@ -3558,6 +3558,67 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
 }
 
 #[cfg(not(feature = "shuttle"))]
+#[test]
+fn replaced_log_snapshot_detected_during_compaction_forces_cold_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("cache");
+    let log_dir = dir.path().join("logs");
+    std::fs::create_dir(&log_dir).unwrap();
+    let log_path = log_dir.join("cache.log");
+    let inner = Arc::new(CountingStore::default());
+
+    let path_a = Path::from("reuse-a");
+    let path_c = Path::from("reuse-c");
+    let data_a = Bytes::from(vec![0x61u8; MIB as usize]);
+    let data_c = Bytes::from(vec![0x63u8; MIB as usize]);
+    put(inner.as_ref(), &path_a, &data_a);
+    put(inner.as_ref(), &path_c, &data_c);
+
+    let open = || {
+        T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(MIB)
+            .with_disk_file(&cache_path, MIB)
+            .with_log_file(&log_path)
+            .with_max_log_bytes(256)
+            .with_placement_policy(|sizes| {
+                crate::policy::FixedPlacementPolicy::new(sizes, Admit::Disk)
+            })
+            .build()
+            .unwrap()
+    };
+
+    let store = open();
+    assert_eq!(get_range(&store, &path_a, 0..MIB), data_a);
+    store.cache_store().owned().unwrap().wait_for_disk_writes();
+    store.cache_store().owned().unwrap().flush_persistence_log();
+
+    let snapshot = dir.path().join("saved.log");
+    std::fs::copy(&log_path, &snapshot).unwrap();
+
+    // Overwrite chunk 0 with C, then replace the log pathname with the pre-reuse snapshot.
+    assert_eq!(get_range(&store, &path_c, 0..MIB), data_c);
+    store.cache_store().owned().unwrap().wait_for_disk_writes();
+    std::fs::rename(&snapshot, &log_path).unwrap();
+
+    for step in 0..8usize {
+        let p = Path::from(format!("trigger-compact-{step:02}-padding-path"));
+        put(inner.as_ref(), &p, &data_c);
+        assert_eq!(get_range(&store, &p, 0..MIB), data_c);
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+    }
+    drop(store);
+
+    inner.take_asked();
+    let reopened = open();
+    assert_eq!(get_range(&reopened, &path_a, 0..MIB), data_a);
+    assert_eq!(
+        inner.take_asked(),
+        [Asked::Head, bounded(0..MIB)],
+        "detected log replacement must clear owner stamps so restart fetches A cold"
+    );
+}
+
+#[cfg(not(feature = "shuttle"))]
 mod processes;
 #[cfg(feature = "shuttle")]
 mod restarts;

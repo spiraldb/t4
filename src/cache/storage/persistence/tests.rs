@@ -487,15 +487,22 @@ fn online_compaction_resolves_relative_path_and_preserves_replaced_unrelated_fil
         b"unrelated-important-file",
         "compaction cleanup must never delete an unrelated file at the log pathname"
     );
+    assert!(
+        PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
+            .unwrap()
+            .is_none(),
+        "detected log replacement must clear cache-file owner stamps for cold restart"
+    );
 
     // 3. Replacement during compaction (after initial identity check & replay, before rename):
-    // pre-rename target identity recheck aborts publication, cleans up `<log>.tmp`, and leaves
-    // the replacement file intact.
+    // pre-rename target identity recheck aborts publication, cleans up `<log>.tmp`, clears
+    // cache-file owner stamps, and leaves the replacement file intact.
+    let mid_files = opened(dir.path(), &["mid_cache0", "mid_cache1"]);
     let mid_log_path = dir.path().join("mid-log");
     let mut mid_tmp = mid_log_path.as_os_str().to_owned();
     mid_tmp.push(".tmp");
     let mid_tmp_path = std::path::PathBuf::from(mid_tmp);
-    let mut mid_log = PersistenceLog::at(&FileSystem::default(), &mid_log_path, &files, 4)
+    let mut mid_log = PersistenceLog::at(&FileSystem::default(), &mid_log_path, &mid_files, 4)
         .unwrap()
         .unwrap();
     mid_log.set_max_log_bytes(NonZeroU64::new(1).unwrap());
@@ -529,11 +536,18 @@ fn online_compaction_resolves_relative_path_and_preserves_replaced_unrelated_fil
         b"replaced-during-replay",
         "replacement during replay must not be overwritten by rename"
     );
+    assert!(
+        PersistenceLog::at(&FileSystem::default(), &mid_log_path, &mid_files, 4)
+            .unwrap()
+            .is_none(),
+        "mid-replay replacement must clear cache-file owner stamps for cold restart"
+    );
 
     // 4. Replacement immediately after `rename`: retaining `<log>.tmp`'s open append descriptor
     // across `rename` prevents subsequent appends from ever writing into the replacement file.
+    let post_files = opened(dir.path(), &["post_cache0", "post_cache1"]);
     let post_log_path = dir.path().join("post-log");
-    let mut post_log = PersistenceLog::at(&FileSystem::default(), &post_log_path, &files, 4)
+    let mut post_log = PersistenceLog::at(&FileSystem::default(), &post_log_path, &post_files, 4)
         .unwrap()
         .unwrap();
     post_log.set_max_log_bytes(NonZeroU64::new(1).unwrap());

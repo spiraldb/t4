@@ -102,6 +102,7 @@ impl PersistenceLog {
 
     fn write_base_file(&self, base: &LogBase) -> io::Result<(OpenFile, u64)> {
         self.write_base_file_inner(base, None, || {})
+            .map_err(BaseWriteError::into_io)
     }
 
     fn write_base_file_inner<F: FnOnce()>(
@@ -109,7 +110,7 @@ impl PersistenceLog {
         base: &LogBase,
         expected_target: Option<FileIdentity>,
         after_rename: F,
-    ) -> io::Result<(OpenFile, u64)> {
+    ) -> Result<(OpenFile, u64), BaseWriteError> {
         let mut temporary = self.path.as_os_str().to_owned();
         temporary.push(".tmp");
         let temporary = PathBuf::from(temporary);
@@ -117,26 +118,27 @@ impl PersistenceLog {
         let file = self
             .file_system
             .write_and_open_read_append(&temporary, &encoded)
+            .map_err(BaseWriteError::Io)
             .and_then(|file| {
                 if let Some(expected) = expected_target {
                     match self.file_system.file_identity(&self.path) {
                         Ok(id) if id == expected => {}
                         Ok(_) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
+                            return Err(BaseWriteError::DamagedDestination(
                                 "the persistence log pathname changed before publication",
                             ));
                         }
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
+                            return Err(BaseWriteError::DamagedDestination(
                                 "the persistence log pathname was removed before publication",
                             ));
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => return Err(BaseWriteError::Io(error)),
                     }
                 }
-                self.file_system.rename(&temporary, &self.path)?;
+                self.file_system
+                    .rename(&temporary, &self.path)
+                    .map_err(BaseWriteError::Io)?;
                 after_rename();
                 Ok(file)
             });
@@ -290,7 +292,10 @@ impl PersistenceLog {
         let (file, base_bytes) =
             match self.write_base_file_inner(&compacted, Some(open_identity), after_rename) {
                 Ok(written) => written,
-                Err(error) => {
+                Err(BaseWriteError::DamagedDestination(message)) => {
+                    return Err(self.fail_damaged_log(append, message));
+                }
+                Err(BaseWriteError::Io(error)) => {
                     append.mark_failed();
                     return Err(error);
                 }
@@ -347,6 +352,22 @@ impl PersistenceLog {
 }
 
 pub(in crate::cache) struct LogChanges<'a>(MutexGuard<'a, Option<LogAppend>>);
+
+enum BaseWriteError {
+    DamagedDestination(&'static str),
+    Io(io::Error),
+}
+
+impl BaseWriteError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::DamagedDestination(message) => {
+                io::Error::new(io::ErrorKind::InvalidData, message)
+            }
+            Self::Io(error) => error,
+        }
+    }
+}
 
 impl LogChanges<'_> {
     /// Before any chunk the pending frees name is written again.
