@@ -1,7 +1,7 @@
 use std::fmt;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::PoisonError;
+use std::sync::{PoisonError, Weak};
 
 use async_trait::async_trait;
 use bbtree::BBTreeMap;
@@ -15,16 +15,20 @@ use object_store::{
     PutOptions, PutPayload, PutResult, RenameOptions, UploadPart,
 };
 
+use super::write_staging::{MultipartStaging, WriteStagingBudget};
 use super::{Cache, CacheBuilder, FileHandle};
 use crate::cache::InsertOrAbort;
+use crate::cache::cache_stores::CacheStore;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
+use crate::cache::storage::PathTable;
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Debug)]
 struct ObjectBackend {
     inner: Arc<dyn ObjectStore>,
     known: Arc<KnownFiles>,
+    staging: WriteStagingBudget,
 }
 
 /// A cache of an [`ObjectStore`]'s reads, in memory and optionally on disk, and an [`ObjectStore`]
@@ -49,6 +53,38 @@ pub struct T4Caching {
 /// ```
 pub type T4CachingBuilder = CacheBuilder<T4Caching>;
 
+impl CacheBuilder<T4Caching> {
+    /// Default aggregate staging budget enabled by [`Self::with_write_through`]: 64 MiB.
+    pub const DEFAULT_WRITE_THROUGH_LIMIT: u64 = 64 << 20;
+
+    /// Enables best-effort write-through caching with the 64 MiB default staging budget
+    /// ([`Self::DEFAULT_WRITE_THROUGH_LIMIT`]).
+    ///
+    /// Committed `put`, `put_opts`, `put_multipart`, and `put_multipart_opts` payloads with an
+    /// `e_tag` are admitted while staged bytes fit. Live staged writes across all clones also
+    /// share a 16,384-piece limit. Exhausted staging, missing `e_tag`, uncacheable paths, or
+    /// local cache errors never fail a committed remote write.
+    ///
+    /// [`PutResult`] carries no `last_modified`, so writes invalidate cached metadata instead of
+    /// fabricating [`ObjectMeta`]. The first read after an admitted write issues one `HEAD` and
+    /// zero body `GET`s while blocks remain resident. Concurrent writes to the same path can
+    /// displace the mapping and require a `GET`. Subsequent reads issue zero `HEAD`s and zero
+    /// `GET`s while metadata and blocks remain cached.
+    pub fn with_write_through(self) -> Self {
+        self.with_write_through_limit(Self::DEFAULT_WRITE_THROUGH_LIMIT)
+    }
+
+    /// Sets the shared in-flight write-staging cap in bytes across this [`T4Caching`] instance
+    /// and its clones. Passing `0` disables write-through (the default).
+    ///
+    /// Admission, piece limits, metadata invalidation, and best-effort semantics match
+    /// [`Self::with_write_through`].
+    pub fn with_write_through_limit(mut self, max_staged_bytes: u64) -> Self {
+        self.write_through_limit = Some(max_staged_bytes);
+        self
+    }
+}
+
 impl fmt::Debug for T4Caching {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("T4Caching")
@@ -65,16 +101,18 @@ impl fmt::Display for T4Caching {
 
 impl T4Caching {
     pub fn builder(inner: Arc<dyn ObjectStore>) -> T4CachingBuilder {
-        CacheBuilder::new("T4CachingBuilder", |cache_store, network| Self {
+        CacheBuilder::new("T4CachingBuilder", |resources| Self {
             inner: Cache::new(
                 ObjectBackend {
                     inner,
                     known: Arc::new(KnownFiles::new()),
+                    staging: WriteStagingBudget::new(resources.write_through_limit),
                 },
-                cache_store,
-                network,
+                resources.cache_store,
+                resources.network,
             ),
         })
+        .with_write_through_limit(0)
     }
 
     /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
@@ -177,6 +215,27 @@ impl T4Caching {
         self.inner.network.gets_waiting()
     }
 
+    #[cfg(all(unix, test))]
+    pub(super) fn staged_bytes(&self) -> u64 {
+        self.inner.backend.staging.used_bytes()
+    }
+
+    #[cfg(all(unix, test))]
+    pub(super) fn staged_pieces(&self) -> usize {
+        self.inner.backend.staging.used_pieces()
+    }
+
+    #[cfg(all(unix, test))]
+    pub(super) fn with_cache_store(&self, cache_store: Arc<dyn CacheStore>) -> Self {
+        Self {
+            inner: Cache::new(
+                self.inner.backend.clone(),
+                cache_store,
+                self.inner.network.clone(),
+            ),
+        }
+    }
+
     pub(super) fn bytes_of(range: &GetRange, file_size: u64) -> object_store::Result<Range<u64>> {
         range
             .as_range(file_size)
@@ -228,12 +287,36 @@ impl ObjectStore for T4Caching {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let _forget = ForgetOnDrop::new(&self.inner.backend.known, [location]);
-        self.inner
+        let staged = self
+            .inner
+            .backend
+            .staging
+            .stage_payload(location.as_ref().as_bytes(), &payload);
+        let forget = ForgetOnDrop::new(&self.inner.backend.known, [location]);
+        let result = self
+            .inner
             .backend
             .inner
             .put_opts(location, payload, opts)
-            .await
+            .await;
+        // Invalidate KnownFiles before checking `result?` or awaiting `admit_written`:
+        // cancellation during `admit_written` must never leave stale metadata behind, and
+        // failed conditional writes still drop any cached metadata conservatively.
+        drop(forget);
+        let result = result?;
+        if let (Some(e_tag), Some(staged)) = (result.e_tag.as_deref(), staged) {
+            self.inner
+                .cache_store
+                .admit_written(
+                    location.as_ref().as_bytes(),
+                    e_tag,
+                    staged.total_bytes(),
+                    staged.pieces(),
+                )
+                .await;
+            drop(staged);
+        }
+        Ok(result)
     }
 
     async fn put_multipart_opts(
@@ -247,10 +330,20 @@ impl ObjectStore for T4Caching {
             .inner
             .put_multipart_opts(location, opts)
             .await?;
+        let staging = if PathTable::cacheable(location.as_ref().as_bytes(), Some(""), 0).is_ok() {
+            self.inner.backend.staging.start_multipart()
+        } else {
+            None
+        };
+        let cache_store = staging
+            .is_some()
+            .then(|| Arc::downgrade(&self.inner.cache_store));
         Ok(Box::new(ForgettingUpload {
             upload,
             known: Arc::clone(&self.inner.backend.known),
+            cache_store,
             location: location.clone(),
+            staging,
         }))
     }
 
@@ -400,25 +493,85 @@ impl Drop for ForgetOnDrop {
     }
 }
 
-#[derive(Debug)]
 struct ForgettingUpload {
     upload: Box<dyn MultipartUpload>,
     known: Arc<KnownFiles>,
+    cache_store: Option<Weak<dyn CacheStore>>,
     location: Path,
+    staging: Option<Arc<MultipartStaging>>,
+}
+
+impl fmt::Debug for ForgettingUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForgettingUpload")
+            .field("upload", &self.upload)
+            .field("location", &self.location)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ForgettingUpload {
+    fn drop(&mut self) {
+        if let Some(staging) = &self.staging {
+            staging.poison();
+        }
+    }
 }
 
 #[async_trait]
 impl MultipartUpload for ForgettingUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
-        self.upload.put_part(data)
+        let tracker = self
+            .staging
+            .as_ref()
+            .and_then(|staging| staging.stage_part(&data));
+        let part = self.upload.put_part(data);
+        match tracker {
+            Some(tracker) => Box::pin(async move {
+                let result = part.await;
+                if result.is_ok() {
+                    tracker.mark_succeeded();
+                }
+                result
+            }),
+            None => part,
+        }
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
-        let _forget = ForgetOnDrop::new(&self.known, [&self.location]);
-        self.upload.complete().await
+        let staged = self
+            .staging
+            .take()
+            .and_then(|staging| staging.take_for_complete());
+        let cache_store = self.cache_store.take();
+        let forget = ForgetOnDrop::new(&self.known, [&self.location]);
+        let result = self.upload.complete().await;
+        // Invalidate KnownFiles before checking `result?` or awaiting `admit_written`.
+        drop(forget);
+        let result = result?;
+        if let (Some(e_tag), Some(staged), Some(cache_store)) = (
+            result.e_tag.as_deref(),
+            staged,
+            cache_store.and_then(|store| store.upgrade()),
+        ) {
+            cache_store
+                .admit_written(
+                    self.location.as_ref().as_bytes(),
+                    e_tag,
+                    staged.total_bytes(),
+                    staged.pieces(),
+                )
+                .await;
+            drop(staged);
+        }
+        Ok(result)
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
+        self.cache_store = None;
+        if let Some(staging) = self.staging.take() {
+            staging.poison();
+        }
         self.upload.abort().await
     }
 }
