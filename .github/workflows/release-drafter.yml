@@ -1,0 +1,132 @@
+name: Release Drafter
+
+# Keeps a draft GitHub Release up to date as pull requests merge into `main`.
+# Publishing the draft release in the GitHub UI triggers `.github/workflows/publish-crates.yml`.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Commit on main to target (full or abbreviated SHA; empty for main HEAD)"
+        required: false
+        type: string
+        default: ""
+      version:
+        description: "Explicit SemVer version without leading 'v' (e.g. 0.4.0 or 0.4.0-rc.1); leave empty to auto-resolve"
+        required: false
+        type: string
+        default: ""
+      prerelease-identifier:
+        description: "Auto-resolved pre-release identifier (e.g. rc, beta, alpha); do not combine with version"
+        required: false
+        type: string
+        default: ""
+      dry-run:
+        description: "Resolve version and notes without creating or updating a draft release"
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - .github/release-drafter.yml
+      - .github/workflows/release-drafter.yml
+
+permissions: {}
+
+jobs:
+  check-config:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-drafter-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Dry-run Release Drafter config
+        uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
+        with:
+          commitish: main
+          dry-run: true
+
+  draft-release:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-drafter
+      queue: max
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Validate inputs and resolve target
+        id: target
+        env:
+          CURRENT_REF: ${{ github.ref }}
+          COMMIT: ${{ inputs.commit }}
+          VERSION: ${{ inputs.version }}
+          PRERELEASE_IDENTIFIER: ${{ inputs.prerelease-identifier }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$CURRENT_REF" != "refs/heads/main" ]; then
+            echo "release-drafter.yml must run from refs/heads/main (got: $CURRENT_REF)" >&2
+            exit 1
+          fi
+
+          if [ -n "$VERSION" ] && [ -n "$PRERELEASE_IDENTIFIER" ]; then
+            echo "Do not set both version ('$VERSION') and prerelease-identifier ('$PRERELEASE_IDENTIFIER'); pass an explicit prerelease version alone or prerelease-identifier alone" >&2
+            exit 1
+          fi
+
+          prerelease="false"
+          if [ -n "$VERSION" ]; then
+            semver_re='^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-(0|[1-9][0-9]{0,8}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]{0,8}|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+            if (( ${#VERSION} > 64 )) || [[ ! "$VERSION" =~ $semver_re ]]; then
+              echo "Version must be strict SemVer without a leading 'v' (<= 64 chars, <= 9-digit numbers; e.g. 0.4.0 or 0.4.0-rc.1), got '$VERSION'" >&2
+              exit 1
+            fi
+            if [[ "$VERSION" == *-* ]]; then
+              prerelease="true"
+            fi
+          elif [ -n "$PRERELEASE_IDENTIFIER" ]; then
+            ident_re='^[A-Za-z][0-9A-Za-z-]{0,31}$'
+            if [[ ! "$PRERELEASE_IDENTIFIER" =~ $ident_re ]]; then
+              echo "prerelease-identifier must start with a letter, be <= 32 chars, and contain only ASCII letters, digits, or '-', got '$PRERELEASE_IDENTIFIER'" >&2
+              exit 1
+            fi
+            prerelease="true"
+          fi
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$COMMIT" ]; then
+            echo "commitish=main" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "Commit must be a 7-40 character hexadecimal SHA, got '$COMMIT'" >&2
+            exit 1
+          fi
+          sha="$(gh api "repos/$GH_REPO/commits/$COMMIT" --jq .sha)"
+          status="$(gh api "repos/$GH_REPO/compare/$sha...main" --jq .status)"
+          if [ "$status" != "ahead" ] && [ "$status" != "identical" ]; then
+            echo "Commit $sha is not on main (compare status: $status)" >&2
+            exit 1
+          fi
+          echo "commitish=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Draft release
+        uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
+        with:
+          commitish: ${{ steps.target.outputs.commitish }}
+          version: ${{ inputs.version }}
+          prerelease: ${{ steps.target.outputs.prerelease }}
+          prerelease-identifier: ${{ inputs.prerelease-identifier }}
+          dry-run: ${{ inputs.dry-run == true }}

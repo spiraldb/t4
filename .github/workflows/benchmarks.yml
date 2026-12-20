@@ -2,10 +2,11 @@ name: Benchmarks
 
 # Main-branch runs are debounced by `.github/workflows/benchmarks-trigger.yml` (at most once
 # per 15-minute window when code or benchmark paths change). PRs opt in via the `benchmark`
-# label, and ad-hoc / paired historical runs use `workflow_dispatch`.
+# label — once labeled, subsequent pushes (`synchronize`) and reopens automatically re-run
+# paired bare-metal verification. Ad-hoc / paired historical runs use `workflow_dispatch`.
 on:
   pull_request:
-    types: [labeled]
+    types: [labeled, synchronize, reopened]
   workflow_dispatch:
     inputs:
       suite:
@@ -46,8 +47,19 @@ permissions:
   contents: read
 
 concurrency:
+  # Only eligible `benchmark`-labeled internal PR events share `benchmarks-pr-<N>` so a new push
+  # supersedes an older benchmark run, while unrelated label events get a unique `run_id` group
+  # and cannot cancel an active benchmark.
   group: >-
-    benchmarks-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+    benchmarks-${{
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.event.action == 'labeled' && github.event.label.name == 'benchmark') ||
+       ((github.event.action == 'synchronize' || github.event.action == 'reopened') &&
+        contains(github.event.pull_request.labels.*.name, 'benchmark'))) &&
+      format('pr-{0}', github.event.pull_request.number) ||
+      github.run_id
+    }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -60,11 +72,14 @@ jobs:
     name: >-
       Spot Metal Benchmarks (${{ inputs.machine_family || 'c8gd.metal-24xl' }})
     # Never run untrusted fork PR code on self-hosted RunsOn AWS instances; only run PRs when
-    # explicitly opted in via the `benchmark` label.
+    # opted in via the `benchmark` label (on initial labeling, or on subsequent pushes/reopens
+    # while the label is present).
     if: >-
       github.event_name != 'pull_request' ||
-      (github.event.label.name == 'benchmark' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       ((github.event.action == 'labeled' && github.event.label.name == 'benchmark') ||
+        ((github.event.action == 'synchronize' || github.event.action == 'reopened') &&
+         contains(github.event.pull_request.labels.*.name, 'benchmark'))))
     runs-on: >-
       runs-on=${{ github.run_id }}-${{ github.run_attempt }}-t4-bench/family=${{ inputs.machine_family || 'c8gd.metal-24xl' }}/image=${{ (startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'r8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'i8g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'c7g') || startsWith(inputs.machine_family || 'c8gd.metal-24xl', 'm7g')) && 'ubuntu24-full-arm64' || 'ubuntu24-full-x64' }}/extras=s3-cache+real-fsync/volume=120gb:gp3${{ inputs.region != '' && format('/region={0}', inputs.region) || '' }}
     timeout-minutes: 35
