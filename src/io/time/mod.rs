@@ -58,8 +58,8 @@ impl Clock {
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
             ClockInner::System(_) => std::thread::sleep(duration),
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-            ClockInner::Manual(manual) => {
-                Self::advance_manual(manual, duration);
+            ClockInner::Manual(_) => {
+                self.advance(duration);
                 crate::io::sync::thread::yield_now();
             }
             #[cfg(feature = "simulation")]
@@ -69,15 +69,19 @@ impl Clock {
         }
     }
 
-    #[cfg(all(
-        unix,
-        feature = "shuttle",
-        feature = "object-store",
-        any(test, t4_simulated)
-    ))]
+    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
     pub(crate) fn advance(&self, duration: Duration) {
         match &self.0 {
-            ClockInner::Manual(manual) => Self::advance_manual(manual, duration),
+            ClockInner::Manual(manual) => {
+                let timers = {
+                    let mut time = manual.lock().unwrap();
+                    time.now += duration;
+                    std::mem::take(&mut time.timers)
+                };
+                for timer in timers {
+                    timer.unpark();
+                }
+            }
             #[cfg(feature = "simulation")]
             ClockInner::Sim(sim) => {
                 let _ = sim.advance_time(duration);
@@ -111,18 +115,6 @@ impl Clock {
             }
             #[cfg(feature = "simulation")]
             ClockInner::Sim(_) => {}
-        }
-    }
-
-    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
-    fn advance_manual(manual: &crate::io::sync::Mutex<ManualTime>, duration: Duration) {
-        let timers = {
-            let mut time = manual.lock().unwrap();
-            time.now += duration;
-            std::mem::take(&mut time.timers)
-        };
-        for timer in timers {
-            timer.unpark();
         }
     }
 }

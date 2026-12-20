@@ -801,3 +801,174 @@ impl SimCore {
             .unwrap_or_else(PoisonError::into_inner)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+
+    use super::Simulation;
+
+    #[test]
+    fn virtual_clock_and_timers_advance_deterministically() {
+        let sim = Simulation::new(1);
+        assert_eq!(sim.now(), Duration::ZERO);
+        assert_eq!(sim.next_timer_deadline(), None);
+
+        let mut sleep = sim.sleep(Duration::from_millis(50));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(sim.next_timer_deadline(), Some(Duration::from_millis(50)));
+
+        assert_eq!(sim.advance_time(Duration::from_millis(49)), 0);
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+
+        assert_eq!(sim.advance_time(Duration::from_millis(1)), 1);
+        assert!(sleep.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(sim.now(), Duration::from_millis(50));
+        assert_eq!(sim.next_timer_deadline(), None);
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    mod cache_seams {
+        use std::ops::Range;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use futures_util::stream;
+
+        use crate::sim::Simulation;
+        use crate::{Error, RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
+
+        const BLOCK: u64 = 1 << 20;
+
+        struct MemoryRemote {
+            data: Bytes,
+            gets: AtomicUsize,
+        }
+
+        impl MemoryRemote {
+            fn new(len: usize) -> Arc<Self> {
+                let bytes: Vec<u8> = (0..len)
+                    .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
+                    .collect();
+                Arc::new(Self {
+                    data: Bytes::from(bytes),
+                    gets: AtomicUsize::new(0),
+                })
+            }
+
+            fn gets(&self) -> usize {
+                self.gets.load(Ordering::Acquire)
+            }
+        }
+
+        #[async_trait]
+        impl RemoteStorage for MemoryRemote {
+            async fn get(
+                &self,
+                _path: &str,
+                _version: Option<&str>,
+                range: Range<u64>,
+            ) -> RemoteResult<RemoteByteStream> {
+                self.gets.fetch_add(1, Ordering::AcqRel);
+                let slice = self.data.slice(range.start as usize..range.end as usize);
+                Ok(Box::pin(stream::iter([Ok(slice)])))
+            }
+        }
+
+        #[test]
+        fn rejects_multiprocess_sharing_in_simulation_mode() {
+            let sim = Simulation::new(1);
+            let store = MemoryRemote::new(0);
+            let err = RemoteCache::builder(store)
+                .with_memory_capacity(2 * BLOCK)
+                .with_disk_file("cache.dat", 4 * BLOCK)
+                .with_multiprocess_sharing()
+                .with_simulation(&sim)
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument(msg) if msg.contains("multiprocess sharing")),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        #[test]
+        fn auto_mode_spills_promotes_and_shuts_down_cooperatively() {
+            let sim = Simulation::new(42);
+            let store = MemoryRemote::new((3 * BLOCK) as usize);
+            let cache = RemoteCache::builder(store.clone())
+                .with_memory_capacity(BLOCK)
+                .with_disk_file("nvme0.cache", 4 * BLOCK)
+                .with_log_file("t4.log")
+                .with_simulation(&sim)
+                .build()
+                .unwrap();
+
+            pollster::block_on(async {
+                let file = cache.open("alpha", Some("v1".into()), store.data.len() as u64);
+                for block in 0..3u64 {
+                    let range = block * BLOCK + 19..block * BLOCK + 4115;
+                    let got = file.read(range.clone(), None).await.unwrap();
+                    assert_eq!(
+                        got,
+                        store.data.slice(range.start as usize..range.end as usize)
+                    );
+                }
+                let gets_before = store.gets();
+                let promoted = file.read(13..5000, None).await.unwrap();
+                assert_eq!(promoted, store.data.slice(13..5000));
+                assert_eq!(
+                    store.gets(),
+                    gets_before,
+                    "block 0 must serve from simulated disk"
+                );
+                cache.shutdown().await.unwrap();
+            });
+            assert!(sim.io_stats().chunk_writes() > 0);
+            assert!(sim.io_stats().chunk_reads() > 0);
+        }
+
+        #[test]
+        fn manual_mode_defers_disk_io_until_stepped() {
+            let sim = Simulation::manual(7);
+            let store = MemoryRemote::new((2 * BLOCK) as usize);
+            let cache = RemoteCache::builder(store.clone())
+                .with_memory_capacity(BLOCK)
+                .with_disk_file("nvme0.cache", 4 * BLOCK)
+                .with_simulation(&sim)
+                .build()
+                .unwrap();
+
+            let file = cache.open("beta", Some("v1".into()), store.data.len() as u64);
+            // Block 0 fills memory; block 1 spills block 0 to simulated disk.
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut first = std::pin::pin!(file.read(0..4096, None));
+            assert!(matches!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+
+            let mut second = std::pin::pin!(file.read(BLOCK..BLOCK + 4096, None));
+            assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+            assert!(
+                sim.has_pending_work(),
+                "manual mode must queue disk spill work"
+            );
+            assert!(sim.run_until_idle() > 0);
+
+            // Re-reading block 0 now hits simulated disk and stays Pending until stepped.
+            let gets_before = store.gets();
+            let mut disk_read = std::pin::pin!(file.read(0..4096, None));
+            assert!(disk_read.as_mut().poll(&mut cx).is_pending());
+            assert!(sim.pending_io_count() > 0);
+            assert!(sim.run_until_idle() > 0);
+            let Poll::Ready(Ok(got)) = disk_read.as_mut().poll(&mut cx) else {
+                panic!("simulated disk read must resolve after run_until_idle");
+            };
+            assert_eq!(got, store.data.slice(0..4096));
+            assert_eq!(store.gets(), gets_before);
+        }
+    }
+}
