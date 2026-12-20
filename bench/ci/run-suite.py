@@ -284,8 +284,8 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
             )
     last = restart_rows[-1]
     build_ms = float(last["build_ms"])
-    drop_ms = float(last["drop_ms"]) if last["drop_ms"] else 0.0
-    return [
+    last_drop_ms = float(last["drop_ms"]) if last["drop_ms"] else 0.0
+    records: list[dict[str, Any]] = [
         {
             "id": f"nvme/disk_restart/{case_name}/build_ms",
             "suite": "nvme",
@@ -295,7 +295,7 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
             "unit": "ms",
             "higher_is_better": False,
             "details": {
-                "drop_ms": round(drop_ms, 3),
+                "drop_ms": round(last_drop_ms, 3),
                 "blocks": int(last["blocks"]),
                 "file_blocks": int(last["file_blocks"]),
                 "cache_files": int(last["cache_files"]),
@@ -304,14 +304,61 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
         }
     ]
 
+    first = restart_rows[0]
+    first_details = {
+        "blocks": int(first["blocks"]),
+        "file_blocks": int(first["file_blocks"]),
+        "cache_files": int(first["cache_files"]),
+        "log_bytes": int(first["log_bytes"]),
+    }
+    records.append(
+        {
+            "id": f"nvme/disk_restart/{case_name}/log_replay_ms",
+            "suite": "nvme",
+            "name": f"disk_restart::{case_name} (log replay)",
+            "metric": "log_replay_ms",
+            "value": round(float(first["build_ms"]), 3),
+            "unit": "ms",
+            "higher_is_better": False,
+            "details": dict(first_details),
+        }
+    )
+    first_drop_raw = (first.get("drop_ms") or "").strip()
+    if first_drop_raw:
+        records.append(
+            {
+                "id": f"nvme/disk_restart/{case_name}/drop_ms",
+                "suite": "nvme",
+                "name": f"disk_restart::{case_name} (drop)",
+                "metric": "drop_ms",
+                "value": round(float(first_drop_raw), 3),
+                "unit": "ms",
+                "higher_is_better": False,
+                "details": dict(first_details),
+            }
+        )
+    return records
+
 
 def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
     data = json.loads(json_path.read_text(encoding="utf-8"))
     records: list[dict[str, Any]] = []
     for item in data:
         case = item["case"]
+        cpu_seconds = item.get("cpu_seconds")
         is_latency_primary = case.startswith(("warm_", "cold_point_", "cold_tail_"))
         if is_latency_primary:
+            details: dict[str, Any] = {
+                "p99_ns": item["p99_ns"],
+                "max_ns": item["max_ns"],
+                "gb_per_s": item["gb_per_s"],
+                "ops_per_s": item["ops_per_s"],
+                "source_gets": item["source_gets"],
+                "fetched_bytes": item["fetched_bytes"],
+                "asked_bytes": item["asked_bytes"],
+            }
+            if cpu_seconds is not None:
+                details["cpu_seconds"] = round(float(cpu_seconds), 4)
             records.append(
                 {
                     "id": f"workloads/{case}/p50_ns",
@@ -321,18 +368,20 @@ def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
                     "value": round(float(item["p50_ns"]), 1),
                     "unit": "ns",
                     "higher_is_better": False,
-                    "details": {
-                        "p99_ns": item["p99_ns"],
-                        "max_ns": item["max_ns"],
-                        "gb_per_s": item["gb_per_s"],
-                        "ops_per_s": item["ops_per_s"],
-                        "source_gets": item["source_gets"],
-                        "fetched_bytes": item["fetched_bytes"],
-                        "asked_bytes": item["asked_bytes"],
-                    },
+                    "details": details,
                 }
             )
         else:
+            details = {
+                "elapsed_ms": item["elapsed_ms"],
+                "p50_ns": item["p50_ns"],
+                "p99_ns": item["p99_ns"],
+                "source_gets": item["source_gets"],
+                "fetched_bytes": item["fetched_bytes"],
+                "asked_bytes": item["asked_bytes"],
+            }
+            if cpu_seconds is not None:
+                details["cpu_seconds"] = round(float(cpu_seconds), 4)
             records.append(
                 {
                     "id": f"workloads/{case}/gb_per_s",
@@ -342,13 +391,24 @@ def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
                     "value": round(float(item["gb_per_s"]), 3),
                     "unit": "GB/s",
                     "higher_is_better": True,
+                    "details": details,
+                }
+            )
+
+        p99_ns = item.get("p99_ns")
+        if p99_ns is not None and float(p99_ns) > 0:
+            records.append(
+                {
+                    "id": f"workloads/{case}/p99_ns",
+                    "suite": "workloads",
+                    "name": f"tier_workload::{case} (p99)",
+                    "metric": "p99_ns",
+                    "value": round(float(p99_ns), 1),
+                    "unit": "ns",
+                    "higher_is_better": False,
                     "details": {
-                        "elapsed_ms": item["elapsed_ms"],
-                        "p50_ns": item["p50_ns"],
-                        "p99_ns": item["p99_ns"],
-                        "source_gets": item["source_gets"],
-                        "fetched_bytes": item["fetched_bytes"],
-                        "asked_bytes": item["asked_bytes"],
+                        "p50_ns": item.get("p50_ns"),
+                        "max_ns": item.get("max_ns"),
                     },
                 }
             )
@@ -407,10 +467,12 @@ def render_summary_markdown(
         for rec in group:
             notes = []
             details = rec.get("details", {})
-            if "p99_ns" in details:
+            if details.get("p99_ns") is not None and rec["metric"] != "p99_ns":
                 notes.append(f"p99 {format_value(float(details['p99_ns']), 'ns')}")
-            if "p99_us" in details and rec["metric"] != "p99_us":
+            if details.get("p99_us") is not None and rec["metric"] != "p99_us":
                 notes.append(f"p99 {format_value(float(details['p99_us']), 'us')}")
+            if details.get("cpu_seconds") is not None:
+                notes.append(f"cpu {float(details['cpu_seconds']):.2f}s")
             if "source_gets" in details:
                 notes.append(f"GETs {details['source_gets']}")
             if "drop_ms" in details:
@@ -500,6 +562,47 @@ def cmd_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def supports_multi_dir(cold_exe: Path) -> bool:
+    """Return True when cold_reads accepts repeated --dir flags (post-v0.3.2)."""
+    probe = subprocess.run(
+        [
+            str(cold_exe),
+            "--dir",
+            "/nonexistent-probe-0",
+            "--dir",
+            "/nonexistent-probe-1",
+            "--cache",
+            "__t4_probe_invalid__",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    out = probe.stdout.lower()
+    if "cannot be used multiple times" in out:
+        return False
+    if probe.returncode != 0 and (
+        "__t4_probe_invalid__" in out or "--cache" in out or "--out" in out
+    ):
+        return True
+
+    help_proc = subprocess.run(
+        [str(cold_exe), "--help"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    help_out = help_proc.stdout.lower()
+    return any(
+        marker in help_out
+        for marker in ("repeatable", "multiple directories", "--dir <dir>...")
+    )
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     started_all = time.monotonic()
     target_dir = Path(args.target_dir).resolve()
@@ -581,6 +684,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     if "nvme" in suites:
         cold_exe = find_executable(target_dir, "cold_reads")
+        cold_blocks = "8" if args.smoke else "16384"
+        cold_in_flight = "4" if args.smoke else "128"
+        cold_passes = "1" if args.smoke else "2"
         caches = ["t4"]
         if args.include_competitors:
             caches += ["foyer-tuned", "kismet"]
@@ -594,11 +700,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "--dir",
                 str(cold_dir),
                 "--blocks",
-                "8" if args.smoke else "4096",
+                cold_blocks,
                 "--in-flight",
-                "4" if args.smoke else "128",
+                cold_in_flight,
                 "--passes",
-                "1" if args.smoke else "2",
+                cold_passes,
                 "--out",
                 str(cold_csv),
                 "--label",
@@ -610,12 +716,53 @@ def cmd_run(args: argparse.Namespace) -> int:
                 run_cmd(
                     cmd,
                     bench_cpus=args.bench_cpus,
-                    timeout_s=180,
+                    timeout_s=300,
                     log_path=out_dir / f"cold_reads-{cache_kind}.log",
                 )
             finally:
                 shutil.rmtree(cold_dir, ignore_errors=True)
             records.extend(parse_cold_reads_csv(cold_csv, cache_kind))
+
+        if len(nvme_dirs) > 1:
+            if supports_multi_dir(cold_exe):
+                striped_dirs = [
+                    Path(tempfile.mkdtemp(prefix="t4-bench-cold-t4-striped-", dir=d))
+                    for d in nvme_dirs
+                ]
+                cold_csv = out_dir / "cold_reads-t4-striped.csv"
+                cmd = [str(cold_exe), "--cache", "t4"]
+                for d in striped_dirs:
+                    cmd += ["--dir", str(d)]
+                cmd += [
+                    "--blocks",
+                    cold_blocks,
+                    "--in-flight",
+                    cold_in_flight,
+                    "--passes",
+                    cold_passes,
+                    "--out",
+                    str(cold_csv),
+                    "--label",
+                    "t4-striped",
+                ]
+                if args.keep_page_cache:
+                    cmd.append("--keep-page-cache")
+                try:
+                    run_cmd(
+                        cmd,
+                        bench_cpus=args.bench_cpus,
+                        timeout_s=300,
+                        log_path=out_dir / "cold_reads-t4-striped.log",
+                    )
+                finally:
+                    for d in striped_dirs:
+                        shutil.rmtree(d, ignore_errors=True)
+                records.extend(parse_cold_reads_csv(cold_csv, "t4-striped"))
+            else:
+                print(
+                    "Skipping t4-striped cold_reads (binary does not support repeatable --dir)",
+                    flush=True,
+                )
 
         restart_exe = find_executable(target_dir, "disk_restart")
         restart_cases = (
@@ -678,6 +825,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
     head_data = json.loads(Path(args.head).read_text(encoding="utf-8"))
     base_map = {rec["id"]: rec for rec in base_data["results"]}
     threshold = float(args.regression_threshold)
+    min_abs_delta_ns = float(getattr(args, "min_abs_delta_ns", 15.0))
+    fail_on_regression = bool(getattr(args, "fail_on_regression", False))
 
     comparisons: list[dict[str, Any]] = []
     regressions = 0
@@ -707,13 +856,19 @@ def cmd_compare(args: argparse.Namespace) -> int:
         base_val = float(base_rec["value"])
         head_val = float(head_rec["value"])
         delta_pct = ((head_val - base_val) / base_val * 100.0) if base_val != 0 else 0.0
+        abs_delta = abs(head_val - base_val)
         higher = bool(head_rec["higher_is_better"])
-        if higher:
-            is_reg = delta_pct <= -threshold
-            is_imp = delta_pct >= threshold
+        above_noise_floor = head_rec["unit"] != "ns" or abs_delta >= min_abs_delta_ns
+        if above_noise_floor:
+            if higher:
+                is_reg = delta_pct <= -threshold
+                is_imp = delta_pct >= threshold
+            else:
+                is_reg = delta_pct >= threshold
+                is_imp = delta_pct <= -threshold
         else:
-            is_reg = delta_pct >= threshold
-            is_imp = delta_pct <= -threshold
+            is_reg = False
+            is_imp = False
 
         if is_reg:
             status = "regression"
@@ -794,6 +949,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "base_sha": base_sha,
         "head_sha": head_sha,
         "threshold_pct": threshold,
+        "min_abs_delta_ns": min_abs_delta_ns,
         "compared": compared,
         "regressions": regressions,
         "improvements": improvements,
@@ -802,6 +958,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
     }
     Path(args.out_json).write_text(json.dumps(summary_json, indent=2) + "\n", encoding="utf-8")
     print(markdown)
+    if fail_on_regression and regressions > 0:
+        return 1
     return 0
 
 
@@ -838,6 +996,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--out-md", required=True)
     cmp_p.add_argument("--out-json", required=True)
     cmp_p.add_argument("--regression-threshold", type=float, default=10.0)
+    cmp_p.add_argument("--min-abs-delta-ns", type=float, default=15.0)
+    cmp_p.add_argument("--fail-on-regression", action="store_true")
     cmp_p.add_argument("--base-sha", default=None)
     cmp_p.add_argument("--head-sha", default=None)
     cmp_p.add_argument("--run-url", default=None)
