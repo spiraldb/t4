@@ -319,10 +319,8 @@ impl FetchedOutput {
         }
         let from = PartialRead::offset(overlap.start - at);
         let len = PartialRead::offset(overlap.end - overlap.start);
-        self.pages.copy_in(
-            PartialRead::offset(overlap.start - self.start),
-            &bytes[from..from + len],
-        );
+        self.fill
+            .copy_in(&mut self.pages, overlap.start, &bytes[from..from + len]);
     }
 
     fn finish(self) {

@@ -777,7 +777,9 @@ fn the_owner_serves_a_read_into_its_clients_span() {
         let (mut client, region) = RawClient::admitted_with_region(&dir);
 
         let range = 100..MIB + 50;
-        let span = region.span(ReadOutput::padded_len(&range)).unwrap();
+        let span = region
+            .span(ReadOutput::padded_len(&range).unwrap())
+            .unwrap();
         client.send(&start_read_into(1, &meta, range.clone(), span.name()));
         assert!(matches!(client.answer(), OwnerFrame::Started { .. }));
         let plan = ReadPlan::new(vec![PlannedGet::once(0..2)]);
@@ -864,7 +866,7 @@ fn an_output_span_off_a_page_boundary_closes_the_connection() {
 
         let page = crate::PAGE_SIZE_U64;
         let span = region
-            .span(ReadOutput::padded_len(&(0..MIB)) + page)
+            .span(ReadOutput::padded_len(&(0..MIB)).unwrap() + page)
             .unwrap();
         let whole = span.name();
         let off_a_page = SpanName::new(whole.offset() + 512, whole.len() - 512);
@@ -886,7 +888,9 @@ fn a_fetch_staged_in_its_reads_output_closes_the_connection() {
         let owner = shared(&inner, &dir).build().unwrap();
         let (mut client, region) = RawClient::admitted_with_region(&dir);
 
-        let mut output = region.span(ReadOutput::padded_len(&(0..MIB))).unwrap();
+        let mut output = region
+            .span(ReadOutput::padded_len(&(0..MIB)).unwrap())
+            .unwrap();
         client.send(&start_read_into(1, &meta, 0..MIB, output.name()));
         assert!(matches!(client.answer(), OwnerFrame::Started { .. }));
         let plan = ReadPlan::new(vec![PlannedGet::once(0..1)]);
@@ -1279,7 +1283,9 @@ fn the_owner_answers_a_hot_read_started_and_finished_at_once() {
         assert_eq!(client.answer(), OwnerFrame::Served { call: 1, bytes });
 
         let (mut client, region) = RawClient::admitted_with_region(&dir);
-        let span = region.span(ReadOutput::padded_len(&(5..MIB))).unwrap();
+        let span = region
+            .span(ReadOutput::padded_len(&(5..MIB)).unwrap())
+            .unwrap();
         client.send(&start_read_into(2, &meta, 5..MIB, span.name()));
         client.send(&ClientFrame::Finish { call: 3, read: 2 });
         assert!(started_with_nothing_to_fetch(client.answer(), 200));
@@ -1389,7 +1395,9 @@ fn a_failed_or_abandoned_fetch_fails_the_read() {
         assert!(client.quiet());
 
         let (mut client, region) = RawClient::admitted_with_region(&dir);
-        let span = region.span(ReadOutput::padded_len(&(0..MIB))).unwrap();
+        let span = region
+            .span(ReadOutput::padded_len(&(0..MIB)).unwrap())
+            .unwrap();
         client.start_remote_read(3, 30, &meta, 0..MIB, Some(span.name()));
         client.send(&ClientFrame::Abandon { read: 3, fetch: 0 });
         assert_eq!(client.answer(), OwnerFrame::Failed { call: 30 });
