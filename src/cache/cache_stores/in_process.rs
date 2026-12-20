@@ -307,26 +307,24 @@ pub(in crate::cache::cache_stores) struct FetchingRound<'s>(InProcessRound<'s>);
 
 impl<'s> FetchingRound<'s> {
     /// Done once the round's fetches and its reads from the tiers are.
-    pub(in crate::cache::cache_stores) async fn ended(
-        self,
-    ) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
-        let timer = self.0.sleep.map_or(WaitTimer::Clock, WaitTimer::Sleep);
+    async fn ended(self) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
+        let timer = self.0.sleep.map(WaitTimer::sleep);
         self.ended_with(timer).await
     }
 
     /// Done once the round's fetches and its reads from the tiers are, sharing the wait batch's
-    /// deadline with the calling session poll loop.
+    /// deadline with the calling session poll loop when configured.
     #[cfg(unix)]
     pub(in crate::cache::cache_stores) async fn ended_for_session(
         self,
-        deadline: &WaitDeadline,
+        deadline: Option<&WaitDeadline>,
     ) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
-        self.ended_with(WaitTimer::Session(deadline)).await
+        self.ended_with(deadline.map(WaitTimer::session)).await
     }
 
     async fn ended_with(
         self,
-        wait_timer: WaitTimer<'_>,
+        wait_timer: Option<WaitTimer<'_>>,
     ) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
         let InProcessRound {
             cache,

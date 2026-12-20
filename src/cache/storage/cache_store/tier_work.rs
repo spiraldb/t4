@@ -290,11 +290,11 @@ impl<'c> TierWork<'c> {
     pub(in crate::cache) async fn finish(
         mut self,
         read: &mut PartialRead,
-        wait_timer: WaitTimer<'_>,
+        wait_timer: Option<WaitTimer<'_>>,
     ) -> Result<BlocksToFetch> {
         let waits = std::mem::take(&mut self.waits);
         let page_reads = Self::page_reads_done(std::mem::take(&mut self.page_reads));
-        let (pages_read, waited) = match self.cache.in_flight_wait_timeout {
+        let (pages_read, waited) = match self.cache.in_flight_wait_timeout.zip(wait_timer) {
             None => {
                 let ends = join_all(waits.into_iter().map(|(block, fetch)| async move {
                     let end = fetch.ended().await;
@@ -302,16 +302,11 @@ impl<'c> TierWork<'c> {
                 }));
                 join(page_reads, ends).await
             }
-            Some(timeout) => {
-                let (blocks, fetches): (Vec<_>, Vec<_>) = waits.into_iter().unzip();
-                let ends = async {
-                    let ends = self
-                        .cache
-                        .in_flight
-                        .wait_all(&fetches, timeout, wait_timer, &self.cache.clock)
-                        .await;
-                    blocks.into_iter().zip(ends).collect()
-                };
+            Some((timeout, timer)) => {
+                let ends = self
+                    .cache
+                    .in_flight
+                    .wait_all(waits, timeout, timer, &self.cache.clock);
                 join(page_reads, ends).await
             }
         };

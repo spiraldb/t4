@@ -6,8 +6,6 @@ use std::time::Duration;
 
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
-#[cfg(all(test, feature = "shuttle"))]
-use super::in_flight::WaitTimer;
 use super::index::{BlockTable, FileVersion, PathTable, PlannedBlock, UncacheableObject};
 use super::memory::MemoryPool;
 use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
@@ -253,7 +251,7 @@ impl ObjectCache {
     ) -> Result<PartialRead> {
         let (mut read, mut work) = self.start_planned_read(file, range.clone(), intent, reads)?;
         loop {
-            let retry = work.finish(&mut read, WaitTimer::Clock).await?;
+            let retry = work.finish(&mut read, None).await?;
             if retry.is_empty() {
                 return Ok(read);
             }

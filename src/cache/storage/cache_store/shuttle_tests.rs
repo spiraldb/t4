@@ -10,8 +10,8 @@ use shuttle::future::block_on;
 use super::test_policy::{RacesInFlight, TestPolicy};
 use super::{CacheableFile, ObjectCache};
 use crate::cache::policy::{Admit, ClockPolicy, DiskHit, FetchRuns, PlacementPolicy};
+use crate::cache::storage::CacheFiles;
 use crate::cache::storage::index::Location;
-use crate::cache::storage::{CacheFiles, WaitTimer};
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::file_system::{FileSystem, WritePause};
 use crate::io::io_worker::IoWorker;
@@ -1199,7 +1199,7 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
                 "second reader waits on the in-flight fetch"
             );
             release_tx.send(()).unwrap();
-            let retry = block_on(work.finish(&mut read, WaitTimer::Clock)).unwrap();
+            let retry = block_on(work.finish(&mut read, None)).unwrap();
             assert!(
                 retry.is_empty(),
                 "waiter received passed bytes without retrying"
@@ -1251,7 +1251,7 @@ fn read_discarded_in_pieces(
             block_on(blocks.land(slice.slice(split2..))).unwrap();
             block_on(blocks.finish()).unwrap();
         }
-        let left = block_on(work.finish(&mut read, WaitTimer::Clock)).unwrap();
+        let left = block_on(work.finish(&mut read, None)).unwrap();
         if left.is_empty() {
             let bytes = read.into_bytes().unwrap();
             assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));

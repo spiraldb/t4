@@ -448,6 +448,85 @@ pub use remote::{RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
 ))]
 pub use shared_scenario::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
 
+#[cfg(all(
+    test,
+    any(not(feature = "shuttle"), all(unix, feature = "object-store"))
+))]
+mod test_support {
+    use std::future::poll_fn;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Poll, Wake, Waker};
+
+    use crate::io::sync::Mutex;
+
+    #[derive(Default)]
+    pub(super) struct ManualGate {
+        state: Mutex<ManualGateState>,
+    }
+
+    #[derive(Default)]
+    struct ManualGateState {
+        open: bool,
+        wakers: Vec<Waker>,
+    }
+
+    impl ManualGate {
+        pub(super) async fn wait(&self) {
+            poll_fn(|cx| {
+                let mut state = self.state.lock().unwrap();
+                if state.open {
+                    Poll::Ready(())
+                } else {
+                    state.wakers.push(cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+
+        pub(super) fn open(&self) {
+            let wakers = {
+                let mut state = self.state.lock().unwrap();
+                state.open = true;
+                std::mem::take(&mut state.wakers)
+            };
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct CountingWaker(AtomicUsize);
+
+    impl CountingWaker {
+        pub(super) fn new() -> (std::sync::Arc<Self>, Waker) {
+            let counter = std::sync::Arc::new(Self::default());
+            let waker = Waker::from(std::sync::Arc::clone(&counter));
+            (counter, waker)
+        }
+
+        pub(super) fn waker() -> Waker {
+            Self::new().1
+        }
+
+        #[cfg(not(feature = "shuttle"))]
+        pub(super) fn take(&self) -> usize {
+            self.0.swap(0, Ordering::AcqRel)
+        }
+    }
+
+    impl Wake for CountingWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
 #[cfg(all(unix, test, feature = "object-store"))]
 #[allow(dead_code, unused_imports)] // OS process tests use a subset of these fixtures.
 mod tests;

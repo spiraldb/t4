@@ -12,19 +12,7 @@ const MIB: u64 = 1 << 20;
 const ONE: NonZeroU8 = NonZeroU8::MIN;
 
 fn queue(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
-    Arc::new(GetQueue::new(
-        NonZeroU64::new(most).unwrap(),
-        merged_up_to,
-        false,
-    ))
-}
-
-fn queue_with_timeouts(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
-    Arc::new(GetQueue::new(
-        NonZeroU64::new(most).unwrap(),
-        merged_up_to,
-        true,
-    ))
+    Arc::new(GetQueue::new(NonZeroU64::new(most).unwrap(), merged_up_to))
 }
 
 fn file(number: u64) -> FileVersionKey {
@@ -306,7 +294,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         let panic_sleep: Sleep = Arc::new(|_| panic!("fast path must not invoke sleep"));
 
         // Fast path: room available skips sleep.
-        let capped = queue_with_timeouts(MIB, 0);
+        let capped = queue(MIB, 0);
         let first = sent(
             capped
                 .turn(file(1), 0..MIB, ONE, true, Some((timeout, &panic_sleep)))
@@ -401,10 +389,11 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         drop(first);
         assert_eq!((capped.in_flight(), capped.stalled_in_flight()), (0, 0));
 
-        // Merged GET: progress on an earlier part resets JoinedGet's timer; frozen sender times out.
+        // Merged GET: sender progress on an earlier part resets JoinedGet's timer, whereas an
+        // unrelated GET's progress never resets it, and a frozen sender times out.
         gates.lock().unwrap().clear();
-        let merged = queue_with_timeouts(3 * MIB, 3 * MIB);
-        let blocker = at_once(&merged, file(9), 0..3 * MIB);
+        let merged = queue(4 * MIB, 3 * MIB);
+        let blocker = at_once(&merged, file(9), 0..4 * MIB);
         let mut low = merged.turn(file(1), 0..MIB, ONE, true, None).boxed();
         let mut mid = merged.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
         let mut high = merged
@@ -416,6 +405,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         drop(blocker);
 
         let (place, mut parts) = sent(polled(&mut high).expect("sender admitted"));
+        let unrelated = at_once(&merged, file(2), 0..MIB);
         let _low_get = joined(polled(&mut low).expect("low joined"));
         let mid_get = joined(polled(&mut mid).expect("mid joined"));
         let mut mid_wait = mid_get.wait_bytes(Some((timeout, &sleep))).boxed();
@@ -423,6 +413,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         assert_eq!(gates.lock().unwrap().len(), 1);
 
         // Landing bytes for `low` (an earlier part) counts as forward progress for `mid`.
+        place.note_progress();
         let mut chunk = body(MIB / 2);
         parts.take_front(&mut chunk);
         gates
@@ -434,7 +425,9 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         assert!(polled(&mut mid_wait).is_none(), "progress reset wait timer");
         assert_eq!(gates.lock().unwrap().len(), 1);
 
-        // With no further progress, the refreshed timer fires and times out cleanly.
+        // Progress on an unrelated GET must not reset `mid`'s handoff timer.
+        unrelated.0.note_progress();
+        drop(unrelated);
         gates
             .lock()
             .unwrap()

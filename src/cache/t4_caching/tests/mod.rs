@@ -20,6 +20,7 @@ use pollster::block_on;
 #[cfg(feature = "shuttle")]
 use shuttle::future::{block_on, yield_now};
 
+use super::test_support::{CountingWaker, ManualGate};
 use super::*;
 use crate::cache::policy::{
     Admit, BlockKey, BlockRead, ChunkId, ClockPolicy, DiskHit, FetchRuns, FixedPlacementPolicy, Io,
@@ -2987,43 +2988,6 @@ fn bypass_rejects_read_policy_plan_overlapping_bypassed_block() {
     });
 }
 
-#[derive(Default)]
-struct ManualGate {
-    state: Mutex<ManualGateState>,
-}
-
-#[derive(Default)]
-struct ManualGateState {
-    open: bool,
-    wakers: Vec<std::task::Waker>,
-}
-
-impl ManualGate {
-    async fn wait(&self) {
-        poll_fn(|cx| {
-            let mut state = self.state.lock().unwrap();
-            if state.open {
-                Poll::Ready(())
-            } else {
-                state.wakers.push(cx.waker().clone());
-                Poll::Pending
-            }
-        })
-        .await
-    }
-
-    fn open(&self) {
-        let wakers = {
-            let mut state = self.state.lock().unwrap();
-            state.open = true;
-            std::mem::take(&mut state.wakers)
-        };
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-}
-
 #[test]
 fn in_flight_wait_timeout_builder_validation_on_t4_caching() {
     let dir = CacheDirectory::new();
@@ -3104,20 +3068,8 @@ fn stalled_owner_reader_recovers_after_in_flight_wait_timeout() {
             assert!(reader1.as_mut().poll(&mut cx).is_pending());
             assert_eq!(inner.gets_out_now(), 1);
 
-            struct CountingWaker(AtomicUsize);
-            impl std::task::Wake for CountingWaker {
-                fn wake(self: std::sync::Arc<Self>) {
-                    self.wake_by_ref();
-                }
-
-                fn wake_by_ref(self: &std::sync::Arc<Self>) {
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            let waker2 =
-                std::task::Waker::from(std::sync::Arc::new(CountingWaker(AtomicUsize::new(0))));
-            let waker3 =
-                std::task::Waker::from(std::sync::Arc::new(CountingWaker(AtomicUsize::new(0))));
+            let waker2 = CountingWaker::waker();
+            let waker3 = CountingWaker::waker();
             let mut reader2 = Box::pin(file.read(0..MIB, None));
             let mut reader3 = Box::pin(file.read(0..MIB, None));
             assert!(

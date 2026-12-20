@@ -12,14 +12,13 @@ use futures_util::future::BoxFuture;
 
 use super::Sleep;
 use crate::cache::cache_stores::FileVersionKey;
-use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug)]
 pub(super) struct GetQueue {
     most: u64,
     merged_up_to: u64,
-    track_stalls: bool,
     progress_epoch: AtomicU64,
     state: Mutex<QueueState>,
 }
@@ -39,11 +38,10 @@ pub(super) enum JoinedOutcome {
 }
 
 impl GetQueue {
-    pub(super) fn new(most: NonZeroU64, merged_up_to: u64, track_stalls: bool) -> Self {
+    pub(super) fn new(most: NonZeroU64, merged_up_to: u64) -> Self {
         Self {
             most: most.get(),
             merged_up_to,
-            track_stalls,
             progress_epoch: AtomicU64::new(1),
             state: Mutex::default(),
         }
@@ -61,17 +59,12 @@ impl GetQueue {
         allow_merge: bool,
         wait: Option<(Duration, &Sleep)>,
     ) -> GetTurn {
-        debug_assert!(
-            wait.is_none() || self.track_stalls,
-            "wait timeout requires stall tracking on GetQueue"
-        );
         let cost = (bytes.end - bytes.start) * u64::from(requests.get());
         let waiting = {
             let mut state = self.state();
-            if state.waiting.is_empty() && state.has_room(cost, self.most, self.track_stalls) {
-                let place = self.start_place(&mut state, cost);
+            if state.waiting.is_empty() && state.has_room(cost, self.most) {
                 return GetTurn::Send {
-                    place,
+                    place: self.start_place(&mut state, cost),
                     joined: JoinedParts::none(),
                 };
             }
@@ -89,40 +82,23 @@ impl GetQueue {
     }
 
     fn start_place(self: &Arc<Self>, state: &mut QueueState, cost: u64) -> GetPlace {
-        let tracked = if self.track_stalls {
-            Some(state.start_active(cost))
-        } else {
-            state.in_flight += cost;
-            None
-        };
         GetPlace {
             queue: Arc::clone(self),
-            cost,
-            tracked,
+            active: state.start_active(cost),
         }
     }
 
-    fn give_back(self: &Arc<Self>, cost: u64, place_id: Option<u64>) {
+    fn give_back(self: &Arc<Self>, done: &Arc<ActiveGet>) {
         let turns = {
             let mut state = self.state();
-            match place_id {
-                None => {
-                    state.in_flight -= cost;
-                    self.admit(&mut state)
-                }
-                Some(place_id) => {
-                    let active = state.active.remove(&place_id).is_some_and(|removed| {
-                        removed.stalled_at.is_none_or(|stalled_epoch| {
-                            removed.last_progress.load(Ordering::Acquire) > stalled_epoch
-                        })
-                    });
-                    let turns = self.admit(&mut state);
-                    if active || !turns.is_empty() {
-                        self.progress_epoch.fetch_add(1, Ordering::AcqRel);
-                    }
-                    turns
-                }
+            if let Some(at) = state.active.iter().position(|a| Arc::ptr_eq(a, done)) {
+                state.active.swap_remove(at);
             }
+            let turns = self.admit(&mut state);
+            if !done.is_stalled() || !turns.is_empty() {
+                self.progress_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            turns
         };
         for (slot, turn) in turns {
             slot.hand(turn);
@@ -139,7 +115,7 @@ impl GetQueue {
             };
             let group = self.group(state, number, next);
             let cost = group.iter().map(|member| state.waiting[member].cost).sum();
-            if !state.has_room(cost, self.most, self.track_stalls) {
+            if !state.has_room(cost, self.most) {
                 break;
             }
             state.order.pop_front();
@@ -152,18 +128,24 @@ impl GetQueue {
     fn recover_on_stall(self: &Arc<Self>, observed: u64) {
         let turns = {
             let mut state = self.state();
-            if self.progress_epoch() != observed {
+            let stalled_epoch = observed + 1;
+            // Advance the epoch once so sibling waiters expiring on `observed` arm a fresh
+            // timeout window rather than stampeding, and concurrent `note_progress` calls order
+            // strictly before `observed` or after `stalled_epoch`.
+            if self
+                .progress_epoch
+                .compare_exchange(observed, stalled_epoch, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
                 return;
             }
-            // Advance the epoch once so sibling waiters expiring on `observed` arm a fresh
-            // timeout window rather than stampeding.
-            let stalled_epoch = self.progress_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            for active in state.active.values_mut() {
-                if active.last_progress.load(Ordering::Acquire) > observed {
-                    active.stalled_at = None;
+            for active in &state.active {
+                let mark = if active.last_progress.load(Ordering::Acquire) > observed {
+                    0
                 } else {
-                    active.stalled_at = Some(stalled_epoch);
-                }
+                    stalled_epoch
+                };
+                active.stalled_at.store(mark, Ordering::Release);
             }
             self.admit(&mut state)
         };
@@ -218,15 +200,13 @@ impl GetQueue {
         let sender = members.pop().expect("one GET at least");
         let mut turns = Vec::with_capacity(members.len() + 1);
         let mut parts = VecDeque::with_capacity(members.len());
-        let progress =
-            (self.track_stalls && !members.is_empty()).then(|| Arc::new(MergedProgress::default()));
         for member in members {
-            let handoff = Arc::new(Handoff::new(progress.clone()));
+            let handoff = Arc::new(Handoff::new(Arc::clone(&place.active)));
             let bytes = member.merged_bytes().expect("merged").clone();
             parts.push_back(JoinedPart::new(bytes, Arc::clone(&handoff)));
             turns.push((member.turn, GetTurn::Joined(JoinedGet { handoff })));
         }
-        let joined = JoinedParts { parts, progress };
+        let joined = JoinedParts { parts };
         turns.push((sender.turn, GetTurn::Send { place, joined }));
         turns
     }
@@ -239,7 +219,7 @@ impl GetQueue {
             }
             // A GET too big for the room left held up those behind it.
             let turns = self.admit(&mut state);
-            if self.track_stalls && !turns.is_empty() {
+            if !turns.is_empty() {
                 self.progress_epoch.fetch_add(1, Ordering::AcqRel);
             }
             turns
@@ -251,24 +231,15 @@ impl GetQueue {
 
     #[cfg(test)]
     pub(super) fn in_flight(&self) -> u64 {
-        if self.track_stalls {
-            self.state().unfrozen_in_flight()
-        } else {
-            self.state().in_flight
-        }
+        self.state().unfrozen_in_flight()
     }
 
     #[cfg(test)]
     pub(super) fn stalled_in_flight(&self) -> u64 {
-        if !self.track_stalls {
-            return 0;
-        }
-        let mut state = self.state();
-        let _ = state.unfrozen_in_flight();
-        state
+        self.state()
             .active
-            .values()
-            .filter(|active| active.stalled_at.is_some())
+            .iter()
+            .filter(|active| active.is_stalled())
             .map(|active| active.cost)
             .sum()
     }
@@ -289,15 +260,20 @@ impl GetQueue {
 #[derive(Debug)]
 struct ActiveGet {
     cost: u64,
-    stalled_at: Option<u64>,
-    last_progress: Arc<AtomicU64>,
+    stalled_at: AtomicU64,
+    last_progress: AtomicU64,
+}
+
+impl ActiveGet {
+    fn is_stalled(&self) -> bool {
+        let stalled_at = self.stalled_at.load(Ordering::Acquire);
+        stalled_at != 0 && self.last_progress.load(Ordering::Acquire) <= stalled_at
+    }
 }
 
 #[derive(Debug, Default)]
 struct QueueState {
-    in_flight: u64,
-    next_place: u64,
-    active: HashMap<u64, ActiveGet>,
+    active: Vec<Arc<ActiveGet>>,
     next: u64,
     /// A GET that left stays here until it reaches the front.
     order: VecDeque<u64>,
@@ -307,43 +283,27 @@ struct QueueState {
 }
 
 impl QueueState {
-    fn start_active(&mut self, cost: u64) -> (u64, Arc<AtomicU64>) {
-        let id = self.next_place;
-        self.next_place += 1;
-        let last_progress = Arc::new(AtomicU64::new(0));
-        self.active.insert(
-            id,
-            ActiveGet {
-                cost,
-                stalled_at: None,
-                last_progress: Arc::clone(&last_progress),
-            },
-        );
-        (id, last_progress)
+    fn start_active(&mut self, cost: u64) -> Arc<ActiveGet> {
+        let active = Arc::new(ActiveGet {
+            cost,
+            stalled_at: AtomicU64::new(0),
+            last_progress: AtomicU64::new(0),
+        });
+        self.active.push(Arc::clone(&active));
+        active
     }
 
-    fn unfrozen_in_flight(&mut self) -> u64 {
-        let mut total = 0;
-        for active in self.active.values_mut() {
-            if let Some(stalled_epoch) = active.stalled_at
-                && active.last_progress.load(Ordering::Acquire) > stalled_epoch
-            {
-                active.stalled_at = None;
-            }
-            if active.stalled_at.is_none() {
-                total += active.cost;
-            }
-        }
-        total
+    fn unfrozen_in_flight(&self) -> u64 {
+        self.active
+            .iter()
+            .filter(|active| !active.is_stalled())
+            .map(|active| active.cost)
+            .sum()
     }
 
     /// A GET bigger than the cap goes alone, or it would never go.
-    fn has_room(&mut self, bytes: u64, most: u64, track_stalls: bool) -> bool {
-        let unfrozen = if track_stalls {
-            self.unfrozen_in_flight()
-        } else {
-            self.in_flight
-        };
+    fn has_room(&self, bytes: u64, most: u64) -> bool {
+        let unfrozen = self.unfrozen_in_flight();
         unfrozen == 0 || unfrozen + bytes <= most
     }
 
@@ -394,6 +354,53 @@ impl WaitingGet {
     }
 }
 
+struct ProgressTimer<'a> {
+    wait: Option<(Duration, &'a Sleep)>,
+    active: Option<(u64, BoxFuture<'static, ()>)>,
+}
+
+impl<'a> ProgressTimer<'a> {
+    fn new(wait: Option<(Duration, &'a Sleep)>) -> Self {
+        Self { wait, active: None }
+    }
+
+    /// Polls until a full timeout window elapses with no change in `progress()`.
+    fn poll_stalled(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut progress: impl FnMut() -> u64,
+    ) -> Poll<u64> {
+        let Some((timeout, sleep)) = self.wait else {
+            return Poll::Pending;
+        };
+        loop {
+            let (observed, timer) = self
+                .active
+                .get_or_insert_with(|| (progress(), sleep(timeout)));
+            let observed = *observed;
+            if timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.active = None;
+            if progress() == observed {
+                return Poll::Ready(observed);
+            }
+        }
+    }
+
+    /// Arms one fresh window without spinning synchronously on an instant timer.
+    fn rearm(&mut self, observed: u64, cx: &mut Context<'_>) {
+        if let Some((timeout, sleep)) = self.wait {
+            let mut next = sleep(timeout);
+            if next.as_mut().poll(cx).is_pending() {
+                self.active = Some((observed, next));
+            } else {
+                cx.waker().wake_by_ref();
+            }
+        }
+    }
+}
+
 struct WaitingTurn {
     queue: Arc<GetQueue>,
     number: u64,
@@ -402,39 +409,20 @@ struct WaitingTurn {
 
 impl WaitingTurn {
     async fn wait_for_turn(self, wait: Option<(Duration, &Sleep)>) -> GetTurn {
-        let mut timer: Option<(u64, BoxFuture<'static, ()>)> = None;
+        let mut timer = ProgressTimer::new(wait);
         let turn = poll_fn(|cx| {
             if let Poll::Ready(turn) = self.poll_taken(cx) {
                 return Poll::Ready(turn);
             }
-            if let Some((timeout, sleep)) = wait {
-                loop {
-                    let (observed, active) =
-                        timer.get_or_insert_with(|| (self.queue.progress_epoch(), sleep(timeout)));
-                    let observed = *observed;
-                    if active.as_mut().poll(cx).is_pending() {
-                        return Poll::Pending;
-                    }
-                    timer = None;
-                    if self.queue.progress_epoch() != observed {
-                        continue;
-                    }
-                    self.queue.recover_on_stall(observed);
-                    if let Poll::Ready(turn) = self.poll_taken(cx) {
-                        return Poll::Ready(turn);
-                    }
-                    // Still behind earlier waiters in `order`: arm one fresh window without
-                    // spinning synchronously on an instant timer.
-                    let next_observed = self.queue.progress_epoch();
-                    let mut next_timer = sleep(timeout);
-                    if next_timer.as_mut().poll(cx).is_pending() {
-                        timer = Some((next_observed, next_timer));
-                    } else {
-                        cx.waker().wake_by_ref();
-                    }
-                    return Poll::Pending;
-                }
+            let Poll::Ready(observed) = timer.poll_stalled(cx, || self.queue.progress_epoch())
+            else {
+                return Poll::Pending;
+            };
+            self.queue.recover_on_stall(observed);
+            if let Poll::Ready(turn) = self.poll_taken(cx) {
+                return Poll::Ready(turn);
             }
+            timer.rearm(self.queue.progress_epoch(), cx);
             Poll::Pending
         })
         .await;
@@ -502,43 +490,32 @@ impl TurnSlot {
 
 pub(super) struct GetPlace {
     queue: Arc<GetQueue>,
-    cost: u64,
-    tracked: Option<(u64, Arc<AtomicU64>)>,
+    active: Arc<ActiveGet>,
 }
 
 impl GetPlace {
     pub(super) fn note_progress(&self) {
-        if let Some((_, last_progress)) = &self.tracked {
-            last_progress.store(u64::MAX, Ordering::Release);
-            let epoch = self.queue.progress_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            last_progress.store(epoch, Ordering::Release);
-        }
+        let epoch = self.queue.progress_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.active
+            .last_progress
+            .fetch_max(epoch, Ordering::Release);
     }
 }
 
 impl Drop for GetPlace {
     fn drop(&mut self) {
-        let place_id = self.tracked.as_ref().map(|(id, _)| *id);
-        self.queue.give_back(self.cost, place_id);
+        self.queue.give_back(&self.active);
     }
-}
-
-#[derive(Debug, Default)]
-struct MergedProgress {
-    tracked: AtomicBool,
-    epoch: AtomicU64,
 }
 
 pub(super) struct JoinedParts {
     parts: VecDeque<JoinedPart>,
-    progress: Option<Arc<MergedProgress>>,
 }
 
 impl JoinedParts {
     fn none() -> Self {
         Self {
             parts: VecDeque::new(),
-            progress: None,
         }
     }
 
@@ -547,13 +524,6 @@ impl JoinedParts {
     }
 
     pub(super) fn take_front(&mut self, piece: &mut Bytes) {
-        if !piece.is_empty()
-            && !self.parts.is_empty()
-            && let Some(progress) = &self.progress
-            && progress.tracked.load(Ordering::Relaxed)
-        {
-            progress.epoch.fetch_add(1, Ordering::Release);
-        }
         while let Some(part) = self.parts.front_mut() {
             if !part.take_front(piece) {
                 return;
@@ -619,58 +589,31 @@ impl JoinedGet {
     }
 
     pub(super) async fn wait_bytes(self, wait: Option<(Duration, &Sleep)>) -> JoinedOutcome {
-        if wait.is_some() {
-            self.handoff.enable_progress_tracking();
-        }
-        let mut timer: Option<(u64, BoxFuture<'static, ()>)> = None;
+        let mut timer = ProgressTimer::new(wait);
         poll_fn(|cx| {
-            if let Poll::Ready(outcome) = self.poll_bytes(cx) {
-                return Poll::Ready(outcome);
+            if let Some(done) = self.handoff.poll_ready(Some(cx.waker())) {
+                return Poll::Ready(done);
             }
-            if let Some((timeout, sleep)) = wait {
-                loop {
-                    let (observed, active) =
-                        timer.get_or_insert_with(|| (self.handoff.progress(), sleep(timeout)));
-                    let observed = *observed;
-                    if active.as_mut().poll(cx).is_pending() {
-                        return Poll::Pending;
-                    }
-                    timer = None;
-                    if self.handoff.progress() != observed {
-                        continue;
-                    }
-                    return Poll::Ready(match &mut *self.handoff.state() {
-                        Handed::Bytes(pieces) => JoinedOutcome::Bytes(std::mem::take(pieces)),
-                        Handed::Never => JoinedOutcome::Abandoned,
-                        Handed::Not(waker) => {
-                            *waker = None;
-                            JoinedOutcome::TimedOut
-                        }
-                    });
-                }
+            if timer
+                .poll_stalled(cx, || self.handoff.progress())
+                .is_pending()
+            {
+                return Poll::Pending;
             }
-            Poll::Pending
+            Poll::Ready(
+                self.handoff
+                    .poll_ready(None)
+                    .unwrap_or(JoinedOutcome::TimedOut),
+            )
         })
         .await
-    }
-
-    fn poll_bytes(&self, cx: &mut Context<'_>) -> Poll<JoinedOutcome> {
-        let mut handoff = self.handoff.state();
-        match &mut *handoff {
-            Handed::Not(waker) => {
-                *waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
-            Handed::Bytes(pieces) => Poll::Ready(JoinedOutcome::Bytes(std::mem::take(pieces))),
-            Handed::Never => Poll::Ready(JoinedOutcome::Abandoned),
-        }
     }
 }
 
 #[derive(Debug)]
 struct Handoff {
     state: Mutex<Handed>,
-    progress: Option<Arc<MergedProgress>>,
+    sender: Arc<ActiveGet>,
 }
 
 #[derive(Debug)]
@@ -681,27 +624,26 @@ enum Handed {
 }
 
 impl Handoff {
-    fn new(progress: Option<Arc<MergedProgress>>) -> Self {
+    fn new(sender: Arc<ActiveGet>) -> Self {
         Self {
             state: Mutex::new(Handed::Not(None)),
-            progress,
-        }
-    }
-
-    fn enable_progress_tracking(&self) {
-        let progress = self
-            .progress
-            .as_ref()
-            .expect("wait timeout requires stall tracking on GetQueue");
-        if !progress.tracked.load(Ordering::Relaxed) {
-            progress.tracked.store(true, Ordering::Release);
+            sender,
         }
     }
 
     fn progress(&self) -> u64 {
-        self.progress
-            .as_ref()
-            .map_or(0, |progress| progress.epoch.load(Ordering::Acquire))
+        self.sender.last_progress.load(Ordering::Acquire)
+    }
+
+    fn poll_ready(&self, waker: Option<&Waker>) -> Option<JoinedOutcome> {
+        match &mut *self.state() {
+            Handed::Bytes(pieces) => Some(JoinedOutcome::Bytes(std::mem::take(pieces))),
+            Handed::Never => Some(JoinedOutcome::Abandoned),
+            Handed::Not(slot) => {
+                *slot = waker.cloned();
+                None
+            }
+        }
     }
 
     fn end(&self, pieces: Option<Vec<Bytes>>) {

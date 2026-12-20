@@ -60,24 +60,23 @@ impl InFlight {
         })
     }
 
-    pub(in crate::cache) fn wait_all<'a>(
+    pub(in crate::cache) fn wait_all<'a, T>(
         &'a self,
-        fetches: &'a [Arc<BlockFetch>],
+        waits: Vec<(T, Arc<BlockFetch>)>,
         timeout: Duration,
-        wait_timer: WaitTimer<'a>,
+        timer: WaitTimer<'a>,
         clock: &'a Clock,
-    ) -> WaitBatch<'a> {
-        let len = fetches.len();
+    ) -> WaitBatch<'a, T> {
+        let entries = waits
+            .into_iter()
+            .map(|(item, fetch)| (item, Err(fetch)))
+            .collect();
         WaitBatch {
             in_flight: self,
-            fetches,
-            results: vec![None; len],
-            pending: len,
+            entries,
             timeout,
-            wait_timer,
+            timer,
             clock,
-            deadline: None,
-            sleep_timer: None,
         }
     }
 
@@ -236,159 +235,164 @@ impl BlockFetch {
     }
 }
 
-/// Shared deadline slot updated by [`WaitBatch`] while block waits are pending on a session
-/// thread, so the session poll loop wakes at the exact same deadline and clears it once block
-/// waits finish (even if disk reads or promotions continue).
+/// Shared deadline and waker slot updated by [`WaitBatch`] while block waits are pending on a
+/// session thread, waking the session task at that deadline and clearing on completion or drop.
 #[cfg(unix)]
 #[derive(Debug, Default)]
-pub(in crate::cache) struct WaitDeadline {
-    deadline: Mutex<Option<Duration>>,
-}
+pub(in crate::cache) struct WaitDeadline(Mutex<Option<(Duration, Waker)>>);
 
 #[cfg(unix)]
 impl WaitDeadline {
-    pub(in crate::cache) fn get(&self) -> Option<Duration> {
-        *self
-            .deadline
+    pub(in crate::cache) fn remaining(&self, now: Duration) -> Option<Duration> {
+        self.lock().as_ref().map(|(at, _)| at.saturating_sub(now))
+    }
+
+    pub(in crate::cache) fn wake_if_due(&self, now: Duration) {
+        let waker = {
+            let mut slot = self.lock();
+            slot.take_if(|(at, _)| now >= *at).map(|(_, waker)| waker)
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn set(&self, armed: Option<(Duration, Waker)>) {
+        let previous = std::mem::replace(&mut *self.lock(), armed);
+        drop(previous);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<(Duration, Waker)>> {
+        self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
-    fn set(&self, deadline: Option<Duration>) {
-        *self
-            .deadline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = deadline;
-    }
 }
 
-/// How [`WaitBatch`] tracks its batch wait timeout.
-#[derive(Clone, Copy)]
-pub(in crate::cache) enum WaitTimer<'a> {
-    /// No external timer: uses the cache clock directly (tests or timeouts disabled).
-    Clock,
-    /// Caller-supplied async timer (`CacheBuilder::with_sleep`).
-    Sleep(&'a Sleep),
-    /// Cache clock plus a shared deadline slot for an external poll loop (`t4-session`).
+/// Active timer state for [`WaitBatch`], clearing any registered session deadline on completion
+/// or drop.
+pub(in crate::cache) struct WaitTimer<'a>(TimerState<'a>);
+
+enum TimerState<'a> {
+    Sleep(&'a Sleep, Option<BoxFuture<'static, ()>>),
     #[cfg(unix)]
-    Session(&'a WaitDeadline),
+    Session(&'a WaitDeadline, Option<Duration>),
 }
 
 impl<'a> WaitTimer<'a> {
-    fn sleep(self) -> Option<&'a Sleep> {
-        match self {
-            Self::Sleep(sleep) => Some(sleep),
-            Self::Clock => None,
+    pub(in crate::cache) fn sleep(make: &'a Sleep) -> Self {
+        Self(TimerState::Sleep(make, None))
+    }
+
+    #[cfg(unix)]
+    pub(in crate::cache) fn session(slot: &'a WaitDeadline) -> Self {
+        Self(TimerState::Session(slot, None))
+    }
+
+    fn sample_clock(&self, clock: &Clock) -> Option<Duration> {
+        #[cfg(unix)]
+        if matches!(self.0, TimerState::Session(_, None)) {
+            return Some(clock.now());
+        }
+        let _ = clock;
+        None
+    }
+
+    fn poll_expired(
+        &mut self,
+        timeout: Duration,
+        clock: &Clock,
+        sampled_now: Option<Duration>,
+        cx: &mut Context<'_>,
+    ) -> bool {
+        match &mut self.0 {
+            TimerState::Sleep(make, active) => active
+                .get_or_insert_with(|| make(timeout))
+                .as_mut()
+                .poll(cx)
+                .is_ready(),
             #[cfg(unix)]
-            Self::Session(_) => None,
+            TimerState::Session(slot, deadline) => {
+                let at = *deadline.get_or_insert_with(|| {
+                    sampled_now
+                        .expect("sampled before registering waiters on first poll")
+                        .saturating_add(timeout)
+                });
+                if clock.now() >= at {
+                    return true;
+                }
+                slot.set(Some((at, cx.waker().clone())));
+                false
+            }
         }
     }
 
-    fn set_deadline(self, deadline: Option<Duration>) {
-        #[cfg(unix)]
-        if let Self::Session(slot) = self {
-            slot.set(deadline);
+    fn clear(&mut self) {
+        match &mut self.0 {
+            TimerState::Sleep(_, active) => *active = None,
+            #[cfg(unix)]
+            TimerState::Session(slot, deadline) => {
+                if deadline.take().is_some() {
+                    slot.set(None);
+                }
+            }
         }
-        #[cfg(not(unix))]
-        let _ = deadline;
+    }
+}
+
+impl Drop for WaitTimer<'_> {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
 /// Awaits a batch of in-flight block fetches directly under one waker and one shared timeout,
 /// avoiding `join_all` / `FuturesOrdered` sub-waker stalls above 30 blocks.
-pub(in crate::cache) struct WaitBatch<'a> {
+pub(in crate::cache) struct WaitBatch<'a, T> {
     in_flight: &'a InFlight,
-    fetches: &'a [Arc<BlockFetch>],
-    results: Vec<Option<FetchEnd>>,
-    pending: usize,
+    entries: Vec<(T, Result<FetchEnd, Arc<BlockFetch>>)>,
     timeout: Duration,
-    wait_timer: WaitTimer<'a>,
+    timer: WaitTimer<'a>,
     clock: &'a Clock,
-    deadline: Option<Duration>,
-    sleep_timer: Option<BoxFuture<'static, ()>>,
 }
 
-impl WaitBatch<'_> {
-    fn clear_deadline(&mut self) {
-        if self.deadline.take().is_some() {
-            self.wait_timer.set_deadline(None);
-        }
-    }
-
-    fn take_results(&mut self) -> Vec<FetchEnd> {
-        self.results
-            .drain(..)
-            .map(|end| end.expect("every fetch resolved"))
-            .collect()
-    }
-}
-
-impl Future for WaitBatch<'_> {
-    type Output = Vec<FetchEnd>;
+impl<T: Unpin> Future for WaitBatch<'_, T> {
+    type Output = Vec<(T, FetchEnd)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if this.pending == 0 {
+        if this.entries.is_empty() {
             return Poll::Ready(Vec::new());
         }
         // Sample the clock before registering any waiter so a concurrent clock advance
         // cannot push the first deadline past the caller's configured wait timeout.
-        let poll_start = (this.wait_timer.sleep().is_none() && this.deadline.is_none())
-            .then(|| this.clock.now());
-
-        for (fetch, slot) in this.fetches.iter().zip(this.results.iter_mut()) {
-            if slot.is_some() {
-                continue;
-            }
-            if let Poll::Ready(end) = fetch.poll_ended(cx) {
-                *slot = Some(end);
-                this.pending -= 1;
-            }
-        }
-        if this.pending == 0 {
-            this.clear_deadline();
-            return Poll::Ready(this.take_results());
-        }
-
-        let timed_out = if let Some(sleep) = this.wait_timer.sleep() {
-            let timer = this.sleep_timer.get_or_insert_with(|| sleep(this.timeout));
-            timer.as_mut().poll(cx).is_ready()
-        } else {
-            let is_new = this.deadline.is_none();
-            let deadline = this.deadline.unwrap_or_else(|| {
-                poll_start
-                    .expect("sampled before registering waiters on first poll")
-                    .saturating_add(this.timeout)
-            });
-            if this.clock.now() >= deadline {
-                true
-            } else {
-                if is_new {
-                    this.deadline = Some(deadline);
-                    this.wait_timer.set_deadline(Some(deadline));
-                }
-                false
-            }
-        };
-
-        if timed_out {
-            for (fetch, slot) in this.fetches.iter().zip(this.results.iter_mut()) {
-                if slot.is_none() {
-                    *slot = Some(fetch.abandon_if_stalled(this.in_flight));
-                    this.pending -= 1;
+        let sampled_now = this.timer.sample_clock(this.clock);
+        let mut any_pending = false;
+        for (_, state) in &mut this.entries {
+            if let Err(fetch) = state {
+                match fetch.poll_ended(cx) {
+                    Poll::Ready(end) => *state = Ok(end),
+                    Poll::Pending => any_pending = true,
                 }
             }
-            this.clear_deadline();
-            return Poll::Ready(this.take_results());
         }
-
-        Poll::Pending
-    }
-}
-
-impl Drop for WaitBatch<'_> {
-    fn drop(&mut self) {
-        self.clear_deadline();
+        if any_pending
+            && !this
+                .timer
+                .poll_expired(this.timeout, this.clock, sampled_now, cx)
+        {
+            return Poll::Pending;
+        }
+        this.timer.clear();
+        let results = this
+            .entries
+            .drain(..)
+            .map(|(item, state)| {
+                let end = state.unwrap_or_else(|fetch| fetch.abandon_if_stalled(this.in_flight));
+                (item, end)
+            })
+            .collect();
+        Poll::Ready(results)
     }
 }
 
@@ -604,7 +608,19 @@ mod tests {
         });
     }
 
-    struct FlagWaker(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    struct FlagWaker(std::sync::atomic::AtomicBool);
+
+    impl FlagWaker {
+        fn new() -> (std::sync::Arc<Self>, Waker) {
+            let flag = std::sync::Arc::new(Self(std::sync::atomic::AtomicBool::new(false)));
+            let waker = Waker::from(std::sync::Arc::clone(&flag));
+            (flag, waker)
+        }
+
+        fn take(&self) -> bool {
+            self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+        }
+    }
 
     impl std::task::Wake for FlagWaker {
         fn wake(self: std::sync::Arc<Self>) {
@@ -626,14 +642,8 @@ mod tests {
             let racer = fetch.join(&in_flight, 1);
             assert_eq!(fetch.requests(), 3);
 
-            let woken_a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let woken_b = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let waker_a = Waker::from(std::sync::Arc::new(FlagWaker(std::sync::Arc::clone(
-                &woken_a,
-            ))));
-            let waker_b = Waker::from(std::sync::Arc::new(FlagWaker(std::sync::Arc::clone(
-                &woken_b,
-            ))));
+            let (woken_a, waker_a) = FlagWaker::new();
+            let (woken_b, waker_b) = FlagWaker::new();
             let mut waiter_a = Box::pin(fetch.ended());
             let mut waiter_b = Box::pin(fetch.ended());
             assert!(
@@ -650,8 +660,8 @@ mod tests {
             );
 
             assert_eq!(fetch.abandon_if_stalled(&in_flight), FetchEnd::Abandoned);
-            assert!(woken_a.load(std::sync::atomic::Ordering::Acquire));
-            assert!(woken_b.load(std::sync::atomic::Ordering::Acquire));
+            assert!(woken_a.take());
+            assert!(woken_b.take());
             assert_eq!(waiter_a.now_or_never(), Some(FetchEnd::Abandoned));
             assert_eq!(waiter_b.now_or_never(), Some(FetchEnd::Abandoned));
             assert!(in_flight.get(key(0)).is_none());
@@ -735,7 +745,7 @@ mod tests {
             let panic_sleep: Sleep = Arc::new(|_| panic!("fast path must not invoke sleep"));
             assert_eq!(
                 in_flight
-                    .wait_all(&[], timeout, WaitTimer::Sleep(&panic_sleep), &clock)
+                    .wait_all::<()>(Vec::new(), timeout, WaitTimer::sleep(&panic_sleep), &clock)
                     .now_or_never(),
                 Some(Vec::new())
             );
@@ -750,13 +760,16 @@ mod tests {
             assert_eq!(
                 in_flight
                     .wait_all(
-                        &[fetch0, fetch1],
+                        vec![(0, fetch0), (1, fetch1)],
                         timeout,
-                        WaitTimer::Sleep(&panic_sleep),
-                        &clock
+                        WaitTimer::sleep(&panic_sleep),
+                        &clock,
                     )
                     .now_or_never(),
-                Some(vec![FetchEnd::Cached(memory(1)), FetchEnd::Passed(landed)])
+                Some(vec![
+                    (0, FetchEnd::Cached(memory(1))),
+                    (1, FetchEnd::Passed(landed)),
+                ])
             );
             claim1.ended(None);
 
@@ -765,8 +778,8 @@ mod tests {
             let claims: Vec<_> = (0..36u32)
                 .map(|index| in_flight.claim(key(index + 10), Admit::Memory).unwrap())
                 .collect();
-            let fetches: Vec<_> = (0..36u32)
-                .map(|index| in_flight.get(key(index + 10)).unwrap())
+            let waits: Vec<_> = (0..36u32)
+                .map(|index| (index, in_flight.get(key(index + 10)).unwrap()))
                 .collect();
             let fired = Arc::new(crate::io::sync::atomic::AtomicBool::new(false));
             let sleep_calls = Arc::new(crate::io::sync::atomic::AtomicUsize::new(0));
@@ -786,7 +799,7 @@ mod tests {
                     }
                 }))
             });
-            let mut wait = in_flight.wait_all(&fetches, timeout, WaitTimer::Sleep(&sleep), &clock);
+            let mut wait = in_flight.wait_all(waits, timeout, WaitTimer::sleep(&sleep), &clock);
             assert_eq!((&mut wait).now_or_never(), None);
             assert_eq!(
                 sleep_calls.load(crate::io::sync::atomic::Ordering::Relaxed),
@@ -807,8 +820,13 @@ mod tests {
             fired.store(true, crate::io::sync::atomic::Ordering::Release);
             let ends = wait.now_or_never().expect("batch resolved on timeout");
             assert_eq!(ends.len(), 36);
-            assert_eq!(ends[0], FetchEnd::Cached(memory(99)));
-            assert!(ends[1..].iter().all(|end| *end == FetchEnd::Abandoned));
+            assert_eq!(ends[0], (0, FetchEnd::Cached(memory(99))));
+            assert!(
+                ends[1..]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (idx, end))| *idx == (i + 1) as u32 && *end == FetchEnd::Abandoned)
+            );
             for index in 0..36u32 {
                 assert!(in_flight.get(key(index + 10)).is_none());
             }
@@ -825,59 +843,92 @@ mod tests {
             let clock = Clock::default();
             let timeout = Duration::from_millis(50);
             let deadline_slot = WaitDeadline::default();
+            let (woken, waker) = FlagWaker::new();
 
-            // 36 stalled blocks share one deadline slot and clear it on timeout.
+            // 36 stalled blocks share one deadline+waker slot and clear it on timeout.
             let claims: Vec<_> = (0..36u32)
                 .map(|index| in_flight.claim(key(index), Admit::Memory).unwrap())
                 .collect();
-            let fetches: Vec<_> = (0..36u32)
-                .map(|index| in_flight.get(key(index)).unwrap())
+            let waits: Vec<_> = (0..36u32)
+                .map(|index| (index, in_flight.get(key(index)).unwrap()))
                 .collect();
-            let mut wait = in_flight.wait_all(
-                &fetches,
+            let mut wait = std::pin::pin!(in_flight.wait_all(
+                waits,
                 timeout,
-                WaitTimer::Session(&deadline_slot),
+                WaitTimer::session(&deadline_slot),
                 &clock,
+            ));
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
             );
-            assert_eq!((&mut wait).now_or_never(), None);
-            assert_eq!(deadline_slot.get(), Some(timeout));
+            assert_eq!(deadline_slot.remaining(clock.now()), Some(timeout));
             clock.advance(Duration::from_millis(49));
-            assert_eq!((&mut wait).now_or_never(), None);
-            assert_eq!(deadline_slot.get(), Some(timeout));
+            deadline_slot.wake_if_due(clock.now());
+            assert!(!woken.take());
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert_eq!(
+                deadline_slot.remaining(clock.now()),
+                Some(Duration::from_millis(1))
+            );
             clock.advance(Duration::from_millis(1));
-            let ends = wait.now_or_never().expect("batch timed out");
-            assert_eq!(ends, vec![FetchEnd::Abandoned; 36]);
-            assert_eq!(deadline_slot.get(), None, "cleared on timeout");
+            deadline_slot.wake_if_due(clock.now());
+            assert!(woken.take(), "due deadline wakes registered session waker");
+            let Poll::Ready(ends) = wait.as_mut().poll(&mut Context::from_waker(&waker)) else {
+                panic!("batch timed out");
+            };
+            let expected: Vec<_> = (0..36u32).map(|i| (i, FetchEnd::Abandoned)).collect();
+            assert_eq!(ends, expected);
+            assert_eq!(
+                deadline_slot.remaining(clock.now()),
+                None,
+                "cleared on timeout"
+            );
             drop(claims);
             assert!(in_flight.is_empty());
 
-            // Dropping a pending WaitBatch clears the deadline slot too.
+            // Dropping a pending WaitBatch clears the deadline+waker slot too.
             let claim = in_flight.claim(key(100), Admit::Memory).unwrap();
             let fetch = in_flight.get(key(100)).unwrap();
-            let fetches = [fetch];
             let mut wait = in_flight.wait_all(
-                &fetches,
+                vec![(100, Arc::clone(&fetch))],
                 timeout,
-                WaitTimer::Session(&deadline_slot),
+                WaitTimer::session(&deadline_slot),
                 &clock,
             );
             assert_eq!((&mut wait).now_or_never(), None);
-            assert!(deadline_slot.get().is_some());
+            assert!(deadline_slot.remaining(clock.now()).is_some());
             drop(wait);
-            assert_eq!(deadline_slot.get(), None, "cleared on drop");
+            assert_eq!(
+                deadline_slot.remaining(clock.now()),
+                None,
+                "cleared on drop"
+            );
 
-            // Resolving normally before timeout clears the deadline slot immediately.
+            // Resolving normally before timeout clears the deadline+waker slot immediately.
             let mut wait = in_flight.wait_all(
-                &fetches,
+                vec![(100, fetch)],
                 timeout,
-                WaitTimer::Session(&deadline_slot),
+                WaitTimer::session(&deadline_slot),
                 &clock,
             );
             assert_eq!((&mut wait).now_or_never(), None);
-            assert!(deadline_slot.get().is_some());
+            assert!(deadline_slot.remaining(clock.now()).is_some());
             claim.ended(Some(memory(7)));
-            assert_eq!(wait.now_or_never(), Some(vec![FetchEnd::Cached(memory(7))]));
-            assert_eq!(deadline_slot.get(), None, "cleared on normal completion");
+            assert_eq!(
+                wait.now_or_never(),
+                Some(vec![(100, FetchEnd::Cached(memory(7)))])
+            );
+            assert_eq!(
+                deadline_slot.remaining(clock.now()),
+                None,
+                "cleared on normal completion"
+            );
             assert!(in_flight.is_empty());
         });
     }

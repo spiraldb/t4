@@ -730,7 +730,7 @@ fn a_read_waits_for_a_block_another_is_fetching() {
         assert_eq!(waiting.fetches(), [], "no second fetch");
 
         block_on(cache.take_fetched(&mut fetching, 0..MIB, &data)).unwrap();
-        let left = block_on(work.finish(&mut waiting, WaitTimer::Clock)).unwrap();
+        let left = block_on(work.finish(&mut waiting, None)).unwrap();
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(waiting.into_bytes().unwrap(), data[10..20]);
         assert_eq!(fetching.into_bytes().unwrap(), data);
@@ -751,14 +751,14 @@ fn a_read_waiting_for_a_fetch_given_up_on_fetches_the_block_itself() {
             .unwrap();
         drop(given_up);
 
-        let retry = block_on(work.finish(&mut waiting, WaitTimer::Clock)).unwrap();
+        let retry = block_on(work.finish(&mut waiting, None)).unwrap();
         assert_eq!(retry.len(), 1, "the fetch ended without the block");
         let work = cache
             .retry_planned(&mut waiting, &file, 0..MIB, None, retry, &reads)
             .unwrap();
         assert_eq!(waiting.fetches(), [0..MIB]);
         block_on(cache.take_fetched(&mut waiting, 0..MIB, &data)).unwrap();
-        let left = block_on(work.finish(&mut waiting, WaitTimer::Clock)).unwrap();
+        let left = block_on(work.finish(&mut waiting, None)).unwrap();
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(waiting.into_bytes().unwrap(), data);
         cache.check_at_rest().unwrap();
@@ -795,7 +795,7 @@ fn a_retry_of_blocks_apart_is_planned_once() {
             .unwrap();
         drop(given_up);
 
-        let retry = block_on(work.finish(&mut waiting, WaitTimer::Clock)).unwrap();
+        let retry = block_on(work.finish(&mut waiting, None)).unwrap();
         assert_eq!(retry.len(), 2, "blocks 0 and 2");
         let heard = HeardPlans::default();
         let work = cache
@@ -811,7 +811,7 @@ fn a_retry_of_blocks_apart_is_planned_once() {
             let fetched = &data[fetch.start as usize..fetch.end as usize];
             block_on(cache.take_fetched(&mut waiting, fetch, fetched)).unwrap();
         }
-        let left = block_on(work.finish(&mut waiting, WaitTimer::Clock)).unwrap();
+        let left = block_on(work.finish(&mut waiting, None)).unwrap();
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(waiting.into_bytes().unwrap(), data);
         cache.check_at_rest().unwrap();
@@ -860,11 +860,7 @@ fn a_plan_taken_that_the_cache_cant_carry_out_fetches_as_the_default() {
         assert_eq!(read.fetches(), [0..2 * MIB], "the default's GET");
 
         block_on(cache.take_fetched(&mut read, 0..2 * MIB, &data)).unwrap();
-        assert!(
-            block_on(work.finish(&mut read, WaitTimer::Clock))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
         assert_eq!(read.into_bytes().unwrap(), data);
         cache.check_at_rest().unwrap();
     });
@@ -1508,7 +1504,7 @@ fn bypass_widened_blocks_are_dropped_without_claiming_in_flight() {
         let fetches = read.fetches();
         assert_eq!(fetches, [0..2 * MIB]);
         block_on(cache.take_fetched(&mut read, 0..2 * MIB, &data)).unwrap();
-        block_on(work.finish(&mut read, WaitTimer::Clock)).unwrap();
+        block_on(work.finish(&mut read, None)).unwrap();
         assert_eq!(read.into_bytes().unwrap(), data[..MIB as usize]);
         assert!(location(&cache, &file, 0).is_some());
         assert_eq!(
@@ -1540,11 +1536,7 @@ fn bypass_hits_block_cached_between_plan_and_locate() {
         policy.set_admit(Admit::Bypass);
         assert!(work.locate(&mut read).unwrap().is_none());
         assert_eq!(read.fetches(), Vec::<Range<u64>>::new());
-        assert!(
-            block_on(work.finish(&mut read, WaitTimer::Clock))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
         assert_eq!(read.into_bytes().unwrap(), data[100..500]);
         cache.check_at_rest().unwrap();
     });
@@ -1583,7 +1575,7 @@ fn bypass_survives_retry_and_rejects_widening_over_previously_bypassed_block() {
 
         // Abandon the other reader's in-flight claim on block 1 -> triggers Retry for block 1.
         drop(other_read);
-        let retry = block_on(work.finish(&mut read, WaitTimer::Clock)).unwrap();
+        let retry = block_on(work.finish(&mut read, None)).unwrap();
         assert_eq!(retry.len(), 1);
 
         // Round 2: policy admits block 1 to Memory, WidenToTwo tries to plan 0..2 over the
@@ -1594,11 +1586,7 @@ fn bypass_survives_retry_and_rejects_widening_over_previously_bypassed_block() {
             .unwrap();
         assert_eq!(read.fetches(), [MIB..2 * MIB]);
         block_on(cache.take_fetched(&mut read, MIB..2 * MIB, &data[MIB as usize..])).unwrap();
-        assert!(
-            block_on(work.finish(&mut read, WaitTimer::Clock))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
 
         assert_eq!(read.into_bytes().unwrap(), data[500..]);
         assert_eq!(location(&cache, &file, 0), None, "block 0 never cached");
@@ -1634,7 +1622,7 @@ fn discarded_block_coalesces_highly_fragmented_pieces_for_waiter() {
         }
         block_on(blocks.finish()).unwrap();
 
-        let left = block_on(work.finish(&mut waiting, WaitTimer::Clock)).unwrap();
+        let left = block_on(work.finish(&mut waiting, None)).unwrap();
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(fetching.into_bytes().unwrap(), data.slice(0..10));
         let waiter_bytes = waiting.into_bytes().unwrap();

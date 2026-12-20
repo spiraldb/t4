@@ -42,11 +42,7 @@ impl Network {
         Self {
             clock,
             reads,
-            gets: Arc::new(GetQueue::new(
-                bytes_in_flight,
-                merged_up_to,
-                wait_timeout.is_some(),
-            )),
+            gets: Arc::new(GetQueue::new(bytes_in_flight, merged_up_to)),
             sleep,
             wait_timeout,
         }

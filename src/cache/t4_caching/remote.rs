@@ -202,6 +202,7 @@ impl RangeReader for RemoteFile {
 
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
+    use super::super::test_support::{CountingWaker, ManualGate};
     use super::*;
     use crate::cache::ChunkId;
     use crate::cache::policy::{
@@ -707,61 +708,74 @@ mod tests {
         assert_eq!(source.gets.load(Ordering::Relaxed), 2);
     }
 
-    #[derive(Default)]
-    struct ManualGate {
-        state: Mutex<ManualGateState>,
-    }
+    #[derive(Clone, Default)]
+    struct GatedSleeps(Arc<Mutex<Vec<Arc<ManualGate>>>>);
 
-    #[derive(Default)]
-    struct ManualGateState {
-        open: bool,
-        wakers: Vec<std::task::Waker>,
-    }
-
-    impl ManualGate {
-        async fn wait(&self) {
-            std::future::poll_fn(|cx| {
-                let mut state = self.state.lock().unwrap();
-                if state.open {
-                    std::task::Poll::Ready(())
-                } else {
-                    state.wakers.push(cx.waker().clone());
-                    std::task::Poll::Pending
-                }
-            })
-            .await
-        }
-
-        fn open(&self) {
-            let wakers = {
-                let mut state = self.state.lock().unwrap();
-                state.open = true;
-                std::mem::take(&mut state.wakers)
-            };
-            for waker in wakers {
-                waker.wake();
+    impl GatedSleeps {
+        fn make_sleep(
+            &self,
+        ) -> impl Fn(std::time::Duration) -> futures_util::future::BoxFuture<'static, ()>
+        + Send
+        + Sync
+        + 'static {
+            let gates = Arc::clone(&self.0);
+            move |_| {
+                let gate = Arc::new(ManualGate::default());
+                gates.lock().unwrap().push(Arc::clone(&gate));
+                Box::pin(async move {
+                    gate.wait().await;
+                })
             }
         }
+
+        fn len(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+
+        fn open(&self, index: usize) {
+            self.0.lock().unwrap()[index].open();
+        }
     }
 
-    struct StallFirstGetSource {
+    struct GatedSequenceSource {
         data: Bytes,
-        gets: AtomicUsize,
-        first_gate: Arc<ManualGate>,
+        gates: Mutex<std::collections::VecDeque<Option<Arc<ManualGate>>>>,
+        gets: Mutex<Vec<(String, Range<u64>)>>,
+    }
+
+    impl GatedSequenceSource {
+        fn new(data: Bytes, gates: impl IntoIterator<Item = Option<Arc<ManualGate>>>) -> Arc<Self> {
+            Arc::new(Self {
+                data,
+                gates: Mutex::new(gates.into_iter().collect()),
+                gets: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn stall_first(data: Bytes, first_gate: Arc<ManualGate>) -> Arc<Self> {
+            Self::new(data, [Some(first_gate)])
+        }
+
+        fn get_count(&self) -> usize {
+            self.gets.lock().unwrap().len()
+        }
     }
 
     #[async_trait]
-    impl RemoteStorage for StallFirstGetSource {
+    impl RemoteStorage for GatedSequenceSource {
         async fn get(
             &self,
-            _path: &str,
+            path: &str,
             _version: Option<&str>,
             range: Range<u64>,
         ) -> RemoteResult<RemoteByteStream> {
-            let get_number = self.gets.fetch_add(1, Ordering::Relaxed);
+            self.gets
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), range.clone()));
             let slice = self.data.slice(range.start as usize..range.end as usize);
-            if get_number == 0 {
-                let gate = Arc::clone(&self.first_gate);
+            let gate = self.gates.lock().unwrap().pop_front().flatten();
+            if let Some(gate) = gate {
                 return Ok(Box::pin(stream::unfold(Some(slice), move |pending| {
                     let gate = Arc::clone(&gate);
                     async move {
@@ -772,6 +786,18 @@ mod tests {
                 })));
             }
             Ok(Box::pin(stream::iter([Ok(slice)])))
+        }
+    }
+
+    impl RemoteCache {
+        fn assert_idle(&self) {
+            assert_eq!(self.inner.network.bytes_in_flight(), 0);
+            assert_eq!(self.inner.network.stalled_bytes_in_flight(), 0);
+            let store = self.inner.cache_store();
+            let owned = store.owned().unwrap();
+            owned.wait_for_disk_writes();
+            assert!(owned.in_flight_is_empty());
+            assert_eq!(owned.waiting_reads(), 0);
         }
     }
 
@@ -827,53 +853,28 @@ mod tests {
 
         for resume_stalled in [true, false] {
             let first_gate = Arc::new(ManualGate::default());
-            let sleep_gate = Arc::new(ManualGate::default());
-            let source = Arc::new(StallFirstGetSource {
-                data: data.clone(),
-                gets: AtomicUsize::new(0),
-                first_gate: Arc::clone(&first_gate),
-            });
+            let sleeps = GatedSleeps::default();
+            let source = GatedSequenceSource::stall_first(data.clone(), Arc::clone(&first_gate));
             let cache = RemoteCache::builder(source.clone())
                 .with_memory_capacity(4 << 20)
                 .with_read_policy(FetchRuns::default())
-                .with_sleep({
-                    let gate = Arc::clone(&sleep_gate);
-                    move |_| {
-                        let gate = Arc::clone(&gate);
-                        Box::pin(async move {
-                            gate.wait().await;
-                        })
-                    }
-                })
+                .with_sleep(sleeps.make_sleep())
                 .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
                 .build()
                 .unwrap();
 
             let file = cache.open("stalled", Some("v1".into()), mib);
             let mut reader1 = Box::pin(file.read(0..mib, None));
-            let waker = futures_util::task::noop_waker_ref();
-            let mut cx = std::task::Context::from_waker(waker);
+            let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
             assert!(
                 reader1.as_mut().poll(&mut cx).is_pending(),
                 "reader 1 claims block 0 and stalls on first stream chunk"
             );
-            assert_eq!(source.gets.load(Ordering::Relaxed), 1);
+            assert_eq!(source.get_count(), 1);
 
             // Stop polling reader 1 while keeping its future alive.
-            struct CountingWaker(AtomicUsize);
-            impl std::task::Wake for CountingWaker {
-                fn wake(self: std::sync::Arc<Self>) {
-                    self.wake_by_ref();
-                }
-
-                fn wake_by_ref(self: &std::sync::Arc<Self>) {
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            let waker2 =
-                std::task::Waker::from(std::sync::Arc::new(CountingWaker(AtomicUsize::new(0))));
-            let waker3 =
-                std::task::Waker::from(std::sync::Arc::new(CountingWaker(AtomicUsize::new(0))));
+            let waker2 = CountingWaker::waker();
+            let waker3 = CountingWaker::waker();
             let mut reader2 = Box::pin(file.read(0..mib, None));
             let mut reader3 = Box::pin(file.read(0..mib, None));
             assert!(
@@ -892,13 +893,15 @@ mod tests {
             let store = cache.inner.cache_store();
             let owned = store.owned().unwrap();
             assert_eq!(owned.waiting_reads(), 2);
+            assert_eq!(sleeps.len(), 2);
 
-            sleep_gate.open();
+            sleeps.open(0);
+            sleeps.open(1);
             let (r2, r3) = block_on(futures_util::future::join(reader2, reader3));
             assert_eq!(r2.unwrap(), data);
             assert_eq!(r3.unwrap(), data);
             assert_eq!(
-                source.gets.load(Ordering::Relaxed),
+                source.get_count(),
                 2,
                 "peers coalesce onto one replacement GET"
             );
@@ -910,119 +913,54 @@ mod tests {
                 drop(reader1);
             }
 
-            assert!(owned.in_flight_is_empty());
-            assert_eq!(owned.waiting_reads(), 0);
+            cache.assert_idle();
             assert_eq!(file.try_read_memory(0..mib), Some(data.clone()));
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn shared_mode_remote_client_timeout_never_invokes_sleep_on_session_thread() {
-        let dir = tempfile::tempdir().unwrap();
+    fn shared_mode_remote_client_recovers_from_stalled_blocks_without_session_sleep() {
         let mib = crate::cache::BLOCK_SIZE_U64;
-        let data = Bytes::from((0..mib).map(|i| (i % 251) as u8).collect::<Vec<_>>());
-        let first_gate = Arc::new(ManualGate::default());
-        let source = Arc::new(StallFirstGetSource {
-            data: data.clone(),
-            gets: AtomicUsize::new(0),
-            first_gate: Arc::clone(&first_gate),
-        });
+        for (blocks, intent) in [(1u64, None), (36, Some(ReadIntent::Throughput))] {
+            let dir = tempfile::tempdir().unwrap();
+            let len = blocks * mib;
+            let mem = blocks.max(4) * mib + (4 << 20);
+            let data = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+            let first_gate = Arc::new(ManualGate::default());
+            let source = GatedSequenceSource::stall_first(data.clone(), Arc::clone(&first_gate));
 
-        let owner = RemoteCache::builder(source.clone())
-            .with_memory_capacity(4 << 20)
-            .with_disk_file(dir.path().join("cache"), 8 << 20)
-            .with_multiprocess_sharing()
-            .with_read_policy(FetchRuns::default())
-            .with_sleep(|_| panic!("owner Sleep must never run on t4-session"))
-            .with_in_flight_wait_timeout(std::time::Duration::from_millis(50))
-            .build()
-            .unwrap();
-        let client = RemoteCache::builder(source.clone())
-            .with_memory_capacity(4 << 20)
-            .with_disk_file(dir.path().join("cache"), 8 << 20)
-            .with_multiprocess_sharing()
-            .with_read_policy(FetchRuns::default())
-            .build()
-            .unwrap();
-        assert!(client.inner.cache_store().owner_connection().is_some());
+            let build = |with_timeout: bool| {
+                let mut builder = RemoteCache::builder(source.clone())
+                    .with_memory_capacity(mem)
+                    .with_disk_file(dir.path().join("cache"), 8 << 20)
+                    .with_multiprocess_sharing()
+                    .with_read_policy(FetchRuns::default());
+                if with_timeout {
+                    builder = builder
+                        .with_sleep(|_| panic!("owner Sleep must never run on t4-session"))
+                        .with_in_flight_wait_timeout(std::time::Duration::from_millis(50));
+                }
+                builder.build().unwrap()
+            };
+            let owner = build(true);
+            let client = build(false);
+            assert!(client.inner.cache_store().owner_connection().is_some());
 
-        let owner_file = owner.open("shared-stalled", Some("v1".into()), mib);
-        let mut stalled = Box::pin(owner_file.read(0..mib, None));
-        let waker = futures_util::task::noop_waker_ref();
-        let mut cx = std::task::Context::from_waker(waker);
-        assert!(stalled.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(source.gets.load(Ordering::Relaxed), 1);
+            let owner_file = owner.open("shared-stalled", Some("v1".into()), len);
+            let mut stalled = Box::pin(owner_file.read(0..len, intent));
+            let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+            assert!(stalled.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(source.get_count(), 1);
 
-        let client_file = client.open("shared-stalled", Some("v1".into()), mib);
-        assert_eq!(block_on(client_file.read(0..mib, None)).unwrap(), data);
-        assert_eq!(source.gets.load(Ordering::Relaxed), 2);
+            let client_file = client.open("shared-stalled", Some("v1".into()), len);
+            assert_eq!(block_on(client_file.read(0..len, intent)).unwrap(), data);
+            assert_eq!(source.get_count(), 2);
 
-        first_gate.open();
-        assert_eq!(block_on(stalled).unwrap(), data);
-
-        let store = owner.inner.cache_store();
-        let owned = store.owned().unwrap();
-        owned.wait_for_disk_writes();
-        assert!(owned.in_flight_is_empty());
-        assert_eq!(owned.waiting_reads(), 0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn shared_mode_remote_client_recovers_from_over_thirty_stalled_blocks() {
-        let dir = tempfile::tempdir().unwrap();
-        let mib = crate::cache::BLOCK_SIZE_U64;
-        let blocks = 36u64;
-        let len = blocks * mib;
-        let data = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
-        let first_gate = Arc::new(ManualGate::default());
-        let source = Arc::new(StallFirstGetSource {
-            data: data.clone(),
-            gets: AtomicUsize::new(0),
-            first_gate: Arc::clone(&first_gate),
-        });
-
-        let owner = RemoteCache::builder(source.clone())
-            .with_memory_capacity(40 << 20)
-            .with_disk_file(dir.path().join("cache"), 8 << 20)
-            .with_multiprocess_sharing()
-            .with_read_policy(FetchRuns::default())
-            .with_sleep(|_| panic!("owner Sleep must never run on t4-session"))
-            .with_in_flight_wait_timeout(std::time::Duration::from_millis(50))
-            .build()
-            .unwrap();
-        let client = RemoteCache::builder(source.clone())
-            .with_memory_capacity(40 << 20)
-            .with_disk_file(dir.path().join("cache"), 8 << 20)
-            .with_multiprocess_sharing()
-            .with_read_policy(FetchRuns::default())
-            .build()
-            .unwrap();
-        assert!(client.inner.cache_store().owner_connection().is_some());
-
-        let owner_file = owner.open("shared-stalled-36", Some("v1".into()), len);
-        let mut stalled = Box::pin(owner_file.read(0..len, Some(ReadIntent::Throughput)));
-        let waker = futures_util::task::noop_waker_ref();
-        let mut cx = std::task::Context::from_waker(waker);
-        assert!(stalled.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(source.gets.load(Ordering::Relaxed), 1);
-
-        let client_file = client.open("shared-stalled-36", Some("v1".into()), len);
-        assert_eq!(
-            block_on(client_file.read(0..len, Some(ReadIntent::Throughput))).unwrap(),
-            data
-        );
-        assert_eq!(source.gets.load(Ordering::Relaxed), 2);
-
-        first_gate.open();
-        assert_eq!(block_on(stalled).unwrap(), data);
-
-        let store = owner.inner.cache_store();
-        let owned = store.owned().unwrap();
-        owned.wait_for_disk_writes();
-        assert!(owned.in_flight_is_empty());
-        assert_eq!(owned.waiting_reads(), 0);
+            first_gate.open();
+            assert_eq!(block_on(stalled).unwrap(), data);
+            owner.assert_idle();
+        }
     }
 
     #[test]
@@ -1032,55 +970,41 @@ mod tests {
 
         for resume_stalled in [true, false] {
             let first_gate = Arc::new(ManualGate::default());
-            let sleep_gates = Arc::new(Mutex::new(Vec::<Arc<ManualGate>>::new()));
-            let source = Arc::new(StallFirstGetSource {
-                data: data.clone(),
-                gets: AtomicUsize::new(0),
-                first_gate: Arc::clone(&first_gate),
-            });
+            let sleeps = GatedSleeps::default();
+            let source = GatedSequenceSource::stall_first(data.clone(), Arc::clone(&first_gate));
             let cache = RemoteCache::builder(source.clone())
                 .with_memory_capacity(4 << 20)
                 .with_read_policy(FetchRuns::default())
                 .with_network_rate(mib, std::time::Duration::from_secs(1))
-                .with_sleep({
-                    let gates = Arc::clone(&sleep_gates);
-                    move |_| {
-                        let gate = Arc::new(ManualGate::default());
-                        gates.lock().unwrap().push(Arc::clone(&gate));
-                        Box::pin(async move {
-                            gate.wait().await;
-                        })
-                    }
-                })
+                .with_sleep(sleeps.make_sleep())
                 .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
                 .build()
                 .unwrap();
 
             let file = cache.open("capped", Some("v1".into()), mib);
-            let waker = futures_util::task::noop_waker_ref();
-            let mut cx = std::task::Context::from_waker(waker);
+            let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
             // Reader 1 claims block 0 and holds the sole 1 MiB GetPlace permit.
             let mut reader1 = Box::pin(file.read(0..mib, None));
             assert!(reader1.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(source.gets.load(Ordering::Relaxed), 1);
+            assert_eq!(source.get_count(), 1);
             assert_eq!(cache.inner.network.bytes_in_flight(), mib);
 
             // Reader 2 waits on InFlight first.
             let mut reader2 = Box::pin(file.read(0..mib, None));
             assert!(reader2.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(sleep_gates.lock().unwrap().len(), 1);
+            assert_eq!(sleeps.len(), 1);
 
             // Timeout 1: InFlight evicts the stalled claim; Round 2 queues behind the wedged 1 MiB cap.
-            sleep_gates.lock().unwrap()[0].open();
+            sleeps.open(0);
             assert!(reader2.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(sleep_gates.lock().unwrap().len(), 2);
-            assert_eq!(source.gets.load(Ordering::Relaxed), 1);
+            assert_eq!(sleeps.len(), 2);
+            assert_eq!(source.get_count(), 1);
 
             // Timeout 2: GetQueue marks Reader 1 stalled and admits Reader 2 to fetch block 0.
-            sleep_gates.lock().unwrap()[1].open();
+            sleeps.open(1);
             assert_eq!(block_on(reader2).unwrap(), data);
-            assert_eq!(source.gets.load(Ordering::Relaxed), 2);
+            assert_eq!(source.get_count(), 2);
             assert_eq!(
                 cache.inner.network.bytes_in_flight(),
                 0,
@@ -1099,46 +1023,7 @@ mod tests {
                 drop(reader1);
             }
 
-            assert_eq!(cache.inner.network.bytes_in_flight(), 0);
-            assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
-            let store = cache.inner.cache_store();
-            let owned = store.owned().unwrap();
-            assert!(owned.in_flight_is_empty());
-            assert_eq!(owned.waiting_reads(), 0);
-        }
-    }
-
-    struct GatedSequenceSource {
-        data: Bytes,
-        gates: Mutex<std::collections::VecDeque<Option<Arc<ManualGate>>>>,
-        gets: Mutex<Vec<(String, Range<u64>)>>,
-    }
-
-    #[async_trait]
-    impl RemoteStorage for GatedSequenceSource {
-        async fn get(
-            &self,
-            path: &str,
-            _version: Option<&str>,
-            range: Range<u64>,
-        ) -> RemoteResult<RemoteByteStream> {
-            self.gets
-                .lock()
-                .unwrap()
-                .push((path.to_owned(), range.clone()));
-            let slice = self.data.slice(range.start as usize..range.end as usize);
-            let gate = self.gates.lock().unwrap().pop_front().flatten();
-            if let Some(gate) = gate {
-                return Ok(Box::pin(stream::unfold(Some(slice), move |pending| {
-                    let gate = Arc::clone(&gate);
-                    async move {
-                        let bytes = pending?;
-                        gate.wait().await;
-                        Some((Ok(bytes), None))
-                    }
-                })));
-            }
-            Ok(Box::pin(stream::iter([Ok(slice)])))
+            cache.assert_idle();
         }
     }
 
@@ -1150,39 +1035,28 @@ mod tests {
         for resume_stalled in [true, false] {
             let blocker_gate = Arc::new(ManualGate::default());
             let merged_gate = Arc::new(ManualGate::default());
-            let sleep_gates = Arc::new(Mutex::new(Vec::<Arc<ManualGate>>::new()));
-            let source = Arc::new(GatedSequenceSource {
-                data: data.clone(),
-                gates: Mutex::new(std::collections::VecDeque::from([
+            let sleeps = GatedSleeps::default();
+            let source = GatedSequenceSource::new(
+                data.clone(),
+                [
                     Some(Arc::clone(&blocker_gate)),
                     Some(Arc::clone(&merged_gate)),
                     None,
-                ])),
-                gets: Mutex::new(Vec::new()),
-            });
+                ],
+            );
             let cache = RemoteCache::builder(source.clone())
                 .with_memory_capacity(6 << 20)
                 .with_read_policy(FetchRuns::default())
                 .with_network_rate(2 * mib, std::time::Duration::from_secs(1))
                 .with_waiting_gets_merged(2 * mib)
-                .with_sleep({
-                    let gates = Arc::clone(&sleep_gates);
-                    move |_| {
-                        let gate = Arc::new(ManualGate::default());
-                        gates.lock().unwrap().push(Arc::clone(&gate));
-                        Box::pin(async move {
-                            gate.wait().await;
-                        })
-                    }
-                })
+                .with_sleep(sleeps.make_sleep())
                 .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
                 .build()
                 .unwrap();
 
             let blocker_file = cache.open("blocker", Some("v1".into()), 2 * mib);
             let merged_file = cache.open("merged", Some("v1".into()), 2 * mib);
-            let waker = futures_util::task::noop_waker_ref();
-            let mut cx = std::task::Context::from_waker(waker);
+            let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
             // Reader 0 occupies the full 2 MiB network cap.
             let mut blocker = Box::pin(blocker_file.read(0..2 * mib, None));
@@ -1194,7 +1068,7 @@ mod tests {
             let mut merged_sender = Box::pin(merged_file.read(mib..2 * mib, None));
             assert!(joined_peer.as_mut().poll(&mut cx).is_pending());
             assert!(merged_sender.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(sleep_gates.lock().unwrap().len(), 2);
+            assert_eq!(sleeps.len(), 2);
 
             // Finish blocker so GetQueue admits Reader 1 + Reader 2 as one merged 2 MiB GET.
             blocker_gate.open();
@@ -1206,17 +1080,17 @@ mod tests {
 
             // Poll joined_peer: receives GetTurn::Joined and starts waiting on JoinedGet::wait_bytes.
             assert!(joined_peer.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(sleep_gates.lock().unwrap().len(), 3);
+            assert_eq!(sleeps.len(), 3);
 
             // Fire JoinedGet's wait_bytes timeout: joined_peer re-enters GetQueue with merging
             // disabled and waits behind the stalled merged sender's 2 MiB cap.
-            sleep_gates.lock().unwrap()[2].open();
+            sleeps.open(2);
             assert!(joined_peer.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(sleep_gates.lock().unwrap().len(), 4);
+            assert_eq!(sleeps.len(), 4);
 
             // Fire GetQueue's stall timeout: joined_peer takes a bounded recovery place and
             // fetches solo 0..1 MiB without re-merging.
-            sleep_gates.lock().unwrap()[3].open();
+            sleeps.open(3);
             assert_eq!(block_on(joined_peer).unwrap(), data.slice(..mib as usize));
             assert_eq!(
                 *source.gets.lock().unwrap(),
@@ -1239,12 +1113,7 @@ mod tests {
                 drop(merged_sender);
             }
 
-            assert_eq!(cache.inner.network.bytes_in_flight(), 0);
-            assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
-            let store = cache.inner.cache_store();
-            let owned = store.owned().unwrap();
-            assert!(owned.in_flight_is_empty());
-            assert_eq!(owned.waiting_reads(), 0);
+            cache.assert_idle();
         }
     }
 
@@ -1325,26 +1194,15 @@ mod tests {
         }
 
         fn drive<F: std::future::Future>(&self, future: F) -> F::Output {
-            struct FlagWaker(std::sync::atomic::AtomicBool);
-            impl std::task::Wake for FlagWaker {
-                fn wake(self: std::sync::Arc<Self>) {
-                    self.wake_by_ref();
-                }
-                fn wake_by_ref(self: &std::sync::Arc<Self>) {
-                    self.0.store(true, Ordering::Release);
-                }
-            }
-
-            let woken = std::sync::Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
-            let waker = std::task::Waker::from(std::sync::Arc::clone(&woken));
+            let (woken, waker) = CountingWaker::new();
             let mut cx = std::task::Context::from_waker(&waker);
             let mut future = std::pin::pin!(future);
             loop {
-                woken.0.store(false, Ordering::Release);
+                let _ = woken.take();
                 if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
                     return output;
                 }
-                if woken.0.load(Ordering::Acquire) {
+                if woken.take() > 0 {
                     continue;
                 }
                 let wakers = {
@@ -1601,12 +1459,7 @@ mod tests {
                 drop(stalled_owner);
             }
 
-            assert_eq!(cache.inner.network.bytes_in_flight(), 0);
-            assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
-            let store = cache.inner.cache_store();
-            let owned = store.owned().unwrap();
-            assert!(owned.in_flight_is_empty());
-            assert_eq!(owned.waiting_reads(), 0);
+            cache.assert_idle();
         }
     }
 
@@ -1616,38 +1469,20 @@ mod tests {
         let data = Bytes::from((0..mib).map(|i| (i % 251) as u8).collect::<Vec<_>>());
         let gate_a = Arc::new(ManualGate::default());
         let gate_b = Arc::new(ManualGate::default());
-        let sleep_gates = Arc::new(Mutex::new(Vec::<Arc<ManualGate>>::new()));
-        let source = Arc::new(GatedSequenceSource {
-            data: data.clone(),
-            gates: Mutex::new(std::collections::VecDeque::from([
-                Some(Arc::clone(&gate_a)),
-                Some(Arc::clone(&gate_b)),
-                None,
-            ])),
-            gets: Mutex::new(Vec::new()),
-        });
+        let sleeps = GatedSleeps::default();
+        let source = GatedSequenceSource::new(data.clone(), [Some(gate_a), Some(gate_b), None]);
         let cache = RemoteCache::builder(source.clone())
             .with_memory_capacity(4 << 20)
             .with_read_policy(FetchRuns::default())
             .with_network_rate(mib, std::time::Duration::from_secs(1))
-            .with_sleep({
-                let gates = Arc::clone(&sleep_gates);
-                move |_| {
-                    let gate = Arc::new(ManualGate::default());
-                    gates.lock().unwrap().push(Arc::clone(&gate));
-                    Box::pin(async move {
-                        gate.wait().await;
-                    })
-                }
-            })
+            .with_sleep(sleeps.make_sleep())
             .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
             .build()
             .unwrap();
 
         let file_a = cache.open("file-a", Some("v1".into()), mib);
         let file_b = cache.open("file-b", Some("v1".into()), mib);
-        let waker = futures_util::task::noop_waker_ref();
-        let mut cx = std::task::Context::from_waker(waker);
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
         // 1. GET A takes the 1 MiB permit and stalls.
         let mut reader_a = Box::pin(file_a.read(0..mib, None));
@@ -1657,12 +1492,12 @@ mod tests {
         // 2. GET B queues behind A, then recovers after its timeout and also stalls.
         let mut reader_b = Box::pin(file_b.read(0..mib, None));
         assert!(reader_b.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(sleep_gates.lock().unwrap().len(), 1);
-        sleep_gates.lock().unwrap()[0].open();
+        assert_eq!(sleeps.len(), 1);
+        sleeps.open(0);
         assert!(reader_b.as_mut().poll(&mut cx).is_pending());
         assert_eq!(cache.inner.network.bytes_in_flight(), mib);
         assert_eq!(cache.inner.network.stalled_bytes_in_flight(), mib);
-        assert_eq!(source.gets.lock().unwrap().len(), 2);
+        assert_eq!(source.get_count(), 2);
 
         // 3. A drops and returns its stalled permit while B remains stalled.
         drop(reader_a);
@@ -1673,26 +1508,21 @@ mod tests {
         //    marks B stalled in GetQueue on timeout 2 and completes with the expected bytes.
         let mut reader_c = Box::pin(file_b.read(0..mib, None));
         assert!(reader_c.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(sleep_gates.lock().unwrap().len(), 2);
+        assert_eq!(sleeps.len(), 2);
 
-        sleep_gates.lock().unwrap()[1].open();
+        sleeps.open(1);
         assert!(reader_c.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(sleep_gates.lock().unwrap().len(), 3);
-        assert_eq!(source.gets.lock().unwrap().len(), 2);
+        assert_eq!(sleeps.len(), 3);
+        assert_eq!(source.get_count(), 2);
 
-        sleep_gates.lock().unwrap()[2].open();
+        sleeps.open(2);
         assert_eq!(block_on(reader_c).unwrap(), data);
-        assert_eq!(source.gets.lock().unwrap().len(), 3);
+        assert_eq!(source.get_count(), 3);
         assert_eq!(cache.inner.network.bytes_in_flight(), 0);
         assert_eq!(cache.inner.network.stalled_bytes_in_flight(), mib);
 
         drop(reader_b);
-        assert_eq!(cache.inner.network.bytes_in_flight(), 0);
-        assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
-        let store = cache.inner.cache_store();
-        let owned = store.owned().unwrap();
-        assert!(owned.in_flight_is_empty());
-        assert_eq!(owned.waiting_reads(), 0);
+        cache.assert_idle();
     }
 
     struct TwoStageOwnerSource {
@@ -1764,7 +1594,7 @@ mod tests {
         let gate_a1 = Arc::new(ManualGate::default());
         let gate_a2 = Arc::new(ManualGate::default());
         let gate_b = Arc::new(ManualGate::default());
-        let sleep_gates = Arc::new(Mutex::new(Vec::<Arc<ManualGate>>::new()));
+        let sleeps = GatedSleeps::default();
         let source = Arc::new(TwoStageOwnerSource {
             gate_a1: Arc::clone(&gate_a1),
             gate_a2: Arc::clone(&gate_a2),
@@ -1776,16 +1606,7 @@ mod tests {
             .with_read_policy(FetchRuns::default())
             .with_network_rate(2 * mib, std::time::Duration::from_secs(1))
             .with_waiting_gets_merged(0)
-            .with_sleep({
-                let gates = Arc::clone(&sleep_gates);
-                move |_| {
-                    let gate = Arc::new(ManualGate::default());
-                    gates.lock().unwrap().push(Arc::clone(&gate));
-                    Box::pin(async move {
-                        gate.wait().await;
-                    })
-                }
-            })
+            .with_sleep(sleeps.make_sleep())
             .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
             .build()
             .unwrap();
@@ -1794,8 +1615,7 @@ mod tests {
         let file_b = cache.open("file-b", Some("v1".into()), mib);
         let file_c = cache.open("file-c", Some("v1".into()), 2 * mib);
         let file_d = cache.open("file-d", Some("v1".into()), mib);
-        let waker = futures_util::task::noop_waker_ref();
-        let mut cx = std::task::Context::from_waker(waker);
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
         // 1. A (2 MiB) takes the full 2 MiB cap and stalls on chunk 1.
         let mut reader_a = Box::pin(file_a.read(0..2 * mib, None));
@@ -1805,8 +1625,8 @@ mod tests {
         // 2. B (1 MiB) queues behind A, marks A stalled after 1 timeout, and stays open on gate_b.
         let mut reader_b = Box::pin(file_b.read(0..mib, None));
         assert!(reader_b.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(sleep_gates.lock().unwrap().len(), 1);
-        sleep_gates.lock().unwrap()[0].open();
+        assert_eq!(sleeps.len(), 1);
+        sleeps.open(0);
         assert!(reader_b.as_mut().poll(&mut cx).is_pending());
         assert_eq!(cache.inner.network.bytes_in_flight(), mib);
         assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 2 * mib);
@@ -1849,26 +1669,11 @@ mod tests {
             PacedSource::bytes_for("file-b", mib)
         );
 
-        assert_eq!(cache.inner.network.bytes_in_flight(), 0);
-        assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
-        let store = cache.inner.cache_store();
-        let owned = store.owned().unwrap();
-        assert!(owned.in_flight_is_empty());
-        assert_eq!(owned.waiting_reads(), 0);
+        cache.assert_idle();
     }
 
     #[test]
     fn instant_replacement_timer_after_sibling_recovery_preserves_waiter_wakeup() {
-        struct CountWaker(std::sync::atomic::AtomicUsize);
-        impl std::task::Wake for CountWaker {
-            fn wake(self: std::sync::Arc<Self>) {
-                self.wake_by_ref();
-            }
-            fn wake_by_ref(self: &std::sync::Arc<Self>) {
-                self.0.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-
         let mib = crate::cache::BLOCK_SIZE_U64;
         let data = Bytes::from((0..mib).map(|i| (i % 251) as u8).collect::<Vec<_>>());
         let gate_a = Arc::new(ManualGate::default());
@@ -1882,15 +1687,7 @@ mod tests {
             pre_opened,
         ])));
         let issued_sleeps = Arc::new(Mutex::new(Vec::<Arc<ManualGate>>::new()));
-        let source = Arc::new(GatedSequenceSource {
-            data: data.clone(),
-            gates: Mutex::new(std::collections::VecDeque::from([
-                Some(Arc::clone(&gate_a)),
-                Some(Arc::clone(&gate_b)),
-                None,
-            ])),
-            gets: Mutex::new(Vec::new()),
-        });
+        let source = GatedSequenceSource::new(data.clone(), [Some(gate_a), Some(gate_b), None]);
         let cache = RemoteCache::builder(source.clone())
             .with_memory_capacity(6 << 20)
             .with_read_policy(FetchRuns::default())
@@ -1917,10 +1714,8 @@ mod tests {
         let file_a = cache.open("file-a", Some("v1".into()), mib);
         let file_b = cache.open("file-b", Some("v1".into()), mib);
         let file_c = cache.open("file-c", Some("v1".into()), mib);
-        let noop = futures_util::task::noop_waker_ref();
-        let mut noop_cx = std::task::Context::from_waker(noop);
-        let c_wakes = std::sync::Arc::new(CountWaker(std::sync::atomic::AtomicUsize::new(0)));
-        let c_waker = std::task::Waker::from(std::sync::Arc::clone(&c_wakes));
+        let mut noop_cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        let (c_wakes, c_waker) = CountingWaker::new();
         let mut c_cx = std::task::Context::from_waker(&c_waker);
 
         // 1. A occupies the 1 MiB cap and stalls; B and C queue behind A.
@@ -1935,11 +1730,11 @@ mod tests {
         // 2. C's first timer expires first: recovery admits B (which stalls on gate_b),
         //    and C's replacement timer is already Ready on its first poll.
         issued_sleeps.lock().unwrap()[1].open();
-        c_wakes.0.store(0, Ordering::Release);
+        let _ = c_wakes.take();
         assert!(reader_c.as_mut().poll(&mut c_cx).is_pending());
         assert!(reader_b.as_mut().poll(&mut noop_cx).is_pending());
         assert!(
-            c_wakes.0.swap(0, Ordering::AcqRel) > 0,
+            c_wakes.take() > 0,
             "an immediately-ready replacement timer must self-wake C rather than stranding it"
         );
 
@@ -1949,7 +1744,7 @@ mod tests {
                 std::task::Poll::Ready(res) => break res.unwrap(),
                 std::task::Poll::Pending => {
                     assert!(
-                        c_wakes.0.swap(0, Ordering::AcqRel) > 0,
+                        c_wakes.take() > 0,
                         "C returned Pending without scheduling a wake"
                     );
                 }
@@ -1958,8 +1753,7 @@ mod tests {
         assert_eq!(got_c, data);
         drop(reader_a);
         drop(reader_b);
-        assert_eq!(cache.inner.network.bytes_in_flight(), 0);
-        assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
+        cache.assert_idle();
     }
 
     #[test]
@@ -1968,7 +1762,7 @@ mod tests {
         let gate_a1 = Arc::new(ManualGate::default());
         let gate_a2 = Arc::new(ManualGate::default());
         let gate_b = Arc::new(ManualGate::default());
-        let sleep_gates = Arc::new(Mutex::new(Vec::<Arc<ManualGate>>::new()));
+        let sleeps = GatedSleeps::default();
         let source = Arc::new(TwoStageOwnerSource {
             gate_a1: Arc::clone(&gate_a1),
             gate_a2: Arc::clone(&gate_a2),
@@ -1980,16 +1774,7 @@ mod tests {
             .with_read_policy(FetchRuns::default())
             .with_network_rate(mib, std::time::Duration::from_secs(1))
             .with_waiting_gets_merged(0)
-            .with_sleep({
-                let gates = Arc::clone(&sleep_gates);
-                move |_| {
-                    let gate = Arc::new(ManualGate::default());
-                    gates.lock().unwrap().push(Arc::clone(&gate));
-                    Box::pin(async move {
-                        gate.wait().await;
-                    })
-                }
-            })
+            .with_sleep(sleeps.make_sleep())
             .with_in_flight_wait_timeout(std::time::Duration::from_millis(25))
             .build()
             .unwrap();
@@ -1997,33 +1782,32 @@ mod tests {
         let file_a = cache.open("file-a", Some("v1".into()), mib);
         let file_b = cache.open("file-b", Some("v1".into()), mib);
         let file_c = cache.open("file-c", Some("v1".into()), mib);
-        let waker = futures_util::task::noop_waker_ref();
-        let mut cx = std::task::Context::from_waker(waker);
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
 
         // 1. A stalls; B recovers after 1 timeout and also stalls.
         let mut reader_a = Box::pin(file_a.read(0..mib, None));
         let mut reader_b = Box::pin(file_b.read(0..mib, None));
         assert!(reader_a.as_mut().poll(&mut cx).is_pending());
         assert!(reader_b.as_mut().poll(&mut cx).is_pending());
-        sleep_gates.lock().unwrap()[0].open();
+        sleeps.open(0);
         assert!(reader_b.as_mut().poll(&mut cx).is_pending());
         assert_eq!(source.gets.lock().unwrap().len(), 2);
 
         // 2. C queues, then A resumes, delivers 512 KiB, and stalls again on gate_a2.
         let mut reader_c = Box::pin(file_c.read(0..mib, None));
         assert!(reader_c.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(sleep_gates.lock().unwrap().len(), 2);
+        assert_eq!(sleeps.len(), 2);
         gate_a1.open();
         assert!(reader_a.as_mut().poll(&mut cx).is_pending());
 
         // 3. C's initial timer expires, observes A's progress, and resets to one fresh window.
-        sleep_gates.lock().unwrap()[1].open();
+        sleeps.open(1);
         assert!(reader_c.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(sleep_gates.lock().unwrap().len(), 3);
+        assert_eq!(sleeps.len(), 3);
         assert_eq!(source.gets.lock().unwrap().len(), 2);
 
         // 4. After that single full timeout with zero progress, C must start immediately.
-        sleep_gates.lock().unwrap()[2].open();
+        sleeps.open(2);
         assert_eq!(
             block_on(reader_c).unwrap(),
             PacedSource::bytes_for("file-c", mib)
@@ -2032,11 +1816,6 @@ mod tests {
 
         drop(reader_a);
         drop(reader_b);
-        assert_eq!(cache.inner.network.bytes_in_flight(), 0);
-        assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
-        let store = cache.inner.cache_store();
-        let owned = store.owned().unwrap();
-        assert!(owned.in_flight_is_empty());
-        assert_eq!(owned.waiting_reads(), 0);
+        cache.assert_idle();
     }
 }
