@@ -1,0 +1,9 @@
+[package]
+name = "t4-models"
+version = "0.0.0"
+publish = false
+edition = "2024"
+description = "Shared operation generators and reference models for t4 property tests, fuzzing, and simulation."
+
+[dependencies]
+arbitrary = "1"

@@ -4862,6 +4862,7 @@ dependencies = [
  "pollster",
  "rustix",
  "shuttle",
+ "t4-models",
  "tempfile",
  "vstd",
  "windows-sys 0.61.2",
@@ -4914,7 +4915,15 @@ dependencies = [
  "object_store",
  "pollster",
  "t4",
+ "t4-models",
  "tempfile",
+]
+
+[[package]]
+name = "t4-models"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
 ]
 
 [[package]]
