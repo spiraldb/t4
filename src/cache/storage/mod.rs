@@ -9,7 +9,7 @@ mod persistence;
 #[cfg(all(feature = "__fuzz", feature = "object-store"))]
 pub use cache_store::VersionBytes;
 #[cfg(all(unix, feature = "__fuzz"))]
-pub use cache_store::{FuzzedLogBase, FuzzedLogEntry, FuzzedLogRecords, FuzzedVersion};
+pub use cache_store::{FuzzedLogBase, FuzzedVersion};
 
 pub(in crate::cache) use disk::{CacheFiles, DiskFile};
 
@@ -18,4 +18,7 @@ pub(in crate::cache) use cache_store::LocatedRun;
 pub(in crate::cache) use cache_store::{
     CacheableFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead, TierWork,
 };
+#[cfg(unix)]
+pub(in crate::cache) use in_flight::WaitDeadline;
+pub(in crate::cache) use in_flight::WaitTimer;
 pub(in crate::cache) use index::FileVersion;
