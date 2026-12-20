@@ -131,15 +131,6 @@ impl ObjectCache {
             )
     }
 
-    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
-    pub(in crate::cache) fn pending_log_prune_scans(&self) -> usize {
-        self.tiers
-            .disk
-            .as_ref()
-            .and_then(|disk| disk.files.log())
-            .map_or(0, super::persistence::PersistenceLog::pending_prune_scans)
-    }
-
     #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
     pub(in crate::cache) fn new(
         memory_chunks: NonZeroU32,

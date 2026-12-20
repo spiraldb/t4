@@ -551,11 +551,6 @@ impl KnownFiles {
         self.lock_writes().epoch
     }
 
-    fn epoch_if_unwritten(&self, location: &Path) -> Option<u64> {
-        let writes = self.lock_writes();
-        (!writes.is_written(Self::key(location))).then_some(writes.epoch)
-    }
-
     fn remember(&self, location: &Path, mut meta: Arc<ObjectMeta>, since: u64) -> Arc<ObjectMeta> {
         if meta.location != *location {
             let mut normalized = (*meta).clone();
@@ -674,12 +669,7 @@ impl RangeReader for ObjectRead<'_> {
     }
 
     async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body> {
-        let since = self
-            .cache
-            .inner
-            .backend
-            .known
-            .epoch_if_unwritten(&self.meta.location);
+        let since = self.cache.inner.backend.known.write_epoch();
         let options = GetOptions {
             range: Some(GetRange::Bounded(range)),
             if_match: self.meta.e_tag.clone(),
@@ -693,8 +683,7 @@ impl RangeReader for ObjectRead<'_> {
             .inner
             .get_opts(&self.meta.location, options)
             .await?;
-        if let Some(since) = since
-            && self.meta.e_tag.is_some()
+        if self.meta.e_tag.is_some()
             && answer.meta.e_tag == self.meta.e_tag
             && answer.meta.size == self.meta.size
         {

@@ -453,7 +453,7 @@ impl LogChanges<'_> {
             .is_some_and(|append| !append.failed && append.known_versions.contains(&version.get()))
     }
 
-    #[cfg(any(all(unix, test, not(feature = "shuttle")), feature = "__fuzz"))]
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(in crate::cache) fn path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
         if let Some(append) = self.append.as_mut()
             && !append.failed
