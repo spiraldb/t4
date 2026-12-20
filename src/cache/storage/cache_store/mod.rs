@@ -78,12 +78,18 @@ impl ObjectCache {
         self.in_flight.waiting_reads()
     }
 
-    #[cfg(all(test, any(not(feature = "shuttle"), feature = "object-store")))]
+    #[cfg(all(
+        test,
+        any(not(feature = "shuttle"), all(unix, feature = "object-store"))
+    ))]
     pub(in crate::cache) fn tracked_paths_len(&self) -> usize {
         self.tiers.paths.len()
     }
 
-    #[cfg(all(test, any(not(feature = "shuttle"), feature = "object-store")))]
+    #[cfg(all(
+        test,
+        any(not(feature = "shuttle"), all(unix, feature = "object-store"))
+    ))]
     pub(in crate::cache) fn tracked_paths_capacity(&self) -> usize {
         self.tiers.paths.capacity().get()
     }
