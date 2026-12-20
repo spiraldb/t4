@@ -39,7 +39,6 @@ pub(in crate::cache::storage) struct UnquarantinedGuard<'a> {
 }
 
 pub(in crate::cache) struct CacheFiles {
-    io: IoWorker,
     chunks: Arc<DiskChunks>,
     /// Names its owner's address (`doc/11-shared-mode.md`, decision 6).
     #[cfg(unix)]
@@ -51,6 +50,9 @@ pub(in crate::cache) struct CacheFiles {
     quarantined: AtomicBool,
     /// Serializes chunk publication against the one-time quarantine sweep.
     quarantine_swept: Mutex<bool>,
+    // Last, so `log` and `headroom` drop their duplicate descriptors before `io` joins the
+    // worker thread and releases file locks.
+    io: IoWorker,
 }
 
 impl CacheFiles {
@@ -191,7 +193,6 @@ impl CacheFiles {
         chunks_per_file: u32,
     ) -> Result<Self> {
         Ok(Self {
-            io,
             chunks: Arc::new(DiskChunks::new(files, chunks_per_file)?),
             #[cfg(unix)]
             first_file: None,
@@ -200,6 +201,7 @@ impl CacheFiles {
             headroom: None,
             quarantined: AtomicBool::new(false),
             quarantine_swept: Mutex::new(false),
+            io,
         })
     }
 

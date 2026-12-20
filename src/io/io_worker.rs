@@ -27,13 +27,27 @@ pub struct IoWorker {
 }
 
 /// The thread holds no `IoWorker` itself, so the join never waits on itself.
-struct WorkerThread(Option<JoinHandle<()>>);
+struct WorkerThread {
+    thread: Option<JoinHandle<()>>,
+    #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+    unlock_on_drop: Vec<OpenFile>,
+}
 
 impl Drop for WorkerThread {
     fn drop(&mut self) {
-        if let Some(thread) = self.0.take() {
+        if let Some(thread) = self.thread.take() {
             // A panic on the worker thread was reported where it happened.
             let _ = thread.join();
+        }
+        // Release open-file-description `flock`s synchronously after joining the worker thread
+        // (and only when the last `IoWorker` drops). Without an explicit `unlock()`, both Linux
+        // `io-wq` (`cq.tail` published nanoseconds before `fput`) and concurrent subprocess spawns
+        // (`fork`/`posix_spawn` transiently duplicating open descriptors before `CLOEXEC` closes
+        // on `exec`) can keep the kernel file reference above zero briefly after userspace closes
+        // its descriptors. Unlocking here never releases a live owner's lock on early worker exit.
+        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+        for file in &self.unlock_on_drop {
+            let _ = file.unlock();
         }
     }
 }
@@ -55,9 +69,17 @@ impl IoWorker {
         if files.is_empty() {
             return Err(Error::InvalidArgument("an I/O worker needs a file"));
         }
-        Self::start(queue_depth, move |rx| {
-            new_backend(files, queue_depth.get(), rx)
-        })
+        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+        let unlock_on_drop = files
+            .iter()
+            .map(OpenFile::try_clone)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Self::start(
+            queue_depth,
+            #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+            unlock_on_drop,
+            move |rx| new_backend(files, queue_depth.get(), rx),
+        )
     }
 
     pub(crate) fn queue_depth(&self) -> NonZeroU32 {
@@ -67,6 +89,8 @@ impl IoWorker {
     #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
     fn start<D: IoDriver>(
         queue_depth: NonZeroU32,
+        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+        unlock_on_drop: Vec<OpenFile>,
         backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<BackendLoop<D>> + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
@@ -92,10 +116,20 @@ impl IoWorker {
             Ok(Ok(())) => Ok(Self {
                 tx,
                 queue_depth,
-                _thread: Arc::new(WorkerThread(Some(thread))),
+                _thread: Arc::new(WorkerThread {
+                    thread: Some(thread),
+                    #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+                    unlock_on_drop,
+                }),
             }),
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err(worker_disconnected_error()),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(worker_disconnected_error())
+            }
         }
     }
 
@@ -424,6 +458,105 @@ mod test {
                 done_tx.send(()).unwrap();
             });
             done_rx.recv().expect("every read in flight completes");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn early_worker_exit_keeps_file_lock_until_owner_drops() {
+        use crate::io::common::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+        use crate::io::file_system::FileSystem;
+        use crate::io::io_task::WorkerRequest;
+        use crate::io::sync::mpsc;
+
+        struct FailingSubmitDriver {
+            _file: OpenFile,
+            dropped_tx: Option<mpsc::Sender<()>>,
+        }
+
+        impl Drop for FailingSubmitDriver {
+            fn drop(&mut self) {
+                if let Some(tx) = self.dropped_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        impl IoDriver for FailingSubmitDriver {
+            fn available_submission_slots(&mut self) -> usize {
+                1
+            }
+
+            fn push(&mut self, _entry: SubmissionEntry) -> crate::Result<()> {
+                Ok(())
+            }
+
+            fn submit(&mut self) -> crate::Result<()> {
+                Err(Error::Io(std::io::Error::other("submit failed")))
+            }
+
+            fn unsubmitted(&mut self) -> usize {
+                1
+            }
+
+            fn pop_completion(&mut self) -> Option<CompletionEvent> {
+                None
+            }
+
+            fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {}
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let fs = FileSystem::default();
+            #[cfg(not(feature = "shuttle"))]
+            let _dir = tempfile::tempdir().unwrap();
+            #[cfg(not(feature = "shuttle"))]
+            let path_buf = _dir.path().join("locked.cache");
+            #[cfg(not(feature = "shuttle"))]
+            let path: &std::path::Path = &path_buf;
+            #[cfg(feature = "shuttle")]
+            let path: &std::path::Path = std::path::Path::new("locked.cache");
+
+            let file = fs.open_cache_file(path, false).unwrap();
+            file.try_lock().unwrap();
+            let headroom_file = file.try_clone().unwrap();
+            #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+            let unlock_on_drop = vec![file.try_clone().unwrap()];
+
+            let (dropped_tx, dropped_rx) = mpsc::channel();
+            let worker = IoWorker::start(
+                NonZero::new(4).unwrap(),
+                #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+                unlock_on_drop,
+                move |rx| {
+                    Ok(BackendLoop::new(
+                        4,
+                        rx,
+                        FailingSubmitDriver {
+                            _file: file,
+                            dropped_tx: Some(dropped_tx),
+                        },
+                    ))
+                },
+            )
+            .unwrap();
+
+            let buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+            assert!(block_on(worker.read_at(buf, FilePosition::new(0, 0)).unwrap()).is_err());
+            dropped_rx.recv().unwrap();
+
+            let probe = fs.open_existing(path, true).unwrap();
+            assert!(
+                matches!(probe.try_lock(), Err(Error::Busy)),
+                "file lock must stay held after early worker exit while owner is alive"
+            );
+
+            drop(headroom_file);
+            drop(worker);
+
+            probe
+                .try_lock()
+                .expect("file lock must be released once cloned descriptor and IoWorker drop");
         });
     }
 }
