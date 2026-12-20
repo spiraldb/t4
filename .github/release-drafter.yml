@@ -6,66 +6,34 @@ categories:
       labels:
         - "changelog/skip"
         - "changelog/ci"
-        - "skip-changelog"
 
   # Breaking changes and features trigger a minor bump while on 0.x.
-  - title: "⚠️ Breaking Changes"
+  - title: "⚠️ Breaks"
     semver-increment: "minor"
-    exclusive: true
     when:
-      - conventional:
-          breaking: true
-      - label: "changelog/break"
+      label: "changelog/break"
+  - title: "🚧 Deprecation"
+    when:
+      label: "changelog/deprecation"
   - title: "✨ Features"
     semver-increment: "minor"
     when:
-      - conventional:
-          type: "feat"
-      - labels:
-          - "changelog/feature"
-          - "enhancement"
+      label: "changelog/feature"
   - title: "🚀 Performance"
     when:
-      - conventional:
-          type: "perf"
-      - label: "changelog/performance"
+      label: "changelog/performance"
   - title: "🐛 Bug Fixes"
     collapse-after: 8
     when:
-      - conventional:
-          type: "fix"
-      - labels:
-          - "changelog/fix"
-          - "bug"
-  - title: "🛡️ Verification & Testing"
-    collapse-after: 8
-    when:
-      - conventional:
-          types:
-            - "verify"
-            - "test"
-      - label: "changelog/verify"
+      label: "changelog/fix"
   - title: "📖 Documentation"
     collapse-after: 3
     when:
-      - conventional:
-          type: "docs"
-      - labels:
-          - "changelog/docs"
-          - "documentation"
+      label: "changelog/docs"
   - title: "🧰 Maintenance"
     collapse-after: 3
     when:
-      - conventional:
-          types:
-            - "chore"
-            - "ci"
-            - "bench"
-            - "build"
-            - "refactor"
-      - labels:
-          - "changelog/chore"
-          - "chore"
+      label: "changelog/chore"
 
   # Require an explicit "major" label to trigger a major version bump.
   - type: "version-resolver"
