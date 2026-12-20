@@ -1,4 +1,5 @@
 use std::num::{NonZeroU8, NonZeroU64};
+use std::time::Duration;
 
 use crate::io::test_schedule::TestSchedule;
 use bytes::Bytes;
@@ -6,7 +7,7 @@ use futures_util::FutureExt;
 use futures_util::future::{Either, ready, select};
 use shuttle::future::block_on;
 
-use super::{GetQueue, GetTurn};
+use super::{GetQueue, GetTurn, JoinedOutcome, Sleep};
 use crate::cache::FileVersionId;
 use crate::cache::cache_stores::{FileVersionKey, VersionIdSource};
 use crate::io::sync::{Arc, thread};
@@ -32,7 +33,10 @@ fn blocks(from: u64, to: u64) -> Bytes {
 async fn fetch(queue: &Arc<GetQueue>, block: u64) -> Bytes {
     let own = block * BLOCK..(block + 1) * BLOCK;
     loop {
-        match queue.turn(file(), own.clone(), NonZeroU8::MIN).await {
+        match queue
+            .turn(file(), own.clone(), NonZeroU8::MIN, true, None)
+            .await
+        {
             GetTurn::Send { place, mut joined } => {
                 assert!(queue.in_flight() <= MOST);
                 let from = joined.start().unwrap_or(own.start) / BLOCK;
@@ -53,7 +57,11 @@ async fn fetch(queue: &Arc<GetQueue>, block: u64) -> Bytes {
 #[test]
 fn shuttle_gets_take_turns_merge_and_hand_their_bytes_over() {
     explore(|| {
-        let queue = Arc::new(GetQueue::new(NonZeroU64::new(MOST).unwrap(), 2 * BLOCK));
+        let queue = Arc::new(GetQueue::new(
+            NonZeroU64::new(MOST).unwrap(),
+            2 * BLOCK,
+            false,
+        ));
         let fetches: Vec<_> = (0..4)
             .map(|block| {
                 let queue = Arc::clone(&queue);
@@ -67,7 +75,7 @@ fn shuttle_gets_take_turns_merge_and_hand_their_bytes_over() {
             let queue = Arc::clone(&queue);
             thread::spawn(move || {
                 let own = 9 * BLOCK..10 * BLOCK;
-                let turn = queue.turn(file(), own, NonZeroU8::MIN).boxed();
+                let turn = queue.turn(file(), own, NonZeroU8::MIN, true, None).boxed();
                 if let Either::Left((turn, _)) = block_on(select(turn, ready(()))) {
                     drop(turn);
                 }
@@ -78,5 +86,70 @@ fn shuttle_gets_take_turns_merge_and_hand_their_bytes_over() {
         }
         quitter.join().unwrap();
         assert_eq!((queue.in_flight(), queue.waiting()), (0, 0));
+    });
+}
+
+#[test]
+fn shuttle_timed_out_turns_and_joined_waits_never_leak_in_flight() {
+    explore(|| {
+        let queue = Arc::new(GetQueue::new(
+            NonZeroU64::new(MOST).unwrap(),
+            2 * BLOCK,
+            true,
+        ));
+        let timeout = Duration::from_millis(1);
+        let sleep: Sleep = Arc::new(|_| {
+            Box::pin(async {
+                shuttle::future::yield_now().await;
+            })
+        });
+        let fetches: Vec<_> = (0..4)
+            .map(|block| {
+                let queue = Arc::clone(&queue);
+                let sleep = Arc::clone(&sleep);
+                thread::spawn(move || {
+                    let own = block * BLOCK..(block + 1) * BLOCK;
+                    let got = block_on(async {
+                        let wait = Some((timeout, &sleep));
+                        let mut allow_merge = true;
+                        loop {
+                            match queue
+                                .turn(file(), own.clone(), NonZeroU8::MIN, allow_merge, wait)
+                                .await
+                            {
+                                GetTurn::Send { place, mut joined } => {
+                                    let from = joined.start().unwrap_or(own.start) / BLOCK;
+                                    let mut body = blocks(from, block + 1);
+                                    place.note_progress();
+                                    joined.take_front(&mut body);
+                                    drop(place);
+                                    return body;
+                                }
+                                GetTurn::Joined(get) => match get.wait_bytes(wait).await {
+                                    JoinedOutcome::Bytes(pieces) => return pieces.concat().into(),
+                                    JoinedOutcome::Abandoned => continue,
+                                    JoinedOutcome::TimedOut => {
+                                        allow_merge = false;
+                                        continue;
+                                    }
+                                },
+                            }
+                        }
+                    });
+                    assert_eq!(got, blocks(block, block + 1), "block {block}'s own bytes");
+                })
+            })
+            .collect();
+        for fetch in fetches {
+            fetch.join().unwrap();
+        }
+        assert_eq!(
+            (
+                queue.in_flight(),
+                queue.stalled_in_flight(),
+                queue.waiting()
+            ),
+            (0, 0, 0)
+        );
     });
 }
