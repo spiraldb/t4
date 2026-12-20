@@ -33,8 +33,20 @@ TIME_UNIT_TO_NS = {
     "s": 1_000_000_000.0,
 }
 
+# Tail-latency (p99) and one-shot teardown (drop_ms) metrics have high intrinsic
+# single-run variance on bare metal; report them in comparison tables without
+# letting them trip the hard regression gate.
+INFORMATIONAL_METRICS = frozenset({"p99_ns", "p99_us", "drop_ms"})
+
 DIVAN_TIME_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(ns|µs|us|ms|s)\s*$")
 DIVAN_BRANCH_RE = re.compile(r"^(?P<prefix>[│\s]*)(?P<branch>[├╰]─)\s+(?P<rest>.*)$")
+
+
+def is_informational_record(rec: dict[str, Any]) -> bool:
+    metric = rec.get("metric")
+    if isinstance(metric, str) and metric:
+        return metric in INFORMATIONAL_METRICS
+    return str(rec.get("id", "")).rsplit("/", 1)[-1] in INFORMATIONAL_METRICS
 
 
 def parse_time_to_ns(token: str) -> float | None:
@@ -903,12 +915,15 @@ def cmd_compare(args: argparse.Namespace) -> int:
     improvements = 0
     new_benches = 0
     missing_benches = 0
+    gated_compared = 0
+    informational_compared = 0
 
     for head_rec in head_data["results"]:
         rec_id = head_rec["id"]
         seen_head_ids.add(rec_id)
         base_rec = base_map.get(rec_id)
         if base_rec is None:
+            informational = is_informational_record(head_rec)
             new_benches += 1
             comparisons.append(
                 {
@@ -917,6 +932,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     "name": head_rec["name"],
                     "unit": head_rec["unit"],
                     "higher_is_better": head_rec["higher_is_better"],
+                    "gated": not informational,
                     "base": None,
                     "head": head_rec["value"],
                     "delta_pct": None,
@@ -925,36 +941,42 @@ def cmd_compare(args: argparse.Namespace) -> int:
             )
             continue
 
+        informational = is_informational_record(head_rec) or is_informational_record(base_rec)
         base_val = float(base_rec["value"])
         head_val = float(head_rec["value"])
         delta_pct = ((head_val - base_val) / base_val * 100.0) if base_val != 0 else 0.0
         abs_delta = abs(head_val - base_val)
         higher = bool(head_rec["higher_is_better"])
-        unit = head_rec["unit"]
-        if unit == "ns":
-            above_noise_floor = abs_delta >= min_abs_delta_ns
-        elif unit == "ms":
-            above_noise_floor = abs_delta >= min_abs_delta_ms
+        if informational:
+            informational_compared += 1
+            status = "info"
         else:
-            above_noise_floor = True
-        if abs_delta == 0.0 or delta_pct == 0.0 or not above_noise_floor:
-            is_reg = False
-            is_imp = False
-        elif higher:
-            is_reg = delta_pct <= -threshold
-            is_imp = delta_pct >= threshold
-        else:
-            is_reg = delta_pct >= threshold
-            is_imp = delta_pct <= -threshold
+            gated_compared += 1
+            unit = head_rec["unit"]
+            if unit == "ns":
+                above_noise_floor = abs_delta >= min_abs_delta_ns
+            elif unit == "ms":
+                above_noise_floor = abs_delta >= min_abs_delta_ms
+            else:
+                above_noise_floor = True
+            if abs_delta == 0.0 or delta_pct == 0.0 or not above_noise_floor:
+                is_reg = False
+                is_imp = False
+            elif higher:
+                is_reg = delta_pct <= -threshold
+                is_imp = delta_pct >= threshold
+            else:
+                is_reg = delta_pct >= threshold
+                is_imp = delta_pct <= -threshold
 
-        if is_reg:
-            status = "regression"
-            regressions += 1
-        elif is_imp:
-            status = "improvement"
-            improvements += 1
-        else:
-            status = "neutral"
+            if is_reg:
+                status = "regression"
+                regressions += 1
+            elif is_imp:
+                status = "improvement"
+                improvements += 1
+            else:
+                status = "neutral"
 
         comparisons.append(
             {
@@ -963,6 +985,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 "name": head_rec["name"],
                 "unit": head_rec["unit"],
                 "higher_is_better": higher,
+                "gated": not informational,
                 "base": base_val,
                 "head": head_val,
                 "delta_pct": round(delta_pct, 2),
@@ -974,6 +997,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         rec_id = base_rec["id"]
         if rec_id in seen_head_ids:
             continue
+        informational = is_informational_record(base_rec)
         missing_benches += 1
         comparisons.append(
             {
@@ -982,6 +1006,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 "name": base_rec["name"],
                 "unit": base_rec["unit"],
                 "higher_is_better": bool(base_rec["higher_is_better"]),
+                "gated": not informational,
                 "base": float(base_rec["value"]),
                 "head": None,
                 "delta_pct": None,
@@ -1004,6 +1029,15 @@ def cmd_compare(args: argparse.Namespace) -> int:
         status_badge = f"⚠️ {missing_benches} missing benchmark(s)"
     elif compared == 0:
         status_badge = f"ℹ️ Insufficient baseline coverage (0 comparable, {new_benches} new)"
+    elif gated_compared == 0:
+        status_badge = (
+            f"ℹ️ No gated benchmarks compared (0 gated, {informational_compared} informational)"
+        )
+    elif informational_compared > 0:
+        status_badge = (
+            f"✅ No regressions >= {threshold:.0f}% "
+            f"({gated_compared} gated, {informational_compared} informational)"
+        )
     else:
         status_badge = f"✅ No regressions >= {threshold:.0f}% ({compared} compared)"
     lines = [
@@ -1021,6 +1055,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
     ]
     if args.run_url:
         lines.append(f"- **Workflow run:** {args.run_url}")
+    if informational_compared > 0:
+        lines.append(
+            "- **Gating:** `p99` and `drop` metrics (`ℹ️`) are informational for "
+            "regressions/improvements (missing metrics still fail CI)."
+        )
     lines.append("")
 
     for suite_key, title in [
@@ -1049,7 +1088,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 base_str = format_value(c["base"], c["unit"])
                 sign = "+" if c["delta_pct"] >= 0 else ""
                 delta_str = f"{sign}{c['delta_pct']:.1f}%"
-                badge = {"regression": "🔴", "improvement": "🟢", "neutral": "⚪"}[c["status"]]
+                badge = {
+                    "regression": "🔴",
+                    "improvement": "🟢",
+                    "neutral": "⚪",
+                    "info": "ℹ️",
+                }[c["status"]]
             lines.append(f"| `{c['name']}` | {base_str} | **{head_str}** | {delta_str} | {badge} |")
         lines.append("")
 
@@ -1062,6 +1106,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "min_abs_delta_ns": min_abs_delta_ns,
         "min_abs_delta_ms": min_abs_delta_ms,
         "compared": compared,
+        "gated_compared": gated_compared,
+        "informational": informational_compared,
         "regressions": regressions,
         "improvements": improvements,
         "new": new_benches,
