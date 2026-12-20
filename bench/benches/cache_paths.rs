@@ -21,6 +21,7 @@ use t4::{
     FileHandle, PAGE_SIZE_U64, RemoteByteStream, RemoteCache, RemoteFile, RemoteResult,
     RemoteStorage, T4Caching,
 };
+use t4_bench::request_cost::{CountedStore, RequestCounter};
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 #[cfg(feature = "mimalloc")]
@@ -601,4 +602,118 @@ fn contended_warm_ram_read(bencher: Bencher, len: u64) {
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
         .bench_refs(|lease| lease.fixture().read_hot(len));
+}
+
+struct RemoteWriteThroughFixture {
+    cache: RemoteCache,
+    storage: Arc<StaticRemoteStorage>,
+    payload: Bytes,
+    next_version: AtomicUsize,
+}
+
+impl RemoteWriteThroughFixture {
+    fn new(len: u64) -> Self {
+        let payload = WarmFixture::pattern_bytes(len);
+        let storage = Arc::new(StaticRemoteStorage::new(payload.clone()));
+        storage.seal();
+        let cache = RemoteCache::builder(Arc::clone(&storage) as Arc<dyn RemoteStorage>)
+            .with_memory_capacity(64 << 20)
+            .build()
+            .unwrap();
+        Self {
+            cache,
+            storage,
+            payload,
+            next_version: AtomicUsize::new(0),
+        }
+    }
+
+    fn next_version(&self) -> String {
+        let id = self.next_version.fetch_add(1, Ordering::Relaxed);
+        format!("v{id}")
+    }
+
+    fn admit_and_try_read(&self, version: String) {
+        let len = self.payload.len() as u64;
+        let file = block_on(
+            self.cache
+                .admit_committed("wt", Some(version), self.payload.clone()),
+        );
+        let bytes = file.try_read_memory(0..len).unwrap();
+        WarmFixture::assert_aligned(&bytes, 0, len);
+        divan::black_box(bytes);
+    }
+}
+
+impl Drop for RemoteWriteThroughFixture {
+    fn drop(&mut self) {
+        assert_eq!(
+            self.storage.get_count(),
+            0,
+            "admit_committed + try_read_memory must not hit backing storage"
+        );
+    }
+}
+
+struct T4WriteThroughFixture {
+    counter: Arc<RequestCounter>,
+    cache: T4Caching,
+    path: Path,
+    payload: Bytes,
+}
+
+impl T4WriteThroughFixture {
+    fn new(len: u64) -> Self {
+        let counter = Arc::new(RequestCounter::default());
+        let store = Arc::new(CountedStore::new(
+            Arc::new(InMemory::new()),
+            Arc::clone(&counter),
+        ));
+        let cache = T4Caching::builder(store)
+            .with_memory_capacity(64 << 20)
+            .with_write_through()
+            .build()
+            .unwrap();
+        Self {
+            counter,
+            cache,
+            path: Path::from("wt"),
+            payload: WarmFixture::pattern_bytes(len),
+        }
+    }
+
+    fn put_and_read(&self) {
+        let len = self.payload.len() as u64;
+        block_on(self.cache.put(&self.path, self.payload.clone().into())).unwrap();
+        let bytes = block_on(self.cache.get_range(&self.path, 0..len)).unwrap();
+        WarmFixture::assert_aligned(&bytes, 0, len);
+        divan::black_box(bytes);
+    }
+}
+
+impl Drop for T4WriteThroughFixture {
+    fn drop(&mut self) {
+        assert_eq!(
+            self.counter.counts().gets(),
+            0,
+            "write-through put + read-after-write must issue zero body GETs"
+        );
+    }
+}
+
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+fn remote_admit_committed_try_read(bencher: Bencher, len: u64) {
+    let fixture = RemoteWriteThroughFixture::new(len);
+    bencher
+        .counter(BytesCount::new(len))
+        .with_inputs(|| fixture.next_version())
+        .bench_local_values(|version| fixture.admit_and_try_read(version));
+}
+
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+fn t4_caching_write_through_put_read(bencher: Bencher, len: u64) {
+    let fixture = T4WriteThroughFixture::new(len);
+    bencher
+        .counter(BytesCount::new(len))
+        .bench_local(|| fixture.put_and_read());
 }
