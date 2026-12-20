@@ -45,19 +45,22 @@ jobs:
           done
 
           runs_json="$(gh api "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&per_page=50")"
-          main_runs_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and .conclusion != "cancelled" and .conclusion != "skipped")'
+          attempted_runs_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and .conclusion != "cancelled" and .conclusion != "skipped")'
 
           already_ran="$(jq -r --arg sha "${head_sha}" \
-            "[${main_runs_filter} | select(.head_sha == \$sha)] | any" \
+            "[${attempted_runs_filter} | select(.head_sha == \$sha)] | any" \
             <<< "${runs_json}")"
           if [[ "${already_ran}" == "true" ]]; then
             echo "main HEAD ${head_sha} already has a Benchmarks run; skipping."
             exit 0
           fi
 
+          # Query status=success directly so failed runs can never push the last successful
+          # main baseline out of the pagination window.
+          success_json="$(gh api "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&status=success&per_page=20")"
           last_sha="$(jq -r \
-            "[${main_runs_filter}] | .[0].head_sha // \"\"" \
-            <<< "${runs_json}")"
+            '[.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "push")] | .[0].head_sha // ""' \
+            <<< "${success_json}")"
           if [[ -n "${last_sha}" ]]; then
             if compare_json="$(gh api "repos/${GH_REPO}/compare/${last_sha}...${head_sha}" 2>/dev/null)"; then
               changed_relevant="$(jq -r '
@@ -82,7 +85,13 @@ jobs:
             fi
           fi
 
-          echo "Dispatching benchmarks.yml for main (${head_sha})..."
+          dispatch_args=(-f ref="main")
+          if [[ -n "${last_sha}" ]]; then
+            echo "Dispatching benchmarks.yml for main (${head_sha}, compare_base=${last_sha})..."
+            dispatch_args+=(-f "inputs[compare_base]=${last_sha}")
+          else
+            echo "Dispatching benchmarks.yml for main (${head_sha})..."
+          fi
           gh api --method POST \
             "repos/${GH_REPO}/actions/workflows/benchmarks.yml/dispatches" \
-            -f ref="main"
+            "${dispatch_args[@]}"

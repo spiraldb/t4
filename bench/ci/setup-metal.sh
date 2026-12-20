@@ -192,6 +192,180 @@ find_safe_disk_mount() {
     [[ -n "$first_safe" ]] && echo "$first_safe"
 }
 
+# Check whether a path equals or resides underneath a given directory.
+path_under_dir() {
+    local raw_path="$1" dir="${2%/}" resolved=""
+    [[ -n "$raw_path" ]] || return 1
+    if [[ "$raw_path" == "$dir" || "$raw_path" == "$dir/"* ]]; then
+        return 0
+    fi
+    if command -v readlink >/dev/null 2>&1; then
+        resolved="$(readlink -f "$raw_path" 2>/dev/null || true)"
+        [[ -n "$resolved" && ( "$resolved" == "$dir" || "$resolved" == "$dir/"* ) ]] && return 0
+    fi
+    return 1
+}
+
+# Check that a mounted directory contains no files or subdirectories other than an optional
+# empty, non-symlink top-level `lost+found` directory, failing closed on any stat/readdir error.
+is_empty_filesystem_root() {
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$1" <<'PY'
+import os, stat, sys
+
+root = sys.argv[1]
+try:
+    if not stat.S_ISDIR(os.lstat(root).st_mode):
+        sys.exit(1)
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name != "lost+found" or not entry.is_dir(follow_symlinks=False):
+                sys.exit(1)
+            with os.scandir(entry.path) as lf_entries:
+                if any(True for _ in lf_entries):
+                    sys.exit(1)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+# Dismantle RunsOn's pre-created /mnt/ephemeral md RAID0 when it is strictly backed by
+# EC2 NVMe Instance Storage, confirmed raid0, mounted at FSROOT=/, and completely empty/unused
+# by the runner, then format and mount each physical NVMe drive individually at /mnt/t4/<n> so
+# t4 can exercise multi-drive ChunkStriping + multi-fd io_uring.
+dismantle_unused_ephemeral_raid() {
+    local ephemeral="/mnt/ephemeral"
+    mountpoint -q "$ephemeral" 2>/dev/null || return 0
+
+    local src fsroot md_kname raid_level=""
+    src="$(findmnt --nofsroot -no SOURCE --mountpoint "$ephemeral" 2>/dev/null || true)"
+    fsroot="$(findmnt -no FSROOT --mountpoint "$ephemeral" 2>/dev/null || true)"
+    [[ -n "$src" && -b "$src" ]] || return 0
+    if [[ "$fsroot" != "/" ]]; then
+        echo "setup-metal.sh: ${ephemeral} is a bind/sub-tree mount (FSROOT='${fsroot:-unknown}'); keeping existing mount" >&2
+        return 0
+    fi
+    md_kname="$(lsblk -ndo KNAME "$src" 2>/dev/null || true)"
+    [[ "$md_kname" == md* && -d "/sys/block/${md_kname}/slaves" ]] || return 0
+
+    if [[ -r "/sys/block/${md_kname}/md/level" ]]; then
+        raid_level="$(tr -d '[:space:]' < "/sys/block/${md_kname}/md/level")"
+    fi
+    if [[ "$raid_level" != "raid0" ]]; then
+        echo "setup-metal.sh: ${ephemeral} (/dev/${md_kname}) level is '${raid_level:-unknown}', not raid0; keeping existing mount" >&2
+        return 0
+    fi
+
+    if ! verify_instance_nvme_source "/dev/${md_kname}"; then
+        echo "setup-metal.sh: ${ephemeral} (${src}) is not strictly EC2 NVMe instance storage; keeping existing mount" >&2
+        return 0
+    fi
+
+    local slave slave_name holder
+    local md_slaves=()
+    for slave in "/sys/block/${md_kname}/slaves"/*; do
+        [[ -e "$slave" ]] || continue
+        slave_name="$(basename "$slave")"
+        if ! is_instance_nvme "$slave_name" || [[ ! -b "/dev/${slave_name}" ]]; then
+            echo "setup-metal.sh: ${ephemeral} slave ${slave_name} is not a raw EC2 NVMe disk; keeping existing mount" >&2
+            return 0
+        fi
+        for holder in "/sys/block/${slave_name}/holders"/*; do
+            [[ -e "$holder" ]] || continue
+            if [[ "$(basename "$holder")" != "$md_kname" ]]; then
+                echo "setup-metal.sh: ${ephemeral} slave ${slave_name} has another holder ($(basename "$holder")); keeping existing mount" >&2
+                return 0
+            fi
+        done
+        md_slaves+=("$slave_name")
+    done
+    [[ ${#md_slaves[@]} -gt 0 ]] || return 0
+
+    local env_path
+    for env_path in "${GITHUB_WORKSPACE:-}" "${RUNNER_TEMP:-}" "${HOME:-}" "${PWD:-}"; do
+        if path_under_dir "$env_path" "$ephemeral"; then
+            echo "setup-metal.sh: ${ephemeral} is in use by runner path (${env_path}); keeping existing mount" >&2
+            return 0
+        fi
+    done
+
+    local submounts=""
+    submounts="$(findmnt --nofsroot -rn -R -o TARGET "$ephemeral" 2>/dev/null || true)"
+    if [[ "$(printf '%s\n' "$submounts" | awk 'NF' | wc -l)" -gt 1 ]]; then
+        echo "setup-metal.sh: ${ephemeral} has active submounts; keeping existing mount" >&2
+        return 0
+    fi
+
+    if command -v fuser >/dev/null 2>&1 && fuser -m "$ephemeral" >/dev/null 2>&1; then
+        echo "setup-metal.sh: ${ephemeral} is busy (fuser reported active processes); keeping existing mount" >&2
+        return 0
+    fi
+
+    # Require positive evidence that the mounted filesystem root is readable and empty
+    # (allowing only an empty, non-symlink top-level `lost+found` directory).
+    if ! is_empty_filesystem_root "$ephemeral"; then
+        echo "setup-metal.sh: ${ephemeral} is non-empty or unreadable; keeping existing mount" >&2
+        return 0
+    fi
+
+    if ! command -v mdadm >/dev/null 2>&1; then
+        echo "setup-metal.sh: mdadm not found; keeping existing ${ephemeral} mount" >&2
+        return 0
+    fi
+
+    # Ensure mkfs.xfs is installed BEFORE unmounting or stopping the array.
+    if ! command -v mkfs.xfs >/dev/null 2>&1; then
+        if ! (apt-get update -qq && apt-get install -y -qq xfsprogs >/dev/null); then
+            echo "setup-metal.sh: xfsprogs unavailable; keeping existing ${ephemeral} mount" >&2
+            return 0
+        fi
+    fi
+
+    if ! umount "$ephemeral" 2>/dev/null; then
+        echo "setup-metal.sh: failed to unmount ${ephemeral} (busy); keeping existing mount" >&2
+        return 0
+    fi
+
+    if ! mdadm --stop "/dev/${md_kname}" >/dev/null 2>&1; then
+        echo "setup-metal.sh: mdadm --stop /dev/${md_kname} failed; remounting ${ephemeral}" >&2
+        mount "/dev/${md_kname}" "$ephemeral" 2>/dev/null || true
+        return 0
+    fi
+    command -v udevadm >/dev/null 2>&1 && udevadm settle 2>/dev/null || true
+
+    local slave_dev mount_point next_idx="$mount_index"
+    local staged_mounts=()
+    local staged_disks=()
+    for slave_name in "${md_slaves[@]}"; do
+        slave_dev="/dev/${slave_name}"
+        mdadm --zero-superblock --force "$slave_dev" >/dev/null 2>&1 || true
+        command -v wipefs >/dev/null 2>&1 && wipefs -a "$slave_dev" >/dev/null 2>&1 || true
+        while mountpoint -q "/mnt/t4/${next_idx}" 2>/dev/null; do
+            next_idx=$((next_idx + 1))
+        done
+        mount_point="/mnt/t4/${next_idx}"
+        next_idx=$((next_idx + 1))
+        if ! mkfs.xfs -f -K "$slave_dev" >/dev/null || ! mkdir -p "$mount_point" || ! mount -o noatime "$slave_dev" "$mount_point"; then
+            echo "setup-metal.sh: fatal error formatting/mounting ${slave_dev} at ${mount_point} after stopping /dev/${md_kname}" >&2
+            local m
+            for m in "${staged_mounts[@]+"${staged_mounts[@]}"}"; do
+                umount "$m" 2>/dev/null || true
+            done
+            exit 1
+        fi
+        chmod 1777 "$mount_point"
+        staged_mounts+=("$mount_point")
+        staged_disks+=("$slave_name")
+    done
+
+    mount_index="$next_idx"
+    nvme_dirs+=("${staged_mounts[@]}")
+    for slave_name in "${staged_disks[@]}"; do
+        handled_disks["$slave_name"]=1
+    done
+    echo "setup-metal.sh: dismantled empty ${ephemeral} (/dev/${md_kname}) into ${#staged_mounts[@]} physical NVMe drives" >&2
+}
+
 nvme_dirs=()
 nvme_backed="false"
 
@@ -208,8 +382,12 @@ done
 if [[ ${#raw_nvmes[@]} -gt 0 ]]; then
     mount_index=0
     declare -A seen_mounts=()
+    declare -A handled_disks=()
+
+    dismantle_unused_ephemeral_raid
 
     for disk in "${raw_nvmes[@]}"; do
+        [[ -n "${handled_disks[$disk]:-}" ]] && continue
         dev="/dev/${disk}"
         existing_mount="$(find_safe_disk_mount "$disk" || true)"
         if [[ -n "$existing_mount" ]]; then

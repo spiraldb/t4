@@ -8,6 +8,11 @@
 //!   verifying strictly 1 GET per file (issue #83).
 //! - `warm-ram`: synchronous `FileHandle::try_read_memory` and async `FileHandle::read` hot RAM
 //!   hits, verifying 0 source GETs and 4 KiB offset alignment (issues #78, #80).
+//! - `warm-contended`: multi-worker contended RAM reads with a skewed hot block (50% block 0,
+//!   50% striped), stressing `ChunkTable::pin`/`unpin`, `Clock::mark_referenced`, and `CallerPins`.
+//! - `simulated-network`: `SimulatedStore` with 64 KiB piece streaming exercising `InFlight`
+//!   coalescing + `GetQueue` merging (`net_coalesce_and_merge`) and deterministic straggler
+//!   racing with `RaceStragglers` + `with_sleep` (`net_straggler_raced`).
 //!
 //! ```text
 //! cargo run --release -p t4-bench --bin tier_workload -- \
@@ -16,6 +21,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Write};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -24,14 +30,18 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
+use futures_util::FutureExt;
+use futures_util::future::try_join_all;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use t4::policy::{ClockPolicy, FetchRuns};
-use t4::{PAGE_SIZE_U64, T4Caching};
+use t4::policy::{Admit, ClockPolicy, FetchRuns, FixedPlacementPolicy, RaceStragglers, ReadIntent};
+use t4::{FileHandle, PAGE_SIZE_U64, T4Caching};
 use t4_bench::Error;
 use t4_bench::host_counters::{HostCounters, HostProbe};
 use t4_bench::request_cost::{CountedStore, RequestCounter};
+use t4_bench::simulated_store::{NetworkModel, SimulatedStore};
 use t4_bench::synthetic_objects::SyntheticObjects;
+use tokio::sync::Barrier;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -40,6 +50,8 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const BLOCK_BYTES: u64 = 1 << 20;
 const POINT_BYTES: u64 = 4 << 10;
 const UNALIGNED_OFFSET: u64 = 137;
+const STREAM_PIECE_BYTES: usize = 64 << 10;
+const MERGE_CAP_BYTES: u64 = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ScenarioFilter {
@@ -48,6 +60,8 @@ enum ScenarioFilter {
     ColdBypass,
     ColdTail,
     WarmRam,
+    WarmContended,
+    SimulatedNetwork,
 }
 
 impl ScenarioFilter {
@@ -98,10 +112,23 @@ struct WorkloadConfig {
     warm_blocks: u64,
     warm_4k_iters: u64,
     warm_1m_iters: u64,
+    contended_workers: usize,
+    contended_4k_iters_per_worker: u64,
+    contended_1m_iters_per_worker: u64,
+    net_coalesce_readers: usize,
+    net_coalesce_blocks: u64,
+    net_coalesce_reads_per_reader: usize,
+    net_coalesce_first_byte: Duration,
+    net_straggler_measured_reads: u64,
+    net_straggler_in_flight: usize,
+    net_straggler_first_byte: Duration,
+    net_straggler_extra_delay: Duration,
+    net_straggler_every: NonZeroU64,
 }
 
 impl WorkloadConfig {
     fn from_args(args: &Args) -> Self {
+        let straggler_every = NonZeroU64::new(16).expect("non-zero straggler cadence");
         if args.smoke {
             Self {
                 dirs: args.dir.clone(),
@@ -120,6 +147,18 @@ impl WorkloadConfig {
                 warm_blocks: 4,
                 warm_4k_iters: 1_000,
                 warm_1m_iters: 128,
+                contended_workers: 4,
+                contended_4k_iters_per_worker: 500,
+                contended_1m_iters_per_worker: 128,
+                net_coalesce_readers: 8,
+                net_coalesce_blocks: 16,
+                net_coalesce_reads_per_reader: 4,
+                net_coalesce_first_byte: Duration::from_millis(4),
+                net_straggler_measured_reads: 48,
+                net_straggler_in_flight: 4,
+                net_straggler_first_byte: Duration::from_millis(1),
+                net_straggler_extra_delay: Duration::from_millis(15),
+                net_straggler_every: straggler_every,
             }
         } else {
             Self {
@@ -139,6 +178,18 @@ impl WorkloadConfig {
                 warm_blocks: 32,
                 warm_4k_iters: 100_000,
                 warm_1m_iters: 16_384,
+                contended_workers: 32,
+                contended_4k_iters_per_worker: 8_192,
+                contended_1m_iters_per_worker: 2_048,
+                net_coalesce_readers: 64,
+                net_coalesce_blocks: 64,
+                net_coalesce_reads_per_reader: 4,
+                net_coalesce_first_byte: Duration::from_millis(4),
+                net_straggler_measured_reads: 128,
+                net_straggler_in_flight: 8,
+                net_straggler_first_byte: Duration::from_millis(2),
+                net_straggler_extra_delay: Duration::from_millis(40),
+                net_straggler_every: straggler_every,
             }
         }
     }
@@ -258,7 +309,7 @@ impl CaseResult {
 
     fn summary_line(&self) -> String {
         format!(
-            "{:<26} {:>7.2} GB/s ({:>9.0} ops/s) in {:>7.1} ms | p50 {:>8} ns, p99 {:>8} ns | GETs {:>5}, fetched {:.2} MiB / asked {:.2} MiB",
+            "{:<34} {:>7.2} GB/s ({:>9.0} ops/s) in {:>7.1} ms | p50 {:>8} ns, p99 {:>8} ns | GETs {:>5}, fetched {:.2} MiB / asked {:.2} MiB",
             self.name,
             self.gb_per_s(),
             self.ops_per_s(),
@@ -272,13 +323,136 @@ impl CaseResult {
     }
 }
 
+struct WarmRamFixture {
+    cache_files: Vec<PathBuf>,
+    counter: Arc<RequestCounter>,
+    handle: Arc<FileHandle>,
+    cache: T4Caching,
+}
+
+impl WarmRamFixture {
+    async fn open(
+        config: &WorkloadConfig,
+        objects: &Arc<SyntheticObjects>,
+        cache_name: &str,
+    ) -> Result<Self, Error> {
+        let cache_files = config.cache_files(cache_name);
+        WorkloadConfig::remove_files(&cache_files)?;
+
+        let path = Path::from("warm/hot.vortex");
+        let counter = Arc::new(RequestCounter::default());
+        let store = Arc::new(CountedStore::new(
+            Arc::clone(objects) as Arc<dyn ObjectStore>,
+            Arc::clone(&counter),
+        ));
+        let memory_bytes = (config.warm_blocks + 4).max(8) * BLOCK_BYTES;
+        let cache = T4Caching::builder(store as Arc<dyn ObjectStore>)
+            .with_memory_capacity(memory_bytes)
+            .with_disk_file(&cache_files[0], memory_bytes)
+            .with_direct_io(config.direct_io)
+            .build()?;
+        let meta = objects.head(&path).await?;
+        let handle = Arc::new(cache.open_listed(meta));
+
+        for block in 0..config.warm_blocks {
+            let start = block * BLOCK_BYTES;
+            let bytes = handle.read(start..start + BLOCK_BYTES, None).await?;
+            WorkloadRunner::assert_aligned(&bytes, start, BLOCK_BYTES)?;
+        }
+
+        Ok(Self {
+            cache_files,
+            counter,
+            handle,
+            cache,
+        })
+    }
+
+    fn close(self) -> Result<(), Error> {
+        drop(self.handle);
+        drop(self.cache);
+        WorkloadConfig::remove_files(&self.cache_files)
+    }
+}
+
 struct WorkloadRunner<'a> {
     config: &'a WorkloadConfig,
+    objects: Arc<SyntheticObjects>,
 }
 
 impl<'a> WorkloadRunner<'a> {
-    fn new(config: &'a WorkloadConfig) -> Self {
-        Self { config }
+    const TAIL_FILE_SIZE: u64 = 4 * BLOCK_BYTES;
+
+    fn new(config: &'a WorkloadConfig, scenario: ScenarioFilter) -> Self {
+        let objects = Arc::new(Self::build_objects(config, scenario));
+        Self { config, objects }
+    }
+
+    fn spillover_paths(config: &WorkloadConfig) -> Vec<(Path, u64)> {
+        let file_count = config
+            .spillover_blocks
+            .div_ceil(config.spillover_file_blocks);
+        (0..file_count)
+            .map(|index| {
+                let blocks = config
+                    .spillover_file_blocks
+                    .min(config.spillover_blocks - index * config.spillover_file_blocks);
+                (
+                    Path::from(format!("spillover/part-{index:04}.vortex")),
+                    blocks * BLOCK_BYTES,
+                )
+            })
+            .collect()
+    }
+
+    fn tail_paths(config: &WorkloadConfig) -> Vec<Path> {
+        (0..config.tail_files)
+            .map(|index| {
+                let ext = if index % 2 == 0 { "parquet" } else { "vortex" };
+                Path::from(format!("tables/part-{index:04}.{ext}"))
+            })
+            .collect()
+    }
+
+    fn build_objects(config: &WorkloadConfig, scenario: ScenarioFilter) -> SyntheticObjects {
+        let mut entries = Vec::new();
+        if scenario.includes(ScenarioFilter::SpilloverScan) {
+            entries.extend(Self::spillover_paths(config));
+        }
+        if scenario.includes(ScenarioFilter::ColdBypass) {
+            entries.push((
+                Path::from("vectors/embeddings.vortex"),
+                config.bypass_reads * BLOCK_BYTES,
+            ));
+        }
+        if scenario.includes(ScenarioFilter::ColdTail) {
+            entries.extend(
+                Self::tail_paths(config)
+                    .into_iter()
+                    .map(|path| (path, Self::TAIL_FILE_SIZE)),
+            );
+        }
+        if scenario.includes(ScenarioFilter::WarmRam)
+            || scenario.includes(ScenarioFilter::WarmContended)
+        {
+            entries.push((
+                Path::from("warm/hot.vortex"),
+                config.warm_blocks * BLOCK_BYTES,
+            ));
+        }
+        if scenario.includes(ScenarioFilter::SimulatedNetwork) {
+            let straggler_total_blocks =
+                RaceStragglers::HEARD as u64 + config.net_straggler_measured_reads;
+            entries.push((
+                Path::from("network/coalesce.vortex"),
+                config.net_coalesce_blocks * BLOCK_BYTES,
+            ));
+            entries.push((
+                Path::from("network/straggler.vortex"),
+                straggler_total_blocks * BLOCK_BYTES,
+            ));
+        }
+        SyntheticObjects::new(entries)
     }
 
     fn assert_aligned(bytes: &Bytes, offset: u64, expected_len: u64) -> Result<(), Error> {
@@ -328,20 +502,11 @@ impl<'a> WorkloadRunner<'a> {
         let cache_files = self.config.cache_files("t4-spillover.cache");
         WorkloadConfig::remove_files(&cache_files)?;
 
-        let file_count = self
-            .config
-            .spillover_blocks
-            .div_ceil(self.config.spillover_file_blocks);
-        let paths: Vec<Path> = (0..file_count)
-            .map(|index| Path::from(format!("spillover/part-{index:04}.vortex")))
+        let paths: Vec<Path> = Self::spillover_paths(self.config)
+            .into_iter()
+            .map(|(path, _)| path)
             .collect();
-        let objects = Arc::new(SyntheticObjects::new((0..file_count).map(|index| {
-            let blocks = self
-                .config
-                .spillover_file_blocks
-                .min(self.config.spillover_blocks - index * self.config.spillover_file_blocks);
-            (paths[index as usize].clone(), blocks * BLOCK_BYTES)
-        })));
+        let objects = Arc::clone(&self.objects);
         let counter = Arc::new(RequestCounter::default());
         let store = Arc::new(CountedStore::new(
             Arc::clone(&objects) as Arc<dyn ObjectStore>,
@@ -457,8 +622,7 @@ impl<'a> WorkloadRunner<'a> {
             WorkloadConfig::remove_files(&cache_files)?;
 
             let path = Path::from("vectors/embeddings.vortex");
-            let total_size = self.config.bypass_reads * BLOCK_BYTES;
-            let objects = Arc::new(SyntheticObjects::new([(path.clone(), total_size)]));
+            let objects = Arc::clone(&self.objects);
             let counter = Arc::new(RequestCounter::default());
             let store = Arc::new(CountedStore::new(
                 Arc::clone(&objects) as Arc<dyn ObjectStore>,
@@ -599,16 +763,9 @@ impl<'a> WorkloadRunner<'a> {
         let cache_files = self.config.cache_files("t4-tail.cache");
         WorkloadConfig::remove_files(&cache_files)?;
 
-        let file_size = 4 * BLOCK_BYTES;
-        let paths: Vec<Path> = (0..self.config.tail_files)
-            .map(|index| {
-                let ext = if index % 2 == 0 { "parquet" } else { "vortex" };
-                Path::from(format!("tables/part-{index:04}.{ext}"))
-            })
-            .collect();
-        let objects = Arc::new(SyntheticObjects::new(
-            paths.iter().map(|path| (path.clone(), file_size)),
-        ));
+        let file_size = Self::TAIL_FILE_SIZE;
+        let paths = Self::tail_paths(self.config);
+        let objects = Arc::clone(&self.objects);
         let counter = Arc::new(RequestCounter::default());
         let store = Arc::new(CountedStore::new(
             Arc::clone(&objects) as Arc<dyn ObjectStore>,
@@ -706,33 +863,7 @@ impl<'a> WorkloadRunner<'a> {
     }
 
     async fn run_warm_ram_reads(&self) -> Result<Vec<CaseResult>, Error> {
-        let cache_files = self.config.cache_files("t4-warm.cache");
-        WorkloadConfig::remove_files(&cache_files)?;
-
-        let path = Path::from("warm/hot.vortex");
-        let file_size = self.config.warm_blocks * BLOCK_BYTES;
-        let objects = Arc::new(SyntheticObjects::new([(path.clone(), file_size)]));
-        let counter = Arc::new(RequestCounter::default());
-        let store = Arc::new(CountedStore::new(
-            Arc::clone(&objects) as Arc<dyn ObjectStore>,
-            Arc::clone(&counter),
-        ));
-        let memory_bytes = (self.config.warm_blocks + 4).max(8) * BLOCK_BYTES;
-        let cache = T4Caching::builder(store as Arc<dyn ObjectStore>)
-            .with_memory_capacity(memory_bytes)
-            .with_disk_file(&cache_files[0], memory_bytes)
-            .with_direct_io(self.config.direct_io)
-            .build()?;
-        let meta = objects.head(&path).await?;
-        let handle = cache.open_listed(meta);
-
-        // Warm every block into RAM.
-        for block in 0..self.config.warm_blocks {
-            let start = block * BLOCK_BYTES;
-            let bytes = handle.read(start..start + BLOCK_BYTES, None).await?;
-            Self::assert_aligned(&bytes, start, BLOCK_BYTES)?;
-        }
-
+        let fixture = WarmRamFixture::open(self.config, &self.objects, "t4-warm.cache").await?;
         let probe = HostProbe::new(&[])?;
         let mut results = Vec::with_capacity(4);
         let cases = [
@@ -768,7 +899,7 @@ impl<'a> WorkloadRunner<'a> {
             } else {
                 UNALIGNED_OFFSET
             };
-            let counts_before = counter.counts();
+            let counts_before = fixture.counter.counts();
             let counters_before = probe.sample();
             let mut latencies = Vec::with_capacity(usize::try_from(iters)?);
             let started = Instant::now();
@@ -778,18 +909,19 @@ impl<'a> WorkloadRunner<'a> {
                 let range = start..start + len;
                 let op_start = Instant::now();
                 let bytes = if sync_probe {
-                    handle
+                    fixture
+                        .handle
                         .try_read_memory(range.clone())
                         .ok_or_else(|| format!("{name}: unexpected RAM miss at {range:?}"))?
                 } else {
-                    handle.read(range.clone(), None).await?
+                    fixture.handle.read(range.clone(), None).await?
                 };
                 latencies.push(u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 Self::assert_aligned(&bytes, start, len)?;
                 std::hint::black_box(bytes);
             }
             let elapsed = started.elapsed();
-            let counts = counter.counts().since(&counts_before);
+            let counts = fixture.counter.counts().since(&counts_before);
             let moved = probe
                 .sample()
                 .zip(counters_before)
@@ -814,10 +946,424 @@ impl<'a> WorkloadRunner<'a> {
             });
         }
 
+        fixture.close()?;
+        Ok(results)
+    }
+
+    async fn run_warm_contended_reads(&self) -> Result<Vec<CaseResult>, Error> {
+        let fixture =
+            WarmRamFixture::open(self.config, &self.objects, "t4-warm-contended.cache").await?;
+        let probe = HostProbe::new(&[])?;
+        let mut results = Vec::with_capacity(2);
+        let cases = [
+            (
+                "warm_try_read_memory_contended_4k",
+                true,
+                POINT_BYTES,
+                self.config.contended_4k_iters_per_worker,
+            ),
+            (
+                "warm_file_read_contended_1m",
+                false,
+                BLOCK_BYTES,
+                self.config.contended_1m_iters_per_worker,
+            ),
+        ];
+
+        let worker_count = self.config.contended_workers;
+        let warm_blocks = self.config.warm_blocks;
+
+        for (name, sync_probe, len, iters_per_worker) in cases {
+            let offset_within = if len == BLOCK_BYTES {
+                0
+            } else {
+                UNALIGNED_OFFSET
+            };
+            let counts_before = fixture.counter.counts();
+            let total_ops = worker_count as u64 * iters_per_worker;
+            let handle = &fixture.handle;
+
+            // Dedicated OS threads (not Tokio tasks) guarantee true multi-core atomic contention
+            // on non-yielding RAM fast paths, regardless of Tokio worker thread count.
+            let (latencies, elapsed, moved) = tokio::task::block_in_place(
+                || -> Result<_, Error> {
+                    let ready_barrier = std::sync::Barrier::new(worker_count + 1);
+                    let start_barrier = std::sync::Barrier::new(worker_count + 1);
+                    std::thread::scope(|scope| -> Result<_, Error> {
+                        let workers: Vec<_> =
+                            (0..worker_count)
+                                .map(|worker_id| {
+                                    let ready = &ready_barrier;
+                                    let go = &start_barrier;
+                                    scope.spawn(move || -> Result<Vec<u64>, Error> {
+                                let mut latencies =
+                                    Vec::with_capacity(usize::try_from(iters_per_worker)?);
+                                ready.wait();
+                                go.wait();
+                                for iter in 0..iters_per_worker {
+                                    // 50% hit block 0 (shared footer/dictionary), 50% stripe across all warm blocks.
+                                    let block = if iter % 2 == 0 {
+                                        0
+                                    } else {
+                                        (worker_id as u64 + iter / 2) % warm_blocks
+                                    };
+                                    let start = block * BLOCK_BYTES + offset_within;
+                                    let range = start..start + len;
+                                    let op_start = Instant::now();
+                                    let bytes = if sync_probe {
+                                        handle.try_read_memory(range.clone()).ok_or_else(|| {
+                                            format!("{name}: unexpected RAM miss at {range:?}")
+                                        })?
+                                    } else {
+                                        handle
+                                            .read(range.clone(), None)
+                                            .now_or_never()
+                                            .ok_or_else(|| {
+                                                format!(
+                                                    "{name}: warm RAM read unexpectedly yielded at {range:?}"
+                                                )
+                                            })??
+                                    };
+                                    latencies.push(
+                                        u64::try_from(op_start.elapsed().as_nanos())
+                                            .unwrap_or(u64::MAX),
+                                    );
+                                    Self::assert_aligned(&bytes, start, len)?;
+                                    std::hint::black_box(bytes);
+                                }
+                                Ok(latencies)
+                            })
+                                })
+                                .collect();
+
+                        ready_barrier.wait();
+                        let counters_before = probe.sample();
+                        let started = Instant::now();
+                        start_barrier.wait();
+
+                        let mut latencies = Vec::with_capacity(usize::try_from(total_ops)?);
+                        for worker in workers {
+                            let worker_latencies = worker.join().map_err(|_| {
+                                format!("{name}: contended worker thread panicked")
+                            })??;
+                            latencies.extend(worker_latencies);
+                        }
+                        let elapsed = started.elapsed();
+                        let moved = probe
+                            .sample()
+                            .zip(counters_before)
+                            .map(|(after, before)| after.since(&before));
+                        Ok((latencies, elapsed, moved))
+                    })
+                },
+            )?;
+
+            let counts = fixture.counter.counts().since(&counts_before);
+
+            if counts.gets() != 0 {
+                return Err(format!("{name}: unexpected {} source GETs", counts.gets()).into());
+            }
+
+            let samples = LatencySamples::from_unsorted(latencies);
+            results.push(CaseResult {
+                name,
+                ops: total_ops,
+                asked_bytes: total_ops * len,
+                fetched_bytes: counts.get_bytes(),
+                source_gets: counts.gets(),
+                elapsed,
+                p50_ns: samples.percentile(0.50),
+                p99_ns: samples.percentile(0.99),
+                max_ns: samples.percentile(1.00),
+                cpu_seconds: Self::cpu_seconds(moved.as_ref()),
+            });
+        }
+
+        fixture.close()?;
+        Ok(results)
+    }
+
+    async fn run_simulated_network(&self) -> Result<Vec<CaseResult>, Error> {
+        let coalesce_path = Path::from("network/coalesce.vortex");
+        let straggler_path = Path::from("network/straggler.vortex");
+        let warmup_blocks = RaceStragglers::HEARD as u64;
+
+        let coalesce = self
+            .run_net_coalesce_and_merge(&self.objects, &coalesce_path)
+            .await?;
+        let straggler = self
+            .run_net_straggler_raced(&self.objects, &straggler_path, warmup_blocks)
+            .await?;
+        Ok(vec![coalesce, straggler])
+    }
+
+    async fn run_net_coalesce_and_merge(
+        &self,
+        objects: &Arc<SyntheticObjects>,
+        path: &Path,
+    ) -> Result<CaseResult, Error> {
+        let cache_files = self.config.cache_files("t4-net-coalesce.cache");
+        WorkloadConfig::remove_files(&cache_files)?;
+
+        let piece_bytes = NonZeroUsize::new(STREAM_PIECE_BYTES).expect("non-zero piece size");
+        let counter = Arc::new(RequestCounter::default());
+        let counted = Arc::new(CountedStore::new(
+            Arc::clone(objects) as Arc<dyn ObjectStore>,
+            Arc::clone(&counter),
+        ));
+        let network = NetworkModel::new(
+            self.config.net_coalesce_first_byte,
+            2_000_000_000,
+            4_000_000_000,
+        )
+        .with_piece_bytes(piece_bytes);
+        let store = Arc::new(SimulatedStore::new(counted, network));
+
+        let capacity_bytes = (self.config.net_coalesce_blocks + 4).max(8) * BLOCK_BYTES;
+        let cache = T4Caching::builder(store as Arc<dyn ObjectStore>)
+            .with_memory_capacity(capacity_bytes)
+            .with_disk_file(&cache_files[0], capacity_bytes)
+            .with_direct_io(self.config.direct_io)
+            .with_read_policy(FetchRuns::default())
+            .with_network_rate(MERGE_CAP_BYTES, Duration::from_secs(1))
+            .with_waiting_gets_merged(MERGE_CAP_BYTES)
+            .build()?;
+        let meta = objects.head(path).await?;
+        let handle = Arc::new(cache.open_listed(meta));
+
+        let readers = self.config.net_coalesce_readers;
+        let reads_per_reader = self.config.net_coalesce_reads_per_reader;
+        let distinct_blocks = self.config.net_coalesce_blocks;
+        let groups = usize::try_from(distinct_blocks)? / reads_per_reader;
+        let readers_per_group = (readers / groups).max(1);
+
+        let probe = HostProbe::new(&[])?;
+        let counts_before = counter.counts();
+        let ready_barrier = Arc::new(Barrier::new(readers + 1));
+        let start_barrier = Arc::new(Barrier::new(readers + 1));
+        let workers: Vec<_> = (0..readers)
+            .map(|reader_id| {
+                let (handle, objects, ready, go) = (
+                    Arc::clone(&handle),
+                    Arc::clone(objects),
+                    Arc::clone(&ready_barrier),
+                    Arc::clone(&start_barrier),
+                );
+                let group = (reader_id / readers_per_group) % groups;
+                let base_block = (group * reads_per_reader) as u64;
+                tokio::spawn(async move {
+                    ready.wait().await;
+                    go.wait().await;
+                    let reads = (0..reads_per_reader).map(|offset| {
+                        let handle = Arc::clone(&handle);
+                        let objects = Arc::clone(&objects);
+                        let block = base_block + offset as u64;
+                        let start = block * BLOCK_BYTES;
+                        let range = start..start + BLOCK_BYTES;
+                        async move {
+                            let op_start = Instant::now();
+                            let bytes = handle.read(range.clone(), None).await?;
+                            let latency_ns =
+                                u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                            Ok::<_, Error>(latency_ns)
+                        }
+                    });
+                    try_join_all(reads).await
+                })
+            })
+            .collect();
+
+        ready_barrier.wait().await;
+        let counters_before = probe.sample();
+        let started = Instant::now();
+        start_barrier.wait().await;
+        let total_ops = (readers * reads_per_reader) as u64;
+        let mut latencies = Vec::with_capacity(usize::try_from(total_ops)?);
+        for worker in workers {
+            latencies.extend(worker.await??);
+        }
+        let elapsed = started.elapsed();
+        let counts = counter.counts().since(&counts_before);
+        let moved = probe
+            .sample()
+            .zip(counters_before)
+            .map(|(after, before)| after.since(&before));
+
+        if counts.gets() == 0 || counts.gets() >= distinct_blocks {
+            return Err(format!(
+                "net_coalesce_and_merge expected InFlight coalescing + GetQueue merging to keep source GETs in 1..{distinct_blocks} (for {total_ops} reader requests), got {}",
+                counts.gets()
+            )
+            .into());
+        }
+        let expected_fetched = distinct_blocks * BLOCK_BYTES;
+        if counts.get_bytes() != expected_fetched {
+            return Err(format!(
+                "net_coalesce_and_merge expected {expected_fetched} fetched bytes, got {}",
+                counts.get_bytes()
+            )
+            .into());
+        }
+
         drop(handle);
         drop(cache);
         WorkloadConfig::remove_files(&cache_files)?;
-        Ok(results)
+
+        let samples = LatencySamples::from_unsorted(latencies);
+        Ok(CaseResult {
+            name: "net_coalesce_and_merge",
+            ops: total_ops,
+            asked_bytes: total_ops * BLOCK_BYTES,
+            fetched_bytes: counts.get_bytes(),
+            source_gets: counts.gets(),
+            elapsed,
+            p50_ns: samples.percentile(0.50),
+            p99_ns: samples.percentile(0.99),
+            max_ns: samples.percentile(1.00),
+            cpu_seconds: Self::cpu_seconds(moved.as_ref()),
+        })
+    }
+
+    async fn run_net_straggler_raced(
+        &self,
+        objects: &Arc<SyntheticObjects>,
+        path: &Path,
+        warmup_blocks: u64,
+    ) -> Result<CaseResult, Error> {
+        let cache_files = self.config.cache_files("t4-net-straggler.cache");
+        WorkloadConfig::remove_files(&cache_files)?;
+
+        let piece_bytes = NonZeroUsize::new(STREAM_PIECE_BYTES).expect("non-zero piece size");
+        let counter = Arc::new(RequestCounter::default());
+        let counted = Arc::new(CountedStore::new(
+            Arc::clone(objects) as Arc<dyn ObjectStore>,
+            Arc::clone(&counter),
+        ));
+        let network = NetworkModel::new(
+            self.config.net_straggler_first_byte,
+            20_000_000_000,
+            40_000_000_000,
+        )
+        .with_piece_bytes(piece_bytes)
+        .with_straggler_every(
+            self.config.net_straggler_every,
+            self.config.net_straggler_extra_delay,
+        );
+        let store = Arc::new(SimulatedStore::new(counted, network));
+
+        let cache = T4Caching::builder(store as Arc<dyn ObjectStore>)
+            .with_memory_capacity(self.config.helper_memory_mib << 20)
+            .with_disk_file(&cache_files[0], self.config.helper_disk_mib << 20)
+            .with_direct_io(self.config.direct_io)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+            .with_read_policy(RaceStragglers::at(0.90))
+            .with_sleep(|after| Box::pin(tokio::time::sleep(after)))
+            .build()?;
+        let meta = objects.head(path).await?;
+        let handle = Arc::new(cache.open_listed(meta));
+
+        // Warm RaceStragglers with HEARD=64 GETs so it learns the p90 trigger before measuring.
+        let warmup_next = Arc::new(AtomicUsize::new(0));
+        let warmup_total = usize::try_from(warmup_blocks)?;
+        let warmup_workers: Vec<_> = (0..32)
+            .map(|_| {
+                let (handle, objects, next) = (
+                    Arc::clone(&handle),
+                    Arc::clone(objects),
+                    Arc::clone(&warmup_next),
+                );
+                tokio::spawn(async move {
+                    loop {
+                        let block = next.fetch_add(1, Ordering::Relaxed);
+                        if block >= warmup_total {
+                            return Ok::<_, Error>(());
+                        }
+                        let start = block as u64 * BLOCK_BYTES;
+                        let range = start..start + BLOCK_BYTES;
+                        let bytes = handle
+                            .read(range.clone(), Some(ReadIntent::Latency))
+                            .await?;
+                        Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                    }
+                })
+            })
+            .collect();
+        for worker in warmup_workers {
+            worker.await??;
+        }
+
+        let probe = HostProbe::new(&[])?;
+        let counts_before = counter.counts();
+        let counters_before = probe.sample();
+        let started = Instant::now();
+        let measured_next = Arc::new(AtomicUsize::new(0));
+        let measured_total = usize::try_from(self.config.net_straggler_measured_reads)?;
+        let workers: Vec<_> = (0..self.config.net_straggler_in_flight)
+            .map(|_| {
+                let (handle, objects, next) = (
+                    Arc::clone(&handle),
+                    Arc::clone(objects),
+                    Arc::clone(&measured_next),
+                );
+                tokio::spawn(async move {
+                    let mut latencies = Vec::new();
+                    loop {
+                        let offset = next.fetch_add(1, Ordering::Relaxed);
+                        if offset >= measured_total {
+                            return Ok::<_, Error>(latencies);
+                        }
+                        let block = warmup_blocks + offset as u64;
+                        let start = block * BLOCK_BYTES;
+                        let range = start..start + BLOCK_BYTES;
+                        let op_start = Instant::now();
+                        let bytes = handle
+                            .read(range.clone(), Some(ReadIntent::Latency))
+                            .await?;
+                        latencies
+                            .push(u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                        Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                    }
+                })
+            })
+            .collect();
+        let mut latencies = Vec::with_capacity(measured_total);
+        for worker in workers {
+            latencies.extend(worker.await??);
+        }
+        let elapsed = started.elapsed();
+        let counts = counter.counts().since(&counts_before);
+        let moved = probe
+            .sample()
+            .zip(counters_before)
+            .map(|(after, before)| after.since(&before));
+
+        if counts.gets() <= self.config.net_straggler_measured_reads {
+            return Err(format!(
+                "net_straggler_raced expected RaceStragglers to issue late racers (> {} GETs), got {}",
+                self.config.net_straggler_measured_reads,
+                counts.gets()
+            )
+            .into());
+        }
+
+        drop(handle);
+        drop(cache);
+        WorkloadConfig::remove_files(&cache_files)?;
+
+        let samples = LatencySamples::from_unsorted(latencies);
+        Ok(CaseResult {
+            name: "net_straggler_raced",
+            ops: self.config.net_straggler_measured_reads,
+            asked_bytes: self.config.net_straggler_measured_reads * BLOCK_BYTES,
+            fetched_bytes: counts.get_bytes(),
+            source_gets: counts.gets(),
+            elapsed,
+            p50_ns: samples.percentile(0.50),
+            p99_ns: samples.percentile(0.99),
+            max_ns: samples.percentile(1.00),
+            cpu_seconds: Self::cpu_seconds(moved.as_ref()),
+        })
     }
 }
 
@@ -854,7 +1400,7 @@ async fn main() -> Result<(), Error> {
         std::fs::create_dir_all(dir)?;
     }
     let config = WorkloadConfig::from_args(&args);
-    let runner = WorkloadRunner::new(&config);
+    let runner = WorkloadRunner::new(&config, args.scenario);
     let mut results = Vec::new();
 
     if args.scenario.includes(ScenarioFilter::SpilloverScan) {
@@ -868,6 +1414,12 @@ async fn main() -> Result<(), Error> {
     }
     if args.scenario.includes(ScenarioFilter::WarmRam) {
         results.extend(runner.run_warm_ram_reads().await?);
+    }
+    if args.scenario.includes(ScenarioFilter::WarmContended) {
+        results.extend(runner.run_warm_contended_reads().await?);
+    }
+    if args.scenario.includes(ScenarioFilter::SimulatedNetwork) {
+        results.extend(runner.run_simulated_network().await?);
     }
 
     for result in &results {

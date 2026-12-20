@@ -1,4 +1,5 @@
 use std::fmt;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -14,6 +15,22 @@ use object_store::{
 };
 use tokio::time::{Instant, sleep_until};
 
+#[derive(Clone, Copy, Debug)]
+struct StragglerSchedule {
+    every_n: NonZeroU64,
+    extra_delay: Duration,
+}
+
+impl StragglerSchedule {
+    fn delay_for(self, request_number: u64) -> Duration {
+        if request_number.is_multiple_of(self.every_n.get()) {
+            self.extra_delay
+        } else {
+            Duration::ZERO
+        }
+    }
+}
+
 /// The link sends whole responses in turn, not shared as TCP would: short ones wait longer,
 /// but the total, what a cache keeping the NIC busy meets, is the same.
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +38,8 @@ pub struct NetworkModel {
     first_byte: Duration,
     stream_bandwidth: u64,
     link_bandwidth: u64,
+    piece_bytes: Option<NonZeroUsize>,
+    straggler: Option<StragglerSchedule>,
 }
 
 impl NetworkModel {
@@ -33,7 +52,32 @@ impl NetworkModel {
             first_byte,
             stream_bandwidth,
             link_bandwidth,
+            piece_bytes: None,
+            straggler: None,
         }
+    }
+
+    /// Splits each GET response body stream into `piece_bytes` chunks after arrival.
+    #[must_use]
+    pub fn with_piece_bytes(mut self, piece_bytes: NonZeroUsize) -> Self {
+        self.piece_bytes = Some(piece_bytes);
+        self
+    }
+
+    /// Adds `extra_delay` before delivering every `every_n`-th non-HEAD GET response.
+    #[must_use]
+    pub fn with_straggler_every(mut self, every_n: NonZeroU64, extra_delay: Duration) -> Self {
+        self.straggler = Some(StragglerSchedule {
+            every_n,
+            extra_delay,
+        });
+        self
+    }
+
+    fn straggler_delay(&self, request_number: u64) -> Duration {
+        self.straggler.map_or(Duration::ZERO, |schedule| {
+            schedule.delay_for(request_number)
+        })
     }
 
     fn transfer(bytes: u64, bandwidth: u64) -> Duration {
@@ -49,6 +93,7 @@ pub struct SimulatedStore {
     network: NetworkModel,
     link_free_at: Mutex<Instant>,
     late_responses: AtomicU64,
+    get_requests: AtomicU64,
 }
 
 impl SimulatedStore {
@@ -58,6 +103,7 @@ impl SimulatedStore {
             network,
             link_free_at: Mutex::new(Instant::now()),
             late_responses: AtomicU64::new(0),
+            get_requests: AtomicU64::new(0),
         }
     }
 
@@ -78,6 +124,25 @@ impl SimulatedStore {
             *link_free_at
         };
         sent.max(first_byte + NetworkModel::transfer(bytes, self.network.stream_bandwidth))
+    }
+
+    fn body_stream(&self, bytes: Bytes) -> BoxStream<'static, object_store::Result<Bytes>> {
+        match self.network.piece_bytes {
+            Some(piece_bytes) if bytes.len() > piece_bytes.get() => {
+                let piece_len = piece_bytes.get();
+                stream::unfold(bytes, move |mut remaining| {
+                    let next = if remaining.is_empty() {
+                        None
+                    } else {
+                        let len = remaining.len().min(piece_len);
+                        Some((Ok(remaining.split_to(len)), remaining))
+                    };
+                    ready(next)
+                })
+                .boxed()
+            }
+            _ => stream::once(ready(Ok(bytes))).boxed(),
+        }
     }
 
     async fn arrive_at(&self, arrival: Instant) {
@@ -120,13 +185,16 @@ impl ObjectStore for SimulatedStore {
         let (bytes, arrival) = if head {
             (Bytes::new(), issued + self.network.first_byte)
         } else {
+            let request_number = self.get_requests.fetch_add(1, Ordering::Relaxed) + 1;
             let bytes = result.bytes().await?;
-            let arrival = self.arrival(issued, bytes.len() as u64);
+            // Remote server straggler stalls delay delivery without holding the NIC link.
+            let arrival = self.arrival(issued, bytes.len() as u64)
+                + self.network.straggler_delay(request_number);
             (bytes, arrival)
         };
         self.arrive_at(arrival).await;
         Ok(GetResult {
-            payload: GetResultPayload::Stream(stream::once(ready(Ok(bytes))).boxed()),
+            payload: GetResultPayload::Stream(self.body_stream(bytes)),
             meta,
             range,
             attributes,
@@ -194,6 +262,12 @@ mod tests {
     const MB: u64 = 1_000_000;
 
     async fn two_objects() -> SimulatedStore {
+        two_objects_with(|network| network).await
+    }
+
+    async fn two_objects_with(
+        configure: impl FnOnce(NetworkModel) -> NetworkModel,
+    ) -> SimulatedStore {
         let inner = InMemory::new();
         for name in ["a", "b"] {
             inner
@@ -201,7 +275,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let network = NetworkModel::new(Duration::from_millis(10), 100 * MB, 1_000 * MB);
+        let network = configure(NetworkModel::new(
+            Duration::from_millis(10),
+            100 * MB,
+            1_000 * MB,
+        ));
         SimulatedStore::new(Arc::new(inner), network)
     }
 
@@ -238,5 +316,106 @@ mod tests {
         assert_eq!(store.head(&Path::from("b")).await.unwrap().size, 10 * MB);
         assert!(store.get_range(&Path::from("c"), 0..1).await.is_err());
         assert_eq!(start.elapsed(), Duration::from_millis(20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn piece_bytes_splits_response_stream_into_chunks() {
+        use futures_util::TryStreamExt;
+        use object_store::GetRange;
+
+        let inner = InMemory::new();
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        inner
+            .put(&Path::from("chunked"), data.clone().into())
+            .await
+            .unwrap();
+        let network = NetworkModel::new(Duration::from_millis(10), 100 * MB, 1_000 * MB)
+            .with_piece_bytes(NonZeroUsize::new(64 * 1024).unwrap());
+        let store = SimulatedStore::new(Arc::new(inner), network);
+
+        let start = Instant::now();
+        let result = store
+            .get_opts(
+                &Path::from("chunked"),
+                GetOptions {
+                    range: Some(GetRange::Bounded(0..200_000)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let pieces: Vec<Bytes> = result.into_stream().try_collect().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(12));
+        assert_eq!(store.late_responses(), 0);
+
+        let lengths: Vec<usize> = pieces.iter().map(Bytes::len).collect();
+        assert_eq!(lengths, [65_536, 65_536, 65_536, 3_392]);
+        let reassembled: Vec<u8> = pieces.into_iter().flatten().collect();
+        assert_eq!(reassembled, data);
+
+        // Reads at or below piece_bytes stay a single piece.
+        let small = store
+            .get_opts(
+                &Path::from("chunked"),
+                GetOptions {
+                    range: Some(GetRange::Bounded(0..4096)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let small_pieces: Vec<Bytes> = small.into_stream().try_collect().await.unwrap();
+        assert_eq!(small_pieces.len(), 1);
+        assert_eq!(small_pieces[0].as_ref(), &data[..4096]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn straggler_every_delays_every_nth_non_head_get_only() {
+        let store = two_objects_with(|network| {
+            network.with_straggler_every(NonZeroU64::new(3).unwrap(), Duration::from_millis(50))
+        })
+        .await;
+        let path = Path::from("a");
+
+        // HEAD requests do not advance the non-HEAD GET counter.
+        let start = Instant::now();
+        store.head(&path).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(10));
+
+        let expected_ms = [11, 11, 61, 11, 11, 61];
+        for (index, expected) in expected_ms.into_iter().enumerate() {
+            if index == 2 {
+                let head_start = Instant::now();
+                store.head(&path).await.unwrap();
+                assert_eq!(head_start.elapsed(), Duration::from_millis(10));
+            }
+            let start = Instant::now();
+            store.get_range(&path, 0..MB / 10).await.unwrap();
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_millis(expected),
+                "GET #{} elapsed mismatch",
+                index + 1
+            );
+        }
+
+        // A concurrent fast GET is not head-of-line blocked by a straggler's remote stall.
+        store.get_range(&path, 0..MB / 10).await.unwrap(); // #7
+        store.get_range(&path, 0..MB / 10).await.unwrap(); // #8
+        let straggler_task = async {
+            let start = Instant::now();
+            store.get_range(&path, 0..MB / 10).await.unwrap(); // #9 (straggler)
+            start.elapsed()
+        };
+        let racer_task = async {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let start = Instant::now();
+            store.get_range(&path, 0..MB / 10).await.unwrap(); // #10 (fast racer)
+            start.elapsed()
+        };
+        let (straggler_elapsed, racer_elapsed) = tokio::join!(straggler_task, racer_task);
+        assert_eq!(straggler_elapsed, Duration::from_millis(61));
+        assert_eq!(racer_elapsed, Duration::from_millis(11));
+        assert_eq!(store.late_responses(), 0);
     }
 }
