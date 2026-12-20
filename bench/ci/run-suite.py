@@ -482,8 +482,11 @@ def render_summary_markdown(
             f"- **Storage:** `nvme_backed={system['nvme_backed']}` · "
             f"dirs `{', '.join(system['nvme_dirs'])}` · total runtime `{total_seconds:.1f}s`"
         ),
-        "",
     ]
+    reset_warnings = system.get("nvme_reset_warnings") or []
+    if reset_warnings:
+        lines.append(f"- **⚠️ Incomplete NVMe reset:** {'; '.join(reset_warnings)}")
+    lines.append("")
 
     for suite_key, title in [
         ("micro", "Microbenchmarks (divan)"),
@@ -649,6 +652,147 @@ def supports_churn_flag(restart_exe: Path) -> bool:
     return re.search(r"(?:^|\s)--churn(?:\s|,|$)", help_proc.stdout) is not None
 
 
+def resolve_nvme_mountpoints(nvme_dirs: list[str]) -> tuple[list[str], list[str]]:
+    """Resolve benchmark NVMe directories to unique non-root mountpoints and warnings."""
+    warnings: list[str] = []
+    try:
+        root_dev = os.stat("/").st_dev
+    except OSError as exc:
+        return [], [f"could not stat /: {exc}"]
+
+    findmnt = shutil.which("findmnt")
+    if not findmnt:
+        return [], ["findmnt not found; skipping NVMe TRIM"]
+
+    mounts: list[str] = []
+    seen_devs: set[int] = set()
+    for raw_dir in nvme_dirs:
+        try:
+            proc = subprocess.run(
+                [findmnt, "--nofsroot", "-no", "TARGET", "--target", raw_dir],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            warnings.append(f"findmnt failed for {raw_dir}: {exc}")
+            continue
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        if proc.returncode != 0 or not lines:
+            warnings.append(f"findmnt could not resolve mountpoint for {raw_dir} (exit {proc.returncode})")
+            continue
+        mount = lines[0]
+        try:
+            mount_dev = os.stat(mount).st_dev
+        except OSError as exc:
+            warnings.append(f"could not stat mountpoint {mount} for {raw_dir}: {exc}")
+            continue
+        if mount == "/" or mount_dev == root_dev:
+            warnings.append(f"skipping {raw_dir}: mountpoint {mount} shares filesystem with /")
+            continue
+        if mount_dev in seen_devs:
+            continue
+        seen_devs.add(mount_dev)
+        mounts.append(mount)
+    return mounts, warnings
+
+
+def remove_temp_dirs(dirs: list[Path]) -> list[str]:
+    """Remove temporary benchmark directories, returning any OSError warnings without raising."""
+    warnings: list[str] = []
+
+    def record_exc(path: str, exc: BaseException) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        msg = f"failed to remove temporary benchmark path {path}: {exc}"
+        warnings.append(msg)
+        print(f"warning: {msg}", file=sys.stderr, flush=True)
+
+    for path in dirs:
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=lambda _fn, p, exc: record_exc(p, exc))
+            else:
+                shutil.rmtree(path, onerror=lambda _fn, p, exc_info: record_exc(p, exc_info[1]))
+        except OSError as exc:
+            record_exc(str(path), exc)
+    return warnings
+
+
+def reset_nvme_storage(
+    nvme_dirs: list[str],
+    *,
+    nvme_backed: bool,
+    keep_page_cache: bool,
+) -> list[str]:
+    """Sync, TRIM freed NVMe extents, and drop clean caches; returns any warnings without raising."""
+    if not nvme_backed:
+        return []
+
+    warnings: list[str] = []
+
+    def warn(msg: str) -> None:
+        warnings.append(msg)
+        print(f"warning: {msg}", file=sys.stderr, flush=True)
+
+    if platform.system() != "Linux":
+        warn(f"NVMe reset requires Linux (host is {platform.system()}); skipping TRIM and cache drop")
+        return warnings
+    if os.geteuid() != 0:
+        warn("NVMe reset requires root (euid != 0); skipping TRIM and cache drop")
+        return warnings
+
+    if hasattr(os, "sync"):
+        try:
+            os.sync()
+        except OSError as exc:
+            warn(f"os.sync failed before fstrim: {exc}")
+
+    fstrim = shutil.which("fstrim")
+    if not fstrim:
+        warn("fstrim not found; skipping NVMe TRIM")
+    else:
+        mounts, resolve_warnings = resolve_nvme_mountpoints(nvme_dirs)
+        for msg in resolve_warnings:
+            warn(msg)
+        for mount in mounts:
+            started = time.monotonic()
+            try:
+                proc = subprocess.run(
+                    [fstrim, "-v", mount],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                warn(f"fstrim failed on {mount}: {exc}")
+                continue
+            elapsed = time.monotonic() - started
+            output = proc.stdout.strip()
+            if proc.returncode == 0:
+                print(f"fstrim ({elapsed:.2f}s): {output or mount}", flush=True)
+            else:
+                warn(f"fstrim {mount} exited {proc.returncode}: {output}")
+
+    if not keep_page_cache:
+        drop_caches = Path("/proc/sys/vm/drop_caches")
+        try:
+            if not drop_caches.is_file():
+                warn(f"{drop_caches} not found; skipping page-cache drop")
+            else:
+                if hasattr(os, "sync"):
+                    os.sync()
+                drop_caches.write_text("3\n", encoding="utf-8")
+        except OSError as exc:
+            warn(f"failed to drop page cache: {exc}")
+
+    return warnings
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     started_all = time.monotonic()
     target_dir = Path(args.target_dir).resolve()
@@ -670,6 +814,24 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     records: list[dict[str, Any]] = []
     suites = {"micro", "workloads", "nvme"} if args.suite == "all" else {args.suite}
+    nvme_reset_warnings: list[str] = []
+
+    def record_warning(msg: str) -> None:
+        if msg not in nvme_reset_warnings:
+            nvme_reset_warnings.append(msg)
+
+    def record_nvme_reset(dirs: list[str]) -> None:
+        for msg in reset_nvme_storage(
+            dirs,
+            nvme_backed=args.nvme_backed,
+            keep_page_cache=args.keep_page_cache,
+        ):
+            record_warning(msg)
+
+    def cleanup_and_reset(temp_dirs: list[Path], reset_dirs: list[str]) -> None:
+        for msg in remove_temp_dirs(temp_dirs):
+            record_warning(msg)
+        record_nvme_reset(reset_dirs)
 
     if "micro" in suites:
         for bench_name in ("cache_paths", "shared_reads"):
@@ -695,6 +857,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             if not parsed:
                 raise RuntimeError(f"failed to parse any divan results from {bench_name}")
             records.extend(parsed)
+
+    if "workloads" in suites or "nvme" in suites:
+        record_nvme_reset(nvme_dirs)
 
     if "workloads" in suites:
         exe: Path | None = None
@@ -724,8 +889,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     log_path=out_dir / "tier_workload.log",
                 )
             finally:
-                for d in wl_dirs:
-                    shutil.rmtree(d, ignore_errors=True)
+                cleanup_and_reset(wl_dirs, nvme_dirs)
             records.extend(parse_tier_workload_json(wl_json))
 
     if "nvme" in suites:
@@ -766,7 +930,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     log_path=out_dir / f"cold_reads-{cache_kind}.log",
                 )
             finally:
-                shutil.rmtree(cold_dir, ignore_errors=True)
+                cleanup_and_reset([cold_dir], [nvme_dirs[0]])
             records.extend(parse_cold_reads_csv(cold_csv, cache_kind))
 
         if len(nvme_dirs) > 1:
@@ -801,8 +965,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         log_path=out_dir / "cold_reads-t4-striped.log",
                     )
                 finally:
-                    for d in striped_dirs:
-                        shutil.rmtree(d, ignore_errors=True)
+                    cleanup_and_reset(striped_dirs, nvme_dirs)
                 records.extend(parse_cold_reads_csv(cold_csv, "t4-striped"))
             else:
                 print(
@@ -865,11 +1028,16 @@ def cmd_run(args: argparse.Namespace) -> int:
                     log_path=out_dir / f"disk_restart-{case_name}.log",
                 )
             finally:
-                for d in restart_dirs:
-                    shutil.rmtree(d, ignore_errors=True)
+                cleanup_and_reset(restart_dirs, nvme_dirs)
             records.extend(parse_disk_restart_csv(restart_csv, case_name))
 
     total_seconds = time.monotonic() - started_all
+    if args.nvme_backed and ("workloads" in suites or "nvme" in suites):
+        system["nvme_reset_complete"] = len(nvme_reset_warnings) == 0
+    if nvme_reset_warnings:
+        system["nvme_reset_warnings"] = nvme_reset_warnings
+    if "nvme_reset_complete" in system or nvme_reset_warnings:
+        (out_dir / "system.json").write_text(json.dumps(system, indent=2) + "\n", encoding="utf-8")
     payload = {
         "system": system,
         "total_seconds": round(total_seconds, 2),
@@ -1021,6 +1189,15 @@ def cmd_compare(args: argparse.Namespace) -> int:
     ]
     if args.run_url:
         lines.append(f"- **Workflow run:** {args.run_url}")
+    base_reset_warnings = list(base_data["system"].get("nvme_reset_warnings") or [])
+    head_reset_warnings = list(system.get("nvme_reset_warnings") or [])
+    if base_reset_warnings or head_reset_warnings:
+        lines.append("")
+        lines.append("> ⚠️ **Incomplete NVMe reset:** paired isolation was degraded during this run.")
+        if base_reset_warnings:
+            lines.append(f"> - Base: {'; '.join(base_reset_warnings)}")
+        if head_reset_warnings:
+            lines.append(f"> - Head: {'; '.join(head_reset_warnings)}")
     lines.append("")
 
     for suite_key, title in [
@@ -1066,6 +1243,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "improvements": improvements,
         "new": new_benches,
         "missing": missing_benches,
+        "nvme_reset_warnings": {
+            "base": base_reset_warnings,
+            "head": head_reset_warnings,
+        },
         "comparisons": comparisons,
     }
     Path(args.out_json).write_text(json.dumps(summary_json, indent=2) + "\n", encoding="utf-8")

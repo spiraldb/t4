@@ -762,6 +762,312 @@ class TestWrapCommand(unittest.TestCase):
             )
 
 
+class TestNvmeReset(unittest.TestCase):
+    def test_resolve_nvme_mountpoints_deduplicates_by_device_and_rejects_root_bind_mounts(
+        self,
+    ) -> None:
+        responses = {
+            "/mnt/ephemeral/a": subprocess.CompletedProcess([], 0, "/mnt/ephemeral\n", ""),
+            "/mnt/ephemeral/b": subprocess.CompletedProcess([], 0, "/mnt/ephemeral-bind\n", ""),
+            "/tmp/fallback": subprocess.CompletedProcess([], 0, "/\n", ""),
+            "/mnt/bind-on-root/dir": subprocess.CompletedProcess([], 0, "/mnt/bind-on-root\n", ""),
+            "/mnt/t4/0": subprocess.CompletedProcess([], 0, "/mnt/t4/0\n", ""),
+            "/mnt/bad": subprocess.CompletedProcess([], 1, "", ""),
+        }
+        dev_by_path = {
+            "/": 10,
+            "/mnt/bind-on-root": 10,  # bind mount backed by /
+            "/mnt/ephemeral": 20,
+            "/mnt/ephemeral-bind": 20,  # bind mount of same NVMe filesystem
+            "/mnt/t4/0": 30,
+        }
+
+        def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return responses[cmd[-1]]
+
+        def fake_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            return mock.Mock(st_dev=dev_by_path[str(path)])
+
+        with (
+            mock.patch.object(run_suite.shutil, "which", return_value="/usr/bin/findmnt"),
+            mock.patch.object(run_suite.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(run_suite.os, "stat", side_effect=fake_stat),
+        ):
+            mounts, warnings = run_suite.resolve_nvme_mountpoints(list(responses.keys()))
+        self.assertEqual(mounts, ["/mnt/ephemeral", "/mnt/t4/0"])
+        self.assertTrue(any("/mnt/bind-on-root" in w for w in warnings), warnings)
+        self.assertTrue(any("/tmp/fallback" in w for w in warnings), warnings)
+        self.assertTrue(any("/mnt/bad" in w for w in warnings), warnings)
+
+    def test_reset_nvme_storage_skips_when_not_nvme_and_warns_when_non_root_or_missing_drop_caches(
+        self,
+    ) -> None:
+        with mock.patch.object(run_suite.subprocess, "run") as mock_run:
+            warnings = run_suite.reset_nvme_storage(
+                ["/mnt/ephemeral/t4-bench"],
+                nvme_backed=False,
+                keep_page_cache=False,
+            )
+            mock_run.assert_not_called()
+            self.assertEqual(warnings, [])
+
+        with (
+            mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+            mock.patch.object(run_suite.os, "geteuid", return_value=1000, create=True),
+            mock.patch.object(run_suite.subprocess, "run") as mock_run,
+        ):
+            warnings = run_suite.reset_nvme_storage(
+                ["/mnt/ephemeral/t4-bench"],
+                nvme_backed=True,
+                keep_page_cache=False,
+            )
+            mock_run.assert_not_called()
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("requires root", warnings[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_drop = Path(tmp) / "missing_drop_caches"
+
+            def fake_which(name: str) -> str | None:
+                return f"/usr/sbin/{name}" if name in ("findmnt", "fstrim") else None
+
+            def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[0].endswith("findmnt"):
+                    return subprocess.CompletedProcess(cmd, 0, "/mnt/ephemeral\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "/mnt/ephemeral: 0 B trimmed\n", "")
+
+            real_stat = os.stat
+
+            def fake_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(path) in ("/", "/mnt/ephemeral"):
+                    return mock.Mock(st_dev=10 if str(path) == "/" else 20)
+                return real_stat(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+                mock.patch.object(run_suite.os, "geteuid", return_value=0, create=True),
+                mock.patch.object(run_suite.os, "sync", create=True),
+                mock.patch.object(run_suite.os, "stat", side_effect=fake_stat),
+                mock.patch.object(run_suite.shutil, "which", side_effect=fake_which),
+                mock.patch.object(run_suite.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(run_suite, "Path", return_value=missing_drop),
+            ):
+                warnings = run_suite.reset_nvme_storage(
+                    ["/mnt/ephemeral/t4-bench"],
+                    nvme_backed=True,
+                    keep_page_cache=False,
+                )
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("not found; skipping page-cache drop", warnings[0])
+
+    def test_remove_temp_dirs_records_cleanup_errors_without_raising(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "stuck"
+            target.mkdir()
+
+            def failing_rmtree(
+                path: Any, *, onexc: Any = None, onerror: Any = None, **_kw: Any
+            ) -> None:
+                exc = PermissionError("EPERM")
+                if onexc is not None:
+                    onexc(os.unlink, str(path), exc)
+                else:
+                    assert onerror is not None
+                    onerror(os.unlink, str(path), (type(exc), exc, None))
+
+            with mock.patch.object(run_suite.shutil, "rmtree", side_effect=failing_rmtree):
+                warnings = run_suite.remove_temp_dirs([target])
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("failed to remove temporary benchmark path", warnings[0])
+
+    def test_reset_nvme_storage_trims_and_drops_caches_when_linux_root_nvme(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_drop = Path(tmp) / "drop_caches"
+            fake_drop.write_text("", encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def fake_which(name: str) -> str | None:
+                return f"/usr/sbin/{name}" if name in ("findmnt", "fstrim") else None
+
+            def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                calls.append(cmd)
+                if cmd[0].endswith("findmnt"):
+                    return subprocess.CompletedProcess(cmd, 0, "/mnt/ephemeral\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "/mnt/ephemeral: 16 GiB trimmed\n", "")
+
+            real_stat = os.stat
+
+            def fake_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if str(path) in ("/", "/mnt/ephemeral"):
+                    return mock.Mock(st_dev=10 if str(path) == "/" else 20)
+                return real_stat(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+                mock.patch.object(run_suite.os, "geteuid", return_value=0, create=True),
+                mock.patch.object(run_suite.os, "sync", create=True) as mock_sync,
+                mock.patch.object(run_suite.os, "stat", side_effect=fake_stat),
+                mock.patch.object(run_suite.shutil, "which", side_effect=fake_which),
+                mock.patch.object(run_suite.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(run_suite, "Path", return_value=fake_drop),
+            ):
+                warnings = run_suite.reset_nvme_storage(
+                    ["/mnt/ephemeral/t4-bench"],
+                    nvme_backed=True,
+                    keep_page_cache=False,
+                )
+
+            self.assertEqual(warnings, [])
+            self.assertEqual(mock_sync.call_count, 2)
+            self.assertEqual(
+                [c for c in calls if c[0].endswith("fstrim")],
+                [["/usr/sbin/fstrim", "-v", "/mnt/ephemeral"]],
+            )
+            self.assertEqual(fake_drop.read_text(encoding="utf-8"), "3\n")
+
+    def test_reset_nvme_storage_reports_incomplete_reset_and_never_raises_on_permission_error(
+        self,
+    ) -> None:
+        class BrokenDropCaches:
+            def is_file(self) -> bool:
+                raise PermissionError("simulated EACCES on /proc/sys/vm/drop_caches")
+
+        def fake_which(name: str) -> str | None:
+            return f"/usr/sbin/{name}" if name in ("findmnt", "fstrim") else None
+
+        def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("findmnt"):
+                return subprocess.CompletedProcess(cmd, 0, "/mnt/t4/0\n", "")
+            return subprocess.CompletedProcess(cmd, 1, "fstrim: operation not supported\n", "")
+
+        def fake_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            return mock.Mock(st_dev=10 if str(path) == "/" else 30)
+
+        with (
+            mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+            mock.patch.object(run_suite.os, "geteuid", return_value=0, create=True),
+            mock.patch.object(run_suite.os, "sync", create=True),
+            mock.patch.object(run_suite.os, "stat", side_effect=fake_stat),
+            mock.patch.object(run_suite.shutil, "which", side_effect=fake_which),
+            mock.patch.object(run_suite.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(run_suite, "Path", return_value=BrokenDropCaches()),
+        ):
+            warnings = run_suite.reset_nvme_storage(
+                ["/mnt/t4/0"],
+                nvme_backed=True,
+                keep_page_cache=False,
+            )
+
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("fstrim /mnt/t4/0 exited 1" in w for w in warnings), warnings)
+        self.assertTrue(any("failed to drop page cache" in w for w in warnings), warnings)
+
+    def test_cmd_run_cleanup_order_and_failure_propagation_and_compare_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins = tmp_path / "bins"
+            bins.mkdir()
+            nvme0 = tmp_path / "nvme0"
+            nvme0.mkdir()
+            out_dir = tmp_path / "out"
+
+            write_executable(
+                bins / "cold_reads", TestColdReadsMultiDirProbing.FAKE_COLD_SINGLE_DIR
+            )
+            write_executable(
+                bins / "disk_restart", TestColdReadsMultiDirProbing.FAKE_DISK_RESTART_LEGACY
+            )
+
+            args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_dir),
+                    "--suite",
+                    "nvme",
+                    "--smoke",
+                    "--nvme-backed",
+                    "--commit",
+                    "1d3a896",
+                ]
+            )
+            events: list[str] = []
+            real_rmtree = run_suite.shutil.rmtree
+
+            def tracked_rmtree(path: Any, *a: Any, **kw: Any) -> Any:
+                events.append("rmtree")
+                return real_rmtree(path, *a, **kw)
+
+            def tracked_reset(dirs: list[str], **_kw: Any) -> list[str]:
+                events.append("reset")
+                return ["fstrim not found; skipping NVMe TRIM"]
+
+            with (
+                mock.patch.object(run_suite.shutil, "rmtree", side_effect=tracked_rmtree),
+                mock.patch.object(run_suite, "reset_nvme_storage", side_effect=tracked_reset),
+            ):
+                self.assertEqual(run_suite.cmd_run(args), 0)
+
+            # Before nvme suite, then strictly rmtree before reset for cold_reads and disk_restart.
+            self.assertEqual(events, ["reset", "rmtree", "reset", "rmtree", "reset"])
+            results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertFalse(results["system"]["nvme_reset_complete"])
+            self.assertEqual(
+                results["system"]["nvme_reset_warnings"],
+                ["fstrim not found; skipping NVMe TRIM"],
+            )
+            self.assertIn("Incomplete NVMe reset", (out_dir / "summary.md").read_text(encoding="utf-8"))
+
+            # Verify cmd_compare surfaces incomplete resets in comparison.json and comparison.md.
+            comp_md = tmp_path / "comp.md"
+            comp_json = tmp_path / "comp.json"
+            comp_args = run_suite.build_parser().parse_args(
+                [
+                    "compare",
+                    "--base",
+                    str(out_dir / "results.json"),
+                    "--head",
+                    str(out_dir / "results.json"),
+                    "--out-md",
+                    str(comp_md),
+                    "--out-json",
+                    str(comp_json),
+                ]
+            )
+            self.assertEqual(run_suite.cmd_compare(comp_args), 0)
+            comp_payload = json.loads(comp_json.read_text(encoding="utf-8"))
+            self.assertEqual(
+                comp_payload["nvme_reset_warnings"]["head"],
+                ["fstrim not found; skipping NVMe TRIM"],
+            )
+            self.assertIn("Incomplete NVMe reset", comp_md.read_text(encoding="utf-8"))
+
+            # Verify a benchmark exception is NOT masked if drop_caches raises PermissionError in finally.
+            write_executable(bins / "cold_reads", "#!/usr/bin/env bash\necho boom >&2\nexit 7\n")
+            real_path = run_suite.Path
+
+            def fake_path(p: Any) -> Any:
+                if str(p) == "/proc/sys/vm/drop_caches":
+                    bad = mock.Mock()
+                    bad.is_file.side_effect = PermissionError("EACCES")
+                    return bad
+                return real_path(p)
+
+            with (
+                mock.patch.object(run_suite.platform, "system", return_value="Linux"),
+                mock.patch.object(run_suite.os, "geteuid", return_value=0, create=True),
+                mock.patch.object(run_suite.os, "sync", create=True),
+                mock.patch.object(run_suite.shutil, "which", return_value=None),
+                mock.patch.object(run_suite, "Path", side_effect=fake_path),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "exit 7"):
+                    run_suite.cmd_run(args)
+
+
 class TestSetupMetalSyntax(unittest.TestCase):
     def test_bash_syntax_is_valid(self) -> None:
         proc = subprocess.run(
