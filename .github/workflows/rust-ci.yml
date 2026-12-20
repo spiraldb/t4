@@ -101,6 +101,21 @@ jobs:
         timeout-minutes: 15
         run: nix build -L .#shuttle
 
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install Nix
+        uses: ./.github/actions/nix
+      - name: Run Miri
+        timeout-minutes: 15
+        run: >-
+          nix develop .#miri -c cargo miri nextest run
+          --locked --package t4 --no-default-features --lib
+          --config-file .github/miri-nextest.toml
+
   # The only job that compiles bench and fuzz. A new lockfile makes it build DataFusion and
   # Vortex, so it checks only when the PR changes a manifest, the lockfile, a crate's source,
   # the flake or the CI files.
@@ -148,6 +163,7 @@ jobs:
             dependencies: >-
               .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
               .#workspace.cargoArtifacts .#bench-smoke.cargoArtifacts
+              .#devShells.x86_64-linux.miri.inputDerivation
           # No job checks the workspace on macOS.
           - os: macos-latest
             dependencies: >-
@@ -176,7 +192,7 @@ jobs:
   # ruleset change.
   required:
     if: always()
-    needs: [ci, macos, windows, shuttle, workspace, nix-store]
+    needs: [ci, macos, windows, shuttle, miri, workspace, nix-store]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
