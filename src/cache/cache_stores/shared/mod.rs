@@ -262,6 +262,17 @@ impl CacheStore for SharedCacheStore {
         }
     }
 
+    fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            match self.owned.get() {
+                Some(owned) => owned.store.shutdown().await,
+                None => Err(Error::InvalidArgument(
+                    "multiprocess shared clients do not own the disk tier; call shutdown on the owner",
+                )),
+            }
+        })
+    }
+
     #[cfg(any(
         all(test, not(feature = "shuttle")),
         all(feature = "object-store", any(test, feature = "__fuzz"))

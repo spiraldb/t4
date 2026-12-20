@@ -57,7 +57,7 @@ struct Tiers {
 
 struct DiskTier {
     files: CacheFiles,
-    pending: PendingDisk,
+    pending: Arc<PendingDisk>,
 }
 
 impl ObjectCache {
@@ -90,19 +90,19 @@ impl ObjectCache {
             blocks: BlockTable::new(),
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
             disk: disk.map(|files| DiskTier {
-                pending: PendingDisk::new(memory_chunks.get(), files.queue_depth()),
+                pending: Arc::new(PendingDisk::new(memory_chunks.get(), files.queue_depth())),
                 files,
             }),
             placement,
         });
+        if let Some(kept) = kept {
+            tiers.restore(&kept);
+        }
         let writer = if tiers.disk.is_some() {
             Some(DiskWriter::start(Arc::clone(&tiers))?)
         } else {
             None
         };
-        if let Some(kept) = kept {
-            tiers.restore(&kept);
-        }
         Ok(Self {
             clock: Default::default(),
             tiers,

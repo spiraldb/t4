@@ -427,6 +427,7 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
                 .is_none()
         );
         pause.wait_until_started();
+        assert_eq!(policy.pick_memory_victims(1)[0].chunk(), chunk_a);
         assert!(cache.tiers.evict_from_memory(chunk_a));
         assert_eq!(
             cache.tiers.memory.free_count(),

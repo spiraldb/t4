@@ -91,9 +91,10 @@ bytes.
    to end it (`10-spiral-integration.md`, decision 7).
 
 6. **A drop appends what it holds; the next build rebases.**
-   - As the cache drops, its writer writes what waits for disk and is
-     joined, its tier closes, and it appends the entries it holds: the
-     last batch's adds, which a kill loses.
+   - As the cache drops, its writer writes what waits for disk, drops its
+     tiers handle, and publishes terminal completion, its tier closes, and
+     it appends the entries it holds: the last batch's adds, which a kill
+     loses.
    - As the next cache builds, it takes the log back, then writes it again
      as a base alone with its own boot id, renamed into place, before it
      writes a chunk, so that each record appended after applies to it.
@@ -136,7 +137,8 @@ bytes.
    batch, and parks until its I/O completes. It holds the index and the
    tiers (`Tiers`), which reads share, not the cache; a drop stops the
    queue, waits while the writer writes what waits in it, at most 16
-   blocks, joins it and closes the tier. A drop that wrote nothing waiting
+   blocks, and publishes terminal completion, then closes the tier. A drop
+   that wrote nothing waiting
    lost the blocks of a read that had just returned, so a cache built
    again fetched them again: a race a slow CI runner lost (Spiral's
    restart tests, 19 Nov 2026).

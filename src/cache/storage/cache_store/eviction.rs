@@ -48,16 +48,20 @@ impl ObjectCache {
             Location::Memory(in_memory.chunk()),
         );
         let mut changes = tiers.disk().files.log().map(|log| log.changes());
-        if tiers.blocks.replace_if(block, from, to) {
+        let replaced = tiers.blocks.replace_if(block, from, to);
+        if replaced {
             if let Some(log) = &mut changes {
                 log.free(on_disk.chunk());
             }
             on_disk.unpublish();
+        } else {
+            in_memory.unpublish();
+        }
+        drop(changes);
+        if replaced {
             tiers
                 .placement
                 .on_admit(Tier::Memory, in_memory.chunk(), block);
-        } else {
-            in_memory.unpublish();
         }
         Ok(Promotion::InMemory(in_memory))
     }
@@ -119,11 +123,21 @@ impl Tiers {
                     self.evict_from_memory(victim.chunk());
                 }
                 (VictimAction::ToDisk, Some(disk)) => {
-                    if let Some(held) = self.memory.pin_for_eviction(victim.chunk())
-                        && !disk.pending.enqueue(held.chunk(), held.block())
-                    {
-                        self.placement
-                            .on_admit(Tier::Memory, held.chunk(), held.block());
+                    if let Some(held) = self.memory.pin_for_eviction(victim.chunk()) {
+                        match disk.pending.enqueue_victim(held.chunk(), held.block()) {
+                            super::disk_writer::VictimEnqueue::Queued => {}
+                            super::disk_writer::VictimEnqueue::Full => {
+                                self.placement
+                                    .on_admit(Tier::Memory, held.chunk(), held.block());
+                            }
+                            super::disk_writer::VictimEnqueue::Closed => {
+                                self.forget_if_closed(
+                                    held.unpublish(),
+                                    held.block(),
+                                    Location::Memory(victim.chunk()),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -132,10 +146,8 @@ impl Tiers {
     }
 
     /// Gives back the victims it couldn't move, for memory to keep.
-    pub(super) async fn write_disk_batch(
-        &self,
-        batch: Vec<PendingWrite>,
-    ) -> Vec<(ChunkId, BlockKey)> {
+    pub(super) async fn write_disk_batch(&self, batch: Vec<PendingWrite>) {
+        let mut batch_victims = super::disk_writer::UnwindVictims::new(self, &batch);
         let files = &self.disk().files;
         let mut moves = Vec::new();
         let mut writes = Vec::new();
@@ -175,8 +187,10 @@ impl Tiers {
             for (moving, _) in moves {
                 self.leave_unmoved(moving, &mut kept);
             }
-            return kept;
+            batch_victims.return_kept(kept);
+            return;
         }
+        let mut admitted = Vec::with_capacity(moves.len());
         let mut changes = files.log().map(|log| log.changes());
         for (moving, writer) in moves {
             let block = moving.block();
@@ -196,7 +210,7 @@ impl Tiers {
                 if let DiskMove::Victim(victim) = &moving {
                     victim.unpublish();
                 }
-                self.placement.on_admit(Tier::Disk, on_disk.chunk(), block);
+                admitted.push((on_disk.chunk(), block));
             } else {
                 on_disk.unpublish();
             }
@@ -204,7 +218,11 @@ impl Tiers {
                 self.leave_uncached(landed);
             }
         }
-        kept
+        drop(changes);
+        for (chunk, block) in admitted {
+            self.placement.on_admit(Tier::Disk, chunk, block);
+        }
+        batch_victims.return_kept(kept);
     }
 
     fn leave_unmoved(&self, moving: DiskMove<'_>, kept: &mut Vec<(ChunkId, BlockKey)>) {
@@ -219,6 +237,12 @@ impl Tiers {
             return false;
         };
         self.forget_if_closed(victim.unpublish(), victim.block(), Location::Memory(chunk))
+    }
+
+    pub(super) fn drop_memory_block(&self, chunk: ChunkId, block: BlockKey) {
+        if let Some(held) = self.memory.read(chunk, block) {
+            self.forget_if_closed(held.unpublish(), block, Location::Memory(chunk));
+        }
     }
 
     pub(super) fn evict_from_disk(&self, chunk: ChunkId) -> bool {
