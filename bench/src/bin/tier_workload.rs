@@ -52,6 +52,7 @@ const POINT_BYTES: u64 = 4 << 10;
 const UNALIGNED_OFFSET: u64 = 137;
 const STREAM_PIECE_BYTES: usize = 64 << 10;
 const MERGE_CAP_BYTES: u64 = 4 << 20;
+const BYPASS_POOLED_FIXTURES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ScenarioFilter {
@@ -100,6 +101,7 @@ struct Args {
 
 struct WorkloadConfig {
     dirs: Vec<PathBuf>,
+    smoke: bool,
     direct_io: bool,
     keep_page_cache: bool,
     keep_files: bool,
@@ -143,6 +145,7 @@ impl WorkloadConfig {
         if args.smoke {
             Self {
                 dirs: args.dir.clone(),
+                smoke: true,
                 direct_io: !args.no_direct_io,
                 keep_page_cache: args.keep_page_cache,
                 keep_files: args.keep_files,
@@ -182,6 +185,7 @@ impl WorkloadConfig {
         } else {
             Self {
                 dirs: args.dir.clone(),
+                smoke: false,
                 direct_io: !args.no_direct_io,
                 keep_page_cache: args.keep_page_cache,
                 keep_files: args.keep_files,
@@ -670,6 +674,33 @@ impl ColdPointFixture {
         }
     }
 
+    fn finish_all<T>(
+        fixtures: Vec<Self>,
+        config: &WorkloadConfig,
+        result: Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut close_error = None;
+        for fixture in fixtures {
+            if let Err(error) = fixture.close(config)
+                && close_error.is_none()
+            {
+                close_error = Some(error);
+            }
+        }
+        match (result, close_error) {
+            (Ok(value), None) => Ok(value),
+            (Err(error), _) => Err(error),
+            (Ok(_), Some(error)) => Err(error),
+        }
+    }
+
+    fn total_counts(fixtures: &[Self]) -> RequestCounts {
+        fixtures
+            .iter()
+            .map(|fixture| fixture.counter.counts())
+            .sum()
+    }
+
     fn build_result(
         name: &'static str,
         ops: u64,
@@ -1031,24 +1062,43 @@ impl<'a> WorkloadRunner<'a> {
     }
 
     async fn run_cold_point_bypass(&self) -> Result<CaseResult, Error> {
-        let fixture = ColdPointFixture::open(
-            self.config,
-            &self.objects,
-            "t4-bypass.cache",
-            Some(64 << 10),
-        )
-        .await?;
-        let measured = self.measure_cold_point_bypass(&fixture).await;
-        fixture.finish(self.config, measured)
+        // Keep multiple ColdPointFixture instances live simultaneously so 16 pinned worker
+        // threads spread RequestCounter atomic cache lines and T4Caching/FileHandle metadata
+        // across distinct allocations/HN-F home-node slices instead of hammering one cache line.
+        let fixture_count = if self.config.smoke {
+            1
+        } else {
+            BYPASS_POOLED_FIXTURES
+        };
+        let mut fixtures = Vec::with_capacity(fixture_count);
+        for slot in 0..fixture_count {
+            match ColdPointFixture::open(
+                self.config,
+                &self.objects,
+                &format!("t4-bypass-{slot}.cache"),
+                Some(64 << 10),
+            )
+            .await
+            {
+                Ok(fixture) => fixtures.push(fixture),
+                Err(error) => {
+                    return ColdPointFixture::finish_all(fixtures, self.config, Err(error));
+                }
+            }
+        }
+        let measured = self.measure_cold_point_bypass(&fixtures).await;
+        ColdPointFixture::finish_all(fixtures, self.config, measured)
     }
 
     async fn measure_cold_point_bypass(
         &self,
-        fixture: &ColdPointFixture,
+        fixtures: &[ColdPointFixture],
     ) -> Result<CaseResult, Error> {
+        if fixtures.is_empty() {
+            return Err("cold_point_4k_bypass requires at least one fixture".into());
+        }
         let probe = HostProbe::new(&[])?;
-        let (latencies, elapsed, moved, counts) =
-            self.run_pinned_point_bypass(&fixture.handle, &fixture.counter, &probe)?;
+        let (latencies, elapsed, moved, counts) = self.run_pinned_point_bypass(fixtures, &probe)?;
 
         let warmup_reads = self.config.bypass_warmup_reads;
         let measured_reads = self.config.bypass_reads;
@@ -1070,6 +1120,7 @@ impl<'a> WorkloadRunner<'a> {
         // Verify zero RAM pollution across every bypassed block (warmup + measured).
         let total_bypassed = warmup_reads + measured_reads;
         for block in 0..total_bypassed {
+            let fixture = &fixtures[usize::try_from(block)? % fixtures.len()];
             let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
             if fixture
                 .handle
@@ -1084,8 +1135,9 @@ impl<'a> WorkloadRunner<'a> {
         // Re-read first, middle, and last bypassed blocks to verify neither RAM nor disk
         // admitted them (each re-read must issue a fresh exact-range source GET).
         let probe_blocks = [0, warmup_reads + measured_reads / 2, total_bypassed - 1];
-        let probe_before = fixture.counter.counts();
+        let probe_before = ColdPointFixture::total_counts(fixtures);
         for block in probe_blocks {
+            let fixture = &fixtures[usize::try_from(block)? % fixtures.len()];
             let start = block * BLOCK_BYTES + UNALIGNED_OFFSET;
             let range = start..start + POINT_BYTES;
             let bytes = fixture.handle.read(range.clone(), None).await?;
@@ -1096,7 +1148,7 @@ impl<'a> WorkloadRunner<'a> {
                 &bytes,
             )?;
         }
-        let probe_counts = fixture.counter.counts().since(&probe_before);
+        let probe_counts = ColdPointFixture::total_counts(fixtures).since(&probe_before);
         if probe_counts.gets() != probe_blocks.len() as u64
             || probe_counts.get_bytes() != probe_blocks.len() as u64 * POINT_BYTES
         {
@@ -1121,10 +1173,12 @@ impl<'a> WorkloadRunner<'a> {
 
     fn run_pinned_point_bypass(
         &self,
-        handle: &Arc<FileHandle>,
-        counter: &Arc<RequestCounter>,
+        fixtures: &[ColdPointFixture],
         probe: &HostProbe,
     ) -> Result<(Vec<u64>, Duration, Option<HostCounters>, RequestCounts), Error> {
+        if fixtures.is_empty() {
+            return Err("cold_point_4k_bypass requires at least one fixture".into());
+        }
         let worker_count = self.config.bypass_workers;
         let warmup_reads = self.config.bypass_warmup_reads;
         let measured_reads = self.config.bypass_reads;
@@ -1141,7 +1195,7 @@ impl<'a> WorkloadRunner<'a> {
             let warmup_next = AtomicUsize::new(0);
             let measured_next = AtomicUsize::new(warmup);
             let gate = WorkerGate::new(worker_count);
-            let warmup_before = counter.counts();
+            let warmup_before = ColdPointFixture::total_counts(fixtures);
 
             std::thread::scope(|scope| -> Result<_, Error> {
                 let mut workers = Vec::with_capacity(worker_count);
@@ -1160,13 +1214,19 @@ impl<'a> WorkloadRunner<'a> {
                         let read_block = |rt: &tokio::runtime::Runtime,
                                           block: usize|
                          -> Result<u64, Error> {
+                            let fixture = &fixtures[block % fixtures.len()];
                             let start = block as u64 * BLOCK_BYTES + UNALIGNED_OFFSET;
                             let range = start..start + POINT_BYTES;
                             let op_start = Instant::now();
-                            let bytes = rt.block_on(handle.read(range.clone(), None))?;
+                            let bytes = rt.block_on(fixture.handle.read(range.clone(), None))?;
                             let elapsed_ns =
                                 u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                            Self::verify_block(objects, &handle.meta().location, range, &bytes)?;
+                            Self::verify_block(
+                                objects,
+                                &fixture.handle.meta().location,
+                                range,
+                                &bytes,
+                            )?;
                             Ok(elapsed_ns)
                         };
 
@@ -1239,7 +1299,7 @@ impl<'a> WorkloadRunner<'a> {
                 }
 
                 gate.wait_all_ready();
-                let warmup_counts = counter.counts().since(&warmup_before);
+                let warmup_counts = ColdPointFixture::total_counts(fixtures).since(&warmup_before);
                 let warmup_bytes = warmup_reads * POINT_BYTES;
                 let warmup_error = if warmup_reads > 0
                     && !gate.is_aborted()
@@ -1257,13 +1317,13 @@ impl<'a> WorkloadRunner<'a> {
                     None
                 };
 
-                let counts_before = counter.counts();
+                let counts_before = ColdPointFixture::total_counts(fixtures);
                 let counters_before = probe.sample();
                 let started = Instant::now();
                 gate.release_go();
                 gate.wait_all_done();
                 let elapsed = started.elapsed();
-                let counts = counter.counts().since(&counts_before);
+                let counts = ColdPointFixture::total_counts(fixtures).since(&counts_before);
                 let moved = probe
                     .sample()
                     .zip(counters_before)
@@ -2306,8 +2366,51 @@ mod tests {
         assert_eq!(results[1].ops, config.widen_reads);
         assert_eq!(results[1].source_gets, config.widen_reads);
         assert_eq!(results[1].fetched_bytes, config.widen_reads * BLOCK_BYTES);
-        assert!(root.path().join("t4-bypass.cache").exists());
+        assert!(root.path().join("t4-bypass-0.cache").exists());
+        assert!(!root.path().join("t4-bypass-1.cache").exists());
         assert!(root.path().join("t4-widen.cache").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_bypass_pooled_fixtures_keep_and_cleanup_files() {
+        for keep_files in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut argv = vec![
+                "tier_workload",
+                "--dir",
+                root.path().to_str().unwrap(),
+                "--scenario",
+                "cold-bypass",
+                "--no-direct-io",
+            ];
+            if keep_files {
+                argv.push("--keep-files");
+            }
+            let args = Args::parse_from(argv);
+            let mut config = WorkloadConfig::from_args(&args);
+            assert!(!config.smoke);
+            config.bypass_warmup_reads = 10;
+            config.bypass_reads = 25;
+            config.bypass_workers = 4;
+            config.helper_memory_mib = 8;
+            config.helper_disk_mib = 16;
+
+            let runner = WorkloadRunner::new(&config, ScenarioFilter::ColdBypass);
+            let result = runner.run_cold_point_bypass().await.unwrap();
+            assert_eq!(result.name, "cold_point_4k_bypass");
+            assert_eq!(result.ops, config.bypass_reads);
+            assert_eq!(result.source_gets, config.bypass_reads);
+            assert_eq!(result.fetched_bytes, config.bypass_reads * POINT_BYTES);
+
+            for slot in 0..BYPASS_POOLED_FIXTURES {
+                let cache_path = root.path().join(format!("t4-bypass-{slot}.cache"));
+                assert_eq!(
+                    cache_path.exists(),
+                    keep_files,
+                    "unexpected cache file presence for slot {slot} (keep_files={keep_files})"
+                );
+            }
+        }
     }
 
     #[test]

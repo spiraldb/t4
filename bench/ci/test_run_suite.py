@@ -1564,26 +1564,15 @@ class TestSettleNvmeBeforeWorkloads(unittest.TestCase):
                 sync_mock.assert_not_called()
                 sleep_mock.assert_not_called()
 
-    def test_syncs_then_sleeps_when_nvme_backed_and_not_smoke(self) -> None:
-        events: list[tuple[str, Any]] = []
+    def test_syncs_without_sleeping_when_nvme_backed_and_not_smoke(self) -> None:
+        self.assertFalse(hasattr(run_suite, "NVME_WORKLOAD_SETTLE_SECONDS"))
         with (
-            mock.patch.object(
-                run_suite.os,
-                "sync",
-                side_effect=lambda: events.append(("sync", None)),
-                create=True,
-            ),
-            mock.patch.object(
-                run_suite.time,
-                "sleep",
-                side_effect=lambda secs: events.append(("sleep", secs)),
-            ),
+            mock.patch.object(run_suite.os, "sync", create=True) as sync_mock,
+            mock.patch.object(run_suite.time, "sleep") as sleep_mock,
         ):
             run_suite.settle_nvme_before_workloads(nvme_backed=True, smoke=False)
-        self.assertEqual(
-            events,
-            [("sync", None), ("sleep", run_suite.NVME_WORKLOAD_SETTLE_SECONDS)],
-        )
+        sync_mock.assert_called_once_with()
+        sleep_mock.assert_not_called()
 
     def test_cmd_run_workloads_settles_only_when_nvme_backed_non_smoke_and_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1594,7 +1583,7 @@ class TestSettleNvmeBeforeWorkloads(unittest.TestCase):
             nvme0.mkdir()
             write_executable(bins / "tier_workload", TestKeepTempDirs.FAKE_TIER_WORKLOAD_KEEP)
 
-            # 1. Full NVMe-backed workloads run: sync -> sleep(20) -> tier_workload.
+            # 1. Full NVMe-backed workloads run: sync -> tier_workload (no sleep).
             events: list[str] = []
             real_run_cmd = run_suite.run_cmd
 
@@ -1623,18 +1612,12 @@ class TestSettleNvmeBeforeWorkloads(unittest.TestCase):
                     side_effect=lambda: events.append("sync"),
                     create=True,
                 ),
-                mock.patch.object(
-                    run_suite.time,
-                    "sleep",
-                    side_effect=lambda secs: events.append(f"sleep:{secs}"),
-                ),
+                mock.patch.object(run_suite.time, "sleep") as sleep_mock,
                 mock.patch.object(run_suite, "run_cmd", side_effect=spy_run_cmd),
             ):
                 self.assertEqual(run_suite.cmd_run(full_args), 0)
-            self.assertEqual(
-                events,
-                ["sync", f"sleep:{run_suite.NVME_WORKLOAD_SETTLE_SECONDS}", "run:tier_workload"],
-            )
+            self.assertEqual(events, ["sync", "run:tier_workload"])
+            sleep_mock.assert_not_called()
 
             # 2. Smoke or non-NVMe runs skip settle.
             for extra_flags, tag in (

@@ -251,17 +251,13 @@ def prlimit_flags() -> tuple[str, ...]:
     return tuple(flags)
 
 
-NVME_WORKLOAD_SETTLE_SECONDS = 20
-
-
 def settle_nvme_before_workloads(nvme_backed: bool, smoke: bool) -> None:
-    """Flush dirty buffers and let SSD background garbage collection settle symmetrically before tier_workload."""
+    """Flush dirty buffers symmetrically before tier_workload on NVMe-backed hosts."""
     if not nvme_backed or smoke:
         return
     sync_fn = getattr(os, "sync", None)
     if sync_fn is not None:
         sync_fn()
-    time.sleep(NVME_WORKLOAD_SETTLE_SECONDS)
 
 
 def prepare_host_memory(proc_vm_dir: Path = Path("/proc/sys/vm")) -> list[str]:

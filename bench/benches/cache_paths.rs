@@ -49,6 +49,10 @@ const CONTENDED_ROUNDS_PER_FIXTURE: usize = 2;
 const CONTENDED_SAMPLE_SIZE: u32 = 256;
 const CONTENDED_SAMPLE_COUNT: u32 =
     (POOLED_FIXTURES * CONTENDED_ROUNDS_PER_FIXTURE * CONTENDED_MAX_THREADS) as u32;
+const PINS_EXHAUSTED_ROUNDS_PER_FIXTURE: usize = 32;
+const PINS_EXHAUSTED_SAMPLE_SIZE: u32 = 64;
+const PINS_EXHAUSTED_SAMPLE_COUNT: u32 =
+    (POOLED_FIXTURES * PINS_EXHAUSTED_ROUNDS_PER_FIXTURE) as u32;
 
 struct WarmFixture {
     _dir: tempfile::TempDir,
@@ -332,12 +336,16 @@ impl PinsExhaustedFixture {
             "async FileHandle::read on 4th chunk must allocate fresh ReadOutput copies"
         );
 
-        Self {
+        let fixture = Self {
             _pins: pins,
             hot,
             _cache: cache,
             _dir: dir,
-        }
+        };
+        // Warm the 1 MiB page-aligned ReadOutput allocation class during fixture construction
+        // rather than on the first timed sample.
+        fixture.read_unpinned_block(BLOCK_BYTES);
+        fixture
     }
 
     fn read_unpinned_block(&self, len: u64) {
@@ -474,8 +482,15 @@ fn object_store_get_range_warm(bencher: Bencher, len: u64) {
 
 // Pool 5 live PinsExhaustedFixture instances (5 × 1 MiB unpinned source chunks) so the 1 MiB copy
 // fallback rotates off Graviton4's 2 MiB L2 cache boundary and averages across independent
-// physical-page layouts.
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+// physical-page layouts. Pin sample_size=64 and sample_count=160 (32 steady-state samples per
+// fixture across 5 fixtures) so Divan's auto-tuner cannot shift fixture phase or leave small
+// sample_size sensitive to 1-round page-allocation noise; CLI `--sample-count` / `--sample-size`
+// still override in `--smoke`.
+#[divan::bench(
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = PINS_EXHAUSTED_SAMPLE_COUNT,
+    sample_size = PINS_EXHAUSTED_SAMPLE_SIZE,
+)]
 fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
     let pool = FixturePool::new(POOLED_FIXTURES, PinsExhaustedFixture::new);
     bencher

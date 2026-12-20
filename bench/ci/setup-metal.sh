@@ -449,6 +449,92 @@ if [[ ${#nvme_dirs[@]} -eq 0 ]]; then
     nvme_backed="false"
 fi
 
+write_precond_file() {
+    local target="$1"
+    local bytes="$2"
+    local blocks="$3"
+    local direct="$4"
+    local -a dd_args=(
+        "of=${target}"
+        "bs=16M"
+        "count=${blocks}"
+        "iflag=fullblock"
+        "conv=fdatasync"
+        "status=none"
+    )
+    if [[ "$direct" == "true" ]]; then
+        dd_args+=("oflag=direct")
+    fi
+    if command -v openssl >/dev/null 2>&1; then
+        head -c "$bytes" /dev/zero \
+            | openssl enc -aes-256-ctr -pass pass:t4-bench-slc-precondition -nosalt 2>/dev/null \
+            | dd "${dd_args[@]}"
+    else
+        dd if=/dev/urandom "${dd_args[@]}"
+    fi
+}
+
+# Precondition the primary NVMe drive past its ~40 GiB virgin dynamic pSLC cache once before
+# paired Base/Head runs so both runs allocate and write in steady-state post-pSLC NAND.
+precondition_nvme_slc() {
+    local primary_nvme_dir="${nvme_dirs[0]}"
+    local precond_file="${primary_nvme_dir}/.t4-nvme-slc-precondition"
+    local precond_mib=49152
+    local precond_blocks=$((precond_mib / 16))
+    local precond_bytes=$((precond_mib * 1024 * 1024))
+    local min_avail_kib=$((400 * 1024 * 1024))
+    local existing_bytes=0
+
+    if [[ -f "$precond_file" && ! -L "$precond_file" ]]; then
+        existing_bytes="$(stat -c '%s' "$precond_file" 2>/dev/null || echo 0)"
+        if [[ "$existing_bytes" =~ ^[0-9]+$ && "$existing_bytes" -ge "$precond_bytes" ]]; then
+            echo "setup-metal.sh: ${precond_file} already present (${existing_bytes} bytes); skipping NVMe pSLC preconditioning" >&2
+            return 0
+        fi
+        rm -f "$precond_file"
+    elif [[ -L "$precond_file" ]]; then
+        rm -f "$precond_file"
+    fi
+
+    local avail_kib=""
+    avail_kib="$(df -Pk "$primary_nvme_dir" | awk 'NR==2 {print $4}')"
+    if [[ ! "$avail_kib" =~ ^[0-9]+$ || "$avail_kib" -lt "$min_avail_kib" ]]; then
+        echo "setup-metal.sh: skipping NVMe pSLC preconditioning on ${primary_nvme_dir} (available ${avail_kib:-unknown} KiB < ${min_avail_kib} KiB)" >&2
+        return 0
+    fi
+
+    local start_s="$SECONDS"
+    local wrote="false"
+    if write_precond_file "$precond_file" "$precond_bytes" "$precond_blocks" "true" 2>/dev/null; then
+        wrote="true"
+    else
+        rm -f "$precond_file"
+        if write_precond_file "$precond_file" "$precond_bytes" "$precond_blocks" "false"; then
+            sync
+            wrote="true"
+        fi
+    fi
+
+    local final_bytes=0
+    if [[ "$wrote" == "true" && -f "$precond_file" ]]; then
+        final_bytes="$(stat -c '%s' "$precond_file" 2>/dev/null || echo 0)"
+    fi
+    if [[ "$wrote" != "true" || ! "$final_bytes" =~ ^[0-9]+$ || "$final_bytes" -lt "$precond_bytes" ]]; then
+        rm -f "$precond_file"
+        echo "setup-metal.sh: failed to precondition NVMe pSLC at ${precond_file}" >&2
+        return 1
+    fi
+
+    chmod 0644 "$precond_file"
+    local elapsed_s=$((SECONDS - start_s))
+    local precond_gib=$((precond_mib / 1024))
+    echo "setup-metal.sh: preconditioned NVMe pSLC with ${precond_gib} GiB at ${precond_file} in ${elapsed_s}s" >&2
+}
+
+if [[ "$nvme_backed" == "true" && ${#nvme_dirs[@]} -gt 0 ]]; then
+    precondition_nvme_slc
+fi
+
 T4_BENCH_NVME_DIRS="$(IFS=:; echo "${nvme_dirs[*]}")"
 cat > /tmp/t4-benchmark.env <<EOF
 HOUSEKEEPING_CPUS=$HOUSEKEEPING_CPUS

@@ -76,6 +76,17 @@ impl RequestCounts {
     }
 }
 
+impl std::iter::Sum for RequestCounts {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |acc, counts| Self {
+            gets: acc.gets + counts.gets,
+            heads: acc.heads + counts.heads,
+            list_pages: acc.list_pages + counts.list_pages,
+            get_bytes: acc.get_bytes + counts.get_bytes,
+        })
+    }
+}
+
 impl fmt::Display for RequestCounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -308,5 +319,23 @@ mod tests {
             get_bytes: 0,
         };
         assert!((counts.dollars(&RequestPrices::STANDARD) - 0.405).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sums_and_diffs_request_counts_across_counters() {
+        let a = RequestCounts {
+            gets: 3,
+            heads: 1,
+            list_pages: 2,
+            get_bytes: 12_288,
+        };
+        let b = RequestCounts {
+            gets: 5,
+            heads: 2,
+            list_pages: 4,
+            get_bytes: 20_480,
+        };
+        let total: RequestCounts = [a, b].into_iter().sum();
+        assert_eq!(total.since(&a), b);
     }
 }
