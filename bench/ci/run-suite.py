@@ -251,6 +251,39 @@ def prlimit_flags() -> tuple[str, ...]:
     return tuple(flags)
 
 
+def prepare_host_memory(proc_vm_dir: Path = Path("/proc/sys/vm")) -> list[str]:
+    """Flush clean page cache and compact buddy pages on Linux (root) before microbenches.
+
+    Paired bare-metal runs execute `base` (including ~30 GiB of retained NVMe files) before
+    `head`. Without dropping caches and compacting free zones before `divan`, `head` can fall
+    back from 2 MiB transparent huge pages to fragmented 4 KiB pages on 1-2 MiB copy benches.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    if platform.system() != "Linux" or geteuid is None or geteuid() != 0:
+        return []
+    sync_fn = getattr(os, "sync", None)
+    if sync_fn is not None:
+        sync_fn()
+    applied: list[str] = []
+    for name, payload in (("drop_caches", b"3\n"), ("compact_memory", b"1\n")):
+        ctl = proc_vm_dir / name
+        try:
+            fd = os.open(ctl, os.O_WRONLY)
+            try:
+                view = memoryview(payload)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError(f"short write to {ctl}")
+                    view = view[written:]
+            finally:
+                os.close(fd)
+            applied.append(name)
+        except OSError as exc:
+            sys.stderr.write(f"warning: failed to write {ctl}: {exc}\n")
+    return applied
+
+
 def wrap_command(cmd: list[str], bench_cpus: str | None) -> list[str]:
     wrapped = list(cmd)
     if bench_cpus and shutil.which("taskset"):
@@ -900,6 +933,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                         print(f"Skipping absent bench {bench_name} (--allow-missing)", flush=True)
                         continue
                     raise
+                if not args.keep_page_cache:
+                    prepare_host_memory()
                 divan_args = ["--bench", "--color", "never"]
                 if args.smoke:
                     divan_args += ["--sample-count", "2", "--sample-size", "2"]
