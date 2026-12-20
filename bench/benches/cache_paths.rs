@@ -41,13 +41,13 @@ const TRY_READ_SIZES: [u64; 4] = [64, 4 << 10, 1 << 20, 2 << 20];
 const COLD_POINT_SIZES: [u64; 2] = [4 << 10, 64 << 10];
 const REMOTE_TRY_READ_SIZES: [u64; 3] = [64, 4 << 10, 1 << 20];
 const SINGLE_BLOCK_READ_SIZES: [u64; 2] = [4 << 10, 1 << 20];
-const CONTENDED_FIXTURES: usize = 5;
-const CONTENDED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
+const POOLED_FIXTURES: usize = 5;
+const POOLED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
 const CONTENDED_MAX_THREADS: usize = 16;
 const CONTENDED_ROUNDS_PER_FIXTURE: usize = 2;
 const CONTENDED_SAMPLE_SIZE: u32 = 256;
 const CONTENDED_SAMPLE_COUNT: u32 =
-    (CONTENDED_FIXTURES * CONTENDED_ROUNDS_PER_FIXTURE * CONTENDED_MAX_THREADS) as u32;
+    (POOLED_FIXTURES * CONTENDED_ROUNDS_PER_FIXTURE * CONTENDED_MAX_THREADS) as u32;
 
 struct WarmFixture {
     _dir: tempfile::TempDir,
@@ -294,7 +294,7 @@ impl PinsExhaustedFixture {
 
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(FILE_BYTES)
-            .with_disk_file(dir.path().join("t4.cache"), 64 << 20)
+            .with_disk_file(dir.path().join("t4.cache"), POOLED_FIXTURE_CAPACITY_BYTES)
             .build()
             .unwrap();
         let hot = cache.open_listed(hot_meta);
@@ -384,20 +384,29 @@ impl ColdFixture {
     }
 }
 
+// Pool 5 live WarmFixture instances so the 2 MiB multi-block copy fallback (and zero-copy
+// sizes) rotate across distinct physical-page layouts instead of locking onto a single fixture's
+// L2/THP placement.
 #[divan::bench(args = WARM_READ_SIZES)]
 fn warm_ram_read(bencher: Bencher, len: u64) {
-    let fixture = WarmFixture::new();
+    let pool = FixturePool::new(POOLED_FIXTURES, || {
+        WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+    });
     bencher
         .counter(BytesCount::new(len))
-        .bench_local(|| fixture.read_hot(len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().read_hot(len));
 }
 
 #[divan::bench(args = TRY_READ_SIZES)]
 fn try_read_memory_hit(bencher: Bencher, len: u64) {
-    let fixture = WarmFixture::new();
+    let pool = FixturePool::new(POOLED_FIXTURES, || {
+        WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+    });
     bencher
         .counter(BytesCount::new(len))
-        .bench_local(|| fixture.try_read_hot(len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().try_read_hot(len));
 }
 
 #[divan::bench]
@@ -462,47 +471,43 @@ fn object_store_get_range_warm(bencher: Bencher, len: u64) {
         .bench_local(|| fixture.get_range_hot(len));
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
-fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
-    let fixture = PinsExhaustedFixture::new();
-    bencher
-        .counter(BytesCount::new(len))
-        .bench_local(|| fixture.read_unpinned_block(len));
-}
-
-/// Keeps `CONTENDED_FIXTURES` live `WarmFixture` instances simultaneously so `mimalloc` assigns
-/// distinct heap/physical pages (and CMN-700 HN-F slices on Graviton4) across fixtures.
+/// Keeps `count` live fixtures simultaneously so `mimalloc` assigns distinct heap/physical pages
+/// (and CMN-700 HN-F slices on Graviton4) across fixtures, and rotates away from single-fixture
+/// L2 cache-capacity cliffs (such as 1 MiB -> 1 MiB copies sitting at Neoverse V2's 2 MiB L2).
 ///
 /// Divan invokes `with_inputs` `sample_size` times per thread before its start barrier (outside the
-/// timed loop), runs `bench_refs` over the stored `FixtureLease`s with zero atomics inside the
-/// timed loop, and drops every lease after `sync_threads(false)` before starting the next round.
-/// Tracking `(slot, live_leases)` in one `AtomicU64` (top 3 bits bounded slot index, low 61 bits
-/// live lease count) advances the fixture slot exactly once per round (whenever `live_leases`
-/// transitions `0 -> 1`), so all threads in every round hit the exact same fixture regardless of
-/// `--threads`, `--sample-size`, `--sample-count`, or `--smoke`.
-struct ContendedWarmPool {
-    fixtures: Vec<WarmFixture>,
+/// timed loop), runs `bench_refs` / `bench_local_refs` over the stored `FixtureLease`s with zero
+/// atomics inside the timed loop, and drops every lease after `sync_threads(false)` before starting
+/// the next round. Tracking `(slot, live_leases)` in one `AtomicU64` (top 3 bits bounded slot
+/// index, low 61 bits live lease count) advances the fixture slot exactly once per round (whenever
+/// `live_leases` transitions `0 -> 1`), so all threads in every round hit the exact same fixture
+/// regardless of `--threads`, `--sample-size`, `--sample-count`, or `--smoke`.
+struct FixturePool<T> {
+    fixtures: Vec<T>,
     state: AtomicU64,
 }
 
-impl ContendedWarmPool {
+impl<T> FixturePool<T> {
     const SLOT_SHIFT: u32 = 61;
     const LIVE_MASK: u64 = (1u64 << Self::SLOT_SHIFT) - 1;
+    const MAX_FIXTURES: usize = 1 << (64 - Self::SLOT_SHIFT);
 
-    fn new() -> Self {
-        const { assert!(CONTENDED_FIXTURES > 0 && CONTENDED_FIXTURES <= (1 << (64 - Self::SLOT_SHIFT))) };
-        let fixtures = (0..CONTENDED_FIXTURES)
-            .map(|_| WarmFixture::with_capacity(CONTENDED_FIXTURE_CAPACITY_BYTES))
-            .collect();
+    fn new(count: usize, mut build: impl FnMut() -> T) -> Self {
+        assert!(
+            count > 0 && count <= Self::MAX_FIXTURES,
+            "FixturePool count {count} must be in 1..={}",
+            Self::MAX_FIXTURES
+        );
+        let fixtures = (0..count).map(|_| build()).collect();
         // Start at the last slot so the very first `0 -> 1` transition advances to slot 0.
-        let initial_state = ((CONTENDED_FIXTURES - 1) as u64) << Self::SLOT_SHIFT;
+        let initial_state = ((count - 1) as u64) << Self::SLOT_SHIFT;
         Self {
             fixtures,
             state: AtomicU64::new(initial_state),
         }
     }
 
-    fn acquire(&self) -> FixtureLease<'_> {
+    fn acquire(&self) -> FixtureLease<'_, T> {
         let mut current = self.state.load(Ordering::Acquire);
         loop {
             let slot = (current >> Self::SLOT_SHIFT) as usize;
@@ -532,21 +537,33 @@ impl ContendedWarmPool {
     }
 }
 
-struct FixtureLease<'a> {
-    pool: &'a ContendedWarmPool,
-    fixture: &'a WarmFixture,
+struct FixtureLease<'a, T> {
+    pool: &'a FixturePool<T>,
+    fixture: &'a T,
 }
 
-impl FixtureLease<'_> {
-    fn fixture(&self) -> &WarmFixture {
+impl<T> FixtureLease<'_, T> {
+    fn fixture(&self) -> &T {
         self.fixture
     }
 }
 
-impl Drop for FixtureLease<'_> {
+impl<T> Drop for FixtureLease<'_, T> {
     fn drop(&mut self) {
         self.pool.state.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+// Pool 5 live PinsExhaustedFixture instances (5 × 1 MiB unpinned source chunks) so the 1 MiB copy
+// fallback rotates off Graviton4's 2 MiB L2 cache boundary and averages across independent
+// physical-page layouts.
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
+    let pool = FixturePool::new(POOLED_FIXTURES, PinsExhaustedFixture::new);
+    bencher
+        .counter(BytesCount::new(len))
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().read_unpinned_block(len));
 }
 
 // Divan's auto-tuner stops as soon as any single thread exceeds 100× timer precision (~3 µs),
@@ -561,7 +578,9 @@ impl Drop for FixtureLease<'_> {
     sample_size = CONTENDED_SAMPLE_SIZE,
 )]
 fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
-    let pool = ContendedWarmPool::new();
+    let pool = FixturePool::new(POOLED_FIXTURES, || {
+        WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+    });
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
@@ -575,7 +594,9 @@ fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
     sample_size = CONTENDED_SAMPLE_SIZE,
 )]
 fn contended_warm_ram_read(bencher: Bencher, len: u64) {
-    let pool = ContendedWarmPool::new();
+    let pool = FixturePool::new(POOLED_FIXTURES, || {
+        WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+    });
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
