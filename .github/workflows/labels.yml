@@ -6,6 +6,8 @@ name: PR Labels
 on:
   pull_request:
     types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
+  merge_group:
+    types: [checks_requested]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -16,7 +18,7 @@ permissions: {}
 jobs:
   check_changelog_label:
     name: Validate Changelog Label
-    if: github.event.pull_request.draft != true
+    if: github.event_name == 'merge_group' || github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -29,6 +31,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ]; then
+            echo "Skipping PR changelog label check on merge_group; every queued PR passed Validate Changelog Label prior to entering the merge queue."
+            exit 0
+          fi
           REQUIRED_LABELS=(
             "changelog/break"
             "changelog/deprecation"

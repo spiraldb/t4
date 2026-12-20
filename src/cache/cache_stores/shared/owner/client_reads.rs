@@ -13,6 +13,7 @@ use futures_util::future::{AbortHandle, Abortable, LocalBoxFuture, join};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use super::session_waker::SessionWaker;
+use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, FetchSpec, FrameReader, MOST_READ_BYTES, NextStep, OwnerFrame, OwnerRegion,
     SpanName,
@@ -469,10 +470,7 @@ impl<'c> ServedRead<'c> {
                         _ if output.is_some_and(|output| output.overlaps(staged)) => {
                             Err("staged bytes: in the read's output")
                         }
-                        (Some(landing), Some(region)) => match region.staged(staged) {
-                            Ok(bytes) => landing.land(bytes).await,
-                            Err(_) => Err("staged bytes: past the region"),
-                        },
+                        (Some(landing), Some(region)) => landing.land_staged(region, staged).await,
                         (None, _) => Err("fetch number: of no fetch"),
                         (Some(_), None) => Err("staged bytes: in no region"),
                     }
@@ -560,6 +558,42 @@ impl LandingFetch<'_> {
             Self::Overflowed => Ok(()),
             Self::Settled => Err("land: after its fetch was settled"),
         }
+    }
+
+    /// Validates `staged` against `region` and remaining fetch length before copying, and
+    /// bounds transient snapshot allocations to at most `BLOCK_SIZE_U64` (1 MiB) per chunk.
+    async fn land_staged(
+        &mut self,
+        region: &OwnerRegion,
+        staged: SpanName,
+    ) -> std::result::Result<(), &'static str> {
+        region
+            .contains(staged)
+            .map_err(|_| "staged bytes: past the region")?;
+        let blocks = match self {
+            Self::Landing(blocks) => blocks,
+            Self::Overflowed => return Ok(()),
+            Self::Settled => return Err("land: after its fetch was settled"),
+        };
+        if staged.len() > blocks.remaining_bytes() {
+            *self = Self::Overflowed;
+            return Ok(());
+        }
+        let mut offset = staged.offset();
+        let mut left = staged.len();
+        while left > 0 {
+            let step = left.min(BLOCK_SIZE_U64);
+            let piece = region
+                .copy_staged(SpanName::new(offset, step))
+                .map_err(|_| "staged bytes: past the region")?;
+            if blocks.land(piece).await.is_err() {
+                *self = Self::Overflowed;
+                return Ok(());
+            }
+            offset += step;
+            left -= step;
+        }
+        Ok(())
     }
 
     async fn commit(&mut self) -> std::result::Result<bool, &'static str> {
