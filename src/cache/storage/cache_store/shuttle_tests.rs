@@ -1054,7 +1054,7 @@ fn concurrent_bypass_and_caching_reads_agree_with_file_bytes() {
 #[test]
 fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
     use crate::cache::policy::{BlockRead, MemoryVictim, Tier, VictimAction};
-    use crate::io::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::io::sync::atomic::{AtomicBool, Ordering};
 
     struct DisklessPolicy {
         admit: crate::io::sync::Mutex<Admit>,
@@ -1173,18 +1173,15 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         //    concurrent readers of C must share ONE GET via Landing::Passing.
         *policy.admit.lock().unwrap() = Admit::Memory;
         policy.allow_victims.store(false, Ordering::Release);
-        let fetches = Arc::new(AtomicUsize::new(0));
         let (started_tx, started_rx) = crate::io::sync::mpsc::channel();
         let (release_tx, release_rx) = crate::io::sync::mpsc::channel();
 
-        let fetches_a = Arc::clone(&fetches);
         let first = spawn(&cache, move |cache| {
             let mut read =
                 block_on(cache.read(&c, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
             let planned = read.fetches();
             assert_eq!(planned.len(), 1);
             assert_eq!(planned[0], 0..FILE_SIZE);
-            fetches_a.fetch_add(1, Ordering::AcqRel);
             started_tx.send(()).unwrap();
             release_rx.recv().unwrap();
             block_on(cache.take_fetched(&mut read, 0..FILE_SIZE, &contents(b"c"))).unwrap();
@@ -1192,7 +1189,6 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         });
 
         started_rx.recv().unwrap();
-        let fetches_b = Arc::clone(&fetches);
         let second = spawn(&cache, move |cache| {
             let reads = FetchRuns::default();
             let (mut read, work) = cache
@@ -1208,12 +1204,10 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
                 retry.is_empty(),
                 "waiter received passed bytes without retrying"
             );
-            assert_eq!(fetches_b.load(Ordering::Acquire), 1);
             assert_eq!(read.into_bytes().unwrap(), contents(b"c"));
         });
 
         join_all([first, second]);
-        assert_eq!(fetches.load(Ordering::Acquire), 1);
         assert!(
             cache
                 .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE)

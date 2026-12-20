@@ -377,14 +377,25 @@ impl fmt::Debug for OpenFile {
     }
 }
 
+#[cfg(unix)]
+const EBADF: i32 = libc::EBADF;
+#[cfg(windows)]
+const EBADF: i32 = 6; // ERROR_INVALID_HANDLE
+#[cfg(not(any(unix, windows)))]
+const EBADF: i32 = 9;
+
+#[cfg(unix)]
+const EINVAL: i32 = libc::EINVAL;
+#[cfg(windows)]
+const EINVAL: i32 = 87; // ERROR_INVALID_PARAMETER
+#[cfg(not(any(unix, windows)))]
+const EINVAL: i32 = 22;
+
 impl OpenDescription {
     fn check_writable(&self) -> io::Result<()> {
         match self.writable {
             true => Ok(()),
-            false => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "simulated file is not writable",
-            )),
+            false => Err(io::Error::from_raw_os_error(EBADF)),
         }
     }
 
@@ -395,10 +406,7 @@ impl OpenDescription {
             .all(|value| value.is_multiple_of(PAGE_SIZE_U64));
         match !self.direct_io || on_pages {
             true => Ok(()),
-            false => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unaligned direct I/O",
-            )),
+            false => Err(io::Error::from_raw_os_error(EINVAL)),
         }
     }
 
