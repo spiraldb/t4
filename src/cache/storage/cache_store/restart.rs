@@ -8,9 +8,9 @@ impl Tiers {
     /// The base was checked as it was replayed: each chunk in it once, and in the tier.
     pub(super) fn restore(&self, base: &LogBase) {
         self.paths.resume_ids_at(base.next_id());
+        self.paths.restore_versions(base.versions());
         for on_disk in base.versions() {
             let version = on_disk.version();
-            self.paths.restore(on_disk.path(), on_disk.e_tag(), version);
             for &(index, chunk) in on_disk.blocks() {
                 let key = BlockKey::new(version.id(), index);
                 self.disk().files.chunks().restore(chunk, key);

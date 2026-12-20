@@ -233,9 +233,7 @@ fn online_compaction_triggers_at_max_of_cap_and_base_and_retires_memory_only_pat
 
     let paths = PathTable::new();
     paths.resume_ids_at(sample_base().next_id());
-    for on_disk in sample_base().versions() {
-        paths.restore(on_disk.path(), on_disk.e_tag(), on_disk.version());
-    }
+    paths.restore_versions(sample_base().versions());
 
     // Add a memory-only version (0 disk blocks): small record below base_bytes does not compact.
     let (mem_only, _) = paths.name(b"digest/mem_only", "em", MIB);
@@ -308,9 +306,7 @@ fn online_compaction_failure_marks_log_failed_and_preserves_existing_log() {
 
     let paths = PathTable::new();
     paths.resume_ids_at(sample_base().next_id());
-    for on_disk in sample_base().versions() {
-        paths.restore(on_disk.path(), on_disk.e_tag(), on_disk.version());
-    }
+    paths.restore_versions(sample_base().versions());
     for step in 0..16u64 {
         let name = format!("digest/fail-churn-{step:02}-padding");
         let (version, _) = paths.name(name.as_bytes(), "ef", MIB);
@@ -368,9 +364,7 @@ fn online_compaction_rejects_and_truncates_incomplete_log_file() {
 
     let paths = PathTable::new();
     paths.resume_ids_at(sample_base().next_id());
-    for on_disk in sample_base().versions() {
-        paths.restore(on_disk.path(), on_disk.e_tag(), on_disk.version());
-    }
+    paths.restore_versions(sample_base().versions());
     for step in 0..16u64 {
         let name = format!("digest/truncated-log-churn-{step:02}-padding");
         let (version, _) = paths.name(name.as_bytes(), "et", MIB);
@@ -671,9 +665,7 @@ fn slow_writer_prunes_unreferenced_pending_versions_while_preserving_logged_repl
 
     let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(4).unwrap());
     paths.resume_ids_at(base.next_id());
-    for on_disk in base.versions() {
-        paths.restore(on_disk.path(), on_disk.e_tag(), on_disk.version());
-    }
+    paths.restore_versions(base.versions());
     let replaced_path = base.versions()[0].path().to_vec();
 
     // Replace a logged base path without adding disk chunks, then churn 400 evicted paths while
@@ -734,9 +726,7 @@ fn pending_metadata_pruning_scales_with_retained_entries_and_bounds_scans() {
         log.rebase(Some(&base)).unwrap();
         let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(256).unwrap());
         paths.resume_ids_at(base.next_id());
-        for v in base.versions() {
-            paths.restore(v.path(), v.e_tag(), v.version());
-        }
+        paths.restore_versions(base.versions());
         for i in 0..512u32 {
             let p = format!("discard-{i:03}");
             let (v, _) = paths.name(p.as_bytes(), "tag", MIB);
@@ -771,9 +761,7 @@ fn pending_metadata_pruning_scales_with_retained_entries_and_bounds_scans() {
         log.rebase(Some(&base)).unwrap();
         let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(2).unwrap());
         paths.resume_ids_at(base.next_id());
-        for v in base.versions() {
-            paths.restore(v.path(), v.e_tag(), v.version());
-        }
+        paths.restore_versions(base.versions());
         for i in 0..256u32 {
             let p = format!("base-{i:03}");
             let (v, _) = paths.name(p.as_bytes(), "new", MIB);
@@ -837,9 +825,7 @@ fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_vers
         log.rebase(Some(&base)).unwrap();
         let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(2).unwrap());
         paths.resume_ids_at(1);
-        for v in base.versions() {
-            paths.restore(v.path(), v.e_tag(), v.version());
-        }
+        paths.restore_versions(base.versions());
         let mut old = None;
         for i in 1..=198u32 {
             let tag = format!("{i:03}");
