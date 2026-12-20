@@ -134,7 +134,12 @@ impl Clock {
         }
     }
 
-    #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
+    #[cfg(all(
+        unix,
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, t4_simulated)
+    ))]
     pub(crate) fn advance(&self, duration: Duration) {
         #[cfg(not(feature = "simulation"))]
         {
