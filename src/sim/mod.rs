@@ -630,11 +630,27 @@ impl SimCore {
         }
     }
 
-    pub(crate) fn register_writer(&self, task: Box<dyn SimWriterTask>) -> (u64, u64) {
-        let epoch = self.process_epoch();
-        let slot = Arc::new(SimSlot::new(epoch, task));
+    pub(crate) fn register_writer(
+        &self,
+        task: Box<dyn SimWriterTask>,
+        expected_epoch: u64,
+    ) -> std::io::Result<u64> {
+        if self.process_epoch() != expected_epoch {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "simulated process crashed or rebooted during cache open",
+            ));
+        }
+        let slot = Arc::new(SimSlot::new(expected_epoch, task));
         let id = self.scheduler().writers.insert(slot);
-        (id, epoch)
+        if self.process_epoch() != expected_epoch {
+            self.unregister_writer(id);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "simulated process crashed or rebooted during cache open",
+            ));
+        }
+        Ok(id)
     }
 
     pub(crate) fn unregister_writer(&self, writer_id: u64) {

@@ -543,17 +543,21 @@ impl DiskWriter {
     }
 
     #[cfg(feature = "simulation")]
-    pub(super) fn start_simulated(tiers: Arc<Tiers>, sim: crate::sim::Simulation) -> Self {
+    pub(super) fn start_simulated(
+        tiers: Arc<Tiers>,
+        sim: crate::sim::Simulation,
+        expected_epoch: u64,
+    ) -> std::io::Result<Self> {
         let task = Box::new(SimDiskWriter::new(Arc::clone(&tiers)));
-        let (writer_id, epoch) = sim.core().register_writer(task);
-        Self {
+        let writer_id = sim.core().register_writer(task, expected_epoch)?;
+        Ok(Self {
             tiers,
             mode: DiskWriterMode::Simulated {
                 sim,
                 writer_id,
-                epoch,
+                epoch: expected_epoch,
             },
-        }
+        })
     }
 
     /// Stops the writer synchronously on `Drop` and returns whether the persistence log should be

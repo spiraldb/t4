@@ -73,6 +73,9 @@ impl SimDriver {
                 at,
                 ..
             } => {
+                if let Err(err) = self.files[at.file() as usize].check_active() {
+                    return Self::encode_io_error(&err);
+                }
                 let fault = self.core.faults().take_chunk_read();
                 let max_bytes = match fault {
                     Some(ChunkReadFault::Error(kind)) => return -FaultQueue::raw_os_error(kind),
@@ -104,6 +107,9 @@ impl SimDriver {
                 at,
                 ..
             } => {
+                if let Err(err) = self.files[at.file() as usize].check_active() {
+                    return Self::encode_io_error(&err);
+                }
                 let fault = self.core.faults().take_chunk_write();
                 if let Some(kind) = fault {
                     return -FaultQueue::raw_os_error(kind);

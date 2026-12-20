@@ -472,8 +472,14 @@ impl SimOpenFile {
         Ok(bytes.len())
     }
 
+    pub(crate) fn check_active(&self) -> io::Result<()> {
+        let disk = self.0.core.disk();
+        self.0.check_epoch(&disk)
+    }
+
     pub(crate) fn append(&self, bytes: &[u8]) -> io::Result<()> {
         self.0.check_writable()?;
+        self.check_active()?;
         let fault = self.0.core.faults().take_log_append();
         let mut disk = self.0.core.disk();
         self.0.check_epoch(&disk)?;

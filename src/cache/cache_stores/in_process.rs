@@ -111,6 +111,11 @@ pub(in crate::cache) struct InProcessCacheStore {
 
 impl InProcessCacheStore {
     pub(in crate::cache) fn open(tiers: &mut TierSettings) -> Result<Self> {
+        #[cfg(feature = "simulation")]
+        let open_epoch = tiers
+            .simulation
+            .as_ref()
+            .map(|sim| (sim.clone(), sim.core().process_epoch()));
         let disk = if tiers.disk_files.is_empty() {
             None
         } else {
@@ -129,9 +134,9 @@ impl InProcessCacheStore {
         let placement = tiers.placement(disk_chunks)?;
         let clock = tiers.clock.clone().unwrap_or_default();
         #[cfg(feature = "simulation")]
-        let cache = match tiers.simulation.clone() {
-            Some(sim) => {
-                ObjectCache::new_simulated(tiers.memory_chunks, disk, placement, clock, sim)?
+        let cache = match open_epoch {
+            Some((sim, epoch)) => {
+                ObjectCache::new_simulated(tiers.memory_chunks, disk, placement, clock, sim, epoch)?
             }
             None => ObjectCache::new_with_clock(tiers.memory_chunks, disk, placement, clock)?,
         };

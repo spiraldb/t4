@@ -2517,3 +2517,86 @@ mod object_store_dst {
         ThreadInspector::assert_no_t4_background_threads();
     }
 }
+
+#[test]
+fn cache_open_rejects_reboot_during_placement_policy_construction() {
+    let sim = Simulation::new(12);
+    let crasher = sim.clone();
+    let store = ReferenceStore::new([]);
+    let res = RemoteCache::builder(store.clone())
+        .with_memory_capacity(BLOCK)
+        .with_disk_file("epoch.cache", 2 * BLOCK)
+        .with_placement_policy(move |sizes| {
+            crasher.reboot_host();
+            FixedPlacementPolicy::new(sizes, Admit::Disk)
+        })
+        .with_simulation(&sim)
+        .build();
+    assert!(
+        res.is_err(),
+        "cache open crossing a host reboot must fail instead of spanning two epochs"
+    );
+    let fresh = RemoteCache::builder(store)
+        .with_memory_capacity(BLOCK)
+        .with_disk_file("epoch.cache", 2 * BLOCK)
+        .with_simulation(&sim)
+        .build()
+        .unwrap();
+    pollster::block_on(fresh.shutdown()).unwrap();
+}
+
+#[test]
+fn stale_writer_resumed_across_reboot_in_queue_waker_does_not_consume_next_boot_fault() {
+    struct RebootOnWake(Simulation);
+    impl Wake for RebootOnWake {
+        fn wake(self: Arc<Self>) {
+            self.0.reboot_host();
+            self.0.fail_next_log_append(io::ErrorKind::Other);
+        }
+    }
+    let sim = Simulation::manual(777);
+    let data = PatternBuilder::bytes(88, BLOCK as usize);
+    let store = ReferenceStore::new([
+        ("p0".into(), Some("v1".into()), data.clone()),
+        ("p1".into(), Some("v1".into()), data.clone()),
+    ]);
+    let build = || {
+        RemoteCache::builder(store.clone())
+            .with_memory_capacity(4 * BLOCK)
+            .with_disk_file("probe.cache", 2 * BLOCK)
+            .with_log_file("probe.log")
+            .with_queue_depth(1)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .with_simulation(&sim)
+            .build()
+            .unwrap()
+    };
+    let cache = build();
+    let f0 = cache.open("p0", Some("v1".into()), BLOCK);
+    assert!(
+        Box::pin(f0.read(0..4096, None))
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
+    let f1 = cache.open("p1", Some("v1".into()), BLOCK);
+    let mut fut1 = Box::pin(f1.read(0..4096, None));
+    let waker = Waker::from(Arc::new(RebootOnWake(sim.clone())));
+    assert!(
+        fut1.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    let boot = sim.boot_id();
+    assert!(sim.step());
+    assert_ne!(boot, sim.boot_id());
+
+    let fresh = build();
+    sim.set_manual_stepping(false);
+    let fresh_file = fresh.open("p0", Some("v1".into()), BLOCK);
+    pollster::block_on(fresh_file.read(0..4096, None)).unwrap();
+    assert!(
+        pollster::block_on(fresh.shutdown()).is_err(),
+        "fresh writer must observe the post-reboot injected log fault"
+    );
+}

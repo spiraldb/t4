@@ -110,8 +110,21 @@ impl ObjectCache {
         placement: Arc<dyn PlacementPolicy>,
         clock: crate::io::time::Clock,
         sim: crate::sim::Simulation,
+        open_epoch: u64,
     ) -> Result<Self> {
-        Self::open_internal(memory_chunks, disk.into(), placement, clock, Some(sim))
+        if sim.core().process_epoch() != open_epoch {
+            return Err(crate::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "simulated process crashed or rebooted during cache open",
+            )));
+        }
+        Self::open_internal(
+            memory_chunks,
+            disk.into(),
+            placement,
+            clock,
+            Some((sim, open_epoch)),
+        )
     }
 
     fn open_internal(
@@ -119,7 +132,7 @@ impl ObjectCache {
         mut disk: Option<CacheFiles>,
         placement: Arc<dyn PlacementPolicy>,
         clock: crate::io::time::Clock,
-        #[cfg(feature = "simulation")] sim: Option<crate::sim::Simulation>,
+        #[cfg(feature = "simulation")] sim: Option<(crate::sim::Simulation, u64)>,
     ) -> Result<Self> {
         let kept = disk.as_mut().and_then(CacheFiles::take_kept);
         let tiers = Arc::new(Tiers {
@@ -131,7 +144,7 @@ impl ObjectCache {
                     memory_chunks.get(),
                     files.queue_depth(),
                     #[cfg(feature = "simulation")]
-                    sim.clone(),
+                    sim.as_ref().map(|(sim, _)| sim.clone()),
                 )),
                 files,
             }),
@@ -143,7 +156,9 @@ impl ObjectCache {
         let writer = if tiers.disk.is_some() {
             #[cfg(feature = "simulation")]
             let writer = match sim {
-                Some(sim) => DiskWriter::start_simulated(Arc::clone(&tiers), sim),
+                Some((sim, open_epoch)) => {
+                    DiskWriter::start_simulated(Arc::clone(&tiers), sim, open_epoch)?
+                }
                 None => DiskWriter::start(Arc::clone(&tiers))?,
             };
             #[cfg(not(feature = "simulation"))]

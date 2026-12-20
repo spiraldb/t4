@@ -554,13 +554,23 @@ impl<D: IoDriver> BackendLoop<D> {
     }
 
     fn fail_remaining_with(&mut self, msg: &str, sink: &mut CompletionSink<'_>) {
-        for (_, request) in self.inflight_requests.drain() {
+        let inflight: Vec<_> = self
+            .inflight_requests
+            .drain()
+            .map(|(_, request)| request)
+            .collect();
+        let pending = self.pending_request.take();
+        let mut queued = Vec::new();
+        while let Ok(request) = self.receiver.try_recv() {
+            queued.push(request);
+        }
+        for request in inflight {
             sink.fail_inflight(request, worker_failed_error(msg));
         }
-        if let Some(request) = self.pending_request.take() {
+        if let Some(request) = pending {
             sink.fail_request(request, worker_failed_error(msg));
         }
-        while let Ok(request) = self.receiver.try_recv() {
+        for request in queued {
             sink.fail_request(request, worker_failed_error(msg));
         }
     }
@@ -1119,6 +1129,94 @@ mod drop_and_waker_tests {
             );
             drop(tx);
         });
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn failed_submit_snapshots_channel_before_retrying_waker_runs() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailingDriver(bool);
+
+        impl IoDriver for FailingDriver {
+            fn available_submission_slots(&mut self) -> usize {
+                usize::from(!self.0)
+            }
+
+            fn push(&mut self, _: SubmissionEntry) -> Result<()> {
+                self.0 = true;
+                Ok(())
+            }
+
+            fn submit(&mut self) -> Result<()> {
+                Err(Error::Io(std::io::Error::other("broken")))
+            }
+
+            fn unsubmitted(&mut self) -> usize {
+                1
+            }
+
+            fn pop_completion(&mut self) -> Option<CompletionEvent> {
+                None
+            }
+
+            fn wait_for_progress(&mut self, _: &mpsc::Receiver<WorkerRequest>) {
+                unreachable!()
+            }
+        }
+
+        struct RetryingWaker {
+            tx: mpsc::Sender<WorkerRequest>,
+            wakes: AtomicUsize,
+            latest: Mutex<Option<FileReadTask>>,
+        }
+
+        impl RetryingWaker {
+            fn send(&self) -> Result<FileReadTask> {
+                FileReadTask::new(
+                    self.tx.clone(),
+                    AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+                    FilePosition::new(0, 0),
+                )
+            }
+
+            fn arm(self: &StdArc<Self>) {
+                self.latest.lock().unwrap().take();
+                if let Ok(mut task) = self.send() {
+                    assert!(
+                        Pin::new(&mut task)
+                            .poll(&mut Context::from_waker(&Waker::from(StdArc::clone(self))))
+                            .is_pending()
+                    );
+                    *self.latest.lock().unwrap() = Some(task);
+                }
+            }
+        }
+
+        impl Wake for RetryingWaker {
+            fn wake(self: StdArc<Self>) {
+                if self.wakes.fetch_add(1, Ordering::SeqCst) < 31 {
+                    self.arm();
+                }
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let retry = StdArc::new(RetryingWaker {
+            tx,
+            wakes: AtomicUsize::new(0),
+            latest: Mutex::new(None),
+        });
+        let _inflight = retry.send().unwrap();
+        let _pending = retry.send().unwrap();
+        retry.arm();
+        BackendLoop::new(1, rx, FailingDriver(false)).run();
+        let wakes = retry.wakes.load(Ordering::SeqCst);
+        assert!(
+            wakes <= 2,
+            "expected queued snapshot to bound retry wakes, got {wakes}"
+        );
     }
 }
 
