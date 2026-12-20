@@ -1,6 +1,6 @@
 use super::{
-    Admit, BlockKey, BlockRead, ChunkId, ClockPolicy, DiskHit, MemoryVictim, PlacementPolicy, Tier,
-    TierSizes,
+    Admit, BlockKey, BlockRead, BlockWrite, ChunkId, ClockPolicy, DiskHit, MemoryVictim,
+    PlacementPolicy, Tier, TierSizes,
 };
 
 /// Places every fetched block as one [`Admit`] says, and never moves a disk hit to memory:
@@ -34,6 +34,10 @@ impl PlacementPolicy for FixedPlacementPolicy {
         self.admit
     }
 
+    fn on_write(&self, _write: &BlockWrite<'_>) -> Admit {
+        self.admit
+    }
+
     fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
         self.clock.on_admit(tier, chunk, block);
     }
@@ -49,5 +53,32 @@ impl PlacementPolicy for FixedPlacementPolicy {
     fn spill_to_disk_when_memory_full(&self) -> bool {
         // Single-tier benchmarks must not silently spill memory admissions to disk.
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+    use crate::cache::FileVersionId;
+
+    #[test]
+    fn on_write_matches_configured_admit() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let sizes = TierSizes::new(NonZeroU32::new(4).unwrap(), NonZeroU32::new(4));
+            let write = BlockWrite::new(
+                BlockKey::new(FileVersionId::new(1), 0),
+                4096,
+                b"\xffdir/file.parquet",
+            );
+            assert_eq!(write.path(), b"dir/file.parquet");
+            assert_eq!(write.file_size(), 4096);
+            assert_eq!(write.block().index(), 0);
+            for admit in [Admit::Memory, Admit::Disk, Admit::Discard, Admit::Bypass] {
+                let policy = FixedPlacementPolicy::new(sizes, admit);
+                assert_eq!(policy.on_write(&write), admit);
+            }
+        });
     }
 }

@@ -275,6 +275,10 @@ impl FrameSocket {
     pub(in crate::cache::cache_stores::shared) fn recheck_later(&self) {
         self.clock.register_timer();
     }
+
+    pub(in crate::cache::cache_stores::shared) fn now(&self) -> Duration {
+        self.clock.now()
+    }
     pub(in crate::cache::cache_stores::shared) fn send_descriptors(
         &self,
         file: OpenFile,

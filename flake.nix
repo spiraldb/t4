@@ -172,6 +172,13 @@
                 }
               );
 
+              loomArgs = commonArgs // {
+                pname = "t4-loom";
+                RUSTFLAGS = "--cfg loom";
+                cargoExtraArgs = "${commonArgs.cargoExtraArgs} --no-default-features";
+              };
+              loomArtifacts = craneLib.buildDepsOnly loomArgs;
+
               verusArgs = commonArgs // {
                 pname = "t4-proofs";
                 nativeBuildInputs = [ verus ];
@@ -253,6 +260,18 @@
                   postBuild = ''
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features
                     cargoWithProfile test --locked --offline --package t4-models
+                  '';
+                }
+              );
+              loom = craneLib.mkCargoDerivation (
+                loomArgs
+                // {
+                  cargoArtifacts = loomArtifacts;
+                  doCheck = false;
+                  doInstallCargoArtifacts = false;
+                  buildPhaseCargoCommand = ''
+                    cargoWithProfile clippy ${loomArgs.cargoExtraArgs} --lib --tests -- -D warnings
+                    cargoWithProfile test ${loomArgs.cargoExtraArgs} --lib loom
                   '';
                 }
               );

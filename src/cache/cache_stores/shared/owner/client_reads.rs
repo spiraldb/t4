@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::PoisonError;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use futures_util::FutureExt;
@@ -21,7 +22,7 @@ use crate::cache::cache_stores::shared::protocol::{
 use crate::cache::cache_stores::{InProcessRound, RoundEnd};
 use crate::cache::policy::{FetchRuns, Io, IoEvent, LocatedRead, ReadIntent, ReadPlan, ReadPolicy};
 use crate::cache::storage::FileVersion;
-use crate::cache::storage::{FetchedBlocks, ObjectCache};
+use crate::cache::storage::{FetchedBlocks, ObjectCache, WaitDeadline};
 use crate::io::error::Result;
 
 pub(super) struct ClientReads<'c> {
@@ -72,6 +73,11 @@ impl<'c> ClientReads<'c> {
                 };
                 let (abort, registration) = AbortHandle::new_pair();
                 let frames = Rc::default();
+                let wait_deadline = self
+                    .cache
+                    .in_flight_wait_timeout()
+                    .is_some()
+                    .then(|| Rc::new(WaitDeadline::default()));
                 let end = std::sync::Arc::new(ReadEnd {
                     read,
                     outbox: self.outbox.clone(),
@@ -81,6 +87,7 @@ impl<'c> ClientReads<'c> {
                     region: self.region.clone(),
                     outbox: self.outbox.clone(),
                     frames: Rc::clone(&frames),
+                    wait_deadline: wait_deadline.clone(),
                     end: std::sync::Arc::clone(&end),
                 };
                 let start = ReadStart {
@@ -96,6 +103,7 @@ impl<'c> ClientReads<'c> {
                 self.tasks.push(Abortable::new(task, registration));
                 let inbox = ReadInbox {
                     frames,
+                    wait_deadline,
                     abort,
                     _end: end,
                 };
@@ -129,7 +137,24 @@ impl<'c> ClientReads<'c> {
     }
 
     pub(super) fn run(&mut self, cx: &mut Context<'_>) {
+        if self.cache.in_flight_wait_timeout().is_some() {
+            let now = self.cache.clock().now();
+            for inbox in self.reads.values() {
+                if let Some(deadline) = &inbox.wait_deadline {
+                    deadline.wake_if_due(now);
+                }
+            }
+        }
         while let Poll::Ready(Some(_)) = self.tasks.poll_next_unpin(cx) {}
+    }
+
+    pub(super) fn next_wait_timeout(&self) -> Option<Duration> {
+        self.cache.in_flight_wait_timeout()?;
+        let now = self.cache.clock().now();
+        self.reads
+            .values()
+            .filter_map(|inbox| inbox.wait_deadline.as_ref()?.remaining(now))
+            .min()
     }
 
     pub(super) fn take_outgoing(&self) -> Result<Vec<OwnerFrame>> {
@@ -143,6 +168,7 @@ impl<'c> ClientReads<'c> {
 
 struct ReadInbox {
     frames: Rc<RefCell<ReadFrames>>,
+    wait_deadline: Option<Rc<WaitDeadline>>,
     abort: AbortHandle,
     _end: std::sync::Arc<ReadEnd>,
 }
@@ -291,6 +317,7 @@ struct ServedRead<'c> {
     region: Option<std::sync::Arc<OwnerRegion>>,
     outbox: Outbox,
     frames: Rc<RefCell<ReadFrames>>,
+    wait_deadline: Option<Rc<WaitDeadline>>,
     end: std::sync::Arc<ReadEnd>,
 }
 
@@ -333,7 +360,7 @@ impl<'c> ServedRead<'c> {
                 })
             }
             None => Ok(InProcessRound::start(
-                self.cache, &reads, file, range, intent,
+                self.cache, None, &reads, file, range, intent,
             )),
         };
         let mut round = match started {
@@ -371,7 +398,8 @@ impl<'c> ServedRead<'c> {
                 .collect();
             (self.outbox).send(answer_fetches.with(NextStep::Fetch(specs)));
             let landed = self.land(fetches, finish, output_span);
-            let (landed, ended) = join(landed, fetching.ended()).await;
+            let ended = fetching.ended_for_session(self.wait_deadline.as_deref());
+            let (landed, ended) = join(landed, ended).await;
             let Some(landed) = landed else {
                 return;
             };
