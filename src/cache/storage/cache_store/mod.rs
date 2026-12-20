@@ -137,6 +137,9 @@ impl ObjectCache {
             }),
             placement,
         });
+        if let Some(kept) = kept {
+            tiers.restore(&kept);
+        }
         let writer = if tiers.disk.is_some() {
             #[cfg(feature = "simulation")]
             let writer = match sim {
@@ -149,9 +152,6 @@ impl ObjectCache {
         } else {
             None
         };
-        if let Some(kept) = kept {
-            tiers.restore(&kept);
-        }
         Ok(Self {
             clock,
             tiers,

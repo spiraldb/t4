@@ -46,7 +46,10 @@ impl SimClock {
             count
         };
         for waker in expired {
-            waker.wake();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
+            }))
+            .map_err(std::mem::forget);
         }
         woken_count
     }

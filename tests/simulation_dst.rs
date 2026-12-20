@@ -2317,6 +2317,151 @@ fn manual_simulation_writer_panic_recovers_slot_wakes_waiters_and_fails_shutdown
     drop(cache);
 }
 
+#[test]
+fn simulated_replay_panic_releases_locks_and_panicking_timer_wakes_siblings() {
+    struct ReplayPanicPolicy {
+        inner: FixedPlacementPolicy,
+    }
+
+    impl t4::policy::PlacementPolicy for ReplayPanicPolicy {
+        fn on_memory_hit(&self, chunk: t4::policy::ChunkId, read: &t4::policy::BlockRead<'_>) {
+            self.inner.on_memory_hit(chunk, read);
+        }
+        fn on_disk_hit(
+            &self,
+            chunk: t4::policy::ChunkId,
+            read: &t4::policy::BlockRead<'_>,
+        ) -> t4::policy::DiskHit {
+            self.inner.on_disk_hit(chunk, read)
+        }
+        fn on_remote_read(&self, read: &t4::policy::BlockRead<'_>) -> Admit {
+            self.inner.on_remote_read(read)
+        }
+        fn on_admit(
+            &self,
+            _tier: t4::policy::Tier,
+            _chunk: t4::policy::ChunkId,
+            _block: t4::policy::BlockKey,
+        ) {
+            panic!("injected policy panic during startup persistence replay");
+        }
+        fn pick_memory_victims(&self, count: usize) -> Vec<t4::policy::MemoryVictim> {
+            self.inner.pick_memory_victims(count)
+        }
+        fn pick_disk_victims(&self, count: usize) -> Vec<t4::policy::ChunkId> {
+            self.inner.pick_disk_victims(count)
+        }
+    }
+
+    struct PanicTimerWake(AtomicBool);
+    impl Wake for PanicTimerWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+            panic!("injected timer waker panic");
+        }
+    }
+
+    // 1. Policy panic during persistence replay must not leak the simulated writer or file locks.
+    let sim = Simulation::new(808);
+    let data = PatternBuilder::bytes(99, BLOCK as usize);
+    let store = ReferenceStore::new([("persisted".into(), Some("v1".into()), data.clone())]);
+
+    {
+        let first = RemoteCache::builder(store.clone())
+            .with_memory_capacity(BLOCK)
+            .with_disk_file("replay_panic.cache", 2 * BLOCK)
+            .with_log_file("replay_panic.log")
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .with_simulation(&sim)
+            .build()
+            .unwrap();
+        pollster::block_on(async {
+            let f = first.open("persisted", Some("v1".into()), BLOCK);
+            assert_eq!(f.read(0..4096, None).await.unwrap(), data.slice(0..4096));
+            first.shutdown().await.unwrap();
+        });
+    }
+
+    let panic_open = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = RemoteCache::builder(store.clone())
+            .with_memory_capacity(BLOCK)
+            .with_disk_file("replay_panic.cache", 2 * BLOCK)
+            .with_log_file("replay_panic.log")
+            .with_placement_policy(|sizes| ReplayPanicPolicy {
+                inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
+            })
+            .with_simulation(&sim)
+            .build();
+    }));
+    assert!(panic_open.is_err(), "expected replay panic");
+
+    // Reopening immediately without `crash_process()` must acquire file locks cleanly.
+    let reopened = RemoteCache::builder(store)
+        .with_memory_capacity(BLOCK)
+        .with_disk_file("replay_panic.cache", 2 * BLOCK)
+        .with_log_file("replay_panic.log")
+        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+        .with_simulation(&sim)
+        .build()
+        .expect("locks must be released when startup replay panics");
+    pollster::block_on(async {
+        let f = reopened.open("persisted", Some("v1".into()), BLOCK);
+        assert_eq!(f.read(0..4096, None).await.unwrap(), data.slice(0..4096));
+        reopened.shutdown().await.unwrap();
+    });
+    drop(reopened);
+
+    // 2. A panicking timer waker at the same deadline must not strand sibling expired timers.
+    let mut t1 = sim.sleep(Duration::from_millis(10));
+    let mut t2 = sim.sleep(Duration::from_millis(10));
+    let mut t3 = sim.sleep(Duration::from_millis(20));
+
+    let panic_flag = Arc::new(PanicTimerWake(AtomicBool::new(false)));
+    let panic_waker = Waker::from(Arc::clone(&panic_flag));
+    let sibling_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+    let sibling_waker = Waker::from(Arc::clone(&sibling_flag));
+    let later_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+    let later_waker = Waker::from(Arc::clone(&later_flag));
+
+    assert!(
+        t1.as_mut()
+            .poll(&mut Context::from_waker(&panic_waker))
+            .is_pending()
+    );
+    assert!(
+        t2.as_mut()
+            .poll(&mut Context::from_waker(&sibling_waker))
+            .is_pending()
+    );
+    assert!(
+        t3.as_mut()
+            .poll(&mut Context::from_waker(&later_waker))
+            .is_pending()
+    );
+
+    assert_eq!(sim.advance_time(Duration::from_millis(10)), 2);
+    assert!(panic_flag.0.load(Ordering::Acquire));
+    assert!(
+        sibling_flag.0.load(Ordering::Acquire),
+        "sibling timer at the same deadline must wake despite panicking timer waker"
+    );
+    assert!(!later_flag.0.load(Ordering::Acquire));
+    assert_eq!(sim.next_timer_deadline(), Some(Duration::from_millis(20)));
+    assert!(
+        t2.as_mut()
+            .poll(&mut Context::from_waker(&sibling_waker))
+            .is_ready()
+    );
+
+    assert_eq!(sim.advance_time(Duration::from_millis(10)), 1);
+    assert!(later_flag.0.load(Ordering::Acquire));
+    assert!(
+        t3.as_mut()
+            .poll(&mut Context::from_waker(&later_waker))
+            .is_ready()
+    );
+}
+
 #[cfg(feature = "object-store")]
 mod object_store_dst {
     use object_store::ObjectStoreExt;

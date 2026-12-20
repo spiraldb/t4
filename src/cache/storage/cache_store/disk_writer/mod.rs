@@ -1,5 +1,6 @@
 use std::future::{Future, poll_fn};
 use std::num::NonZeroU32;
+use std::sync::OnceLock;
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::Tiers;
@@ -18,7 +19,7 @@ pub(super) struct PendingDisk {
     batch_size: usize,
     queue: Mutex<DiskQueue>,
     changed: Condvar,
-    waker_tx: Mutex<Option<mpsc::Sender<Vec<Waker>>>>,
+    waker_tx: OnceLock<mpsc::Sender<Vec<Waker>>>,
     #[cfg(feature = "simulation")]
     sim: Option<crate::sim::Simulation>,
 }
@@ -214,16 +215,20 @@ impl PendingDisk {
             batch_size,
             queue: Mutex::default(),
             changed: Condvar::new(),
-            waker_tx: Mutex::new(None),
+            waker_tx: OnceLock::new(),
             #[cfg(feature = "simulation")]
             sim,
         }
     }
 
+    fn install_waker_tx(&self, tx: mpsc::Sender<Vec<Waker>>) {
+        let _ = self.waker_tx.set(tx);
+    }
+
     /// Invokes every waker with individual panic isolation. In threaded OS mode, dispatches
-    /// non-empty batches on a lazily spawned `t4-disk-waker` helper so an external `Waker::wake()`
-    /// blocked on an executor task mutex can never prevent `t4-disk-writer` from reaching
-    /// `writer_finished` during cancellation or final `Drop`.
+    /// non-empty batches on the dedicated `t4-disk-waker` helper started at cache open so an
+    /// external `Waker::wake()` blocked on an executor task mutex can never prevent
+    /// `t4-disk-writer` from reaching `writer_finished` during cancellation or final `Drop`.
     fn wake_all(&self, wakers: Vec<Waker>) {
         if wakers.is_empty() {
             return;
@@ -233,35 +238,11 @@ impl PendingDisk {
             Self::wake_batch(wakers);
             return;
         }
-        let sender = {
-            let mut guard = self
-                .waker_tx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_none() {
-                let (tx, rx) = mpsc::channel::<Vec<Waker>>();
-                if thread::Builder::new()
-                    .name("t4-disk-waker".into())
-                    .spawn(move || {
-                        while let Ok(batch) = rx.recv() {
-                            Self::wake_batch(batch);
-                        }
-                    })
-                    .is_ok()
-                {
-                    *guard = Some(tx);
-                }
-            }
-            guard.clone()
-        };
-        match sender {
-            Some(tx) => {
-                if let Err(err) = tx.send(wakers) {
-                    Self::wake_batch(err.0);
-                }
-            }
-            None => Self::wake_batch(wakers),
-        }
+        let tx = self
+            .waker_tx
+            .get()
+            .expect("t4-disk-waker started before t4-disk-writer");
+        let _ = tx.send(wakers);
     }
 
     fn wake_batch(wakers: Vec<Waker>) {
@@ -540,6 +521,15 @@ enum DiskWriterMode {
 
 impl DiskWriter {
     pub(super) fn start(tiers: Arc<Tiers>) -> std::io::Result<Self> {
+        let (waker_tx, waker_rx) = mpsc::channel::<Vec<Waker>>();
+        thread::Builder::new()
+            .name("t4-disk-waker".into())
+            .spawn(move || {
+                while let Ok(batch) = waker_rx.recv() {
+                    PendingDisk::wake_batch(batch);
+                }
+            })?;
+        tiers.disk().pending.install_waker_tx(waker_tx);
         let writing = Arc::clone(&tiers);
         let thread = thread::Builder::new()
             .name("t4-disk-writer".into())
