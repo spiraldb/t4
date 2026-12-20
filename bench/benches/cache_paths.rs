@@ -3,7 +3,6 @@
 //! contention) and cold point-read bypass (`Admit::Bypass` vs `Admit::Discard`) measured with
 //! divan.
 
-use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,19 +11,17 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use divan::Bencher;
 use divan::counter::BytesCount;
-use futures_util::stream::{self, BoxStream};
+use futures_util::stream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
+use object_store::{ObjectStore, ObjectStoreExt};
 use pollster::block_on;
 use t4::policy::{Admit, FixedPlacementPolicy};
 use t4::{
     FileHandle, PAGE_SIZE_U64, RemoteByteStream, RemoteCache, RemoteFile, RemoteResult,
     RemoteStorage, T4Caching,
 };
+use t4_bench::request_cost::{CountedStore, RequestCounter};
 use t4_bench::synthetic_objects::SyntheticObjects;
 
 fn main() {
@@ -516,81 +513,8 @@ impl Drop for RemoteWriteThroughFixture {
     }
 }
 
-#[derive(Debug, Default)]
-struct NoBodyGetStore {
-    inner: InMemory,
-    body_gets: AtomicUsize,
-}
-
-impl NoBodyGetStore {
-    fn body_gets(&self) -> usize {
-        self.body_gets.load(Ordering::Acquire)
-    }
-}
-
-impl fmt::Display for NoBodyGetStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "no-body-get {}", self.inner)
-    }
-}
-
-#[async_trait]
-impl ObjectStore for NoBodyGetStore {
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        if !options.head {
-            self.body_gets.fetch_add(1, Ordering::Relaxed);
-        }
-        self.inner.get_opts(location, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-}
-
 struct T4WriteThroughFixture {
-    store: Arc<NoBodyGetStore>,
+    counter: Arc<RequestCounter>,
     cache: T4Caching,
     path: Path,
     payload: Bytes,
@@ -598,14 +522,18 @@ struct T4WriteThroughFixture {
 
 impl T4WriteThroughFixture {
     fn new(len: u64) -> Self {
-        let store = Arc::new(NoBodyGetStore::default());
-        let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+        let counter = Arc::new(RequestCounter::default());
+        let store = Arc::new(CountedStore::new(
+            Arc::new(InMemory::new()),
+            Arc::clone(&counter),
+        ));
+        let cache = T4Caching::builder(store)
             .with_memory_capacity(64 << 20)
             .with_write_through()
             .build()
             .unwrap();
         Self {
-            store,
+            counter,
             cache,
             path: Path::from("wt"),
             payload: WarmFixture::pattern_bytes(len),
@@ -624,7 +552,7 @@ impl T4WriteThroughFixture {
 impl Drop for T4WriteThroughFixture {
     fn drop(&mut self) {
         assert_eq!(
-            self.store.body_gets(),
+            self.counter.counts().gets(),
             0,
             "write-through put + read-after-write must issue zero body GETs"
         );

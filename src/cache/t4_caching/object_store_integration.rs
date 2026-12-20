@@ -527,7 +527,7 @@ impl MultipartUpload for ForgettingUpload {
             .and_then(|staging| staging.stage_part(&data));
         let part = self.upload.put_part(data);
         match tracker {
-            Some(mut tracker) => Box::pin(async move {
+            Some(tracker) => Box::pin(async move {
                 let result = part.await;
                 if result.is_ok() {
                     tracker.mark_succeeded();
