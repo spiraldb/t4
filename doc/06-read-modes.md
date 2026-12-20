@@ -250,6 +250,21 @@ High-Performance Analytics", PVLDB 16(11), 2023):
     `doc/09-vortex-integration.md`'s step 4 had found it off: its run with
     Vortex's merging off merged nothing anywhere.
 
+    With `with_in_flight_wait_timeout`, `GetQueue` distinguishes ordinary
+    congestion from a stalled owner holding the cap: landing bytes or
+    completing an active permit advances a queue-wide progress epoch,
+    resetting waiting timers so sustained traffic never bypasses
+    `bytes_in_flight`. Only after a full timeout with zero queue-wide
+    progress does `GetQueue` mark non-progressing active GETs stalled so
+    normal FIFO admission can admit up to `bytes_in_flight` of replacement
+    work (advancing the epoch once so sibling waiters arm a fresh window
+    rather than stampeding); any stalled GET that resumes landing bytes
+    immediately restores its byte cost against `bytes_in_flight`. A merged
+    peer's wait uses the same progress rule over its merged GET's landed
+    bytes; if the merged sender stalls for a full timeout with no progress,
+    the peer re-enters `GetQueue` with merging disabled so its retry still
+    respects the cap.
+
     On an i7i.48xlarge (100 Gbit/s, so 400 MB), ClickBench's queries 20 to
     34 with the cap, merging and racing at the p90: Vortex's raw reads,
     filled into memory, had a slowest GET of 0.82 s and none over 1 s,

@@ -201,7 +201,7 @@ impl ClientSession {
         let task_waker = Waker::from(std::sync::Arc::clone(&waker));
         let mut context = Context::from_waker(&task_waker);
         loop {
-            if waker.wait_for(&self.socket)? {
+            if waker.wait_for(&self.socket, reads.next_wait_timeout())? {
                 // A frame half come waits for its rest, not the session.
                 if !frames.fill()? {
                     return Ok(());
