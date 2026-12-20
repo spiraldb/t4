@@ -290,6 +290,40 @@ impl FetchedBlocks<'_> {
     }
 }
 
+impl<'c> FetchedBlocks<'c> {
+    pub(super) fn for_write(
+        cache: &'c ObjectCache,
+        version: FileVersion,
+        blocks: Vec<Option<(Admit, FetchClaim)>>,
+    ) -> Self {
+        let blocks = blocks
+            .into_iter()
+            .map(|scheduled| match scheduled {
+                Some((admit, claim)) => FetchedBlock {
+                    landing: Landing::Due(admit),
+                    output: None,
+                    claim: Some(claim),
+                },
+                None => FetchedBlock {
+                    landing: Landing::Nowhere,
+                    output: None,
+                    claim: None,
+                },
+            })
+            .collect();
+        Self {
+            cache,
+            version,
+            range: 0..version.size(),
+            race: NonZeroU8::MIN,
+            late: None,
+            received: 0,
+            first: 0,
+            blocks,
+        }
+    }
+}
+
 pub(super) struct FetchedOutput {
     pages: AlignedBuf,
     fill: OutputFill,

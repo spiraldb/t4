@@ -28,6 +28,7 @@ mod located_run;
 mod partial_read;
 mod restart;
 mod tier_work;
+mod write_through;
 
 #[cfg(all(feature = "__fuzz", feature = "object-store"))]
 pub use at_rest::VersionBytes;

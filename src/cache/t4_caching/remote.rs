@@ -72,6 +72,32 @@ impl RemoteCache {
             immutable_key,
         }
     }
+
+    /// Best-effort write-through admission for an object whose bytes have already been
+    /// committed to remote storage under `version` (or `None` for an immutable path).
+    ///
+    /// Callers must invoke this method only *after* the remote write has durably succeeded.
+    ///
+    /// Issues zero `HEAD` or `GET` requests against [`RemoteStorage`] and returns a
+    /// ready-to-read [`RemoteFile`] bound to `(path, version, payload.len())`. Subsequent
+    /// reads via the returned [`RemoteFile`] (including synchronous
+    /// [`RemoteFile::try_read_memory`] when admitted to memory) hit with zero
+    /// [`RemoteStorage::get`] calls and preserve 4 KiB page-offset alignment while blocks
+    /// remain resident and the path is not displaced by a concurrent or later version.
+    pub async fn admit_committed(
+        &self,
+        path: impl Into<String>,
+        version: Option<String>,
+        payload: Bytes,
+    ) -> RemoteFile {
+        let file = self.open(path, version, payload.len() as u64);
+        let (key_path, tag) = file.key();
+        self.inner
+            .cache_store
+            .admit_written(key_path, tag, file.size(), std::slice::from_ref(&payload))
+            .await;
+        file
+    }
 }
 
 /// A file with caller-supplied metadata.
@@ -205,8 +231,8 @@ mod tests {
     use super::*;
     use crate::cache::ChunkId;
     use crate::cache::policy::{
-        Admit, BlockRead, DiskHit, FetchRuns, FixedPlacementPolicy, Io, IoEvent, LocatedRead,
-        MemoryVictim, PlacementPolicy, ReadPlan, ReadPolicy, Tier,
+        Admit, BlockRead, BlockWrite, DiskHit, FetchRuns, FixedPlacementPolicy, Io, IoEvent,
+        LocatedRead, MemoryVictim, PlacementPolicy, ReadPlan, ReadPolicy, Tier,
     };
     use futures_util::stream;
     use pollster::block_on;
@@ -705,5 +731,441 @@ mod tests {
             data.slice(0..10)
         );
         assert_eq!(source.gets.load(Ordering::Relaxed), 2);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RecordedWrite {
+        path: Vec<u8>,
+        file_size: u64,
+        block_index: u32,
+    }
+
+    struct WriteRecordingPlacement {
+        inner: FixedPlacementPolicy,
+        writes: Arc<Mutex<Vec<RecordedWrite>>>,
+    }
+
+    impl PlacementPolicy for WriteRecordingPlacement {
+        fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+            self.inner.on_memory_hit(chunk, read);
+        }
+
+        fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+            self.inner.on_disk_hit(chunk, read)
+        }
+
+        fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+            self.inner.on_remote_read(read)
+        }
+
+        fn on_write(&self, write: &BlockWrite<'_>) -> Admit {
+            self.writes.lock().unwrap().push(RecordedWrite {
+                path: write.path().to_vec(),
+                file_size: write.file_size(),
+                block_index: write.block().index(),
+            });
+            self.inner.on_write(write)
+        }
+
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, block: crate::cache::BlockKey) {
+            self.inner.on_admit(tier, chunk, block)
+        }
+
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            self.inner.pick_memory_victims(count)
+        }
+
+        fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+            self.inner.pick_disk_victims(count)
+        }
+    }
+
+    #[test]
+    fn admit_committed_serves_single_multi_block_and_empty_objects_with_zero_gets() {
+        let mib = crate::cache::BLOCK_SIZE_U64;
+        let single = Bytes::from((0u32..8192).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let multi = Bytes::from(
+            (0..(2 * mib + 37) as usize)
+                .map(|i| ((i * 7 + 3) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let source = Arc::new(PatternSource {
+            data: multi.clone(),
+            gets: AtomicUsize::new(0),
+        });
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let cache = RemoteCache::builder(source.clone())
+            .with_memory_capacity(8 << 20)
+            .with_placement_policy({
+                let writes = Arc::clone(&writes);
+                move |sizes| WriteRecordingPlacement {
+                    inner: FixedPlacementPolicy::new(sizes, Admit::Memory),
+                    writes,
+                }
+            })
+            .build()
+            .unwrap();
+
+        for version in [Some("v1".to_owned()), None] {
+            // Single-block object.
+            let file =
+                block_on(cache.admit_committed("dir/single.bin", version.clone(), single.clone()));
+            assert_eq!(file.path(), "dir/single.bin");
+            assert_eq!(file.version(), version.as_deref());
+            assert_eq!(file.size(), single.len() as u64);
+            let offset = 13u64;
+            let range = offset..5000;
+            let expected = single.slice(range.start as usize..range.end as usize);
+            let mem = file.try_read_memory(range.clone()).unwrap();
+            assert_eq!(mem, expected);
+            assert_eq!(mem.as_ptr() as usize % crate::PAGE_SIZE, offset as usize);
+            let read = block_on(file.read(range, None)).unwrap();
+            assert_eq!(read, expected);
+            assert_eq!(read.as_ptr() as usize % crate::PAGE_SIZE, offset as usize);
+
+            // Multi-block object (2 MiB + 37 bytes across 3 blocks).
+            let multi_file =
+                block_on(cache.admit_committed("dir/multi.bin", version.clone(), multi.clone()));
+            assert_eq!(multi_file.size(), multi.len() as u64);
+            // Cross-block read starting at an unaligned offset.
+            let cross_offset = mib - 500;
+            let cross_end = 2 * mib + 37;
+            let cross_expected = multi.slice(cross_offset as usize..cross_end as usize);
+            let cross_mem = multi_file.try_read_memory(cross_offset..cross_end).unwrap();
+            assert_eq!(cross_mem, cross_expected);
+            assert_eq!(
+                cross_mem.as_ptr() as usize % crate::PAGE_SIZE,
+                (cross_offset % crate::PAGE_SIZE_U64) as usize
+            );
+            let cross_read = block_on(multi_file.read(cross_offset..cross_end, None)).unwrap();
+            assert_eq!(cross_read, cross_expected);
+            assert_eq!(
+                cross_read.as_ptr() as usize % crate::PAGE_SIZE,
+                (cross_offset % crate::PAGE_SIZE_U64) as usize
+            );
+
+            // 0-byte object: zero blocks, zero GETs, out-of-bounds on nonempty read.
+            let empty =
+                block_on(cache.admit_committed("dir/empty.bin", version.clone(), Bytes::new()));
+            assert_eq!(empty.size(), 0);
+            assert_eq!(empty.try_read_memory(0..1), None);
+            assert!(block_on(empty.read(0..1, None)).is_err());
+        }
+
+        assert_eq!(source.gets.load(Ordering::Relaxed), 0);
+
+        // PlacementPolicy::on_write must observe unprefixed paths even for immutable (None) files.
+        let recorded = writes.lock().unwrap();
+        let entry = |path: &[u8], file_size: u64, block_index: u32| RecordedWrite {
+            path: path.to_vec(),
+            file_size,
+            block_index,
+        };
+        assert_eq!(
+            *recorded,
+            vec![
+                entry(b"dir/single.bin", single.len() as u64, 0),
+                entry(b"dir/multi.bin", multi.len() as u64, 0),
+                entry(b"dir/multi.bin", multi.len() as u64, 1),
+                entry(b"dir/multi.bin", multi.len() as u64, 2),
+                entry(b"dir/single.bin", single.len() as u64, 0),
+                entry(b"dir/multi.bin", multi.len() as u64, 0),
+                entry(b"dir/multi.bin", multi.len() as u64, 1),
+                entry(b"dir/multi.bin", multi.len() as u64, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn admit_committed_replaces_prior_version_including_with_empty_object() {
+        let source = Arc::new(PatternSource {
+            data: Bytes::from_static(b"remote-fallback"),
+            gets: AtomicUsize::new(0),
+        });
+        let cache = RemoteCache::builder(source.clone())
+            .with_memory_capacity(4 << 20)
+            .build()
+            .unwrap();
+
+        let v1 = block_on(cache.admit_committed(
+            "mutable",
+            Some("v1".into()),
+            Bytes::from_static(b"version-one"),
+        ));
+        assert_eq!(
+            v1.try_read_memory(0..11),
+            Some(Bytes::from_static(b"version-one"))
+        );
+
+        let v2 = block_on(cache.admit_committed(
+            "mutable",
+            Some("v2".into()),
+            Bytes::from_static(b"version-two-longer"),
+        ));
+        assert_eq!(v1.try_read_memory(0..11), None);
+        assert_eq!(
+            v2.try_read_memory(0..18),
+            Some(Bytes::from_static(b"version-two-longer"))
+        );
+        assert_eq!(
+            block_on(v2.read(0..18, None)).unwrap(),
+            Bytes::from_static(b"version-two-longer")
+        );
+
+        // Replacing with a 0-byte v3 displaces v2 in PathTable without issuing any GET.
+        let v3 = block_on(cache.admit_committed("mutable", Some("v3".into()), Bytes::new()));
+        assert_eq!(v3.size(), 0);
+        assert_eq!(v2.try_read_memory(0..18), None);
+        assert_eq!(source.gets.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn admit_committed_falls_back_gracefully_for_uncacheable_long_paths() {
+        let payload = Bytes::from_static(b"long-path-payload");
+        let source = Arc::new(PatternSource {
+            data: payload.clone(),
+            gets: AtomicUsize::new(0),
+        });
+        let cache = RemoteCache::builder(source.clone())
+            .with_memory_capacity(4 << 20)
+            .build()
+            .unwrap();
+
+        // 1024-byte immutable path exceeds the 1023-byte limit (1 byte reserved for 0xff prefix).
+        let path_1024 = "p".repeat(1024);
+        let uncacheable_immutable =
+            block_on(cache.admit_committed(path_1024.clone(), None, payload.clone()));
+        assert_eq!(
+            uncacheable_immutable.try_read_memory(0..payload.len() as u64),
+            None
+        );
+        assert_eq!(
+            block_on(uncacheable_immutable.read(0..payload.len() as u64, None)).unwrap(),
+            payload
+        );
+        assert_eq!(source.gets.load(Ordering::Relaxed), 1);
+
+        // 1024-byte versioned path IS cacheable and hits with zero additional GETs.
+        let cacheable_versioned =
+            block_on(cache.admit_committed(path_1024, Some("v1".into()), payload.clone()));
+        assert_eq!(
+            cacheable_versioned.try_read_memory(0..payload.len() as u64),
+            Some(payload.clone())
+        );
+        assert_eq!(source.gets.load(Ordering::Relaxed), 1);
+
+        // 1025-byte versioned path exceeds the 1024-byte PathTable limit and falls back.
+        let uncacheable_versioned =
+            block_on(cache.admit_committed("q".repeat(1025), Some("v1".into()), payload.clone()));
+        assert_eq!(
+            uncacheable_versioned.try_read_memory(0..payload.len() as u64),
+            None
+        );
+        assert_eq!(
+            block_on(uncacheable_versioned.read(0..payload.len() as u64, None)).unwrap(),
+            payload
+        );
+        assert_eq!(source.gets.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn admit_committed_respects_bypass_and_discard_policies() {
+        let payload = Bytes::from_static(b"uncached-write");
+        for admit in [Admit::Bypass, Admit::Discard] {
+            let source = Arc::new(PatternSource {
+                data: payload.clone(),
+                gets: AtomicUsize::new(0),
+            });
+            let cache = RemoteCache::builder(source.clone())
+                .with_memory_capacity(4 << 20)
+                .with_placement_policy(move |sizes| FixedPlacementPolicy::new(sizes, admit))
+                .build()
+                .unwrap();
+
+            let file =
+                block_on(cache.admit_committed("ephemeral", Some("v1".into()), payload.clone()));
+            assert_eq!(source.gets.load(Ordering::Relaxed), 0);
+            assert_eq!(file.try_read_memory(0..payload.len() as u64), None);
+            assert_eq!(
+                block_on(file.read(0..payload.len() as u64, None)).unwrap(),
+                payload
+            );
+            assert_eq!(source.gets.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admit_committed_to_disk_and_spillover_persist_across_restart() {
+        let mib = crate::cache::BLOCK_SIZE_U64;
+        let disk_payload = Bytes::from((0u32..8192).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let spill_payload = Bytes::from(
+            (0..(2 * mib + 37) as usize)
+                .map(|i| ((i * 5 + 11) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+
+        // 1. Direct Admit::Disk admission persists across restart with zero GETs.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let source = Arc::new(PatternSource {
+                data: disk_payload.clone(),
+                gets: AtomicUsize::new(0),
+            });
+            let build = || {
+                RemoteCache::builder(source.clone())
+                    .with_memory_capacity(4 << 20)
+                    .with_disk_file(dir.path().join("cache"), 8 << 20)
+                    .with_log_file(dir.path().join("log"))
+                    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                    .build()
+                    .unwrap()
+            };
+            {
+                let cache = build();
+                let file = block_on(cache.admit_committed(
+                    "persisted-disk",
+                    Some("v1".into()),
+                    disk_payload.clone(),
+                ));
+                assert_eq!(file.try_read_memory(0..disk_payload.len() as u64), None);
+                cache
+                    .inner
+                    .cache_store()
+                    .owned()
+                    .unwrap()
+                    .wait_for_disk_writes();
+            }
+            let reopened = build();
+            let file = reopened.open(
+                "persisted-disk",
+                Some("v1".into()),
+                disk_payload.len() as u64,
+            );
+            let bytes = block_on(file.read(17..5000, None)).unwrap();
+            assert_eq!(bytes, disk_payload.slice(17..5000));
+            assert_eq!(bytes.as_ptr() as usize % crate::PAGE_SIZE, 17);
+            assert_eq!(source.gets.load(Ordering::Relaxed), 0);
+        }
+
+        // 2. Memory-full spillover under default ClockPolicy persists across restart with zero GETs.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let source = Arc::new(PatternSource {
+                data: spill_payload.clone(),
+                gets: AtomicUsize::new(0),
+            });
+            let build = || {
+                RemoteCache::builder(source.clone())
+                    .with_memory_capacity(1 << 20)
+                    .with_disk_file(dir.path().join("cache"), 8 << 20)
+                    .with_log_file(dir.path().join("log"))
+                    .build()
+                    .unwrap()
+            };
+            {
+                let cache = build();
+                // 3 blocks into 1 MiB memory forces eviction/spillover to disk under ClockPolicy.
+                let file =
+                    block_on(cache.admit_committed("persisted-spill", None, spill_payload.clone()));
+                // Wait for background disk writes to flush all evicted/spilled blocks.
+                cache
+                    .inner
+                    .cache_store()
+                    .owned()
+                    .unwrap()
+                    .wait_for_disk_writes();
+                // Verify all 3 blocks are readable before restart with zero GETs.
+                let full = block_on(file.read(0..spill_payload.len() as u64, None)).unwrap();
+                assert_eq!(full, spill_payload);
+                assert_eq!(source.gets.load(Ordering::Relaxed), 0);
+                // Admit a 4th block to evict `persisted-spill`'s remaining memory-resident block
+                // to disk before restart (dropping `cache` drains queued disk writes only).
+                let _evict = block_on(cache.admit_committed(
+                    "evictor",
+                    Some("v1".into()),
+                    Bytes::from(vec![0xFFu8; mib as usize]),
+                ));
+                cache
+                    .inner
+                    .cache_store()
+                    .owned()
+                    .unwrap()
+                    .wait_for_disk_writes();
+            }
+            let reopened = build();
+            let file = reopened.open("persisted-spill", None, spill_payload.len() as u64);
+            let bytes = block_on(file.read(0..spill_payload.len() as u64, None)).unwrap();
+            assert_eq!(bytes, spill_payload);
+            assert_eq!(source.gets.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use super::*;
+    use crate::io::sync::thread;
+    use crate::io::test_schedule::TestSchedule;
+    use futures_util::stream;
+    use shuttle::future::block_on;
+
+    struct StaticSource {
+        data: Bytes,
+    }
+
+    #[async_trait]
+    impl RemoteStorage for StaticSource {
+        async fn get(
+            &self,
+            _path: &str,
+            _version: Option<&str>,
+            range: Range<u64>,
+        ) -> RemoteResult<RemoteByteStream> {
+            let slice = self.data.slice(range.start as usize..range.end as usize);
+            let mid = slice.len() / 2;
+            Ok(Box::pin(stream::iter([
+                Ok(slice.slice(..mid)),
+                Ok(slice.slice(mid..)),
+            ])))
+        }
+    }
+
+    #[test]
+    fn concurrent_admit_committed_races_remote_file_read_safely() {
+        let payload = Bytes::from((0u32..8192).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        TestSchedule::iterations(200, move || {
+            let source = Arc::new(StaticSource {
+                data: payload.clone(),
+            });
+            let cache = RemoteCache::builder(source)
+                .with_memory_capacity(4 << 20)
+                .build()
+                .unwrap();
+
+            let writer_cache = cache.clone();
+            let writer_payload = payload.clone();
+            let writer = thread::spawn(move || {
+                block_on(writer_cache.admit_committed(
+                    "raced/object",
+                    Some("v1".into()),
+                    writer_payload,
+                ))
+            });
+
+            let reader_cache = cache.clone();
+            let len = payload.len() as u64;
+            let expected = payload.slice(19..5000);
+            let reader = thread::spawn(move || {
+                let file = reader_cache.open("raced/object", Some("v1".into()), len);
+                let bytes = block_on(file.read(19..5000, None)).unwrap();
+                assert_eq!(bytes, expected);
+                assert_eq!(bytes.as_ptr() as usize % crate::PAGE_SIZE, 19);
+            });
+
+            let admitted = writer.join().unwrap();
+            reader.join().unwrap();
+            assert_eq!(admitted.try_read_memory(0..len), Some(payload.clone()));
+        });
     }
 }
