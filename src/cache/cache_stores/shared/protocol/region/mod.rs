@@ -388,13 +388,72 @@ impl OwnerRegion {
         }
     }
 
-    pub(in crate::cache::cache_stores::shared) fn staged(&self, span: SpanName) -> Result<&[u8]> {
+    pub(in crate::cache::cache_stores::shared) fn contains(&self, span: SpanName) -> Result<()> {
+        self.mapping
+            .at(span)
+            .map(|_| ())
+            .ok_or_else(|| Self::refused("span: past its end"))
+    }
+
+    /// Copies `span`'s bytes out of the shared mapping into owned memory using raw volatile reads.
+    ///
+    /// Never forms a `&[u8]` over the peer-writable `MAP_SHARED` mapping, avoiding aliasing UB
+    /// if an untrusted client mutates those bytes concurrently.
+    pub(in crate::cache::cache_stores::shared) fn copy_staged(
+        &self,
+        span: SpanName,
+    ) -> Result<Bytes> {
         let start = self
             .mapping
             .at(span)
             .ok_or_else(|| Self::refused("span: past its end"))?;
-        // SAFETY: the borrow keeps the mapping; a client rewriting it garbles only its own read.
-        Ok(unsafe { std::slice::from_raw_parts(start.as_ptr(), span.len as usize) })
+        let len = span.len as usize;
+        let mut out = Vec::<u8>::with_capacity(len);
+        let word = size_of::<usize>();
+        let mut src = start.as_ptr().cast_const();
+        let mut dst = out.as_mut_ptr();
+        let mut remaining = len;
+
+        let prefix = src.align_offset(align_of::<usize>()).min(remaining);
+        for _ in 0..prefix {
+            // SAFETY: `src` stays within the validated mapping span and `dst` within `out`.
+            unsafe {
+                dst.write(src.read_volatile());
+                src = src.add(1);
+                dst = dst.add(1);
+            }
+        }
+        remaining -= prefix;
+
+        let words = remaining / word;
+        debug_assert!(words == 0 || src.cast::<usize>().is_aligned());
+        for _ in 0..words {
+            // SAFETY: when `words > 0`, `prefix == align_offset(align_of::<usize>())`, so `src`
+            // is `usize`-aligned with at least `word` bytes left in the mapping, and `dst` has
+            // at least `word` bytes left in `out`.
+            unsafe {
+                dst.cast::<usize>()
+                    .write_unaligned(src.cast::<usize>().read_volatile());
+                src = src.add(word);
+                dst = dst.add(word);
+            }
+        }
+        remaining %= word;
+
+        for _ in 0..remaining {
+            // SAFETY: `src` stays within the validated mapping span and `dst` within `out`.
+            unsafe {
+                dst.write(src.read_volatile());
+                src = src.add(1);
+                dst = dst.add(1);
+            }
+        }
+
+        // SAFETY: all `len` bytes of `out` have been initialized above.
+        unsafe {
+            out.set_len(len);
+        }
+        Ok(Bytes::from(out))
     }
 
     /// `keeper` is held till the output and every buffer it lends drop: the span is done then.

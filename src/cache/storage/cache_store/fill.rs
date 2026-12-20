@@ -196,9 +196,12 @@ impl FetchedBlocks<'_> {
         self.late
     }
 
+    pub(in crate::cache) fn remaining_bytes(&self) -> u64 {
+        (self.range.end - self.range.start).saturating_sub(self.received)
+    }
+
     pub(in crate::cache) async fn land(&mut self, mut piece: impl Buf) -> Result<()> {
-        let len = self.range.end - self.range.start;
-        if self.received + piece.remaining() as u64 > len {
+        if piece.remaining() as u64 > self.remaining_bytes() {
             return Err(Self::wrong_length(&self.range, "more"));
         }
         while piece.has_remaining() {
@@ -227,7 +230,7 @@ impl FetchedBlocks<'_> {
     /// Every block is cached as its last byte lands; a fetch that brought fewer bytes than it
     /// holds leaves its unfinished blocks uncached.
     pub(in crate::cache) async fn finish(self) -> Result<()> {
-        if self.received != self.range.end - self.range.start {
+        if self.remaining_bytes() != 0 {
             return Err(Self::wrong_length(&self.range, "fewer"));
         }
         Ok(())
