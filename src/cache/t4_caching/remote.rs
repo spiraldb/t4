@@ -45,8 +45,8 @@ pub type RemoteCacheBuilder = CacheBuilder<RemoteCache>;
 
 impl RemoteCache {
     pub fn builder(storage: Arc<dyn RemoteStorage>) -> RemoteCacheBuilder {
-        CacheBuilder::new("RemoteCacheBuilder", |cache_store, network| Self {
-            inner: Cache::new(storage, cache_store, network),
+        CacheBuilder::new("RemoteCacheBuilder", |resources| Self {
+            inner: Cache::new(storage, resources.cache_store, resources.network),
         })
     }
 
