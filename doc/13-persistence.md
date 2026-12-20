@@ -126,12 +126,12 @@ bytes.
    Compaction runs between disk-writer batches under the log's append lock
    once appended records reach `max_log_bytes.max(base_bytes)` (default 64
    MiB via `CacheBuilder::DEFAULT_MAX_LOG_BYTES`). It flushes pending
-   entries, checks that `<log>` still matches the open append descriptor,
-   and checks `base_bytes + appended_bytes` before allocating the replay
-   buffer. It then replays every record completely, rejecting any torn
-   tail. Next it writes and opens `<log>.tmp` for append, rechecks
-   `<log>`'s identity, and renames `<log>.tmp` into place while retaining
-   that open descriptor. POSIX `rename` has no destination-inode
+   entries, checks `base_bytes + appended_bytes` on the retained open
+   descriptor before allocating the replay buffer, and replays every record
+   from that descriptor completely, rejecting any torn tail. Next it writes
+   and opens `<log>.tmp` for read and append, checks that `<log>` still
+   matches the open descriptor, and renames `<log>.tmp` into place while
+   retaining the new descriptor. POSIX `rename` has no destination-inode
    compare-and-swap, so the running cache (or shared-mode owner) must
    exclusively own `<log>` and `<log>.tmp` while open.
    Comparing against `max_log_bytes.max(base_bytes)` amortizes base-rewrite

@@ -4,7 +4,7 @@ mod log_file;
 use std::collections::HashSet;
 
 use log_file::CacheLayout;
-pub(in crate::cache) use log_file::PersistenceLog;
+pub(in crate::cache) use log_file::{LogChanges, PersistenceLog};
 
 use super::index::{FileVersion, PathTable};
 use crate::cache::{BLOCK_SIZE, BLOCK_SIZE_U64, ChunkId, FileVersionId};

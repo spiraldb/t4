@@ -215,12 +215,6 @@ impl CacheFiles {
         self.chunks.close();
     }
 
-    pub(in crate::cache::storage) fn invalidate_owners_for_restart(&self) {
-        if let Some(headroom) = &self.headroom {
-            headroom.clear_leading_owners();
-        }
-    }
-
     pub(in crate::cache::storage) fn lock_quarantine_gate(&self) -> MutexGuard<'_, bool> {
         self.quarantine_gate
             .lock()

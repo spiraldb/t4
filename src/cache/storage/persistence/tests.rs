@@ -174,7 +174,7 @@ fn a_log_only_grows_until_its_next_build_rebases_it() {
             crate::cache::BlockKey::new(version.id(), 0),
             ChunkId::new(1),
         );
-        changes.free(ChunkId::new(5));
+        changes.free(FileVersionId::new(3), ChunkId::new(5));
         changes.flush().unwrap();
     }
     log.finish().unwrap();
@@ -253,9 +253,10 @@ fn online_compaction_triggers_at_max_of_cap_and_base_and_retires_memory_only_pat
     for step in 0..16u64 {
         let name = format!("digest/churn-{step:02}-padding-for-record-size");
         let (version, _) = paths.name(name.as_bytes(), "ec", MIB);
+        let freed_version = last_disk_version.map_or(FileVersionId::new(8), FileVersion::id);
         let mut changes = log.changes();
         changes.path(name.as_bytes(), "ec", version);
-        changes.free(ChunkId::new(2));
+        changes.free(freed_version, ChunkId::new(2));
         changes.add(
             crate::cache::BlockKey::new(version.id(), 0),
             ChunkId::new(2),
@@ -325,11 +326,15 @@ fn online_compaction_failure_marks_log_failed_and_preserves_existing_log() {
     assert_eq!(std::fs::read(&log_path).unwrap(), before);
     assert!(log.replay().is_some(), "existing log remains replayable");
     assert!(
+        CacheFileOwner::of(&files[0]).unwrap().is_some(),
+        "ordinary I/O errors must preserve cache file owner stamps"
+    );
+    assert!(
         log.compact_if_needed(&paths).is_err(),
         "failure stays latched"
     );
     let mut changes = log.changes();
-    changes.free(ChunkId::new(0));
+    changes.free(FileVersionId::new(3), ChunkId::new(0));
     assert!(changes.flush().is_err(), "no append past failed compaction");
     drop(changes);
 
@@ -343,7 +348,7 @@ fn online_compaction_failure_marks_log_failed_and_preserves_existing_log() {
             crate::cache::BlockKey::new(version.id(), 0),
             ChunkId::new(0),
         );
-        changes.free(ChunkId::new(0));
+        changes.free(version.id(), ChunkId::new(0));
     }
     assert_eq!(log.pending_metadata_counts(), (0, 0));
 }
@@ -390,6 +395,11 @@ fn online_compaction_rejects_and_truncates_incomplete_log_file() {
         std::fs::metadata(&log_path).unwrap().len(),
         0,
         "incomplete log descriptor must be truncated to zero bytes"
+    );
+    assert_eq!(
+        CacheFileOwner::of(&files[0]).unwrap(),
+        None,
+        "damaged log must also clear leading cache file owners for cold recovery"
     );
     assert_eq!(log.replay(), None);
 }

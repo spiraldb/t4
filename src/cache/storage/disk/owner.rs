@@ -130,7 +130,7 @@ impl CacheFileOwner {
     /// Clears the leading owner page on already-open writable descriptors while leaving trailing
     /// guard stamps intact, so live reads continue normally while the next restart starts cold
     /// even if a damaged log file could not be unlinked.
-    pub(in crate::cache::storage::disk) fn clear_leading_owners(files: &[OpenFile]) {
+    pub(in crate::cache::storage) fn clear_leading_owners(files: &[OpenFile]) {
         let page = Box::new(OwnerPage([0; PAGE_SIZE]));
         for file in files {
             let _ = file.write_at(&page.0, 0);

@@ -16,6 +16,7 @@ use crate::io::sync::{Mutex, MutexGuard};
 pub(in crate::cache) struct PersistenceLog {
     file_system: FileSystem,
     path: PathBuf,
+    cache_files: Vec<OpenFile>,
     layout: CacheLayout,
     boot: BootId,
     max_log_bytes: NonZeroU64,
@@ -66,9 +67,14 @@ impl PersistenceLog {
             }
             return Ok(None);
         };
+        let cache_files = opened
+            .iter()
+            .map(OpenFile::try_clone)
+            .collect::<io::Result<Vec<_>>>()?;
         Ok(Some(Self {
             file_system: file_system.clone(),
             path,
+            cache_files,
             layout: CacheLayout {
                 chunks_per_file,
                 files,
@@ -108,20 +114,26 @@ impl PersistenceLog {
         temporary.push(".tmp");
         let temporary = PathBuf::from(temporary);
         let encoded = DiskLog::base(base, &self.layout, self.boot);
-        let file = (self.file_system)
-            .write_and_open_to_append(&temporary, &encoded)
+        let file = self
+            .file_system
+            .write_and_open_read_append(&temporary, &encoded)
             .and_then(|file| {
                 if let Some(expected) = expected_target {
-                    let matches = self
-                        .file_system
-                        .open_existing(&self.path, false)
-                        .and_then(|target| target.identity())
-                        .is_ok_and(|id| id == expected);
-                    if !matches {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "the persistence log pathname changed before publication",
-                        ));
+                    match self.file_system.file_identity(&self.path) {
+                        Ok(id) if id == expected => {}
+                        Ok(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "the persistence log pathname changed before publication",
+                            ));
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "the persistence log pathname was removed before publication",
+                            ));
+                        }
+                        Err(error) => return Err(error),
                     }
                 }
                 self.file_system.rename(&temporary, &self.path)?;
@@ -146,21 +158,25 @@ impl PersistenceLog {
             return Ok(None);
         }
         let len = usize::try_from(expected_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "log file exceeds usize"))?;
+            .map_err(|_| io::Error::other("log file exceeds usize"))?;
         let mut out = vec![0u8; len];
         let mut offset = 0usize;
         while offset < len {
             match file.read_at(&mut out[offset..], offset as u64) {
-                Ok(0) => break,
+                Ok(0) => return Ok(None),
                 Ok(read) => offset += read,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) => return Err(err),
             }
         }
-        if offset != len {
-            return Ok(None);
-        }
         Ok(Some(out))
+    }
+
+    fn fail_damaged_log(&self, append: &mut LogAppend, message: &'static str) -> io::Error {
+        let _ = append.file.set_size(0);
+        CacheFileOwner::clear_leading_owners(&self.cache_files);
+        append.mark_failed();
+        io::Error::new(io::ErrorKind::InvalidData, message)
     }
 
     fn replace_base(&self, base: &LogBase) -> io::Result<()> {
@@ -240,13 +256,28 @@ impl PersistenceLog {
         }
         append.write_pending()?;
         let Some(expected_bytes) = append.base_bytes.checked_add(append.appended_bytes) else {
-            let _ = append.file.set_size(0);
-            append.mark_failed();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the persistence log byte length overflowed",
+            return Err(self.fail_damaged_log(append, "the persistence log byte length overflowed"));
+        };
+        let bytes = match Self::read_exact_len(&append.file, expected_bytes) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Err(self.fail_damaged_log(
+                    append,
+                    "the persistence log length did not match appended records",
+                ));
+            }
+            Err(error) => {
+                append.mark_failed();
+                return Err(error);
+            }
+        };
+        let Some(replayed) = DiskLog::replay_complete(&bytes, &self.layout, self.boot) else {
+            return Err(self.fail_damaged_log(
+                append,
+                "the persistence log could not be replayed completely for compaction",
             ));
         };
+        after_replay();
         let open_identity = match append.file.identity() {
             Ok(id) => id,
             Err(error) => {
@@ -254,44 +285,12 @@ impl PersistenceLog {
                 return Err(error);
             }
         };
-        let verified = self
-            .file_system
-            .open_existing(&self.path, false)
-            .and_then(|current| {
-                if current.identity()? != open_identity {
-                    return Ok(None);
-                }
-                Self::read_exact_len(&current, expected_bytes)
-            });
-        let bytes = match verified {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => {
-                append.mark_failed();
-                return Err(error);
-            }
-        };
-        let Some(replayed) = bytes
-            .as_deref()
-            .and_then(|bytes| DiskLog::replay_complete(bytes, &self.layout, self.boot))
-        else {
-            let _ = append.file.set_size(0);
-            append.mark_failed();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the persistence log could not be replayed completely for compaction",
-            ));
-        };
-        after_replay();
         let next_id = replayed.next_id().max(paths.next_id());
         let compacted = LogBase::new(next_id, replayed.into_versions());
         let (file, base_bytes) =
             match self.write_base_file_inner(&compacted, Some(open_identity), after_rename) {
                 Ok(written) => written,
                 Err(error) => {
-                    if error.kind() == io::ErrorKind::InvalidData {
-                        let _ = append.file.set_size(0);
-                    }
                     append.mark_failed();
                     return Err(error);
                 }
@@ -356,12 +355,6 @@ impl LogChanges<'_> {
         append.write_pending()
     }
 
-    pub(in crate::cache) fn knows_version(&self, version: FileVersionId) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|append| !append.failed && append.known_versions.contains(&version.get()))
-    }
-
     pub(in crate::cache) fn path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
         if let Some(append) = self.0.as_mut()
             && !append.failed
@@ -386,7 +379,18 @@ impl LogChanges<'_> {
     }
 
     /// The index stopped naming `chunk`, under this lock, so each chunk is freed once.
-    pub(in crate::cache) fn free(&mut self, chunk: ChunkId) {
+    /// Chunks of versions omitted by online compaction need no `Free` record.
+    pub(in crate::cache) fn free(&mut self, version: FileVersionId, chunk: ChunkId) {
+        if let Some(append) = self.0.as_mut()
+            && !append.failed
+            && append.known_versions.contains(&version.get())
+        {
+            append.pending.push(LogEntry::Free(chunk.index()));
+        }
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(in crate::cache::storage) fn free_raw(&mut self, chunk: ChunkId) {
         if let Some(append) = self.0.as_mut()
             && !append.failed
         {
@@ -543,7 +547,7 @@ mod tests {
         );
         append.pending.push(LogEntry::Free(0));
         assert!(append.write_pending().is_err());
-        append.file = file_system.write_and_open_to_append(&path, &[]).unwrap();
+        append.file = file_system.write_and_open_read_append(&path, &[]).unwrap();
         assert!(append.write_pending().is_err());
         assert!(file_system.read(&path).unwrap().is_empty());
     }

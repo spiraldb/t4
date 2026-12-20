@@ -6,7 +6,8 @@ use crate::cache::policy::{Io, MemoryVictim, ReadPolicy, Tier, VictimAction};
 use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
 use crate::cache::storage::index::{Location, PlannedBlock};
 use crate::cache::storage::memory::{MemoryChunkReader, MemoryChunkWriter};
-use crate::cache::{BlockKey, ChunkId, FileVersionId};
+use crate::cache::storage::persistence::LogChanges;
+use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::{Error, Result};
 
 use super::disk_writer::{LandedBlock, PendingWrite};
@@ -57,10 +58,8 @@ impl ObjectCache {
         );
         let mut changes = tiers.disk().files.log().map(|log| log.changes());
         if tiers.blocks.replace_if(block, from, to) {
-            if let Some(log) = &mut changes
-                && log.knows_version(block.file_version())
-            {
-                log.free(on_disk.chunk());
+            if let Some(log) = &mut changes {
+                log.free(block.file_version(), on_disk.chunk());
             }
             on_disk.unpublish();
             drop(changes);
@@ -293,12 +292,9 @@ impl Tiers {
         let files = &self.disk().files;
         if let Some(log) = files.log()
             && !files.is_truncated()
-            && let Err(error) = log.compact_if_needed(&self.paths)
+            && log.compact_if_needed(&self.paths).is_err()
         {
             files.chunks().close();
-            if error.kind() == std::io::ErrorKind::InvalidData {
-                files.invalidate_owners_for_restart();
-            }
         }
     }
 
@@ -371,7 +367,7 @@ impl Tiers {
         let mut swept = files.lock_quarantine_gate();
         if *swept {
             if let Some(victim) = victim {
-                let closed = self.evict_disk_reader_with(victim, |_, _| {});
+                let closed = self.evict_disk_reader_with(victim, None);
                 debug_assert!(!closed, "sweep already unpublished every disk chunk");
             }
             return;
@@ -379,13 +375,7 @@ impl Tiers {
         let mut changes = files.log().map(|log| log.changes());
         let first_chunk = victim.as_ref().map(DiskChunkReader::chunk);
         if let Some(victim) = victim {
-            self.evict_disk_reader_with(victim, |chunk, version| {
-                if let Some(log) = &mut changes
-                    && log.knows_version(version)
-                {
-                    log.free(chunk);
-                }
-            });
+            self.evict_disk_reader_with(victim, changes.as_mut());
         }
         for index in 0..files.chunks().chunk_count() {
             let chunk = ChunkId::new(index);
@@ -393,13 +383,7 @@ impl Tiers {
                 continue;
             }
             if let Some(victim) = files.chunks().pin_for_eviction(chunk) {
-                self.evict_disk_reader_with(victim, |chunk, version| {
-                    if let Some(log) = &mut changes
-                        && log.knows_version(version)
-                    {
-                        log.free(chunk);
-                    }
-                });
+                self.evict_disk_reader_with(victim, changes.as_mut());
             }
         }
         if let Some(log) = &mut changes {
@@ -413,24 +397,18 @@ impl Tiers {
     fn evict_disk_reader(&self, victim: DiskChunkReader<'_>) -> bool {
         let files = &self.disk().files;
         let mut changes = files.log().map(|log| log.changes());
-        self.evict_disk_reader_with(victim, |chunk, version| {
-            if let Some(log) = &mut changes
-                && log.knows_version(version)
-            {
-                log.free(chunk);
-            }
-        })
+        self.evict_disk_reader_with(victim, changes.as_mut())
     }
 
     fn evict_disk_reader_with(
         &self,
         victim: DiskChunkReader<'_>,
-        on_close: impl FnOnce(ChunkId, FileVersionId),
+        changes: Option<&mut LogChanges<'_>>,
     ) -> bool {
         let chunk = victim.chunk();
         let closed = victim.unpublish();
-        if closed {
-            on_close(chunk, victim.block().file_version());
+        if closed && let Some(log) = changes {
+            log.free(victim.block().file_version(), chunk);
         }
         self.forget_if_closed(closed, victim.block(), Location::Disk(chunk))
     }

@@ -51,17 +51,32 @@ impl FileSystem {
         Ok(OpenFile(file))
     }
 
-    /// Creates or truncates `path`, writes `bytes`, and returns an append handle to that exact
-    /// inode so a subsequent `rename` retains the open descriptor without reopening by pathname.
-    pub(crate) fn write_and_open_to_append(
+    /// Creates or truncates `path`, writes `bytes`, and returns a read-append handle to that
+    /// exact inode so it stays readable for compaction and appendable across `rename`.
+    pub(crate) fn write_and_open_read_append(
         &self,
         path: &Path,
         bytes: &[u8],
     ) -> io::Result<OpenFile> {
-        let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path)?;
         file.set_len(0)?;
         file.write_all(bytes)?;
         Ok(OpenFile(file))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(FileIdentity::new(meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn file_identity(&self, _path: &Path) -> io::Result<FileIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     pub(crate) fn read(&self, path: &Path) -> io::Result<Vec<u8>> {

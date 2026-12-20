@@ -36,7 +36,7 @@ impl FileSystem {
         Ok(disk.open(self, inode, writable, false))
     }
 
-    pub(crate) fn write_and_open_to_append(
+    pub(crate) fn write_and_open_read_append(
         &self,
         path: &Path,
         bytes: &[u8],
@@ -76,9 +76,14 @@ impl FileSystem {
         Ok(())
     }
 
+    pub(crate) fn file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        let disk = self.disk();
+        Ok(FileIdentity::new(Disk::DEVICE, disk.named(path)?))
+    }
+
     #[cfg(feature = "__fuzz")]
     pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.write_and_open_to_append(path, bytes).map(|_| ())
+        self.write_and_open_read_append(path, bytes).map(|_| ())
     }
 
     #[cfg(test)]

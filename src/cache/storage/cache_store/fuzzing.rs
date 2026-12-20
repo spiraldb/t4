@@ -544,7 +544,7 @@ impl StructuredOracle {
                         wrote_any = true;
                     }
                     FuzzedLogEntry::Free { chunk } => {
-                        changes.free(ChunkId::new(*chunk));
+                        changes.free_raw(ChunkId::new(*chunk));
                         wrote_any = true;
                     }
                 }
