@@ -134,7 +134,7 @@ pub(super) trait CacheStoreFetch<'s>: Send {
 
     fn late_race(&self) -> Option<Duration>;
 
-    fn land<'a>(&'a mut self, piece: &'a [u8]) -> BoxFuture<'a, Result<()>>;
+    fn land(&mut self, piece: Bytes) -> BoxFuture<'_, Result<()>>;
 
     fn finish(self: Box<Self>) -> BoxFuture<'s, Result<()>>;
 }

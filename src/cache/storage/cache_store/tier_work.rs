@@ -293,19 +293,26 @@ impl<'c> TierWork<'c> {
         let (pages_read, ends) = join(page_reads, ends).await;
         pages_read?;
         let mut retry = Vec::new();
-        for ((block, _), end) in waits.iter().zip(ends) {
+        for ((block, _), end) in waits.into_iter().zip(ends) {
             let held = match end {
                 FetchEnd::Cached(location) => self.cache.hold(block.key(), Some(location)),
                 FetchEnd::Passed(bytes) => {
-                    read.place_from_chunk(block, &bytes)?;
+                    read.place_from_chunk(&block, &bytes)?;
+                    continue;
+                }
+                FetchEnd::Pieces(pieces) => {
+                    let range = block.object_range();
+                    read.lend_for_block(range.clone())?
+                        .expect("a waiter requested this block")
+                        .fill_from(range, &pieces);
                     continue;
                 }
                 FetchEnd::Abandoned => HeldBlock::Remote,
             };
             match held {
-                HeldBlock::Memory(reader) => self.take_memory_hit(read, block, reader)?,
-                HeldBlock::Disk(reader) => self.take_disk_hit(read, block, reader)?,
-                HeldBlock::Remote => retry.push(*block),
+                HeldBlock::Memory(reader) => self.take_memory_hit(read, &block, reader)?,
+                HeldBlock::Disk(reader) => self.take_disk_hit(read, &block, reader)?,
+                HeldBlock::Remote => retry.push(block),
             }
         }
         Self::page_reads_done(std::mem::take(&mut self.page_reads)).await?;

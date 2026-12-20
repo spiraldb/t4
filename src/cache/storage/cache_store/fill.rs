@@ -2,7 +2,7 @@ use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::Range;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 
 use crate::PAGE_SIZE_U32;
 use crate::cache::policy::{Admit, Tier};
@@ -107,7 +107,7 @@ impl ObjectCache {
                 }
             }
             Admit::Disk => self.disk_landing(len),
-            Admit::Discard => Landing::Passing(Vec::with_capacity(len)),
+            Admit::Discard => Landing::Passing(Passing::new(len)),
             Admit::Bypass => Landing::Nowhere,
         }
     }
@@ -156,7 +156,6 @@ impl ObjectCache {
     }
 }
 
-/// Each byte is copied twice: the output is the caller's, never the cache's memory.
 pub(in crate::cache) struct FetchedBlocks<'c> {
     cache: &'c ObjectCache,
     version: FileVersion,
@@ -192,12 +191,12 @@ impl FetchedBlocks<'_> {
         self.late
     }
 
-    pub(in crate::cache) async fn land(&mut self, mut piece: &[u8]) -> Result<()> {
+    pub(in crate::cache) async fn land(&mut self, mut piece: impl Buf) -> Result<()> {
         let len = self.range.end - self.range.start;
-        if self.received + piece.len() as u64 > len {
+        if self.received + piece.remaining() as u64 > len {
             return Err(Self::wrong_length(&self.range, "more"));
         }
-        while !piece.is_empty() {
+        while piece.has_remaining() {
             let at = self.range.start + self.received;
             let block_number = at / BLOCK_SIZE_U64;
             let index = PartialRead::offset(block_number - u64::from(self.first));
@@ -206,13 +205,12 @@ impl FetchedBlocks<'_> {
                 self.decide_landing(index).await;
             }
             let block_end = ((block_number + 1) * BLOCK_SIZE_U64).min(self.range.end);
-            let taken = piece.len().min(PartialRead::offset(block_end - at));
+            let taken = piece.chunk().len().min(PartialRead::offset(block_end - at));
             let block = &mut self.blocks[index];
             if let Some(output) = &mut block.output {
-                output.copy_in(at, &piece[..taken]);
+                output.copy_in(at, &piece.chunk()[..taken]);
             }
-            block.landing.copy_in(within, &piece[..taken]);
-            piece = &piece[taken..];
+            block.landing.take(within, &mut piece, taken);
             self.received += taken as u64;
             if at + taken as u64 == block_end {
                 self.settle(index).await;
@@ -240,9 +238,9 @@ impl FetchedBlocks<'_> {
         }
         let claim = block.claim.take();
         match std::mem::replace(&mut block.landing, Landing::Nowhere) {
-            Landing::Passing(bytes) => {
+            Landing::Passing(passing) => {
                 if let Some(claim) = claim {
-                    claim.passed(Bytes::from(bytes));
+                    claim.passed(passing.into_pieces());
                 }
             }
             Landing::Disk(pages) => self.cache.write_landed(key, pages, claim).await,
@@ -293,6 +291,16 @@ impl FetchedOutput {
         Self { pages, fill, start }
     }
 
+    pub(super) fn fill_from(mut self, block: Range<u64>, pieces: &[Bytes]) {
+        let mut at = block.start;
+        for piece in pieces {
+            self.copy_in(at, piece);
+            at += piece.len() as u64;
+        }
+        assert_eq!(at, block.end, "the pieces cover the whole block");
+        self.finish();
+    }
+
     fn copy_in(&mut self, at: u64, bytes: &[u8]) {
         let end = self.start + self.pages.len() as u64;
         let overlap = at.max(self.start)..(at + bytes.len() as u64).min(end);
@@ -319,21 +327,101 @@ enum Landing<'c> {
         lent: LentMemoryChunk<'c>,
     },
     Disk(ReadOutput),
-    /// A discarded block's bytes, kept for the reads waiting on its fetch.
-    Passing(Vec<u8>),
+    /// Waiters can request bytes outside the first read's output.
+    Passing(Passing),
     Nowhere,
 }
 
 impl Landing<'_> {
-    fn copy_in(&mut self, at: usize, bytes: &[u8]) {
+    fn take(&mut self, at: usize, piece: &mut impl Buf, len: usize) {
         match self {
-            Self::Memory { chunk, .. } => chunk.copy_in(at, bytes),
-            Self::Disk(pages) => pages.copy_in(at as u64, bytes),
+            Self::Memory { chunk, .. } => chunk.copy_in(at, &piece.chunk()[..len]),
+            Self::Disk(pages) => pages.copy_in(at as u64, &piece.chunk()[..len]),
             Self::Passing(passing) => {
-                debug_assert_eq!(passing.len(), at, "a block's bytes come in order");
-                passing.extend_from_slice(bytes);
+                passing.take(piece, len);
+                return;
             }
             Self::Due(_) | Self::Nowhere => {}
         }
+        piece.advance(len);
+    }
+}
+
+/// A discarded block's bytes, kept only until the block settles and waiters copy them.
+/// Holds zero-copy `Bytes` slices while piece count stays bounded, and coalesces once
+/// into a contiguous buffer if a stream fragments into too many tiny chunks.
+enum Passing {
+    Pieces {
+        pieces: Vec<Bytes>,
+        block_len: usize,
+    },
+    Coalesced(Vec<u8>),
+}
+
+impl Passing {
+    const MAX_PIECES: usize = 256;
+
+    fn new(block_len: usize) -> Self {
+        Self::Pieces {
+            pieces: Vec::new(),
+            block_len,
+        }
+    }
+
+    fn take(&mut self, piece: &mut impl Buf, len: usize) {
+        match self {
+            Self::Pieces { pieces, .. } if pieces.len() < Self::MAX_PIECES => {
+                // Bytes splits without copying. A borrowed shared-memory span must be
+                // copied because the client can reuse it before a waiter reads it.
+                pieces.push(piece.copy_to_bytes(len));
+            }
+            Self::Pieces { pieces, block_len } => {
+                let mut bytes = Vec::with_capacity(*block_len);
+                for existing in pieces.drain(..) {
+                    bytes.extend_from_slice(&existing);
+                }
+                bytes.extend_from_slice(&piece.chunk()[..len]);
+                piece.advance(len);
+                *self = Self::Coalesced(bytes);
+            }
+            Self::Coalesced(bytes) => {
+                bytes.extend_from_slice(&piece.chunk()[..len]);
+                piece.advance(len);
+            }
+        }
+    }
+
+    fn into_pieces(self) -> Vec<Bytes> {
+        match self {
+            Self::Pieces { pieces, .. } => pieces,
+            Self::Coalesced(bytes) => vec![Bytes::from(bytes)],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passing_retains_up_to_limit_and_coalesces_beyond_it() {
+        let mut at_limit = Passing::new(Passing::MAX_PIECES);
+        for i in 0..Passing::MAX_PIECES {
+            let mut slice = Bytes::from(vec![i as u8]);
+            at_limit.take(&mut slice, 1);
+        }
+        let retained = at_limit.into_pieces();
+        assert_eq!(retained.len(), Passing::MAX_PIECES);
+
+        let over_count = Passing::MAX_PIECES + 1;
+        let mut over_limit = Passing::new(over_count);
+        for i in 0..over_count {
+            let mut slice = Bytes::from(vec![(i % 251) as u8]);
+            over_limit.take(&mut slice, 1);
+        }
+        let coalesced = over_limit.into_pieces();
+        assert_eq!(coalesced.len(), 1);
+        let expected: Vec<u8> = (0..over_count).map(|i| (i % 251) as u8).collect();
+        assert_eq!(coalesced[0].as_ref(), expected.as_slice());
     }
 }
