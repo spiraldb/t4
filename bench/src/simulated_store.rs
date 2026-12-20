@@ -107,20 +107,6 @@ impl SimulatedStore {
         }
     }
 
-    /// Splits each GET response body stream into `piece_bytes` chunks after arrival.
-    #[must_use]
-    pub fn with_piece_bytes(mut self, piece_bytes: NonZeroUsize) -> Self {
-        self.network = self.network.with_piece_bytes(piece_bytes);
-        self
-    }
-
-    /// Adds `extra_delay` before delivering every `every_n`-th non-HEAD GET response.
-    #[must_use]
-    pub fn with_straggler_every(mut self, every_n: NonZeroU64, extra_delay: Duration) -> Self {
-        self.network = self.network.with_straggler_every(every_n, extra_delay);
-        self
-    }
-
     /// Late responses mean the inner store, not the model, set the pace.
     pub fn late_responses(&self) -> u64 {
         self.late_responses.load(Ordering::Relaxed)
@@ -276,6 +262,12 @@ mod tests {
     const MB: u64 = 1_000_000;
 
     async fn two_objects() -> SimulatedStore {
+        two_objects_with(|network| network).await
+    }
+
+    async fn two_objects_with(
+        configure: impl FnOnce(NetworkModel) -> NetworkModel,
+    ) -> SimulatedStore {
         let inner = InMemory::new();
         for name in ["a", "b"] {
             inner
@@ -283,7 +275,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let network = NetworkModel::new(Duration::from_millis(10), 100 * MB, 1_000 * MB);
+        let network = configure(NetworkModel::new(
+            Duration::from_millis(10),
+            100 * MB,
+            1_000 * MB,
+        ));
         SimulatedStore::new(Arc::new(inner), network)
     }
 
@@ -375,9 +371,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn straggler_every_delays_every_nth_non_head_get_only() {
-        let store = two_objects()
-            .await
-            .with_straggler_every(NonZeroU64::new(3).unwrap(), Duration::from_millis(50));
+        let store = two_objects_with(|network| {
+            network.with_straggler_every(NonZeroU64::new(3).unwrap(), Duration::from_millis(50))
+        })
+        .await;
         let path = Path::from("a");
 
         // HEAD requests do not advance the non-HEAD GET counter.

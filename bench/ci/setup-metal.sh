@@ -207,33 +207,48 @@ path_under_dir() {
 }
 
 # Dismantle RunsOn's pre-created /mnt/ephemeral md RAID0 when it is strictly backed by
-# EC2 NVMe Instance Storage and completely unused by the runner, then format and mount
-# each physical NVMe drive individually at /mnt/t4/<n> so t4 can exercise multi-drive
-# ChunkStriping + multi-fd io_uring. Falls back safely if busy or anything fails.
+# EC2 NVMe Instance Storage, confirmed raid0, and completely empty/unused by the runner,
+# then format and mount each physical NVMe drive individually at /mnt/t4/<n> so t4 can
+# exercise multi-drive ChunkStriping + multi-fd io_uring. Falls back safely if any check fails.
 dismantle_unused_ephemeral_raid() {
     local ephemeral="/mnt/ephemeral"
     mountpoint -q "$ephemeral" 2>/dev/null || return 0
 
-    local src md_kname
+    local src md_kname raid_level=""
     src="$(findmnt --nofsroot -no SOURCE --mountpoint "$ephemeral" 2>/dev/null || true)"
     [[ -n "$src" && -b "$src" ]] || return 0
     md_kname="$(lsblk -ndo KNAME "$src" 2>/dev/null || true)"
     [[ "$md_kname" == md* && -d "/sys/block/${md_kname}/slaves" ]] || return 0
+
+    if [[ -r "/sys/block/${md_kname}/md/level" ]]; then
+        raid_level="$(tr -d '[:space:]' < "/sys/block/${md_kname}/md/level")"
+    fi
+    if [[ "$raid_level" != "raid0" ]]; then
+        echo "setup-metal.sh: ${ephemeral} (/dev/${md_kname}) level is '${raid_level:-unknown}', not raid0; keeping existing mount" >&2
+        return 0
+    fi
 
     if ! verify_instance_nvme_source "/dev/${md_kname}"; then
         echo "setup-metal.sh: ${ephemeral} (${src}) is not strictly EC2 NVMe instance storage; keeping existing mount" >&2
         return 0
     fi
 
-    local slave slave_name
+    local slave slave_name holder
     local md_slaves=()
     for slave in "/sys/block/${md_kname}/slaves"/*; do
         [[ -e "$slave" ]] || continue
         slave_name="$(basename "$slave")"
-        if ! is_instance_nvme "$slave_name"; then
+        if ! is_instance_nvme "$slave_name" || [[ ! -b "/dev/${slave_name}" ]]; then
             echo "setup-metal.sh: ${ephemeral} slave ${slave_name} is not a raw EC2 NVMe disk; keeping existing mount" >&2
             return 0
         fi
+        for holder in "/sys/block/${slave_name}/holders"/*; do
+            [[ -e "$holder" ]] || continue
+            if [[ "$(basename "$holder")" != "$md_kname" ]]; then
+                echo "setup-metal.sh: ${ephemeral} slave ${slave_name} has another holder ($(basename "$holder")); keeping existing mount" >&2
+                return 0
+            fi
+        done
         md_slaves+=("$slave_name")
     done
     [[ ${#md_slaves[@]} -gt 0 ]] || return 0
@@ -258,9 +273,28 @@ dismantle_unused_ephemeral_raid() {
         return 0
     fi
 
+    # Require positive evidence that the mounted filesystem is readable and empty (ignoring ext4 lost+found).
+    local existing_entry=""
+    if ! existing_entry="$(find "$ephemeral" -mindepth 1 -maxdepth 2 -not -name 'lost+found' -print -quit 2>/dev/null)"; then
+        echo "setup-metal.sh: could not inspect ${ephemeral} contents; keeping existing mount" >&2
+        return 0
+    fi
+    if [[ -n "$existing_entry" ]]; then
+        echo "setup-metal.sh: ${ephemeral} is non-empty (found ${existing_entry}); keeping existing mount" >&2
+        return 0
+    fi
+
     if ! command -v mdadm >/dev/null 2>&1; then
         echo "setup-metal.sh: mdadm not found; keeping existing ${ephemeral} mount" >&2
         return 0
+    fi
+
+    # Ensure mkfs.xfs is installed BEFORE unmounting or stopping the array.
+    if ! command -v mkfs.xfs >/dev/null 2>&1; then
+        if ! (apt-get update -qq && apt-get install -y -qq xfsprogs >/dev/null); then
+            echo "setup-metal.sh: xfsprogs unavailable; keeping existing ${ephemeral} mount" >&2
+            return 0
+        fi
     fi
 
     if ! umount "$ephemeral" 2>/dev/null; then
@@ -275,28 +309,37 @@ dismantle_unused_ephemeral_raid() {
     fi
     command -v udevadm >/dev/null 2>&1 && udevadm settle 2>/dev/null || true
 
-    if ! command -v mkfs.xfs >/dev/null 2>&1; then
-        apt-get update -qq && apt-get install -y -qq xfsprogs >/dev/null
-    fi
-
-    echo "setup-metal.sh: dismantled unused ${ephemeral} (/dev/${md_kname}) into ${#md_slaves[@]} physical NVMe drives" >&2
-    local slave_dev mount_point
+    local slave_dev mount_point next_idx="$mount_index"
+    local staged_mounts=()
+    local staged_disks=()
     for slave_name in "${md_slaves[@]}"; do
         slave_dev="/dev/${slave_name}"
         mdadm --zero-superblock --force "$slave_dev" >/dev/null 2>&1 || true
         command -v wipefs >/dev/null 2>&1 && wipefs -a "$slave_dev" >/dev/null 2>&1 || true
-        mkfs.xfs -f -K "$slave_dev" >/dev/null
-        while mountpoint -q "/mnt/t4/${mount_index}" 2>/dev/null; do
-            mount_index=$((mount_index + 1))
+        while mountpoint -q "/mnt/t4/${next_idx}" 2>/dev/null; do
+            next_idx=$((next_idx + 1))
         done
-        mount_point="/mnt/t4/${mount_index}"
-        mount_index=$((mount_index + 1))
-        mkdir -p "$mount_point"
-        mount -o noatime "$slave_dev" "$mount_point"
+        mount_point="/mnt/t4/${next_idx}"
+        next_idx=$((next_idx + 1))
+        if ! mkfs.xfs -f -K "$slave_dev" >/dev/null || ! mkdir -p "$mount_point" || ! mount -o noatime "$slave_dev" "$mount_point"; then
+            echo "setup-metal.sh: failed formatting/mounting ${slave_dev} at ${mount_point}; rolling back partial mounts" >&2
+            local m
+            for m in "${staged_mounts[@]+"${staged_mounts[@]}"}"; do
+                umount "$m" 2>/dev/null || true
+            done
+            return 0
+        fi
         chmod 1777 "$mount_point"
-        nvme_dirs+=("$mount_point")
+        staged_mounts+=("$mount_point")
+        staged_disks+=("$slave_name")
+    done
+
+    mount_index="$next_idx"
+    nvme_dirs+=("${staged_mounts[@]}")
+    for slave_name in "${staged_disks[@]}"; do
         handled_disks["$slave_name"]=1
     done
+    echo "setup-metal.sh: dismantled empty ${ephemeral} (/dev/${md_kname}) into ${#staged_mounts[@]} physical NVMe drives" >&2
 }
 
 nvme_dirs=()

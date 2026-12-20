@@ -106,20 +106,29 @@ impl DriveRequests {
     }
 
     fn leaf_devices(name: String) -> Vec<String> {
-        let members: Vec<String> = std::fs::read_dir(format!("/sys/block/{name}/slaves"))
-            .map(|entries| {
-                entries
-                    .filter_map(|entry| {
-                        Some(entry.ok()?.file_name().to_string_lossy().into_owned())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if members.is_empty() {
-            vec![name]
-        } else {
-            members
+        let mut stack = vec![name];
+        let mut visited = std::collections::HashSet::new();
+        let mut leaves = Vec::new();
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            let members: Vec<String> = std::fs::read_dir(format!("/sys/block/{current}/slaves"))
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| {
+                            Some(entry.ok()?.file_name().to_string_lossy().into_owned())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if members.is_empty() {
+                leaves.push(current);
+            } else {
+                stack.extend(members);
+            }
         }
+        leaves
     }
 
     fn sample(&self) -> Option<DriveSample> {

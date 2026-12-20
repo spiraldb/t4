@@ -75,35 +75,39 @@ impl Args {
     }
 }
 
-/// Evicts scratch churn blocks before any benchmark block during initial fill so `DiskLog` records
-/// real `Path` + `Add` + `Free` churn while leaving every benchmark block resident on disk.
+#[derive(Default)]
+struct ChurnStats {
+    admitted_churn: AtomicU64,
+    admitted_bench: AtomicU64,
+    selected_victims: AtomicU64,
+    exhausted_victims: AtomicU64,
+}
+
+/// Evicts only scratch churn blocks during initial fill so `DiskLog` records real `Path` + `Add` +
+/// `Free` churn while guaranteeing no benchmark block is ever selected for disk eviction.
 struct ChurnEvictPolicy {
     churn_prefix: &'static [u8],
     churn_versions: Mutex<HashSet<FileVersionId>>,
     churn_chunks: Mutex<VecDeque<ChunkId>>,
-    evictions: Arc<AtomicU64>,
-    fallback: FixedPlacementPolicy,
+    stats: Arc<ChurnStats>,
 }
 
 impl ChurnEvictPolicy {
-    fn new(sizes: TierSizes, churn_prefix: &'static [u8], evictions: Arc<AtomicU64>) -> Self {
+    fn new(churn_prefix: &'static [u8], stats: Arc<ChurnStats>) -> Self {
         Self {
             churn_prefix,
             churn_versions: Mutex::default(),
             churn_chunks: Mutex::default(),
-            evictions,
-            fallback: FixedPlacementPolicy::new(sizes, Admit::Disk),
+            stats,
         }
     }
 }
 
 impl PlacementPolicy for ChurnEvictPolicy {
-    fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
-        self.fallback.on_memory_hit(chunk, read);
-    }
+    fn on_memory_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) {}
 
-    fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
-        self.fallback.on_disk_hit(chunk, read)
+    fn on_disk_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
+        DiskHit::Stay
     }
 
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
@@ -117,34 +121,39 @@ impl PlacementPolicy for ChurnEvictPolicy {
     }
 
     fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
-        if tier == Tier::Disk
-            && self
-                .churn_versions
-                .lock()
-                .unwrap()
-                .contains(&block.file_version())
-        {
+        if tier != Tier::Disk {
+            return;
+        }
+        let is_churn = self
+            .churn_versions
+            .lock()
+            .unwrap()
+            .contains(&block.file_version());
+        if is_churn {
             self.churn_chunks.lock().unwrap().push_back(chunk);
+            self.stats.admitted_churn.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.fallback.on_admit(tier, chunk, block);
+            self.stats.admitted_bench.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
-        self.fallback.pick_memory_victims(count)
+    fn pick_memory_victims(&self, _count: usize) -> Vec<MemoryVictim> {
+        Vec::new()
     }
 
     fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
         let mut queue = self.churn_chunks.lock().unwrap();
         let take = count.min(queue.len());
-        if take > 0 {
-            let picked: Vec<ChunkId> = queue.drain(..take).collect();
-            self.evictions
-                .fetch_add(picked.len() as u64, Ordering::Relaxed);
-            return picked;
+        let picked: Vec<ChunkId> = queue.drain(..take).collect();
+        self.stats
+            .selected_victims
+            .fetch_add(picked.len() as u64, Ordering::Relaxed);
+        if take < count {
+            self.stats
+                .exhausted_victims
+                .fetch_add((count - take) as u64, Ordering::Relaxed);
         }
-        drop(queue);
-        self.fallback.pick_disk_victims(count)
+        picked
     }
 
     fn spill_to_disk_when_memory_full(&self) -> bool {
@@ -161,7 +170,7 @@ struct RestartBench {
     churn_blocks: u64,
     churn_fill_blocks: u64,
     churn_paths: Arc<Vec<Path>>,
-    churn_evictions: Arc<AtomicU64>,
+    churn_stats: Arc<ChurnStats>,
     objects: Arc<SyntheticObjects>,
     gets: Arc<RequestCounter>,
     store: Arc<dyn ObjectStore>,
@@ -218,7 +227,7 @@ impl RestartBench {
             churn_blocks,
             churn_fill_blocks,
             churn_paths: Arc::new(churn_paths),
-            churn_evictions: Arc::new(AtomicU64::new(0)),
+            churn_stats: Arc::new(ChurnStats::default()),
             objects,
             gets,
             store,
@@ -283,10 +292,9 @@ impl RestartBench {
         if self.churn_blocks == 0 {
             return self.timed_build();
         }
-        let evictions = Arc::clone(&self.churn_evictions);
+        let stats = Arc::clone(&self.churn_stats);
         let start = Instant::now();
-        let cache =
-            self.build_with(|sizes| ChurnEvictPolicy::new(sizes, Self::CHURN_PREFIX, evictions))?;
+        let cache = self.build_with(|_sizes| ChurnEvictPolicy::new(Self::CHURN_PREFIX, stats))?;
         Ok((cache, start.elapsed()))
     }
 
@@ -353,17 +361,50 @@ impl RestartBench {
         Ok(start.elapsed())
     }
 
-    /// Read every file's first and last block, checking bytes and counting refetches.
-    async fn check_taken_back(&self, cache: &T4Caching) -> Result<u64, Error> {
+    /// Verify resident blocks after restart and return the number of remote refetches.
+    ///
+    /// Without churn, checks every file's first and last block (matching historical baselines).
+    /// With churn, checks every benchmark block `0..self.blocks` concurrently to prove that
+    /// scratch evictions never displaced any interior benchmark block.
+    async fn check_taken_back(
+        self: &Arc<Self>,
+        cache: &T4Caching,
+        in_flight: u64,
+    ) -> Result<u64, Error> {
         let gets_before = self.gets.counts().gets();
-        for first in (0..self.blocks).step_by(self.file_blocks as usize) {
-            let last = (first + self.file_blocks).min(self.blocks) - 1;
-            for block in [first, last] {
-                let (path, range) = self.block_range(block);
-                let read = cache.get_range(&path, range.clone()).await?;
-                if read != self.objects.bytes(&path, range) {
-                    return Err(format!("block {block} came back wrong").into());
+        if self.churn_blocks == 0 {
+            for first in (0..self.blocks).step_by(self.file_blocks as usize) {
+                let last = (first + self.file_blocks).min(self.blocks) - 1;
+                for block in [first, last] {
+                    let (path, range) = self.block_range(block);
+                    let read = cache.get_range(&path, range.clone()).await?;
+                    if read != self.objects.bytes(&path, range) {
+                        return Err(format!("block {block} came back wrong").into());
+                    }
                 }
+            }
+        } else {
+            let next = Arc::new(AtomicU64::new(0));
+            let workers: Vec<_> = (0..in_flight.max(1))
+                .map(|_| {
+                    let (bench, cache, next) = (Arc::clone(self), cache.clone(), Arc::clone(&next));
+                    tokio::spawn(async move {
+                        loop {
+                            let block = next.fetch_add(1, Ordering::Relaxed);
+                            if block >= bench.blocks {
+                                return Ok::<_, Error>(());
+                            }
+                            let (path, range) = bench.block_range(block);
+                            let read = cache.get_range(&path, range.clone()).await?;
+                            if read != bench.objects.bytes(&path, range) {
+                                return Err(format!("block {block} came back wrong").into());
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.await??;
             }
         }
         Ok(self.gets.counts().gets() - gets_before)
@@ -373,8 +414,50 @@ impl RestartBench {
         std::fs::metadata(self.log_path()).map_or(0, |meta| meta.len())
     }
 
+    fn total_disk_chunks(&self) -> u64 {
+        (self.file_capacity / Self::BLOCK) * self.cache_files.len() as u64
+    }
+
+    /// Physical scratch evictions once the fill cache has dropped and flushed all disk batches.
     fn churn_evictions(&self) -> u64 {
-        self.churn_evictions.load(Ordering::Relaxed)
+        let total_admitted = self.churn_stats.admitted_churn.load(Ordering::Relaxed)
+            + self.churn_stats.admitted_bench.load(Ordering::Relaxed);
+        total_admitted.saturating_sub(self.total_disk_chunks())
+    }
+
+    fn verify_churn_fill(&self) -> Result<(), Error> {
+        let exhausted = self.churn_stats.exhausted_victims.load(Ordering::Relaxed);
+        if exhausted > 0 {
+            return Err(format!(
+                "churn policy exhausted scratch disk victims ({exhausted} unfulfilled requests)"
+            )
+            .into());
+        }
+        let admitted_bench = self.churn_stats.admitted_bench.load(Ordering::Relaxed);
+        if admitted_bench != self.blocks {
+            return Err(format!(
+                "expected all {} benchmark blocks admitted to disk before restart, got {admitted_bench}",
+                self.blocks
+            )
+            .into());
+        }
+        let admitted_churn = self.churn_stats.admitted_churn.load(Ordering::Relaxed);
+        if admitted_churn != self.churn_fill_blocks {
+            return Err(format!(
+                "expected all {} scratch blocks admitted to disk during churn fill, got {admitted_churn}",
+                self.churn_fill_blocks
+            )
+            .into());
+        }
+        let evicted = self.churn_evictions();
+        if evicted < self.churn_blocks {
+            return Err(format!(
+                "expected at least {} physically evicted scratch blocks, got {evicted}",
+                self.churn_blocks
+            )
+            .into());
+        }
+        Ok(())
     }
 
     async fn run(
@@ -408,20 +491,38 @@ impl RestartBench {
             gets_after_build: 0,
         })?;
 
+        let mut restart_1_log_bytes = None;
         for restart in 1..=restarts {
             let start = Instant::now();
             drop(cache);
             let dropped = start.elapsed();
             let log_bytes = self.log_bytes();
             if restart == 1 && self.churn_blocks > 0 {
+                self.verify_churn_fill()?;
+                restart_1_log_bytes = Some(log_bytes);
                 eprintln!(
-                    "evicted {} churn blocks into log ({log_bytes} bytes)",
-                    self.churn_evictions()
+                    "evicted {} churn blocks into log ({log_bytes} bytes, {} victim selections)",
+                    self.churn_evictions(),
+                    self.churn_stats.selected_victims.load(Ordering::Relaxed)
                 );
+            } else if restart == 2
+                && let Some(r1_bytes) = restart_1_log_bytes
+                && log_bytes >= r1_bytes
+            {
+                return Err(format!(
+                    "expected restart 1 rebase to shrink churn log, but restart 2 log ({log_bytes} B) >= restart 1 ({r1_bytes} B)"
+                )
+                .into());
             }
             let build;
             (cache, build) = self.timed_build()?;
-            let gets_after_build = self.check_taken_back(&cache).await?;
+            let gets_after_build = self.check_taken_back(&cache, in_flight).await?;
+            if self.churn_blocks > 0 && gets_after_build != 0 {
+                return Err(format!(
+                    "restart {restart} after churn issued {gets_after_build} unexpected refetches"
+                )
+                .into());
+            }
             on_row(RestartRow {
                 restart: restart.to_string(),
                 log_bytes,

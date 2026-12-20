@@ -11,6 +11,7 @@ import csv
 import datetime as dt
 import glob
 import json
+import math
 import os
 import platform
 import re
@@ -626,7 +627,7 @@ def supports_churn_flag(restart_exe: Path) -> bool:
         timeout=10,
         check=False,
     )
-    return "--churn" in help_proc.stdout
+    return re.search(r"(?:^|\s)--churn(?:\s|,|$)", help_proc.stdout) is not None
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -868,6 +869,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
     base_map = {rec["id"]: rec for rec in base_data["results"]}
     threshold = float(args.regression_threshold)
     min_abs_delta_ns = float(getattr(args, "min_abs_delta_ns", 15.0))
+    if not math.isfinite(threshold) or threshold < 0.0:
+        raise ValueError(f"--regression-threshold must be finite and >= 0, got {threshold}")
+    if not math.isfinite(min_abs_delta_ns) or min_abs_delta_ns < 0.0:
+        raise ValueError(f"--min-abs-delta-ns must be finite and >= 0, got {min_abs_delta_ns}")
     fail_on_regression = bool(getattr(args, "fail_on_regression", False))
 
     comparisons: list[dict[str, Any]] = []
@@ -963,17 +968,17 @@ def cmd_compare(args: argparse.Namespace) -> int:
     compared = len(comparisons) - new_benches - missing_benches
     if regressions > 0 and missing_benches > 0:
         status_badge = (
-            f"⚠️ {regressions} regression(s) (> {threshold:.0f}%), "
+            f"⚠️ {regressions} regression(s) (>= {threshold:.0f}%), "
             f"{missing_benches} missing benchmark(s)"
         )
     elif regressions > 0:
-        status_badge = f"⚠️ {regressions} regression(s) (> {threshold:.0f}%)"
+        status_badge = f"⚠️ {regressions} regression(s) (>= {threshold:.0f}%)"
     elif missing_benches > 0:
         status_badge = f"⚠️ {missing_benches} missing benchmark(s)"
     elif compared == 0:
         status_badge = f"ℹ️ Insufficient baseline coverage (0 comparable, {new_benches} new)"
     else:
-        status_badge = f"✅ No regressions > {threshold:.0f}% ({compared} compared)"
+        status_badge = f"✅ No regressions >= {threshold:.0f}% ({compared} compared)"
     lines = [
         f"## t4 Benchmark Comparison: `{base_sha}` → `{head_sha}`",
         "",

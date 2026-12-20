@@ -273,6 +273,15 @@
               bench-smoke = craneLib.mkCargoDerivation (
                 benchSmokeArgs
                 // {
+                  src = pkgs.lib.cleanSourceWith {
+                    src = ./.;
+                    filter =
+                      path: type:
+                      let
+                        rel = pkgs.lib.removePrefix "${toString ./.}/" (toString path);
+                      in
+                      pkgs.lib.hasPrefix "bench/ci" rel || (craneLib.filterCargoSources path type);
+                  };
                   cargoArtifacts = benchSmokeArtifacts;
                   nativeBuildInputs = (benchSmokeArgs.nativeBuildInputs or [ ]) ++ [
                     pkgs.bash
@@ -282,17 +291,17 @@
                   doInstallCargoArtifacts = false;
                   buildPhaseCargoCommand = ''
                     python3 -B -m unittest discover -s bench/ci -p 'test_*.py'
-                    cargoWithProfile test --locked --offline --package t4-bench --lib --benches
+                    cargoWithProfile test --locked --offline --package t4-bench --lib --bin cold_reads --bin disk_restart --benches
                     cargoWithProfile build --locked --offline --package t4-bench --bin tier_workload --bin cold_reads --bin disk_restart
                     bin_dir="''${CARGO_TARGET_DIR:-target}/debug"
                     tmp="$(mktemp -d)"
                     trap 'rm -rf "$tmp"' EXIT
-                    "$bin_dir/tier_workload" --dir "$tmp/wl" --smoke --keep-page-cache --out-json "$tmp/wl.json"
-                    "$bin_dir/cold_reads" --cache t4 --dir "$tmp/cold" --blocks 8 --in-flight 4 --passes 1 --keep-page-cache --out "$tmp/cold.csv"
+                    "$bin_dir/tier_workload" --dir "$tmp/wl0" --dir "$tmp/wl1" --smoke --keep-page-cache --out-json "$tmp/wl.json"
+                    "$bin_dir/cold_reads" --cache t4 --dir "$tmp/cold0" --dir "$tmp/cold1" --blocks 8 --in-flight 4 --passes 1 --keep-page-cache --out "$tmp/cold.csv"
                     awk -F, 'END { if (NR < 2) { print "cold_reads smoke produced no data rows" > "/dev/stderr"; exit 1 } } NR > 1 && ($9 != 0 || $10 != 0 || $11 != 0) { print "cold_reads smoke integrity failure:", $0 > "/dev/stderr"; exit 1 }' "$tmp/cold.csv"
-                    mkdir -p "$tmp/restart"
-                    "$bin_dir/disk_restart" --dir "$tmp/restart" --blocks 8 --file-blocks 4 --restarts 1 --in-flight 4 --memory-mib 4 --out "$tmp/restart.csv"
-                    awk -F, 'END { if (restarts < 1) { print "disk_restart smoke produced no restart rows" > "/dev/stderr"; exit 1 } } NR > 1 && $2 ~ /^[0-9]+$/ { restarts++; if ($9 != 0) { print "disk_restart smoke refetch failure:", $0 > "/dev/stderr"; exit 1 } }' "$tmp/restart.csv"
+                    mkdir -p "$tmp/restart0" "$tmp/restart1"
+                    "$bin_dir/disk_restart" --dir "$tmp/restart0" --dir "$tmp/restart1" --blocks 8 --file-blocks 4 --restarts 2 --in-flight 4 --memory-mib 4 --churn --out "$tmp/restart.csv"
+                    awk -F, 'END { if (restarts < 2) { print "disk_restart smoke produced insufficient restart rows" > "/dev/stderr"; exit 1 } } NR > 1 && $2 ~ /^[0-9]+$/ { restarts++; if ($9 != 0) { print "disk_restart smoke refetch failure:", $0 > "/dev/stderr"; exit 1 } }' "$tmp/restart.csv"
                   '';
                 }
               );

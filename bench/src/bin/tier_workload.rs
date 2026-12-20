@@ -979,56 +979,77 @@ impl<'a> WorkloadRunner<'a> {
                 UNALIGNED_OFFSET
             };
             let counts_before = fixture.counter.counts();
-            let barrier = Arc::new(Barrier::new(worker_count + 1));
-            let workers: Vec<_> = (0..worker_count)
-                .map(|worker_id| {
-                    let handle = Arc::clone(&fixture.handle);
-                    let barrier = Arc::clone(&barrier);
-                    tokio::spawn(async move {
-                        let mut latencies = Vec::with_capacity(usize::try_from(iters_per_worker)?);
-                        barrier.wait().await;
-                        for iter in 0..iters_per_worker {
-                            // 50% hit block 0 (shared footer/dictionary), 50% stripe across all warm blocks.
-                            let block = if iter % 2 == 0 {
-                                0
-                            } else {
-                                (worker_id as u64 + iter / 2) % warm_blocks
-                            };
-                            let start = block * BLOCK_BYTES + offset_within;
-                            let range = start..start + len;
-                            let op_start = Instant::now();
-                            let bytes = if sync_probe {
-                                handle.try_read_memory(range.clone()).ok_or_else(|| {
-                                    format!("{name}: unexpected RAM miss at {range:?}")
-                                })?
-                            } else {
-                                handle.read(range.clone(), None).await?
-                            };
-                            latencies.push(
-                                u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            );
-                            Self::assert_aligned(&bytes, start, len)?;
-                            std::hint::black_box(bytes);
-                        }
-                        Ok::<_, Error>(latencies)
-                    })
-                })
-                .collect();
-
-            let counters_before = probe.sample();
-            barrier.wait().await;
-            let started = Instant::now();
             let total_ops = worker_count as u64 * iters_per_worker;
-            let mut latencies = Vec::with_capacity(usize::try_from(total_ops)?);
-            for worker in workers {
-                latencies.extend(worker.await??);
-            }
-            let elapsed = started.elapsed();
+            let handle = &fixture.handle;
+
+            // Dedicated OS threads (not Tokio tasks) guarantee true multi-core atomic contention
+            // on non-yielding RAM fast paths, regardless of Tokio worker thread count.
+            let (latencies, elapsed, moved) =
+                tokio::task::block_in_place(|| -> Result<_, Error> {
+                    let ready_barrier = std::sync::Barrier::new(worker_count + 1);
+                    let start_barrier = std::sync::Barrier::new(worker_count + 1);
+                    std::thread::scope(|scope| -> Result<_, Error> {
+                        let workers: Vec<_> =
+                            (0..worker_count)
+                                .map(|worker_id| {
+                                    let ready = &ready_barrier;
+                                    let go = &start_barrier;
+                                    scope.spawn(move || -> Result<Vec<u64>, Error> {
+                                let mut latencies =
+                                    Vec::with_capacity(usize::try_from(iters_per_worker)?);
+                                ready.wait();
+                                go.wait();
+                                for iter in 0..iters_per_worker {
+                                    // 50% hit block 0 (shared footer/dictionary), 50% stripe across all warm blocks.
+                                    let block = if iter % 2 == 0 {
+                                        0
+                                    } else {
+                                        (worker_id as u64 + iter / 2) % warm_blocks
+                                    };
+                                    let start = block * BLOCK_BYTES + offset_within;
+                                    let range = start..start + len;
+                                    let op_start = Instant::now();
+                                    let bytes = if sync_probe {
+                                        handle.try_read_memory(range.clone()).ok_or_else(|| {
+                                            format!("{name}: unexpected RAM miss at {range:?}")
+                                        })?
+                                    } else {
+                                        Self::poll_on_thread(handle.read(range.clone(), None))?
+                                    };
+                                    latencies.push(
+                                        u64::try_from(op_start.elapsed().as_nanos())
+                                            .unwrap_or(u64::MAX),
+                                    );
+                                    Self::assert_aligned(&bytes, start, len)?;
+                                    std::hint::black_box(bytes);
+                                }
+                                Ok(latencies)
+                            })
+                                })
+                                .collect();
+
+                        ready_barrier.wait();
+                        let counters_before = probe.sample();
+                        let started = Instant::now();
+                        start_barrier.wait();
+
+                        let mut latencies = Vec::with_capacity(usize::try_from(total_ops)?);
+                        for worker in workers {
+                            let worker_latencies = worker.join().map_err(|_| {
+                                format!("{name}: contended worker thread panicked")
+                            })??;
+                            latencies.extend(worker_latencies);
+                        }
+                        let elapsed = started.elapsed();
+                        let moved = probe
+                            .sample()
+                            .zip(counters_before)
+                            .map(|(after, before)| after.since(&before));
+                        Ok((latencies, elapsed, moved))
+                    })
+                })?;
+
             let counts = fixture.counter.counts().since(&counts_before);
-            let moved = probe
-                .sample()
-                .zip(counters_before)
-                .map(|(after, before)| after.since(&before));
 
             if counts.gets() != 0 {
                 return Err(format!("{name}: unexpected {} source GETs", counts.gets()).into());
@@ -1051,6 +1072,32 @@ impl<'a> WorkloadRunner<'a> {
 
         fixture.close()?;
         Ok(results)
+    }
+
+    fn poll_on_thread<F: std::future::Future>(future: F) -> F::Output {
+        struct ThreadWaker(std::thread::Thread);
+        impl std::task::Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let mut future = std::pin::pin!(future);
+        let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut noop_cx) {
+            return output;
+        }
+        let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(output) => return output,
+                std::task::Poll::Pending => std::thread::park(),
+            }
+        }
     }
 
     async fn run_simulated_network(&self) -> Result<Vec<CaseResult>, Error> {
@@ -1109,18 +1156,21 @@ impl<'a> WorkloadRunner<'a> {
 
         let probe = HostProbe::new(&[])?;
         let counts_before = counter.counts();
-        let barrier = Arc::new(Barrier::new(readers + 1));
+        let ready_barrier = Arc::new(Barrier::new(readers + 1));
+        let start_barrier = Arc::new(Barrier::new(readers + 1));
         let workers: Vec<_> = (0..readers)
             .map(|reader_id| {
-                let (handle, objects, barrier) = (
+                let (handle, objects, ready, go) = (
                     Arc::clone(&handle),
                     Arc::clone(objects),
-                    Arc::clone(&barrier),
+                    Arc::clone(&ready_barrier),
+                    Arc::clone(&start_barrier),
                 );
                 let group = (reader_id / readers_per_group) % groups;
                 let base_block = (group * reads_per_reader) as u64;
                 tokio::spawn(async move {
-                    barrier.wait().await;
+                    ready.wait().await;
+                    go.wait().await;
                     let reads = (0..reads_per_reader).map(|offset| {
                         let handle = Arc::clone(&handle);
                         let objects = Arc::clone(&objects);
@@ -1141,9 +1191,10 @@ impl<'a> WorkloadRunner<'a> {
             })
             .collect();
 
+        ready_barrier.wait().await;
         let counters_before = probe.sample();
-        barrier.wait().await;
         let started = Instant::now();
+        start_barrier.wait().await;
         let total_ops = (readers * reads_per_reader) as u64;
         let mut latencies = Vec::with_capacity(usize::try_from(total_ops)?);
         for worker in workers {
@@ -1211,11 +1262,12 @@ impl<'a> WorkloadRunner<'a> {
             20_000_000_000,
             40_000_000_000,
         )
-        .with_piece_bytes(piece_bytes);
-        let store = Arc::new(SimulatedStore::new(counted, network).with_straggler_every(
+        .with_piece_bytes(piece_bytes)
+        .with_straggler_every(
             self.config.net_straggler_every,
             self.config.net_straggler_extra_delay,
-        ));
+        );
+        let store = Arc::new(SimulatedStore::new(counted, network));
 
         let cache = T4Caching::builder(store as Arc<dyn ObjectStore>)
             .with_memory_capacity(self.config.helper_memory_mib << 20)

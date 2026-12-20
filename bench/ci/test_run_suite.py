@@ -461,6 +461,24 @@ class TestCmdCompare(unittest.TestCase):
         self.assertEqual(rc_no_gate, 0)
         self.assertEqual(summary_no_gate["missing"], 1)
 
+    def test_rejects_nonfinite_or_negative_thresholds(self) -> None:
+        sample = [
+            {
+                "id": "nvme/cold_reads/t4/throughput",
+                "suite": "nvme",
+                "name": "cold_reads::t4 (throughput)",
+                "metric": "gb_per_s",
+                "value": 10.0,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            }
+        ]
+        for bad in (float("nan"), float("inf"), -1.0):
+            with self.assertRaises(ValueError):
+                self._run_compare(sample, sample, threshold=bad)
+            with self.assertRaises(ValueError):
+                self._run_compare(sample, sample, min_abs_delta_ns=bad)
+
 
 class TestColdReadsMultiDirProbing(unittest.TestCase):
     FAKE_DISK_RESTART_LEGACY = f"""\
@@ -554,12 +572,17 @@ out.write_text(
             legacy_restart = write_executable(
                 tmp_path / "restart_legacy", self.FAKE_DISK_RESTART_LEGACY
             )
+            churn_blocks_only = write_executable(
+                tmp_path / "restart_churn_blocks_only",
+                f"#!{sys.executable}\nprint('Usage: disk_restart --churn-blocks <N>')\n",
+            )
             churn_restart = write_executable(
                 tmp_path / "restart_churn", self.FAKE_DISK_RESTART_CHURN
             )
             self.assertFalse(run_suite.supports_multi_dir(single))
             self.assertTrue(run_suite.supports_multi_dir(multi))
             self.assertFalse(run_suite.supports_churn_flag(legacy_restart))
+            self.assertFalse(run_suite.supports_churn_flag(churn_blocks_only))
             self.assertTrue(run_suite.supports_churn_flag(churn_restart))
 
     def test_cmd_run_nvme_single_dir_binary_skips_striped_and_churn_cleanly(self) -> None:

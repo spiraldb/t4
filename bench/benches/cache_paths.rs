@@ -292,16 +292,26 @@ impl PinsExhaustedFixture {
                 .unwrap(),
         ];
 
-        // Confirm the first 3 chunks are zero-copy pinned and the 4th falls back to copying.
-        let same_pin = hot.try_read_memory(0..64).unwrap();
-        assert_eq!(same_pin.as_ptr(), pins[0].as_ptr());
+        // Confirm all 3 held chunks remain zero-copy pinned and the 4th falls back to copying
+        // on both `try_read_memory` and `FileHandle::read`.
+        for (block_idx, held) in pins.iter().enumerate() {
+            let start = block_idx as u64 * BLOCK_BYTES;
+            let same_pin = hot.try_read_memory(start..start + 64).unwrap();
+            assert_eq!(same_pin.as_ptr(), held.as_ptr());
+        }
         let probe_range = Self::UNPINNED_BLOCK_START..Self::UNPINNED_BLOCK_START + 64;
         let copy_a = hot.try_read_memory(probe_range.clone()).unwrap();
-        let copy_b = hot.try_read_memory(probe_range).unwrap();
+        let copy_b = block_on(hot.read(probe_range.clone(), None)).unwrap();
+        let copy_c = block_on(hot.read(probe_range, None)).unwrap();
         assert_ne!(
             copy_a.as_ptr(),
             copy_b.as_ptr(),
             "4th chunk must take the ReadOutput copy fallback when CallerPins is exhausted"
+        );
+        assert_ne!(
+            copy_b.as_ptr(),
+            copy_c.as_ptr(),
+            "async FileHandle::read on 4th chunk must allocate fresh ReadOutput copies"
         );
 
         Self {

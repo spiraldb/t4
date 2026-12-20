@@ -45,18 +45,21 @@ jobs:
           done
 
           runs_json="$(gh api "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&per_page=50")"
-          main_runs_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and .conclusion != "cancelled" and .conclusion != "skipped")'
+          attempted_runs_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and .conclusion != "cancelled" and .conclusion != "skipped")'
+          succeeded_runs_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and .conclusion == "success")'
 
           already_ran="$(jq -r --arg sha "${head_sha}" \
-            "[${main_runs_filter} | select(.head_sha == \$sha)] | any" \
+            "[${attempted_runs_filter} | select(.head_sha == \$sha)] | any" \
             <<< "${runs_json}")"
           if [[ "${already_ran}" == "true" ]]; then
             echo "main HEAD ${head_sha} already has a Benchmarks run; skipping."
             exit 0
           fi
 
+          # Anchor both path-change detection and paired compare_base strictly to the last
+          # successful run so a failed build or regression gate never becomes the baseline.
           last_sha="$(jq -r \
-            "[${main_runs_filter}] | .[0].head_sha // \"\"" \
+            "[${succeeded_runs_filter}] | .[0].head_sha // \"\"" \
             <<< "${runs_json}")"
           if [[ -n "${last_sha}" ]]; then
             if compare_json="$(gh api "repos/${GH_REPO}/compare/${last_sha}...${head_sha}" 2>/dev/null)"; then
