@@ -5,8 +5,7 @@ use crate::io::error::{Error, Result};
 use crate::io::sync::mpsc;
 
 use super::io_task::{
-    FilePosition, PageWrite, PendingReadCompletion, PendingWriteCompletion, WorkerReceiver,
-    WorkerRequest,
+    FilePosition, PageWrite, PendingReadCompletion, PendingWriteCompletion, WorkerRequest,
 };
 
 fn worker_failed_error(message: impl Into<String>) -> Error {
@@ -152,7 +151,7 @@ pub(crate) trait IoDriver {
 }
 
 pub(crate) struct BackendLoop<D: IoDriver> {
-    receiver: WorkerReceiver,
+    receiver: mpsc::Receiver<WorkerRequest>,
     driver: D,
     queue_depth: usize,
     pending_request: Option<WorkerRequest>,
@@ -161,7 +160,7 @@ pub(crate) struct BackendLoop<D: IoDriver> {
 }
 
 impl<D: IoDriver> BackendLoop<D> {
-    pub(crate) fn new(queue_depth: usize, rx: WorkerReceiver, driver: D) -> Self {
+    pub(crate) fn new(queue_depth: usize, rx: mpsc::Receiver<WorkerRequest>, driver: D) -> Self {
         Self {
             receiver: rx,
             driver,
@@ -409,7 +408,8 @@ impl<D: IoDriver> BackendLoop<D> {
         for (_, request) in self.inflight_requests.drain() {
             request.complete_with_error(worker_failed_error(msg.clone()));
         }
-        while let Ok(request) = self.receiver.try_recv() {
+        let queued: Vec<_> = std::iter::from_fn(|| self.receiver.try_recv().ok()).collect();
+        for request in queued {
             complete_request_with_error(request, worker_failed_error(msg.clone()));
         }
     }
@@ -491,9 +491,14 @@ impl<D: IoDriver> BackendLoop<D> {
 impl<D: IoDriver> Drop for BackendLoop<D> {
     fn drop(&mut self) {
         // Drain kernel-taken DMA operations first; remaining `pending_request`, unsubmitted
-        // `inflight_requests`, and any concurrently enqueued `receiver` items then drop their
-        // `PendingCompletion` guards and report disconnection automatically.
+        // `inflight_requests`, and any queued `receiver` items then drop their `PendingCompletion`
+        // guards and report disconnection automatically.
         self.drain_submitted();
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        {
+            let queued: Vec<_> = std::iter::from_fn(|| self.receiver.try_recv().ok()).collect();
+            drop(queued);
+        }
     }
 }
 
@@ -596,7 +601,7 @@ mod drop_and_waker_tests {
     #[test]
     fn panicking_waker_does_not_kill_worker_or_drop_other_inflight_requests() {
         crate::io::test_schedule::TestSchedule::once(|| {
-            let (tx, rx) = crate::io::io_task::worker_channel();
+            let (tx, rx) = mpsc::channel();
             let first_dropped = StdArc::new(AtomicBool::new(false));
             let second_dropped = StdArc::new(AtomicBool::new(false));
 
@@ -733,7 +738,7 @@ mod drop_and_waker_tests {
     #[test]
     fn drop_drains_kernel_taken_operations_before_dropping_buffers() {
         crate::io::test_schedule::TestSchedule::once(|| {
-            let (tx, rx) = crate::io::io_task::worker_channel();
+            let (tx, rx) = mpsc::channel();
             let taken_dropped = StdArc::new(AtomicBool::new(false));
             let untaken_dropped = StdArc::new(AtomicBool::new(false));
             let pending_dropped = StdArc::new(AtomicBool::new(false));
@@ -829,7 +834,7 @@ mod drop_and_waker_tests {
             queued: Vec<(u64, u32)>,
             taken: Vec<(u64, u32)>,
             completed: VecDeque<CompletionEvent>,
-            late_tx: Option<crate::io::io_task::WorkerSender>,
+            late_tx: Option<mpsc::Sender<WorkerRequest>>,
             late_task: StdArc<std::sync::Mutex<Option<FileReadTask>>>,
             submits: usize,
         }
@@ -887,7 +892,7 @@ mod drop_and_waker_tests {
         }
 
         crate::io::test_schedule::TestSchedule::once(|| {
-            let (tx, rx) = crate::io::io_task::worker_channel();
+            let (tx, rx) = mpsc::channel();
             let mut first = FileReadTask::new(
                 tx.clone(),
                 AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
@@ -1042,7 +1047,7 @@ mod tests {
     fn a_failed_submit_waits_for_what_the_kernel_took() {
         crate::io::test_schedule::TestSchedule::check(|| {
             let script = Script::default();
-            let (tx, rx) = crate::io::io_task::worker_channel();
+            let (tx, rx) = mpsc::channel();
             let driver = ScriptedDriver(script.clone());
             let backend =
                 crate::io::sync::thread::spawn(move || BackendLoop::new(8, rx, driver).run());
