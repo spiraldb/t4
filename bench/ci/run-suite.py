@@ -747,6 +747,22 @@ MIN_KEEP_TEMP_FREE_GIB = 100
 # Paired runs retain both base and head cache files (~35 GiB each, ~70 GiB with competitors)
 # on top of the per-run safety floor before enabling --keep-temp-dirs for both runs.
 MIN_PAIRED_KEEP_TEMP_FREE_GIB = 250
+# Drain dirty buffers and let AWS Nitro NVMe write-burst credits settle symmetrically before
+# tier_workload starts (especially after Base's ~43 GiB of writes before Head begins).
+NVME_WORKLOAD_SETTLE_SECONDS = 20
+
+
+def settle_nvme_before_workloads(nvme_backed: bool, smoke: bool) -> None:
+    """Flush dirty buffers and wait briefly so NVMe queues settle before tier_workload."""
+    if not nvme_backed or smoke:
+        return
+    print(
+        f"Syncing filesystems and waiting {NVME_WORKLOAD_SETTLE_SECONDS}s for NVMe settle "
+        "before tier_workload...",
+        flush=True,
+    )
+    os.sync()
+    time.sleep(NVME_WORKLOAD_SETTLE_SECONDS)
 
 
 def has_enough_free_space(dirs: list[Path], min_free_gib: int = MIN_KEEP_TEMP_FREE_GIB) -> bool:
@@ -932,6 +948,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 wl_json = out_dir / "tier_workload.json"
                 wl_csv = out_dir / "tier_workload.csv"
                 with phase_temp_dirs(nvme_dirs, "t4-bench-workload-") as wl_dirs:
+                    settle_nvme_before_workloads(nvme_backed=args.nvme_backed, smoke=args.smoke)
                     cmd = [str(exe)]
                     for d in wl_dirs:
                         cmd += ["--dir", str(d)]

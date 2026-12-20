@@ -43,6 +43,10 @@ sysctl -w kernel.numa_balancing=0 >/dev/null || true
 sysctl -w kernel.randomize_va_space=0 >/dev/null || true
 sysctl -w kernel.sched_autogroup_enabled=0 >/dev/null || true
 sysctl -w kernel.timer_migration=0 >/dev/null || true
+# Disable Transparent Huge Pages so 1-2 MiB allocations cannot flip bimodally between 4 KiB and 2 MiB pages.
+sysfs_write /sys/kernel/mm/transparent_hugepage/enabled never
+sysfs_write /sys/kernel/mm/transparent_hugepage/defrag never
+sysfs_write /sys/kernel/mm/transparent_hugepage/khugepaged/defrag 0
 dmesg -n 1 || true
 
 # Stop noisy background services.

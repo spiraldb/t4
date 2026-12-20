@@ -1450,5 +1450,88 @@ Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8"
             self.assertEqual(run_suite.cmd_compare(cmp_args), 0)
 
 
+class TestNvmeWorkloadSettle(unittest.TestCase):
+    def test_settle_nvme_before_workloads_only_runs_for_full_nvme_runs(self) -> None:
+        events: list[tuple[str, Any]] = []
+        with (
+            mock.patch.object(
+                run_suite.os, "sync", side_effect=lambda: events.append(("sync", None))
+            ),
+            mock.patch.object(
+                run_suite.time, "sleep", side_effect=lambda secs: events.append(("sleep", secs))
+            ),
+        ):
+            run_suite.settle_nvme_before_workloads(nvme_backed=True, smoke=False)
+            self.assertEqual(
+                events,
+                [("sync", None), ("sleep", run_suite.NVME_WORKLOAD_SETTLE_SECONDS)],
+            )
+
+            events.clear()
+            run_suite.settle_nvme_before_workloads(nvme_backed=True, smoke=True)
+            run_suite.settle_nvme_before_workloads(nvme_backed=False, smoke=False)
+            run_suite.settle_nvme_before_workloads(nvme_backed=False, smoke=True)
+            self.assertEqual(events, [])
+
+    def test_cmd_run_settles_immediately_before_full_nvme_tier_workload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins = tmp_path / "bins"
+            nvme0 = tmp_path / "nvme0"
+            bins.mkdir()
+            nvme0.mkdir()
+            write_executable(bins / "tier_workload", TestKeepTempDirs.FAKE_TIER_WORKLOAD_KEEP)
+
+            events: list[str] = []
+            real_run_cmd = run_suite.run_cmd
+
+            def spy_run_cmd(cmd: list[str], **kw: Any) -> Any:
+                events.append(f"run:{Path(cmd[0]).name}")
+                return real_run_cmd(cmd, **kw)
+
+            for label, extra_args, expected in [
+                (
+                    "full_nvme",
+                    ["--nvme-backed"],
+                    [
+                        "sync",
+                        f"sleep:{run_suite.NVME_WORKLOAD_SETTLE_SECONDS}",
+                        "run:tier_workload",
+                    ],
+                ),
+                ("smoke_nvme", ["--nvme-backed", "--smoke"], ["run:tier_workload"]),
+                ("full_non_nvme", [], ["run:tier_workload"]),
+            ]:
+                events.clear()
+                out_dir = tmp_path / f"out-{label}"
+                args = run_suite.build_parser().parse_args(
+                    [
+                        "run",
+                        "--target-dir",
+                        str(bins),
+                        "--nvme-dirs",
+                        str(nvme0),
+                        "--out-dir",
+                        str(out_dir),
+                        "--suite",
+                        "workloads",
+                        *extra_args,
+                    ]
+                )
+                with (
+                    mock.patch.object(
+                        run_suite.os, "sync", side_effect=lambda: events.append("sync")
+                    ),
+                    mock.patch.object(
+                        run_suite.time,
+                        "sleep",
+                        side_effect=lambda secs: events.append(f"sleep:{secs}"),
+                    ),
+                    mock.patch.object(run_suite, "run_cmd", side_effect=spy_run_cmd),
+                ):
+                    self.assertEqual(run_suite.cmd_run(args), 0, msg=label)
+                self.assertEqual(events, expected, msg=label)
+
+
 if __name__ == "__main__":
     unittest.main()

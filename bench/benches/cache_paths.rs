@@ -41,6 +41,7 @@ const TRY_READ_SIZES: [u64; 4] = [64, 4 << 10, 1 << 20, 2 << 20];
 const COLD_POINT_SIZES: [u64; 2] = [4 << 10, 64 << 10];
 const REMOTE_TRY_READ_SIZES: [u64; 3] = [64, 4 << 10, 1 << 20];
 const SINGLE_BLOCK_READ_SIZES: [u64; 2] = [4 << 10, 1 << 20];
+const PINS_EXHAUSTED_SAMPLE_SIZE: u32 = 64;
 const CONTENDED_FIXTURES: usize = 5;
 const CONTENDED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
 const CONTENDED_MAX_THREADS: usize = 16;
@@ -331,12 +332,15 @@ impl PinsExhaustedFixture {
             "async FileHandle::read on 4th chunk must allocate fresh ReadOutput copies"
         );
 
-        Self {
+        let fixture = Self {
             _pins: pins,
             hot,
             _cache: cache,
             _dir: dir,
-        }
+        };
+        // Warm the 1 MiB page-aligned ReadOutput allocation class in mimalloc before timing.
+        fixture.read_unpinned_block(BLOCK_BYTES);
+        fixture
     }
 
     fn read_unpinned_block(&self, len: u64) {
@@ -462,7 +466,9 @@ fn object_store_get_range_warm(bencher: Bencher, len: u64) {
         .bench_local(|| fixture.get_range_hot(len));
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+// Divan's auto-tuner stops at sample_size=1 once an iteration exceeds ~3 µs (100× timer precision),
+// isolating 1 MiB ReadOutput allocations across timing intervals; CLI `--sample-size` still overrides.
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = PINS_EXHAUSTED_SAMPLE_SIZE)]
 fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
     let fixture = PinsExhaustedFixture::new();
     bencher
