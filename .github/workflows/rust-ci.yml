@@ -94,7 +94,7 @@ jobs:
       - name: Run tests (no default features)
         run: cargo test --locked -p t4 --no-default-features
       - name: Run Simulation unit tests
-        run: "cargo test --locked -p t4 --features simulation --lib sim::"
+        run: cargo test --locked -p t4 --features simulation --lib
       - name: Run Simulation DST tests
         run: cargo test --locked -p t4 --features simulation --test simulation_dst
       - name: Run Shuttle tests
@@ -127,10 +127,26 @@ jobs:
         uses: ./.github/actions/nix
       - name: Run Miri
         timeout-minutes: 15
-        run: >-
-          nix develop .#miri -c cargo miri nextest run
-          --locked --package t4 --no-default-features --lib
-          --config-file .github/miri-nextest.toml
+        run: |
+          set -euo pipefail
+          listed="$(nix develop .#miri -c cargo miri nextest list --color never --locked --package t4 --no-default-features --lib --config-file .github/miri-nextest.toml)"
+          echo "$listed"
+          clauses=0
+          while IFS= read -r pattern; do
+            clauses=$((clauses + 1))
+            if ! printf '%s\n' "$listed" | grep -Eq "(^|[[:space:]])${pattern#^}"; then
+              echo "::error::.github/miri-nextest.toml clause 'test(/$pattern/)' matched zero tests"
+              exit 1
+            fi
+          done < <(grep -oE 'test\(/[^/]+/\)' .github/miri-nextest.toml | sed -E 's|^test\(/(.+)/\)$|\1|')
+          if [ "$clauses" -eq 0 ]; then
+            echo "::error::.github/miri-nextest.toml defines no test() filter clauses"
+            exit 1
+          fi
+          nix develop .#miri -c cargo miri nextest run \
+            --locked --package t4 --no-default-features --lib \
+            --config-file .github/miri-nextest.toml \
+            --no-tests=fail
 
   # The only job that compiles bench and fuzz. A new lockfile makes it build DataFusion and
   # Vortex, so it checks only when the PR changes a manifest, the lockfile, a crate's source,
@@ -151,7 +167,7 @@ jobs:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
-          paths=(Cargo.lock '*Cargo.toml' src models bench fuzz 'flake.*' .github)
+          paths=(Cargo.lock '*Cargo.toml' src models bench fuzz tests/support 'flake.*' .github)
           # A push to main always checks.
           if [ "${GITHUB_EVENT_NAME:-}" = push ]; then
             echo changed=true >> "$GITHUB_OUTPUT"

@@ -36,6 +36,26 @@ fn spans_overlap_where_they_share_a_byte() {
 }
 
 #[test]
+fn copy_staged_volatile_handles_unaligned_spans() {
+    let mut backing: Vec<u8> = (0..128u8)
+        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    let base = NonNull::new(backing.as_mut_ptr()).expect("non-empty heap vec");
+
+    for offset in 0..16usize {
+        for len in [0, 1, 2, 5, 7, 8, 9, 15, 16, 24, 29, 31, 32, 57] {
+            // SAFETY: `offset + len <= 128 == backing.len()`.
+            let copied = unsafe { OwnerRegion::copy_volatile(base.add(offset), len) };
+            assert_eq!(
+                &copied[..],
+                &backing[offset..offset + len],
+                "offset={offset}, len={len}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_span_its_client_writes_is_read_by_its_owner() {
     let region = ClientRegion::make().unwrap();
     let pages = region.free_pages();

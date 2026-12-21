@@ -1,6 +1,6 @@
 use super::*;
 use crate::cache::storage::disk::CacheFileOwner;
-use crate::cache::storage::persistence::PersistenceLog;
+use crate::cache::storage::persistence::{CommittedLogPrefixes, PersistenceLog};
 use crate::io::file_system::FileSystem;
 
 struct LogFixture {
@@ -302,8 +302,7 @@ fn paths_can_arrive_out_of_id_order_but_ids_never_repeat() {
 
 struct GeneratedLog {
     bytes: Vec<u8>,
-    base_end: usize,
-    prefixes: Vec<(usize, LogBase)>,
+    prefixes: CommittedLogPrefixes,
 }
 
 impl GeneratedLog {
@@ -314,8 +313,7 @@ impl GeneratedLog {
         u: &mut arbtest::arbitrary::Unstructured<'_>,
     ) -> arbtest::arbitrary::Result<Self> {
         let mut bytes = fixture.base();
-        let base_end = bytes.len();
-        let mut prefixes = vec![(base_end, LogFixture::sample_base())];
+        let mut prefixes = CommittedLogPrefixes::new(bytes.len(), Some(LogFixture::sample_base()));
         let mut next_id = 3u64;
         let mut versions: Vec<(u64, u32)> = vec![(1, 2)];
         let mut chunks: [Option<(u64, u32)>; Self::CHUNKS] = [Some((1, 0)), None, None, None];
@@ -396,82 +394,21 @@ impl GeneratedLog {
             let state = fixture
                 .replay(&bytes)
                 .expect("generated valid multi-record log must replay");
-            prefixes.push((bytes.len(), state));
+            prefixes.push_valid(bytes.len(), state);
         }
 
-        Ok(Self {
-            bytes,
-            base_end,
-            prefixes,
-        })
-    }
-
-    fn expected_at(&self, len: usize) -> Option<&LogBase> {
-        if len < self.base_end {
-            return None;
-        }
-        self.prefixes
-            .iter()
-            .rev()
-            .find(|(end, _)| *end <= len)
-            .map(|(_, state)| state)
+        Ok(Self { bytes, prefixes })
     }
 
     fn verify_replay(&self, mutated: &[u8], single_bit_flip: bool, replayed: Option<&LogBase>) {
-        let common_prefix = self
-            .bytes
-            .iter()
-            .zip(mutated)
-            .take_while(|(orig, cur)| orig == cur)
-            .count();
-
-        if mutated.len() == common_prefix {
-            assert_eq!(
-                replayed,
-                self.expected_at(mutated.len()),
-                "prefix {} of {} replayed unexpected state",
-                mutated.len(),
-                self.bytes.len()
-            );
-            return;
-        }
-        if single_bit_flip && mutated.len() == self.bytes.len() {
-            assert_eq!(
-                replayed, None,
-                "single bit flip at byte {common_prefix} must start cold"
-            );
-            return;
-        }
         if let Some(state) = replayed {
             assert!(
-                self.prefixes.iter().any(|(_, expected)| expected == state),
+                self.prefixes.contains_state(state),
                 "mutated log replayed a state that was never a committed prefix"
             );
         }
-        if let Some(&(prefix_end, ref expected)) = self
-            .prefixes
-            .iter()
-            .rev()
-            .find(|(end, _)| *end <= common_prefix)
-        {
-            let short_tail_header = mutated.len() - prefix_end < DiskLog::RECORD_HEADER_LEN;
-            let torn_body_after_intact_header = self
-                .prefixes
-                .iter()
-                .map(|(end, _)| *end)
-                .find(|&end| end > prefix_end)
-                .is_some_and(|next_end| {
-                    common_prefix >= prefix_end + DiskLog::RECORD_HEADER_LEN
-                        && mutated.len() < next_end
-                });
-            if short_tail_header || torn_body_after_intact_header {
-                assert_eq!(
-                    replayed,
-                    Some(expected),
-                    "torn tail after committed prefix {prefix_end} must replay that prefix"
-                );
-            }
-        }
+        self.prefixes
+            .verify_replay(&self.bytes, mutated, single_bit_flip, replayed);
     }
 }
 

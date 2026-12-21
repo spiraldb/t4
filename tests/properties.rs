@@ -27,6 +27,10 @@ use t4_models::{
     PAGE_SIZE, ReadPlanOracle,
 };
 
+#[cfg(feature = "object-store")]
+#[path = "support/equivalence.rs"]
+mod equivalence;
+
 struct AlignmentCheck;
 
 impl AlignmentCheck {
@@ -1417,464 +1421,49 @@ mod remote_cache_properties {
 }
 
 /// Property 1: `T4Caching` (disk-backed AND memory-only) matches `t4_models::ReferenceStore`
-/// across `put`, `delete`, external writes, `get`, `get_range`, `open_listed`, `FileHandle::read`,
-/// `FileHandle::try_read_memory`, and 4 KiB page-offset pointer alignment.
+/// across `put`, `put_multipart`, `delete`, external writes, `get`, `get_range`, `get_opts`,
+/// `open`, `open_listed`, `FileHandle::read`, `FileHandle::try_read_memory`, `Restart`, `Kill`
+/// (with `abandon_persistence`, `check_at_rest`, and `check_what_a_kill_keeps` under `__fuzz`),
+/// online log compaction, bounded tracked paths, write-through, and 4 KiB pointer alignment.
 #[cfg(feature = "object-store")]
 mod t4_caching_properties {
+    use super::equivalence::{self, EquivalenceHarness, EquivalenceOptions, IoUringFallback};
     use super::*;
 
-    use futures_util::stream::TryStreamExt;
-    use object_store::memory::InMemory;
-    use object_store::path::Path;
-    use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload};
-    use t4::{FileHandle, T4Caching, T4CachingBuilder};
-    use t4_models::{
-        FileName, Op, PolicyChoice, ReadOutcome, ReadRequest, ReadsChoice, ReferenceStore,
-        Scenario, TierConfig,
-    };
+    use t4_models::{Op, Scenario};
 
-    struct StoreAdapter;
+    #[cfg(feature = "__fuzz")]
+    struct ActiveInspector;
 
-    impl StoreAdapter {
-        fn path(file: FileName) -> Path {
-            Path::from(file.path_str())
+    #[cfg(feature = "__fuzz")]
+    impl equivalence::CacheInspector for ActiveInspector {
+        fn abandon_persistence(cache: &t4::T4Caching) {
+            cache.abandon_persistence();
         }
 
-        fn payload(content: ObjectContent) -> PutPayload {
-            PutPayload::from(Bytes::from(content.whole_bytes()))
+        fn check_at_rest(cache: &t4::T4Caching) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
+            Some(cache.check_at_rest())
         }
 
-        fn get_range(range: &ByteRange) -> Option<GetRange> {
-            match range {
-                ByteRange::Full => None,
-                ByteRange::Bounded(bounds) => Some(GetRange::Bounded(bounds.clone())),
-                ByteRange::Offset(offset) => Some(GetRange::Offset(*offset)),
-                ByteRange::Suffix(suffix) => Some(GetRange::Suffix(*suffix)),
-            }
-        }
-
-        /// Executes `request` through `get`, `get_range`, or `get_opts`, retaining zero-copy
-        /// `Bytes` directly inside [`ReadOutcome`] so caller pins stay live across verification.
-        async fn read(request: &ReadRequest, store: &T4Caching) -> ReadOutcome<Bytes> {
-            let path = Self::path(request.file());
-            match request.range() {
-                ByteRange::Full => {
-                    let Ok(got) = store.get(&path).await else {
-                        return ReadOutcome::Failed;
-                    };
-                    let range = got.range.clone();
-                    match got.bytes().await {
-                        Ok(bytes) => ReadOutcome::Bytes { range, bytes },
-                        Err(_) => ReadOutcome::Failed,
-                    }
-                }
-                ByteRange::Bounded(bounds) => match store.get_range(&path, bounds.clone()).await {
-                    Ok(bytes) => {
-                        let resolved = bounds.start..bounds.start + bytes.len() as u64;
-                        ReadOutcome::Bytes {
-                            range: resolved,
-                            bytes,
-                        }
-                    }
-                    Err(_) => ReadOutcome::Failed,
-                },
-                other => {
-                    let options = GetOptions {
-                        range: Self::get_range(other),
-                        ..GetOptions::default()
-                    };
-                    let Ok(got) = store.get_opts(&path, options).await else {
-                        return ReadOutcome::Failed;
-                    };
-                    let range = got.range.clone();
-                    match got.bytes().await {
-                        Ok(bytes) => ReadOutcome::Bytes { range, bytes },
-                        Err(_) => ReadOutcome::Failed,
-                    }
-                }
-            }
+        async fn check_what_a_kill_keeps(
+            cache: &t4::T4Caching,
+            expected: &equivalence::ExpectedVersionBytes<'_>,
+        ) -> Result<(), String> {
+            cache.check_what_a_kill_keeps(expected).await
         }
     }
 
-    struct ScriptedReads {
-        script: ByteScript,
-    }
+    #[cfg(not(feature = "__fuzz"))]
+    type ActiveInspector = equivalence::NoopCacheInspector;
 
-    impl ReadPolicy for ScriptedReads {
-        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
-            let blocks = read.blocks();
-            let starts = blocks.len() as u32 + 2;
-            let gets = (0..self.script.next_byte() % 4)
-                .map(|_| {
-                    let start = blocks.start.saturating_sub(1)
-                        + u32::from(self.script.next_byte()) % starts;
-                    let end = start + u32::from(self.script.next_byte()) % 4;
-                    let race = NonZeroU8::new(self.script.next_byte() % 3 + 1).expect("1..=3");
-                    PlannedGet::new(start..end, race)
-                })
-                .collect();
-            ReadPlan::new(gets)
-        }
+    struct T4CachingRunner;
 
-        fn on_io(&self, _event: &IoEvent<'_>) {}
-    }
-
-    struct PinnedHandle {
-        file: FileName,
-        e_tag: String,
-        handle: FileHandle,
-    }
-
-    struct T4CachingHarness {
-        #[cfg(unix)]
-        dir: Option<tempfile::TempDir>,
-        config: TierConfig,
-        write_through_limit: u64,
-        store: Arc<InMemory>,
-        cache: Option<T4Caching>,
-        model: ReferenceStore,
-        pinned: Vec<PinnedHandle>,
-    }
-
-    impl T4CachingHarness {
-        fn arbitrary_write_through_limit(u: &mut Unstructured<'_>) -> arbitrary::Result<u64> {
-            match u.int_in_range(0u8..=3)? {
-                0 => Ok(0),
-                1 => Ok(PAGE_SIZE),
-                2 => Ok(BLOCK_SIZE),
-                _ => Ok(T4CachingBuilder::DEFAULT_WRITE_THROUGH_LIMIT),
-            }
-        }
-
-        fn new(scenario: &Scenario, write_through_limit: u64) -> Self {
-            let mut harness = Self {
-                #[cfg(unix)]
-                dir: (!scenario.config().is_memory_only())
-                    .then(|| tempfile::tempdir().expect("tempdir")),
-                config: scenario.config().clone(),
-                write_through_limit,
-                store: Arc::new(InMemory::new()),
-                cache: None,
-                model: ReferenceStore::new(),
-                pinned: Vec::new(),
-            };
-            match harness.build() {
-                Ok(()) => harness,
-                #[cfg(unix)]
-                Err(error) if AlignmentCheck::is_io_uring_disallowed(&error) => {
-                    harness.dir = None;
-                    harness
-                        .build()
-                        .expect("memory-only T4Caching fallback must build");
-                    harness
-                }
-                Err(error) => panic!("building T4Caching failed: {error}"),
-            }
-        }
-
-        fn build(&mut self) -> t4::Result<()> {
-            let config = &self.config;
-            let mut builder = T4Caching::builder(Arc::clone(&self.store) as Arc<dyn ObjectStore>)
-                .with_memory_capacity(config.memory_blocks() * BLOCK_SIZE)
-                .with_queue_depth(config.queue_depth())
-                .with_direct_io(false);
-            if self.write_through_limit > 0 {
-                builder = builder.with_write_through_limit(self.write_through_limit);
-            }
-
-            #[cfg(unix)]
-            if let Some(dir) = &self.dir {
-                for &file in config.disk_files().indices() {
-                    let path = dir.path().join(format!("cache{file}"));
-                    builder =
-                        builder.with_disk_file(path, (config.disk_blocks() + file) * BLOCK_SIZE);
-                }
-                builder = builder.with_log_file(
-                    dir.path()
-                        .join(format!("cache{}.log", config.disk_files().primary())),
-                );
-            }
-
-            if let ReadsChoice::Scripted(script) = config.reads() {
-                builder = builder.with_read_policy(ScriptedReads {
-                    script: ByteScript::new(script.clone()),
-                });
-            }
-            if let PolicyChoice::Scripted(script) = config.policy() {
-                let script = script.clone();
-                builder = builder.with_placement_policy(move |sizes| {
-                    ScriptedPlacement::new(sizes, script, SpillMode::Scripted)
-                });
-            }
-            self.cache = Some(builder.build()?);
-            Ok(())
-        }
-
-        fn cache(&self) -> &T4Caching {
-            self.cache.as_ref().expect("cache is live outside restart")
-        }
-
-        async fn run(&mut self, operations: &[Op]) {
-            for (step, operation) in operations.iter().enumerate() {
-                self.apply(operation).await;
-                self.learn_versions().await;
-                self.exercise_pinned_handles(step, operation).await;
-            }
-        }
-
-        async fn learn_versions(&mut self) {
-            let current_files: Vec<FileName> = self
-                .model
-                .files()
-                .filter_map(|(file, state)| state.current().map(|_| file))
-                .collect();
-            for file in current_files {
-                let meta = self.store.head(&StoreAdapter::path(file)).await.unwrap();
-                let e_tag = meta.e_tag.expect("InMemory assigns ETags");
-                self.model.bind_current_etag(file, e_tag);
-            }
-        }
-
-        async fn apply(&mut self, operation: &Op) {
-            match *operation {
-                Op::Put { file, size } => {
-                    let content = self.model.next_content(size);
-                    self.cache()
-                        .put(&StoreAdapter::path(file), StoreAdapter::payload(content))
-                        .await
-                        .unwrap();
-                    self.model.write_through(file, Some(content));
-                }
-                Op::PutMultipart { file, size } => {
-                    let content = self.model.next_content(size);
-                    let bytes = Bytes::from(content.whole_bytes());
-                    let half = bytes.len() / 2;
-                    let mut upload = self
-                        .cache()
-                        .put_multipart(&StoreAdapter::path(file))
-                        .await
-                        .unwrap();
-                    upload.put_part(bytes.slice(..half).into()).await.unwrap();
-                    upload.put_part(bytes.slice(half..).into()).await.unwrap();
-                    upload.complete().await.unwrap();
-                    self.model.write_through(file, Some(content));
-                }
-                Op::PutBehind { file, size } => {
-                    let content = self.model.next_content(size);
-                    self.store
-                        .put(&StoreAdapter::path(file), StoreAdapter::payload(content))
-                        .await
-                        .unwrap();
-                    self.model.write_behind(file, Some(content));
-                }
-                Op::Delete { file } => {
-                    self.cache()
-                        .delete(&StoreAdapter::path(file))
-                        .await
-                        .unwrap();
-                    self.model.write_through(file, None);
-                }
-                Op::DeleteBehind { file } => {
-                    self.store.delete(&StoreAdapter::path(file)).await.unwrap();
-                    self.model.write_behind(file, None);
-                }
-                Op::Copy { from, to } => {
-                    let copied = self
-                        .cache()
-                        .copy(&StoreAdapter::path(from), &StoreAdapter::path(to))
-                        .await;
-                    assert!(
-                        self.model.apply_copy(from, to, copied.is_ok()),
-                        "{copied:?}"
-                    );
-                }
-                Op::Rename { from, to } => {
-                    let renamed = self
-                        .cache()
-                        .rename(&StoreAdapter::path(from), &StoreAdapter::path(to))
-                        .await;
-                    assert!(
-                        self.model.apply_rename(from, to, renamed.is_ok()),
-                        "{renamed:?}"
-                    );
-                }
-                Op::Head { file } => {
-                    let size = self
-                        .cache()
-                        .head(&StoreAdapter::path(file))
-                        .await
-                        .ok()
-                        .map(|meta| meta.size);
-                    assert!(
-                        self.model.allows_head_size(file, size),
-                        "{file:?}: head returned {size:?}, model {:?}",
-                        self.model.file(file)
-                    );
-                }
-                Op::Get(ref request) => {
-                    let outcome = StoreAdapter::read(request, self.cache()).await;
-                    self.check_path_read(request, &outcome);
-                }
-                Op::GetAtOnce(ref requests) => {
-                    let results =
-                        join_all(requests.iter().map(|r| StoreAdapter::read(r, self.cache())))
-                            .await;
-                    for (request, outcome) in requests.iter().zip(&results) {
-                        self.check_path_read(request, outcome);
-                    }
-                }
-                Op::GiveUp { ref read, polls } => {
-                    let mut fut = pin!(StoreAdapter::read(read, self.cache()));
-                    let mut cx = Context::from_waker(Waker::noop());
-                    for _ in 0..polls {
-                        if let Poll::Ready(outcome) = fut.as_mut().poll(&mut cx) {
-                            self.check_path_read(read, &outcome);
-                            break;
-                        }
-                    }
-                }
-                Op::Restart { ref on } | Op::Kill { ref on } => {
-                    // Drop handles before dropping the cache so disk file locks release cleanly.
-                    self.pinned.clear();
-                    self.cache = None;
-                    if let Some(on) = on {
-                        self.config.set_disk_files(on.clone());
-                    }
-                    self.build().unwrap();
-                    self.model.restart();
-                }
-            }
-        }
-
-        fn check_path_read(&self, request: &ReadRequest, outcome: &ReadOutcome<Bytes>) {
-            assert!(
-                self.model.allows_path_read(request, outcome),
-                "{request:?} answered {outcome:?}; model: {:?}",
-                self.model.file(request.file())
-            );
-            // When no external write left a stale ETag in KnownFiles, `T4Caching::get*` never
-            // falls back to `InMemory::get_opts`, so returned bytes must be 4 KiB offset-aligned.
-            if self.model.file(request.file()).stale().is_empty()
-                && let ReadOutcome::Bytes { range, bytes } = outcome
-            {
-                AlignmentCheck::assert_page_offset(bytes, range.start, "T4Caching path read");
-            }
-        }
-
-        /// Opens handles via `T4Caching::open` and `T4Caching::open_listed` and exercises
-        /// `FileHandle::read` and `FileHandle::try_read_memory` on both newly opened and
-        /// previously retained handles.
-        async fn exercise_pinned_handles(&mut self, step: usize, operation: &Op) {
-            // Periodically open files through `T4Caching::open` (consulting `KnownFiles`) and
-            // `open_listed` to exercise ETag tracking and pinned handles across writes/deletes.
-            if step.is_multiple_of(3) {
-                for index in 0..FileName::COUNT {
-                    let file = FileName::new(index);
-                    match self.cache().open(&StoreAdapter::path(file)).await {
-                        Ok(handle) => {
-                            let e_tag = handle.meta().e_tag.clone().expect("object has ETag");
-                            assert!(
-                                self.model.allows_opened_etag(file, &e_tag),
-                                "open returned disallowed ETag {e_tag} for {file:?}; model={:?}",
-                                self.model.file(file)
-                            );
-                        }
-                        Err(_) => {
-                            assert!(
-                                self.model.file(file).current().is_none(),
-                                "open failed for existing {file:?}; model={:?}",
-                                self.model.file(file)
-                            );
-                        }
-                    }
-                }
-
-                let listed: Vec<_> = self.store.list(None).try_collect().await.unwrap();
-                for meta in listed {
-                    if let Some(file) = Self::file_from_path(&meta.location) {
-                        let handle = self.cache().open_listed(meta);
-                        let e_tag = handle.meta().e_tag.clone().expect("listed object has ETag");
-                        assert!(
-                            self.model.allows_opened_etag(file, &e_tag),
-                            "open_listed returned unexpected ETag {e_tag} for {file:?}"
-                        );
-                        if self.pinned.len() >= 4 {
-                            self.pinned.remove(0);
-                        }
-                        self.pinned.push(PinnedHandle {
-                            file,
-                            e_tag,
-                            handle,
-                        });
-                    }
-                }
-            }
-
-            let probe_range = match operation {
-                Op::Get(req) => match req.range() {
-                    ByteRange::Bounded(r) => r.clone(),
-                    ByteRange::Offset(start) => *start..start.saturating_add(PAGE_SIZE + 17),
-                    ByteRange::Full | ByteRange::Suffix(_) => 13..(PAGE_SIZE + 513),
-                },
-                _ => ((step as u64 * 37) % PAGE_SIZE)..(((step as u64 * 37) % PAGE_SIZE) + 1024),
-            };
-
-            for pinned in &self.pinned {
-                let mem_hit = pinned.handle.try_read_memory(probe_range.clone());
-                assert!(
-                    self.model.allows_pinned_memory_hit(
-                        pinned.file,
-                        &pinned.e_tag,
-                        probe_range.clone(),
-                        mem_hit.as_deref(),
-                    ),
-                    "try_read_memory returned invalid bytes for pinned ({:?}, {})",
-                    pinned.file,
-                    pinned.e_tag
-                );
-                if let Some(ref bytes) = mem_hit {
-                    AlignmentCheck::assert_page_offset(
-                        bytes,
-                        probe_range.start,
-                        "FileHandle::try_read_memory",
-                    );
-                }
-
-                let outcome = match pinned.handle.read(probe_range.clone(), None).await {
-                    Ok(bytes) => {
-                        let resolved = probe_range.start..probe_range.start + bytes.len() as u64;
-                        ReadOutcome::Bytes {
-                            range: resolved,
-                            bytes,
-                        }
-                    }
-                    Err(_) => ReadOutcome::Failed,
-                };
-                assert!(
-                    self.model.allows_pinned_read(
-                        pinned.file,
-                        &pinned.e_tag,
-                        &ByteRange::Bounded(probe_range.clone()),
-                        &outcome,
-                    ),
-                    "FileHandle::read violated version pinning for ({:?}, {}) on {probe_range:?}: {outcome:?}",
-                    pinned.file,
-                    pinned.e_tag
-                );
-                if let ReadOutcome::Bytes { bytes, .. } = &outcome {
-                    AlignmentCheck::assert_page_offset(
-                        bytes,
-                        probe_range.start,
-                        "FileHandle::read",
-                    );
-                }
-            }
-        }
-
-        fn file_from_path(path: &Path) -> Option<FileName> {
-            let suffix = path.as_ref().strip_prefix("file-")?;
-            let index: usize = suffix.parse().ok()?;
-            (index < FileName::COUNT).then(|| FileName::new(index))
+    impl T4CachingRunner {
+        fn run(scenario: &Scenario) {
+            let options = EquivalenceOptions::new(IoUringFallback::MemoryOnly, true);
+            let mut harness = EquivalenceHarness::<ActiveInspector>::new(scenario, options)
+                .expect("MemoryOnly fallback always builds");
+            block_on(harness.run(scenario.operations()));
         }
     }
 
@@ -1882,10 +1471,8 @@ mod t4_caching_properties {
     fn t4_caching_matches_reference_model() {
         let mut completed = 0usize;
         arbtest(|u| {
-            let scenario = Scenario::arbitrary_bounded(u, 2, 12, true)?;
-            let write_through_limit = T4CachingHarness::arbitrary_write_through_limit(u)?;
-            let mut harness = T4CachingHarness::new(&scenario, write_through_limit);
-            block_on(harness.run(scenario.operations()));
+            let scenario = Scenario::arbitrary_bounded(u, 2, 16, true)?;
+            T4CachingRunner::run(&scenario);
             completed += 1;
             Ok(())
         })
@@ -1901,34 +1488,51 @@ mod t4_caching_properties {
         let mut completed = 0usize;
         let mut saw_memory_only = false;
         let mut saw_disk_requested = false;
-        for seed in [
-            // Low 32 bits of an arbtest seed encode the entropy buffer length (512 bytes).
-            0xCAFE_BAB1_0000_0200u64,
-            0xCAFE_BAB2_0000_0200u64,
-            0xCAFE_BAB3_0000_0200u64,
-            0xCAFE_BAB4_0000_0200u64,
-        ] {
-            for limit in [0, PAGE_SIZE, T4CachingBuilder::DEFAULT_WRITE_THROUGH_LIMIT] {
-                arbtest(|u| {
-                    let scenario = Scenario::arbitrary_bounded(u, 2, 12, true)?;
-                    if scenario.config().is_memory_only() {
-                        saw_memory_only = true;
-                    } else {
-                        saw_disk_requested = true;
-                    }
-                    let mut harness = T4CachingHarness::new(&scenario, limit);
-                    block_on(harness.run(scenario.operations()));
-                    completed += 1;
-                    Ok(())
-                })
-                .seed(seed)
-                .run();
-            }
+        let mut saw_small_log = false;
+        let mut saw_bounded_paths = false;
+        let mut saw_write_through = false;
+        let mut saw_no_write_through = false;
+        let mut saw_kill = false;
+
+        let seeds = (0u64..12)
+            .map(|idx| ((0xCAFE_BAB1u64 + idx) << 32) | 0x0000_0400)
+            // Seed verified to trigger online log compaction, bounded-path eviction, and disk kill.
+            .chain(std::iter::once(0xCAFE_BB0F_0000_0400));
+
+        for seed in seeds {
+            // Low 32 bits of an arbtest seed encode the entropy buffer length (1024 bytes).
+            arbtest(|u| {
+                let scenario = Scenario::arbitrary_bounded(u, 2, 24, true)?;
+                let config = scenario.config();
+                saw_memory_only |= config.is_memory_only();
+                saw_disk_requested |= !config.is_memory_only();
+                saw_small_log |= config.max_log_bytes().is_some();
+                saw_bounded_paths |= config.max_tracked_paths().is_some();
+                saw_write_through |= config.write_through_limit().is_some();
+                saw_no_write_through |= config.write_through_limit().is_none();
+                saw_kill |= scenario
+                    .operations()
+                    .iter()
+                    .any(|op| matches!(op, Op::Kill { .. }));
+                T4CachingRunner::run(&scenario);
+                completed += 1;
+                Ok(())
+            })
+            .seed(seed)
+            .run();
         }
-        assert_eq!(completed, 12);
+        assert_eq!(completed, 13);
         assert!(
             saw_memory_only && saw_disk_requested,
             "deterministic T4Caching seeds must include both memory-only and disk-backed scenarios"
+        );
+        assert!(
+            saw_small_log && saw_bounded_paths && saw_write_through && saw_no_write_through,
+            "deterministic T4Caching seeds must exercise small max_log_bytes, max_tracked_paths, and write-through on/off"
+        );
+        assert!(
+            saw_kill,
+            "deterministic T4Caching seeds must exercise Op::Kill"
         );
     }
 }

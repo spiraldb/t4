@@ -218,7 +218,10 @@
                 # bindgen's libclang and C headers, for bench's Vortex (vortex-io's custom-labels).
                 nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
                 doCheck = false;
-                buildPhaseCargoCommand = "cargoWithProfile check --locked --offline --workspace --all-targets --all-features";
+                buildPhaseCargoCommand = ''
+                  cargoWithProfile check --locked --offline --workspace --all-targets --all-features
+                  RUSTFLAGS="--cfg t4_simulated" cargoWithProfile check --locked --offline --package t4-fuzz --bins
+                '';
               };
               workspaceArtifacts = craneLib.buildDepsOnly workspaceArgs;
 
@@ -258,7 +261,8 @@
                   inherit cargoArtifacts;
                   postBuild = ''
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features
-                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --lib sim::
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features __fuzz --lib --test properties
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --lib
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --test simulation_dst
                     cargoWithProfile test --locked --offline --package t4-models
                   '';

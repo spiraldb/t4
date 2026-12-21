@@ -88,7 +88,8 @@ pub struct FileName {
 }
 
 impl FileName {
-    pub const COUNT: usize = 3;
+    pub const COUNT: usize = 8;
+    pub const DEFAULT_ACTIVE_COUNT: usize = 3;
 
     pub fn new(index: usize) -> Self {
         assert!(index < Self::COUNT, "file index {index} out of bounds");
@@ -102,13 +103,30 @@ impl FileName {
     pub fn path_str(self) -> String {
         format!("file-{}", self.index)
     }
+
+    pub fn from_path_str(path: &str) -> Option<Self> {
+        let index: usize = path.strip_prefix("file-")?.parse().ok()?;
+        (index < Self::COUNT).then_some(Self { index })
+    }
+
+    /// Generates a file name within `0..active_count`.
+    pub fn arbitrary_within(
+        u: &mut Unstructured<'_>,
+        active_count: usize,
+    ) -> arbitrary::Result<Self> {
+        assert!(
+            (1..=Self::COUNT).contains(&active_count),
+            "active file count {active_count} out of bounds"
+        );
+        Ok(Self {
+            index: u.choose_index(active_count)?,
+        })
+    }
 }
 
 impl<'a> Arbitrary<'a> for FileName {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(Self {
-            index: u.choose_index(Self::COUNT)?,
-        })
+        Self::arbitrary_within(u, Self::COUNT)
     }
 }
 
@@ -277,8 +295,16 @@ impl ReadRequest {
     }
 
     pub fn arbitrary_within(u: &mut Unstructured<'_>, max_block: u64) -> arbitrary::Result<Self> {
+        Self::arbitrary_within_files(u, max_block, FileName::DEFAULT_ACTIVE_COUNT)
+    }
+
+    pub fn arbitrary_within_files(
+        u: &mut Unstructured<'_>,
+        max_block: u64,
+        active_files: usize,
+    ) -> arbitrary::Result<Self> {
         Ok(Self {
-            file: u.arbitrary()?,
+            file: FileName::arbitrary_within(u, active_files)?,
             range: ByteRange::arbitrary_within(u, max_block)?,
         })
     }
@@ -286,10 +312,7 @@ impl ReadRequest {
 
 impl<'a> Arbitrary<'a> for ReadRequest {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(Self {
-            file: u.arbitrary()?,
-            range: u.arbitrary()?,
-        })
+        Self::arbitrary_within_files(u, 4, FileName::COUNT)
     }
 }
 
@@ -423,9 +446,23 @@ pub struct TierConfig {
     queue_depth: u32,
     policy: PolicyChoice,
     reads: ReadsChoice,
+    /// Optional small log byte cap triggering online log compaction during short scenarios.
+    max_log_bytes: Option<u64>,
+    /// Optional tracked-path cap triggering FIFO eviction in `PathTable` and `KnownFiles`.
+    max_tracked_paths: Option<usize>,
+    /// Number of distinct logical files generated for operations in this scenario.
+    active_files: usize,
+    /// Optional write-through staging limit in bytes (`None` disables write-through).
+    write_through_limit: Option<u64>,
 }
 
 impl TierConfig {
+    /// Default write-through staging budget matching `T4CachingBuilder::DEFAULT_WRITE_THROUGH_LIMIT`.
+    pub const DEFAULT_WRITE_THROUGH_LIMIT: u64 = 64 << 20;
+
+    /// Small log caps that trigger online compaction within short generated scenarios.
+    const SMALL_LOG_CAPS: [u64; 5] = [128, 256, 512, 1024, 2048];
+
     pub fn memory_blocks(&self) -> u64 {
         self.memory_blocks
     }
@@ -458,6 +495,22 @@ impl TierConfig {
         &self.reads
     }
 
+    pub fn max_log_bytes(&self) -> Option<u64> {
+        self.max_log_bytes
+    }
+
+    pub fn max_tracked_paths(&self) -> Option<usize> {
+        self.max_tracked_paths
+    }
+
+    pub fn active_file_count(&self) -> usize {
+        self.active_files
+    }
+
+    pub fn write_through_limit(&self) -> Option<u64> {
+        self.write_through_limit
+    }
+
     /// Generates a tier configuration, optionally allowing memory-only caches.
     pub fn arbitrary_with_mode(
         u: &mut Unstructured<'_>,
@@ -478,6 +531,25 @@ impl TierConfig {
         } else {
             ReadsChoice::Scripted(u.arbitrary()?)
         };
+        let max_log_bytes = if u.arbitrary()? {
+            Some(*u.choose(&Self::SMALL_LOG_CAPS)?)
+        } else {
+            None
+        };
+        let (max_tracked_paths, active_files) = if u.arbitrary()? {
+            (
+                Some(u.int_in_range(1..=4)?),
+                u.int_in_range(6..=FileName::COUNT)?,
+            )
+        } else {
+            (None, FileName::DEFAULT_ACTIVE_COUNT)
+        };
+        let write_through_limit = match u.int_in_range(0u8..=3)? {
+            0 => None,
+            1 => Some(PAGE_SIZE),
+            2 => Some(BLOCK_SIZE),
+            _ => Some(Self::DEFAULT_WRITE_THROUGH_LIMIT),
+        };
         Ok(Self {
             memory_blocks,
             disk_blocks,
@@ -486,6 +558,10 @@ impl TierConfig {
             queue_depth,
             policy,
             reads,
+            max_log_bytes,
+            max_tracked_paths,
+            active_files,
+            write_through_limit,
         })
     }
 }
@@ -527,42 +603,55 @@ impl Op {
 
     /// Generates an operation with file sizes and offsets bounded to `max_blocks` whole blocks.
     pub fn arbitrary_within(u: &mut Unstructured<'_>, max_blocks: u64) -> arbitrary::Result<Self> {
+        Self::arbitrary_within_files(u, max_blocks, FileName::DEFAULT_ACTIVE_COUNT)
+    }
+
+    /// Generates an operation over `0..active_files` with sizes and offsets bounded to `max_blocks`.
+    pub fn arbitrary_within_files(
+        u: &mut Unstructured<'_>,
+        max_blocks: u64,
+        active_files: usize,
+    ) -> arbitrary::Result<Self> {
         let offset_max = max_blocks + 1;
         Ok(match u.choose_index(19)? {
             0 | 1 => Self::Put {
-                file: u.arbitrary()?,
+                file: FileName::arbitrary_within(u, active_files)?,
                 size: FileSize::arbitrary_within(u, max_blocks)?,
             },
             2 => Self::PutMultipart {
-                file: u.arbitrary()?,
+                file: FileName::arbitrary_within(u, active_files)?,
                 size: FileSize::arbitrary_within(u, max_blocks)?,
             },
             3 | 4 => Self::PutBehind {
-                file: u.arbitrary()?,
+                file: FileName::arbitrary_within(u, active_files)?,
                 size: FileSize::arbitrary_within(u, max_blocks)?,
             },
             5 => Self::Delete {
-                file: u.arbitrary()?,
+                file: FileName::arbitrary_within(u, active_files)?,
             },
             6 => Self::DeleteBehind {
-                file: u.arbitrary()?,
+                file: FileName::arbitrary_within(u, active_files)?,
             },
             7 => Self::Copy {
-                from: u.arbitrary()?,
-                to: u.arbitrary()?,
+                from: FileName::arbitrary_within(u, active_files)?,
+                to: FileName::arbitrary_within(u, active_files)?,
             },
             8 => Self::Rename {
-                from: u.arbitrary()?,
-                to: u.arbitrary()?,
+                from: FileName::arbitrary_within(u, active_files)?,
+                to: FileName::arbitrary_within(u, active_files)?,
             },
             9 => Self::Head {
-                file: u.arbitrary()?,
+                file: FileName::arbitrary_within(u, active_files)?,
             },
-            10..=12 => Self::Get(ReadRequest::arbitrary_within(u, offset_max)?),
+            10..=12 => Self::Get(ReadRequest::arbitrary_within_files(
+                u,
+                offset_max,
+                active_files,
+            )?),
             13 | 14 => Self::GetAtOnce([
-                ReadRequest::arbitrary_within(u, offset_max)?,
-                ReadRequest::arbitrary_within(u, offset_max)?,
-                ReadRequest::arbitrary_within(u, offset_max)?,
+                ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
+                ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
+                ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
             ]),
             17 => Self::Restart {
                 on: Self::moved_to(u)?,
@@ -571,7 +660,7 @@ impl Op {
                 on: Self::moved_to(u)?,
             },
             _ => Self::GiveUp {
-                read: ReadRequest::arbitrary_within(u, offset_max)?,
+                read: ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
                 polls: u.int_in_range(1..=4)?,
             },
         })
@@ -611,9 +700,10 @@ impl Scenario {
         allow_memory_only: bool,
     ) -> arbitrary::Result<Self> {
         let config = TierConfig::arbitrary_with_mode(u, allow_memory_only)?;
+        let active_files = config.active_file_count();
         let mut operations = Vec::new();
         while !u.is_empty() && operations.len() < max_operations {
-            operations.push(Op::arbitrary_within(u, max_blocks)?);
+            operations.push(Op::arbitrary_within_files(u, max_blocks, active_files)?);
         }
         Ok(Self { config, operations })
     }
@@ -1520,5 +1610,55 @@ mod tests {
         assert_eq!(script.next_byte(), 13);
         assert_eq!(script.next_byte(), 29);
         assert_eq!(script.next_byte(), 7);
+    }
+
+    #[test]
+    fn tier_config_covers_compaction_bounded_paths_and_write_through() {
+        let mut saw_small_log = false;
+        let mut saw_default_log = false;
+        let mut saw_bounded_paths = false;
+        let mut saw_unbounded_paths = false;
+        let mut saw_write_through = false;
+        let mut saw_no_write_through = false;
+
+        for seed in 0u64..128 {
+            let mut entropy = Vec::with_capacity(64);
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+            for _ in 0..8 {
+                state = state
+                    .wrapping_mul(0xD1B5_4A32_D192_ED03)
+                    .wrapping_add(0x94D0_49BB_1331_11EB);
+                entropy.extend_from_slice(&state.to_le_bytes());
+            }
+            let mut u = Unstructured::new(&entropy);
+            let config = TierConfig::arbitrary_with_mode(&mut u, true).unwrap();
+            if let Some(cap) = config.max_log_bytes() {
+                assert!(cap > 0 && cap <= 2048);
+                saw_small_log = true;
+            } else {
+                saw_default_log = true;
+            }
+            if let Some(cap) = config.max_tracked_paths() {
+                assert!((1..=4).contains(&cap));
+                assert!((6..=FileName::COUNT).contains(&config.active_file_count()));
+                saw_bounded_paths = true;
+            } else {
+                assert_eq!(config.active_file_count(), FileName::DEFAULT_ACTIVE_COUNT);
+                saw_unbounded_paths = true;
+            }
+            if config.write_through_limit().is_some() {
+                saw_write_through = true;
+            } else {
+                saw_no_write_through = true;
+            }
+        }
+
+        assert!(saw_small_log && saw_default_log);
+        assert!(saw_bounded_paths && saw_unbounded_paths);
+        assert!(saw_write_through && saw_no_write_through);
+        assert_eq!(FileName::from_path_str("file-0"), Some(FileName::new(0)));
+        assert_eq!(FileName::from_path_str("file-7"), Some(FileName::new(7)));
+        assert_eq!(FileName::from_path_str("file-8"), None);
+        assert_eq!(FileName::from_path_str("other"), None);
     }
 }

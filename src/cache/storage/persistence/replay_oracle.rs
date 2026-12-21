@@ -1,6 +1,7 @@
 use super::LogBase;
 use super::log::DiskLog;
 
+#[cfg(feature = "__fuzz")]
 pub(in crate::cache::storage) enum LogMutation {
     BitFlip { offset: usize, bit: u8 },
     ZeroRun { offset: usize, len: usize },
@@ -8,6 +9,7 @@ pub(in crate::cache::storage) enum LogMutation {
     AppendRaw(Vec<u8>),
 }
 
+#[cfg(feature = "__fuzz")]
 impl LogMutation {
     pub(in crate::cache::storage) fn apply(&self, bytes: &mut Vec<u8>) {
         let len = bytes.len();
@@ -58,9 +60,15 @@ impl CommittedLogPrefixes {
         self.prefixes.push((record_end, state));
     }
 
+    #[cfg(feature = "__fuzz")]
     pub(in crate::cache::storage) fn push_invalid(&mut self, record_end: usize) {
         self.record_ends.push(record_end);
         self.first_invalid_end.get_or_insert(record_end);
+    }
+
+    #[cfg(all(test, not(feature = "shuttle")))]
+    pub(in crate::cache::storage) fn contains_state(&self, state: &LogBase) -> bool {
+        self.prefixes.iter().any(|(_, expected)| expected == state)
     }
 
     fn expected_at(&self, len: usize) -> Option<&LogBase> {
