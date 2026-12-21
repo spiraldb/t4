@@ -232,6 +232,10 @@ impl CacheStore for InProcessCacheStore {
         Box::pin(std::future::ready(self.cache.known_size(path)))
     }
 
+    fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.cache.shutdown())
+    }
+
     #[cfg(any(
         all(test, not(feature = "shuttle")),
         all(unix, test, feature = "object-store"),

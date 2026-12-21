@@ -403,6 +403,10 @@ impl<B> Cache<B> {
         }
     }
 
+    async fn shutdown(&self) -> crate::Result<()> {
+        self.cache_store.shutdown().await
+    }
+
     fn try_read_resident_block(
         &self,
         path: &[u8],

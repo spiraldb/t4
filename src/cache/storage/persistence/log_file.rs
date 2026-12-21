@@ -352,7 +352,7 @@ impl PersistenceLog {
     /// Appends what the last batch left pending, which a kill loses.
     pub(in crate::cache) fn finish(&self) -> io::Result<()> {
         match self.changes().append.as_mut() {
-            Some(append) if !append.abandoned && !append.failed => append.write_pending(),
+            Some(append) if !append.abandoned => append.write_pending(),
             _ => Ok(()),
         }
     }

@@ -4,9 +4,8 @@ use std::task::{Context, Poll, Waker};
 
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
-use crate::io::sync::cooperative_yield;
 use crate::io::sync::mpsc;
-use crate::io::sync::{Arc, Mutex};
+use crate::io::sync::{Arc, Mutex, catch_foreign_unwind, cooperative_yield};
 
 pub(crate) type ReadCompletion = Arc<TaskCompletion<(AlignedBuf, usize)>>;
 pub(crate) type WriteCompletion = Arc<TaskCompletion<()>>;
@@ -106,10 +105,7 @@ impl<T> TaskCompletion<T> {
         if let Some(waker) = waker {
             // A panicking foreign `Waker` (or panic-payload destructor) must not unwind the
             // dedicated I/O worker while other kernel operations are still in flight.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
-            }))
-            .map_err(std::mem::forget);
+            catch_foreign_unwind(|| waker.wake());
         }
     }
 

@@ -54,19 +54,35 @@ impl ObjectCache {
     pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
         self.tiers.paths.known_size(path)
     }
+
+    /// Cleanly drains pending disk writes, closes the disk tier for new writes, and flushes
+    /// remaining persistence log records. Idempotent with [`Drop`].
+    pub(in crate::cache) async fn shutdown(&self) -> crate::Result<()> {
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        let writer_res = writer.shutdown().await;
+        let files = &self.tiers.disk().files;
+        files.chunks().close();
+        writer_res?;
+        if let Some(log) = files.log() {
+            log.finish()?;
+        }
+        Ok(())
+    }
 }
 
-/// Joins the writer, once it has written what waits, before the tier, the log and the cache
-/// files' locks close, then appends its last adds.
+/// Waits until the writer finishes what waits and releases its `Arc<Tiers>`, before the tier,
+/// the log and the cache files' locks close, then appends its last adds.
 impl Drop for ObjectCache {
     fn drop(&mut self) {
         let Some(writer) = &self.writer else {
             return;
         };
-        writer.stop();
+        let flush_log = writer.stop();
         let files = &self.tiers.disk().files;
         files.chunks().close();
-        if let Some(log) = files.log() {
+        if flush_log && let Some(log) = files.log() {
             let _ = log.finish();
         }
     }
