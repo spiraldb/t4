@@ -1171,7 +1171,7 @@ mod tests {
                 let claim = in_flight.claim(key(1), Admit::Disk).unwrap();
                 let fetch = in_flight.get(key(1)).unwrap();
                 let (woken, sibling_waker) = FlagWaker::new();
-                let mut w1 = Box::pin(fetch.ended());
+                let mut w1 = std::pin::pin!(fetch.ended());
                 let mut w2 = Box::pin(fetch.ended());
                 assert!(
                     w1.as_mut()
@@ -1197,7 +1197,7 @@ mod tests {
                 let claim = in_flight.claim(key(2), Admit::Memory).unwrap();
                 let fetch = in_flight.get(key(2)).unwrap();
                 let (woken, sibling_waker) = FlagWaker::new();
-                let mut w1 = Box::pin(fetch.ended());
+                let mut w1 = std::pin::pin!(fetch.ended());
                 let mut w2 = Box::pin(fetch.ended());
                 assert!(
                     w1.as_mut()
@@ -1219,7 +1219,7 @@ mod tests {
                 let claim = in_flight.claim(key(3), Admit::Memory).unwrap();
                 let fetch = in_flight.get(key(3)).unwrap();
                 let (woken, sibling_waker) = FlagWaker::new();
-                let mut w1 = Box::pin(fetch.ended());
+                let mut w1 = std::pin::pin!(fetch.ended());
                 let mut w2 = Box::pin(fetch.ended());
                 assert!(
                     w1.as_mut()
