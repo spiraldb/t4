@@ -7,6 +7,8 @@ use super::Tiers;
 use crate::cache::policy::Tier;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::Result;
+#[cfg(all(test, any(unix, feature = "shuttle")))]
+use crate::io::sync::atomic::{AtomicBool, Ordering};
 use crate::io::sync::thread::{self, Thread, ThreadId};
 use crate::io::sync::{Arc, Condvar, Mutex, catch_foreign_unwind, mpsc};
 
@@ -19,7 +21,10 @@ pub(super) struct PendingDisk {
     batch_size: usize,
     queue: Mutex<DiskQueue>,
     changed: Condvar,
+    waker_spawn: Mutex<()>,
     waker_tx: OnceLock<mpsc::Sender<Vec<Waker>>>,
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    fail_waker_spawn: AtomicBool,
     #[cfg(feature = "simulation")]
     sim: Option<crate::sim::Simulation>,
 }
@@ -245,20 +250,66 @@ impl PendingDisk {
             batch_size,
             queue: Mutex::default(),
             changed: Condvar::new(),
+            waker_spawn: Mutex::new(()),
             waker_tx: OnceLock::new(),
+            #[cfg(all(test, any(unix, feature = "shuttle")))]
+            fail_waker_spawn: AtomicBool::new(false),
             #[cfg(feature = "simulation")]
             sim,
         }
     }
 
-    fn install_waker_tx(&self, tx: mpsc::Sender<Vec<Waker>>) {
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    fn set_fail_waker_spawn(&self, fail: bool) {
+        self.fail_waker_spawn.store(fail, Ordering::Release);
+    }
+
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    fn has_waker_thread(&self) -> bool {
+        self.waker_tx.get().is_some()
+    }
+
+    /// Lazily starts `t4-disk-waker` on the caller side before registering a landing waiter so
+    /// caches that never park in `waiting_landings` spawn zero extra threads and `t4-disk-writer`
+    /// never calls `Waker::wake()` inline. Returns `false` if OS thread creation fails (`EAGAIN`);
+    /// callers then decline to register a landing waiter rather than risking a writer deadlock.
+    fn ensure_waker(&self) -> bool {
+        #[cfg(feature = "simulation")]
+        if self.sim.is_some() {
+            return true;
+        }
+        if self.waker_tx.get().is_some() {
+            return true;
+        }
+        let _spawn_guard = self.waker_spawn.lock().unwrap();
+        if self.waker_tx.get().is_some() {
+            return true;
+        }
+        #[cfg(all(test, any(unix, feature = "shuttle")))]
+        if self.fail_waker_spawn.load(Ordering::Acquire) {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel::<Vec<Waker>>();
+        if thread::Builder::new()
+            .name("t4-disk-waker".into())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    Self::wake_batch(batch);
+                }
+            })
+            .is_err()
+        {
+            return false;
+        }
         let _ = self.waker_tx.set(tx);
+        true
     }
 
     /// Invokes every waker with individual panic isolation. In threaded OS mode, dispatches
-    /// non-empty batches on the dedicated `t4-disk-waker` helper started at cache open so an
-    /// external `Waker::wake()` blocked on an executor task mutex can never prevent
-    /// `t4-disk-writer` from reaching `writer_finished` during cancellation or final `Drop`.
+    /// non-empty batches on the lazily-spawned `t4-disk-waker` helper (started by
+    /// `enqueue_landed` before registering any landing waiter) so an external `Waker::wake()`
+    /// blocked on an executor task mutex can never prevent `t4-disk-writer` from reaching
+    /// `writer_finished` during cancellation or final `Drop`.
     fn wake_all(&self, wakers: Vec<Waker>) {
         if wakers.is_empty() {
             return;
@@ -268,11 +319,13 @@ impl PendingDisk {
             Self::wake_batch(wakers);
             return;
         }
-        let tx = self
-            .waker_tx
-            .get()
-            .expect("t4-disk-waker started before t4-disk-writer");
-        let _ = tx.send(wakers);
+        debug_assert!(
+            self.waker_tx.get().is_some(),
+            "landing wakers cannot exist before ensure_waker initializes waker_tx"
+        );
+        if let Some(tx) = self.waker_tx.get() {
+            let _ = tx.send(wakers);
+        }
     }
 
     fn wake_batch(wakers: Vec<Waker>) {
@@ -340,6 +393,10 @@ impl PendingDisk {
                 }
                 if self.auto_step_if_enabled() > 0 {
                     continue;
+                }
+                if !self.ensure_waker() {
+                    let block = landed.take().expect("polled until ready, once");
+                    return Poll::Ready(Err(block));
                 }
                 // Clone outside `self.queue` so custom `RawWaker` vtables cannot deadlock.
                 let waker = context.waker().clone();
@@ -535,15 +592,6 @@ enum DiskWriterMode {
 
 impl DiskWriter {
     pub(super) fn start(tiers: Arc<Tiers>) -> std::io::Result<Self> {
-        let (waker_tx, waker_rx) = mpsc::channel::<Vec<Waker>>();
-        thread::Builder::new()
-            .name("t4-disk-waker".into())
-            .spawn(move || {
-                while let Ok(batch) = waker_rx.recv() {
-                    PendingDisk::wake_batch(batch);
-                }
-            })?;
-        tiers.disk().pending.install_waker_tx(waker_tx);
         let writing = Arc::clone(&tiers);
         let thread = thread::Builder::new()
             .name("t4-disk-writer".into())
@@ -879,5 +927,402 @@ impl Wake for WriterWake {
 
     fn wake_by_ref(self: &std::sync::Arc<Self>) {
         self.0.unpark();
+    }
+}
+
+#[cfg(all(test, any(unix, feature = "shuttle")))]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use super::*;
+    use crate::cache::FileVersionId;
+    use crate::cache::policy::{
+        Admit, BlockRead, DiskHit, FixedPlacementPolicy, MemoryVictim, PlacementPolicy,
+    };
+    use crate::cache::read_output::ReadOutput;
+    use crate::cache::storage::CacheFiles;
+    use crate::cache::storage::cache_store::ObjectCache;
+
+    struct Gate {
+        open: Mutex<bool>,
+        changed: Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                open: Mutex::new(false),
+                changed: Condvar::new(),
+            })
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.changed.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.changed.wait(open).unwrap();
+            }
+        }
+    }
+
+    struct HoldFirstDiskAdmit {
+        inner: FixedPlacementPolicy,
+        held: AtomicBool,
+        entered: Arc<Gate>,
+        release: Arc<Gate>,
+    }
+
+    impl HoldFirstDiskAdmit {
+        fn new(inner: FixedPlacementPolicy, entered: Arc<Gate>, release: Arc<Gate>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                held: AtomicBool::new(false),
+                entered,
+                release,
+            })
+        }
+    }
+
+    impl PlacementPolicy for HoldFirstDiskAdmit {
+        fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+            self.inner.on_memory_hit(chunk, read);
+        }
+
+        fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+            self.inner.on_disk_hit(chunk, read)
+        }
+
+        fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+            self.inner.on_remote_read(read)
+        }
+
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+            self.inner.on_admit(tier, chunk, block);
+            if tier == Tier::Disk && !self.held.swap(true, Ordering::AcqRel) {
+                self.entered.open();
+                self.release.wait();
+            }
+        }
+
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            self.inner.pick_memory_victims(count)
+        }
+
+        fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+            self.inner.pick_disk_victims(count)
+        }
+    }
+
+    struct LockingWaker {
+        task_mutex: Arc<Mutex<()>>,
+        entered: Arc<Gate>,
+        woken: AtomicBool,
+    }
+
+    impl LockingWaker {
+        fn new(task_mutex: Arc<Mutex<()>>, entered: Arc<Gate>) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                task_mutex,
+                entered,
+                woken: AtomicBool::new(false),
+            })
+        }
+
+        fn was_woken(&self) -> bool {
+            self.woken.load(Ordering::Acquire)
+        }
+    }
+
+    impl Wake for LockingWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.entered.open();
+            let _guard = self.task_mutex.lock().unwrap();
+            self.woken.store(true, Ordering::Release);
+        }
+    }
+
+    struct TestDisk {
+        #[cfg(not(feature = "shuttle"))]
+        _dir: tempfile::TempDir,
+        files: Option<CacheFiles>,
+    }
+
+    impl TestDisk {
+        fn open(queue_depth: NonZeroU32, chunks: u32) -> Self {
+            #[cfg(feature = "shuttle")]
+            {
+                let files = CacheFiles::in_memory(queue_depth, NonZeroU32::MIN, chunks).unwrap();
+                Self { files: Some(files) }
+            }
+            #[cfg(not(feature = "shuttle"))]
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let disk_file = crate::cache::storage::DiskFile::new(
+                    dir.path().join("disk.cache"),
+                    u64::from(chunks) * crate::cache::BLOCK_SIZE_U64,
+                );
+                let files = CacheFiles::open(
+                    &crate::io::file_system::FileSystem::default(),
+                    &[disk_file],
+                    None,
+                    queue_depth,
+                    false,
+                )
+                .unwrap();
+                Self {
+                    _dir: dir,
+                    files: Some(files),
+                }
+            }
+        }
+
+        fn open_cache(
+            memory: NonZeroU32,
+            disk: Option<CacheFiles>,
+            policy: Arc<dyn PlacementPolicy>,
+        ) -> ObjectCache {
+            ObjectCache::open(
+                memory,
+                disk,
+                policy,
+                None,
+                crate::io::time::Clock::default(),
+                #[cfg(feature = "simulation")]
+                None,
+            )
+            .unwrap()
+        }
+
+        fn take_files(&mut self) -> CacheFiles {
+            self.files.take().expect("disk files taken once")
+        }
+    }
+
+    fn landed_block(index: u32) -> LandedBlock {
+        let key = BlockKey::new(FileVersionId::new(1), index);
+        let mut pages = ReadOutput::new_zeroed_padding(0..4096).unwrap();
+        pages.copy_in(0, &[0xAB; 4096]);
+        LandedBlock::new(key, pages, None).expect("fresh landing has no lent slices")
+    }
+
+    fn noop_waker() -> Waker {
+        futures_util::task::noop_waker()
+    }
+
+    #[test]
+    fn memory_only_and_non_waiting_disk_caches_spawn_zero_waker_threads() {
+        let run = || {
+            let memory = NonZeroU32::new(2).unwrap();
+            let policy = Arc::new(FixedPlacementPolicy::new(
+                crate::cache::policy::TierSizes::new(memory, None),
+                Admit::Memory,
+            ));
+            let mem_cache = TestDisk::open_cache(memory, None, policy);
+            assert!(mem_cache.tiers.disk.is_none());
+            assert!(mem_cache.writer.is_none());
+            drop(mem_cache);
+
+            let mut disk = TestDisk::open(NonZeroU32::new(4).unwrap(), 2);
+            let policy = Arc::new(FixedPlacementPolicy::new(
+                crate::cache::policy::TierSizes::new(memory, NonZeroU32::new(2)),
+                Admit::Disk,
+            ));
+            let disk_cache = TestDisk::open_cache(memory, Some(disk.take_files()), policy);
+            let pending = Arc::clone(&disk_cache.tiers.disk().pending);
+            assert!(!pending.has_waker_thread());
+
+            // Enqueuing a landed block when the queue has room never parks in `waiting_landings`
+            // and must spawn zero `t4-disk-waker` threads.
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(
+                pin!(pending.enqueue_landed(landed_block(0)))
+                    .as_mut()
+                    .poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            disk_cache.wait_for_disk_writes();
+            assert!(
+                !pending.has_waker_thread(),
+                "disk cache that never registers a landing waiter must spawn 0 t4-disk-waker threads"
+            );
+            drop((pending, disk_cache));
+        };
+        #[cfg(feature = "shuttle")]
+        crate::io::test_schedule::TestSchedule::once(run);
+        #[cfg(not(feature = "shuttle"))]
+        run();
+    }
+
+    struct FullQueueHarness {
+        _disk: TestDisk,
+        cache: ObjectCache,
+        pending: Arc<PendingDisk>,
+        writer_release: Arc<Gate>,
+        task_mutex: Arc<Mutex<()>>,
+        waker_entered: Arc<Gate>,
+        locking_waker_state: std::sync::Arc<LockingWaker>,
+    }
+
+    impl FullQueueHarness {
+        fn new(fail_waker_spawn: bool) -> Self {
+            let memory = NonZeroU32::new(2).unwrap();
+            let mut disk = TestDisk::open(NonZeroU32::MIN, 2);
+            let writer_entered = Gate::new();
+            let writer_release = Gate::new();
+            let policy = HoldFirstDiskAdmit::new(
+                FixedPlacementPolicy::new(
+                    crate::cache::policy::TierSizes::new(memory, NonZeroU32::new(2)),
+                    Admit::Disk,
+                ),
+                Arc::clone(&writer_entered),
+                Arc::clone(&writer_release),
+            );
+            let cache = TestDisk::open_cache(memory, Some(disk.take_files()), policy);
+            let pending = Arc::clone(&cache.tiers.disk().pending);
+            pending.set_fail_waker_spawn(fail_waker_spawn);
+
+            // Block 0 enters `t4-disk-writer` and pauses inside `on_admit(Tier::Disk, ...)`.
+            let noop = noop_waker();
+            let mut noop_cx = Context::from_waker(&noop);
+            assert!(matches!(
+                pin!(pending.enqueue_landed(landed_block(0)))
+                    .as_mut()
+                    .poll(&mut noop_cx),
+                Poll::Ready(Ok(()))
+            ));
+            writer_entered.wait();
+
+            // Block 1 fills the 1-slot queue while `t4-disk-writer` is busy with block 0.
+            assert!(matches!(
+                pin!(pending.enqueue_landed(landed_block(1)))
+                    .as_mut()
+                    .poll(&mut noop_cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(!pending.has_waker_thread());
+
+            let task_mutex = Arc::new(Mutex::new(()));
+            let waker_entered = Gate::new();
+            let locking_waker_state =
+                LockingWaker::new(Arc::clone(&task_mutex), Arc::clone(&waker_entered));
+
+            Self {
+                _disk: disk,
+                cache,
+                pending,
+                writer_release,
+                task_mutex,
+                waker_entered,
+                locking_waker_state,
+            }
+        }
+    }
+
+    #[test]
+    fn waker_spawn_failure_declines_waiter_and_avoids_drop_deadlock() {
+        let run = || {
+            let FullQueueHarness {
+                _disk,
+                cache,
+                pending,
+                writer_release,
+                task_mutex,
+                locking_waker_state,
+                ..
+            } = FullQueueHarness::new(true);
+
+            // Simulate an executor holding its task mutex across both polling the full-queue
+            // landing and dropping the last `ObjectCache` handle (`DiskWriter::stop`).
+            let locking_waker = Waker::from(std::sync::Arc::clone(&locking_waker_state));
+            let mut lock_cx = Context::from_waker(&locking_waker);
+
+            let task_guard = task_mutex.lock().unwrap();
+            let returned = match pin!(pending.enqueue_landed(landed_block(2)))
+                .as_mut()
+                .poll(&mut lock_cx)
+            {
+                Poll::Ready(Err(returned)) => returned,
+                Poll::Ready(Ok(())) => panic!("full 1-slot queue cannot accept a third block"),
+                Poll::Pending => {
+                    panic!("enqueue_landed must not park a waiter when t4-disk-waker spawn fails")
+                }
+            };
+            assert!(!pending.has_waker_thread());
+            assert!(
+                pending
+                    .queue
+                    .lock()
+                    .unwrap()
+                    .waiting_landings
+                    .entries
+                    .is_empty()
+            );
+
+            // Release the writer and drop the cache while STILL holding `task_mutex`:
+            // `DiskWriter::stop()` must complete cleanly with zero deadlock.
+            writer_release.open();
+            drop(cache);
+            assert!(
+                !locking_waker_state.was_woken(),
+                "declined waiter must never be invoked on t4-disk-writer"
+            );
+            drop(task_guard);
+            returned.ended(None);
+            drop(pending);
+        };
+        #[cfg(feature = "shuttle")]
+        crate::io::test_schedule::TestSchedule::once(run);
+        #[cfg(not(feature = "shuttle"))]
+        run();
+    }
+
+    #[test]
+    fn lazy_waker_spawns_on_full_queue_and_offloads_blocked_wake_across_drop() {
+        let run = || {
+            let FullQueueHarness {
+                _disk,
+                cache,
+                pending,
+                writer_release,
+                task_mutex,
+                waker_entered,
+                locking_waker_state,
+            } = FullQueueHarness::new(false);
+
+            // Polling a full-queue landing spawns `t4-disk-waker` lazily and registers the waiter.
+            let locking_waker = Waker::from(std::sync::Arc::clone(&locking_waker_state));
+            let mut lock_cx = Context::from_waker(&locking_waker);
+
+            let mut third = Box::pin(pending.enqueue_landed(landed_block(2)));
+            assert!(third.as_mut().poll(&mut lock_cx).is_pending());
+            assert!(pending.has_waker_thread());
+
+            // Hold `task_mutex` while releasing `t4-disk-writer`: `t4-disk-waker` blocks on
+            // `task_mutex`, yet `drop(cache)` (`DiskWriter::stop`) completes without deadlocking.
+            let task_guard = task_mutex.lock().unwrap();
+            writer_release.open();
+            waker_entered.wait();
+            drop(third);
+            drop(cache);
+            drop(task_guard);
+
+            // Drop `pending` so `waker_tx` closes after `t4-disk-waker` finishes waking.
+            drop(pending);
+        };
+        #[cfg(feature = "shuttle")]
+        crate::io::test_schedule::TestSchedule::once(run);
+        #[cfg(not(feature = "shuttle"))]
+        run();
     }
 }

@@ -169,7 +169,7 @@ mod shuttle_tests {
             );
             drop(reader);
             assert!(
-                block_on(cache.tiers.allocate_memory()).unwrap().is_some(),
+                cache.tiers.allocate_memory().is_some(),
                 "dropping the reader must allow physical chunk reclamation"
             );
             let read = block_on(cache.read(&file, 0..64, None, &FetchRuns::default())).unwrap();
