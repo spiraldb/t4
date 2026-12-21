@@ -25,6 +25,11 @@ fn read(store: &T4Caching, path: &Path, options: GetOptions) -> (Attributes, Byt
     (attributes, bytes)
 }
 
+/// Without the body: a HEAD has none to read.
+fn attributes_of(store: &T4Caching, path: &Path, options: GetOptions) -> Attributes {
+    block_on(store.get_opts(path, options)).unwrap().attributes
+}
+
 fn matching(meta: &ObjectMeta) -> GetOptions {
     GetOptions::new().with_if_match(meta.e_tag.clone())
 }
@@ -52,7 +57,7 @@ fn reads_answer_the_stores_attributes_for_the_requests_they_sent_already() {
             GetOptions::new().with_head(true),
             matching(&meta),
         ] {
-            assert_eq!(read(&store, &path, options).0, csv("gzip"));
+            assert_eq!(attributes_of(&store, &path, options), csv("gzip"));
         }
         assert_eq!(inner.take_asked(), [], "warm");
     });
@@ -75,7 +80,8 @@ fn a_listed_files_get_tells_its_attributes_and_a_head_does_where_none_is_sent() 
             assert_eq!(inner.take_asked(), asked);
         }
         for asked in [vec![Asked::Head], vec![]] {
-            let (attributes, _) = read(&store, &headed_first, GetOptions::new().with_head(true));
+            let head = GetOptions::new().with_head(true);
+            let attributes = attributes_of(&store, &headed_first, head);
             assert_eq!(attributes, csv("gzip"));
             assert_eq!(inner.take_asked(), asked);
         }
@@ -120,6 +126,9 @@ fn after_a_restart_a_listed_file_costs_one_head_and_an_opened_one_nothing() {
         assert_eq!(inner.take_asked(), []);
 
         list(&store);
+        let ranges = block_on(store.get_ranges(&path, &[0..10, 90..100])).unwrap();
+        assert_eq!(ranges, [data.slice(0..10), data.slice(90..100)]);
+        assert_eq!(inner.take_asked(), [], "bytes alone need no attributes");
         for asked in [vec![Asked::Head], vec![]] {
             let listed = read(&store, &path, GetOptions::default());
             assert_eq!(listed, (csv("gzip"), data.clone()));

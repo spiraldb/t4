@@ -208,7 +208,8 @@ chunk table the frame table.
     through the cache, is the exception: its caller asked that the store be
     asked nothing, so its `If-Match` reads answer with none if no GET or HEAD
     told them.
-    A `FileHandle`'s reads carry no attributes and never ask.
+    A `FileHandle`'s reads and `get_ranges` answer with bytes alone and
+    never ask.
 
 ## Rejected
 

@@ -302,6 +302,18 @@ impl T4Caching {
         })
     }
 
+    /// As `get_range` reads, but without the attributes its answer tells, which can cost a HEAD.
+    async fn read_bytes(&self, location: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
+        let file = self.open(location).await?;
+        if file.meta().e_tag.is_some() {
+            let known = Self::bytes_of(&GetRange::Bounded(range.clone()), file.meta().size)?;
+            if let Some(bytes) = file.read_cached(known, &Extensions::new()).await? {
+                return Ok(bytes);
+            }
+        }
+        self.inner.backend.inner.get_range(location, range).await
+    }
+
     /// `If-Match` on a non-HEAD read is missing on purpose: `get_opts` checks it.
     fn serves(options: &GetOptions) -> bool {
         options.if_none_match.is_none()
@@ -502,7 +514,7 @@ impl ObjectStore for T4Caching {
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
         let fetch = |merged: Range<u64>| async move {
-            let bytes = self.get_range(location, merged.clone()).await?;
+            let bytes = self.read_bytes(location, merged.clone()).await?;
             // Short only where the file ends. Its known size won't do: the file may have changed.
             let end = merged.start + bytes.len() as u64;
             for range in ranges {
