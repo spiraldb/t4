@@ -1,6 +1,6 @@
 //! Tiers are exclusive: a block is in one at a time, and the index names it there.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ mod write_through;
 pub use at_rest::VersionBytes;
 pub(in crate::cache) use fill::FetchedBlocks;
 #[cfg(all(unix, feature = "__fuzz"))]
-pub use fuzzing::{FuzzedLogBase, FuzzedVersion};
+pub use fuzzing::{FuzzedLogBase, FuzzedLogEntry, FuzzedLogRecords, FuzzedVersion};
 #[cfg(unix)]
 pub(in crate::cache) use located_run::LocatedRun;
 pub(in crate::cache) use partial_read::PartialRead;
@@ -98,6 +98,43 @@ impl ObjectCache {
         self.in_flight.waiting_reads()
     }
 
+    #[cfg(all(
+        test,
+        any(not(feature = "shuttle"), all(unix, feature = "object-store"))
+    ))]
+    pub(in crate::cache) fn tracked_paths_len(&self) -> usize {
+        self.tiers.paths.len()
+    }
+
+    #[cfg(all(
+        test,
+        any(not(feature = "shuttle"), all(unix, feature = "object-store"))
+    ))]
+    pub(in crate::cache) fn tracked_paths_capacity(&self) -> usize {
+        self.tiers.paths.capacity().get()
+    }
+
+    #[cfg(all(unix, test, feature = "object-store"))]
+    pub(in crate::cache) fn pending_log_metadata_counts(&self) -> (usize, usize) {
+        self.tiers
+            .disk
+            .as_ref()
+            .and_then(|disk| disk.files.log())
+            .map_or(
+                (0, 0),
+                super::persistence::PersistenceLog::pending_metadata_counts,
+            )
+    }
+
+    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
+    pub(in crate::cache) fn pending_log_prune_scans(&self) -> usize {
+        self.tiers
+            .disk
+            .as_ref()
+            .and_then(|disk| disk.files.log())
+            .map_or(0, super::persistence::PersistenceLog::pending_prune_scans)
+    }
+
     #[cfg(any(all(test, feature = "shuttle"), all(unix, feature = "__fuzz")))]
     pub(in crate::cache) fn new(
         memory_chunks: NonZeroU32,
@@ -108,6 +145,7 @@ impl ObjectCache {
             memory_chunks,
             disk.into(),
             placement,
+            None,
             crate::io::time::Clock::default(),
             #[cfg(feature = "simulation")]
             None,
@@ -118,6 +156,7 @@ impl ObjectCache {
         memory_chunks: NonZeroU32,
         mut disk: Option<CacheFiles>,
         placement: Arc<dyn PlacementPolicy>,
+        max_tracked_paths: Option<NonZeroUsize>,
         clock: crate::io::time::Clock,
         #[cfg(feature = "simulation")] sim: Option<(crate::sim::Simulation, u64)>,
     ) -> Result<Self> {
@@ -130,9 +169,17 @@ impl ObjectCache {
                 "simulated process crashed or rebooted during cache open",
             )));
         }
+        let disk_chunks = disk
+            .as_ref()
+            .map_or(0, |files| files.chunks().chunk_count() as usize);
+        let max_paths = max_tracked_paths
+            .unwrap_or_else(|| Self::default_tracked_paths(memory_chunks, disk_chunks));
+        if let Some(files) = &mut disk {
+            files.set_paths_capacity(max_paths);
+        }
         let kept = disk.as_mut().and_then(CacheFiles::take_kept);
         let tiers = Arc::new(Tiers {
-            paths: PathTable::new(),
+            paths: PathTable::with_capacity(max_paths),
             blocks: BlockTable::new(),
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
             disk: disk.map(|files| DiskTier {
@@ -170,6 +217,15 @@ impl ObjectCache {
             in_flight: Arc::default(),
             writer,
         })
+    }
+
+    pub(in crate::cache) fn default_tracked_paths(
+        memory_chunks: NonZeroU32,
+        disk_chunks: usize,
+    ) -> NonZeroUsize {
+        let total_chunks = (memory_chunks.get() as usize).saturating_add(disk_chunks);
+        let default = PathTable::DEFAULT_MIN_CAPACITY.max(total_chunks.saturating_mul(4));
+        NonZeroUsize::new(default).expect("default tracked paths is non-zero")
     }
 
     /// Names its owner's address (`doc/11-shared-mode.md`, decision 6).
@@ -322,7 +378,7 @@ impl Tiers {
             .map(|log| log.changes());
         let (version, named_here) = self.paths.name(path, e_tag, size);
         if named_here && let Some(log) = &mut changes {
-            log.path(path, e_tag, version);
+            log.record_path(path, e_tag, version, &self.paths);
         }
         Ok(version)
     }

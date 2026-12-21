@@ -8,9 +8,9 @@ impl Tiers {
     /// The base was checked as it was replayed: each chunk in it once, and in the tier.
     pub(super) fn restore(&self, base: &LogBase) {
         self.paths.resume_ids_at(base.next_id());
+        self.paths.restore_versions(base.versions());
         for on_disk in base.versions() {
             let version = on_disk.version();
-            self.paths.restore(on_disk.path(), on_disk.e_tag(), version);
             for &(index, chunk) in on_disk.blocks() {
                 let key = BlockKey::new(version.id(), index);
                 self.disk().files.chunks().restore(chunk, key);
@@ -32,15 +32,18 @@ impl ObjectCache {
         let file_system = crate::io::file_system::FileSystem::default();
         let file = file_system.open_existing(first, false).unwrap();
         super::super::persistence::PersistenceLog::at(&file_system, log, &[file], chunks)
-            .unwrap()
-            .unwrap()
+            .unwrap()?
             .replay()
     }
 
-    #[cfg(all(
-        feature = "object-store",
-        any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
-    ))]
+    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
+    pub(in crate::cache) fn flush_persistence_log(&self) {
+        if let Some(log) = self.tiers.disk.as_ref().and_then(|disk| disk.files.log()) {
+            log.changes().flush().unwrap();
+        }
+    }
+
+    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
     pub(in crate::cache) fn abandon_persistence(&self) {
         if let Some(log) = self.tiers.disk.as_ref().and_then(|disk| disk.files.log()) {
             log.abandon();

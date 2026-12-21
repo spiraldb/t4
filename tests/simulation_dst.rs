@@ -603,7 +603,8 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
         );
         assert_eq!(store.gets(), 1);
 
-        // Inject EIO on next disk chunk read -> must fall back to remote and return exact bytes.
+        // Inject EIO on next disk chunk read -> evicts the failed chunk, falls back to remote,
+        // and returns exact bytes without quarantining the disk tier.
         sim.fail_next_chunk_read(io::ErrorKind::Other);
         assert_eq!(
             file.read(range.clone(), None).await.unwrap(),
@@ -611,20 +612,33 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
         );
         assert_eq!(store.gets(), 2);
 
-        // Inject non-page-aligned short read -> must fall back to remote and return exact bytes.
-        sim.short_read_next_chunk(137);
+        // Next read refills the evicted block to disk, and the following read hits disk cleanly.
+        assert_eq!(
+            file.read(range.clone(), None).await.unwrap(),
+            store.expected("obj", Some("v1"), range.clone())
+        );
+        assert_eq!(store.gets(), 3);
         assert_eq!(
             file.read(range.clone(), None).await.unwrap(),
             store.expected("obj", Some("v1"), range.clone())
         );
         assert_eq!(store.gets(), 3);
 
-        // Subsequent clean disk hit still works.
+        // Inject non-page-aligned short read (`UnexpectedEof`) -> must fall back to remote,
+        // return exact bytes, and quarantine the disk tier against suspected truncation.
+        sim.short_read_next_chunk(137);
+        assert_eq!(
+            file.read(range.clone(), None).await.unwrap(),
+            store.expected("obj", Some("v1"), range.clone())
+        );
+        assert_eq!(store.gets(), 4);
+
+        // Subsequent read bypasses the quarantined disk tier and serves exact bytes from remote.
         assert_eq!(
             file.read(range.clone(), None).await.unwrap(),
             store.expected("obj", Some("v1"), range)
         );
-        assert_eq!(store.gets(), 3);
+        assert_eq!(store.gets(), 5);
 
         cache.shutdown().await.unwrap();
     });
@@ -2039,9 +2053,10 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
     });
     drop(cache);
 
-    // Truncate back to the 1-page owner header -> 1 MiB chunk pages are credited back.
+    // Truncate back to the 1-page leading owner header -> both the 1 MiB chunk and the trailing
+    // guard page allocated at open are credited back.
     sim.truncate_file("space.cache", PAGE_SIZE as u64).unwrap();
-    assert_eq!(sim.free_space(), Some(budget));
+    assert_eq!(sim.free_space(), Some(budget + PAGE_SIZE as u64));
 
     // Verify ENOSPC when free space is smaller than 1 MiB, then recovery after truncating `b0`.
     let sim_enospc = Simulation::manual(606);
@@ -2074,11 +2089,14 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
     assert_eq!(sim_enospc.free_space(), Some(BLOCK / 2));
     exec.drive(cache_enospc.shutdown()).unwrap();
     drop(cache_enospc);
-    // Truncating the 1 MiB chunk recovers 1 MiB of free space.
+    // Truncating past the leading owner page recovers both the 1 MiB chunk and trailing guard page.
     sim_enospc
         .truncate_file("enospc_recover.cache", PAGE_SIZE as u64)
         .unwrap();
-    assert_eq!(sim_enospc.free_space(), Some(BLOCK / 2 + BLOCK));
+    assert_eq!(
+        sim_enospc.free_space(),
+        Some(BLOCK / 2 + BLOCK + PAGE_SIZE as u64)
+    );
 
     // Also verify log removal on reboot recovers the log's allocated pages.
     let sim_log = Simulation::new(605);
