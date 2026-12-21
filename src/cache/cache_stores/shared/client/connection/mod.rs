@@ -430,18 +430,11 @@ impl Drop for WaitingCall {
     }
 }
 
-/// Spans of reads the client ended that the owner may still touch, until it ends them too;
-/// `None` once the owner is gone, so spans lent after free at once.
+/// Spans of reads the client ended that the owner may still touch, until it ends them too.
+/// A closed connection ends none: the owner may still be landing bytes staged in them.
+#[derive(Default)]
 struct LentSpans {
-    reads: Mutex<Option<BTreeMap<u64, Vec<RegionSpan>>>>,
-}
-
-impl Default for LentSpans {
-    fn default() -> Self {
-        Self {
-            reads: Mutex::new(Some(BTreeMap::new())),
-        }
-    }
+    reads: Mutex<BTreeMap<u64, Vec<RegionSpan>>>,
 }
 
 impl LentSpans {
@@ -449,25 +442,25 @@ impl LentSpans {
         if spans.is_empty() {
             return;
         }
-        let mut reads = self.reads();
-        if let Some(reads) = reads.as_mut() {
-            reads.entry(read).or_default().extend(spans);
-        }
-        // The owner gone, the spans drop here, free.
+        self.reads().entry(read).or_default().extend(spans);
     }
 
     fn ended(&self, read: u64) {
-        let spans = self.reads().as_mut().and_then(|reads| reads.remove(&read));
+        let spans = self.reads().remove(&read);
         drop(spans);
     }
 
-    fn owner_gone(&self) {
-        let reads = self.reads().take();
-        drop(reads);
-    }
-
-    fn reads(&self) -> crate::io::sync::MutexGuard<'_, Option<BTreeMap<u64, Vec<RegionSpan>>>> {
+    fn reads(&self) -> crate::io::sync::MutexGuard<'_, BTreeMap<u64, Vec<RegionSpan>>> {
         self.reads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for LentSpans {
+    fn drop(&mut self) {
+        let reads = self.reads.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for span in std::mem::take(reads).into_values().flatten() {
+            span.leave_to_owner();
+        }
     }
 }
 
@@ -487,33 +480,17 @@ struct Traffic {
     taken: AtomicU64,
 }
 
-struct OwnerFramesShutdown<'a> {
-    frames: &'a mut OwnerFrames,
-    peer_closed: bool,
-}
-
-impl Drop for OwnerFramesShutdown<'_> {
+/// However the reader ends, a policy's panic included, no call is left waiting.
+impl Drop for OwnerFrames {
     fn drop(&mut self) {
-        // Mark `owner_gone` and shut the socket before touching `lent` so concurrent readers or
-        // in-flight fetches stop taking spans from `OwnerConnection::span`. Free `lent` only when
-        // `take_frames` observed peer socket EOF (`peer_closed`); on a client-side unwind or
-        // mid-stream decode error while the owner process may still be alive, keep `lent` pinned
-        // until `OwnerConnection` itself drops.
-        self.frames.calls.fail_all();
-        self.frames.frames.shut_down();
-        if self.peer_closed {
-            self.frames.lent.owner_gone();
-        }
+        self.calls.fail_all();
+        self.frames.shut_down();
     }
 }
 
 impl OwnerFrames {
     fn run(mut self) {
-        let mut shutdown = OwnerFramesShutdown {
-            frames: &mut self,
-            peer_closed: false,
-        };
-        shutdown.peer_closed = shutdown.frames.take_frames().is_ok();
+        let _ = self.take_frames();
     }
 
     fn take_frames(&mut self) -> Result<()> {

@@ -531,7 +531,7 @@ fn a_clients_reads_are_served_in_its_region() {
 }
 
 #[test]
-fn a_clients_spans_come_back_once_its_owner_goes() {
+fn a_clients_lent_spans_stay_taken_once_its_owner_goes() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
@@ -544,12 +544,14 @@ fn a_clients_spans_come_back_once_its_owner_goes() {
         let open = clients.gate_next_get();
         let read = read_on_thread(client.clone(), clients_meta, 0..MIB);
         wait_until(|| clients.gets_out_now() == 1, "the client's GET goes out");
-        assert!(region_free_pages(&client) < all, "the read's span is lent");
+        let free_while_lent = region_free_pages(&client);
+        assert!(free_while_lent < all, "the read's span is lent");
 
         drop(owner);
         drop(open);
         assert_eq!(read.recv().unwrap(), data);
-        wait_until(|| region_free_pages(&client) == all, "every span is free");
+        wait_until(|| !reads_through_an_owner(&client), "the owner is gone");
+        assert_eq!(region_free_pages(&client), free_while_lent);
     });
 }
 

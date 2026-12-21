@@ -307,8 +307,8 @@ impl<'s> ScenarioRun<'s> {
         );
     }
 
-    /// Once no read is in flight: every claim and call ended, every span free, a session for
-    /// each client, and each block fetched no more often than the script explains.
+    /// Once no read is in flight: every claim and call ended, every span of a live connection
+    /// free, a session for each client, and each block fetched no more often than the script explains.
     fn check_quiet(&self, step: usize, after: &SharedOperation) {
         self.check_model();
         let mut unsettled = None;
@@ -389,10 +389,14 @@ impl<'s> ScenarioRun<'s> {
             if !calls.is_empty() {
                 return Some(format!("process {slot}'s calls {calls:?} wait"));
             }
+            // Spans lent to an owner gone stay taken.
+            if owner.owner_gone() {
+                continue;
+            }
             if !owner.region_all_free() {
                 return Some(format!("process {slot} has spans lent or held"));
             }
-            clients += usize::from(!owner.owner_gone());
+            clients += 1;
         }
         let owner = live().find(|(_, process)| process.cache.cache_store().owned().is_some());
         let serving = owner.map(|(_, process)| process.cache.cache_store().live_sessions());
