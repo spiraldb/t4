@@ -94,7 +94,7 @@ jobs:
       - name: Run tests (no default features)
         run: cargo test --locked -p t4 --no-default-features
       - name: Run Simulation unit tests
-        run: cargo test --locked -p t4 --features simulation --lib sim::
+        run: "cargo test --locked -p t4 --features simulation --lib sim::"
       - name: Run Simulation DST tests
         run: cargo test --locked -p t4 --features simulation --test simulation_dst
       - name: Run Shuttle tests
