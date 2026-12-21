@@ -294,8 +294,54 @@ class TestParseTierWorkloadJson(unittest.TestCase):
         md = run_suite.render_summary_markdown(
             make_results_payload("abcdef1234", records)["system"], records, 5.0
         )
+        self.assertIn("p50 80.00 µs", md)
         self.assertIn("cpu 1.35s", md)
         self.assertIn("tier_workload::warm_ram_4k_sync (p99)", md)
+
+    def test_parses_compaction_path_churn_as_gated_throughput_and_rejects_empty(self) -> None:
+        payload = [
+            {
+                "case": "compaction_path_churn",
+                "ops": 128,
+                "asked_bytes": 134217728,
+                "fetched_bytes": 134217728,
+                "source_gets": 128,
+                "elapsed_ms": 85.0,
+                "gb_per_s": 1.579,
+                "ops_per_s": 1505.88,
+                "p50_ns": 3200000,
+                "p99_ns": 7800000,
+                "max_ns": 12000000,
+                "cpu_seconds": 0.42,
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path = Path(tmp) / "tier_workload.json"
+            json_path.write_text(json.dumps(payload), encoding="utf-8")
+            records = run_suite.parse_tier_workload_json(json_path)
+
+            empty_path = Path(tmp) / "empty.json"
+            empty_path.write_text("[]", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "produced no rows"):
+                run_suite.parse_tier_workload_json(empty_path)
+
+        by_id = {r["id"]: r for r in records}
+        self.assertEqual(
+            set(by_id),
+            {
+                "workloads/compaction_path_churn/gb_per_s",
+                "workloads/compaction_path_churn/p99_ns",
+            },
+        )
+        primary = by_id["workloads/compaction_path_churn/gb_per_s"]
+        self.assertFalse(run_suite.is_informational_record(primary))
+        self.assertTrue(primary["higher_is_better"])
+        self.assertEqual(primary["value"], 1.579)
+        self.assertEqual(primary["details"]["p50_ns"], 3200000)
+        self.assertEqual(primary["details"]["p99_ns"], 7800000)
+        self.assertTrue(
+            run_suite.is_informational_record(by_id["workloads/compaction_path_churn/p99_ns"])
+        )
 
 
 class TestCmdCompare(unittest.TestCase):
@@ -523,6 +569,72 @@ class TestCmdCompare(unittest.TestCase):
         by_id_reg = {c["id"]: c for c in summary_reg["comparisons"]}
         self.assertEqual(by_id_reg["nvme/cold_reads/t4-striped/throughput"]["status"], "regression")
         self.assertEqual(by_id_reg["nvme/cold_reads/t4-striped/p99_us"]["status"], "info")
+
+    def test_new_compaction_records_pass_against_legacy_base_and_gate_when_paired(
+        self,
+    ) -> None:
+        base_records = [
+            {
+                "id": "workloads/cold_spillover_scan/gb_per_s",
+                "suite": "workloads",
+                "name": "tier_workload::cold_spillover_scan (throughput)",
+                "metric": "gb_per_s",
+                "value": 6.4,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            }
+        ]
+        compaction_records = [
+            {
+                "id": "workloads/compaction_path_churn/gb_per_s",
+                "suite": "workloads",
+                "name": "tier_workload::compaction_path_churn (throughput)",
+                "metric": "gb_per_s",
+                "value": 3.5,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            },
+            {
+                "id": "workloads/compaction_path_churn/p99_ns",
+                "suite": "workloads",
+                "name": "tier_workload::compaction_path_churn (p99)",
+                "metric": "p99_ns",
+                "value": 7_800_000.0,
+                "unit": "ns",
+                "higher_is_better": False,
+            },
+        ]
+        # Pre-PR base lacks compaction_path_churn: head treats it cleanly as new.
+        rc_new, summary_new, md_new = self._run_compare(
+            base_records, base_records + compaction_records, fail_on_regression=True
+        )
+        self.assertEqual(rc_new, 0)
+        self.assertEqual(summary_new["regressions"], 0)
+        self.assertEqual(summary_new["missing"], 0)
+        self.assertEqual(summary_new["new"], 2)
+        by_id_new = {c["id"]: c for c in summary_new["comparisons"]}
+        self.assertEqual(by_id_new["workloads/compaction_path_churn/gb_per_s"]["status"], "new")
+        self.assertTrue(by_id_new["workloads/compaction_path_churn/gb_per_s"]["gated"])
+        self.assertFalse(by_id_new["workloads/compaction_path_churn/p99_ns"]["gated"])
+        self.assertIn("🆕", md_new)
+
+        # Once present on both base and head, throughput regression fails gate while p99 stays info.
+        paired_base = base_records + compaction_records
+        paired_head = [
+            base_records[0],
+            dict(compaction_records[0], value=3.0),  # -14.3% regression
+            dict(compaction_records[1], value=12_000_000.0),  # +53.8% p99 -> informational
+        ]
+        rc_reg, summary_reg, _ = self._run_compare(
+            paired_base, paired_head, fail_on_regression=True
+        )
+        self.assertEqual(rc_reg, 1)
+        self.assertEqual(summary_reg["regressions"], 1)
+        by_id_reg = {c["id"]: c for c in summary_reg["comparisons"]}
+        self.assertEqual(
+            by_id_reg["workloads/compaction_path_churn/gb_per_s"]["status"], "regression"
+        )
+        self.assertEqual(by_id_reg["workloads/compaction_path_churn/p99_ns"]["status"], "info")
 
     def test_missing_benchmark_is_reported_and_fails_gate(self) -> None:
         base = [

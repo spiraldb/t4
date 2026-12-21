@@ -535,6 +535,8 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
 
 def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
     data = json.loads(json_path.read_text(encoding="utf-8"))
+    if not data:
+        raise RuntimeError(f"tier_workload produced no rows in {json_path}")
     records: list[dict[str, Any]] = []
     for item in data:
         case = item["case"]
@@ -662,6 +664,8 @@ def render_summary_markdown(
         for rec in group:
             notes = []
             details = rec.get("details", {})
+            if details.get("p50_ns") is not None and rec["metric"] not in ("p50_ns", "p99_ns"):
+                notes.append(f"p50 {format_value(float(details['p50_ns']), 'ns')}")
             if details.get("p99_ns") is not None and rec["metric"] != "p99_ns":
                 notes.append(f"p99 {format_value(float(details['p99_ns']), 'ns')}")
             if details.get("p99_us") is not None and rec["metric"] != "p99_us":
