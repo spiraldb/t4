@@ -85,12 +85,18 @@ jobs:
         run: cargo clippy --locked -p t4 --no-default-features --tests -- -D warnings
       - name: Run Clippy (shuttle)
         run: cargo clippy --locked -p t4 --features shuttle --tests -- -D warnings
+      - name: Run Clippy (simulation)
+        run: cargo clippy --locked -p t4 --features simulation --tests -- -D warnings
       - name: Run model tests
         run: cargo test --locked -p t4-models
       - name: Run tests (default features)
         run: cargo test --locked -p t4
       - name: Run tests (no default features)
         run: cargo test --locked -p t4 --no-default-features
+      - name: Run Simulation unit tests
+        run: cargo test --locked -p t4 --features simulation --lib sim::
+      - name: Run Simulation DST tests
+        run: cargo test --locked -p t4 --features simulation --test simulation_dst
       - name: Run Shuttle tests
         run: cargo test --locked -p t4 --features shuttle --lib
 

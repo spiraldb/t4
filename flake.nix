@@ -259,6 +259,8 @@
                   inherit cargoArtifacts;
                   postBuild = ''
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --lib sim::
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --test simulation_dst
                     cargoWithProfile test --locked --offline --package t4-models
                   '';
                 }

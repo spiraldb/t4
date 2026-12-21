@@ -210,10 +210,12 @@ impl PatternBuilder {
     fn bytes(tag: u8, len: usize) -> Bytes {
         let mut out = vec![0u8; len];
         for (i, byte) in out.iter_mut().enumerate() {
-            let mixed = (i as u64)
-                .wrapping_mul(0x9e37_79b9)
-                .wrapping_add(u64::from(tag) * 131);
-            *byte = ((mixed >> 8) ^ mixed) as u8;
+            // Mix all 64 offset bits (SplitMix64) so distinct 1 MiB blocks never share contents.
+            let mut mixed = (i as u64)
+                .wrapping_add(u64::from(tag).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            *byte = (mixed ^ (mixed >> 31)) as u8;
         }
         Bytes::from(out)
     }
