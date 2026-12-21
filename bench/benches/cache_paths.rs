@@ -44,6 +44,7 @@ const REMOTE_TRY_READ_SIZES: [u64; 3] = [64, 4 << 10, 1 << 20];
 const SINGLE_BLOCK_READ_SIZES: [u64; 2] = [4 << 10, 1 << 20];
 const POOLED_FIXTURES: usize = 5;
 const POOLED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
+const SINGLE_BLOCK_SAMPLE_SIZE: u32 = 16;
 const CONTENDED_FIXTURES: usize = 32;
 const CONTENDED_FIXTURE_CAPACITY_BYTES: u64 = 8 << 20;
 const CONTENDED_MAX_THREADS: usize = 16;
@@ -466,7 +467,7 @@ fn remote_immutable_warm_ram_read(bencher: Bencher, len: u64) {
         .bench_local(|| fixture.read_immutable(len));
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn object_store_get_range_warm(bencher: Bencher, len: u64) {
     let fixture = WarmFixture::new();
     bencher
@@ -559,8 +560,9 @@ impl<T> Drop for FixtureLease<'_, T> {
 
 // Pool 5 live PinsExhaustedFixture instances (5 × 1 MiB unpinned source chunks) so the 1 MiB copy
 // fallback rotates off Graviton4's 2 MiB L2 cache boundary and averages across independent
-// physical-page layouts.
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+// physical-page layouts. Pin sample_size=16 so an occasional first-sample allocation fault cannot
+// freeze Divan's auto-tuner at sample_size=1 on the 4 KiB case (overridden by `--smoke`).
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
     let pool = FixturePool::new(POOLED_FIXTURES, PinsExhaustedFixture::new);
     bencher
@@ -614,14 +616,12 @@ struct RemoteWriteThroughFixture {
 }
 
 impl RemoteWriteThroughFixture {
-    const CAPACITY_BYTES: u64 = 64 << 20;
-
     fn new(len: u64) -> Self {
         let payload = WarmFixture::pattern_bytes(len);
         let storage = Arc::new(StaticRemoteStorage::new(payload.clone()));
         storage.seal();
         let cache = RemoteCache::builder(Arc::clone(&storage) as Arc<dyn RemoteStorage>)
-            .with_memory_capacity(Self::CAPACITY_BYTES)
+            .with_memory_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
             .build()
             .unwrap();
         let fixture = Self {
@@ -632,7 +632,7 @@ impl RemoteWriteThroughFixture {
         };
         // Pre-fault all memory chunks and enter steady-state Clock eviction before Divan starts
         // timing so samples do not hit virgin 2 MiB THP page faults or the fill-to-eviction cliff.
-        let warmup_ops = usize::try_from(Self::CAPACITY_BYTES / BLOCK_BYTES).unwrap();
+        let warmup_ops = usize::try_from(POOLED_FIXTURE_CAPACITY_BYTES / BLOCK_BYTES).unwrap();
         for _ in 0..warmup_ops {
             fixture.admit_and_try_read(fixture.next_version());
         }
@@ -674,8 +674,6 @@ struct T4WriteThroughFixture {
 }
 
 impl T4WriteThroughFixture {
-    const CAPACITY_BYTES: u64 = 64 << 20;
-
     fn new(len: u64) -> Self {
         let counter = Arc::new(RequestCounter::default());
         let store = Arc::new(CountedStore::new(
@@ -683,7 +681,7 @@ impl T4WriteThroughFixture {
             Arc::clone(&counter),
         ));
         let cache = T4Caching::builder(store)
-            .with_memory_capacity(Self::CAPACITY_BYTES)
+            .with_memory_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
             .with_write_through()
             .build()
             .unwrap();
@@ -695,7 +693,7 @@ impl T4WriteThroughFixture {
         };
         // Pre-fault all memory chunks and enter steady-state Clock eviction before Divan starts
         // timing so samples do not hit virgin 2 MiB THP page faults or the fill-to-eviction cliff.
-        let warmup_ops = usize::try_from(Self::CAPACITY_BYTES / BLOCK_BYTES).unwrap();
+        let warmup_ops = usize::try_from(POOLED_FIXTURE_CAPACITY_BYTES / BLOCK_BYTES).unwrap();
         for _ in 0..warmup_ops {
             fixture.put_and_read();
         }
@@ -721,19 +719,32 @@ impl Drop for T4WriteThroughFixture {
     }
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+// Pool 5 live write-through fixtures (5 × 16 MiB) so the 1 MiB copy path rotates across distinct
+// source payloads and physical-page / L2-cache layouts instead of locking onto one 1 MiB buffer's
+// THP or L2-set placement. Pin sample_size=16 so Divan's auto-tuner cannot freeze at sample_size=1
+// on 4 KiB writes (overridden by `--smoke`).
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn remote_admit_committed_try_read(bencher: Bencher, len: u64) {
-    let fixture = RemoteWriteThroughFixture::new(len);
+    let pool = FixturePool::new(POOLED_FIXTURES, || RemoteWriteThroughFixture::new(len));
     bencher
         .counter(BytesCount::new(len))
-        .with_inputs(|| fixture.next_version())
-        .bench_local_values(|version| fixture.admit_and_try_read(version));
+        .with_inputs(|| {
+            let lease = pool.acquire();
+            let version = lease.fixture().next_version();
+            (lease, Some(version))
+        })
+        .bench_local_refs(|(lease, version)| {
+            lease
+                .fixture()
+                .admit_and_try_read(version.take().expect("version generated once per input"));
+        });
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn t4_caching_write_through_put_read(bencher: Bencher, len: u64) {
-    let fixture = T4WriteThroughFixture::new(len);
+    let pool = FixturePool::new(POOLED_FIXTURES, || T4WriteThroughFixture::new(len));
     bencher
         .counter(BytesCount::new(len))
-        .bench_local(|| fixture.put_and_read());
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().put_and_read());
 }
