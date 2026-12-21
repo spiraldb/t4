@@ -1,6 +1,6 @@
 # t4 fuzzing
 
-Five targets, each run for an hour every Monday by
+Six targets, each run for an hour every Monday by
 `.github/workflows/fuzz.yml`, from an empty corpus: nothing is kept between
 runs. The same workflow runs the shuttle tests on fresh seeds (A failure,
 below).
@@ -142,6 +142,15 @@ checks the cache's consistency, not the bytes it would serve.
 Its cache's one file, real, gives the cache an I/O worker; no input reads or
 writes it, and the cache keeps no log. It builds without shuttle, where the
 in-memory disk doesn't exist.
+
+## `log_records`
+
+The persistence log's appended records (`doc/13-persistence.md`), after a
+valid header and base: raw bytes or sequences of path, add and free entries
+with valid or damaged headers, lengths, CRCs, truncation at the tail, and
+out-of-order or invalid chunk and version-id transitions. Each input is
+refused, replays a valid prefix when cut short at the last record, or leaves
+a consistent replayed state whose index and disk chunks agree.
 
 ## `shared_owner`
 

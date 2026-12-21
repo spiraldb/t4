@@ -42,6 +42,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "log_records"
+path = "fuzz_targets/log_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "shared_owner"
 path = "fuzz_targets/shared_owner.rs"
 test = false
