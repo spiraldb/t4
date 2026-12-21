@@ -49,6 +49,8 @@ impl OwnerListener {
         )?;
         let acceptor = Acceptor {
             listener: address.listen()?,
+            user: rustix::process::geteuid(),
+            max_live_sessions: Acceptor::MAX_LIVE_SESSIONS,
             stopping: std::sync::Arc::default(),
             sessions: std::sync::Arc::default(),
             cache,
@@ -109,22 +111,56 @@ struct Session {
 
 struct Acceptor {
     listener: UnixListener,
+    user: rustix::fs::Uid,
+    max_live_sessions: usize,
     stopping: std::sync::Arc<AtomicBool>,
     sessions: std::sync::Arc<Mutex<Vec<Session>>>,
     cache: Arc<ObjectCache>,
     first_file: FileIdentity,
 }
 
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+type AcceptedStream = std::os::unix::net::UnixStream;
+#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+type AcceptedStream = FrameSocket;
+
 impl Acceptor {
+    const MAX_LIVE_SESSIONS: usize = 256;
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
+
     fn run(self) {
-        for stream in self.listener.incoming() {
+        let mut incoming = self.listener.incoming();
+        self.accept_loop(&mut incoming, Self::back_off_on_accept_error);
+    }
+
+    fn accept_loop(
+        &self,
+        incoming: &mut impl Iterator<Item = std::io::Result<AcceptedStream>>,
+        mut on_accept_error: impl FnMut(),
+    ) {
+        while !self.stopping.load(Ordering::Acquire) {
+            let Some(stream) = incoming.next() else {
+                return;
+            };
             if self.stopping.load(Ordering::Acquire) {
                 return;
             }
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => {
+                    on_accept_error();
+                    continue;
+                }
+            };
             // A connection that fails here is gone: its client reads from the remote, or retries.
-            let Ok(socket) = stream.and_then(FrameSocket::new) else {
+            let Ok(socket) = OwnerAddress::admit_peer(stream, self.user).and_then(FrameSocket::new)
+            else {
                 continue;
             };
+            if !self.has_session_slot() {
+                continue;
+            }
             let socket = std::sync::Arc::new(socket);
             let shut = std::sync::Arc::downgrade(&socket);
             let session = ClientSession {
@@ -139,14 +175,39 @@ impl Acceptor {
             else {
                 continue;
             };
-            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-            sessions.retain(|session| !session.thread.is_finished());
-            sessions.push(Session {
-                socket: shut,
-                thread,
-            });
+            self.sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Session {
+                    socket: shut,
+                    thread,
+                });
         }
+    }
+
+    fn has_session_slot(&self) -> bool {
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions.retain(|session| !session.thread.is_finished());
+            sessions.len() < self.max_live_sessions
+        }
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let live = sessions
+                .iter()
+                .filter(|session| session.socket.strong_count() > 0)
+                .count();
+            live < self.max_live_sessions
+        }
+    }
+
+    fn back_off_on_accept_error() {
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        std::thread::sleep(Self::ACCEPT_ERROR_BACKOFF);
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        thread::yield_now();
     }
 }
 

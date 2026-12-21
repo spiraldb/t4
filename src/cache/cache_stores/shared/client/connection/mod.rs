@@ -221,7 +221,9 @@ impl OwnerConnection {
     }
 
     pub(super) fn span(&self, len: u64) -> Option<RegionSpan> {
-        self.region.as_ref().and_then(|region| region.span(len))
+        self.calls
+            .when_owner_live(|| self.region.as_ref().and_then(|region| region.span(len)))
+            .flatten()
     }
 
     pub(super) fn keep_until_ended(&self, read: u64, spans: Vec<RegionSpan>) {
@@ -328,6 +330,7 @@ impl CallTable {
             table: std::sync::Arc::clone(self),
             number,
             answer,
+            spun: false,
         })
     }
 
@@ -355,6 +358,11 @@ impl CallTable {
 
     fn owner_gone(&self) -> bool {
         self.calls().owner_gone
+    }
+
+    fn when_owner_live<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let calls = self.calls();
+        (!calls.owner_gone).then(f)
     }
 
     fn fail_all(&self) {
@@ -385,15 +393,33 @@ pub(super) struct WaitingCall {
     table: std::sync::Arc<CallTable>,
     number: u64,
     answer: Arc<TaskCompletion<OwnerFrame>>,
+    spun: bool,
+}
+
+impl WaitingCall {
+    fn poll_once(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        spin: impl FnOnce(&TaskCompletion<OwnerFrame>),
+    ) -> Poll<Result<OwnerFrame>> {
+        let this = self.get_mut();
+        if !this.spun {
+            this.spun = true;
+            spin(&this.answer);
+        }
+        this.answer.poll_result(cx)
+    }
 }
 
 impl Future for WaitingCall {
     type Output = Result<OwnerFrame>;
 
-    /// Waits a while before it leaves the task to sleep: answered meanwhile, it needs no wakeup.
+    /// Spins once on the first poll before leaving the task to sleep: answered meanwhile, it
+    /// needs no wakeup, while subsequent re-polls do not spin again.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _ = SpinWait::BEFORE_SLEEP.until(|| Ok::<_, Infallible>(self.answer.is_ready()));
-        self.answer.poll_result(cx)
+        self.poll_once(cx, |answer| {
+            let _ = SpinWait::BEFORE_SLEEP.until(|| Ok::<_, Infallible>(answer.is_ready()));
+        })
     }
 }
 
@@ -461,12 +487,33 @@ struct Traffic {
     taken: AtomicU64,
 }
 
+struct OwnerFramesShutdown<'a> {
+    frames: &'a mut OwnerFrames,
+    peer_closed: bool,
+}
+
+impl Drop for OwnerFramesShutdown<'_> {
+    fn drop(&mut self) {
+        // Mark `owner_gone` and shut the socket before touching `lent` so concurrent readers or
+        // in-flight fetches stop taking spans from `OwnerConnection::span`. Free `lent` only when
+        // `take_frames` observed peer socket EOF (`peer_closed`); on a client-side unwind or
+        // mid-stream decode error while the owner process may still be alive, keep `lent` pinned
+        // until `OwnerConnection` itself drops.
+        self.frames.calls.fail_all();
+        self.frames.frames.shut_down();
+        if self.peer_closed {
+            self.frames.lent.owner_gone();
+        }
+    }
+}
+
 impl OwnerFrames {
     fn run(mut self) {
-        let _ = self.take_frames();
-        self.calls.fail_all();
-        self.lent.owner_gone();
-        self.frames.shut_down();
+        let mut shutdown = OwnerFramesShutdown {
+            frames: &mut self,
+            peer_closed: false,
+        };
+        shutdown.peer_closed = shutdown.frames.take_frames().is_ok();
     }
 
     fn take_frames(&mut self) -> Result<()> {
@@ -496,5 +543,5 @@ impl OwnerFrames {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
 mod tests;
