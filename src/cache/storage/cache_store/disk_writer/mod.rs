@@ -7,6 +7,8 @@ use super::Tiers;
 use crate::cache::policy::Tier;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::Result;
+#[cfg(test)]
+use crate::io::sync::atomic::{AtomicBool, Ordering};
 use crate::io::sync::thread::{self, Thread, ThreadId};
 use crate::io::sync::{Arc, Condvar, Mutex, catch_foreign_unwind, mpsc};
 
@@ -19,7 +21,10 @@ pub(super) struct PendingDisk {
     batch_size: usize,
     queue: Mutex<DiskQueue>,
     changed: Condvar,
+    waker_spawn: Mutex<()>,
     waker_tx: OnceLock<mpsc::Sender<Vec<Waker>>>,
+    #[cfg(test)]
+    fail_waker_spawn: AtomicBool,
     #[cfg(feature = "simulation")]
     sim: Option<crate::sim::Simulation>,
 }
@@ -245,20 +250,66 @@ impl PendingDisk {
             batch_size,
             queue: Mutex::default(),
             changed: Condvar::new(),
+            waker_spawn: Mutex::new(()),
             waker_tx: OnceLock::new(),
+            #[cfg(test)]
+            fail_waker_spawn: AtomicBool::new(false),
             #[cfg(feature = "simulation")]
             sim,
         }
     }
 
-    fn install_waker_tx(&self, tx: mpsc::Sender<Vec<Waker>>) {
+    #[cfg(test)]
+    fn set_fail_waker_spawn(&self, fail: bool) {
+        self.fail_waker_spawn.store(fail, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn has_waker_thread(&self) -> bool {
+        self.waker_tx.get().is_some()
+    }
+
+    /// Lazily starts `t4-disk-waker` on the caller side before registering a landing waiter so
+    /// caches that never park in `waiting_landings` spawn zero extra threads and `t4-disk-writer`
+    /// never calls `Waker::wake()` inline. Returns `false` if OS thread creation fails (`EAGAIN`);
+    /// callers then decline to register a landing waiter rather than risking a writer deadlock.
+    fn ensure_waker(&self) -> bool {
+        #[cfg(feature = "simulation")]
+        if self.sim.is_some() {
+            return true;
+        }
+        if self.waker_tx.get().is_some() {
+            return true;
+        }
+        let _spawn_guard = self.waker_spawn.lock().unwrap();
+        if self.waker_tx.get().is_some() {
+            return true;
+        }
+        #[cfg(test)]
+        if self.fail_waker_spawn.load(Ordering::Acquire) {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel::<Vec<Waker>>();
+        if thread::Builder::new()
+            .name("t4-disk-waker".into())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    Self::wake_batch(batch);
+                }
+            })
+            .is_err()
+        {
+            return false;
+        }
         let _ = self.waker_tx.set(tx);
+        true
     }
 
     /// Invokes every waker with individual panic isolation. In threaded OS mode, dispatches
-    /// non-empty batches on the dedicated `t4-disk-waker` helper started at cache open so an
-    /// external `Waker::wake()` blocked on an executor task mutex can never prevent
-    /// `t4-disk-writer` from reaching `writer_finished` during cancellation or final `Drop`.
+    /// non-empty batches on the lazily-spawned `t4-disk-waker` helper (started by
+    /// `enqueue_landed` before registering any landing waiter) so an external `Waker::wake()`
+    /// blocked on an executor task mutex can never prevent `t4-disk-writer` from reaching
+    /// `writer_finished` during cancellation or final `Drop`.
     fn wake_all(&self, wakers: Vec<Waker>) {
         if wakers.is_empty() {
             return;
@@ -268,11 +319,13 @@ impl PendingDisk {
             Self::wake_batch(wakers);
             return;
         }
-        let tx = self
-            .waker_tx
-            .get()
-            .expect("t4-disk-waker started before t4-disk-writer");
-        let _ = tx.send(wakers);
+        debug_assert!(
+            self.waker_tx.get().is_some(),
+            "landing wakers cannot exist before ensure_waker initializes waker_tx"
+        );
+        if let Some(tx) = self.waker_tx.get() {
+            let _ = tx.send(wakers);
+        }
     }
 
     fn wake_batch(wakers: Vec<Waker>) {
@@ -340,6 +393,10 @@ impl PendingDisk {
                 }
                 if self.auto_step_if_enabled() > 0 {
                     continue;
+                }
+                if !self.ensure_waker() {
+                    let block = landed.take().expect("polled until ready, once");
+                    return Poll::Ready(Err(block));
                 }
                 // Clone outside `self.queue` so custom `RawWaker` vtables cannot deadlock.
                 let waker = context.waker().clone();
@@ -535,15 +592,6 @@ enum DiskWriterMode {
 
 impl DiskWriter {
     pub(super) fn start(tiers: Arc<Tiers>) -> std::io::Result<Self> {
-        let (waker_tx, waker_rx) = mpsc::channel::<Vec<Waker>>();
-        thread::Builder::new()
-            .name("t4-disk-waker".into())
-            .spawn(move || {
-                while let Ok(batch) = waker_rx.recv() {
-                    PendingDisk::wake_batch(batch);
-                }
-            })?;
-        tiers.disk().pending.install_waker_tx(waker_tx);
         let writing = Arc::clone(&tiers);
         let thread = thread::Builder::new()
             .name("t4-disk-writer".into())
@@ -879,5 +927,94 @@ impl Wake for WriterWake {
 
     fn wake_by_ref(self: &std::sync::Arc<Self>) {
         self.0.unpark();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use super::*;
+    use crate::cache::FileVersionId;
+    use crate::cache::read_output::ReadOutput;
+
+    fn landed_block(index: u32) -> LandedBlock {
+        let key = BlockKey::new(FileVersionId::new(1), index);
+        let mut pages = ReadOutput::new_zeroed_padding(0..4096).unwrap();
+        pages.copy_in(0, &[0xAB; 4096]);
+        LandedBlock::new(key, pages, None).expect("fresh landing has no lent slices")
+    }
+
+    struct RecordThreadWaker(mpsc::Sender<Option<String>>);
+
+    impl Wake for RecordThreadWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            let _ = self.0.send(thread::current().name().map(str::to_owned));
+        }
+    }
+
+    #[test]
+    fn lazy_waker_stays_unspawned_until_full_and_declines_cleanly_on_spawn_failure() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let pending = PendingDisk::new(
+                2,
+                NonZeroU32::MIN,
+                #[cfg(feature = "simulation")]
+                None,
+            );
+            let noop = futures_util::task::noop_waker();
+            let mut noop_cx = Context::from_waker(&noop);
+
+            // 1. Enqueuing when `PendingDisk` has room spawns zero `t4-disk-waker` threads.
+            assert!(matches!(
+                pin!(pending.enqueue_landed(landed_block(0)))
+                    .as_mut()
+                    .poll(&mut noop_cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(!pending.has_waker_thread());
+
+            // 2. If `t4-disk-waker` thread creation fails on a full queue, `enqueue_landed`
+            //    returns `Err(block)` without registering a waiter that could run inline.
+            pending.set_fail_waker_spawn(true);
+            let returned = match pin!(pending.enqueue_landed(landed_block(1)))
+                .as_mut()
+                .poll(&mut noop_cx)
+            {
+                Poll::Ready(Err(block)) => block,
+                other => panic!("expected declined Err(block), got {:?}", other.is_ready()),
+            };
+            returned.ended(None);
+            assert!(!pending.has_waker_thread());
+            assert!(
+                pending
+                    .queue
+                    .lock()
+                    .unwrap()
+                    .waiting_landings
+                    .entries
+                    .is_empty()
+            );
+
+            // 3. Once thread creation succeeds, polling a full queue lazily starts
+            //    `t4-disk-waker` and dispatches wakeups on that helper thread.
+            pending.set_fail_waker_spawn(false);
+            let (tx, rx) = mpsc::channel();
+            let waker = Waker::from(std::sync::Arc::new(RecordThreadWaker(tx)));
+            let mut wake_cx = Context::from_waker(&waker);
+            let mut parked = pin!(pending.enqueue_landed(landed_block(2)));
+            assert!(parked.as_mut().poll(&mut wake_cx).is_pending());
+            assert!(pending.has_waker_thread());
+
+            let batch = pending.take_batch().expect("queued block 0");
+            assert_eq!(batch.len(), 1);
+            assert_eq!(rx.recv().unwrap().as_deref(), Some("t4-disk-waker"));
+            assert!(matches!(
+                parked.as_mut().poll(&mut wake_cx),
+                Poll::Ready(Ok(()))
+            ));
+        });
     }
 }
