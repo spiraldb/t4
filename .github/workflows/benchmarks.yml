@@ -1,7 +1,7 @@
 name: Benchmarks
 
-# Main-branch runs are debounced by `.github/workflows/benchmarks-trigger.yml` (at most once
-# per 15-minute window when code or benchmark paths change). PRs opt in via the `benchmark`
+# Main-branch runs are scheduled daily by `.github/workflows/benchmarks-trigger.yml` (at most once
+# per 24 hours when code or benchmark paths change). PRs opt in via the `benchmark`
 # label — once labeled, subsequent pushes (`synchronize`) and reopens automatically re-run
 # paired bare-metal verification. Merge Queue runs (`merge_group`) execute paired bare-metal
 # verification when benchmark-relevant paths change. Ad-hoc / paired historical runs use

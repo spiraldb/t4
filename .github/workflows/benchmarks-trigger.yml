@@ -1,6 +1,6 @@
-# Polls `main` every 15 minutes and dispatches `benchmarks.yml` when `main` HEAD has moved on
-# benchmark-relevant paths since the last non-cancelled run. Caps post-merge bare-metal runs to
-# at most once per 15-minute window and keeps `benchmarks.yml` free of skipped no-op runs.
+# Polls `main` once per day (06:17 UTC) and dispatches `benchmarks.yml` when `main` HEAD has moved
+# on benchmark-relevant paths since the last successful `main` run. Caps post-merge bare-metal
+# runs to at most once per 24 hours and keeps `benchmarks.yml` free of skipped no-op runs.
 
 name: Benchmarks Trigger
 
@@ -10,7 +10,7 @@ concurrency:
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "17 6 * * *"
   workflow_dispatch: {}
 
 permissions:
