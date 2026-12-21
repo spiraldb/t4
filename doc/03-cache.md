@@ -203,9 +203,11 @@ chunk table the frame table.
     beside its e_tag, in memory only, from the first HEAD or GET that tells
     them; a listing doesn't. So a `head` of a listed file, or a `get_opts`
     that finds its bytes cached but no attributes, as after a restart, sends
-    one HEAD rather than answer that the object has none. A file opened by
-    `open_listed` is the exception: its caller asked that the store be asked
-    nothing, so its `If-Match` reads answer with none until a GET tells them.
+    one HEAD rather than answer that the object has none; reads at once may
+    each send it. A file opened by `open_listed`, and not named by a list
+    through the cache, is the exception: its caller asked that the store be
+    asked nothing, so its `If-Match` reads answer with none if no GET or HEAD
+    told them.
     A `FileHandle`'s reads carry no attributes and never ask.
 
 ## Rejected

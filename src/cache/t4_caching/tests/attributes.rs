@@ -80,7 +80,8 @@ fn a_listed_files_get_tells_its_attributes_and_a_head_does_where_none_is_sent() 
             assert_eq!(inner.take_asked(), asked);
         }
         list(&store);
-        read(&store, &read_first, GetOptions::default());
+        let (attributes, _) = read(&store, &read_first, GetOptions::default());
+        assert_eq!(attributes, csv("gzip"));
         assert_eq!(inner.take_asked(), [], "a later listing forgets none");
     });
 }
@@ -130,15 +131,26 @@ fn after_a_restart_a_listed_file_costs_one_head_and_an_opened_one_nothing() {
 #[test]
 fn a_write_through_the_cache_replaces_the_attributes() {
     TestSchedule::check(|| {
-        let (_dir, store, inner) = t4_caching();
         let path = Path::from("a");
         let data = file_bytes(100, 1);
-        for encoding in ["gzip", "zstd"] {
-            put_with(&store, &path, &data, csv(encoding));
-            let written = read(&store, &path, GetOptions::default());
-            assert_eq!(written, (csv(encoding), data.clone()));
+        for (write_through, asked) in [
+            (0, vec![Asked::Head, bounded(0..100)]),
+            (MIB, vec![Asked::Head]),
+        ] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let store = dir
+                .builder(&inner)
+                .with_write_through_limit(write_through)
+                .build()
+                .unwrap();
+            for encoding in ["gzip", "zstd"] {
+                put_with(&store, &path, &data, csv(encoding));
+                let written = read(&store, &path, GetOptions::default());
+                assert_eq!(written, (csv(encoding), data.clone()));
+                assert_eq!(inner.take_asked(), asked);
+            }
         }
-        assert!(!inner.take_asked().is_empty());
     });
 }
 
@@ -147,30 +159,104 @@ fn a_write_through_the_cache_replaces_the_attributes() {
 #[test]
 fn attributes_and_bytes_are_of_one_version_when_the_file_changed_behind_the_cache() {
     TestSchedule::check(|| {
-        let dir = CacheDirectory::new();
-        let inner = Arc::new(CountingStore::default());
-        let build = || {
-            dir.builder(&inner)
-                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
-                .build()
-                .unwrap()
-        };
         let path = Path::from("a");
         let (old, new) = (file_bytes(100, 1), file_bytes(100, 2));
-        put_with(inner.as_ref(), &path, &old, csv("gzip"));
-        read(&build(), &path, GetOptions::default());
+        for if_match in [false, true] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let build = || {
+                dir.builder(&inner)
+                    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                    .build()
+                    .unwrap()
+            };
+            put_with(inner.as_ref(), &path, &old, csv("gzip"));
+            let meta = block_on(inner.head(&path)).unwrap();
+            read(&build(), &path, GetOptions::default());
 
-        let store = build();
-        list(&store);
-        put_with(inner.as_ref(), &path, &new, csv("zstd"));
-        for _ in 0..2 {
-            let changed = read(&store, &path, GetOptions::default());
-            assert_eq!(changed, (csv("zstd"), new.clone()));
+            let store = build();
+            list(&store);
+            put_with(inner.as_ref(), &path, &new, csv("zstd"));
+            inner.take_asked();
+            if if_match {
+                let error = block_on(store.get_opts(&path, matching(&meta))).unwrap_err();
+                assert!(matches!(error, object_store::Error::Precondition { .. }));
+            } else {
+                let changed = read(&store, &path, GetOptions::default());
+                assert_eq!(changed, (csv("zstd"), new.clone()));
+            }
+            assert_eq!(inner.take_asked(), [Asked::Head, Asked::Get(None)]);
         }
+    });
+}
 
+#[test]
+fn a_head_of_a_listed_file_answers_with_the_version_the_store_holds_and_keeps_it() {
+    TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("a");
+        put_with(inner.as_ref(), &path, &file_bytes(100, 1), csv("gzip"));
         list(&store);
-        let head = block_on(store.get_opts(&path, GetOptions::new().with_head(true))).unwrap();
-        assert_eq!(head.attributes, csv("zstd"));
-        assert_eq!(head.meta, block_on(inner.head(&path)).unwrap());
+        put_with(inner.as_ref(), &path, &file_bytes(100, 2), csv("zstd"));
+        let stored = block_on(inner.head(&path)).unwrap();
+        inner.take_asked();
+        for asked in [vec![Asked::Head], vec![]] {
+            let options = GetOptions::new().with_head(true);
+            let head = block_on(store.get_opts(&path, options)).unwrap();
+            assert_eq!((head.attributes, head.meta), (csv("zstd"), stored.clone()));
+            assert_eq!(inner.take_asked(), asked);
+        }
+    });
+}
+
+/// What a GET told is its reader's, though the cache forgets it meanwhile.
+#[test]
+fn a_read_keeps_the_attributes_of_its_own_get() {
+    TestSchedule::check(|| {
+        let data = file_bytes(100, 1);
+        let path = Path::from("a");
+        for opened in [true, false] {
+            for evicted in [true, false] {
+                let dir = CacheDirectory::new();
+                let inner = Arc::new(CountingStore::default());
+                let store = dir
+                    .builder(&inner)
+                    .with_max_tracked_paths(1)
+                    .build()
+                    .unwrap();
+                put_with(inner.as_ref(), &path, &data, csv("gzip"));
+                let meta = block_on(inner.head(&path)).unwrap();
+                let options = if opened {
+                    store.open_listed(meta.clone());
+                    matching(&meta)
+                } else {
+                    list(&store);
+                    GetOptions::default()
+                };
+                let meanwhile = store.clone();
+                let mut unrelated = meta.clone();
+                unrelated.location = Path::from("b");
+                inner.next_body(move |body| {
+                    if evicted {
+                        stream::once(async move {
+                            meanwhile.open_listed(unrelated);
+                            Ok(body)
+                        })
+                        .boxed()
+                    } else {
+                        let write = meanwhile
+                            .put(&unrelated.location, PutPayload::new())
+                            .now_or_never();
+                        write.expect("written at once").unwrap();
+                        stream::once(async move { Ok(body) }).boxed()
+                    }
+                });
+                inner.take_asked();
+                let case = format!("opened={opened}, evicted={evicted}");
+                let answer = read(&store, &path, options);
+                assert_eq!(answer, (csv("gzip"), data.clone()), "{case}");
+                assert_eq!(inner.take_asked(), [bounded(0..100)], "{case}");
+            }
+        }
     });
 }

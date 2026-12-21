@@ -4,7 +4,7 @@ use bytes::Bytes;
 use object_store::{Extensions, GetRange, ObjectMeta};
 
 use super::T4Caching;
-use super::object_store_integration::ObjectRead;
+use super::object_store_integration::{KnownFile, ObjectRead};
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 use crate::cache::read_output::ReadOutput;
@@ -15,21 +15,21 @@ use crate::io::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct FileHandle {
     store: T4Caching,
-    meta: Arc<ObjectMeta>,
+    file: Arc<KnownFile>,
     bypass_cache: bool,
 }
 
 impl FileHandle {
-    pub(super) fn new(store: T4Caching, meta: Arc<ObjectMeta>, bypass_cache: bool) -> Self {
+    pub(super) fn new(store: T4Caching, file: Arc<KnownFile>, bypass_cache: bool) -> Self {
         Self {
             store,
-            meta,
+            file,
             bypass_cache,
         }
     }
 
     pub fn meta(&self) -> &ObjectMeta {
-        &self.meta
+        &self.file.meta
     }
 
     /// Synchronously reads `range` of the file (clamped to its end, as [`Self::read`] does) if
@@ -45,11 +45,11 @@ impl FileHandle {
         if self.bypass_cache {
             return None;
         }
-        let e_tag = self.meta.e_tag.as_deref()?;
-        let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.meta.size).ok()?;
-        let path = self.meta.location.as_ref().as_bytes();
+        let e_tag = self.file.meta.e_tag.as_deref()?;
+        let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.file.meta.size).ok()?;
+        let path = self.file.meta.location.as_ref().as_bytes();
         self.store
-            .try_read_memory_cached(path, e_tag, self.meta.size, range)
+            .try_read_memory_cached(path, e_tag, self.file.meta.size, range)
     }
 
     /// `range` of the file, clamped to its end. The bytes' address agrees with their file offset
@@ -59,7 +59,7 @@ impl FileHandle {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
-        let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.meta.size)?;
+        let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.file.meta.size)?;
         if self.bypass_cache {
             return self.read_from_inner(range, intent).await;
         }
@@ -74,10 +74,10 @@ impl FileHandle {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> Option<Bytes> {
-        let e_tag = self.meta.e_tag.as_deref()?;
-        let path = self.meta.location.as_ref().as_bytes();
+        let e_tag = self.file.meta.e_tag.as_deref()?;
+        let path = self.file.meta.location.as_ref().as_bytes();
         self.store
-            .try_read_resident_block(path, e_tag, self.meta.size, range, intent)
+            .try_read_resident_block(path, e_tag, self.file.meta.size, range, intent)
     }
 
     async fn read_slow(
@@ -116,21 +116,21 @@ impl FileHandle {
         extensions: &Extensions,
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Option<Bytes>> {
-        let Some(e_tag) = self.meta.e_tag.as_deref() else {
+        let Some(e_tag) = self.file.meta.e_tag.as_deref() else {
             return Ok(None);
         };
         let reader = ObjectRead {
             cache: &self.store,
-            meta: &self.meta,
+            file: &self.file,
             extensions,
         };
         match self
             .store
             .read_through_slow(
                 &reader,
-                self.meta.location.as_ref().as_bytes(),
+                self.file.meta.location.as_ref().as_bytes(),
                 e_tag,
-                self.meta.size,
+                self.file.meta.size,
                 range,
                 intent,
             )
@@ -152,7 +152,7 @@ impl FileHandle {
         }
         let reader = ObjectRead {
             cache: &self.store,
-            meta: &self.meta,
+            file: &self.file,
             extensions: &extensions,
         };
         let body = reader
