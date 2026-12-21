@@ -2,15 +2,13 @@
 //! with configurable completion ordering and fault injection.
 
 use std::collections::VecDeque;
-use std::io;
-use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use super::SimCore;
-use super::disk::SimOpenFile;
-use super::faults::{ChunkReadFault, FaultQueue};
+use super::faults::ChunkReadFault;
 use crate::io::common::{CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
+use crate::io::file_system::SimOpenFile;
 use crate::io::io_task::{FilePosition, WorkerRequest};
 use crate::io::sync::mpsc;
 
@@ -66,70 +64,38 @@ impl SimDriver {
     }
 
     fn complete_op(&self, entry: &SubmissionEntry) -> i32 {
+        let file = &self.files[entry.position().file() as usize];
+        if let Err(err) = file.check_active() {
+            return CompletionEvent::encode_io_result(Err(err));
+        }
         match *entry {
-            SubmissionEntry::Read {
-                buf_ptr,
-                buf_len,
-                at,
-                ..
-            } => {
-                if let Err(err) = self.files[at.file() as usize].check_active() {
-                    return Self::encode_io_error(&err);
-                }
-                let fault = self.core.faults().take_chunk_read();
-                let max_bytes = match fault {
-                    Some(ChunkReadFault::Error(kind)) => return -FaultQueue::raw_os_error(kind),
+            SubmissionEntry::Read { buf_len, .. } => {
+                let max_bytes = match self.core.faults().take_chunk_read() {
+                    Some(ChunkReadFault::Error(kind)) => {
+                        return -CompletionEvent::raw_os_error(kind);
+                    }
                     Some(ChunkReadFault::ShortRead(max_bytes)) => max_bytes,
                     None => buf_len as usize,
                 };
                 // SAFETY: `BackendLoop` owns the read buffer until this completion is reaped.
-                let buf = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        buf_ptr.cast::<MaybeUninit<u8>>(),
-                        buf_len as usize,
-                    )
-                };
-                match self.files[at.file() as usize].read_at_uninit_capped(
-                    buf,
-                    at.offset(),
-                    max_bytes,
-                ) {
-                    Ok(n) => {
-                        self.core.faults().record_chunk_read(n);
-                        n as i32
-                    }
-                    Err(err) => Self::encode_io_error(&err),
+                let done = unsafe { entry.execute_in_memory(file, Some(max_bytes)) };
+                if let Ok(n) = done {
+                    self.core.faults().record_chunk_read(n);
                 }
+                CompletionEvent::encode_io_result(done)
             }
-            SubmissionEntry::Write {
-                buf_ptr,
-                buf_len,
-                at,
-                ..
-            } => {
-                if let Err(err) = self.files[at.file() as usize].check_active() {
-                    return Self::encode_io_error(&err);
-                }
-                let fault = self.core.faults().take_chunk_write();
-                if let Some(kind) = fault {
-                    return -FaultQueue::raw_os_error(kind);
+            SubmissionEntry::Write { .. } => {
+                if let Some(kind) = self.core.faults().take_chunk_write() {
+                    return -CompletionEvent::raw_os_error(kind);
                 }
                 // SAFETY: `BackendLoop` owns the write buffer until this completion is reaped.
-                let bytes = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len as usize) };
-                match self.files[at.file() as usize].write_at(bytes, at.offset()) {
-                    Ok(n) => {
-                        self.core.faults().record_chunk_write(n);
-                        n as i32
-                    }
-                    Err(err) => Self::encode_io_error(&err),
+                let done = unsafe { entry.execute_in_memory(file, None) };
+                if let Ok(n) = done {
+                    self.core.faults().record_chunk_write(n);
                 }
+                CompletionEvent::encode_io_result(done)
             }
         }
-    }
-
-    fn encode_io_error(err: &io::Error) -> i32 {
-        -err.raw_os_error()
-            .unwrap_or_else(|| FaultQueue::raw_os_error(err.kind()))
     }
 
     fn file(&self, at: FilePosition) -> Result<&SimOpenFile> {

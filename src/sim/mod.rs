@@ -13,7 +13,6 @@
 //! [`Simulation::run_until_idle`], and [`Simulation::advance_time`].
 
 mod clock;
-mod disk;
 mod driver;
 mod faults;
 mod rng;
@@ -29,17 +28,16 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 
 pub(crate) use clock::SimClock;
-pub(crate) use disk::{SimFileSystem, SimOpenFile};
 pub(crate) use driver::SimDriver;
+pub(crate) use faults::LogAppendFault;
 pub use faults::{IoCompletionOrder, SimIoStats};
 
-use disk::SimDisk;
-use faults::{ChunkReadFault, FaultQueue, LogAppendFault};
+use faults::{ChunkReadFault, FaultQueue};
 use rng::SimRng;
 
 use crate::io::common::{BackendLoop, DeferredCompletion};
 use crate::io::error::Error;
-use crate::io::file_system::FileSystem;
+use crate::io::file_system::{FileSystem, InMemoryDisk};
 use crate::io::time::Clock;
 
 /// Cooperative background writer task hosted by a [`Simulation`] without an OS thread.
@@ -91,7 +89,7 @@ impl Simulation {
         let core = Arc::new(SimCore {
             seed,
             clock: SimClock::default(),
-            disk: Mutex::new(SimDisk::new(seed, initial_boot_id)),
+            disk: Arc::new(Mutex::new(InMemoryDisk::new(seed, initial_boot_id))),
             faults: Mutex::new(FaultQueue::default()),
             manual_stepping: AtomicBool::new(manual_stepping),
             next_submission_seq: AtomicU64::new(1),
@@ -264,14 +262,14 @@ impl Simulation {
     }
 
     pub(crate) fn file_system(&self) -> FileSystem {
-        FileSystem::from_sim(SimFileSystem::new(Arc::clone(&self.core)))
+        FileSystem::from_sim(Arc::clone(&self.core.disk), Arc::clone(&self.core))
     }
 }
 
 pub(crate) struct SimCore {
     seed: u64,
     clock: SimClock,
-    disk: Mutex<SimDisk>,
+    disk: Arc<Mutex<InMemoryDisk>>,
     faults: Mutex<FaultQueue>,
     manual_stepping: AtomicBool,
     next_submission_seq: AtomicU64,
@@ -787,7 +785,20 @@ impl SimCore {
         }
     }
 
-    pub(super) fn disk(&self) -> MutexGuard<'_, SimDisk> {
+    pub(crate) fn clock_now(&self) -> Duration {
+        self.clock.now()
+    }
+
+    pub(crate) fn take_log_append_fault(&self) -> Option<LogAppendFault> {
+        self.faults().take_log_append()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disk_arc(&self) -> &Arc<Mutex<InMemoryDisk>> {
+        &self.disk
+    }
+
+    fn disk(&self) -> MutexGuard<'_, InMemoryDisk> {
         self.disk.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

@@ -1,7 +1,6 @@
 //! An operation reaches the disk only when it completes, so reads see writes in completion order.
 
 use std::collections::VecDeque;
-use std::mem::MaybeUninit;
 
 use shuttle::rand::{Rng, thread_rng};
 
@@ -21,66 +20,8 @@ pub(crate) struct SimulatedDriver {
 }
 
 struct InflightOp {
-    op: SimOp,
-    user_data: u64,
+    entry: SubmissionEntry,
     waits_left: u32,
-}
-
-enum SimOp {
-    Read {
-        buf_ptr: *mut u8,
-        buf_len: u32,
-        at: FilePosition,
-    },
-    /// The writer's buffer, not a copy: a file opened for direct I/O refuses unaligned bytes.
-    Write {
-        buf_ptr: *const u8,
-        buf_len: u32,
-        at: FilePosition,
-    },
-}
-
-impl SimOp {
-    /// `push` checked the file is the worker's.
-    fn complete(&self, files: &[OpenFile]) -> i32 {
-        let done = match *self {
-            Self::Read {
-                buf_ptr,
-                buf_len,
-                at,
-            } => {
-                // SAFETY: the backend loop keeps the buffer alive and untouched until this completes;
-                // `MaybeUninit<u8>` allows uninitialized bytes in the lent output buffer.
-                let buf = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        buf_ptr.cast::<MaybeUninit<u8>>(),
-                        buf_len as usize,
-                    )
-                };
-                files[at.file() as usize].read_at_uninit(buf, at.offset())
-            }
-            Self::Write {
-                buf_ptr,
-                buf_len,
-                at,
-            } => {
-                // SAFETY: the backend loop keeps the buffer alive and unchanged until this completes.
-                let bytes = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len as usize) };
-                files[at.file() as usize].write_at(bytes, at.offset())
-            }
-        };
-        #[cfg(unix)]
-        const EIO: i32 = libc::EIO;
-        #[cfg(windows)]
-        const EIO: i32 = 1117; // ERROR_IO_DEVICE
-        #[cfg(not(any(unix, windows)))]
-        const EIO: i32 = 5;
-
-        match done {
-            Ok(len) => len as i32,
-            Err(error) => -error.raw_os_error().unwrap_or(EIO),
-        }
-    }
 }
 
 impl IoDriver for SimulatedDriver {
@@ -89,46 +30,9 @@ impl IoDriver for SimulatedDriver {
     }
 
     fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
-        let (op, user_data) = match entry {
-            SubmissionEntry::Read {
-                buf_ptr,
-                buf_len,
-                at,
-                user_data,
-            } => {
-                self.file(at)?;
-                (
-                    SimOp::Read {
-                        buf_ptr,
-                        buf_len,
-                        at,
-                    },
-                    user_data,
-                )
-            }
-            SubmissionEntry::Write {
-                buf_ptr,
-                buf_len,
-                at,
-                user_data,
-            } => {
-                self.file(at)?;
-                (
-                    SimOp::Write {
-                        buf_ptr,
-                        buf_len,
-                        at,
-                    },
-                    user_data,
-                )
-            }
-        };
+        self.file(entry.position())?;
         let waits_left = thread_rng().gen_range(0..=MAX_WAITS);
-        self.inflight.push(InflightOp {
-            op,
-            user_data,
-            waits_left,
-        });
+        self.inflight.push(InflightOp { entry, waits_left });
         Ok(())
     }
 
@@ -153,9 +57,12 @@ impl IoDriver for SimulatedDriver {
                 inflight.waits_left -= 1;
                 return true;
             }
+            let file = &files[inflight.entry.position().file() as usize];
+            // SAFETY: `BackendLoop` keeps the buffer alive and untouched until this completes.
+            let done = unsafe { inflight.entry.execute_in_memory(file, None) };
             completions.push_back(CompletionEvent {
-                user_data: inflight.user_data,
-                result: inflight.op.complete(files),
+                user_data: inflight.entry.user_data(),
+                result: CompletionEvent::encode_io_result(done),
             });
             false
         });
