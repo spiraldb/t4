@@ -51,10 +51,32 @@ impl FileSystem {
         Ok(OpenFile(file))
     }
 
-    /// Every write through it lands at the file's end.
-    pub(crate) fn open_to_append(&self, path: &Path) -> io::Result<OpenFile> {
-        let file = File::options().append(true).open(path)?;
+    /// Creates or truncates `path`, writes `bytes`, and returns a read-append handle to that
+    /// exact inode so it stays readable for compaction and appendable across `rename`.
+    pub(crate) fn write_and_open_read_append(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> io::Result<OpenFile> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path)?;
+        file.set_len(0)?;
+        file.write_all(bytes)?;
         Ok(OpenFile(file))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(FileIdentity::new(meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn file_identity(&self, _path: &Path) -> io::Result<FileIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     pub(crate) fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -66,6 +88,7 @@ impl FileSystem {
     }
 
     /// Made, or truncated: nothing the cache writes is synced (`doc/13-persistence.md`).
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::fs::write(path, bytes)
     }

@@ -51,6 +51,7 @@ pub struct CacheBuilder<T> {
     memory_capacity: Option<u64>,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
+    max_log_bytes: u64,
     queue_depth: u32,
     direct_io: bool,
     placement: Option<PlacementMaker>,
@@ -79,6 +80,7 @@ impl<T> CacheBuilder<T> {
             memory_capacity: None,
             disk_files: Vec::new(),
             log_file: None,
+            max_log_bytes: Self::DEFAULT_MAX_LOG_BYTES,
             queue_depth: 64,
             direct_io: true,
             placement: None,
@@ -132,6 +134,8 @@ impl<T> CacheBuilder<T> {
     pub const DEFAULT_UNLOADED_GET_TIME: Duration = Duration::from_millis(32);
     /// The default read policy's normal GET, so that merging never undoes its split.
     pub const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
+    /// Default appended log record bytes before online compaction runs: 64 MiB.
+    pub const DEFAULT_MAX_LOG_BYTES: u64 = 64 << 20;
     /// How long a cache built for sharing tries to reach its owner before `Error::Busy`: an
     /// owner starting or leaving refuses connections a while.
     pub const OWNER_WAIT: Duration = Duration::from_secs(10);
@@ -152,10 +156,21 @@ impl<T> CacheBuilder<T> {
 
     /// The disk tier's log, which lets a cache built again on the same files keep their blocks.
     /// Unless set there is no log, and each build starts cold. Its directory must exist, and the
-    /// log is rewritten through `<log>.tmp` beside it. A log names its cache files, so a build
-    /// on other files never takes it back.
+    /// log is rewritten through `<log>.tmp` beside it. The running cache (or shared-mode owner)
+    /// must exclusively own both pathnames while open. External processes must not modify or
+    /// replace them. A log names its cache files, so a build on other files never takes it back.
     pub fn with_log_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.log_file = Some(path.into());
+        self
+    }
+
+    /// Sets the appended-record byte threshold that triggers online log compaction between
+    /// disk-writer batches. Compaction rebases through `<log>.tmp` once appended records reach
+    /// `max_bytes` or the current base size, whichever is larger. A batch record or final drop
+    /// flush may exceed `max_bytes` before the next compaction or build. Defaults to
+    /// [`Self::DEFAULT_MAX_LOG_BYTES`] (64 MiB); must be greater than 0.
+    pub fn with_max_log_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_log_bytes = max_bytes;
         self
     }
 
@@ -246,6 +261,8 @@ impl<T> CacheBuilder<T> {
                 "persistence and multiprocess sharing require a disk file",
             ));
         }
+        let max_log_bytes = NonZeroU64::new(self.max_log_bytes)
+            .ok_or(crate::Error::InvalidArgument("max log bytes must be > 0"))?;
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
         if let Some(timeout) = self.in_flight_wait_timeout {
@@ -280,6 +297,7 @@ impl<T> CacheBuilder<T> {
             self.placement,
         );
         tiers.set_clock(self.clock.clone());
+        tiers.set_max_log_bytes(max_log_bytes);
         tiers.set_in_flight_wait_timeout(self.in_flight_wait_timeout);
         tiers.set_sleep(self.sleep.clone());
         #[cfg(unix)]
@@ -327,6 +345,7 @@ impl<T> fmt::Debug for CacheBuilder<T> {
         s.field("memory_capacity", &self.memory_capacity)
             .field("disk_files", &self.disk_files)
             .field("log_file", &self.log_file)
+            .field("max_log_bytes", &self.max_log_bytes)
             .field("queue_depth", &self.queue_depth)
             .field("direct_io", &self.direct_io)
             .field("in_flight_wait_timeout", &self.in_flight_wait_timeout)

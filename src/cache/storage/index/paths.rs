@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::ops::ControlFlow;
+
 use bbtree::BBTreeMap;
 
 pub(super) use super::file_version::FileVersion;
@@ -133,6 +136,24 @@ impl PathTable {
         self.next_id.store(next_id, Ordering::Relaxed);
     }
 
+    /// Retires every path whose current version id is absent from `keep`.
+    ///
+    /// Callers hold the persistence log lock so `name` cannot race with this retirement;
+    /// matching `entry.id == id` in `remove_if` still avoids removing a newer version.
+    pub(in crate::cache) fn retain_versions(&self, keep: &HashSet<u64>) {
+        let mut retired: Vec<(Box<[u8]>, FileVersionId)> = Vec::new();
+        self.paths.scan::<Box<[u8]>, ()>(.., |path, entry| {
+            if !keep.contains(&entry.id.get()) {
+                retired.push((path.clone(), entry.id));
+            }
+            ControlFlow::Continue(())
+        });
+        for (path, id) in retired {
+            self.paths
+                .remove_if(path.as_ref(), |_, entry| entry.id == id);
+        }
+    }
+
     /// `Relaxed` hands out each id once: every change to `next_id` is a read-modify-write.
     fn take_fresh_id(&self) -> FileVersionId {
         let mut id = self.next_id.load(Ordering::Relaxed);
@@ -260,6 +281,34 @@ mod tests {
                 table.resolve(b"p", Some("v1"), FileVersion::MAX_SIZE + 1),
                 Err(UncacheableObject::TooLarge)
             );
+        });
+    }
+
+    #[test]
+    fn retain_versions_retires_unlisted_paths_and_next_resolve_takes_fresh_id() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let table = PathTable::new();
+            let keep_a = id_of(&table, "a", "v1", 100);
+            let drop_b = id_of(&table, "b", "v1", 100);
+            let keep_c = id_of(&table, "c", "v1", 100);
+            let next_before = table.next_id();
+
+            let keep = HashSet::from([keep_a.get(), keep_c.get()]);
+            table.retain_versions(&keep);
+
+            assert_eq!(
+                table.find(b"a", "v1", 100).map(FileVersion::id),
+                Some(keep_a)
+            );
+            assert_eq!(table.find(b"b", "v1", 100), None);
+            assert_eq!(
+                table.find(b"c", "v1", 100).map(FileVersion::id),
+                Some(keep_c)
+            );
+
+            let fresh_b = id_of(&table, "b", "v1", 100);
+            assert_ne!(fresh_b, drop_b);
+            assert!(fresh_b.get() >= next_before);
         });
     }
 

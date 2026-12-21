@@ -58,7 +58,7 @@ impl ObjectCache {
         let mut changes = tiers.disk().files.log().map(|log| log.changes());
         if tiers.blocks.replace_if(block, from, to) {
             if let Some(log) = &mut changes {
-                log.free(on_disk.chunk());
+                log.free(block.file_version(), on_disk.chunk());
             }
             on_disk.unpublish();
             drop(changes);
@@ -181,6 +181,13 @@ impl Tiers {
                 }
                 PendingWrite::Landed(landed) => DiskMove::Landed(landed),
             };
+            if files
+                .log()
+                .is_some_and(|log| !log.knows_version(moving.block().file_version()))
+            {
+                self.discard_unlogged(moving);
+                continue;
+            }
             let Some(writer) = self.allocate_disk() else {
                 self.leave_unmoved(moving, &mut kept);
                 continue;
@@ -205,14 +212,22 @@ impl Tiers {
         let frees_logged = files.log().is_none_or(|log| log.changes().flush().is_ok());
         if !frees_logged {
             files.chunks().close();
-        }
-        if !frees_logged || writes.is_empty() {
             leave_all(moves, &mut kept);
             return kept;
         }
-        let write_ok = files.write_batch(writes).await.is_ok();
-        if !self.verify_disk_intact() || !write_ok {
+        if writes.is_empty() {
             leave_all(moves, &mut kept);
+            self.compact_log_if_needed();
+            return kept;
+        }
+        let write_ok = files.write_batch(writes).await.is_ok();
+        if !self.verify_disk_intact() {
+            leave_all(moves, &mut kept);
+            return kept;
+        }
+        if !write_ok {
+            leave_all(moves, &mut kept);
+            self.compact_log_if_needed();
             return kept;
         }
         let Some(unquarantined) = files.hold_unquarantined() else {
@@ -253,7 +268,31 @@ impl Tiers {
         for (chunk, block) in admitted {
             self.placement.on_admit(Tier::Disk, chunk, block);
         }
+        self.compact_log_if_needed();
         kept
+    }
+
+    fn discard_unlogged(&self, moving: DiskMove<'_>) {
+        match moving {
+            DiskMove::Victim(victim) => {
+                self.forget_if_closed(
+                    victim.unpublish(),
+                    victim.block(),
+                    Location::Memory(victim.chunk()),
+                );
+            }
+            DiskMove::Landed(landed) => self.leave_uncached(landed),
+        }
+    }
+
+    fn compact_log_if_needed(&self) {
+        let files = &self.disk().files;
+        if let Some(log) = files.log()
+            && !files.is_quarantined()
+            && log.compact_if_needed(&self.paths).is_err()
+        {
+            files.chunks().close();
+        }
     }
 
     fn leave_unmoved(&self, moving: DiskMove<'_>, kept: &mut Vec<(ChunkId, BlockKey)>) {
@@ -331,7 +370,7 @@ impl Tiers {
         let chunk = victim.chunk();
         let closed = victim.unpublish();
         if closed && let Some(log) = &mut changes {
-            log.free(chunk);
+            log.free(victim.block().file_version(), chunk);
         }
         self.forget_if_closed(closed, victim.block(), Location::Disk(chunk))
     }

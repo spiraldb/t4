@@ -90,39 +90,65 @@ bytes.
    dropping the cache, which sits in libspiral behind a C ABI with no call
    to end it (`10-spiral-integration.md`, decision 7).
 
-6. **A drop appends what it holds; the next build rebases.**
+6. **A drop appends what it holds; builds and online compaction rebase.**
    - As the cache drops, its writer writes what waits for disk and is
      joined, its tier closes, and it appends the entries it holds: the
      last batch's adds, which a kill loses.
    - As the next cache builds, it takes the log back, then writes it again
      as a base alone with its own boot id, renamed into place, before it
      writes a chunk, so that each record appended after applies to it.
-     This is the log's only compaction. A build that can't take the log
-     back claims its files first (decision 13), then writes an empty base.
+     While the cache runs, the disk writer also rebases the log online
+     between batches once appended records reach the configured bound
+     (decision 8). A build that can't take the log back claims its files
+     first (decision 13), then writes an empty base.
 
 7. **Replay checks every field, as stage 1 checks the snapshot.** The
    header must match: format, block size, chunks per file, and each cache
    file, in order, by device, inode, creation time and owner (decision
    13). An add must find its
    chunk free, a free its chunk held, a path a version id never given
-   before. No base is written while the cache runs (decision 8), so no
-   entry races one. A record whose 12-byte header (non-zero 32-bit length,
+   before. Online compaction (decision 8) holds the log's append lock
+   between disk writer batches and retires versions absent from the new
+   base, so no entry races a rebased base. A record whose 12-byte header
+   (non-zero 32-bit length,
    body CRC32C, and header CRC32C) or declared body runs past the file's
    end ends replay there: a kill can cut the last write.
    A complete record failing its CRC starts cold, even the last one:
    records after corruption may hold frees. Any other failed check starts
    cold too: a cold start costs refills, never wrong bytes.
 
-8. **The log grows until the next build** (the user, 16 Nov 2026: keep
-   it simple). Nothing compacts it while the cache runs; the next build
-   does (decision 6). It grows about 25 bytes a MiB written to disk (an
-   add, a later free, a share of its record) and some 150 bytes a version
-   the cache names, cached on disk or not. That is 5 MB
-   for a heavy desktop session that writes its 20 GiB tier ten times
-   over, and 6 GB for a server filling at 100 MB/s for a month. The next
-   build replays all of it, after a clean exit as after a kill: if an
-   entry costs what taking back a base block does (70 to 90 ns,
-   Measured), some 30 ms and 40 s.
+8. **Bounded online compaction (`CacheBuilder::with_max_log_bytes`).**
+   The log grows about 25 bytes a MiB written to disk (an add, a later
+   free, a share of its record) and some 150 bytes a version the cache
+   names, cached on disk or not. Without compaction while running, a
+   server filling at 100 MB/s for a month would accumulate ~6 GB of log
+   and ~40 s of replay at the next build.
+   Compaction runs between disk-writer batches under the log's append lock
+   once appended records reach `max_log_bytes.max(base_bytes)` (default 64
+   MiB via `CacheBuilder::DEFAULT_MAX_LOG_BYTES`). It flushes pending
+   entries, checks `base_bytes + appended_bytes` on the retained open
+   descriptor before allocating the replay buffer, and replays every record
+   from that descriptor completely, rejecting any torn tail. Next it writes
+   and opens `<log>.tmp` for read and append, checks that `<log>` still
+   matches the open descriptor, and renames `<log>.tmp` into place while
+   retaining the new descriptor. POSIX `rename` has no destination-inode
+   compare-and-swap, so the running cache (or shared-mode owner) must
+   exclusively own `<log>` and `<log>.tmp` while open.
+   Comparing against `max_log_bytes.max(base_bytes)` amortizes base-rewrite
+   bytes against appended bytes even for tiny limits or large bases. Each
+   pass still replays the full log and sorts active versions and blocks.
+   A base omits versions with no blocks on disk and replaced versions, so
+   compaction retires omitted versions from `PathTable` under the same
+   lock. Pre-compaction memory victims or landings of omitted versions are
+   dropped instead of written to disk. Future reads of retired paths
+   allocate a fresh version id `>= next_id`.
+   Temporary-file write or rename errors leave the existing log intact. An
+   incomplete, mismatched, or corrupt live log makes best-effort writes to
+   truncate the open append descriptor to zero bytes (never unlinking
+   `<log>` by pathname) and zero cache-file owner stamps for cold recovery
+   on restart. In all error cases, appends are permanently disabled
+   (releasing pending metadata) and disk writes close gracefully (decision
+   12).
 
 9. **Disk writes leave the read path.** Today a read that fills a block
    returns once the block is on disk (`cache_landed`, in
@@ -258,13 +284,11 @@ build with the snapshot removed is the baseline.
   2026). It survives a machine crash too, but costs a sync each time and a
   reserve of free chunks: a full tier evicts only when an allocation finds
   none, so with freed chunks held back it would evict for nothing.
-- **Compaction while the cache runs,** writing the log again as a base
-  once it passes twice its base's size. It bounds the log and the next
-  build's replay, but the base is captured while promotions and path
-  changes go on, so replay must let a free find its chunk free already,
-  and a path come twice. A log that only grows, compacted as the next
-  cache builds, is simpler (the user, 16 Nov 2026), and grows slowly
-  (decision 8).
+- **Lock-free concurrent base snapshots while appends run.** Capturing
+  a base without holding the log's append lock would force replay to
+  tolerate duplicate frees and duplicate paths. Compacting on the single
+  disk writer thread under the append lock keeps the log format and
+  strict replay rules unchanged (decision 8).
 - **Writing the log again as a base at a drop.** Its next build does it
   anyway.
 - **A clean mark, keeping the disk tier across a planned reboot** (built
@@ -298,11 +322,6 @@ build with the snapshot removed is the baseline.
 
 - **A checksum of each block in its add,** if cold starts after reboots
   turn out costly (Rejected).
-- **A bound on the log while the cache runs,** if a long-lived server's
-  log grows too large or its replay at the next build too slow (decision
-  8).
-  Either compaction (Rejected), or a cap past which the log is removed
-  and the process keeps nothing across a kill, as in stage 1.
 
 ## Build order
 

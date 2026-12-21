@@ -24,3 +24,4 @@ pub(in crate::cache) use in_flight::WaitTimer;
 pub(in crate::cache) use index::FileVersion;
 #[cfg(feature = "object-store")]
 pub(in crate::cache) use index::PathTable;
+pub(in crate::cache) use persistence::PersistenceLog;

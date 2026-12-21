@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
@@ -141,6 +141,13 @@ impl CacheFiles {
         self.kept.take()
     }
 
+    pub(in crate::cache) fn with_max_log_bytes(mut self, max_log_bytes: NonZeroU64) -> Self {
+        if let Some(log) = &mut self.log {
+            log.set_max_log_bytes(max_log_bytes);
+        }
+        self
+    }
+
     #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache) fn keeping_free(mut self, keep_free: u64) -> Self {
         if let Some(headroom) = &mut self.headroom {
@@ -248,7 +255,7 @@ impl CacheFiles {
                 && victim.unpublish()
             {
                 if let Some(log) = &mut changes {
-                    log.free(chunk);
+                    log.free(victim.block().file_version(), chunk);
                 }
                 forget(victim.block(), chunk);
             }
