@@ -1,5 +1,7 @@
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
+#[cfg(feature = "query-bench")]
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -8,10 +10,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use clap::ValueEnum;
+#[cfg(feature = "query-bench")]
 use foyer::{BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder};
+#[cfg(feature = "query-bench")]
 use kismet_cache::{CacheBuilder, CacheHitAction};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+#[cfg(feature = "query-bench")]
 use sha2::{Digest, Sha256};
 use t4::T4Caching;
 use t4::policy::{Admit, FixedPlacementPolicy};
@@ -24,10 +29,13 @@ pub enum DiskCacheKind {
     /// t4, every block on disk: direct I/O through io_uring.
     T4,
     /// foyer as shipped: through the page cache, pread on tokio's blocking pool.
+    #[cfg(feature = "query-bench")]
     Foyer,
     /// foyer with `O_DIRECT` and its io_uring engine. Linux only.
+    #[cfg(feature = "query-bench")]
     FoyerTuned,
     /// Kismet as spiraldb runs it: a file per block in 64 shard folders.
+    #[cfg(feature = "query-bench")]
     Kismet,
     /// Reference: a plain file in the page cache, read with pread. Reads no drive.
     PageCache,
@@ -72,7 +80,9 @@ impl Blocks {
 
 pub enum DiskCache {
     T4(T4Blocks),
+    #[cfg(feature = "query-bench")]
     Foyer(FoyerBlocks),
+    #[cfg(feature = "query-bench")]
     Kismet(KismetBlocks),
     PageCache(PageCacheBlocks),
 }
@@ -88,12 +98,14 @@ impl DiskCache {
         let capacity = (blocks.count() + blocks.count() / 8 + 64) * Blocks::SIZE;
         Ok(match kind {
             DiskCacheKind::T4 => Self::T4(T4Blocks::new(dirs, capacity, blocks, source, io_depth)?),
+            #[cfg(feature = "query-bench")]
             DiskCacheKind::Foyer | DiskCacheKind::FoyerTuned => {
                 let dir = Self::single_dir(kind, dirs)?;
                 let tuned = kind == DiskCacheKind::FoyerTuned;
                 Self::Foyer(FoyerBlocks::open(dir.join("foyer"), capacity, tuned, io_depth).await?)
             }
             // Random keys overfill some of Kismet's even shards: twice the room keeps every block.
+            #[cfg(feature = "query-bench")]
             DiskCacheKind::Kismet => {
                 let dir = Self::single_dir(kind, dirs)?;
                 Self::Kismet(KismetBlocks::new(dir.join("kismet"), 2 * capacity)?)
@@ -117,27 +129,45 @@ impl DiskCache {
         matches!(self, Self::PageCache(_))
     }
 
+    /// foyer fills one block at a time, so its flushers keep up.
+    pub fn fills_serially(&self) -> bool {
+        #[cfg(feature = "query-bench")]
+        {
+            matches!(self, Self::Foyer(_))
+        }
+        #[cfg(not(feature = "query-bench"))]
+        {
+            false
+        }
+    }
+
     pub async fn fill(self: &Arc<Self>, index: u64, blocks: &Blocks) -> Result<(), Error> {
         match &**self {
             // A read fetches the block and lands it on disk, as the policy says.
             Self::T4(cache) => cache.read(index).await.map(drop),
+            #[cfg(feature = "query-bench")]
             Self::Foyer(cache) => cache.fill(index, blocks.bytes(index)).await,
-            Self::Kismet(_) | Self::PageCache(_) => {
-                let cache = Arc::clone(self);
-                let value = blocks.bytes(index);
-                tokio::task::spawn_blocking(move || match &*cache {
-                    Self::Kismet(kismet) => kismet.put(index, &value),
-                    Self::PageCache(file) => file.write(index, &value),
-                    _ => unreachable!("matched as blocking above"),
-                })
-                .await?
-            }
+            #[cfg(feature = "query-bench")]
+            Self::Kismet(_) => self.fill_blocking(index, blocks.bytes(index)).await,
+            Self::PageCache(_) => self.fill_blocking(index, blocks.bytes(index)).await,
         }
+    }
+
+    async fn fill_blocking(self: &Arc<Self>, index: u64, value: Bytes) -> Result<(), Error> {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || match &*cache {
+            #[cfg(feature = "query-bench")]
+            Self::Kismet(kismet) => kismet.put(index, &value),
+            Self::PageCache(file) => file.write(index, &value),
+            _ => unreachable!("matched as blocking above"),
+        })
+        .await?
     }
 
     /// foyer reopens to empty its memory tier; the reference syncs so its pages stay cached clean.
     pub async fn settled(self) -> Result<Self, Error> {
         match self {
+            #[cfg(feature = "query-bench")]
             Self::Foyer(cache) => Ok(Self::Foyer(cache.reopened().await?)),
             Self::PageCache(file) => {
                 file.file.sync_all()?;
@@ -150,17 +180,23 @@ impl DiskCache {
     pub async fn read(self: &Arc<Self>, index: u64) -> Result<Option<Bytes>, Error> {
         match &**self {
             Self::T4(cache) => cache.read(index).await.map(Some),
+            #[cfg(feature = "query-bench")]
             Self::Foyer(cache) => cache.read(index).await,
-            Self::Kismet(_) | Self::PageCache(_) => {
-                let cache = Arc::clone(self);
-                tokio::task::spawn_blocking(move || match &*cache {
-                    Self::Kismet(kismet) => kismet.get(index),
-                    Self::PageCache(file) => file.read(index).map(Some),
-                    _ => unreachable!("matched as blocking above"),
-                })
-                .await?
-            }
+            #[cfg(feature = "query-bench")]
+            Self::Kismet(_) => self.read_blocking(index).await,
+            Self::PageCache(_) => self.read_blocking(index).await,
         }
+    }
+
+    async fn read_blocking(self: &Arc<Self>, index: u64) -> Result<Option<Bytes>, Error> {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || match &*cache {
+            #[cfg(feature = "query-bench")]
+            Self::Kismet(kismet) => kismet.get(index),
+            Self::PageCache(file) => file.read(index).map(Some),
+            _ => unreachable!("matched as blocking above"),
+        })
+        .await?
     }
 }
 
@@ -211,6 +247,7 @@ impl T4Blocks {
     }
 }
 
+#[cfg(feature = "query-bench")]
 pub struct FoyerBlocks {
     cache: HybridCache<u64, Bytes>,
     dir: PathBuf,
@@ -219,6 +256,7 @@ pub struct FoyerBlocks {
     io_depth: Option<u32>,
 }
 
+#[cfg(feature = "query-bench")]
 impl FoyerBlocks {
     const MEMORY: usize = 64 << 20;
     /// Under foyer's 16 MiB flush buffer, so no insert is dropped for want of room.
@@ -319,10 +357,12 @@ impl FoyerBlocks {
     }
 }
 
+#[cfg(feature = "query-bench")]
 pub struct KismetBlocks {
     cache: kismet_cache::Cache,
 }
 
+#[cfg(feature = "query-bench")]
 impl KismetBlocks {
     /// spiraldb's shard count.
     const SHARDS: usize = 64;
@@ -532,12 +572,16 @@ mod tests {
         let dirs = vec![root.path().join("a"), root.path().join("b")];
         let blocks = Blocks::new(2);
 
-        for kind in [
+        let kinds: &[DiskCacheKind] = &[
+            #[cfg(feature = "query-bench")]
             DiskCacheKind::Foyer,
+            #[cfg(feature = "query-bench")]
             DiskCacheKind::FoyerTuned,
+            #[cfg(feature = "query-bench")]
             DiskCacheKind::Kismet,
             DiskCacheKind::PageCache,
-        ] {
+        ];
+        for &kind in kinds {
             let err = DiskCache::build(kind, &dirs, &blocks, blocks.store(), None)
                 .await
                 .err()

@@ -1817,5 +1817,66 @@ class TestPreconditionNvme(unittest.TestCase):
                 run_suite.precondition_nvme_dirs([Path(tmp)], total_mib=1, min_free_after_gib=-1)
 
 
+class TestCmdBuild(unittest.TestCase):
+    def _run_build(self, manifest_text: str, extra_cli: list[str]) -> list[list[str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp) / "repo"
+            out_dir = Path(tmp) / "out"
+            bins_src = repo_root / "bench/src/bin"
+            bins_src.mkdir(parents=True)
+            (bins_src / "tier_workload.rs").write_text("", encoding="utf-8")
+            (repo_root / "bench/Cargo.toml").write_text(manifest_text, encoding="utf-8")
+
+            fake_target = Path(tmp) / "target"
+            fake_target.mkdir()
+            calls: list[list[str]] = []
+
+            def fake_cargo_build(_repo_root: Path, extra_args: list[str]) -> list[dict[str, Any]]:
+                calls.append(list(extra_args))
+                if "--benches" in extra_args:
+                    exe = fake_target / "cache_paths"
+                    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+                    return [
+                        {
+                            "target": {"name": "cache_paths", "kind": ["bench"]},
+                            "executable": str(exe),
+                        }
+                    ]
+                artifacts = []
+                for name in ("cold_reads", "disk_restart", "tier_workload"):
+                    exe = fake_target / name
+                    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+                    artifacts.append(
+                        {
+                            "target": {"name": name, "kind": ["bin"]},
+                            "profile": {"test": False},
+                            "executable": str(exe),
+                        }
+                    )
+                return artifacts
+
+            argv = ["build", "--repo-root", str(repo_root), "--out-dir", str(out_dir), *extra_cli]
+            args = run_suite.build_parser().parse_args(argv)
+            with mock.patch.object(run_suite, "_run_cargo_build_json", side_effect=fake_cargo_build):
+                rc = run_suite.cmd_build(args)
+            self.assertEqual(rc, 0)
+            return calls
+
+    def test_default_build_omits_query_bench_and_competitors_enables_it_when_present(self) -> None:
+        with_feature = "[features]\ndefault = [\"mimalloc\"]\nquery-bench = []\n"
+        without_feature = "[features]\ndefault = [\"mimalloc\"]\n"
+
+        default_calls = self._run_build(with_feature, [])
+        self.assertNotIn("--features", default_calls[0])
+        self.assertNotIn("--features", default_calls[1])
+
+        competitor_calls = self._run_build(with_feature, ["--include-competitors"])
+        self.assertEqual(competitor_calls[0][:2], ["--features", "query-bench"])
+        self.assertNotIn("--features", competitor_calls[1])
+
+        legacy_calls = self._run_build(without_feature, ["--include-competitors"])
+        self.assertNotIn("--features", legacy_calls[0])
+
+
 if __name__ == "__main__":
     unittest.main()

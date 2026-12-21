@@ -163,7 +163,7 @@
               };
 
               cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-              # __bench and __fuzz add no dependencies; this covers Clippy and Shuttle.
+              # __fuzz adds no dependencies beyond default t4; this covers Clippy and Shuttle.
               shuttleArtifacts = craneLib.buildDepsOnly (
                 commonArgs
                 // {
@@ -211,14 +211,14 @@
                 }
               );
 
-              # bench and fuzz compile nowhere else in CI. Type-checked only: nothing here runs them.
+              # bench (with query-bench) and fuzz compile nowhere else in CI. Type-checked only: nothing here runs them.
               workspaceArgs = commonArgs // {
                 pname = "t4-workspace";
-                cargoExtraArgs = "--locked --offline --workspace";
+                cargoExtraArgs = "--locked --offline --workspace --all-features";
                 # bindgen's libclang and C headers, for bench's Vortex (vortex-io's custom-labels).
                 nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
                 doCheck = false;
-                buildPhaseCargoCommand = "cargoWithProfile check --locked --offline --workspace --all-targets";
+                buildPhaseCargoCommand = "cargoWithProfile check --locked --offline --workspace --all-targets --all-features";
               };
               workspaceArtifacts = craneLib.buildDepsOnly workspaceArgs;
 
@@ -226,7 +226,6 @@
               benchSmokeArgs = commonArgs // {
                 pname = "t4-bench-smoke";
                 cargoExtraArgs = "--locked --offline --package t4-bench";
-                nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
               };
               benchSmokeArtifacts = craneLib.buildDepsOnly benchSmokeArgs;
 

@@ -1,5 +1,5 @@
 //! ```text
-//! cargo run --release -p t4-bench --bin replay_reads -- \
+//! cargo run --release -p t4-bench --features query-bench --bin replay_reads -- \
 //!     --trace trace.csv \
 //!     --location gs://t4-bench-us-east4/clickbench/hits.parquet --passes 2 \
 //!     --cache-policy disk --cache-path /mnt/t4/t4.cache \

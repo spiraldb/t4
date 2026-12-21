@@ -81,7 +81,7 @@ for ssd in "${ssds[@]}"; do
 done
 OUT=${OUT:-$HOME/t4-results/$TOOL-$DATASET-${SSDS}ssd-$(date +%Y%m%d-%H%M%S)}
 
-cargo build --release -p t4-bench --bin run_queries --bin replay_reads
+cargo build --release -p t4-bench --features query-bench --bin run_queries --bin replay_reads
 mkdir -p "$OUT" "$(dirname "$LOCAL")"
 [ -e "$LOCAL" ] || gcloud storage cp -r "$REMOTE" "$(dirname "$LOCAL")/"
 

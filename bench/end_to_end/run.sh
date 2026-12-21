@@ -117,7 +117,7 @@ for mount in "${mounts[@]}"; do
 done
 OUT=${OUT:-$HOME/t4-results/end-to-end-$WORKLOAD-$FORMAT-$(date +%Y%m%d-%H%M%S)}
 
-cargo build --release -p t4-bench --bin run_queries
+cargo build --release -p t4-bench --features query-bench --bin run_queries
 mkdir -p "$OUT"
 
 for store in $STORES; do

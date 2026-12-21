@@ -1,7 +1,7 @@
 //! One partition per file keeps the rows' order, so the Vortex file prunes as the Parquet one.
 //!
 //! ```text
-//! cargo run --release -p t4-bench --bin to_vortex -- \
+//! cargo run --release -p t4-bench --features query-bench --bin to_vortex -- \
 //!     --table /mnt/t4/0/data/tpch/lineitem/ \
 //!     --out /mnt/t4/0/data/tpch-vortex/lineitem/
 //! ```

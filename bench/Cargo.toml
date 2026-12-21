@@ -11,55 +11,97 @@ bytes = "1"
 chrono = { version = "0.4", default-features = false }
 clap = { version = "4", features = ["derive"] }
 # DataFusion 56 reads ClickBench and TPC-H, the workloads the traces come
-# from; on object_store 0.14, as t4 is.
-datafusion = "56.0.0"
+# from; on object_store 0.14, as t4 is. Opt-in via `query-bench`.
+datafusion = { version = "56.0.0", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-# The disk caches `cold_reads` compares t4 with (`disk_caches`): foyer's
-# hybrid cache, without its `serde` feature so `Bytes` takes foyer's own
-# codec; and Kismet, as spiraldb's `shared/spiral-kismet-cache` runs it,
-# whose envelope wants a CRC32 and whose keys a SHA-256 in hex.
-crc32fast = "1"
-foyer = "0.22"
-hex = "0.4"
-kismet-cache = "0.2.4"
+# The disk caches `cold_reads` compares t4 with (`disk_caches`, under
+# `query-bench`): foyer's hybrid cache, without its `serde` feature so `Bytes`
+# takes foyer's own codec; and Kismet, as spiraldb's `shared/spiral-kismet-cache`
+# runs it, whose envelope wants a CRC32 and whose keys a SHA-256 in hex.
+crc32fast = { version = "1", optional = true }
+foyer = { version = "0.22", optional = true }
+hex = { version = "0.4", optional = true }
+kismet-cache = { version = "0.2.4", optional = true }
 # The page-cache reference reads into a buffer nothing zeroes first, with
-# pread (`disk_caches::FreshRead`).
+# pread (`disk_caches::FreshRead`), and `tier_workload` pins Linux worker CPUs.
 libc = "0.2"
-sha2 = "0.11"
-http = "1"
-http-body-util = "0.1"
-httparse = "1"
+sha2 = { version = "0.11", optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+httparse = { version = "1", optional = true }
 # The bench binaries' allocator (`mimalloc` feature, on unless
 # `--no-default-features`): it keeps freed memory mapped and reuses it, as
 # DataFusion deployments run, where glibc's hands each read fresh pages to
 # fault in (doc/04-multi-device.md, "Reading straight into the output").
 mimalloc = { version = "0.1", default-features = false, optional = true }
-object_store = { version = "0.14.2", default-features = false, features = ["aws", "fs", "gcp"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
+object_store = { version = "0.14.2", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
 t4 = { path = ".." }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-url = "2"
-# Vortex tables (`run_queries --format vortex`, `to_vortex`): 0.95 is on
-# DataFusion 56 and object_store 0.14, as the rest of the harness is.
-vortex = "0.97.0"
-vortex-datafusion = "0.97.0"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+url = { version = "2", optional = true }
+# Vortex tables (`run_queries --format vortex`, `to_vortex`, under `query-bench`):
+# on DataFusion 56 and object_store 0.14, as the rest of the harness is.
+vortex = { version = "0.97.0", optional = true }
+vortex-datafusion = { version = "0.97.0", optional = true }
 
 # kTLS, the kernel decrypting TLS, for the `ktls` HTTP transport
-# (`ktls_transport`): Linux only.
+# (`ktls_transport`, under `query-bench`): Linux only.
 [target.'cfg(target_os = "linux")'.dependencies]
-ktls = { version = "6.0.2", default-features = false, features = ["ring", "tls12"] }
+ktls = { version = "6.0.2", default-features = false, features = ["ring", "tls12"], optional = true }
 
 [features]
 default = ["mimalloc"]
 mimalloc = ["dep:mimalloc"]
+# External query-engine, remote-transport, and competitor-cache comparison
+# targets (`run_queries`, `to_vortex`, `replay_reads`, `fetch_ranges`, and
+# `cold_reads --cache foyer|foyer-tuned|kismet`).
+query-bench = [
+    "dep:crc32fast",
+    "dep:datafusion",
+    "dep:foyer",
+    "dep:hex",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:httparse",
+    "dep:kismet-cache",
+    "dep:ktls",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:sha2",
+    "dep:tokio-rustls",
+    "dep:url",
+    "dep:vortex",
+    "dep:vortex-datafusion",
+    "object_store/aws",
+    "object_store/fs",
+    "object_store/gcp",
+    "tokio/io-util",
+    "tokio/net",
+]
 
 [dev-dependencies]
 divan = "0.1.21"
 pollster = "1.0"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+
+[[bin]]
+name = "run_queries"
+required-features = ["query-bench"]
+
+[[bin]]
+name = "to_vortex"
+required-features = ["query-bench"]
+
+[[bin]]
+name = "replay_reads"
+required-features = ["query-bench"]
+
+[[bin]]
+name = "fetch_ranges"
+required-features = ["query-bench"]
 
 # A hot read's time through an unshared cache, and a shared cache's owner
 # and its client (`doc/11-shared-mode.md`, Cost).

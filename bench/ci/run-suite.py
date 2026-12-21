@@ -702,6 +702,26 @@ def _run_cargo_build_json(repo_root: Path, extra_args: list[str]) -> list[dict[s
     return artifacts
 
 
+def bench_has_feature(repo_root: Path, feature: str) -> bool:
+    """Return True when bench/Cargo.toml defines `feature` under [features]."""
+    manifest = repo_root / "bench/Cargo.toml"
+    if not manifest.is_file():
+        return False
+    in_features = False
+    for raw_line in manifest.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_features = line == "[features]"
+            continue
+        if in_features:
+            key, sep, _ = line.partition("=")
+            if sep and key.strip() == feature:
+                return True
+    return False
+
+
 def cmd_build(args: argparse.Namespace) -> int:
     """Build release t4-bench binaries and divan benches and stage executables into --out-dir."""
     repo_root = Path(args.repo_root).resolve()
@@ -713,6 +733,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         wanted_bins.append("tier_workload")
 
     bin_args: list[str] = []
+    if getattr(args, "include_competitors", False) and bench_has_feature(repo_root, "query-bench"):
+        bin_args += ["--features", "query-bench"]
     for bin_name in wanted_bins:
         bin_args += ["--bin", bin_name]
 
@@ -1569,6 +1591,11 @@ def build_parser() -> argparse.ArgumentParser:
     build_p = sub.add_parser("build", help="build and stage release t4-bench executables")
     build_p.add_argument("--repo-root", default=".", help="repository root directory")
     build_p.add_argument("--out-dir", required=True, help="directory to stage built executables")
+    build_p.add_argument(
+        "--include-competitors",
+        action="store_true",
+        help="enable query-bench feature so cold_reads includes foyer-tuned and kismet",
+    )
     build_p.set_defaults(func=cmd_build)
 
     run_p = sub.add_parser("run", help="run prebuilt t4-bench suites and emit results.json")
