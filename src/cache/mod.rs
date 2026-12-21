@@ -2,6 +2,7 @@ mod bounded_path_map;
 mod cache_stores;
 mod io_report;
 mod network;
+mod page_align;
 pub mod policy;
 mod read_output;
 #[cfg(all(

@@ -5,7 +5,7 @@ use vstd::prelude::*;
 
 use super::blocks::Location;
 use super::file_version::FileVersion;
-use super::page_window::{PageWindow, RangeRequestU32};
+use super::page_window::PageWindow;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 
 #[derive(Debug)]
@@ -88,15 +88,15 @@ impl BlockWindow {
             window.pages.len() == bytes.end - bytes.start,
     ))]
     fn new(bytes: Range<u32>, block_len: u32) -> Self {
-        let range = RangeRequestU32::from_u32(bytes.start, bytes.end - bytes.start)
-            .expect("a range of u32s ends within u32")
-            .checked_against(block_len)
-            .expect("a read's bytes in a block lie in the block");
-        let pages = PageWindow::of(range).expect("a block's pages end within u32");
-        Self {
-            start: bytes.start,
-            pages,
-        }
+        assert!(
+            bytes.start < bytes.end
+                && bytes.end <= block_len
+                && u64::from(block_len) <= BLOCK_SIZE_U64,
+            "a block window must be non-empty and within the block"
+        );
+        let start = bytes.start;
+        let pages = PageWindow::of(bytes).expect("a block's pages end within u32");
+        Self { start, pages }
     }
 
     pub(in crate::cache) fn bytes(&self) -> Range<u32> {
@@ -511,5 +511,23 @@ mod tests {
                 .iter()
                 .all(|block| block.key().file_version() == file.id())
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "a block window must be non-empty and within the block")]
+    fn block_window_rejects_empty_range() {
+        let _ = BlockWindow::new(10..10, 100);
+    }
+
+    #[test]
+    #[should_panic(expected = "a block window must be non-empty and within the block")]
+    fn block_window_rejects_range_past_block_len() {
+        let _ = BlockWindow::new(0..101, 100);
+    }
+
+    #[test]
+    #[should_panic(expected = "a block window must be non-empty and within the block")]
+    fn block_window_rejects_block_len_past_chunk() {
+        let _ = BlockWindow::new(0..1, MIB_U32 + 1);
     }
 }

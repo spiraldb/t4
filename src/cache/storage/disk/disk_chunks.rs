@@ -184,12 +184,17 @@ impl ChunkStriping {
             position.1 + BLOCK_SIZE_U64 <= self.spec_chunks_per_file() * BLOCK_SIZE_U64,
             position.1 % crate::PAGE_SIZE_U64 == 0,
             (crate::PAGE_SIZE_U64 + position.1) % (crate::PAGE_SIZE_U64 as int) == 0,
-            crate::PAGE_SIZE_U64 <= crate::PAGE_SIZE_U64 + position.1,
+            crate::PAGE_SIZE_U64 + position.1 + BLOCK_SIZE_U64 <= u64::MAX,
             (crate::PAGE_SIZE_U64 + position.1) + BLOCK_SIZE_U64
                 <= crate::PAGE_SIZE_U64 + self.spec_chunks_per_file() * BLOCK_SIZE_U64,
             chunk == self.spec_files() * (position.1 / BLOCK_SIZE_U64) + position.0,
     ))]
     fn position(self, chunk: u32) -> (u32, u64) {
+        let chunk_count = self.chunk_count();
+        assert!(
+            chunk < chunk_count,
+            "chunk {chunk} is past the tier's {chunk_count} chunks"
+        );
         #[cfg(verus_only)]
         proof! {
             use_type_invariant(self);
@@ -321,5 +326,12 @@ mod tests {
         assert!(chunks.allocate().is_none(), "the read is still in flight");
         drop(reader);
         assert_eq!(chunks.allocate().unwrap().chunk(), chunk);
+    }
+
+    #[test]
+    #[should_panic(expected = "is past the tier's")]
+    fn position_rejects_out_of_bounds_chunk() {
+        let chunks = DiskChunks::new(TWO, 2).unwrap();
+        let _ = chunks.position(ChunkId::new(4));
     }
 }

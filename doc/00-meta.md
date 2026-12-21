@@ -90,20 +90,34 @@ the wrong bytes without a failure.
   block number it was made of, and keys order by version, then block, so a
   scan of the index from one key of a version to another finds that
   version's blocks between them and nothing else.
-- Read plans (`src/cache/storage/index/read_plan.rs`, `paths.rs`): a read
-  covers exactly the blocks that hold its bytes, clamped to the file. Each
-  block's window holds the read's bytes in that block and only those, and
-  its pages, page-aligned, end within the block's chunk. No block number
-  or offset overflows.
-- Alignment and range requests (`src/cache/storage/index/page_window.rs`).
+- Page alignment (`src/cache/page_align.rs`): 4 KiB page-alignment checks
+  and rounding down/up shared across read output and block windows.
+- Read output layout (`src/cache/read_output.rs`): page-rounded output
+  bounds, loans, and overlapping page ranges stay page-aligned and in
+  bounds, and head/tail padding and copy slice offsets stay in bounds
+  without overflow.
+- Read plans and file versions (`src/cache/storage/index/read_plan.rs`,
+  `src/cache/storage/index/file_version.rs`,
+  `src/cache/storage/index/page_window.rs`): a read covers exactly the
+  blocks that hold its bytes, clamped to the file. Each block's window
+  holds the read's bytes in that block and only those, and its pages,
+  page-aligned, end within the block's chunk. No block number or offset
+  overflows.
+- Read-policy plan validation (`src/cache/policy/read.rs`): after sorting
+  proposed GETs, each accepted remote GET is non-empty, disjoint, and
+  within the file, the plan covers every remote block, and in-flight race
+  limits hold.
 - Disk chunks (`src/cache/storage/disk/disk_chunks.rs`): no two chunks
   share a place in the cache files, and each ends within its file's
-  `chunks_per_file` blocks.
+  `chunks_per_file` blocks without overflowing `u64`.
 - Free chunks (`src/cache/storage/chunks/free_chunks.rs`): an allocation
   hands out a free chunk of the tier and takes it from the free set, so no
   chunk goes to two writers; a free returns one taken chunk; the free count
   is the free set's size, so an allocation finds a chunk whenever the count
   says one is free.
+- Persistence log replay (`src/cache/storage/persistence/log/mod.rs`):
+  replay advances `next_id` monotonically within `FileVersionId::LIMIT`,
+  chunk ownership stays in bounds, and no block is placed in two chunks.
 
 The proofs cover that code only, not the OS, filesystem or hardware.
 The list of blocks and the index scan that feeds it rely on these properties.
