@@ -1,16 +1,72 @@
 //! Extended multi-waker and writer-panic teardown verification for [`RemoteCache::shutdown`].
 
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
 
 use pollster::block_on;
 
-use super::tests::UniformSource;
+use super::tests::TestStorage;
 use super::*;
 use crate::cache::ChunkId;
 use crate::cache::policy::{
     Admit, BlockRead, DiskHit, FixedPlacementPolicy, MemoryVictim, PlacementPolicy, Tier,
 };
+
+struct SignalWake(mpsc::Sender<()>);
+
+impl Wake for SignalWake {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.send(());
+    }
+}
+
+struct TaskMutexWaker {
+    task_mutex: Mutex<()>,
+    woke_on_writer: AtomicBool,
+    wake_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+    wake_done_tx: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl TaskMutexWaker {
+    fn new() -> (Arc<Self>, Waker, mpsc::Receiver<()>, mpsc::Receiver<()>) {
+        let (wake_entered_tx, wake_entered_rx) = mpsc::channel();
+        let (wake_done_tx, wake_done_rx) = mpsc::channel();
+        let state = Arc::new(Self {
+            task_mutex: Mutex::new(()),
+            woke_on_writer: AtomicBool::new(false),
+            wake_entered_tx: Mutex::new(Some(wake_entered_tx)),
+            wake_done_tx: Mutex::new(Some(wake_done_tx)),
+        });
+        let waker = Waker::from(Arc::clone(&state));
+        (state, waker, wake_entered_rx, wake_done_rx)
+    }
+}
+
+impl Wake for TaskMutexWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !matches!(
+            std::thread::current().name(),
+            Some("t4-disk-writer" | "t4-disk-waker")
+        ) {
+            return;
+        }
+        self.woke_on_writer.store(true, Ordering::Release);
+        if let Some(tx) = self.wake_entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _task_guard = self.task_mutex.lock().unwrap();
+        if let Some(tx) = self.wake_done_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }
+}
 
 type EvictGate = Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
 
@@ -62,7 +118,7 @@ impl GatedDiskEvict {
     fn build_and_park(
         dir: &std::path::Path,
         name: &str,
-        source: Arc<UniformSource>,
+        source: Arc<TestStorage>,
     ) -> (RemoteCache, std::sync::mpsc::Sender<()>) {
         let (cache, _, _, release_tx, _) = Self::build_and_park_with_gate(dir, name, source);
         (cache, release_tx)
@@ -73,7 +129,7 @@ impl GatedDiskEvict {
     fn build_and_fill_queue(
         dir: &std::path::Path,
         name: &str,
-        source: Arc<UniformSource>,
+        source: Arc<TestStorage>,
     ) -> (RemoteCache, std::sync::mpsc::Sender<()>) {
         let (cache, release_tx) = Self::build_and_park(dir, name, source);
         Self::poll_ready_read(&cache, "q-1");
@@ -83,7 +139,7 @@ impl GatedDiskEvict {
     fn build_and_park_with_gate(
         dir: &std::path::Path,
         name: &str,
-        source: Arc<UniformSource>,
+        source: Arc<TestStorage>,
     ) -> (
         RemoteCache,
         std::path::PathBuf,
@@ -217,7 +273,7 @@ fn threaded_os_shutdown_polled_from_disk_queue_waiter_and_dropping_last_cache_do
 
     let mib = crate::cache::BLOCK_SIZE_U64;
     let dir = tempfile::tempdir().unwrap();
-    let source = Arc::new(UniformSource(Bytes::from(vec![0x5Au8; mib as usize])));
+    let source = TestStorage::bytes(Bytes::from(vec![0x5Au8; mib as usize]));
     let (cache, cache_path, log_path, release_tx, gate) =
         GatedDiskEvict::build_and_park_with_gate(dir.path(), "threaded", Arc::clone(&source));
 
@@ -294,59 +350,9 @@ fn threaded_os_shutdown_polled_from_disk_queue_waiter_and_dropping_last_cache_do
 
 #[test]
 fn threaded_os_concurrent_shutdown_poll_and_drop_under_task_mutex_does_not_deadlock() {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::mpsc;
-    use std::task::{Context, Poll, Wake, Waker};
-    use std::time::Duration;
-
-    struct TaskMutexWaker {
-        task_mutex: Mutex<()>,
-        woke_on_writer: AtomicBool,
-        wake_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
-        wake_done_tx: Mutex<Option<mpsc::Sender<()>>>,
-    }
-
-    impl TaskMutexWaker {
-        fn new() -> (Arc<Self>, Waker, mpsc::Receiver<()>, mpsc::Receiver<()>) {
-            let (wake_entered_tx, wake_entered_rx) = mpsc::channel();
-            let (wake_done_tx, wake_done_rx) = mpsc::channel();
-            let state = Arc::new(Self {
-                task_mutex: Mutex::new(()),
-                woke_on_writer: AtomicBool::new(false),
-                wake_entered_tx: Mutex::new(Some(wake_entered_tx)),
-                wake_done_tx: Mutex::new(Some(wake_done_tx)),
-            });
-            let waker = Waker::from(Arc::clone(&state));
-            (state, waker, wake_entered_rx, wake_done_rx)
-        }
-    }
-
-    impl Wake for TaskMutexWaker {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            if !matches!(
-                std::thread::current().name(),
-                Some("t4-disk-writer" | "t4-disk-waker")
-            ) {
-                return;
-            }
-            self.woke_on_writer.store(true, Ordering::Release);
-            if let Some(tx) = self.wake_entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-            let _task_guard = self.task_mutex.lock().unwrap();
-            if let Some(tx) = self.wake_done_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-        }
-    }
-
     let mib = crate::cache::BLOCK_SIZE_U64;
     let dir = tempfile::tempdir().unwrap();
-    let source = Arc::new(UniformSource(Bytes::from(vec![0x3Cu8; mib as usize])));
+    let source = TestStorage::bytes(Bytes::from(vec![0x3Cu8; mib as usize]));
 
     // Sub-case A: executor holds `task_mutex` across first `shutdown()` poll (`Pending`),
     // `t4-disk-writer` reaches `writer_finished` and blocks inside `Waker::wake` waiting for
@@ -512,18 +518,10 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
         }
     }
 
-    struct SignalWake(mpsc::Sender<()>);
-
-    impl Wake for SignalWake {
-        fn wake(self: Arc<Self>) {
-            let _ = self.0.send(());
-        }
-    }
-
     let mib = crate::cache::BLOCK_SIZE_U64;
     let dir = tempfile::tempdir().unwrap();
     let data = Bytes::from(vec![0x6Bu8; mib as usize]);
-    let source = Arc::new(UniformSource(data.clone()));
+    let source = TestStorage::bytes(data.clone());
 
     // 1. Writer panics while both a `waiting_landings` read and `shutdown()` are pending:
     // both waiters wake, the read finishes with correct bytes, `shutdown().await` returns an
@@ -772,7 +770,7 @@ fn disk_writer_panic_returns_memory_victims_to_policy_without_double_panic() {
     let mib = crate::cache::BLOCK_SIZE_U64;
     let dir = tempfile::tempdir().unwrap();
     let data = Bytes::from(vec![0x99u8; mib as usize]);
-    let source = Arc::new(UniformSource(data.clone()));
+    let source = TestStorage::bytes(data.clone());
 
     for panic_readmit in [false, true] {
         let gate_panic_evict = Arc::new(AtomicBool::new(false));
@@ -835,4 +833,45 @@ fn disk_writer_panic_returns_memory_victims_to_policy_without_double_panic() {
             "cache with 1 memory chunk must still evict and admit into memory after writer panic"
         );
     }
+}
+
+#[test]
+fn blocked_landing_waker_does_not_stall_independent_shutdown() {
+    let mib = crate::cache::BLOCK_SIZE_U64;
+    let dir = tempfile::tempdir().unwrap();
+    let source = TestStorage::bytes(Bytes::from(vec![0x42u8; mib as usize]));
+    let (cache, release_tx) =
+        GatedDiskEvict::build_and_fill_queue(dir.path(), "blocked-landing", source);
+
+    let (landing_state, landing_waker, entered_rx, _done_rx) = TaskMutexWaker::new();
+    let hold_guard = landing_state.task_mutex.lock().unwrap();
+    let mut landing_cx = Context::from_waker(&landing_waker);
+
+    let f2 = cache.open("q-2", Some("v1".into()), mib);
+    let mut fut2 = Box::pin(f2.read(0..4096, None));
+    assert!(fut2.as_mut().poll(&mut landing_cx).is_pending());
+
+    // Register an independent `shutdown()` waiter BEFORE releasing the writer.
+    let (shutdown_woke_tx, shutdown_woke_rx) = mpsc::channel();
+    let shutdown_waker = Waker::from(Arc::new(SignalWake(shutdown_woke_tx)));
+    let mut shutdown_cx = Context::from_waker(&shutdown_waker);
+    let mut shutdown_fut = std::pin::pin!(cache.shutdown());
+    assert!(shutdown_fut.as_mut().poll(&mut shutdown_cx).is_pending());
+
+    // Release `t4-disk-writer`: `t4-disk-waker` blocks on `hold_guard`, while `shutdown()`
+    // must still receive its wake and complete BEFORE `hold_guard` is released!
+    release_tx.send(()).unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("landing waker blocks on t4-disk-waker");
+    shutdown_woke_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown waiter wakes independently while landing waker is blocked");
+    assert!(matches!(
+        shutdown_fut.as_mut().poll(&mut shutdown_cx),
+        Poll::Ready(Ok(()))
+    ));
+
+    drop(fut2);
+    drop(hold_guard);
 }

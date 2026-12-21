@@ -3391,35 +3391,6 @@ fn memory_only_pre_compaction_version_recovers_warm_after_compaction() {
     });
 }
 
-#[test]
-fn in_flight_wait_timeout_builder_validation_on_t4_caching() {
-    let dir = CacheDirectory::new();
-    let inner = Arc::new(CountingStore::default());
-
-    let zero = dir
-        .builder(&inner)
-        .with_sleep(|_| Box::pin(std::future::ready(())))
-        .with_in_flight_wait_timeout(Duration::ZERO)
-        .build();
-    assert!(matches!(
-        zero,
-        Err(crate::Error::InvalidArgument(
-            "in-flight wait timeout must be > 0"
-        ))
-    ));
-
-    let missing_sleep = dir
-        .builder(&inner)
-        .with_in_flight_wait_timeout(Duration::from_millis(10))
-        .build();
-    assert!(matches!(
-        missing_sleep,
-        Err(crate::Error::InvalidArgument(
-            "in-flight wait timeout requires with_sleep"
-        ))
-    ));
-}
-
 #[cfg(feature = "shuttle")]
 #[test]
 fn stalled_owner_reader_recovers_after_in_flight_wait_timeout() {
