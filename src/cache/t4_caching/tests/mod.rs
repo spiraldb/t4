@@ -1294,7 +1294,7 @@ fn conditional_and_ranged_head_goes_to_the_store() {
         assert_eq!(plain.meta, meta);
         assert_eq!(plain.range, 0..meta.size);
         let body = block_on(plain.into_stream().try_collect::<Vec<_>>()).unwrap();
-        assert_eq!(body.concat(), [], "a HEAD has no body");
+        assert!(body.iter().all(Bytes::is_empty), "a HEAD has no body");
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
     });
 }
