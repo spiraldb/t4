@@ -206,6 +206,19 @@ impl PersistenceLog {
     }
 
     #[cfg(all(unix, test, not(feature = "shuttle")))]
+    pub(in crate::cache) fn has_retained_metadata(&self) -> bool {
+        self.append.lock().unwrap().as_ref().is_some_and(|append| {
+            !append.pending.is_empty()
+                || append.retained_after_prune != 0
+                || append.flushed_versions != 0
+                || !append.known_versions.is_empty()
+                || !append.base_paths.bytes.is_empty()
+                || !append.base_paths.ends.is_empty()
+                || !append.logged_paths.is_empty()
+        })
+    }
+
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(in crate::cache) fn pending_prune_scans(&self) -> usize {
         self.append
             .lock()
@@ -358,6 +371,16 @@ impl PersistenceLog {
         Ok(())
     }
 
+    /// Latches the log into `AppendState::Failed` and drops in-memory metadata without writing
+    /// pending entries to `<log>` when the disk writer fails or stops uncleanly.
+    pub(in crate::cache::storage) fn mark_failed(&self) {
+        if let Some(append) = self.append.lock().unwrap().as_mut()
+            && !matches!(append.state, AppendState::Sealed | AppendState::Failed)
+        {
+            append.mark_failed();
+        }
+    }
+
     #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
     pub(in crate::cache) fn abandon(&self) {
         if let Some(append) = self.append.lock().unwrap().as_mut()
@@ -367,14 +390,23 @@ impl PersistenceLog {
         }
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
-    pub(in crate::cache) fn fail_appends_with_read_only_fd(&self) {
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    pub(in crate::cache) fn fail_appends_with_read_only_fd(&self) -> Option<OpenFile> {
         let read_only = self
             .file_system
             .open_existing(&self.path, false)
             .expect("the persistence log file exists");
+        self.append
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|append| std::mem::replace(&mut append.file, read_only))
+    }
+
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    pub(in crate::cache) fn set_file_for_test(&self, file: OpenFile) {
         if let Some(append) = self.append.lock().unwrap().as_mut() {
-            append.file = read_only;
+            append.file = file;
         }
     }
 
@@ -534,17 +566,18 @@ struct BasePaths {
 
 impl BasePaths {
     fn from_base(base: &LogBase) -> Self {
-        let mut paths: Vec<&[u8]> = base.versions().iter().map(VersionOnDisk::path).collect();
-        paths.sort_unstable();
-        paths.dedup();
-        let total_bytes: usize = paths.iter().map(|path| path.len()).sum();
+        let total_bytes: usize = base.versions().iter().map(|v| v.path().len()).sum();
         let mut bytes = Vec::with_capacity(total_bytes);
-        let mut ends = Vec::with_capacity(paths.len());
-        for path in paths {
-            bytes.extend_from_slice(path);
+        let mut ends = Vec::with_capacity(base.versions().len());
+        for version in base.versions() {
+            bytes.extend_from_slice(version.path());
             ends.push(bytes.len());
         }
         Self { bytes, ends }
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
     }
 
     fn slice(&self, index: usize) -> &[u8] {
@@ -594,8 +627,6 @@ struct LogAppend {
     prune_scans: usize,
     base_bytes: u64,
     appended_bytes: u64,
-    base_versions: usize,
-    base_path_count: usize,
     flushed_versions: usize,
     known_versions: HashSet<u64>,
     base_paths: BasePaths,
@@ -611,9 +642,10 @@ impl LogAppend {
 
     fn from_base(file: OpenFile, base_bytes: u64, base: &LogBase) -> Self {
         let known_versions = PersistenceLog::known_versions_of(base);
-        let base_versions = known_versions.len();
-        let base_path_count = base.versions().len();
         let base_paths = BasePaths::from_base(base);
+        #[cfg(not(feature = "__fuzz"))]
+        debug_assert_eq!(known_versions.len(), base_paths.len());
+        let flushed_versions = base_paths.len();
         Self {
             file,
             pending: Vec::new(),
@@ -622,9 +654,7 @@ impl LogAppend {
             prune_scans: 0,
             base_bytes,
             appended_bytes: 0,
-            base_versions,
-            base_path_count,
-            flushed_versions: base_versions,
+            flushed_versions,
             known_versions,
             base_paths,
             logged_paths: HashSet::new(),
@@ -653,21 +683,19 @@ impl LogAppend {
     fn flushed_version_threshold(&self, paths_capacity: usize) -> usize {
         let byte_equivalent = usize::try_from(self.base_bytes / Self::MIN_BYTES_PER_LOGGED_VERSION)
             .unwrap_or(usize::MAX);
-        let base_cost = self.base_versions.max(byte_equivalent);
+        let base_cost = self.base_paths.len().max(byte_equivalent);
         let baseline = base_cost.saturating_add(paths_capacity);
         baseline.saturating_add(baseline.max(64))
     }
 
-    /// Bounds `logged_paths` memory to `O(base_path_count + max_tracked_paths)` across path-only
+    /// Bounds `logged_paths` memory to `O(base_paths.len() + max_tracked_paths)` across path-only
     /// churn; when `with_max_tracked_paths` is explicitly configured small relative to a
     /// `Block`-heavy base snapshot, this memory bound takes precedence over `base_bytes`
     /// amortization.
     fn logged_paths_limit(&self, paths_capacity: usize) -> usize {
-        let new_path_budget = paths_capacity
-            .saturating_mul(2)
-            .max(self.base_path_count)
-            .max(64);
-        self.base_path_count.saturating_add(new_path_budget)
+        let base_versions = self.base_paths.len();
+        let new_path_budget = paths_capacity.saturating_mul(2).max(base_versions).max(64);
+        base_versions.saturating_add(new_path_budget)
     }
 
     fn needs_compaction(&self, max_log_bytes: u64, paths_capacity: usize) -> bool {
@@ -732,25 +760,23 @@ impl LogAppend {
         self.retained_after_prune = self.pending.len();
     }
 
-    fn seal(&mut self) {
-        self.state = AppendState::Sealed;
+    fn clear_metadata(&mut self) {
         let _ = std::mem::take(&mut self.pending);
         self.retained_after_prune = 0;
+        self.flushed_versions = 0;
         let _ = std::mem::take(&mut self.known_versions);
         self.base_paths = BasePaths::default();
         let _ = std::mem::take(&mut self.logged_paths);
     }
 
+    fn seal(&mut self) {
+        self.state = AppendState::Sealed;
+        self.clear_metadata();
+    }
+
     fn mark_failed(&mut self) {
         self.state = AppendState::Failed;
-        let _ = std::mem::take(&mut self.pending);
-        self.retained_after_prune = 0;
-        self.base_versions = 0;
-        self.base_path_count = 0;
-        self.flushed_versions = 0;
-        let _ = std::mem::take(&mut self.known_versions);
-        self.base_paths = BasePaths::default();
-        let _ = std::mem::take(&mut self.logged_paths);
+        self.clear_metadata();
     }
 
     const MAX_RECORD_BODY_BYTES: usize = 16 << 20;
@@ -924,25 +950,34 @@ mod tests {
         let file_system = FileSystem::default();
         let file = file_system.write_and_open_read_append(&path, &[]).unwrap();
 
+        let empty_paths = BasePaths::from_base(&LogBase::new(0, Vec::new()));
+        assert_eq!(empty_paths.len(), 0);
+        assert!(!empty_paths.contains(b""));
+        assert!(!empty_paths.contains(b"base/a"));
+
         let v0 = FileVersion::named(FileVersionId::new(0), 64).unwrap();
         let v1 = FileVersion::named(FileVersionId::new(1), 64).unwrap();
         let v2 = FileVersion::named(FileVersionId::new(2), 64).unwrap();
-        // Unsorted in-memory `LogBase::new` verifies `BasePaths` sorts before binary search.
+        // `BasePaths::from_base` packs `LogBase`'s sorted-unique paths directly in one linear pass.
         let base = LogBase::new(
             3,
             vec![
-                VersionOnDisk::new(b"base/z".as_slice().into(), "ez".into(), v2, Vec::new()),
                 VersionOnDisk::new(b"base/a".as_slice().into(), "ea".into(), v0, Vec::new()),
                 VersionOnDisk::new(b"base/m".as_slice().into(), "em".into(), v1, Vec::new()),
+                VersionOnDisk::new(b"base/z".as_slice().into(), "ez".into(), v2, Vec::new()),
             ],
         );
         let mut append = LogAppend::from_base(file, 0, &base);
+        assert_eq!(append.base_paths.len(), 3);
+        assert_eq!(append.flushed_versions, 3);
         assert!(append.logged_paths.is_empty());
         assert!(append.base_paths.contains(b"base/a"));
         assert!(append.base_paths.contains(b"base/m"));
         assert!(append.base_paths.contains(b"base/z"));
+        assert!(!append.base_paths.contains(b""));
         assert!(!append.base_paths.contains(b"base/"));
         assert!(!append.base_paths.contains(b"base/b"));
+        assert!(!append.base_paths.contains(b"base/n"));
         assert!(!append.base_paths.contains(b"base/zz"));
 
         // A pending overwrite of a base path is retained via in-place binary search without
@@ -960,5 +995,16 @@ mod tests {
         assert!(append.logged_paths.is_empty());
         assert!(append.is_logged_path(b"base/m"));
         assert_eq!(append.pending.len(), 1);
+
+        // Both `seal` and `mark_failed` clear every collection via `clear_metadata`.
+        append.logged_paths.insert(b"extra".as_slice().into());
+        append.seal();
+        assert!(append.pending.is_empty());
+        assert_eq!(append.retained_after_prune, 0);
+        assert_eq!(append.flushed_versions, 0);
+        assert!(append.known_versions.is_empty());
+        assert_eq!(append.base_paths.len(), 0);
+        assert!(append.base_paths.bytes.is_empty());
+        assert!(append.logged_paths.is_empty());
     }
 }

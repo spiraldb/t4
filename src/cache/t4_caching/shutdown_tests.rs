@@ -597,20 +597,54 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             matches!(shut_res, Err(crate::Error::Io(_))),
             "shutdown must report writer panic error, got {shut_res:?}"
         );
-
-        // Reading a brand-new path after `on_admit` panicked must succeed without encountering
-        // a poisoned `PersistenceLog` mutex.
-        let post_panic = cache.open("after-on-admit-panic", Some("v1".into()), mib);
-        assert_eq!(
-            block_on(post_panic.read(0..4096, None)).unwrap(),
-            data.slice(0..4096)
+        let log_after_panic_shutdown = std::fs::read(dir.path().join("panic-async.log")).unwrap();
+        let has_retained_metadata = |cache: &RemoteCache| {
+            cache
+                .inner
+                .cache_store()
+                .owned()
+                .unwrap()
+                .persistence_log()
+                .unwrap()
+                .has_retained_metadata()
+        };
+        assert!(
+            !has_retained_metadata(&cache),
+            "failed shutdown must mark PersistenceLog failed and release all retained metadata"
         );
-        drop(post_panic);
+
+        // Reading brand-new paths after writer panic + failed `shutdown()` must succeed without
+        // encountering a poisoned `PersistenceLog` mutex, queueing new `Path` records, or
+        // appending bytes on repeated `shutdown()` or `Drop`.
+        for idx in 0..8u32 {
+            let post_panic = cache.open(
+                format!("after-on-admit-panic-{idx}"),
+                Some("v1".into()),
+                mib,
+            );
+            assert_eq!(
+                block_on(post_panic.read(0..4096, None)).unwrap(),
+                data.slice(0..4096)
+            );
+        }
+        assert!(
+            !has_retained_metadata(&cache),
+            "post-failure reads must not re-populate PersistenceLog metadata"
+        );
+        assert!(
+            matches!(block_on(cache.shutdown()), Err(crate::Error::Io(_))),
+            "repeated shutdown after writer panic must continue returning Err"
+        );
 
         drop(shut_fut);
         drop(fut2);
         drop(f2);
         drop(cache);
+        assert_eq!(
+            std::fs::read(dir.path().join("panic-async.log")).unwrap(),
+            log_after_panic_shutdown,
+            "post-panic reads, repeated shutdown, and Drop must perform zero log writes"
+        );
     }
 
     // 3. A panicking waker registered in `waiting_landings` or `shutdown_wakers` during normal
@@ -672,13 +706,16 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
         assert!(block_on(shut2).is_ok());
     }
 
-    // 2. Synchronous `Drop` without `shutdown()` also unblocks when the writer panics.
+    // 2. Synchronous `Drop` without `shutdown()` also unblocks when the writer panics and never
+    // flushes post-panic pending `Path` entries to `<log>`.
     {
-        let panic_flag = Arc::new(AtomicBool::new(true));
+        let panic_flag = Arc::new(AtomicBool::new(false));
         let panic_for_policy = Arc::clone(&panic_flag);
+        let sync_log_path = dir.path().join("panic-sync.log");
         let cache = RemoteCache::builder(source)
             .with_memory_capacity(4 * mib)
             .with_disk_file(dir.path().join("panic-sync.cache"), mib)
+            .with_log_file(&sync_log_path)
             .with_direct_io(false)
             .with_placement_policy(move |sizes| PanickingDiskPolicy {
                 inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
@@ -688,20 +725,62 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             .build()
             .unwrap();
 
+        let warm = cache.open("warm-sync", Some("v1".into()), mib);
+        assert_eq!(
+            block_on(warm.read(0..4096, None)).unwrap(),
+            data.slice(0..4096)
+        );
+        drop(warm);
+        cache
+            .inner
+            .cache_store()
+            .owned()
+            .unwrap()
+            .wait_for_disk_writes();
+
+        panic_flag.store(true, Ordering::Release);
         let f = cache.open("boom", Some("v1".into()), mib);
         assert_eq!(
             block_on(f.read(0..4096, None)).unwrap(),
             data.slice(0..4096)
         );
         drop(f);
+        cache
+            .inner
+            .cache_store()
+            .owned()
+            .unwrap()
+            .wait_for_disk_writes();
+        let log_after_panic = std::fs::read(&sync_log_path).unwrap();
+
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let post = cache.open("after-boom-before-drop", Some("v1".into()), mib);
+            let _ = block_on(post.read(0..4096, None)).unwrap();
+            drop(post);
+            assert!(
+                cache
+                    .inner
+                    .cache_store()
+                    .owned()
+                    .unwrap()
+                    .persistence_log()
+                    .unwrap()
+                    .pending_metadata_counts()
+                    .0
+                    > 0
+            );
             drop(cache);
             let _ = done_tx.send(());
         });
         done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("synchronous Drop must not hang after writer panic");
+        assert_eq!(
+            std::fs::read(&sync_log_path).unwrap(),
+            log_after_panic,
+            "synchronous Drop after writer panic must not flush unverified pending tail entries"
+        );
     }
 }
 
@@ -876,6 +955,45 @@ fn blocked_landing_waker_does_not_stall_independent_shutdown() {
     drop(hold_guard);
 }
 
+struct SingleDiskPathPolicy {
+    disk_path: &'static [u8],
+    inner: FixedPlacementPolicy,
+}
+
+impl SingleDiskPathPolicy {
+    fn new(sizes: crate::cache::policy::TierSizes, disk_path: &'static [u8]) -> Self {
+        Self {
+            disk_path,
+            inner: FixedPlacementPolicy::new(sizes, Admit::Memory),
+        }
+    }
+}
+
+impl PlacementPolicy for SingleDiskPathPolicy {
+    fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+        self.inner.on_memory_hit(chunk, read);
+    }
+    fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+        self.inner.on_disk_hit(chunk, read)
+    }
+    fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+        if read.path() == self.disk_path {
+            Admit::Disk
+        } else {
+            Admit::Memory
+        }
+    }
+    fn on_admit(&self, tier: Tier, chunk: ChunkId, block: crate::cache::BlockKey) {
+        self.inner.on_admit(tier, chunk, block);
+    }
+    fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+        self.inner.pick_memory_victims(count)
+    }
+    fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+        self.inner.pick_disk_victims(count)
+    }
+}
+
 #[test]
 fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
     use std::sync::atomic::AtomicUsize;
@@ -924,34 +1042,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         .with_disk_file(&cache_path, 4 * mib)
         .with_log_file(&log_path)
         .with_direct_io(false)
-        .with_placement_policy(|sizes| {
-            struct SplitPolicy(FixedPlacementPolicy);
-            impl PlacementPolicy for SplitPolicy {
-                fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
-                    self.0.on_memory_hit(chunk, read);
-                }
-                fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
-                    self.0.on_disk_hit(chunk, read)
-                }
-                fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-                    if read.path() == b"disk-file" {
-                        Admit::Disk
-                    } else {
-                        Admit::Memory
-                    }
-                }
-                fn on_admit(&self, tier: Tier, chunk: ChunkId, block: crate::cache::BlockKey) {
-                    self.0.on_admit(tier, chunk, block);
-                }
-                fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
-                    self.0.pick_memory_victims(count)
-                }
-                fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
-                    self.0.pick_disk_victims(count)
-                }
-            }
-            SplitPolicy(FixedPlacementPolicy::new(sizes, Admit::Memory))
-        })
+        .with_placement_policy(|sizes| SingleDiskPathPolicy::new(sizes, b"disk-file"))
         .build()
         .unwrap();
 
@@ -1040,4 +1131,120 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         "warm-reopened disk hit must trigger 0 remote fetches"
     );
     block_on(reopened.shutdown()).unwrap();
+}
+
+#[test]
+fn final_append_io_failure_during_shutdown_latches_failed_log_and_skips_drop_writes() {
+    let mib = crate::cache::BLOCK_SIZE_U64;
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("seal-io-fail.cache");
+    let log_path = dir.path().join("seal-io-fail.log");
+    let data = Bytes::from(vec![0xA5u8; mib as usize]);
+    let source = TestStorage::bytes(data.clone());
+
+    // Seed a warm persisted disk block first so the reopened instance populates `base_paths` too.
+    {
+        let seed = RemoteCache::builder(source.clone())
+            .with_memory_capacity(4 * mib)
+            .with_disk_file(&cache_path, 4 * mib)
+            .with_log_file(&log_path)
+            .with_direct_io(false)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap();
+        let base_file = seed.open("base-disk", Some("v1".into()), mib);
+        assert_eq!(
+            block_on(base_file.read(0..4096, None)).unwrap(),
+            data.slice(0..4096)
+        );
+        block_on(seed.shutdown()).unwrap();
+    }
+
+    let cache = RemoteCache::builder(source)
+        .with_memory_capacity(4 * mib)
+        .with_disk_file(&cache_path, 4 * mib)
+        .with_log_file(&log_path)
+        .with_direct_io(false)
+        .with_placement_policy(|sizes| SingleDiskPathPolicy::new(sizes, b"flushed-disk"))
+        .build()
+        .unwrap();
+
+    // Flush one new disk block so `logged_paths` is also populated, then record a memory-only
+    // read so `pending` holds an unflushed `Path` entry when `finish_and_seal()` runs.
+    let disk_file = cache.open("flushed-disk", Some("v1".into()), mib);
+    assert_eq!(
+        block_on(disk_file.read(0..4096, None)).unwrap(),
+        data.slice(0..4096)
+    );
+    cache
+        .inner
+        .cache_store()
+        .owned()
+        .unwrap()
+        .wait_for_disk_writes();
+    let committed_log = std::fs::read(&log_path).unwrap();
+
+    let mem_file = cache.open("pending-mem", Some("v1".into()), mib);
+    assert_eq!(
+        block_on(mem_file.read(0..4096, None)).unwrap(),
+        data.slice(0..4096)
+    );
+    let writable = {
+        let store = cache.inner.cache_store();
+        let log = store.owned().unwrap().persistence_log().unwrap();
+        assert!(
+            log.pending_metadata_counts().0 > 0 && log.has_retained_metadata(),
+            "memory-only read leaves an unflushed Path entry for finish_and_seal()"
+        );
+        log.fail_appends_with_read_only_fd().unwrap()
+    };
+
+    let first_err = block_on(cache.shutdown());
+    assert!(
+        matches!(first_err, Err(crate::Error::Io(_))),
+        "shutdown must surface final append I/O failure, got {first_err:?}"
+    );
+    {
+        let store = cache.inner.cache_store();
+        let log = store.owned().unwrap().persistence_log().unwrap();
+        assert!(
+            !log.has_retained_metadata(),
+            "failed finish_and_seal must release pending, known_versions, base_paths, and logged_paths"
+        );
+        assert_eq!(std::fs::read(&log_path).unwrap(), committed_log);
+
+        // Restore a writable append descriptor: post-failure reads, repeated `shutdown()`, and
+        // final `Drop` must still reject writes and return `Err` on `shutdown()`.
+        log.set_file_for_test(writable);
+    }
+    for idx in 0..8u32 {
+        let post = cache.open(format!("after-seal-fail-{idx}"), Some("v1".into()), mib);
+        assert_eq!(
+            block_on(post.read(0..4096, None)).unwrap(),
+            data.slice(0..4096)
+        );
+    }
+    assert!(
+        !cache
+            .inner
+            .cache_store()
+            .owned()
+            .unwrap()
+            .persistence_log()
+            .unwrap()
+            .has_retained_metadata()
+    );
+
+    let second_err = block_on(cache.shutdown());
+    assert!(
+        matches!(second_err, Err(crate::Error::Io(_))),
+        "repeated shutdown after finish_and_seal failure must also return Err, got {second_err:?}"
+    );
+
+    drop((disk_file, mem_file, cache));
+    assert_eq!(
+        std::fs::read(&log_path).unwrap(),
+        committed_log,
+        "Drop after failed finish_and_seal must perform zero further writes"
+    );
 }

@@ -142,7 +142,11 @@ fn bytes_no_cache_could_have_kept_are_no_base() {
         ("a version with no block", vec![a(1, &[])]),
     ];
     for (what, versions) in impossible {
-        let bytes = LogBase::new(9, versions).encode(layout);
+        let bytes = LogBase {
+            next_id: 9,
+            versions,
+        }
+        .encode(layout);
         assert_eq!(LogBase::decode(&bytes, layout), None, "{what}");
     }
 
@@ -1001,4 +1005,103 @@ fn large_multi_path_base_with_small_paths_capacity_amortizes_path_compaction() {
         Some(base_count * 2 + 1),
         "logged_paths must still trigger compaction once it exceeds 2 * base_path_count"
     );
+}
+
+#[cfg(all(debug_assertions, not(feature = "__fuzz")))]
+#[test]
+#[should_panic(expected = "LogBase versions must be strictly ascending by path")]
+fn log_base_new_debug_asserts_strictly_ascending_paths() {
+    let _ = LogBase::new(
+        3,
+        vec![
+            on_disk(b"digest/b", 1, MIB, &[(0, 0)]),
+            on_disk(b"digest/a", 2, MIB, &[(0, 1)]),
+        ],
+    );
+}
+
+#[test]
+fn mark_failed_and_failed_finish_and_seal_release_metadata_and_latch_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = opened(dir.path(), &["seal_fail0", "seal_fail1"]);
+
+    // 1. `PersistenceLog::mark_failed` releases `pending`, `known_versions`, `base_paths`, and
+    // `logged_paths` without writing queued entries to `<log>`.
+    {
+        let log_path = dir.path().join("mark_failed.log");
+        let log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
+            .unwrap()
+            .unwrap();
+        log.rebase(Some(&sample_base())).unwrap();
+        let paths = PathTable::new();
+        paths.resume_ids_at(sample_base().next_id());
+        paths.restore_versions(sample_base().versions());
+
+        let (flushed_v, _) = paths.name(b"digest/flushed", "v1", MIB);
+        {
+            let mut changes = log.changes();
+            changes.record_path(b"digest/flushed", "v1", flushed_v, &paths);
+            changes.flush().unwrap();
+        }
+        let committed = std::fs::read(&log_path).unwrap();
+
+        let (unflushed_v, _) = paths.name(b"digest/unflushed", "v1", MIB);
+        log.changes()
+            .record_path(b"digest/unflushed", "v1", unflushed_v, &paths);
+        assert!(log.has_retained_metadata());
+
+        log.mark_failed();
+        assert!(!log.has_retained_metadata());
+        assert_eq!(log.pending_metadata_counts(), (0, 0));
+        assert!(!log.knows_version(FileVersionId::new(3)));
+        assert!(!log.knows_version(flushed_v.id()));
+        assert_eq!(std::fs::read(&log_path).unwrap(), committed);
+
+        let (after_v, _) = paths.name(b"digest/after", "v1", MIB);
+        log.changes()
+            .record_path(b"digest/after", "v1", after_v, &paths);
+        assert!(!log.has_retained_metadata());
+        assert!(log.finish_and_seal().is_err());
+        assert_eq!(std::fs::read(&log_path).unwrap(), committed);
+    }
+
+    // 2. Direct I/O failure during `finish_and_seal()` latches `Failed`, releases all metadata,
+    // keeps returning `Err` on repeated `finish_and_seal()`, and never writes again even if a
+    // writable descriptor is restored.
+    {
+        let log_path = dir.path().join("seal_io_fail.log");
+        let log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
+            .unwrap()
+            .unwrap();
+        log.rebase(Some(&sample_base())).unwrap();
+        let paths = PathTable::new();
+        paths.resume_ids_at(sample_base().next_id());
+        paths.restore_versions(sample_base().versions());
+
+        let (flushed_v, _) = paths.name(b"digest/flushed", "v1", MIB);
+        {
+            let mut changes = log.changes();
+            changes.record_path(b"digest/flushed", "v1", flushed_v, &paths);
+            changes.flush().unwrap();
+        }
+        let committed = std::fs::read(&log_path).unwrap();
+
+        let (pending_v, _) = paths.name(b"digest/pending-at-seal", "v1", MIB);
+        log.changes()
+            .record_path(b"digest/pending-at-seal", "v1", pending_v, &paths);
+        assert!(log.has_retained_metadata());
+
+        let writable = log.fail_appends_with_read_only_fd().unwrap();
+        assert!(log.finish_and_seal().is_err());
+        assert!(!log.has_retained_metadata());
+        assert_eq!(log.pending_metadata_counts(), (0, 0));
+
+        log.set_file_for_test(writable);
+        let (post_v, _) = paths.name(b"digest/post-seal-fail", "v1", MIB);
+        log.changes()
+            .record_path(b"digest/post-seal-fail", "v1", post_v, &paths);
+        assert!(!log.has_retained_metadata());
+        assert!(log.finish_and_seal().is_err());
+        assert_eq!(std::fs::read(&log_path).unwrap(), committed);
+    }
 }
