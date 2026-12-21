@@ -13,6 +13,10 @@
 //! - `simulated-network`: `SimulatedStore` with 64 KiB piece streaming exercising `InFlight`
 //!   coalescing + `GetQueue` merging (`net_coalesce_and_merge`) and deterministic straggler
 //!   racing with `RaceStragglers` + `with_sleep` (`net_straggler_raced`).
+//! - `compaction-churn`: disk-backed `T4Caching` configured with `with_log_file`,
+//!   `with_max_log_bytes`, and `with_max_tracked_paths` under steady-state block eviction and
+//!   path churn, verifying online persistence-log compaction (issue #142) and bounded metadata
+//!   eviction (issue #164).
 //!
 //! ```text
 //! cargo run --release -p t4-bench --bin tier_workload -- \
@@ -62,6 +66,7 @@ enum ScenarioFilter {
     WarmRam,
     WarmContended,
     SimulatedNetwork,
+    CompactionChurn,
 }
 
 impl ScenarioFilter {
@@ -138,6 +143,13 @@ struct WorkloadConfig {
     net_straggler_first_byte: Duration,
     net_straggler_extra_delay: Duration,
     net_straggler_every: NonZeroU64,
+    compaction_memory_mib: u64,
+    compaction_disk_blocks: u64,
+    compaction_max_tracked_paths: usize,
+    compaction_max_log_bytes: u64,
+    compaction_warmup_files: u64,
+    compaction_measured_files: u64,
+    compaction_in_flight: usize,
 }
 
 impl WorkloadConfig {
@@ -184,6 +196,13 @@ impl WorkloadConfig {
                 net_straggler_first_byte: Duration::from_millis(1),
                 net_straggler_extra_delay: Duration::from_millis(15),
                 net_straggler_every: straggler_every,
+                compaction_memory_mib: 4,
+                compaction_disk_blocks: 16,
+                compaction_max_tracked_paths: 16,
+                compaction_max_log_bytes: 4 << 10,
+                compaction_warmup_files: 32,
+                compaction_measured_files: 128,
+                compaction_in_flight: 8,
             }
         } else {
             Self {
@@ -226,6 +245,13 @@ impl WorkloadConfig {
                 net_straggler_first_byte: Duration::from_millis(2),
                 net_straggler_extra_delay: Duration::from_millis(40),
                 net_straggler_every: straggler_every,
+                compaction_memory_mib: 16,
+                compaction_disk_blocks: 64,
+                compaction_max_tracked_paths: 64,
+                compaction_max_log_bytes: 16 << 10,
+                compaction_warmup_files: 192,
+                compaction_measured_files: 1_536,
+                compaction_in_flight: 32,
             }
         }
     }
@@ -996,6 +1022,288 @@ impl SingleFileFixture {
     }
 }
 
+struct CompactionChurnFixture {
+    cache_files: Vec<PathBuf>,
+    log_file: PathBuf,
+    // Keep the initial log file descriptor open until `verify_compacted_log` completes so the OS
+    // cannot recycle the initial unlinked inode number across multiple online compactions.
+    initial_log_file: std::fs::File,
+    #[cfg(unix)]
+    initial_log_ino: u64,
+    counter: Arc<RequestCounter>,
+    cache: T4Caching,
+}
+
+impl CompactionChurnFixture {
+    fn log_path_for(first_cache_file: &FsPath) -> PathBuf {
+        let mut path = first_cache_file.as_os_str().to_owned();
+        path.push(".log");
+        PathBuf::from(path)
+    }
+
+    fn log_tmp_path(log_file: &FsPath) -> PathBuf {
+        let mut path = log_file.as_os_str().to_owned();
+        path.push(".tmp");
+        PathBuf::from(path)
+    }
+
+    fn cleanup_paths(cache_files: &[PathBuf], log_file: &FsPath) -> Vec<PathBuf> {
+        let mut files = Vec::with_capacity(cache_files.len() + 2);
+        files.extend(cache_files.iter().cloned());
+        files.push(log_file.to_path_buf());
+        files.push(Self::log_tmp_path(log_file));
+        files
+    }
+
+    fn build_cache(
+        config: &WorkloadConfig,
+        objects: &Arc<SyntheticObjects>,
+        cache_files: &[PathBuf],
+        log_file: &FsPath,
+    ) -> Result<(T4Caching, Arc<RequestCounter>), Error> {
+        let counter = Arc::new(RequestCounter::default());
+        let store = Arc::new(CountedStore::new(
+            Arc::clone(objects) as Arc<dyn ObjectStore>,
+            Arc::clone(&counter),
+        ));
+
+        let per_drive_bytes = config
+            .compaction_disk_blocks
+            .div_ceil(cache_files.len() as u64)
+            .max(1)
+            * BLOCK_BYTES;
+        let mut builder = T4Caching::builder(store as Arc<dyn ObjectStore>)
+            .with_memory_capacity(config.compaction_memory_mib << 20)
+            .with_log_file(log_file)
+            .with_max_log_bytes(config.compaction_max_log_bytes)
+            .with_max_tracked_paths(config.compaction_max_tracked_paths)
+            .with_direct_io(config.direct_io)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk));
+        for file in cache_files {
+            builder = builder.with_disk_file(file, per_drive_bytes);
+        }
+        let cache = builder.build()?;
+        Ok((cache, counter))
+    }
+
+    fn open(config: &WorkloadConfig, objects: &Arc<SyntheticObjects>) -> Result<Self, Error> {
+        let cache_files = config.cache_files("t4-compaction-churn.cache");
+        let log_file = Self::log_path_for(&cache_files[0]);
+        let all_files = Self::cleanup_paths(&cache_files, &log_file);
+        WorkloadConfig::remove_files(&all_files)?;
+
+        let (cache, counter) = match Self::build_cache(config, objects, &cache_files, &log_file) {
+            Ok(built) => built,
+            Err(error) => {
+                let _ = config.finish_files(&all_files);
+                return Err(error);
+            }
+        };
+        let initial_log_file = match std::fs::File::open(&log_file) {
+            Ok(file) => file,
+            Err(error) => {
+                drop(cache);
+                let _ = config.finish_files(&all_files);
+                return Err(format!(
+                    "compaction_path_churn failed to open initial log {}: {error}",
+                    log_file.display()
+                )
+                .into());
+            }
+        };
+        let initial_meta = match initial_log_file.metadata() {
+            Ok(meta) if meta.len() > 0 => meta,
+            Ok(_) => {
+                drop(initial_log_file);
+                drop(cache);
+                let _ = config.finish_files(&all_files);
+                return Err("compaction_path_churn initial log base was empty".into());
+            }
+            Err(error) => {
+                drop(initial_log_file);
+                drop(cache);
+                let _ = config.finish_files(&all_files);
+                return Err(format!(
+                    "compaction_path_churn failed to stat initial log {}: {error}",
+                    log_file.display()
+                )
+                .into());
+            }
+        };
+        #[cfg(unix)]
+        let initial_log_ino = {
+            use std::os::unix::fs::MetadataExt;
+            initial_meta.ino()
+        };
+
+        Ok(Self {
+            cache_files,
+            log_file,
+            initial_log_file,
+            #[cfg(unix)]
+            initial_log_ino,
+            counter,
+            cache,
+        })
+    }
+
+    fn cache(&self) -> &T4Caching {
+        &self.cache
+    }
+
+    fn counter(&self) -> &Arc<RequestCounter> {
+        &self.counter
+    }
+
+    /// Cleanly shuts down the cache (propagating any persistence or online-compaction error that
+    /// `Drop` would ignore), verifies atomic log compaction and warm disk replay of
+    /// `warm_probe_path` with zero remote requests, and cleans up cache/log files unless
+    /// `--keep-files` is active.
+    async fn finish_and_verify_log<T>(
+        self,
+        config: &WorkloadConfig,
+        objects: &Arc<SyntheticObjects>,
+        warm_probe_path: Option<&Path>,
+        uncompacted_floor_bytes: u64,
+        result: Result<T, Error>,
+    ) -> Result<T, Error> {
+        let cache_files = self.cache_files;
+        let log_file = self.log_file;
+        let initial_log_file = self.initial_log_file;
+        #[cfg(unix)]
+        let initial_log_ino = self.initial_log_ino;
+        let log_tmp = Self::log_tmp_path(&log_file);
+        let cleanup_files = Self::cleanup_paths(&cache_files, &log_file);
+        let shutdown_result = self.cache.shutdown().await;
+        drop(self.cache);
+
+        let verify_result: Result<T, Error> = match result {
+            Ok(value) => match shutdown_result {
+                Ok(()) => {
+                    let compacted = Self::verify_compacted_log(
+                        &log_file,
+                        &log_tmp,
+                        uncompacted_floor_bytes,
+                        #[cfg(unix)]
+                        initial_log_ino,
+                    );
+                    drop(initial_log_file);
+                    match (compacted, warm_probe_path) {
+                        (Ok(()), Some(probe_path)) => Self::verify_warm_disk_replay(
+                            config,
+                            objects,
+                            &cache_files,
+                            &log_file,
+                            probe_path,
+                        )
+                        .await
+                        .map(|()| value),
+                        (Ok(()), None) => Ok(value),
+                        (Err(error), _) => Err(error),
+                    }
+                }
+                Err(error) => {
+                    drop(initial_log_file);
+                    Err(format!(
+                        "compaction_path_churn cache shutdown reported persistence failure: {error}"
+                    )
+                    .into())
+                }
+            },
+            Err(error) => {
+                drop(initial_log_file);
+                Err(error)
+            }
+        };
+        let close_result = config.finish_files(&cleanup_files);
+        match (verify_result, close_result) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
+    fn verify_compacted_log(
+        log_file: &FsPath,
+        log_tmp: &FsPath,
+        uncompacted_floor_bytes: u64,
+        #[cfg(unix)] initial_log_ino: u64,
+    ) -> Result<(), Error> {
+        if log_tmp.exists() {
+            return Err(format!(
+                "compaction_path_churn left unexpected temporary log file {}",
+                log_tmp.display()
+            )
+            .into());
+        }
+        let final_meta = std::fs::metadata(log_file).map_err(|error| {
+            format!(
+                "compaction_path_churn failed to stat log {}: {error}",
+                log_file.display()
+            )
+        })?;
+        let final_len = final_meta.len();
+        if final_len == 0 {
+            return Err("compaction_path_churn ended with an empty persistence log".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if final_meta.ino() == initial_log_ino {
+                return Err(
+                    "compaction_path_churn persistence log inode did not rotate; online compaction never renamed a compacted base"
+                        .into(),
+                );
+            }
+        }
+        if final_len >= uncompacted_floor_bytes {
+            return Err(format!(
+                "compaction_path_churn expected online compaction to keep log under {uncompacted_floor_bytes} bytes, got {final_len} bytes"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    async fn verify_warm_disk_replay(
+        config: &WorkloadConfig,
+        objects: &Arc<SyntheticObjects>,
+        cache_files: &[PathBuf],
+        log_file: &FsPath,
+        probe_path: &Path,
+    ) -> Result<(), Error> {
+        let (reopened, counter) = Self::build_cache(config, objects, cache_files, log_file)?;
+        let check_result: Result<(), Error> = async {
+            let known = reopened.known_size(probe_path).await;
+            if known != Some(BLOCK_BYTES) {
+                return Err(format!(
+                    "compaction_path_churn warm replay expected known_size({probe_path}) == Some({BLOCK_BYTES}), got {known:?}"
+                )
+                .into());
+            }
+            let range = 0..POINT_BYTES;
+            let bytes = reopened.get_range(probe_path, range.clone()).await?;
+            WorkloadRunner::verify_block(objects, probe_path, range, &bytes)?;
+            let counts = counter.counts();
+            if counts.gets() != 0 {
+                return Err(format!(
+                    "compaction_path_churn warm replay expected 0 source GETs for disk-resident {probe_path}, got {}",
+                    counts.gets()
+                )
+                .into());
+            }
+            Ok(())
+        }
+        .await;
+        let shutdown_result = reopened.shutdown().await;
+        drop(reopened);
+        check_result?;
+        shutdown_result.map_err(|error| {
+            format!("compaction_path_churn warm-reopened cache shutdown failed: {error}").into()
+        })
+    }
+}
+
 struct WorkloadRunner<'a> {
     config: &'a WorkloadConfig,
     objects: Arc<SyntheticObjects>,
@@ -1033,6 +1341,13 @@ impl<'a> WorkloadRunner<'a> {
                 let ext = if index % 2 == 0 { "parquet" } else { "vortex" };
                 Path::from(format!("tables/part-{index:04}.{ext}"))
             })
+            .collect()
+    }
+
+    fn compaction_churn_paths(config: &WorkloadConfig) -> Vec<Path> {
+        let total_files = config.compaction_warmup_files + config.compaction_measured_files;
+        (0..total_files)
+            .map(|index| Path::from(format!("compaction/churn/{index:064x}.vortex")))
             .collect()
     }
 
@@ -1075,6 +1390,13 @@ impl<'a> WorkloadRunner<'a> {
                 Path::from("network/straggler.vortex"),
                 straggler_total_blocks * BLOCK_BYTES,
             ));
+        }
+        if scenario.includes(ScenarioFilter::CompactionChurn) {
+            entries.extend(
+                Self::compaction_churn_paths(config)
+                    .into_iter()
+                    .map(|path| (path, BLOCK_BYTES)),
+            );
         }
         SyntheticObjects::new(entries)
     }
@@ -2229,6 +2551,211 @@ impl<'a> WorkloadRunner<'a> {
             Self::cpu_seconds(moved.as_ref()),
         ))
     }
+
+    async fn run_compaction_churn_batch(
+        cache: &T4Caching,
+        paths: &Arc<Vec<Path>>,
+        objects: &Arc<SyntheticObjects>,
+        range_indices: Range<usize>,
+        in_flight: usize,
+    ) -> Result<Vec<u64>, Error> {
+        let next = Arc::new(AtomicUsize::new(range_indices.start));
+        let end = range_indices.end;
+        let workers: Vec<_> = (0..in_flight)
+            .map(|_| {
+                let (cache, paths, objects, next) = (
+                    cache.clone(),
+                    Arc::clone(paths),
+                    Arc::clone(objects),
+                    Arc::clone(&next),
+                );
+                tokio::spawn(async move {
+                    let mut latencies = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= end {
+                            return Ok::<_, Error>(latencies);
+                        }
+                        let path = &paths[index];
+                        let range = 0..BLOCK_BYTES;
+                        let op_start = Instant::now();
+                        let bytes = cache.get_range(path, range.clone()).await?;
+                        latencies
+                            .push(u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                        Self::verify_block(&objects, path, range, &bytes)?;
+                    }
+                })
+            })
+            .collect();
+        let mut latencies = Vec::with_capacity(end - range_indices.start);
+        let mut first_error: Option<Error> = None;
+        // Drain every worker task before returning so no sibling holds a `T4Caching` clone
+        // while `finish_and_verify_log` shuts down and removes cache/log files.
+        for worker in workers {
+            match worker.await {
+                Ok(Ok(worker_latencies)) => {
+                    if first_error.is_none() {
+                        latencies.extend(worker_latencies);
+                    }
+                }
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(join_error) => {
+                    if first_error.is_none() {
+                        first_error = Some(join_error.into());
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(latencies),
+        }
+    }
+
+    async fn run_compaction_path_churn(&self) -> Result<Vec<CaseResult>, Error> {
+        let paths = Arc::new(Self::compaction_churn_paths(self.config));
+        // An uncompacted log would store every distinct file's Path record (plus headers, Add,
+        // and Free entries), so raw path bytes alone are a strict lower bound on uncompacted size.
+        let uncompacted_floor_bytes: u64 =
+            paths.iter().map(|path| path.as_ref().len() as u64).sum();
+        let fixture = CompactionChurnFixture::open(self.config, &self.objects)?;
+        let measured = self.measure_compaction_path_churn(&fixture, &paths).await;
+        fixture
+            .finish_and_verify_log(
+                self.config,
+                &self.objects,
+                paths.first(),
+                uncompacted_floor_bytes,
+                measured,
+            )
+            .await
+    }
+
+    async fn measure_compaction_path_churn(
+        &self,
+        fixture: &CompactionChurnFixture,
+        paths: &Arc<Vec<Path>>,
+    ) -> Result<Vec<CaseResult>, Error> {
+        let warmup_total = usize::try_from(self.config.compaction_warmup_files)?;
+        let measured_total = usize::try_from(self.config.compaction_measured_files)?;
+        let total = paths.len();
+
+        // Warm past empty disk + tracked-path fill so measured reads run under steady-state
+        // disk eviction, bounded PathTable/KnownFiles eviction, and online log compaction.
+        if warmup_total > 0 {
+            let warmup_before = fixture.counter().counts();
+            Self::run_compaction_churn_batch(
+                fixture.cache(),
+                paths,
+                &self.objects,
+                0..warmup_total,
+                self.config.compaction_in_flight,
+            )
+            .await?;
+            let warmup_counts = fixture.counter().counts().since(&warmup_before);
+            if warmup_counts.heads() != self.config.compaction_warmup_files
+                || warmup_counts.gets() != self.config.compaction_warmup_files
+            {
+                return Err(format!(
+                    "compaction_path_churn warmup expected {} HEADs and {} GETs, got {} HEADs and {} GETs",
+                    self.config.compaction_warmup_files,
+                    self.config.compaction_warmup_files,
+                    warmup_counts.heads(),
+                    warmup_counts.gets()
+                )
+                .into());
+            }
+        }
+
+        let probe = HostProbe::new(&self.config.dirs)?;
+        let counts_before = fixture.counter().counts();
+        let counters_before = probe.sample();
+        let started = Instant::now();
+        let latencies = Self::run_compaction_churn_batch(
+            fixture.cache(),
+            paths,
+            &self.objects,
+            warmup_total..total,
+            self.config.compaction_in_flight,
+        )
+        .await?;
+        let elapsed = started.elapsed();
+        let counts = fixture.counter().counts().since(&counts_before);
+        let moved = probe
+            .sample()
+            .zip(counters_before)
+            .map(|(after, before)| after.since(&before));
+
+        if counts.heads() != self.config.compaction_measured_files
+            || counts.gets() != self.config.compaction_measured_files
+        {
+            return Err(format!(
+                "compaction_path_churn expected {} HEADs and {} GETs, got {} HEADs and {} GETs",
+                self.config.compaction_measured_files,
+                self.config.compaction_measured_files,
+                counts.heads(),
+                counts.gets()
+            )
+            .into());
+        }
+        let expected_bytes = self.config.compaction_measured_files * BLOCK_BYTES;
+        if counts.get_bytes() != expected_bytes {
+            return Err(format!(
+                "compaction_path_churn expected {expected_bytes} fetched bytes, got {}",
+                counts.get_bytes()
+            )
+            .into());
+        }
+
+        // Re-read the oldest path (`paths[0]`): with total_files >> max_tracked_paths and
+        // >> disk_blocks, it must have been evicted from PathTable (`known_size == None`),
+        // KnownFiles (requiring 1 HEAD), and disk (requiring 1 GET), and cleanly re-resolve
+        // into disk so `finish_and_verify_log` can also verify warm replay on `paths[0]`.
+        let oldest = &paths[0];
+        if let Some(stale_size) = fixture.cache().known_size(oldest).await {
+            return Err(format!(
+                "compaction_path_churn expected oldest path {oldest} to be evicted from PathTable, got known_size={stale_size}"
+            )
+            .into());
+        }
+        let probe_before = fixture.counter().counts();
+        let oldest_range = 0..POINT_BYTES;
+        let oldest_bytes = fixture
+            .cache()
+            .get_range(oldest, oldest_range.clone())
+            .await?;
+        Self::verify_block(&self.objects, oldest, oldest_range, &oldest_bytes)?;
+        let probe_counts = fixture.counter().counts().since(&probe_before);
+        if probe_counts.heads() != 1 || probe_counts.gets() != 1 {
+            return Err(format!(
+                "compaction_path_churn expected oldest path eviction probe to issue 1 HEAD and 1 GET, got {} HEADs and {} GETs",
+                probe_counts.heads(),
+                probe_counts.gets()
+            )
+            .into());
+        }
+        if fixture.cache().known_size(oldest).await != Some(BLOCK_BYTES) {
+            return Err(format!(
+                "compaction_path_churn expected re-read oldest path {oldest} to re-enter PathTable"
+            )
+            .into());
+        }
+
+        Ok(vec![CaseResult::from_latencies(
+            "compaction_path_churn",
+            u64::try_from(measured_total)?,
+            expected_bytes,
+            counts.get_bytes(),
+            counts.gets(),
+            elapsed,
+            latencies,
+            Self::cpu_seconds(moved.as_ref()),
+        )])
+    }
 }
 
 struct ReportWriter;
@@ -2284,6 +2811,9 @@ async fn main() -> Result<(), Error> {
     }
     if args.scenario.includes(ScenarioFilter::SimulatedNetwork) {
         results.extend(runner.run_simulated_network().await?);
+    }
+    if args.scenario.includes(ScenarioFilter::CompactionChurn) {
+        results.extend(runner.run_compaction_path_churn().await?);
     }
 
     for result in &results {
@@ -2608,5 +3138,200 @@ mod tests {
         .expect("open without vectors/embeddings.vortex should fail");
         assert!(err.to_string().contains("embeddings.vortex"));
         assert!(!root.path().join("t4-open-err.cache").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_path_churn_exercises_online_compaction_and_bounded_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--scenario",
+            "compaction-churn",
+            "--smoke",
+            "--no-direct-io",
+        ]);
+        let config = WorkloadConfig::from_args(&args);
+        let runner = WorkloadRunner::new(&config, ScenarioFilter::CompactionChurn);
+        let results = runner.run_compaction_path_churn().await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "compaction_path_churn");
+        assert_eq!(results[0].ops, config.compaction_measured_files);
+        assert_eq!(results[0].source_gets, config.compaction_measured_files);
+        assert_eq!(
+            results[0].fetched_bytes,
+            config.compaction_measured_files * BLOCK_BYTES
+        );
+        assert!(results[0].p50_ns > 0);
+        assert!(results[0].p99_ns >= results[0].p50_ns);
+        // Without --keep-files, both cache and persistence log files are cleaned up.
+        assert!(!root.path().join("t4-compaction-churn.cache").exists());
+        assert!(!root.path().join("t4-compaction-churn.cache.log").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_path_churn_respects_keep_files_and_cleans_up_on_error() {
+        let root = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--scenario",
+            "compaction-churn",
+            "--smoke",
+            "--no-direct-io",
+            "--keep-files",
+        ]);
+        let config = WorkloadConfig::from_args(&args);
+        let runner = WorkloadRunner::new(&config, ScenarioFilter::CompactionChurn);
+        let results = runner.run_compaction_path_churn().await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(root.path().join("t4-compaction-churn.cache").exists());
+        assert!(root.path().join("t4-compaction-churn.cache.log").exists());
+
+        // Error path without --keep-files cleans up cache and log files.
+        let err_root = tempfile::tempdir().unwrap();
+        let err_args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            err_root.path().to_str().unwrap(),
+            "--scenario",
+            "compaction-churn",
+            "--smoke",
+            "--no-direct-io",
+        ]);
+        let err_config = WorkloadConfig::from_args(&err_args);
+        let objects = Arc::new(WorkloadRunner::build_objects(
+            &err_config,
+            ScenarioFilter::CompactionChurn,
+        ));
+        let fixture = CompactionChurnFixture::open(&err_config, &objects).unwrap();
+        assert!(err_root.path().join("t4-compaction-churn.cache").exists());
+        assert!(
+            err_root
+                .path()
+                .join("t4-compaction-churn.cache.log")
+                .exists()
+        );
+        let err: Result<(), Error> = fixture
+            .finish_and_verify_log(
+                &err_config,
+                &objects,
+                None,
+                1024,
+                Err("simulated compaction churn error".into()),
+            )
+            .await;
+        assert!(
+            err.unwrap_err()
+                .to_string()
+                .contains("simulated compaction churn error")
+        );
+        assert!(!err_root.path().join("t4-compaction-churn.cache").exists());
+        assert!(
+            !err_root
+                .path()
+                .join("t4-compaction-churn.cache.log")
+                .exists()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn compaction_path_churn_drains_sibling_workers_before_error_teardown() {
+        let root = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--scenario",
+            "compaction-churn",
+            "--smoke",
+            "--no-direct-io",
+        ]);
+        let config = WorkloadConfig::from_args(&args);
+        let valid_paths = WorkloadRunner::compaction_churn_paths(&config);
+        let objects = Arc::new(WorkloadRunner::build_objects(
+            &config,
+            ScenarioFilter::CompactionChurn,
+        ));
+        let fixture = CompactionChurnFixture::open(&config, &objects).unwrap();
+
+        // Index 0 fails immediately with NotFound while sibling tasks read 32 valid 1 MiB files.
+        let mut batch_paths = Vec::with_capacity(33);
+        batch_paths.push(Path::from("missing/compaction-churn-object"));
+        batch_paths.extend(valid_paths.into_iter().take(32));
+        let batch_paths = Arc::new(batch_paths);
+
+        let batch_result = WorkloadRunner::run_compaction_churn_batch(
+            fixture.cache(),
+            &batch_paths,
+            &objects,
+            0..batch_paths.len(),
+            4,
+        )
+        .await;
+        assert!(batch_result.is_err());
+        // Every active sibling task must have finished draining the remaining 32 valid files
+        // before `run_compaction_churn_batch` returned the first error.
+        assert_eq!(fixture.counter().counts().gets(), 32);
+
+        let teardown = fixture
+            .finish_and_verify_log(&config, &objects, None, 1024, batch_result)
+            .await;
+        assert!(teardown.is_err());
+        assert!(!root.path().join("t4-compaction-churn.cache").exists());
+        assert!(!root.path().join("t4-compaction-churn.cache.log").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_path_churn_fails_when_online_compaction_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--scenario",
+            "compaction-churn",
+            "--smoke",
+            "--no-direct-io",
+        ]);
+        let config = WorkloadConfig::from_args(&args);
+        let runner = WorkloadRunner::new(&config, ScenarioFilter::CompactionChurn);
+        let paths = Arc::new(WorkloadRunner::compaction_churn_paths(&config));
+        let uncompacted_floor_bytes: u64 =
+            paths.iter().map(|path| path.as_ref().len() as u64).sum();
+        let fixture = CompactionChurnFixture::open(&config, &runner.objects).unwrap();
+
+        // Place a directory at `<log>.tmp` so online compaction's temp-file open fails (even under
+        // root / CAP_DAC_OVERRIDE and on non-Unix) while measured reads continue through remote.
+        let log_tmp = root.path().join("t4-compaction-churn.cache.log.tmp");
+        std::fs::create_dir(&log_tmp).unwrap();
+
+        let measured = runner.measure_compaction_path_churn(&fixture, &paths).await;
+        assert!(
+            measured.is_ok(),
+            "reads must fall back cleanly while compaction latches failure"
+        );
+        std::fs::remove_dir(&log_tmp).unwrap();
+
+        let err = fixture
+            .finish_and_verify_log(
+                &config,
+                &runner.objects,
+                paths.first(),
+                uncompacted_floor_bytes,
+                measured,
+            )
+            .await
+            .err()
+            .expect("compaction failure must fail finish_and_verify_log");
+        assert!(
+            err.to_string()
+                .contains("cache shutdown reported persistence failure"),
+            "expected explicit shutdown persistence failure, got: {err}"
+        );
+        assert!(!root.path().join("t4-compaction-churn.cache").exists());
+        assert!(!root.path().join("t4-compaction-churn.cache.log").exists());
     }
 }
