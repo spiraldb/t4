@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -514,7 +514,6 @@ impl RemoteStorage for StragglerSource {
 
 #[test]
 fn virtual_clock_drives_race_stragglers_late_racer_without_wall_clock_wait() {
-    let wall_start = Instant::now();
     let sim = Simulation::new(7);
     let data = PatternBuilder::bytes(3, BLOCK as usize);
     let source = StragglerSource::new(sim.clone(), data.clone(), "slow_object");
@@ -570,11 +569,8 @@ fn virtual_clock_drives_race_stragglers_late_racer_without_wall_clock_wait() {
     };
     assert_eq!(result.unwrap(), data.slice(0..8192));
     assert_eq!(source.gets_started(), 2, "late racer GET must have fired");
-    assert!(
-        wall_start.elapsed() < Duration::from_millis(250),
-        "virtual clock test must not sleep in wall-clock time (took {:?})",
-        wall_start.elapsed()
-    );
+    assert_eq!(sim.now(), expected_deadline);
+    assert_eq!(sim.next_timer_deadline(), None);
 }
 
 #[test]
