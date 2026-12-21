@@ -148,7 +148,7 @@ jobs:
             --config-file .github/miri-nextest.toml \
             --no-tests=fail
 
-  # The only job that compiles bench and fuzz. A new lockfile makes it build DataFusion and
+  # The only job that compiles bench, ephyra and fuzz. A new lockfile makes it build DataFusion and
   # Vortex, so it checks only when the PR changes a manifest, the lockfile, a crate's source,
   # the flake or the CI files.
   workspace:
@@ -167,7 +167,7 @@ jobs:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
-          paths=(Cargo.lock '*Cargo.toml' src models bench fuzz tests/support 'flake.*' .github)
+          paths=(Cargo.lock '*Cargo.toml' src models bench ephyra fuzz tests/support 'flake.*' .github)
           # A push to main always checks.
           if [ "${GITHUB_EVENT_NAME:-}" = push ]; then
             echo changed=true >> "$GITHUB_OUTPUT"
@@ -187,7 +187,7 @@ jobs:
         if: steps.paths.outputs.changed
         uses: ./.github/actions/nix
 
-      - name: Check every crate and target
+      - name: Check every crate and target, and run the ephyra tests
         if: steps.paths.outputs.changed
         run: nix build -L .#workspace
 

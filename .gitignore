@@ -1,6 +1,7 @@
 /target
 probex*
 .direnv
+.ephyra
 fuzz/artifacts
 fuzz/corpus
 fuzz/coverage

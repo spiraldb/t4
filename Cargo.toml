@@ -7,7 +7,7 @@ license = "Apache-2.0"
 repository = "https://github.com/spiraldb/t4"
 
 [workspace]
-members = [".", "bench", "fuzz", "models"]
+members = [".", "bench", "ephyra", "fuzz", "models"]
 
 [features]
 default = ["io-uring", "object-store"]

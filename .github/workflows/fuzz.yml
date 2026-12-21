@@ -98,3 +98,29 @@ jobs:
                 exit 1
               fi
             done'
+
+  # The PR gate runs one fixed seed for 2,000 cases; this runs a fresh one. ephyra prints the case
+  # that failed, and the seed is printed first in case the process dies.
+  ephyra-fresh-seed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+
+      - name: Build
+        run: nix develop -c cargo test --locked -p t4-ephyra --no-run
+
+      - name: Every ephyra test on a fresh seed for 50 minutes
+        env:
+          TMPDIR: /dev/shm
+          EPHYRA_TESTS: 1000000000
+          EPHYRA_BUDGET_MS: 3000000
+          EPHYRA_FAILURES: 10
+        run: |
+          export EPHYRA_SEED=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
+          echo "EPHYRA_SEED=$EPHYRA_SEED"
+          nix develop -c cargo test --locked -p t4-ephyra
