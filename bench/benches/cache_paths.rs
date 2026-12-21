@@ -44,11 +44,13 @@ const REMOTE_TRY_READ_SIZES: [u64; 3] = [64, 4 << 10, 1 << 20];
 const SINGLE_BLOCK_READ_SIZES: [u64; 2] = [4 << 10, 1 << 20];
 const POOLED_FIXTURES: usize = 5;
 const POOLED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
+const CONTENDED_FIXTURES: usize = 32;
+const CONTENDED_FIXTURE_CAPACITY_BYTES: u64 = 8 << 20;
 const CONTENDED_MAX_THREADS: usize = 16;
-const CONTENDED_ROUNDS_PER_FIXTURE: usize = 2;
-const CONTENDED_SAMPLE_SIZE: u32 = 256;
+const CONTENDED_ROUNDS_PER_FIXTURE: usize = 1;
+const CONTENDED_SAMPLE_SIZE: u32 = 1024;
 const CONTENDED_SAMPLE_COUNT: u32 =
-    (POOLED_FIXTURES * CONTENDED_ROUNDS_PER_FIXTURE * CONTENDED_MAX_THREADS) as u32;
+    (CONTENDED_FIXTURES * CONTENDED_ROUNDS_PER_FIXTURE * CONTENDED_MAX_THREADS) as u32;
 
 struct WarmFixture {
     _dir: tempfile::TempDir,
@@ -479,8 +481,8 @@ fn object_store_get_range_warm(bencher: Bencher, len: u64) {
 /// Divan invokes `with_inputs` `sample_size` times per thread before its start barrier (outside the
 /// timed loop), runs `bench_refs` / `bench_local_refs` over the stored `FixtureLease`s with zero
 /// atomics inside the timed loop, and drops every lease after `sync_threads(false)` before starting
-/// the next round. Tracking `(slot, live_leases)` in one `AtomicU64` (top 3 bits bounded slot
-/// index, low 61 bits live lease count) advances the fixture slot exactly once per round (whenever
+/// the next round. Tracking `(slot, live_leases)` in one `AtomicU64` (top 6 bits bounded slot
+/// index, low 58 bits live lease count) advances the fixture slot exactly once per round (whenever
 /// `live_leases` transitions `0 -> 1`), so all threads in every round hit the exact same fixture
 /// regardless of `--threads`, `--sample-size`, `--sample-count`, or `--smoke`.
 struct FixturePool<T> {
@@ -489,7 +491,7 @@ struct FixturePool<T> {
 }
 
 impl<T> FixturePool<T> {
-    const SLOT_SHIFT: u32 = 61;
+    const SLOT_SHIFT: u32 = 58;
     const LIVE_MASK: u64 = (1u64 << Self::SLOT_SHIFT) - 1;
     const MAX_FIXTURES: usize = 1 << (64 - Self::SLOT_SHIFT);
 
@@ -568,10 +570,10 @@ fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
 }
 
 // Divan's auto-tuner stops as soon as any single thread exceeds 100× timer precision (~3 µs),
-// which leaves t=16 at sample_size=1..4 (dominated by barrier wakeup skew). Pin sample_size=256
-// and sample_count=160 (2 rounds × 16 threads per fixture across 5 live fixtures) so each sample
-// measures steady-state contention while averaging out physical-page placement shifts; CLI
-// `--sample-count` / `--sample-size` still override in `--smoke`.
+// which leaves t=16 at sample_size=1..4 (dominated by barrier wakeup skew). Pin sample_size=1024
+// and sample_count=512 (1 round × 16 threads per fixture across 32 live fixtures) so each round
+// measures steady-state contention (~3.5 ms) while averaging across enough independent physical
+// placements on CMN-700 hosts; CLI `--sample-count` / `--sample-size` still override in `--smoke`.
 #[divan::bench(
     threads = [1, CONTENDED_MAX_THREADS],
     args = SINGLE_BLOCK_READ_SIZES,
@@ -579,8 +581,8 @@ fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
     sample_size = CONTENDED_SAMPLE_SIZE,
 )]
 fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(POOLED_FIXTURES, || {
-        WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+    let pool = FixturePool::new(CONTENDED_FIXTURES, || {
+        WarmFixture::with_capacity(CONTENDED_FIXTURE_CAPACITY_BYTES)
     });
     bencher
         .counter(BytesCount::new(len))
@@ -595,8 +597,8 @@ fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
     sample_size = CONTENDED_SAMPLE_SIZE,
 )]
 fn contended_warm_ram_read(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(POOLED_FIXTURES, || {
-        WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+    let pool = FixturePool::new(CONTENDED_FIXTURES, || {
+        WarmFixture::with_capacity(CONTENDED_FIXTURE_CAPACITY_BYTES)
     });
     bencher
         .counter(BytesCount::new(len))

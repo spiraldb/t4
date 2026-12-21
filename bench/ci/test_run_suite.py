@@ -97,7 +97,7 @@ Timer precision: 41 ns
 cache_paths                       fastest       │ slowest       │ median        │ mean          │ samples │ iters
 ├─ contended_try_read_memory_hit                │               │               │               │         │
 │  ├─ 4096                                      │               │               │               │         │
-│  │  ├─ t=1                      6.082 µs      │ 6.082 µs      │ 6.082 µs      │ 6.082 µs      │ 1       │ 1
+│  │  ├─ t=1                      6.082 µs      │ 6.400 µs      │ 6.100 µs      │ 6.250 µs      │ 1       │ 1
 │  │  │                           673.3 MB/s    │ 673.3 MB/s    │ 673.3 MB/s    │ 673.3 MB/s    │         │
 │  │  ╰─ t=16                     332.7 ns      │ 3.457 µs      │ 833.2 ns      │ 1.413 µs      │ 16      │ 16
 │  ╰─ 1048576                                   │               │               │               │         │
@@ -117,14 +117,34 @@ cache_paths                       fastest       │ slowest       │ median    
                 "micro/cache_paths/contended_warm_ram_read/4096/t=16",
             },
         )
-        self.assertEqual(
-            by_id["micro/cache_paths/contended_try_read_memory_hit/4096/t=16"]["value"],
-            833.2,
-        )
-        self.assertEqual(
-            by_id["micro/cache_paths/contended_warm_ram_read/4096/t=16"]["value"],
-            2520.0,
-        )
+        t1 = by_id["micro/cache_paths/contended_try_read_memory_hit/4096/t=1"]
+        self.assertEqual(t1["metric"], "median_ns")
+        self.assertEqual(t1["value"], 6100.0)
+        self.assertEqual(t1["details"]["median_ns"], 6100.0)
+        self.assertEqual(t1["details"]["mean_ns"], 6250.0)
+
+        t16_try = by_id["micro/cache_paths/contended_try_read_memory_hit/4096/t=16"]
+        self.assertEqual(t16_try["metric"], "mean_ns")
+        self.assertEqual(t16_try["value"], 1413.0)
+        self.assertEqual(t16_try["details"]["median_ns"], 833.2)
+        self.assertEqual(t16_try["details"]["mean_ns"], 1413.0)
+        self.assertFalse(run_suite.is_informational_record(t16_try))
+
+        t16_warm = by_id["micro/cache_paths/contended_warm_ram_read/4096/t=16"]
+        self.assertEqual(t16_warm["metric"], "mean_ns")
+        self.assertEqual(t16_warm["value"], 4054.0)
+        self.assertEqual(t16_warm["details"]["median_ns"], 2520.0)
+
+        shared_sample = """\
+shared_reads                      fastest       │ slowest       │ median        │ mean          │ samples │ iters
+╰─ client_ram_read                              │               │               │               │         │
+   ╰─ 4096                                      │               │               │               │         │
+      ╰─ t=4                      100 ns        │ 300 ns        │ 150 ns        │ 220 ns        │ 16      │ 16
+"""
+        shared_records = run_suite.parse_divan_output("shared_reads", shared_sample)
+        self.assertEqual(len(shared_records), 1)
+        self.assertEqual(shared_records[0]["metric"], "median_ns")
+        self.assertEqual(shared_records[0]["value"], 150.0)
 
 
 class TestParseDiskRestartCsv(unittest.TestCase):
@@ -639,6 +659,96 @@ class TestCmdCompare(unittest.TestCase):
         self.assertEqual(summary_colliding["regressions"], 1)
         self.assertTrue(summary_colliding["comparisons"][0]["gated"])
         self.assertEqual(summary_colliding["comparisons"][0]["status"], "regression")
+
+    def test_compare_aligns_legacy_median_baseline_to_mean_and_rejects_incompatible_metrics(
+        self,
+    ) -> None:
+        legacy_base = [
+            {
+                "id": "micro/cache_paths/contended_try_read_memory_hit/4096/t=16",
+                "suite": "micro",
+                "name": "cache_paths::contended_try_read_memory_hit/4096/t=16",
+                "metric": "median_ns",
+                "value": 2902.0,
+                "unit": "ns",
+                "higher_is_better": False,
+                "details": {
+                    "fastest_ns": 2146.0,
+                    "slowest_ns": 2953.0,
+                    "mean_ns": 2875.0,
+                    "samples": 112,
+                    "iters": 28672,
+                },
+            }
+        ]
+        head_mean = [
+            {
+                "id": "micro/cache_paths/contended_try_read_memory_hit/4096/t=16",
+                "suite": "micro",
+                "name": "cache_paths::contended_try_read_memory_hit/4096/t=16",
+                "metric": "mean_ns",
+                "value": 3170.0,
+                "unit": "ns",
+                "higher_is_better": False,
+                "details": {
+                    "fastest_ns": 2500.0,
+                    "slowest_ns": 3900.0,
+                    "median_ns": 3100.0,
+                    "mean_ns": 3170.0,
+                    "samples": 512,
+                    "iters": 524288,
+                },
+            }
+        ]
+        # Comparing against legacy median 2902.0 would be +9.24% (false pass); aligning to
+        # details.mean_ns (2875.0) yields +10.26% and trips the 10% regression gate.
+        rc, summary, _ = self._run_compare(legacy_base, head_mean, fail_on_regression=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(summary["regressions"], 1)
+        comp = summary["comparisons"][0]
+        self.assertEqual(comp["base"], 2875.0)
+        self.assertEqual(comp["head"], 3170.0)
+        self.assertAlmostEqual(comp["delta_pct"], 10.26, places=2)
+        self.assertEqual(comp["status"], "regression")
+
+        # Reverse direction (mean_ns base with details.median_ns vs legacy median_ns head) also aligns.
+        rc_rev, summary_rev, _ = self._run_compare(head_mean, legacy_base, fail_on_regression=True)
+        self.assertEqual(rc_rev, 0)
+        comp_rev = summary_rev["comparisons"][0]
+        self.assertEqual(comp_rev["base"], 3100.0)
+        self.assertEqual(comp_rev["head"], 2902.0)
+
+        # Fallback to head.details[base_metric] when base lacks details[head_metric].
+        head_without_median = [dict(head_mean[0], details={"fastest_ns": 2500.0})]
+        rc_fb, summary_fb, _ = self._run_compare(
+            head_without_median, legacy_base, fail_on_regression=True
+        )
+        self.assertEqual(rc_fb, 0)
+        comp_fb = summary_fb["comparisons"][0]
+        self.assertEqual(comp_fb["base"], 3170.0)
+        self.assertEqual(comp_fb["head"], 2875.0)
+
+        # Missing matching statistic in details rejects the incompatible comparison.
+        legacy_without_mean = [dict(legacy_base[0], details={"fastest_ns": 2146.0})]
+        with self.assertRaisesRegex(ValueError, "incompatible metrics"):
+            self._run_compare(legacy_without_mean, head_without_median, fail_on_regression=True)
+
+        # Non-median/mean metric mismatch (even with overlapping details keys) is rejected.
+        mismatched_base = [
+            {
+                "id": "workloads/case/metric",
+                "suite": "workloads",
+                "name": "tier_workload::case",
+                "metric": "p50_ns",
+                "value": 1000.0,
+                "unit": "ns",
+                "higher_is_better": False,
+                "details": {"mean_ns": 1050.0},
+            }
+        ]
+        mismatched_head = [dict(mismatched_base[0], metric="mean_ns", value=1100.0)]
+        with self.assertRaisesRegex(ValueError, "incompatible metrics"):
+            self._run_compare(mismatched_base, mismatched_head, fail_on_regression=True)
 
 
 class TestColdReadsMultiDirProbing(unittest.TestCase):

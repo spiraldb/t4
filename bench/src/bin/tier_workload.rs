@@ -195,11 +195,11 @@ impl WorkloadConfig {
                 spillover_blocks: 4_096,
                 spillover_file_blocks: 64,
                 spillover_in_flight: 64,
-                bypass_fixtures: 5,
-                bypass_warmup_reads: 1_024,
-                bypass_reads_per_fixture: 16_384,
+                bypass_fixtures: 16,
+                bypass_warmup_reads: 512,
+                bypass_reads_per_fixture: 5_120,
                 bypass_workers: 16,
-                bypass_memory_mib: 16,
+                bypass_memory_mib: 8,
                 bypass_disk_mib: 16,
                 widen_warmup_reads: 256,
                 widen_reads: 8_192,
@@ -212,11 +212,11 @@ impl WorkloadConfig {
                 warm_blocks: 32,
                 warm_4k_iters: 100_000,
                 warm_1m_iters: 16_384,
-                contended_fixtures: 5,
+                contended_fixtures: 16,
                 contended_workers: 16,
-                contended_warmup_iters_per_worker: 256,
-                contended_4k_iters_per_worker: 8_192,
-                contended_1m_iters_per_worker: 4_096,
+                contended_warmup_iters_per_worker: 128,
+                contended_4k_iters_per_worker: 2_560,
+                contended_1m_iters_per_worker: 1_280,
                 net_coalesce_readers: 64,
                 net_coalesce_blocks: 64,
                 net_coalesce_reads_per_reader: 4,
@@ -868,16 +868,23 @@ impl<'a> WorkloadRunner<'a> {
     ) -> Result<(), Error> {
         let len = range.end - range.start;
         Self::assert_aligned(bytes, range.start, len)?;
+        if let Some(expected) = objects.pattern_slice(path, range.clone()) {
+            return Self::compare_block_bytes(path, bytes.as_ref(), expected);
+        }
         let expected = objects.bytes(path, range);
-        if bytes.len() <= 8192 {
-            if bytes != &expected {
+        Self::compare_block_bytes(path, bytes.as_ref(), expected.as_ref())
+    }
+
+    fn compare_block_bytes(path: &Path, actual: &[u8], expected: &[u8]) -> Result<(), Error> {
+        if actual.len() <= 8192 {
+            if actual != expected {
                 return Err(format!("{path}: byte content mismatch").into());
             }
             return Ok(());
         }
-        let check = bytes.len();
+        let check = actual.len();
         for at in [0, check / 2, check - 64] {
-            if bytes[at..at + 64] != expected[at..at + 64] {
+            if actual[at..at + 64] != expected[at..at + 64] {
                 return Err(format!("{path}: byte mismatch at offset {at}").into());
             }
         }
@@ -1198,19 +1205,15 @@ impl<'a> WorkloadRunner<'a> {
         let objects = &self.objects;
 
         // Run bypassed SyntheticObjects reads on deterministic pinned OS threads with per-thread
-        // current-thread Tokio runtimes so p50 does not flip on multi-thread Tokio worker-sharing
-        // cliffs on high-core-count hosts.
+        // current-thread Tokio runtimes and disjoint strided block slices (avoiding both Tokio
+        // multi-thread worker-sharing cliffs and shared work-stealing atomic contention).
         tokio::task::block_in_place(|| -> Result<_, Error> {
-            let warmup_next = AtomicUsize::new(0);
-            let measured_next = AtomicUsize::new(warmup);
             let gate = WorkerGate::new(worker_count);
             let warmup_before = counter.counts();
 
             std::thread::scope(|scope| -> Result<_, Error> {
                 let mut workers = Vec::with_capacity(worker_count);
                 for worker_id in 0..worker_count {
-                    let warmup_next = &warmup_next;
-                    let measured_next = &measured_next;
                     let gate = &gate;
                     let affinity = &affinity;
                     let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -1241,12 +1244,10 @@ impl<'a> WorkloadRunner<'a> {
                                     .map_err(Error::from)
                             })
                             .and_then(|rt| {
-                                while !gate.is_aborted() {
-                                    let block = warmup_next.fetch_add(1, Ordering::Relaxed);
-                                    if block >= warmup {
-                                        break;
-                                    }
+                                let mut block = worker_id;
+                                while block < warmup && !gate.is_aborted() {
                                     read_block(&rt, block)?;
+                                    block += worker_count;
                                 }
                                 Ok(rt)
                             });
@@ -1265,11 +1266,8 @@ impl<'a> WorkloadRunner<'a> {
                                 return Err(error);
                             }
                         };
-                        while !gate.is_aborted() {
-                            let block = measured_next.fetch_add(1, Ordering::Relaxed);
-                            if block >= measured_end {
-                                break;
-                            }
+                        let mut block = warmup + worker_id;
+                        while block < measured_end && !gate.is_aborted() {
                             match read_block(&rt, block) {
                                 Ok(elapsed_ns) => latencies.push(elapsed_ns),
                                 Err(error) => {
@@ -1278,6 +1276,7 @@ impl<'a> WorkloadRunner<'a> {
                                     return Err(error);
                                 }
                             }
+                            block += worker_count;
                         }
                         // Mark measurement complete and wait until the coordinator captures elapsed
                         // time and CPU counters before tearing down per-thread Tokio runtimes.
@@ -2297,13 +2296,24 @@ mod tests {
     fn bypass_object_size_covers_warmup_measured_and_widen_blocks() {
         let full_args = Args::parse_from(["tier_workload", "--dir", "/tmp/unused"]);
         let full_cfg = WorkloadConfig::from_args(&full_args);
-        assert_eq!(full_cfg.contended_fixtures, 5);
-        assert_eq!(full_cfg.bypass_fixtures, 5);
+        assert_eq!(full_cfg.contended_fixtures, 16);
+        assert_eq!(full_cfg.bypass_fixtures, 16);
         assert_eq!(full_cfg.bypass_workers, 16);
         assert_eq!(full_cfg.widen_in_flight, 32);
         assert!(full_cfg.bypass_warmup_reads > 0);
+        assert_eq!(
+            full_cfg.bypass_warmup_reads % full_cfg.bypass_workers as u64,
+            0
+        );
+        assert_eq!(
+            full_cfg.bypass_reads_per_fixture % full_cfg.bypass_workers as u64,
+            0
+        );
         assert!(full_cfg.widen_warmup_reads > 0);
-        assert!(full_cfg.bypass_reads_per_fixture > full_cfg.widen_reads);
+        assert!(
+            full_cfg.bypass_fixtures as u64 * full_cfg.bypass_reads_per_fixture
+                > full_cfg.widen_reads
+        );
         assert!(full_cfg.tail_warmup_files + full_cfg.tail_files < 10_000);
 
         let smoke_args = Args::parse_from(["tier_workload", "--dir", "/tmp/unused", "--smoke"]);
@@ -2359,6 +2369,30 @@ mod tests {
             );
         }
         assert!(root.path().join("t4-widen.cache").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_bypass_strided_workers_handle_non_divisible_counts() {
+        let root = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--scenario",
+            "cold-bypass",
+            "--smoke",
+            "--no-direct-io",
+        ]);
+        let mut config = WorkloadConfig::from_args(&args);
+        config.bypass_fixtures = 1;
+        config.bypass_workers = 4;
+        config.bypass_warmup_reads = 5;
+        config.bypass_reads_per_fixture = 11;
+        let runner = WorkloadRunner::new(&config, ScenarioFilter::ColdBypass);
+        let result = runner.run_cold_point_bypass().await.unwrap();
+        assert_eq!(result.ops, 11);
+        assert_eq!(result.source_gets, 11);
+        assert_eq!(result.fetched_bytes, 11 * POINT_BYTES);
     }
 
     #[test]
