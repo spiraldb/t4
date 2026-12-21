@@ -39,10 +39,12 @@ enum PlacementSource {
 }
 
 pub(in crate::cache) struct TierSettings {
-    clock: crate::io::time::Clock,
+    clock: Option<crate::io::time::Clock>,
     in_flight_wait_timeout: Option<Duration>,
     sleep: Option<Sleep>,
     file_system: FileSystem,
+    #[cfg(feature = "simulation")]
+    simulation: Option<crate::sim::Simulation>,
     memory_chunks: NonZeroU32,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
@@ -55,7 +57,12 @@ pub(in crate::cache) struct TierSettings {
 
 impl TierSettings {
     pub(in crate::cache) fn set_clock(&mut self, clock: crate::io::time::Clock) {
-        self.clock = clock;
+        self.clock = Some(clock);
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(in crate::cache) fn set_simulation(&mut self, simulation: Option<crate::sim::Simulation>) {
+        self.simulation = simulation;
     }
 
     pub(in crate::cache) fn set_max_log_bytes(&mut self, max_log_bytes: NonZeroU64) {
@@ -87,10 +94,12 @@ impl TierSettings {
         placement: Option<PlacementMaker>,
     ) -> Self {
         Self {
-            clock: Default::default(),
+            clock: None,
             in_flight_wait_timeout: None,
             sleep: None,
             file_system,
+            #[cfg(feature = "simulation")]
+            simulation: None,
             memory_chunks,
             disk_files,
             log_file,
@@ -135,6 +144,11 @@ pub(in crate::cache) struct InProcessCacheStore {
 
 impl InProcessCacheStore {
     pub(in crate::cache) fn open(tiers: &mut TierSettings) -> Result<Self> {
+        #[cfg(feature = "simulation")]
+        let open_epoch = tiers
+            .simulation
+            .as_ref()
+            .map(|sim| (sim.clone(), sim.core().process_epoch()));
         let disk = if tiers.disk_files.is_empty() {
             None
         } else {
@@ -154,13 +168,16 @@ impl InProcessCacheStore {
                 .expect("a disk file holds at least one chunk")
         });
         let placement = tiers.placement(disk_chunks)?;
-        let cache = ObjectCache::with_tracked_paths(
+        let clock = tiers.clock.clone().unwrap_or_default();
+        let cache = ObjectCache::open(
             tiers.memory_chunks,
             disk,
             placement,
             tiers.max_tracked_paths,
+            clock,
+            #[cfg(feature = "simulation")]
+            open_epoch,
         )?
-        .with_clock(tiers.clock.clone())
         .with_in_flight_wait_timeout(tiers.in_flight_wait_timeout);
         Ok(Self {
             cache: Arc::new(cache),

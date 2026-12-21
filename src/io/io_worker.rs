@@ -1,6 +1,12 @@
 use crate::io::aligned_buf::AlignedBuf;
+#[cfg(any(
+    unix,
+    feature = "simulation",
+    all(feature = "shuttle", any(test, t4_simulated))
+))]
+use crate::io::common::BackendLoop;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
-use crate::io::common::{BackendLoop, IoDriver};
+use crate::io::common::IoDriver;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::io_task::worker_disconnected_error;
 use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerRequest};
@@ -23,6 +29,8 @@ pub struct IoWorker {
     // Before `_thread`, so it drops first: the worker sees its channel close before the join.
     tx: mpsc::Sender<WorkerRequest>,
     queue_depth: NonZeroU32,
+    #[cfg(feature = "simulation")]
+    sim: Option<crate::sim::SimWorkerNotify>,
     _thread: Arc<WorkerThread>,
 }
 
@@ -31,6 +39,8 @@ struct WorkerThread {
     thread: Option<JoinHandle<()>>,
     #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
     unlock_on_drop: Vec<OpenFile>,
+    #[cfg(feature = "simulation")]
+    _sim_worker: Option<crate::sim::SimIoWorkerRegistration>,
 }
 
 impl Drop for WorkerThread {
@@ -59,27 +69,79 @@ impl fmt::Debug for IoWorker {
 }
 
 impl IoWorker {
-    #[cfg(not(any(unix, all(feature = "shuttle", any(test, t4_simulated)))))]
+    #[cfg(not(any(
+        unix,
+        feature = "simulation",
+        all(feature = "shuttle", any(test, t4_simulated))
+    )))]
     pub fn new(_queue_depth: NonZeroU32, _files: Vec<OpenFile>) -> Result<Self> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
     }
 
-    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+    #[cfg(any(
+        unix,
+        feature = "simulation",
+        all(feature = "shuttle", any(test, t4_simulated))
+    ))]
     pub fn new(queue_depth: NonZeroU32, files: Vec<OpenFile>) -> Result<Self> {
         if files.is_empty() {
             return Err(Error::InvalidArgument("an I/O worker needs a file"));
         }
-        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-        let unlock_on_drop = files
-            .iter()
-            .map(OpenFile::try_clone)
-            .collect::<std::io::Result<Vec<_>>>()?;
-        Self::start(
-            queue_depth,
+        #[cfg(feature = "simulation")]
+        if files[0].is_simulated() {
+            return Self::start_simulated(queue_depth, files);
+        }
+        #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+        {
             #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-            unlock_on_drop,
-            move |rx| new_backend(files, queue_depth.get(), rx),
-        )
+            let unlock_on_drop = files
+                .iter()
+                .map(OpenFile::try_clone)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            Self::start(
+                queue_depth,
+                #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+                unlock_on_drop,
+                move |rx| new_backend(files, queue_depth.get(), rx),
+            )
+        }
+        #[cfg(not(any(unix, all(feature = "shuttle", any(test, t4_simulated)))))]
+        {
+            let _ = (queue_depth, files);
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    fn start_simulated(queue_depth: NonZeroU32, files: Vec<OpenFile>) -> Result<Self> {
+        let sim_files = files
+            .into_iter()
+            .map(|file| {
+                file.into_sim()
+                    .map_err(|_| Error::InvalidArgument("cannot mix simulated and OS files"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let core = std::sync::Arc::clone(sim_files[0].core());
+        let epoch = sim_files[0].process_epoch();
+        let (tx, rx) = mpsc::channel();
+        let driver = crate::sim::SimDriver::new(
+            std::sync::Arc::clone(&core),
+            sim_files,
+            queue_depth.get() as usize,
+        );
+        let backend = BackendLoop::new(queue_depth.get() as usize, rx, driver);
+        let (registration, notify) = core.register_io_worker(epoch, backend);
+        Ok(Self {
+            tx,
+            queue_depth,
+            sim: Some(notify),
+            _thread: Arc::new(WorkerThread {
+                thread: None,
+                #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+                unlock_on_drop: Vec::new(),
+                _sim_worker: Some(registration),
+            }),
+        })
     }
 
     pub(crate) fn queue_depth(&self) -> NonZeroU32 {
@@ -116,10 +178,14 @@ impl IoWorker {
             Ok(Ok(())) => Ok(Self {
                 tx,
                 queue_depth,
+                #[cfg(feature = "simulation")]
+                sim: None,
                 _thread: Arc::new(WorkerThread {
                     thread: Some(thread),
                     #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
                     unlock_on_drop,
+                    #[cfg(feature = "simulation")]
+                    _sim_worker: None,
                 }),
             }),
             Ok(Err(err)) => {
@@ -134,11 +200,22 @@ impl IoWorker {
     }
 
     pub fn read_at(&self, buf: AlignedBuf, at: FilePosition) -> Result<FileReadTask> {
-        FileReadTask::new(self.tx.clone(), buf, at)
+        FileReadTask::submit(
+            &self.tx,
+            #[cfg(feature = "simulation")]
+            self.sim.clone(),
+            buf,
+            at,
+        )
     }
 
     pub fn write(&self, writes: Vec<PageWrite>) -> Result<FileWriteTask> {
-        FileWriteTask::new(self.tx.clone(), writes)
+        FileWriteTask::submit(
+            &self.tx,
+            #[cfg(feature = "simulation")]
+            self.sim.clone(),
+            writes,
+        )
     }
 
     pub async fn read_exact_at(&self, buf: AlignedBuf, at: FilePosition) -> Result<AlignedBuf> {

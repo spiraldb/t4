@@ -55,14 +55,7 @@ impl PersistenceLog {
         chunks_per_file: u32,
         boot: Option<BootId>,
     ) -> io::Result<Option<Self>> {
-        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        let path = if path.is_relative() {
-            std::env::current_dir()?.join(path)
-        } else {
-            path.to_owned()
-        };
-        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-        let path = path.to_owned();
+        let path = file_system.resolve_path(path)?;
         let files = opened.iter().map(FileStamp::of).collect::<Option<_>>();
         let (Some(boot), Some(files)) = (boot, files) else {
             match file_system.remove(&path) {

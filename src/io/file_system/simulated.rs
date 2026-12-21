@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use super::FileIdentity;
+use super::{FileIdentity, SparsePages};
+use crate::PAGE_SIZE_U64;
 use crate::io::error::{Error, Result};
-use crate::{PAGE_SIZE, PAGE_SIZE_U64};
 
 /// A clone is the same disk.
 #[derive(Clone, Default)]
@@ -52,21 +52,15 @@ impl FileSystem {
         let inode = disk.named_or_made(path);
         {
             let entry = disk.inode_mut(inode);
-            entry.set_size(0);
-            entry.write_at(bytes, 0);
+            entry.data.set_size(0);
+            entry.data.write_at(bytes, 0);
         }
         Ok(disk.open(self, inode, true, false))
     }
 
     pub(crate) fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         let disk = self.disk();
-        let inode = disk.inode(disk.named(path)?);
-        let size = inode.size as usize;
-        let mut bytes = Vec::with_capacity(size);
-        let read = inode.read_at(&mut bytes.spare_capacity_mut()[..size], 0);
-        // SAFETY: `read_at` initialized `read` bytes at the start of `bytes`.
-        unsafe { bytes.set_len(read) };
-        Ok(bytes)
+        Ok(disk.inode(disk.named(path)?).data.read_all())
     }
 
     pub(crate) fn remove(&self, path: &Path) -> io::Result<()> {
@@ -74,6 +68,10 @@ impl FileSystem {
         let inode = disk.names.remove(path).ok_or(io::ErrorKind::NotFound)?;
         disk.unname(inode);
         Ok(())
+    }
+
+    pub(crate) fn resolve_path(&self, path: &Path) -> io::Result<PathBuf> {
+        Ok(path.to_owned())
     }
 
     pub(crate) fn file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
@@ -140,7 +138,7 @@ impl FileSystem {
     #[cfg(test)]
     pub(crate) fn allocated(&self, path: &Path) -> io::Result<u64> {
         let disk = self.disk();
-        Ok(disk.inode(disk.named(path)?).allocated())
+        Ok(disk.inode(disk.named(path)?).data.allocated())
     }
 
     fn disk(&self) -> MutexGuard<'_, Disk> {
@@ -230,70 +228,22 @@ impl Disk {
     }
 
     fn free_bytes(&self) -> u64 {
-        let allocated = self.inodes.values().map(Inode::allocated).sum::<u64>();
+        let allocated = self
+            .inodes
+            .values()
+            .map(|inode| inode.data.allocated())
+            .sum::<u64>();
         Self::CAPACITY.saturating_sub(allocated)
     }
 }
 
 #[derive(Default)]
 struct Inode {
-    size: u64,
-    /// Only the pages written: a file is sized, never allocated.
-    pages: BTreeMap<u64, Box<[u8]>>,
+    data: SparsePages,
     /// The open whose `flock` it is.
     locked_by: Option<u64>,
     opens: usize,
     names: usize,
-}
-
-impl Inode {
-    /// As `pread`: short past the end; a page never written reads as zeros.
-    fn read_at(&self, buf: &mut [MaybeUninit<u8>], offset: u64) -> usize {
-        let len = self.size.saturating_sub(offset).min(buf.len() as u64) as usize;
-        let mut done = 0;
-        while done < len {
-            let (page, within, n) = Self::span(offset + done as u64, len - done);
-            let into = &mut buf[done..done + n];
-            match self.pages.get(&page) {
-                Some(bytes) => {
-                    into.write_copy_of_slice(&bytes[within..within + n]);
-                }
-                None => into.fill(MaybeUninit::new(0)),
-            }
-            done += n;
-        }
-        len
-    }
-
-    fn write_at(&mut self, bytes: &[u8], offset: u64) {
-        let mut done = 0;
-        while done < bytes.len() {
-            let (page, within, n) = Self::span(offset + done as u64, bytes.len() - done);
-            let stored = (self.pages.entry(page)).or_insert_with(|| vec![0; PAGE_SIZE].into());
-            stored[within..within + n].copy_from_slice(&bytes[done..done + n]);
-            done += n;
-        }
-        self.size = self.size.max(offset + bytes.len() as u64);
-    }
-
-    /// Bytes cut off are gone: grown again, the file reads zeros there.
-    fn set_size(&mut self, size: u64) {
-        self.pages.split_off(&size.div_ceil(PAGE_SIZE_U64));
-        if let Some(last) = self.pages.get_mut(&(size / PAGE_SIZE_U64)) {
-            last[(size % PAGE_SIZE_U64) as usize..].fill(0);
-        }
-        self.size = size;
-    }
-
-    fn allocated(&self) -> u64 {
-        self.pages.len() as u64 * PAGE_SIZE_U64
-    }
-
-    /// The page `at` falls in, where in it, and how many of `left` bytes fit before its end.
-    fn span(at: u64, left: usize) -> (u64, usize, usize) {
-        let within = (at % PAGE_SIZE_U64) as usize;
-        (at / PAGE_SIZE_U64, within, left.min(PAGE_SIZE - within))
-    }
 }
 
 /// A `try_clone` shares the open, and with it its lock, held till every clone drops.
@@ -324,12 +274,12 @@ impl OpenFile {
     }
 
     pub(crate) fn size(&self) -> io::Result<u64> {
-        Ok(self.0.file_system.disk().inode(self.0.inode).size)
+        Ok(self.0.file_system.disk().inode(self.0.inode).data.size())
     }
 
     pub(crate) fn set_size(&self, size: u64) -> io::Result<()> {
         let mut disk = self.0.file_system.disk();
-        disk.inode_mut(self.0.inode).set_size(size);
+        disk.inode_mut(self.0.inode).data.set_size(size);
         Ok(())
     }
 
@@ -371,7 +321,7 @@ impl OpenFile {
         self.0
             .check_direct(offset, buf.as_ptr().cast::<u8>(), buf.len())?;
         let disk = self.0.file_system.disk();
-        Ok(disk.inode(self.0.inode).read_at(buf, offset))
+        Ok(disk.inode(self.0.inode).data.read_at(buf, offset))
     }
 
     pub(crate) fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
@@ -384,7 +334,7 @@ impl OpenFile {
         if offset >= PAGE_SIZE_U64 && disk.fail_data_inodes.contains(&self.0.inode) {
             return Err(io::Error::other("simulated chunk data write failure"));
         }
-        disk.inode_mut(self.0.inode).write_at(bytes, offset);
+        disk.inode_mut(self.0.inode).data.write_at(bytes, offset);
         Ok(bytes.len())
     }
 
@@ -392,8 +342,8 @@ impl OpenFile {
         self.0.check_writable()?;
         let mut disk = self.0.file_system.disk();
         let inode = disk.inode_mut(self.0.inode);
-        let end = inode.size;
-        inode.write_at(bytes, end);
+        let end = inode.data.size();
+        inode.data.write_at(bytes, end);
         Ok(())
     }
 

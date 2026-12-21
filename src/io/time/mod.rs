@@ -1,21 +1,6 @@
 //! An owned clock: clones share an epoch, and tests explicitly advance time.
 use std::time::Duration;
 
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-#[derive(Clone)]
-pub(crate) struct Clock(std::time::Instant);
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-impl Default for Clock {
-    fn default() -> Self {
-        Self(std::time::Instant::now())
-    }
-}
-
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-#[derive(Clone, Default)]
-pub(crate) struct Clock(std::sync::Arc<crate::io::sync::Mutex<ManualTime>>);
-
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 #[derive(Default)]
 struct ManualTime {
@@ -24,38 +9,86 @@ struct ManualTime {
     timers: Vec<crate::io::sync::thread::Thread>,
 }
 
-impl Clock {
-    pub(crate) fn now(&self) -> Duration {
+#[derive(Clone)]
+pub(crate) struct Clock(ClockInner);
+
+#[derive(Clone)]
+enum ClockInner {
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    System(std::time::Instant),
+    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    Manual(std::sync::Arc<crate::io::sync::Mutex<ManualTime>>),
+    #[cfg(feature = "simulation")]
+    Sim(crate::sim::SimClock),
+}
+
+impl Default for Clock {
+    fn default() -> Self {
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         {
-            self.0.elapsed()
+            Self(ClockInner::System(std::time::Instant::now()))
         }
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         {
-            self.0.lock().unwrap().now
+            Self(ClockInner::Manual(Default::default()))
         }
     }
+}
+
+impl Clock {
+    #[cfg(feature = "simulation")]
+    pub(crate) fn from_sim(clock: crate::sim::SimClock) -> Self {
+        Self(ClockInner::Sim(clock))
+    }
+
+    pub(crate) fn now(&self) -> Duration {
+        match &self.0 {
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            ClockInner::System(epoch) => epoch.elapsed(),
+            #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+            ClockInner::Manual(manual) => manual.lock().unwrap().now,
+            #[cfg(feature = "simulation")]
+            ClockInner::Sim(sim) => sim.now(),
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn wait(&self, duration: Duration) {
-        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        std::thread::sleep(duration);
-        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-        {
-            self.advance(duration);
-            crate::io::sync::thread::yield_now();
+        match &self.0 {
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            ClockInner::System(_) => std::thread::sleep(duration),
+            #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+            ClockInner::Manual(_) => {
+                self.advance(duration);
+                crate::io::sync::thread::yield_now();
+            }
+            #[cfg(feature = "simulation")]
+            ClockInner::Sim(sim) => {
+                let _ = sim.advance_time(duration);
+            }
         }
     }
+
     #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
     pub(crate) fn advance(&self, duration: Duration) {
-        let timers = {
-            let mut time = self.0.lock().unwrap();
-            time.now += duration;
-            std::mem::take(&mut time.timers)
-        };
-        for timer in timers {
-            timer.unpark();
+        match &self.0 {
+            ClockInner::Manual(manual) => {
+                let timers = {
+                    let mut time = manual.lock().unwrap();
+                    time.now += duration;
+                    std::mem::take(&mut time.timers)
+                };
+                for timer in timers {
+                    timer.unpark();
+                }
+            }
+            #[cfg(feature = "simulation")]
+            ClockInner::Sim(sim) => {
+                let _ = sim.advance_time(duration);
+            }
         }
     }
+
     #[cfg(all(
         unix,
         feature = "shuttle",
@@ -63,14 +96,25 @@ impl Clock {
         any(test, t4_simulated)
     ))]
     pub(crate) fn timers_waiting(&self) -> usize {
-        self.0.lock().unwrap().timers.len()
+        match &self.0 {
+            ClockInner::Manual(manual) => manual.lock().unwrap().timers.len(),
+            #[cfg(feature = "simulation")]
+            ClockInner::Sim(_) => 0,
+        }
     }
+
     #[cfg(all(unix, feature = "shuttle", any(test, t4_simulated)))]
     pub(crate) fn register_timer(&self) {
-        let thread = crate::io::sync::thread::current();
-        let mut time = self.0.lock().unwrap();
-        if !time.timers.iter().any(|timer| timer.id() == thread.id()) {
-            time.timers.push(thread);
+        match &self.0 {
+            ClockInner::Manual(manual) => {
+                let thread = crate::io::sync::thread::current();
+                let mut time = manual.lock().unwrap();
+                if !time.timers.iter().any(|timer| timer.id() == thread.id()) {
+                    time.timers.push(thread);
+                }
+            }
+            #[cfg(feature = "simulation")]
+            ClockInner::Sim(_) => {}
         }
     }
 }
