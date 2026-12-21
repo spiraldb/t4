@@ -21,7 +21,7 @@ impl ObjectCache {
         reads: &dyn ReadPolicy,
     ) -> Result<Promotion<'c>> {
         let tiers = &*self.tiers;
-        let Some(writer) = tiers.allocate_memory().await? else {
+        let Some(writer) = tiers.allocate_memory() else {
             return Ok(Promotion::NoRoom(on_disk));
         };
         let range = block.object_range();
@@ -85,19 +85,19 @@ impl Tiers {
     /// More than one: a victim's chunk goes free only once its readers have left.
     const EVICTION_ROUNDS: usize = 4;
 
-    pub(super) async fn allocate_memory(&self) -> Result<Option<MemoryChunkWriter<'_>>> {
+    pub(super) fn allocate_memory(&self) -> Option<MemoryChunkWriter<'_>> {
         for _ in 0..Self::EVICTION_ROUNDS {
             if let Some(writer) = self.memory.allocate() {
-                return Ok(Some(writer));
+                return Some(writer);
             }
             let batch = Self::eviction_batch(self.memory.chunk_count());
             let victims = self.placement.pick_memory_victims(batch);
             if victims.is_empty() {
-                return Ok(None);
+                return None;
             }
-            self.evict_memory_victims(&victims).await?;
+            self.evict_memory_victims(&victims);
         }
-        Ok(self.memory.allocate())
+        self.memory.allocate()
     }
 
     /// Checks that the disk tier exists, its cache files remain intact (quarantining and flushing
@@ -133,7 +133,7 @@ impl Tiers {
         (chunk_count as usize / 16).clamp(1, Self::EVICTION_BATCH)
     }
 
-    async fn evict_memory_victims(&self, victims: &[MemoryVictim]) -> Result<()> {
+    fn evict_memory_victims(&self, victims: &[MemoryVictim]) {
         #[cfg(feature = "simulation")]
         let mut enqueued_for_disk = false;
         for victim in victims {
@@ -170,7 +170,6 @@ impl Tiers {
         if enqueued_for_disk && let Some(disk) = &self.disk {
             disk.pending.auto_step_if_enabled();
         }
-        Ok(())
     }
 
     /// Gives back the victims it couldn't move, for memory to keep.
