@@ -347,7 +347,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
         assert_eq!((capped.in_flight(), capped.waiting()), (MIB, 2));
         assert_eq!(gates.lock().unwrap().len(), 2);
 
-        // Active queue progress resets both timers instead of entering recovery.
+        // Progress on `first` advances past the snapshot so both timers rearm instead of freezing `first`.
         first.0.note_progress();
         gates
             .lock()
@@ -380,7 +380,7 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
             (MIB, MIB, 1)
         );
 
-        // The stall sweep bumped the progress epoch so `third` arms a fresh window without stampeding.
+        // `first` is already frozen, so `third`'s sweep is a no-op and `third` arms a fresh window without stampeding.
         third_retry_gate.store(true, crate::io::sync::atomic::Ordering::Release);
         assert!(polled(&mut third).is_none());
         assert_eq!((capped.in_flight(), capped.stalled_in_flight()), (MIB, MIB));
@@ -463,5 +463,201 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
             ),
             (0, 0, 0)
         );
+    });
+}
+
+#[test]
+fn stalled_get_is_frozen_while_trickling_sibling_stays_unfrozen() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let timeout = Duration::from_millis(25);
+        let queue = tracked_queue(200 * MIB, 0);
+        let hung = at_once(&queue, file(1), 0..199 * MIB);
+        let trickling = at_once(&queue, file(2), 0..MIB);
+
+        let gates = Arc::new(Mutex::new(VecDeque::<
+            Arc<crate::io::sync::atomic::AtomicBool>,
+        >::new()));
+        let sleep_gates = Arc::clone(&gates);
+        let sleep: Sleep = Arc::new(move |_| {
+            let fired = Arc::new(crate::io::sync::atomic::AtomicBool::new(false));
+            sleep_gates.lock().unwrap().push_back(Arc::clone(&fired));
+            Box::pin(poll_fn(move |_| {
+                if fired.load(crate::io::sync::atomic::Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }))
+        });
+
+        let mut waiter = queue
+            .turn(file(3), 0..2 * MIB, ONE, true, Some((timeout, &sleep)))
+            .boxed();
+        assert!(polled(&mut waiter).is_none());
+        assert_eq!((queue.in_flight(), queue.waiting()), (200 * MIB, 1));
+
+        // `trickling` keeps making progress while `hung` never reports progress.
+        trickling.0.note_progress();
+        trickling.0.note_progress();
+
+        gates
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap()
+            .store(true, crate::io::sync::atomic::Ordering::Release);
+        let admitted = sent(polled(&mut waiter).expect("hung GET frozen while sibling trickles"));
+        assert_eq!(
+            (
+                queue.in_flight(),
+                queue.stalled_in_flight(),
+                queue.waiting()
+            ),
+            (3 * MIB, 199 * MIB, 0),
+            "only the hung 199 MiB GET is frozen; trickling 1 MiB and admitted 2 MiB stay unfrozen"
+        );
+
+        drop((admitted, trickling, hung));
+        assert_eq!((queue.in_flight(), queue.stalled_in_flight()), (0, 0));
+
+        // Out-of-order completion of earlier/middle active GETs leaves only the remaining
+        // stalled GETs to be frozen while finished and progressing GETs are ignored.
+        let ordered_queue = tracked_queue(4 * MIB, 0);
+        let g0 = at_once(&ordered_queue, file(10), 0..MIB);
+        let g1 = at_once(&ordered_queue, file(11), 0..MIB);
+        let g2 = at_once(&ordered_queue, file(12), 0..MIB);
+        let g3 = at_once(&ordered_queue, file(13), 0..MIB);
+        let mut w = ordered_queue
+            .turn(file(14), 0..2 * MIB, ONE, true, Some((timeout, &sleep)))
+            .boxed();
+        assert!(polled(&mut w).is_none());
+        // Drop `g1` (middle) and advance `g2`, leaving `g0` and `g3` stalled.
+        drop(g1);
+        g2.0.note_progress();
+        gates
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap()
+            .store(true, crate::io::sync::atomic::Ordering::Release);
+        let admitted = sent(polled(&mut w).expect("g0 and g3 frozen to admit 2 MiB waiter"));
+        assert_eq!(
+            (
+                ordered_queue.in_flight(),
+                ordered_queue.stalled_in_flight(),
+                ordered_queue.waiting()
+            ),
+            (3 * MIB, 2 * MIB, 0),
+            "g0 and g3 are frozen (2 MiB stalled); g2 (1 MiB) and admitted waiter (2 MiB) stay active"
+        );
+        drop((admitted, g3, g0, g2));
+        assert_eq!(
+            (ordered_queue.in_flight(), ordered_queue.stalled_in_flight()),
+            (0, 0)
+        );
+
+        // `has_room` saturates cleanly without overflowing when `bytes == u64::MAX`.
+        let max_queue = tracked_queue(u64::MAX, 0);
+        let small = at_once(&max_queue, file(1), 0..MIB);
+        let mut huge = max_queue
+            .turn(file(2), 0..u64::MAX, ONE, false, None)
+            .boxed();
+        assert!(polled(&mut huge).is_none());
+        drop(small);
+        let huge = sent(polled(&mut huge).expect("huge GET goes once queue empties"));
+        drop(huge);
+        assert_eq!(max_queue.in_flight(), 0);
+    });
+}
+
+#[test]
+fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
+    struct PanicWaker;
+    impl std::task::Wake for PanicWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            panic!("injected get_queue waker panic");
+        }
+    }
+
+    struct FlagWaker(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        // TurnSlot::hand isolates a panicking waker so subsequent waiters still receive turns.
+        let capped = queue(2 * MIB, 0);
+        let blocker = at_once(&capped, file(9), 0..2 * MIB);
+        let mut first = capped.turn(file(1), 0..MIB, ONE, false, None).boxed();
+        let mut second = capped.turn(file(2), 0..MIB, ONE, false, None).boxed();
+
+        let panic_waker = Waker::from(std::sync::Arc::new(PanicWaker));
+        let flag = std::sync::Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
+        let flag_waker = Waker::from(std::sync::Arc::clone(&flag));
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&panic_waker))
+                .is_pending()
+        );
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(&flag_waker))
+                .is_pending()
+        );
+
+        drop(blocker);
+        assert!(
+            flag.0.load(std::sync::atomic::Ordering::Acquire),
+            "sibling waiter must still be woken after an earlier waker panics"
+        );
+        let first = sent(polled(&mut first).expect("first turn handed"));
+        let second = sent(polled(&mut second).expect("second turn handed"));
+        drop((first, second));
+        assert_eq!(capped.in_flight(), 0);
+
+        // Handoff::end isolates a panicking joined waker during take_front and Drop.
+        let merged = queue(3 * MIB, 3 * MIB);
+        let blocker = at_once(&merged, file(9), 0..3 * MIB);
+        let mut p0 = merged.turn(file(1), 0..MIB, ONE, true, None).boxed();
+        let mut p1 = merged.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
+        let mut p2 = merged
+            .turn(file(1), 2 * MIB..3 * MIB, ONE, true, None)
+            .boxed();
+        assert!(polled(&mut p0).is_none());
+        assert!(polled(&mut p1).is_none());
+        assert!(polled(&mut p2).is_none());
+        drop(blocker);
+
+        let (place, mut parts) = sent(polled(&mut p2).unwrap());
+        let mut j0 = joined(polled(&mut p0).unwrap()).bytes().boxed();
+        let mut j1 = joined(polled(&mut p1).unwrap()).bytes().boxed();
+
+        let flag2 = std::sync::Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
+        let flag2_waker = Waker::from(std::sync::Arc::clone(&flag2));
+        assert!(
+            j0.as_mut()
+                .poll(&mut Context::from_waker(&panic_waker))
+                .is_pending()
+        );
+        assert!(
+            j1.as_mut()
+                .poll(&mut Context::from_waker(&flag2_waker))
+                .is_pending()
+        );
+
+        let mut all = body(3 * MIB);
+        parts.take_front(&mut all);
+        assert!(
+            flag2.0.load(std::sync::atomic::Ordering::Acquire),
+            "second joined part must still be woken after first joined waker panics"
+        );
+        assert!(polled(&mut j0).unwrap().is_some());
+        assert!(polled(&mut j1).unwrap().is_some());
+        drop((place, parts));
+        assert_eq!(merged.in_flight(), 0);
     });
 }

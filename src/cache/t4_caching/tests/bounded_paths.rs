@@ -1,93 +1,60 @@
 use super::*;
 
-#[derive(Debug, Default)]
-struct RewritingGetOnlyRouter {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpiralFetchToken(u64);
+
+/// GET-only inner [`ObjectStore`] modeling `SpiralFetchRouter` (`doc/10-spiral-integration.md`):
+/// rejects `HEAD` and every non-GET metadata call with `NotSupported`, records `SpiralFetchToken`
+/// on each GET, and optionally rewrites scoped paths across two backing stores.
+#[derive(Debug)]
+struct GetOnlyRouter {
     first: InMemory,
-    second: InMemory,
+    second: Option<InMemory>,
+    rewrite_target: Option<Path>,
     gets: AtomicUsize,
+    tokens: Mutex<Vec<Option<SpiralFetchToken>>>,
 }
 
-impl RewritingGetOnlyRouter {
+impl GetOnlyRouter {
+    fn direct() -> Arc<Self> {
+        Arc::new(Self {
+            first: InMemory::new(),
+            second: None,
+            rewrite_target: None,
+            gets: AtomicUsize::new(0),
+            tokens: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn rewriting_to(raw_path: Path) -> Arc<Self> {
+        Arc::new(Self {
+            first: InMemory::new(),
+            second: Some(InMemory::new()),
+            rewrite_target: Some(raw_path),
+            gets: AtomicUsize::new(0),
+            tokens: Mutex::new(Vec::new()),
+        })
+    }
+
     fn unsupported(what: &'static str) -> object_store::Error {
         object_store::Error::NotSupported {
             source: what.into(),
         }
     }
-}
 
-impl fmt::Display for RewritingGetOnlyRouter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "rewriting-get-only-router")
-    }
-}
-
-#[async_trait]
-impl ObjectStore for RewritingGetOnlyRouter {
-    async fn put_opts(
-        &self,
-        _: &Path,
-        _: PutPayload,
-        _: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        Err(Self::unsupported("put"))
-    }
-    async fn put_multipart_opts(
-        &self,
-        _: &Path,
-        _: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        Err(Self::unsupported("multipart"))
-    }
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        if options.head {
-            return Err(Self::unsupported("HEAD"));
-        }
-        self.gets.fetch_add(1, Ordering::Relaxed);
-        let raw = Path::from("table");
-        let store = if location.as_ref().starts_with("digest1/") {
-            &self.first
-        } else {
-            &self.second
-        };
-        store.get_opts(&raw, options).await
-    }
-    fn delete_stream(
-        &self,
-        _: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
-        stream::once(async { Err(Self::unsupported("delete")) }).boxed()
-    }
-    fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        stream::once(async { Err(Self::unsupported("list")) }).boxed()
-    }
-    async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
-        Err(Self::unsupported("list_with_delimiter"))
-    }
-    async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
-        Err(Self::unsupported("copy"))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SpiralFetchToken(u64);
-
-/// Inner store modeling `SpiralFetchRouter` (`doc/10-spiral-integration.md`): rejects `HEAD` and
-/// every non-GET metadata call with `NotSupported`, and records `SpiralFetchToken` on each GET.
-#[derive(Debug, Default)]
-struct SpiralGetOnlyStore {
-    store: InMemory,
-    gets: AtomicUsize,
-    tokens: Mutex<Vec<Option<SpiralFetchToken>>>,
-}
-
-impl SpiralGetOnlyStore {
     fn seed(&self, path: &Path, bytes: &Bytes) -> ObjectMeta {
-        block_on(self.store.put(path, bytes.clone().into())).unwrap();
-        block_on(self.store.head(path)).unwrap()
+        block_on(self.first.put(path, bytes.clone().into())).unwrap();
+        block_on(self.first.head(path)).unwrap()
+    }
+
+    fn seed_second(&self, path: &Path, bytes: &Bytes) -> ObjectMeta {
+        let store = self.second.as_ref().expect("rewriting router has second");
+        block_on(store.put(path, bytes.clone().into())).unwrap();
+        block_on(store.head(path)).unwrap()
+    }
+
+    fn get_count(&self) -> usize {
+        self.gets.load(Ordering::Relaxed)
     }
 
     fn take_gets(&self) -> (usize, Vec<Option<SpiralFetchToken>>) {
@@ -97,33 +64,29 @@ impl SpiralGetOnlyStore {
     }
 }
 
-impl fmt::Display for SpiralGetOnlyStore {
+impl fmt::Display for GetOnlyRouter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "spiral-get-only")
+        write!(f, "get-only-router")
     }
 }
 
 #[async_trait]
-impl ObjectStore for SpiralGetOnlyStore {
+impl ObjectStore for GetOnlyRouter {
     async fn put_opts(
         &self,
-        _location: &Path,
-        _payload: PutPayload,
-        _opts: PutOptions,
+        _: &Path,
+        _: PutPayload,
+        _: PutOptions,
     ) -> object_store::Result<PutResult> {
-        Err(object_store::Error::NotSupported {
-            source: "put not supported".into(),
-        })
+        Err(Self::unsupported("put"))
     }
 
     async fn put_multipart_opts(
         &self,
-        _location: &Path,
-        _opts: PutMultipartOptions,
+        _: &Path,
+        _: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        Err(object_store::Error::NotSupported {
-            source: "multipart not supported".into(),
-        })
+        Err(Self::unsupported("multipart"))
     }
 
     async fn get_opts(
@@ -132,55 +95,41 @@ impl ObjectStore for SpiralGetOnlyStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         if options.head {
-            return Err(object_store::Error::NotSupported {
-                source: "HEAD is forbidden on SpiralFetchRouter".into(),
-            });
+            return Err(Self::unsupported("HEAD"));
         }
         self.gets.fetch_add(1, Ordering::Relaxed);
         let token = options.extensions.get::<SpiralFetchToken>().copied();
         self.tokens.lock().unwrap().push(token);
-        self.store.get_opts(location, options).await
+        match (&self.second, &self.rewrite_target) {
+            (Some(second), Some(target)) => {
+                let store = if location.as_ref().starts_with("digest1/") {
+                    &self.first
+                } else {
+                    second
+                };
+                store.get_opts(target, options).await
+            }
+            _ => self.first.get_opts(location, options).await,
+        }
     }
 
     fn delete_stream(
         &self,
-        _locations: BoxStream<'static, object_store::Result<Path>>,
+        _: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        stream::once(async {
-            Err(object_store::Error::NotSupported {
-                source: "delete not supported".into(),
-            })
-        })
-        .boxed()
+        stream::once(async { Err(Self::unsupported("delete")) }).boxed()
     }
 
-    fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        stream::once(async {
-            Err(object_store::Error::NotSupported {
-                source: "list not supported".into(),
-            })
-        })
-        .boxed()
+    fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        stream::once(async { Err(Self::unsupported("list")) }).boxed()
     }
 
-    async fn list_with_delimiter(
-        &self,
-        _prefix: Option<&Path>,
-    ) -> object_store::Result<ListResult> {
-        Err(object_store::Error::NotSupported {
-            source: "list_with_delimiter not supported".into(),
-        })
+    async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+        Err(Self::unsupported("list_with_delimiter"))
     }
 
-    async fn copy_opts(
-        &self,
-        _from: &Path,
-        _to: &Path,
-        _options: CopyOptions,
-    ) -> object_store::Result<()> {
-        Err(object_store::Error::NotSupported {
-            source: "copy not supported".into(),
-        })
+    async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+        Err(Self::unsupported("copy"))
     }
 }
 
@@ -572,7 +521,7 @@ fn bounded_overwritten_zero_byte_object_rejects_old_etag_without_head() {
 fn bounded_spiral_get_only_store_stays_head_free_across_eviction_and_shared_client() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
-        let router = Arc::new(SpiralGetOnlyStore::default());
+        let router = GetOnlyRouter::direct();
 
         let path_a = Path::from("digest_a/table_a.vortex");
         let path_b = Path::from("digest_b/table_b.vortex");
@@ -587,7 +536,7 @@ fn bounded_spiral_get_only_store_stays_head_free_across_eviction_and_shared_clie
         #[cfg(feature = "shuttle")]
         let transport = crate::cache::cache_stores::TestTransport::default();
 
-        let build_shared = |router: &Arc<SpiralGetOnlyStore>| {
+        let build_shared = |router: &Arc<GetOnlyRouter>| {
             let builder = dir
                 .holding(T4Caching::builder(
                     Arc::clone(router) as Arc<dyn ObjectStore>
@@ -662,9 +611,9 @@ fn bounded_spiral_get_only_store_stays_head_free_across_eviction_and_shared_clie
         );
         assert_eq!(router.take_gets(), (1, vec![Some(SpiralFetchToken(6))]));
 
-        // 4. Shared-mode client against `SpiralGetOnlyStore` stays 100% HEAD-free across
+        // 4. Shared-mode client against `GetOnlyRouter` stays 100% HEAD-free across
         // capacity-1 evictions!
-        let client_router = Arc::new(SpiralGetOnlyStore::default());
+        let client_router = GetOnlyRouter::direct();
         client_router.seed(&path_a, &data_a);
         client_router.seed(&path_b, &data_b);
         let client = build_shared(&client_router);
@@ -938,22 +887,10 @@ fn bounded_restart_with_smaller_max_tracked_paths_preserves_warm_blocks_and_vers
 #[test]
 fn bounded_path_rewriting_router_isolates_identical_etags_across_stores() {
     crate::io::test_schedule::TestSchedule::once(|| {
-        let router = Arc::new(RewritingGetOnlyRouter::default());
         let raw_table = Path::from("table");
-        block_on(
-            router
-                .first
-                .put(&raw_table, Bytes::from_static(b"AAA").into()),
-        )
-        .unwrap();
-        block_on(
-            router
-                .second
-                .put(&raw_table, Bytes::from_static(b"BBB").into()),
-        )
-        .unwrap();
-        let template_meta = block_on(router.first.head(&raw_table)).unwrap();
-        let other_meta = block_on(router.second.head(&raw_table)).unwrap();
+        let router = GetOnlyRouter::rewriting_to(raw_table.clone());
+        let template_meta = router.seed(&raw_table, &Bytes::from_static(b"AAA"));
+        let other_meta = router.seed_second(&raw_table, &Bytes::from_static(b"BBB"));
         assert_eq!(template_meta.e_tag, other_meta.e_tag);
         assert_eq!(template_meta.size, other_meta.size);
         let tag = template_meta.e_tag.clone().unwrap();
@@ -993,11 +930,11 @@ fn bounded_path_rewriting_router_isolates_identical_etags_across_stores() {
             assert_eq!(answer.meta.location, path);
             let got = block_on(answer.bytes()).unwrap();
             assert_eq!(got.as_ref(), bytes, "get_opts mismatch for {scoped}");
-            assert_eq!(router.gets.load(Ordering::Relaxed), want_gets);
+            assert_eq!(router.get_count(), want_gets);
 
             assert_eq!(handle.try_read_memory(0..3).unwrap().as_ref(), bytes);
             assert_eq!(block_on(handle.read(0..3, None)).unwrap().as_ref(), bytes);
-            assert_eq!(router.gets.load(Ordering::Relaxed), want_gets);
+            assert_eq!(router.get_count(), want_gets);
         }
     });
 }
@@ -1579,11 +1516,13 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
         // (d) Scoped-path normalization on `forward_if_match_get` promotion with a rewriting
         // GET-only router: promotes under the requested scoped path (not raw `"table"`), serves
         // `head()` without hitting the unsupported `HEAD`, and avoids cross-digest collisions.
-        let router = Arc::new(RewritingGetOnlyRouter::default());
         let raw = Path::from("table");
-        block_on(router.first.put(&raw, Bytes::from_static(b"AAA").into())).unwrap();
-        block_on(router.second.put(&raw, Bytes::from_static(b"BBB").into())).unwrap();
-        let tag = block_on(router.first.head(&raw)).unwrap().e_tag.unwrap();
+        let router = GetOnlyRouter::rewriting_to(raw.clone());
+        let tag = router
+            .seed(&raw, &Bytes::from_static(b"AAA"))
+            .e_tag
+            .unwrap();
+        router.seed_second(&raw, &Bytes::from_static(b"BBB"));
         let routed = T4Caching::builder(Arc::clone(&router) as Arc<dyn ObjectStore>)
             .with_memory_capacity(4 * MIB)
             .with_max_tracked_paths(4)
@@ -1599,7 +1538,7 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
                 if_match_range(&routed, &path, &tag, 0..3).unwrap().as_ref(),
                 expected
             );
-            assert_eq!(router.gets.load(Ordering::Relaxed), promote_gets);
+            assert_eq!(router.get_count(), promote_gets);
             let head = block_on(routed.head(&path)).unwrap();
             assert_eq!(head.location, path);
 
@@ -1614,13 +1553,13 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
             .unwrap();
             assert_eq!(second.meta.location, path);
             assert_eq!(block_on(second.bytes()).unwrap().as_ref(), expected);
-            assert_eq!(router.gets.load(Ordering::Relaxed), warm_gets);
+            assert_eq!(router.get_count(), warm_gets);
 
             assert_eq!(
                 if_match_range(&routed, &path, &tag, 0..3).unwrap().as_ref(),
                 expected
             );
-            assert_eq!(router.gets.load(Ordering::Relaxed), warm_gets);
+            assert_eq!(router.get_count(), warm_gets);
         }
         assert_eq!(
             if_match_range(&routed, &Path::from("digest1/table"), &tag, 0..3)
@@ -1628,6 +1567,6 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
                 .as_ref(),
             b"AAA"
         );
-        assert_eq!(router.gets.load(Ordering::Relaxed), 4);
+        assert_eq!(router.get_count(), 4);
     });
 }

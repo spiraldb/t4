@@ -177,7 +177,7 @@ fn a_log_only_grows_until_its_next_build_rebases_it() {
         changes.free(FileVersionId::new(3), ChunkId::new(5));
         changes.flush().unwrap();
     }
-    log.finish().unwrap();
+    log.finish_and_seal().unwrap();
     let appended = std::fs::read(log.path()).unwrap();
     assert!(appended.starts_with(&base));
     assert_eq!(std::fs::metadata(log.path()).unwrap().ino(), inode);
@@ -799,7 +799,7 @@ fn pending_metadata_pruning_scales_with_retained_entries_and_bounds_scans() {
                 ChunkId::new(i as u32),
             );
         }
-        log.finish().unwrap();
+        log.finish_and_seal().unwrap();
         assert_eq!(log.replay().unwrap().versions().len(), 260);
     }
 }
@@ -883,4 +883,122 @@ fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_vers
         );
         assert_eq!(log.pending_metadata_counts(), (0, 1));
     }
+}
+
+#[test]
+fn logged_paths_bound_triggers_compaction_on_large_base_with_small_paths_capacity() {
+    use std::num::NonZeroU64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let n = 65_536u32;
+    let files = opened(dir.path(), &["logged_paths_bound_cache"]);
+    let file = dir.path().join("logged_paths_bound.log");
+    let mut log = PersistenceLog::at(&FileSystem::default(), &file, &files, n + 1)
+        .unwrap()
+        .unwrap();
+    log.set_max_log_bytes(NonZeroU64::new(1 << 30).unwrap());
+    log.set_paths_capacity(4);
+    let blocks: Vec<(u32, u32)> = (0..n).map(|i| (i, i)).collect();
+    let base = LogBase::new(1, vec![on_disk(b"large", 0, u64::from(n) * MIB, &blocks)]);
+    log.rebase(Some(&base)).unwrap();
+
+    let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(4).unwrap());
+    paths.resume_ids_at(1);
+    paths.restore_versions(base.versions());
+
+    // Churn distinct paths (not the same path): `logged_paths` must trigger compaction once it
+    // exceeds `base_path_count + max(2 * paths_capacity, base_path_count, 64)` (65 here, so at 66)
+    // rather than scaling to `base_bytes / 24` (>21k).
+    let mut old = None;
+    let mut compacted_at = None;
+    for i in 1..=100u32 {
+        let name = format!("distinct-{i:04}");
+        let (v, _) = paths.name(name.as_bytes(), "v1", MIB);
+        let mut changes = log.changes();
+        changes.record_path(name.as_bytes(), "v1", v, &paths);
+        if let Some(id) = old {
+            changes.free(id, ChunkId::new(n));
+        }
+        changes.flush_for_batch(&paths, &[v.id().get()]).unwrap();
+        changes.add(crate::cache::BlockKey::new(v.id(), 0), ChunkId::new(n));
+        old = Some(v.id());
+        drop(changes);
+        if log.compact_if_needed(&paths).unwrap() {
+            compacted_at = Some(i);
+            break;
+        }
+    }
+    assert_eq!(
+        compacted_at,
+        Some(66),
+        "logged_paths bound must trigger compaction past base_path_count + max(2 * paths_capacity, base_path_count, 64)"
+    );
+    assert_eq!(log.pending_metadata_counts(), (0, 2));
+}
+
+#[test]
+fn large_multi_path_base_with_small_paths_capacity_amortizes_path_compaction() {
+    use std::num::NonZeroU64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_count = 512u32;
+    let files = opened(dir.path(), &["large_multipath_base_cache"]);
+    let file = dir.path().join("large_multipath_base.log");
+    let mut log = PersistenceLog::at(&FileSystem::default(), &file, &files, base_count + 1)
+        .unwrap()
+        .unwrap();
+    log.set_max_log_bytes(NonZeroU64::new(1 << 30).unwrap());
+    log.set_paths_capacity(4);
+
+    let base_versions: Vec<VersionOnDisk> = (0..base_count)
+        .map(|i| {
+            let name = format!("base-{i:04}");
+            on_disk(name.as_bytes(), u64::from(i), MIB, &[(0, i)])
+        })
+        .collect();
+    let base = LogBase::new(u64::from(base_count), base_versions);
+    log.rebase(Some(&base)).unwrap();
+
+    let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(4).unwrap());
+    paths.resume_ids_at(u64::from(base_count));
+    paths.restore_versions(base.versions());
+
+    // Appending 640 distinct new paths over a 512-path base with `paths_capacity == 4` must
+    // amortize base rewrites (at most 1 compaction, not 10+ full-base rewrites every 64 paths).
+    let mut old = None;
+    let mut compactions_in_640 = 0usize;
+    let mut first_compacted_at = None;
+    for i in 1..=1_100u32 {
+        let name = format!("churn-{i:04}");
+        let (v, _) = paths.name(name.as_bytes(), "v1", MIB);
+        let mut changes = log.changes();
+        changes.record_path(name.as_bytes(), "v1", v, &paths);
+        if let Some(id) = old {
+            changes.free(id, ChunkId::new(base_count));
+        }
+        changes.flush_for_batch(&paths, &[v.id().get()]).unwrap();
+        changes.add(
+            crate::cache::BlockKey::new(v.id(), 0),
+            ChunkId::new(base_count),
+        );
+        old = Some(v.id());
+        drop(changes);
+        if log.compact_if_needed(&paths).unwrap() {
+            if i <= 640 {
+                compactions_in_640 += 1;
+            }
+            if first_compacted_at.is_none() {
+                first_compacted_at = Some(i);
+            }
+        }
+    }
+    assert!(
+        compactions_in_640 <= 1,
+        "expected O(1) amortized compaction over 640 new paths on a 512-path base, got {compactions_in_640}"
+    );
+    assert_eq!(
+        first_compacted_at,
+        Some(base_count * 2 + 1),
+        "logged_paths must still trigger compaction once it exceeds 2 * base_path_count"
+    );
 }

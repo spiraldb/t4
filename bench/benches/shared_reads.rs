@@ -25,6 +25,7 @@ fn main() {
 const FILE_BYTES: u64 = 4 << 20;
 
 const READ_BYTES: [u64; 2] = [4 << 10, 1 << 20];
+const HOT_RAM_SAMPLE_SIZE: u32 = 16;
 
 struct HotFile {
     _dir: tempfile::TempDir,
@@ -82,13 +83,15 @@ impl HotFile {
     }
 }
 
-#[divan::bench(args = READ_BYTES)]
+// Pin sample_size=16 on the ~235 ns in-process hot-RAM reads so a first-sample fault or tick
+// cannot freeze Divan's auto-tuner at sample_size=1..8 (`--smoke` CLI flags still override).
+#[divan::bench(args = READ_BYTES, sample_size = HOT_RAM_SAMPLE_SIZE)]
 fn unshared_reads_hot(bencher: Bencher, len: u64) {
     let hot = HotFile::new();
     bencher.bench_local(|| HotFile::read(&hot.unshared, len));
 }
 
-#[divan::bench(args = READ_BYTES)]
+#[divan::bench(args = READ_BYTES, sample_size = HOT_RAM_SAMPLE_SIZE)]
 fn owner_reads_hot(bencher: Bencher, len: u64) {
     let hot = HotFile::new();
     bencher.bench_local(|| HotFile::read(&hot.through_owner, len));
