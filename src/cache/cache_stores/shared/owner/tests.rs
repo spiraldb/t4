@@ -77,11 +77,11 @@ fn a_frame_queued_wakes_the_session_from_another_thread_only() {
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn acceptor_rejects_mismatched_peer_uid_and_caps_and_reaps_live_sessions() {
+    use crate::io::sync::atomic::{AtomicBool, Ordering};
     use std::io::Read;
     use std::num::NonZeroU32;
     use std::os::unix::net::UnixListener;
     use std::sync::PoisonError;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use rustix::fs::Uid;
