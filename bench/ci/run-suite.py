@@ -46,6 +46,13 @@ TIME_UNIT_TO_NS = {
 # letting them trip the hard regression gate.
 INFORMATIONAL_METRICS = frozenset({"p99_ns", "p99_us", "drop_ms"})
 
+# Minimum absolute regression/improvement deltas required to trip the gate on ns and ms
+# metrics so sub-floor clock/fsync jitter (including ~0.16 ms paired A/A log-replay
+# variance on c8gd.metal-24xl) is ignored without masking real regressions on sub-50 ns
+# RAM hot paths or 1-3 ms disk_restart replays.
+DEFAULT_MIN_ABS_DELTA_NS = 5.0
+DEFAULT_MIN_ABS_DELTA_MS = 0.25
+
 # On single-mount NVMe runners (e.g. RunsOn's `/mnt/ephemeral` RAID0), create 3 dedicated
 # stripe subdirectories inside the `t4-striped` phase directory so multi-file `DiskStriping`
 # / `CacheFiles` (> 1 cache file) is always benchmarked alongside single-file `t4`.
@@ -1279,8 +1286,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
         )
     base_map = {rec["id"]: rec for rec in base_data["results"]}
     threshold = float(args.regression_threshold)
-    min_abs_delta_ns = float(getattr(args, "min_abs_delta_ns", 15.0))
-    min_abs_delta_ms = float(getattr(args, "min_abs_delta_ms", 0.5))
+    min_abs_delta_ns = float(getattr(args, "min_abs_delta_ns", DEFAULT_MIN_ABS_DELTA_NS))
+    min_abs_delta_ms = float(getattr(args, "min_abs_delta_ms", DEFAULT_MIN_ABS_DELTA_MS))
     if not math.isfinite(threshold) or threshold < 0.0:
         raise ValueError(f"--regression-threshold must be finite and >= 0, got {threshold}")
     if not math.isfinite(min_abs_delta_ns) or min_abs_delta_ns < 0.0:
@@ -1576,8 +1583,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--out-md", required=True)
     cmp_p.add_argument("--out-json", required=True)
     cmp_p.add_argument("--regression-threshold", type=float, default=10.0)
-    cmp_p.add_argument("--min-abs-delta-ns", type=float, default=15.0)
-    cmp_p.add_argument("--min-abs-delta-ms", type=float, default=0.5)
+    cmp_p.add_argument("--min-abs-delta-ns", type=float, default=DEFAULT_MIN_ABS_DELTA_NS)
+    cmp_p.add_argument("--min-abs-delta-ms", type=float, default=DEFAULT_MIN_ABS_DELTA_MS)
     cmp_p.add_argument("--fail-on-regression", action="store_true")
     cmp_p.add_argument("--base-sha", default=None)
     cmp_p.add_argument("--head-sha", default=None)
