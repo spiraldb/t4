@@ -6,9 +6,11 @@ Step 4, measurement on Linux, is left. Stage 1, a clean restart, is built
 (`10-spiral-integration.md`, decision 7, 2 Nov 2026) and measured here.
 Stage 2, a log that keeps the disk tier across a killed process, is the
 design below, now built. Revised 17 Nov 2026: the disk tier lasts one boot,
-so nothing syncs and there is no clean mark or `T4Caching::shut_down`
-(decision 5); and a block bound for disk waits for the writer to make room
-rather than go uncached (decision 9). Revised again 17 Nov 2026: a build
+so nothing syncs and there is no cross-boot clean mark (decision 5;
+graceful async `T4Caching::shutdown().await` and `RemoteCache::shutdown().await`
+drain pending writes and seal the log within the boot, decision 6); and a block
+bound for disk waits for the writer to make room rather than go uncached
+(decision 9). Revised again 17 Nov 2026: a build
 claims the files whose log it doesn't take back, so a log of other files
 can't name their chunks (decision 13). Revised 19 Nov 2026: the log is
 opt-in; a cache built without `with_log_file` writes none and starts cold
@@ -88,20 +90,27 @@ bytes.
    syncs the cache files and marks the log, and Studio, the desktop app
    this is for, never exits cleanly: Tauri ends its process without
    dropping the cache, which sits in libspiral behind a C ABI with no call
-   to end it (`10-spiral-integration.md`, decision 7).
+   to end it (`10-spiral-integration.md`, decision 7). Callers that do want
+   an explicit async flush within the boot can call `T4Caching::shutdown().await`
+   or `RemoteCache::shutdown().await`, which drains and seals the log
+   without syncing or writing a cross-boot clean mark (decision 6).
 
-6. **A drop appends what it holds; builds and online compaction rebase.**
-   - As the cache drops, its writer writes what waits for disk, drops its
-     tiers handle, and publishes terminal completion, its tier closes, and
-     it appends the entries it holds: the last batch's adds, which a kill
-     loses.
+6. **Shutdown and drop flush and seal; builds and online compaction rebase.**
+   - `T4Caching::shutdown().await` and `RemoteCache::shutdown().await`
+     drain `DiskWriter`, close disk chunk allocation, and flush + seal
+     `PersistenceLog` (`AppendState::Sealed`) so subsequent post-shutdown
+     reads and the final `Drop` never append further records.
+   - Dropping the cache without calling `shutdown()` drains `DiskWriter`,
+     closes chunk allocation, and flushes + seals `PersistenceLog`
+     synchronously (ignoring persistence errors), appending the last
+     batch's adds that a kill would lose.
    - As the next cache builds, it takes the log back, then writes it again
      as a base alone with its own boot id, renamed into place, before it
      writes a chunk, so that each record appended after applies to it.
      While the cache runs, the disk writer also rebases the log online
-     between batches once appended records reach the configured bound
-     (decision 8). A build that can't take the log back claims its files
-     first (decision 13), then writes an empty base.
+     between batches once any compaction trigger fires (decision 8). A
+     build that can't take the log back claims its files first (decision
+     13), then writes an empty base.
 
 7. **Replay checks every field, as stage 1 checks the snapshot.** The
    header must match: format, block size, chunks per file, and each cache
@@ -125,18 +134,26 @@ bytes.
    server filling at 100 MB/s for a month would accumulate ~6 GB of log
    and ~40 s of replay at the next build.
    Compaction runs between disk-writer batches under the log's append lock
-   once appended records reach `max_log_bytes.max(base_bytes)` (default 64
-   MiB via `CacheBuilder::DEFAULT_MAX_LOG_BYTES`). It flushes pending
-   entries, checks `base_bytes + appended_bytes` on the retained open
-   descriptor before allocating the replay buffer, and replays every record
-   from that descriptor completely, rejecting any torn tail. Next it writes
-   and opens `<log>.tmp` for read and append, checks that `<log>` still
-   matches the open descriptor, and renames `<log>.tmp` into place while
-   retaining the new descriptor. POSIX `rename` has no destination-inode
-   compare-and-swap, so the running cache (or shared-mode owner) must
-   exclusively own `<log>` and `<log>.tmp` while open.
-   Comparing against `max_log_bytes.max(base_bytes)` amortizes base-rewrite
-   bytes against appended bytes even for tiny limits or large bases. Each
+   whenever any of three triggers fires:
+   - `appended_bytes >= max_log_bytes.max(base_bytes)` (default 64 MiB via
+     `CacheBuilder::DEFAULT_MAX_LOG_BYTES`), amortizing base-rewrite bytes
+     against appended records even for tiny limits or large bases;
+   - `flushed_versions >= flushed_version_threshold`, bounding version
+     metadata accumulated since the base; or
+   - `logged_paths.len() > logged_paths_limit`, bounding `logged_paths`
+     RAM to `O(base_path_count + max_tracked_paths)` across path-only
+     churn. When `with_max_tracked_paths` is configured small relative to
+     a block-heavy base, `logged_paths_limit` takes precedence over
+     `base_bytes` amortization to enforce the caller's path-memory bound.
+
+   Compaction flushes pending entries, checks `base_bytes + appended_bytes`
+   on the retained open descriptor before allocating the replay buffer, and
+   replays every record from that descriptor completely, rejecting any torn
+   tail. Next it writes and opens `<log>.tmp` for read and append, checks
+   that `<log>` still matches the open descriptor, and renames `<log>.tmp`
+   into place while retaining the new descriptor. POSIX `rename` has no
+   destination-inode compare-and-swap, so the running cache (or shared-mode
+   owner) must exclusively own `<log>` and `<log>.tmp` while open. Each
    pass still replays the full log and sorts active versions and blocks.
    A base omits versions with no blocks on disk and replaced versions, so
    compaction retires omitted versions from `PathTable` under the same
@@ -179,8 +196,14 @@ bytes.
    is in, the block joins the queue, waiting while the queue is full,
    which only the writer empties; its fetch stays open until it is
    written, and serves the reads that find it from its pages, so none
-   fetches it again. Once written it is cached on disk; a block with no
-   disk room, or whose write fails, ends uncached. Waiting only on the
+   fetches it again. When a direct-to-disk landing first encounters a full
+   16-block `PendingDisk` queue in threaded mode, the caller lazily spawns
+   a `t4-disk-waker` helper thread so `t4-disk-writer` never invokes
+   external `Waker::wake()` inline (preventing executor-lock deadlocks);
+   if OS thread creation fails (`EAGAIN`), admission declines
+   (`leave_uncached`) so the read still succeeds without risking an
+   inline-wake deadlock. Once written it is cached on disk; a block with
+   no disk room, or whose write fails, ends uncached. Waiting only on the
    writer, never on another fetch, it can't wait on a client's fetch that
    never finishes: a shared cache's owner lands those one frame at a
    time.
@@ -298,7 +321,10 @@ build with the snapshot removed is the baseline.
   `T4Caching::shut_down` synced the cache files, then appended a mark that
   let a later boot take the log back. It cost a sync at each exit and an
   API for processes that end without a drop, and Studio could make
-  neither (decision 5).
+  neither (decision 5). Graceful `T4Caching::shutdown().await` and
+  `RemoteCache::shutdown().await` were later added strictly for async
+  drain and log sealing within a boot, with no sync and no cross-boot
+  clean mark (decision 6).
 - **A log of adds alone, the next record confirming the batch before it.**
   A freed chunk keeps its bytes until written again, so a free needs no
   entry; but a batch's adds must then go before its writes and count only
