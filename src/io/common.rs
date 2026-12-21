@@ -18,6 +18,58 @@ pub(crate) struct CompletionEvent {
     pub(crate) result: i32,
 }
 
+#[cfg(any(
+    feature = "simulation",
+    all(feature = "shuttle", any(test, t4_simulated))
+))]
+impl CompletionEvent {
+    /// Maps an `io::ErrorKind` to a platform raw OS error code suitable for CQE encoding.
+    pub(crate) fn raw_os_error(kind: std::io::ErrorKind) -> i32 {
+        #[cfg(unix)]
+        {
+            match kind {
+                std::io::ErrorKind::NotFound => libc::ENOENT,
+                std::io::ErrorKind::PermissionDenied => libc::EACCES,
+                std::io::ErrorKind::AlreadyExists => libc::EEXIST,
+                std::io::ErrorKind::WouldBlock => libc::EAGAIN,
+                std::io::ErrorKind::InvalidInput => libc::EINVAL,
+                std::io::ErrorKind::TimedOut => libc::ETIMEDOUT,
+                std::io::ErrorKind::Interrupted => libc::EINTR,
+                std::io::ErrorKind::BrokenPipe => libc::EPIPE,
+                std::io::ErrorKind::StorageFull => libc::ENOSPC,
+                std::io::ErrorKind::Unsupported => libc::ENOTSUP,
+                _ => libc::EIO,
+            }
+        }
+        #[cfg(windows)]
+        {
+            match kind {
+                std::io::ErrorKind::NotFound => 2,         // ERROR_FILE_NOT_FOUND
+                std::io::ErrorKind::PermissionDenied => 5, // ERROR_ACCESS_DENIED
+                std::io::ErrorKind::AlreadyExists => 183,  // ERROR_ALREADY_EXISTS
+                std::io::ErrorKind::InvalidInput => 87,    // ERROR_INVALID_PARAMETER
+                std::io::ErrorKind::BrokenPipe => 109,     // ERROR_BROKEN_PIPE
+                std::io::ErrorKind::StorageFull => 112,    // ERROR_DISK_FULL
+                _ => 1117,                                 // ERROR_IO_DEVICE
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = kind;
+            5
+        }
+    }
+
+    pub(crate) fn encode_io_result(result: std::io::Result<usize>) -> i32 {
+        match result {
+            Ok(len) => len as i32,
+            Err(err) => -err
+                .raw_os_error()
+                .unwrap_or_else(|| Self::raw_os_error(err.kind())),
+        }
+    }
+}
+
 fn decode_cqe_result(result: i32) -> Result<usize> {
     if result < 0 {
         return Err(Error::Io(std::io::Error::from_raw_os_error(-result)));
@@ -176,7 +228,10 @@ pub(crate) enum SubmissionEntry {
     },
 }
 
-#[cfg(feature = "simulation")]
+#[cfg(any(
+    feature = "simulation",
+    all(feature = "shuttle", any(test, t4_simulated))
+))]
 impl SubmissionEntry {
     pub(crate) fn position(&self) -> FilePosition {
         match *self {
@@ -187,6 +242,47 @@ impl SubmissionEntry {
     pub(crate) fn user_data(&self) -> u64 {
         match *self {
             Self::Read { user_data, .. } | Self::Write { user_data, .. } => user_data,
+        }
+    }
+
+    /// Executes this submission against an in-memory simulated file.
+    ///
+    /// # Safety
+    ///
+    /// `BackendLoop` must keep `buf_ptr` valid for `buf_len` bytes until the resulting
+    /// completion is reaped.
+    pub(crate) unsafe fn execute_in_memory(
+        &self,
+        file: &crate::io::file_system::SimOpenFile,
+        max_read_bytes: Option<usize>,
+    ) -> std::io::Result<usize> {
+        match *self {
+            Self::Read {
+                buf_ptr,
+                buf_len,
+                at,
+                ..
+            } => {
+                // SAFETY: caller guarantees `buf_ptr` is valid for `buf_len` writable bytes;
+                // `MaybeUninit<u8>` allows uninitialized bytes in the lent output buffer.
+                let buf = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        buf_ptr.cast::<std::mem::MaybeUninit<u8>>(),
+                        buf_len as usize,
+                    )
+                };
+                file.read_at_uninit_capped(buf, at.offset(), max_read_bytes.unwrap_or(buf.len()))
+            }
+            Self::Write {
+                buf_ptr,
+                buf_len,
+                at,
+                ..
+            } => {
+                // SAFETY: caller guarantees `buf_ptr` is valid for `buf_len` readable bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len as usize) };
+                file.write_at(bytes, at.offset())
+            }
         }
     }
 }

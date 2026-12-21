@@ -619,12 +619,9 @@ impl ReadOutput {
         Ok((buffer, fill))
     }
 
-    /// Faulted in on the reading task: a direct read pins its pages on the one I/O worker,
-    /// and zeroing every read's fresh pages there caps the disk tier
+    /// Faulted in on the reading task when running on Linux `io_uring`: a direct read pins its
+    /// pages on the one I/O worker, and zeroing every read's fresh pages there caps the disk tier
     /// (`doc/04-multi-device.md`, "Measured"). A copy faults in its own.
-    ///
-    /// On slice-based backends (`blocking` / `simulated`), the lent pages are also zeroed here
-    /// before being passed as `&mut [u8]`.
     pub(super) fn lend_to_disk_read(
         &mut self,
         pages: Range<u64>,
@@ -866,11 +863,12 @@ impl OutputMemory {
             target_os = "linux",
             not(all(feature = "shuttle", any(test, t4_simulated)))
         )))]
-        // SAFETY: `at..at + len` lies within this allocation and belongs exclusively to the
-        // just-lent disk read (`claimed`); zeroing initializes it before slice-based
-        // backends (`blocking` / `simulated`) form `&mut [u8]`.
-        unsafe {
-            self.ptr.add(at).as_ptr().write_bytes(0, len);
+        {
+            // Non-`io_uring` backends (`blocking` via raw `libc::pread`, and the in-memory
+            // simulated drivers via `&mut [MaybeUninit<u8>]`) write directly into uninitialized
+            // pages without forming `&mut [u8]`, and `ReadOutput` only slices bytes whose
+            // initialization was verified (`assume_filled`, `copy_in`, or `new_zeroed_padding`).
+            let _ = (at, len);
         }
     }
 }
