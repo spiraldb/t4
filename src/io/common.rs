@@ -301,11 +301,14 @@ pub(crate) trait IoDriver {
     fn unsubmitted(&mut self) -> usize;
     fn pop_completion(&mut self) -> Option<CompletionEvent>;
     /// Returning early is fine: the loop checks requests and completions, then waits again.
-    fn wait_for_progress(&mut self, request_rx: &mpsc::Receiver<WorkerRequest>);
+    /// When `request_rx` is `None`, the loop cannot accept new requests yet (queue full,
+    /// buffered request, or channel teardown) and only waits for completions.
+    fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>);
 }
 
 pub(crate) struct BackendLoop<D: IoDriver> {
     receiver: mpsc::Receiver<WorkerRequest>,
+    receiver_disconnected: bool,
     driver: D,
     queue_depth: usize,
     pending_request: Option<WorkerRequest>,
@@ -317,6 +320,7 @@ impl<D: IoDriver> BackendLoop<D> {
     pub(crate) fn new(queue_depth: usize, rx: mpsc::Receiver<WorkerRequest>, driver: D) -> Self {
         Self {
             receiver: rx,
+            receiver_disconnected: false,
             driver,
             queue_depth,
             pending_request: None,
@@ -330,14 +334,11 @@ impl<D: IoDriver> BackendLoop<D> {
         loop {
             self.poll_completions();
 
-            let disconnected = match self.submit_requests() {
-                Ok(disconnected) => disconnected,
-                Err(err) => {
-                    self.fail_all(err);
-                    return;
-                }
-            };
-            if disconnected {
+            if let Err(err) = self.submit_requests() {
+                self.fail_all(err);
+                return;
+            }
+            if self.receiver_disconnected && self.pending_request.is_none() {
                 self.finish_in_flight();
                 return;
             }
@@ -345,10 +346,17 @@ impl<D: IoDriver> BackendLoop<D> {
             if self.inflight_requests.is_empty() && self.pending_request.is_none() {
                 match self.receiver.recv() {
                     Ok(request) => self.pending_request = Some(request),
-                    Err(_) => return,
+                    Err(_) => {
+                        self.receiver_disconnected = true;
+                        return;
+                    }
                 }
             } else {
-                self.driver.wait_for_progress(&self.receiver);
+                let request_rx = (!self.receiver_disconnected
+                    && self.pending_request.is_none()
+                    && self.driver.available_submission_slots() > 0)
+                    .then_some(&self.receiver);
+                self.driver.wait_for_progress(request_rx);
             }
         }
     }
@@ -376,7 +384,7 @@ impl<D: IoDriver> BackendLoop<D> {
     pub(crate) fn intake_submissions(&mut self, deferred: &mut Vec<DeferredCompletion>) -> usize {
         let mut sink = CompletionSink::Deferred(deferred);
         match self.submit_requests_with(&mut sink) {
-            Ok((_disconnected, popped)) => popped,
+            Ok(popped) => popped,
             Err(err) => {
                 self.fail_all_with(err, &mut sink);
                 0
@@ -394,25 +402,25 @@ impl<D: IoDriver> BackendLoop<D> {
     #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
     fn finish_in_flight(&mut self) {
         while !self.inflight_requests.is_empty() {
-            self.driver.wait_for_progress(&self.receiver);
+            self.driver.wait_for_progress(None);
             self.poll_completions();
         }
     }
 
     #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
-    fn submit_requests(&mut self) -> Result<bool> {
+    fn submit_requests(&mut self) -> Result<()> {
         self.submit_requests_with(&mut CompletionSink::immediate())
-            .map(|(disconnected, _)| disconnected)
+            .map(|_| ())
     }
 
-    fn submit_requests_with(&mut self, sink: &mut CompletionSink<'_>) -> Result<(bool, usize)> {
-        let mut disconnected = false;
+    fn submit_requests_with(&mut self, sink: &mut CompletionSink<'_>) -> Result<usize> {
         let mut submitted_any = false;
         let mut popped_ops = 0usize;
 
         loop {
             let request = match self.pending_request.take() {
                 Some(request) => request,
+                None if self.receiver_disconnected => break,
                 None => match self.receiver.try_recv() {
                     Ok(request) => {
                         popped_ops += request.op_count();
@@ -420,7 +428,7 @@ impl<D: IoDriver> BackendLoop<D> {
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
+                        self.receiver_disconnected = true;
                         break;
                     }
                 },
@@ -453,7 +461,7 @@ impl<D: IoDriver> BackendLoop<D> {
             self.driver.submit()?;
         }
 
-        Ok((disconnected, popped_ops))
+        Ok(popped_ops)
     }
 
     fn submit_request(
@@ -683,7 +691,7 @@ impl<D: IoDriver> BackendLoop<D> {
         }
         let untaken = self.driver.unsubmitted();
         while self.operations_in_flight() > untaken {
-            self.driver.wait_for_progress(&self.receiver);
+            self.driver.wait_for_progress(None);
             self.poll_completions_with(sink);
         }
     }
@@ -872,7 +880,7 @@ mod tests {
             self.0.with(|kernel| kernel.completed.pop_front())
         }
 
-        fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {
+        fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
             self.0
                 .with(|kernel| kernel.waited_after_failure |= kernel.failed);
             crate::io::sync::thread::yield_now();

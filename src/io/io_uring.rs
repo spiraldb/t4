@@ -189,7 +189,7 @@ impl IoDriver for UringDriver {
     /// `wait_for_progress` while NVMe/kernel I/O is actively in flight. Spinning during active
     /// in-flight windows avoids futex/interrupt wakeup latency per batch while keeping
     /// the submission and completion rings hot on the single issuer core.
-    fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {
+    fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
         if !self.flush_taskrun() {
             std::hint::spin_loop();
         }
@@ -310,7 +310,6 @@ mod tests {
 
         let mut driver =
             UringDriver::new(vec![read_end, tempfile::tempfile().unwrap()], 4).unwrap();
-        let (_tx, rx) = mpsc::channel();
         let mut first = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
         let mut second = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
 
@@ -341,7 +340,7 @@ mod tests {
         drop(write_end);
 
         let first_cqe = loop {
-            driver.wait_for_progress(&rx);
+            driver.wait_for_progress(None);
             if let Some(cqe) = driver.pop_completion() {
                 break cqe;
             }
@@ -355,7 +354,7 @@ mod tests {
             None => {
                 driver.submit().unwrap();
                 loop {
-                    driver.wait_for_progress(&rx);
+                    driver.wait_for_progress(None);
                     if let Some(cqe) = driver.pop_completion() {
                         break cqe;
                     }
