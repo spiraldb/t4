@@ -5,6 +5,10 @@ publish = false
 edition = "2024"
 description = "Generated tests of t4 on ephyra, a property-testing library."
 
+# Named for crane, which stubs only the tests a manifest names: with none the crate has no target.
+[[test]]
+name = "store_transparency"
+
 [dev-dependencies]
 bytes = "1"
 ephyra = { version = "0.0.1", features = ["coverage"] }
