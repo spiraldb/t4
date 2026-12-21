@@ -6,6 +6,7 @@ use std::sync::PoisonError;
 use bbtree::BBTreeMap;
 
 use crate::cache::InsertOrAbort;
+use crate::io::sync::atomic::{AtomicBool, Ordering};
 use crate::io::sync::{Mutex, MutexGuard};
 
 struct Slot<V> {
@@ -112,6 +113,7 @@ impl EvictionQueue {
 pub(in crate::cache) struct BoundedPathMap<V> {
     entries: BBTreeMap<Box<[u8]>, Slot<V>>,
     capacity: NonZeroUsize,
+    evicted_any: AtomicBool,
     eviction: Mutex<EvictionState>,
 }
 
@@ -126,6 +128,7 @@ impl<V> BoundedPathMap<V> {
         Self {
             entries: BBTreeMap::new(),
             capacity,
+            evicted_any: AtomicBool::new(false),
             eviction: Mutex::new(EvictionState {
                 queue: EvictionQueue::new(),
                 live: 0,
@@ -136,6 +139,10 @@ impl<V> BoundedPathMap<V> {
 
     pub(in crate::cache) fn capacity(&self) -> NonZeroUsize {
         self.capacity
+    }
+
+    pub(in crate::cache) fn has_evicted(&self) -> bool {
+        self.evicted_any.load(Ordering::Acquire)
     }
 
     /// Lock-free read path using `BBTreeMap::read`'s shared leaf latch.
@@ -158,6 +165,7 @@ impl<V> BoundedPathMap<V> {
         #[cfg(debug_assertions)]
         let mut seen = std::collections::HashSet::with_capacity(entries.len());
         if overflow > 0 {
+            self.evicted_any.store(true, Ordering::Release);
             #[cfg(debug_assertions)]
             for (key, value) in entries.by_ref().take(overflow) {
                 drop(value);
@@ -216,7 +224,7 @@ impl<V> BoundedPathMap<V> {
         &self,
         key: &[u8],
         reuse: impl FnOnce(&V) -> Option<R>,
-        make_value: impl FnOnce() -> (V, R),
+        make_value: impl FnOnce(bool) -> (V, R),
     ) -> R {
         let mut state = self.lock_state();
         let mut existing_gen = None;
@@ -226,7 +234,7 @@ impl<V> BoundedPathMap<V> {
         }) {
             return reused;
         }
-        let (value, output) = make_value();
+        let (value, output) = make_value(existing_gen.is_some());
         let (previous, evicted) = self.store_locked(&mut state, key, existing_gen, value);
         drop(state);
         drop(previous);
@@ -234,17 +242,41 @@ impl<V> BoundedPathMap<V> {
         output
     }
 
+    /// Removes `key` if present and satisfying `predicate`, dropping any removed value outside
+    /// the eviction mutex.
+    #[cfg(any(test, feature = "object-store"))]
+    pub(in crate::cache) fn remove_if(
+        &self,
+        key: &[u8],
+        mut predicate: impl FnMut(&V) -> bool,
+    ) -> Option<V> {
+        if !self
+            .entries
+            .read(key, |_, slot| predicate(&slot.value))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let mut state = self.lock_state();
+        let removed = self
+            .entries
+            .remove_if(key, |_, slot| predicate(&slot.value))
+            .map(|(_, slot)| {
+                state.live -= 1;
+                if state.live == 0 {
+                    state.queue.clear();
+                }
+                slot.value
+            });
+        drop(state);
+        removed
+    }
+
     /// Removes `key` if present, returning any removed value so it drops outside the eviction
     /// mutex.
     #[cfg(any(test, feature = "object-store"))]
     pub(in crate::cache) fn remove(&self, key: &[u8]) -> Option<V> {
-        let mut state = self.lock_state();
-        let removed = self.entries.remove(key).map(|slot| {
-            state.live -= 1;
-            slot.value
-        });
-        drop(state);
-        removed
+        self.remove_if(key, |_| true)
     }
 
     /// Retains only entries satisfying `keep`, compacting stale FIFO queue entries if needed and
@@ -320,6 +352,9 @@ impl<V> BoundedPathMap<V> {
                 state.live -= 1;
                 evicted.push(removed.value);
             }
+        }
+        if !evicted.is_empty() {
+            self.evicted_any.store(true, Ordering::Release);
         }
         state.next_generation = state.next_generation.wrapping_add(1);
         let generation = state.next_generation;
@@ -437,7 +472,7 @@ mod tests {
             };
             map.insert(b"a", val());
             map.insert(b"a", val()); // replaced value drop (insert)
-            map.get_or_replace_with(b"a", |_| None, || (val(), ())); // replaced value drop
+            map.get_or_replace_with(b"a", |_| None, |_| (val(), ())); // replaced value drop
             map.insert(b"b", val()); // evicted value drop
             map.remove(b"b"); // removed value drop
             map.insert(b"c", val());

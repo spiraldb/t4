@@ -615,8 +615,12 @@ fn a_clients_read_whose_wait_ends_uncached_fetches_in_a_second_round() {
             || calls_waiting(&client) == [1],
             "the client's finish waits",
         );
-        // The owner's GET finds the file gone, so its fetch caches nothing.
-        block_on(owners.delete(&path)).unwrap();
+        // The owner's GET fails transiently, so its fetch caches nothing (without retiring the
+        // path from `PathTable` as `NotFound` does).
+        owners.script_get_errors([Some(object_store::Error::Generic {
+            store: "owners",
+            source: "transient".into(),
+        })]);
         drop(open);
         assert_eq!(owners_read.recv(), Ok(true));
         let read = clients_read.recv();
@@ -627,7 +631,9 @@ fn a_clients_read_whose_wait_ends_uncached_fetches_in_a_second_round() {
             "fetched once, itself"
         );
         assert!(reads_through_an_owner(&client));
-        // The owner's store lost the file, so only the client's fetch could have cached this.
+        // The owner's store loses the file before the follow-up read, so only the client's fetch
+        // could have cached this.
+        block_on(owners.delete(&path)).unwrap();
         assert_eq!(read_listed(&owner, &owners_meta, 0..MIB), data);
     });
 }

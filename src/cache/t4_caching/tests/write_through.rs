@@ -199,6 +199,7 @@ impl ObjectStore for ScriptedMultipartStore {
 struct SuspendingAdmitStore {
     inner: Arc<dyn CacheStore>,
     suspend_next: AtomicBool,
+    pause_next_once: AtomicBool,
     entered: AtomicBool,
 }
 
@@ -207,6 +208,7 @@ impl SuspendingAdmitStore {
         Arc::new(Self {
             inner,
             suspend_next: AtomicBool::new(false),
+            pause_next_once: AtomicBool::new(false),
             entered: AtomicBool::new(false),
         })
     }
@@ -214,6 +216,11 @@ impl SuspendingAdmitStore {
     fn arm_suspend(&self) {
         self.entered.store(false, Ordering::Release);
         self.suspend_next.store(true, Ordering::Release);
+    }
+
+    fn arm_pause_once(&self) {
+        self.entered.store(false, Ordering::Release);
+        self.pause_next_once.store(true, Ordering::Release);
     }
 
     fn entered(&self) -> bool {
@@ -270,11 +277,35 @@ impl CacheStore for SuspendingAdmitStore {
                 pending::<()>().await;
             });
         }
+        if self.pause_next_once.swap(false, Ordering::AcqRel) {
+            return Box::pin(async move {
+                self.entered.store(true, Ordering::Release);
+                let mut yield_once = true;
+                std::future::poll_fn(|cx| {
+                    if std::mem::take(&mut yield_once) {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(())
+                    }
+                })
+                .await;
+                self.inner.admit_written(path, e_tag, size, pieces).await;
+            });
+        }
         self.inner.admit_written(path, e_tag, size, pieces)
     }
 
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         self.inner.known_size(path)
+    }
+
+    fn forget_matching(&self, path: &[u8], condition: &crate::cache::storage::ForgetCondition) {
+        self.inner.forget_matching(path, condition);
+    }
+
+    fn population_epoch(&self) -> u64 {
+        self.inner.population_epoch()
     }
 
     fn shutdown(&self) -> BoxFuture<'_, crate::Result<()>> {
@@ -925,5 +956,42 @@ fn retained_multipart_upload_does_not_hold_disk_cache_lock() {
             drop(reopened);
             drop((completed_upload, aborted_upload, live_upload));
         }
+    });
+}
+
+#[test]
+fn late_admit_written_after_newer_put_cannot_resurrect_old_version() {
+    TestSchedule::once(|| {
+        let inner = Arc::new(CountingStore::default());
+        let store = T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(4 * MIB)
+            .with_write_through()
+            .with_max_tracked_paths(1)
+            .build()
+            .unwrap();
+        let gate = SuspendingAdmitStore::new(store.cache_store());
+        let store = store.with_cache_store(Arc::clone(&gate) as Arc<dyn CacheStore>);
+
+        let path = Path::from("target");
+        gate.arm_pause_once();
+        let mut first = Box::pin(store.put(&path, file_bytes(64, 1).into()));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(gate.entered());
+        let old_meta = block_on(inner.head(&path)).unwrap();
+
+        put(&store, &path, &file_bytes(128, 2));
+        assert_eq!(block_on(store.known_size(&path)), Some(128));
+
+        // Let the older put finish `admit_written` after the newer put already committed; it must
+        // detect the intervening mutation epoch and immediately retire its stale admission.
+        block_on(first).unwrap();
+        assert_eq!(block_on(inner.head(&path)).unwrap().size, 128);
+        block_on(store.delete(&Path::from("other"))).unwrap();
+
+        let stale_read = block_on(store.open_listed(old_meta).read(0..16, None));
+        assert!(
+            matches!(stale_read, Err(object_store::Error::Precondition { .. })),
+            "late write-through admission must not serve superseded bytes: {stale_read:?}"
+        );
     });
 }

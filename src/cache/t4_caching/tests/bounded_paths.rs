@@ -385,9 +385,34 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
         let racing = store.open_listed(meta_a2.clone());
         let reader = thread::spawn(move || block_on(racing.read(0..64, None)).unwrap());
         entered_rx.recv().unwrap();
-        block_on(store.put(&path_b, b_bytes.clone().into())).unwrap(); // bumps epoch + overflows WriteState
+        // A concurrent write to an unrelated path (`path_b`) does not reject `path_a`'s promotion.
+        block_on(store.put(&path_b, b_bytes.clone().into())).unwrap();
         drop(release_tx);
         assert_eq!(reader.join().unwrap(), a2_bytes.slice(0..64));
+        inner.take_asked();
+        let got_a = block_on(async { store.get(&path_a).await?.bytes().await }).unwrap();
+        assert_eq!(got_a, a2_bytes);
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+
+        // A concurrent write to `path_a` itself during an in-flight GET (after the store already
+        // matched `meta_a2_raced`) rejects promotion so `store.get(&path_a)` re-checks via `HEAD`.
+        let a2_raced = file_bytes(4096, 12);
+        block_on(store.put(&path_a, a2_raced.clone().into())).unwrap();
+        let meta_a2_raced = block_on(inner.head(&path_a)).unwrap();
+        let (captured_tx, captured_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        inner.next_body(move |bytes| {
+            let _ = captured_tx.send(());
+            let _ = release_rx.recv();
+            stream::once(async move { Ok(bytes) }).boxed()
+        });
+        let racing_same = store.open_listed(meta_a2_raced);
+        let reader_same = thread::spawn(move || block_on(racing_same.read(0..64, None)).unwrap());
+        captured_rx.recv().unwrap();
+        block_on(store.put(&path_a, a2_bytes.clone().into())).unwrap();
+        let meta_a2 = block_on(inner.head(&path_a)).unwrap();
+        drop(release_tx);
+        assert_eq!(reader_same.join().unwrap(), a2_raced.slice(0..64));
         inner.take_asked();
         let got_a = block_on(async { store.get(&path_a).await?.bytes().await }).unwrap();
         assert_eq!(got_a, a2_bytes);
@@ -414,25 +439,34 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
         let got_a3 = block_on(async { store.get(&path_a).await?.bytes().await }).unwrap();
         assert_eq!(got_a3, a3_bytes);
 
-        // 5) Writing more than `capacity` (1) distinct paths triggers conservative overflow:
-        // stale `open_listed(meta_c1)` fails `Precondition` without promoting, while fresh
-        // `open_listed(meta_c2)` reverifies `Verified` via store-confirmed GET.
+        // 5) Writing more than `capacity` (1) distinct unrelated paths does NOT disable caching
+        // on `open_listed` for unwritten `path_c`, while locally overwriting `path_c` retires
+        // `c1` from `PathTable` so `open_listed(meta_c1)` fails `Precondition` even after
+        // `path_c` is evicted from both `WriteState` and `KnownFiles`.
         let path_c = Path::from("c");
+        let c1_bytes = file_bytes(4096, 8);
         let c2_bytes = file_bytes(4096, 9);
-        put(inner.as_ref(), &path_c, &file_bytes(4096, 8));
+        put(inner.as_ref(), &path_c, &c1_bytes);
         let meta_c1 = block_on(inner.head(&path_c)).unwrap();
-        assert_eq!(
-            get_range(&store, &path_c, 0..64),
-            file_bytes(4096, 8).slice(0..64)
-        );
-        put(inner.as_ref(), &path_c, &c2_bytes);
-        let meta_c2 = block_on(inner.head(&path_c)).unwrap();
-        block_on(store.put(&path_b, file_bytes(4096, 10).into())).unwrap(); // 2nd distinct local write -> overflowed
+        assert_eq!(get_range(&store, &path_c, 0..64), c1_bytes.slice(0..64));
+        block_on(store.put(&path_b, file_bytes(4096, 10).into())).unwrap(); // >capacity unrelated writes
         block_on(store.head(&path_b)).unwrap(); // evict `c` from `KnownFiles`
-        let c1_after_overflow = store.open_listed(meta_c1);
-        assert_eq!(c1_after_overflow.try_read_memory(0..64), None);
+        inner.take_asked();
+        let warm_c1 = store.open_listed(meta_c1.clone());
+        assert_eq!(
+            block_on(warm_c1.read(0..64, None)).unwrap(),
+            c1_bytes.slice(0..64)
+        );
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+
+        block_on(store.put(&path_c, c2_bytes.clone().into())).unwrap();
+        let meta_c2 = block_on(inner.head(&path_c)).unwrap();
+        block_on(store.put(&path_b, file_bytes(4096, 11).into())).unwrap(); // evict `c` from `WriteState`
+        block_on(store.head(&path_b)).unwrap(); // evict `c` from `KnownFiles`
+        let c1_after_eviction = store.open_listed(meta_c1);
+        assert_eq!(c1_after_eviction.try_read_memory(0..64), None);
         assert!(matches!(
-            block_on(c1_after_overflow.read(0..64, None)),
+            block_on(c1_after_eviction.read(0..64, None)),
             Err(object_store::Error::Precondition { .. })
         ));
         assert_eq!(
@@ -1447,8 +1481,8 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
         assert_eq!(block_on(store.head(&path_a)).unwrap(), meta_a2);
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
 
-        // (b) Unwritten `open_listed` path after `WriteState::overflowed` (capacity 2 -> 3rd
-        // distinct written path latches overflow): promotes and hits cache with 0 HEADs.
+        // (b) Unwritten `open_listed` path after >capacity writes to other paths: immediately
+        // serves and caches via `Listed` and promotes to `Verified` with 0 HEADs.
         put(inner.as_ref(), &path_d, &d1);
         let meta_d1 = block_on(inner.head(&path_d)).unwrap();
         let tag_d1 = meta_d1.e_tag.clone().unwrap();
@@ -1463,16 +1497,18 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
                 d1.slice(range.start as usize..range.end as usize)
             );
         }
-        assert_eq!(inner.take_asked(), [bounded(0..64), bounded(0..4096)]);
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
         assert_eq!(block_on(store.head(&path_d)).unwrap(), meta_d1);
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
 
         // (c) Concurrent `put` arriving while `get_opts(If-Match)` is in flight (after the store
-        // already read pre-write `meta_a2`): epoch advances past `since`, rejecting promotion so
-        // subsequent `head()` and `get()` see `a3`, never pre-write `a2`.
-        block_on(store.head(&path_b)).unwrap();
-        block_on(store.head(&path_c)).unwrap();
-        let _ = store.open_listed(meta_a2);
+        // already read pre-write `meta_a2_fresh`): per-path epoch advances past `since`, rejecting
+        // promotion so subsequent `head()` and `get()` see `a3`, never pre-write `a2_fresh`.
+        let a2_fresh = file_bytes(4096, 17);
+        block_on(store.put(&path_a, a2_fresh.clone().into())).unwrap();
+        let meta_a2_fresh = block_on(inner.head(&path_a)).unwrap();
+        let tag_a2_fresh = meta_a2_fresh.e_tag.clone().unwrap();
+        let _ = store.open_listed(meta_a2_fresh);
         let (captured_tx, captured_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         inner.next_body(move |bytes| {
@@ -1482,7 +1518,7 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
         });
         let reader_store = store.clone();
         let reader_path = path_a.clone();
-        let reader_tag = tag_a2.clone();
+        let reader_tag = tag_a2_fresh.clone();
         let reader = thread::spawn(move || {
             block_on(async {
                 reader_store
@@ -1504,10 +1540,10 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
         captured_rx.recv().unwrap();
         block_on(store.put(&path_a, a3.clone().into())).unwrap();
         drop(release_tx);
-        assert_eq!(reader.join().unwrap(), a2.slice(0..64));
+        assert_eq!(reader.join().unwrap(), a2_fresh.slice(0..64));
 
         let meta_a3 = block_on(inner.head(&path_a)).unwrap();
-        assert_ne!(meta_a3.e_tag.as_deref(), Some(tag_a2.as_str()));
+        assert_ne!(meta_a3.e_tag.as_deref(), Some(tag_a2_fresh.as_str()));
         inner.take_asked();
         assert_eq!(block_on(store.head(&path_a)).unwrap(), meta_a3);
         assert_eq!(inner.take_asked(), [Asked::Head]);

@@ -18,6 +18,8 @@ use crate::cache::policy::{
 };
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
+#[cfg(feature = "object-store")]
+use crate::cache::storage::ForgetCondition;
 #[cfg(unix)]
 use crate::cache::storage::WaitDeadline;
 use crate::cache::storage::{
@@ -247,6 +249,16 @@ impl CacheStore for InProcessCacheStore {
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         Box::pin(std::future::ready(self.cache.known_size(path)))
+    }
+
+    #[cfg(feature = "object-store")]
+    fn forget_matching(&self, path: &[u8], condition: &ForgetCondition) {
+        self.cache.forget_matching(path, condition);
+    }
+
+    #[cfg(feature = "object-store")]
+    fn population_epoch(&self) -> u64 {
+        self.cache.population_epoch()
     }
 
     fn shutdown(&self) -> BoxFuture<'_, Result<()>> {

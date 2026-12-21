@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
+#[cfg(feature = "object-store")]
+use super::index::ForgetCondition;
 use super::index::{BlockTable, FileVersion, PathTable, PlannedBlock, UncacheableObject};
 use super::memory::MemoryPool;
 use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
@@ -244,6 +246,16 @@ impl ObjectCache {
         Ok(CacheableFile { path, version })
     }
 
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn forget_matching(&self, path: &[u8], condition: &ForgetCondition) {
+        self.tiers.forget_matching(path, condition);
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn population_epoch(&self) -> u64 {
+        self.tiers.paths.population_epoch()
+    }
+
     pub(in crate::cache) fn start_read<'c>(
         &'c self,
         file: &CacheableFile<'c>,
@@ -376,11 +388,31 @@ impl Tiers {
             .as_ref()
             .and_then(|disk| disk.files.log())
             .map(|log| log.changes());
-        let (version, named_here) = self.paths.name(path, e_tag, size);
+        if changes.is_some()
+            && let Some(version) = self.paths.find(path, e_tag, size)
+        {
+            return Ok(version);
+        }
+        if let Some(log) = &mut changes {
+            log.retire_persisted_before_naming(path, &self.paths);
+        }
+        let (version, named_here, superseded) = self.paths.name_version(path, e_tag, size);
         if named_here && let Some(log) = &mut changes {
-            log.record_path(path, e_tag, version, &self.paths);
+            log.record_path_version(path, e_tag, version, superseded, &self.paths);
         }
         Ok(version)
+    }
+
+    #[cfg(feature = "object-store")]
+    fn forget_matching(&self, path: &[u8], condition: &ForgetCondition) {
+        if path.len() > PathTable::MAX_PATH_LEN {
+            return;
+        }
+        if let Some(log) = self.disk.as_ref().and_then(|disk| disk.files.log()) {
+            log.forget_matching(path, condition, &self.paths);
+        } else {
+            self.paths.forget_matching(path, condition);
+        }
     }
 }
 

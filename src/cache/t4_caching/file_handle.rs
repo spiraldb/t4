@@ -119,6 +119,9 @@ impl FileHandle {
         let Some(e_tag) = self.meta.e_tag.as_deref() else {
             return Ok(None);
         };
+        if self.store.has_other_verified(&self.meta.location, e_tag) {
+            return Ok(None);
+        }
         let reader = ObjectRead {
             cache: &self.store,
             meta: &self.meta,
@@ -136,7 +139,14 @@ impl FileHandle {
             )
             .await
         {
-            Err(object_store::Error::Precondition { .. }) => Ok(None),
+            Err(object_store::Error::Precondition { .. }) => {
+                self.store.forget_if_e_tag(&self.meta.location, e_tag);
+                Ok(None)
+            }
+            Err(err @ object_store::Error::NotFound { .. }) => {
+                self.store.forget_if_e_tag(&self.meta.location, e_tag);
+                Err(err)
+            }
             result => result,
         }
     }

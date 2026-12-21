@@ -38,6 +38,8 @@ struct CacheResources {
     known_files_capacity: NonZeroUsize,
     #[cfg(feature = "object-store")]
     write_through_limit: u64,
+    #[cfg(feature = "object-store")]
+    sharing: bool,
 }
 
 /// Configures a [`RemoteCache`] or (with `object-store`) a `T4Caching`.
@@ -267,8 +269,13 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Shares the cache with other processes built for sharing on the same files: the first owns
-    /// it, the rest are its clients, whose tier settings count only once one takes over.
+    /// Shares the cache with other processes built for sharing on the same files. The first
+    /// process owns the cache and the rest are its clients. A client's tier settings count only
+    /// after it takes over as owner.
+    ///
+    /// Clients share cached blocks, keyed by `(path, e_tag, size)`, through the owner. Each
+    /// process keeps its own metadata cache. A write or delete retires the path (drops what the
+    /// cache knows of it) only in the process that made it, and no other process is told.
     pub fn with_multiprocess_sharing(mut self) -> Self {
         self.sharing = true;
         self
@@ -404,6 +411,8 @@ impl<T> CacheBuilder<T> {
             known_files_capacity,
             #[cfg(feature = "object-store")]
             write_through_limit: self.write_through_limit.unwrap_or(0),
+            #[cfg(feature = "object-store")]
+            sharing: self.sharing,
         }))
     }
 

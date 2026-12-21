@@ -15,6 +15,40 @@ pub(in crate::cache) enum UncacheableObject {
     TooLarge,
 }
 
+#[cfg(feature = "object-store")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::cache) enum ForgetCondition {
+    /// Retire any cached version at `path`.
+    Any,
+    /// Retire `path` only if its cached `e_tag` equals this literal ETag.
+    IfETag(Box<str>),
+    /// Retire `path` only if its cached `e_tag` satisfies an `object_store` `If-Match` header
+    /// (`"*"` wildcard or comma-separated ETag list).
+    IfMatch(Box<str>),
+    /// Retire `path` only if its cached `(e_tag, size)` differs from this version.
+    UnlessVersion { e_tag: Box<str>, size: u64 },
+}
+
+#[cfg(feature = "object-store")]
+impl ForgetCondition {
+    pub(in crate::cache) fn if_match_matches(condition: &str, e_tag: Option<&str>) -> bool {
+        condition == "*"
+            || e_tag.is_some_and(|tag| condition.split(',').map(str::trim).any(|item| item == tag))
+    }
+
+    pub(in crate::cache) fn matches(&self, e_tag: &str, size: u64) -> bool {
+        match self {
+            Self::Any => true,
+            Self::IfETag(expected) => e_tag == &**expected,
+            Self::IfMatch(condition) => Self::if_match_matches(condition, Some(e_tag)),
+            Self::UnlessVersion {
+                e_tag: keep_tag,
+                size: keep_size,
+            } => e_tag != &**keep_tag || size != *keep_size,
+        }
+    }
+}
+
 struct FileEntry {
     id: FileVersionId,
     e_tag: Box<str>,
@@ -32,6 +66,8 @@ impl FileEntry {
 pub(in crate::cache) struct PathTable {
     paths: BoundedPathMap<FileEntry>,
     next_id: AtomicU64,
+    #[cfg(feature = "object-store")]
+    population_epoch: AtomicU64,
 }
 
 impl PathTable {
@@ -51,6 +87,8 @@ impl PathTable {
         Self {
             paths: BoundedPathMap::new(max_paths),
             next_id: AtomicU64::new(0),
+            #[cfg(feature = "object-store")]
+            population_epoch: AtomicU64::new(0),
         }
     }
 
@@ -79,33 +117,54 @@ impl PathTable {
         FileVersion::named(id, size)
     }
 
-    /// Names a new version of `path`; true if this call named it. A replaced or evicted version
-    /// leaves its blocks behind, for eviction to reclaim.
-    pub(in crate::cache) fn name(
+    /// Names a new version of `path`; returns `(version, created, superseded)` where `created` is
+    /// true if this call named it and `superseded` is true if it replaced an older version of
+    /// `path` in `PathTable`. A replaced or evicted version leaves its blocks behind, for eviction
+    /// to reclaim.
+    pub(in crate::cache) fn name_version(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
-    ) -> (FileVersion, bool) {
+    ) -> (FileVersion, bool, bool) {
         assert!(
             size <= FileVersion::MAX_SIZE,
             "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
         );
-        let (id, created) = self.paths.get_or_replace_with(
+        let (id, created, superseded) = self.paths.get_or_replace_with(
             path,
-            |stored| stored.is_version(e_tag, size).then_some((stored.id, false)),
-            || {
+            |stored| {
+                stored
+                    .is_version(e_tag, size)
+                    .then_some((stored.id, false, false))
+            },
+            |replaced| {
                 let id = self.take_fresh_id();
                 let entry = FileEntry {
                     id,
                     e_tag: e_tag.into(),
                     size,
                 };
-                (entry, (id, true))
+                (entry, (id, true, replaced))
             },
         );
+        #[cfg(feature = "object-store")]
+        if created {
+            self.population_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         let version =
             FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE");
+        (version, created, superseded)
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache) fn name(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> (FileVersion, bool) {
+        let (version, created, _) = self.name_version(path, e_tag, size);
         (version, created)
     }
 
@@ -127,6 +186,52 @@ impl PathTable {
     #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
         self.paths.read(path, |entry| entry.size)
+    }
+
+    /// True when `path` is present in `PathTable` and does not match `condition`, proving the
+    /// cache already holds a surviving version so neither `PathTable` nor `<log>` needs a
+    /// tombstone.
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn holds_surviving_version(
+        &self,
+        path: &[u8],
+        condition: &ForgetCondition,
+    ) -> bool {
+        if path.len() > Self::MAX_PATH_LEN {
+            return true;
+        }
+        self.paths
+            .read(path, |entry| !condition.matches(&entry.e_tag, entry.size))
+            .unwrap_or(false)
+    }
+
+    /// Removes `path` from the path index if present and matching `condition`.
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn forget_matching(
+        &self,
+        path: &[u8],
+        condition: &ForgetCondition,
+    ) -> bool {
+        if path.len() > Self::MAX_PATH_LEN {
+            return false;
+        }
+        self.paths
+            .remove_if(path, |entry| condition.matches(&entry.e_tag, entry.size))
+            .is_some()
+    }
+
+    /// Allocates a fresh zero-size version id for a persistence-log path tombstone.
+    pub(in crate::cache) fn next_tombstone_version(&self) -> FileVersion {
+        FileVersion::named(self.take_fresh_id(), 0).expect("zero size fits FileVersion")
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn population_epoch(&self) -> u64 {
+        self.population_epoch.load(Ordering::Acquire)
+    }
+
+    pub(in crate::cache) fn has_evicted(&self) -> bool {
+        self.paths.has_evicted()
     }
 
     pub(in crate::cache) fn next_id(&self) -> u64 {

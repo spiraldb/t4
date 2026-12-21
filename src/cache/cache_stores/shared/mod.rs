@@ -8,6 +8,8 @@ use futures_util::future::BoxFuture;
 
 use super::{CacheStore, InProcessCacheStore, ReadRound, TierSettings};
 use crate::cache::policy::{ReadIntent, ReadPolicy};
+#[cfg(feature = "object-store")]
+use crate::cache::storage::ForgetCondition;
 #[cfg(any(
     all(test, not(feature = "shuttle")),
     all(feature = "object-store", any(test, feature = "__fuzz"))
@@ -273,6 +275,20 @@ impl CacheStore for SharedCacheStore {
             Server::Owned(store) => store.known_size(path),
             Server::Owner(owner) => Box::pin(async move { owner.known_size(path).await.ok()? }),
         }
+    }
+
+    #[cfg(feature = "object-store")]
+    fn forget_matching(&self, path: &[u8], condition: &ForgetCondition) {
+        if let Some(owned) = self.owned.get() {
+            owned.store.forget_matching(path, condition);
+        }
+    }
+
+    #[cfg(feature = "object-store")]
+    fn population_epoch(&self) -> u64 {
+        self.owned
+            .get()
+            .map_or(0, |owned| owned.store.population_epoch())
     }
 
     fn shutdown(&self) -> BoxFuture<'_, Result<()>> {

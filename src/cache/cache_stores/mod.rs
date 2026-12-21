@@ -7,6 +7,8 @@ use futures_util::future::BoxFuture;
 
 use super::FileVersionId;
 use super::policy::{ReadIntent, ReadPolicy};
+#[cfg(feature = "object-store")]
+use super::storage::ForgetCondition;
 #[cfg(any(
     all(test, not(feature = "shuttle")),
     all(unix, test, feature = "object-store"),
@@ -92,6 +94,19 @@ pub(super) trait CacheStore: Send + Sync {
 
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>>;
+
+    #[cfg(feature = "object-store")]
+    fn forget_matching(&self, _path: &[u8], _condition: &ForgetCondition) {}
+
+    #[cfg(feature = "object-store")]
+    fn forget(&self, path: &[u8]) {
+        self.forget_matching(path, &ForgetCondition::Any);
+    }
+
+    #[cfg(feature = "object-store")]
+    fn population_epoch(&self) -> u64 {
+        0
+    }
 
     fn shutdown(&self) -> BoxFuture<'_, Result<()>>;
 
