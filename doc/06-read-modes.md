@@ -250,35 +250,34 @@ High-Performance Analytics", PVLDB 16(11), 2023):
     `doc/09-vortex-integration.md`'s step 4 had found it off: its run with
     Vortex's merging off merged nothing anywhere.
 
-    With `with_in_flight_wait_timeout`, `GetQueue` tracks progress per
-    `ActiveGet`: when a waiting turn arms its timer, it snapshots the
-    unfrozen active GETs and each one's per-GET progress counter
-    (`note_progress` increments that GET's counter as body chunks land
-    after TTFB). When `timeout` elapses, `GetQueue` freezes only the
-    snapshotted GETs whose own progress counter did not advance during
-    the window, so a trickling sibling GET never masks a stalled GET.
-    Freezing excludes a stalled reservation from admission calculations
-    without cancelling the underlying HTTP stream, making the byte cap a
-    soft admission limit: any frozen GET that later resumes landing bytes
-    immediately restores its byte cost against `bytes_in_flight` (so
-    `K * most` bytes can stream concurrently if multiple frozen waves
-    resume together, blocking new admissions until unfrozen in-flight
-    bytes drain back below `most`). A merged peer's wait watches its
-    merged sender's per-GET progress counter; if the sender stalls for a
-    full `timeout` with no progress, the peer re-enters `GetQueue` with
-    merging disabled so its retry still respects the cap.
+    With `with_in_flight_wait_timeout`, `GetQueue` tracks progress for
+    each `ActiveGet`. `note_progress` raises a GET's progress counter as
+    each chunk of its body lands, after its time to first byte (TTFB). A
+    waiting turn that arms its timer snapshots the unfrozen active GETs
+    and each one's counter. When `timeout` elapses, `GetQueue` freezes
+    only the snapshotted GETs whose own counter did not move in that
+    window, so a sibling GET that trickles never hides a stalled one. A
+    frozen GET keeps its HTTP stream, but admission no longer counts its
+    bytes. So the byte cap is a soft limit on admission: a frozen GET
+    that lands bytes again counts its cost against `bytes_in_flight` at
+    once. If several frozen waves resume together, they stream at once,
+    `K * most` bytes for `K` waves, and no new GET is admitted until the
+    unfrozen bytes in flight drain below `most`. A merged peer watches
+    the progress counter of the GET that sends for it. If that GET makes
+    no progress for a full `timeout`, the peer joins `GetQueue` again
+    with merging off, so its retry still respects the cap.
 
-    On the block-coalescing side, `InFlight`'s `WaitBatch` awaits a
-    read's in-flight blocks under a single shared timer that resets
-    whenever any awaited block completes, avoiding premature abandonment
-    of healthy multi-block streaming GETs; only after a full `timeout`
-    with no awaited block completing does it abandon the remaining
-    stalled claim(s) and retry them. Because `InFlight` claims are taken
-    before `GetQueue` admission and `note_progress` fires on body chunks
-    after remote TTFB, `timeout` is a multi-second dead-owner liveness
-    bound that should exceed normal `GetQueue` queueing wait plus remote
-    TTFB and a 1 MiB transfer; use `RaceStragglers` for sub-second tail
-    latency.
+    `InFlight` applies the same `timeout` to block waits. Its `WaitBatch`
+    awaits a read's in-flight blocks under one timer, which each
+    completed block resets, so a healthy GET that streams many blocks is
+    never abandoned early. Only when a full `timeout` passes with no
+    awaited block complete does it abandon the claims still stalled and
+    retry them. A read takes its `InFlight` claims before `GetQueue`
+    admits its GET, and `note_progress` fires only once body chunks land,
+    after the remote's TTFB. So `timeout` bounds how long a dead owner
+    stalls its waiters, and it should be several seconds: more than a
+    normal wait in `GetQueue`, plus the remote's TTFB, plus a 1 MiB
+    transfer. For tail latency under a second, use `RaceStragglers`.
 
     On an i7i.48xlarge (100 Gbit/s, so 400 MB), ClickBench's queries 20 to
     34 with the cap, merging and racing at the p90: Vortex's raw reads,

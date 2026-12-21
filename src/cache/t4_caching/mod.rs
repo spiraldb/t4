@@ -174,15 +174,18 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Sets the appended-record byte threshold for online log compaction between disk-writer
-    /// batches. Compaction rebases through `<log>.tmp` whenever any of three triggers fires:
-    /// appended records reach `max_bytes.max(base_bytes)`, flushed versions reach the
-    /// flushed-version threshold, or logged unique paths exceed the tracked-path limit.
+    /// Sets how many bytes of appended records start an online log compaction. Defaults to
+    /// [`Self::DEFAULT_MAX_LOG_BYTES`] (64 MiB), and must be greater than 0.
     ///
-    /// When [`Self::with_max_tracked_paths`] is configured small relative to a block-heavy base,
-    /// the tracked-path memory bound takes precedence over `base_bytes` amortization. A batch
-    /// record or final flush may exceed `max_bytes` before the next compaction or build. Defaults
-    /// to [`Self::DEFAULT_MAX_LOG_BYTES`] (64 MiB); must be greater than 0.
+    /// Compaction runs between disk-writer batches and rebases the log through `<log>.tmp`. Any
+    /// of three triggers starts it: appended records reach `max_bytes.max(base_bytes)`, flushed
+    /// versions reach the flushed-version threshold, or logged unique paths exceed the
+    /// tracked-path limit.
+    ///
+    /// If [`Self::with_max_tracked_paths`] is small next to a base that holds many blocks, the
+    /// tracked-path limit wins over `base_bytes` amortization, so the bound on path memory holds.
+    /// A batch record or the final flush may exceed `max_bytes` before the next compaction or
+    /// build.
     pub fn with_max_log_bytes(mut self, max_bytes: u64) -> Self {
         self.max_log_bytes = max_bytes;
         self
@@ -240,20 +243,22 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Bounds how long an in-flight batch wait or queued network GET can go without progress
-    /// before falling back.
+    /// Bounds how long a reader waits with no progress, on in-flight blocks or in the network
+    /// queue, before it proceeds without the stalled owner.
     ///
-    /// For in-flight block waits, each completed block resets the shared timer; when a full
-    /// `timeout` elapses with no block progress, the waiter evicts the remaining stalled claim(s)
-    /// and fetches those blocks itself. For queued network GETs, progress is tracked per active
-    /// GET as body chunks land after TTFB; freezing a stalled GET excludes it from admission
-    /// without cancelling its HTTP stream, making the network byte cap a soft admission limit
-    /// until resumed GETs drain back below the cap.
+    /// A wait on in-flight blocks has one shared timer, which each completed block resets. When
+    /// a full `timeout` elapses with no block complete, the waiter evicts the claims still
+    /// stalled and fetches those blocks itself. In the network queue, each active GET counts its
+    /// own progress as chunks of its body land, after its time to first byte (TTFB). The queue
+    /// freezes a GET that makes none for a full `timeout`: admission stops counting its bytes,
+    /// but its HTTP stream stays open. So the network byte cap is a soft limit on admission
+    /// until the GETs that resume drain below it.
     ///
-    /// Treat `timeout` as a **multi-second dead-owner liveness bound**: because in-flight block
-    /// claims are taken before network queue admission and per-GET progress fires on body chunks
-    /// after remote TTFB, `timeout` should exceed normal queue wait + remote TTFB + a 1 MiB
-    /// transfer. Use [`RaceStragglers`] for sub-second tail latency.
+    /// Set `timeout` to several seconds: it bounds how long a dead owner stalls its waiters. A
+    /// reader claims its in-flight blocks before the network queue admits its GET, and a GET
+    /// reports progress only once body chunks land, after the remote's TTFB. So `timeout` should
+    /// exceed a normal queue wait, plus the remote's TTFB, plus a 1 MiB transfer. For tail
+    /// latency under a second, use [`RaceStragglers`].
     ///
     /// Requires [`Self::with_sleep`] and a non-zero `timeout`.
     /// A stalled reader that later resumes or drops finishes cleanly without corrupting cached blocks.

@@ -34,8 +34,8 @@ cfg-if = "1.0.4"
 shuttle = { version = "=0.9.12", optional = true }
 crossbeam-channel = "0.5"
 # Verus's specs and proofs; ghost code, erased when compiled normally.
-# `0.0.0-2026-11-01-0251` is the exact crates.io `vstd` release paired with
-# `flake.nix` `verusVersion = "0.2026.11.02.8bf68ee"` and `bbtree = "0.2.2"`.
+# `0.0.0-2026-11-01-0251` is the crates.io `vstd` release that matches
+# `verusVersion = "0.2026.11.02.8bf68ee"` in `flake.nix` and `bbtree = "0.2.2"` above.
 vstd = { version = "=0.0.0-2026-11-01-0251", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # The cache's front end is an `ObjectStore` over another (`doc/03-cache.md`,

@@ -185,13 +185,12 @@ chunk table the frame table.
     renames,
     deletes and lists go to the inner store, and the cache forgets the
     paths they change. A file with no e_tag is read from the store each
-    time, never cached (decision 5). Non-HEAD conditional reads with
-    `If-Match` are served from cache without a redundant `HEAD` when
-    cached metadata matches the requested e_tag; other conditional or
-    ranged preconditions (`If-None-Match`, `If-Modified-Since`,
-    `If-Unmodified-Since`, conditional or ranged `HEAD`, mismatched
-    `If-Match`) and reads of a named version are delegated to the inner
-    store.
+    time, never cached (decision 5). The cache serves a read with
+    `If-Match`, other than a HEAD, and sends no HEAD of its own, when its
+    metadata for the path has the e_tag the read names. The inner store
+    answers these: `If-None-Match`, `If-Modified-Since`,
+    `If-Unmodified-Since`, an `If-Match` the cached e_tag doesn't match,
+    a conditional or ranged HEAD, and a read of a named version.
 11. **The cache trusts the store's first answer for a path.** A list
     through the cache answers for each file it names, its e_tag and size;
     a path's first read that no list named asks the inner store (a HEAD).

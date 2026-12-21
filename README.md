@@ -42,7 +42,7 @@ let store = T4Caching::builder(s3)
     .with_disk_file("/mnt/nvme0/t4.cache", 3 << 40)
     .with_disk_file("/mnt/nvme1/t4.cache", 3 << 40)
     .with_log_file("log/t4.log") // optional, for persistence
-    .with_max_tracked_paths(65_536) // optional, bounds path/metadata memory
+    .with_max_tracked_paths(65_536) // optional, bounds path and metadata memory
     .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
     .with_read_policy(RaceStragglers::at(0.99).planning_as(FetchRuns::default()))
     .with_sleep(|after| Box::pin(tokio::time::sleep(after)))
@@ -82,14 +82,16 @@ every explicit version, including `Some("")`.
 
 ### Write-through
 
-Keep newly committed writes hot in RAM or disk without re-fetching their body.
+Write-through caches the bytes of a write as it commits, in memory or on disk,
+so the first read does not fetch them again.
 
-On `T4Caching`, `.with_write_through()` (default 64 MiB shared staging cap;
-use `.with_write_through_limit(bytes)` to tune) admits committed `put`,
-`put_opts`, `put_multipart`, and `put_multipart_opts` payloads that return an
-ETag. Local cache or staging errors never fail a committed remote write. The
-first read after an admitted write needs at most one `HEAD` and zero body
-`GET`s while blocks remain resident.
+On `T4Caching`, `.with_write_through()` admits the payloads of committed `put`,
+`put_opts`, `put_multipart`, and `put_multipart_opts` calls that return an
+ETag. A shared cap bounds the staged bytes: 64 MiB by default, or the value
+passed to `.with_write_through_limit(bytes)`. An error in the cache or in
+staging never fails a committed remote write. While the blocks stay resident,
+the first read after an admitted write sends at most one `HEAD` and no body
+`GET`.
 
 ```rust,no_run
 let store = T4Caching::builder(s3)
@@ -101,25 +103,27 @@ store.put(&Path::from("data/part-1.parquet"), payload.into()).await?;
 ```
 
 On `RemoteCache`, call `admit_committed` after the remote write succeeds. It
-issues zero `HEAD`/`GET` requests and returns a ready-to-read `RemoteFile`;
-`try_read_memory` reads resident RAM blocks synchronously without async I/O.
+sends no `HEAD` or `GET` request, and it returns a `RemoteFile` that is ready
+to read. `try_read_memory` then reads the blocks resident in memory
+synchronously, with no async I/O.
 
 ```rust,no_run
 let file = cache
     .admit_committed("data/part-1.vortex", Some("v1".into()), payload)
     .await;
 if let Some(footer) = file.try_read_memory(0..8192) {
-    // served directly from RAM
+    // served from memory
 }
 ```
 
 ### Deterministic simulation
 
-Enable `simulation` to plug `t4` into an external DST harness via
-`t4::sim::Simulation` and `.with_simulation(&sim)`. Simulated caches spawn zero
-background OS threads, run on a deterministic virtual clock and timer queue
-(`sim.advance_time`, `sim.next_timer_deadline`), and use an in-memory disk with
-deterministic file identities, boot IDs, and fault injection.
+The `simulation` feature lets an external deterministic simulation testing
+(DST) harness drive `t4`. Build a `t4::sim::Simulation` from a seed and pass it
+to `.with_simulation(&sim)`. A simulated cache starts no background OS thread.
+It runs on a deterministic virtual clock and timer queue (`sim.advance_time`,
+`sim.next_timer_deadline`). Its disk is in memory, with deterministic file
+identities and boot IDs, and the harness can inject faults into it.
 
 ```toml
 t4 = { version = "0.4", features = ["simulation"] }
@@ -140,20 +144,21 @@ let cache = RemoteCache::builder(source)
     .with_simulation(&sim)
     .build()?;
 
-// Drive queued disk I/O and writer batches deterministically, and advance virtual time.
+// Run the queued disk I/O and writer batches, then advance virtual time to the next timer.
 while sim.step() {}
 if let Some(deadline) = sim.next_timer_deadline() {
     sim.advance_time(deadline - sim.now());
 }
 
-// Inject disk/log faults or an abrupt crash (preserving landed bytes & boot ID).
+// Inject disk and log faults, or crash the process. A crash keeps landed bytes and the boot ID.
 sim.fail_next_chunk_read(io::ErrorKind::Interrupted);
 sim.tear_next_log_append(8);
 sim.crash_process();
 ```
 
-Use `Simulation::new(seed)` instead of `Simulation::manual(seed)` when you want
-cooperative auto-stepping on `await` without driving `sim.step()` manually.
+`Simulation::manual(seed)` keeps disk I/O and writer batches queued until the
+harness calls `sim.step()`. With `Simulation::new(seed)`, the simulation
+advances them as the caller awaits, so no `sim.step()` call is necessary.
 
 ## Policies
 
