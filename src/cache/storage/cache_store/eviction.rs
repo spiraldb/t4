@@ -134,6 +134,8 @@ impl Tiers {
     }
 
     async fn evict_memory_victims(&self, victims: &[MemoryVictim]) -> Result<()> {
+        #[cfg(feature = "simulation")]
+        let mut enqueued_for_disk = false;
         for victim in victims {
             match (victim.action(), &self.disk) {
                 (VictimAction::Drop, _) | (_, None) => {
@@ -142,7 +144,12 @@ impl Tiers {
                 (VictimAction::ToDisk, Some(disk)) => {
                     if let Some(held) = self.memory.pin_for_eviction(victim.chunk()) {
                         match disk.pending.enqueue_victim(held.chunk(), held.block()) {
-                            super::disk_writer::VictimEnqueue::Queued => {}
+                            super::disk_writer::VictimEnqueue::Queued => {
+                                #[cfg(feature = "simulation")]
+                                {
+                                    enqueued_for_disk = true;
+                                }
+                            }
                             super::disk_writer::VictimEnqueue::Full => {
                                 self.placement
                                     .on_admit(Tier::Memory, held.chunk(), held.block());
@@ -158,6 +165,10 @@ impl Tiers {
                     }
                 }
             }
+        }
+        #[cfg(feature = "simulation")]
+        if enqueued_for_disk && let Some(disk) = &self.disk {
+            disk.pending.auto_step_if_enabled();
         }
         Ok(())
     }

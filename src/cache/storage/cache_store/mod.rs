@@ -71,11 +71,6 @@ impl ObjectCache {
         }
     }
 
-    pub(in crate::cache) fn with_clock(mut self, clock: crate::io::time::Clock) -> Self {
-        self.clock = clock;
-        self
-    }
-
     pub(in crate::cache) fn with_in_flight_wait_timeout(
         mut self,
         timeout: Option<Duration>,
@@ -98,7 +93,6 @@ impl ObjectCache {
     pub(in crate::cache) fn in_flight_is_empty(&self) -> bool {
         self.in_flight.is_empty()
     }
-
     #[cfg(all(test, any(unix, not(feature = "shuttle"))))]
     pub(in crate::cache) fn waiting_reads(&self) -> usize {
         self.in_flight.waiting_reads()
@@ -141,22 +135,40 @@ impl ObjectCache {
             .map_or(0, super::persistence::PersistenceLog::pending_prune_scans)
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(all(test, feature = "shuttle"), all(unix, feature = "__fuzz")))]
     pub(in crate::cache) fn new(
         memory_chunks: NonZeroU32,
         disk: impl Into<Option<CacheFiles>>,
         placement: Arc<dyn PlacementPolicy>,
     ) -> Result<Self> {
-        Self::with_tracked_paths(memory_chunks, disk, placement, None)
+        Self::open(
+            memory_chunks,
+            disk.into(),
+            placement,
+            None,
+            crate::io::time::Clock::default(),
+            #[cfg(feature = "simulation")]
+            None,
+        )
     }
 
-    pub(in crate::cache) fn with_tracked_paths(
+    pub(in crate::cache) fn open(
         memory_chunks: NonZeroU32,
-        disk: impl Into<Option<CacheFiles>>,
+        mut disk: Option<CacheFiles>,
         placement: Arc<dyn PlacementPolicy>,
         max_tracked_paths: Option<NonZeroUsize>,
+        clock: crate::io::time::Clock,
+        #[cfg(feature = "simulation")] sim: Option<(crate::sim::Simulation, u64)>,
     ) -> Result<Self> {
-        let mut disk = disk.into();
+        #[cfg(feature = "simulation")]
+        if let Some((sim, open_epoch)) = &sim
+            && sim.core().process_epoch() != *open_epoch
+        {
+            return Err(crate::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "simulated process crashed or rebooted during cache open",
+            )));
+        }
         let disk_chunks = disk
             .as_ref()
             .map_or(0, |files| files.chunks().chunk_count() as usize);
@@ -171,7 +183,12 @@ impl ObjectCache {
             blocks: BlockTable::new(),
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
             disk: disk.map(|files| DiskTier {
-                pending: Arc::new(PendingDisk::new(memory_chunks.get(), files.queue_depth())),
+                pending: Arc::new(PendingDisk::new(
+                    memory_chunks.get(),
+                    files.queue_depth(),
+                    #[cfg(feature = "simulation")]
+                    sim.as_ref().map(|(sim, _)| sim.clone()),
+                )),
                 files,
             }),
             placement,
@@ -180,12 +197,21 @@ impl ObjectCache {
             tiers.restore(&kept);
         }
         let writer = if tiers.disk.is_some() {
-            Some(DiskWriter::start(Arc::clone(&tiers))?)
+            #[cfg(feature = "simulation")]
+            let writer = match sim {
+                Some((sim, open_epoch)) => {
+                    DiskWriter::start_simulated(Arc::clone(&tiers), sim, open_epoch)?
+                }
+                None => DiskWriter::start(Arc::clone(&tiers))?,
+            };
+            #[cfg(not(feature = "simulation"))]
+            let writer = DiskWriter::start(Arc::clone(&tiers))?;
+            Some(writer)
         } else {
             None
         };
         Ok(Self {
-            clock: Default::default(),
+            clock,
             in_flight_wait_timeout: None,
             tiers,
             in_flight: Arc::default(),

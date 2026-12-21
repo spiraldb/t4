@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -66,6 +66,14 @@ impl FileSystem {
         file.set_len(0)?;
         file.write_all(bytes)?;
         Ok(OpenFile(file))
+    }
+
+    pub(crate) fn resolve_path(&self, path: &Path) -> io::Result<PathBuf> {
+        if path.is_relative() {
+            Ok(std::env::current_dir()?.join(path))
+        } else {
+            Ok(path.to_owned())
+        }
     }
 
     #[cfg(unix)]

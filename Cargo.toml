@@ -15,6 +15,7 @@ object-store = ["dep:object_store"]
 verus = ["dep:vstd"]
 shuttle = ["dep:shuttle"]
 io-uring = ["dep:io-uring"]
+simulation = []
 # Exposes internal types (IoWorker, OpenFile, AlignedBuf, PageWrite) for benchmarking.
 # Not part of the public API; the leading underscores signal "do not depend on this".
 __bench = []
