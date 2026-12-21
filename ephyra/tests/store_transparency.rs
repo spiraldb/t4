@@ -2,7 +2,7 @@
 //! store under it does. Unix only, as the disk tier is.
 #![cfg(unix)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ephyra::{Arbitrary, Gen, GenExt, Source, any, gens};
 use futures_util::TryStreamExt;
+use futures_util::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -21,7 +22,8 @@ use pollster::block_on;
 use t4::T4Caching;
 use t4_models::{BLOCK_SIZE, ObjectContent, PAGE_SIZE};
 
-/// Two names, so that calls collide.
+/// Two names, so that calls collide. The first's directory begins the second's, but is no prefix of
+/// its path.
 #[derive(Arbitrary, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ObjectName {
     First,
@@ -34,7 +36,7 @@ impl ObjectName {
     fn path(self) -> Path {
         Path::from(match self {
             Self::First => "table/part-0",
-            Self::Second => "table/part-1",
+            Self::Second => "table2/part-0",
         })
     }
 }
@@ -243,6 +245,8 @@ struct CachedStore {
     cache: Option<T4Caching>,
     /// The version each object had before its last write.
     superseded: HashMap<ObjectName, ObjectMeta>,
+    /// Those opened by `open_listed` since the cache was built, and not written after.
+    opened: HashSet<ObjectName>,
     contents_written: u64,
 }
 
@@ -262,6 +266,7 @@ impl CachedStore {
             store,
             cache,
             superseded: HashMap::new(),
+            opened: HashSet::new(),
             contents_written: 0,
         }
     }
@@ -294,13 +299,14 @@ impl CachedStore {
                 // The cache trusts a listing it is handed, but for the paths it wrote since it was
                 // built (`doc/03-cache.md`, decision 11): one from before is not the store's answer.
                 self.superseded.clear();
+                self.opened.clear();
                 self.cache = None;
                 self.cache = Some(self.shape.build(&self.store, self.dir.path()));
             }
         }
     }
 
-    async fn compare(&self, read: &Read) {
+    async fn compare(&mut self, read: &Read) {
         match *read {
             Read::Get {
                 name,
@@ -313,7 +319,11 @@ impl CachedStore {
                     head,
                     ..self.conditional(name, condition).await
                 };
-                self.compare_get(name, options).await;
+                // Its caller asked that the store be asked nothing (`doc/03-cache.md`, decision 11).
+                let may_lack_attributes = !head
+                    && self.opened.contains(&name)
+                    && matches!(condition, Some(ReadCondition::Match(ETags::Current)));
+                self.compare_get(name, options, may_lack_attributes).await;
             }
             Read::GetRanges { name, ref spans } => self.compare_get_ranges(name, spans).await,
             Read::List {
@@ -328,6 +338,7 @@ impl CachedStore {
                 };
                 if let Some(meta) = listed {
                     self.cache().open_listed(meta);
+                    self.opened.insert(name);
                 }
             }
         }
@@ -414,6 +425,7 @@ impl CachedStore {
         for (name, meta) in before {
             if self.stored(name).await.as_ref() != Some(&meta) {
                 self.superseded.insert(name, meta);
+                self.opened.remove(&name);
             }
         }
     }
@@ -470,10 +482,9 @@ impl CachedStore {
         options
     }
 
-    async fn compare_get(&self, name: ObjectName, options: GetOptions) {
+    async fn compare_get(&self, name: ObjectName, options: GetOptions, may_lack_attributes: bool) {
         let path = name.path();
         let head = options.head;
-        let if_match = options.if_match.is_some();
         let expected = self.store.get_opts(&path, options.clone()).await;
         let answered = self.cache().get_opts(&path, options).await;
         let Some((expected, answered)) = Self::both_succeed(expected, answered) else {
@@ -481,9 +492,7 @@ impl CachedStore {
         };
         assert_eq!(answered.meta, expected.meta, "metadata");
         assert_eq!(answered.range, expected.range, "range");
-        // `If-Match` reads of a file opened by `open_listed` answer with none until a GET tells
-        // them (`doc/03-cache.md`, decision 11).
-        if !(if_match && answered.attributes.is_empty()) {
+        if !(may_lack_attributes && answered.attributes.is_empty()) {
             assert_eq!(answered.attributes, expected.attributes, "attributes");
         }
         // `InMemory` sends a HEAD's body all the same.
@@ -513,20 +522,12 @@ impl CachedStore {
         let (cache, store) = (self.cache(), &self.store);
         match listing {
             Listing::Recursive => assert_eq!(
-                cache.list(prefix).try_collect::<Vec<_>>().await.unwrap(),
-                store.list(prefix).try_collect::<Vec<_>>().await.unwrap(),
+                Self::listed(cache.list(prefix)).await,
+                Self::listed(store.list(prefix)).await,
             ),
             Listing::AfterFirst => assert_eq!(
-                cache
-                    .list_with_offset(prefix, &after)
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap(),
-                store
-                    .list_with_offset(prefix, &after)
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap(),
+                Self::listed(cache.list_with_offset(prefix, &after)).await,
+                Self::listed(store.list_with_offset(prefix, &after)).await,
             ),
             Listing::Delimited => {
                 let answered = cache.list_with_delimiter(prefix).await.unwrap();
@@ -535,6 +536,15 @@ impl CachedStore {
                 assert_eq!(answered.common_prefixes, expected.common_prefixes);
             }
         }
+    }
+
+    /// By path: a store may list in any order.
+    async fn listed(
+        listing: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    ) -> Vec<ObjectMeta> {
+        let mut listed: Vec<_> = listing.try_collect().await.unwrap();
+        listed.sort_by(|a, b| a.location.cmp(&b.location));
+        listed
     }
 
     /// Both answers, unless both failed, with the same kind of error.

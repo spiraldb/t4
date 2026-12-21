@@ -4,10 +4,11 @@ Property tests on [ephyra](https://github.com/datadog-labs/ephyra), which genera
 a failing one and prints the line that replays it. CI runs them on a fixed seed for each PR that
 changes code (`rust-ci.yml`), and on a fresh one for 50 minutes a week (`fuzz.yml`).
 
-`tests/store_transparency.rs` checks that `T4Caching` answers each read as the store under it does,
-errors included: conditional reads, HEADs, `get_ranges`, listings and `open_listed`, between writes
-of every mode and restarts. All writes go through the cache. `fuzz/`'s `cache_equivalence` covers
-writes behind it, given-up reads, kills and scripted policies.
+`tests/store_transparency.rs` checks that `T4Caching` answers each `ObjectStore` read as the store
+under it does, errors included: conditional reads, HEADs, `get_ranges` and listings, between writes
+of every mode, restarts and `open_listed` calls. An `If-Match` read of a file so opened may lack its
+attributes. All writes go through the cache. `fuzz/`'s `cache_equivalence` covers writes behind it,
+given-up reads, kills and scripted policies.
 
 ```bash
 cargo test -p t4-ephyra
