@@ -458,12 +458,16 @@ impl ObjectStore for T4Caching {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
+        let empty = ranges.iter().find(|range| range.is_empty());
         let fetch = |merged: Range<u64>| async move {
             let bytes = self.get_range(location, merged.clone()).await?;
+            if let Some(empty) = empty {
+                Self::bytes_of(&GetRange::Bounded(empty.clone()), merged.end)?;
+            }
             // Short only where the file ends. Its known size won't do: the file may have changed.
             let end = merged.start + bytes.len() as u64;
-            for range in ranges {
-                if range.is_empty() || merged.contains(&range.start) {
+            if end < merged.end {
+                for range in ranges.iter().filter(|range| merged.contains(&range.start)) {
                     Self::bytes_of(&GetRange::Bounded(range.clone()), end)?;
                 }
             }
