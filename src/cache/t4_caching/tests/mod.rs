@@ -405,6 +405,21 @@ impl CacheDirectory {
         builder
     }
 
+    fn open_existing(
+        &self,
+        path: &std::path::Path,
+        writable: bool,
+    ) -> std::io::Result<crate::io::file_system::OpenFile> {
+        #[cfg(not(feature = "shuttle"))]
+        {
+            crate::io::file_system::FileSystem::default().open_existing(path, writable)
+        }
+        #[cfg(feature = "shuttle")]
+        {
+            self.file_system.open_existing(path, writable)
+        }
+    }
+
     #[cfg(feature = "shuttle")]
     fn holds_log(&self) -> bool {
         self.holds(&self.log())
@@ -415,9 +430,41 @@ impl CacheDirectory {
         self.file_system.read(path).is_ok()
     }
 
-    #[cfg(feature = "shuttle")]
     fn log(&self) -> std::path::PathBuf {
         self.path().join("cache.log")
+    }
+
+    fn file_len(&self, path: &std::path::Path) -> u64 {
+        #[cfg(not(feature = "shuttle"))]
+        {
+            std::fs::metadata(path).unwrap().len()
+        }
+        #[cfg(feature = "shuttle")]
+        {
+            self.file_system.read(path).unwrap().len() as u64
+        }
+    }
+
+    fn fail_writes_to(&self, path: &std::path::Path) {
+        #[cfg(not(feature = "shuttle"))]
+        {
+            std::fs::create_dir(path).unwrap();
+        }
+        #[cfg(feature = "shuttle")]
+        {
+            self.file_system.fail_writes_to(path);
+        }
+    }
+
+    fn allow_writes_to(&self, path: &std::path::Path) {
+        #[cfg(not(feature = "shuttle"))]
+        {
+            std::fs::remove_dir(path).unwrap();
+        }
+        #[cfg(feature = "shuttle")]
+        {
+            self.file_system.allow_writes_to(path);
+        }
     }
 }
 
@@ -477,6 +524,7 @@ fn a_builder_needs_memory_and_valid_tier_settings() {
                 .with_multiprocess_sharing(),
             store().with_memory_capacity(MIB).with_log_file(&path),
             dir.builder(&inner).with_queue_depth(0),
+            dir.builder(&inner).with_max_log_bytes(0),
             dir.builder(&inner)
                 .with_network_rate(0, Duration::from_secs(1)),
         ];
@@ -633,8 +681,8 @@ fn the_disk_tier_stripes_over_its_files() {
         assert_eq!(tiers.disk_chunks().unwrap().get(), 6);
         for file in [&small, &large] {
             let opened = dir.file_system.open_existing(file, false).unwrap();
-            // Its owner's page, then its chunks.
-            assert_eq!(opened.size().unwrap(), crate::PAGE_SIZE_U64 + 3 * MIB);
+            // Its owner's page, its chunks, and a trailing guard page.
+            assert_eq!(opened.size().unwrap(), 2 * crate::PAGE_SIZE_U64 + 3 * MIB);
         }
 
         // More blocks than memory holds, so most go to disk.
@@ -2989,6 +3037,361 @@ fn bypass_rejects_read_policy_plan_overlapping_bypassed_block() {
 }
 
 #[test]
+fn an_unobserved_disk_truncation_and_size_restore_refetches_remote_bytes() {
+    let data = Bytes::from(vec![0x77u8; MIB as usize]);
+    crate::io::test_schedule::TestSchedule::check(move || {
+        for direct_io in [false, true] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let cache_path = dir.path().join("cache");
+            let store = dir
+                .holding(T4Caching::builder(
+                    Arc::clone(&inner) as Arc<dyn ObjectStore>
+                ))
+                .with_memory_capacity(MIB)
+                .with_disk_file(&cache_path, 2 * MIB)
+                .with_direct_io(direct_io)
+                .with_placement_policy(|tiers: TierSizes| {
+                    FixedPlacementPolicy::new(tiers, Admit::Disk)
+                })
+                .build()
+                .unwrap();
+
+            let path = Path::from("block_77");
+            put(inner.as_ref(), &path, &data);
+
+            // 1. Cache the 1 MiB `0x77` block on disk and confirm a normal disk hit issues 0 GETs.
+            assert_eq!(get_range(&store, &path, 0..MIB), data);
+            inner.take_asked();
+            assert_eq!(get_range(&store, &path, 0..MIB), data);
+            assert!(
+                inner.take_asked().is_empty(),
+                "direct_io={direct_io}: warm disk hit issued no remote GET"
+            );
+
+            // 2. Truncate the cache file to its owner page and immediately restore its original
+            // length before any other cache operation observes the shortened file.
+            let cache_file = dir.open_existing(&cache_path, true).unwrap();
+            let original_len = cache_file.size().unwrap();
+            cache_file.set_size(crate::PAGE_SIZE_U64).unwrap();
+            cache_file.set_size(original_len).unwrap();
+            drop(cache_file);
+
+            // 3. Reading the block must detect the destroyed guard stamp, refetch from remote,
+            // and return 1,048,576 bytes of `0x77` instead of zeros.
+            let read = get_range(&store, &path, 0..MIB);
+            assert_eq!(
+                inner.take_asked(),
+                [bounded(0..MIB)],
+                "direct_io={direct_io}: refetched from remote after unobserved truncate+restore"
+            );
+            assert_eq!(
+                read, data,
+                "direct_io={direct_io}: returned exact 0x77 bytes, never zeros"
+            );
+        }
+    });
+}
+
+#[test]
+fn builder_rejects_zero_max_log_bytes_and_formats_debug() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let builder = dir.builder(&inner).with_max_log_bytes(0);
+        let debug = format!("{builder:?}");
+        assert!(
+            debug.contains("max_log_bytes: 0"),
+            "Debug output should include max_log_bytes: {debug}"
+        );
+        let error = builder.build().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::Error::InvalidArgument("max log bytes must be > 0")
+            ),
+            "unexpected error: {error}"
+        );
+    });
+}
+
+#[test]
+fn online_log_compaction_bounds_log_and_recovers_warm() {
+    const OBJECTS: usize = 72;
+    const MAX_LOG_BYTES: u64 = 4096;
+    let payloads: Vec<Bytes> = (0..OBJECTS)
+        .map(|i| {
+            let mut bytes = vec![((i * 29 + 7) % 251) as u8; MIB as usize];
+            bytes[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            Bytes::from(bytes)
+        })
+        .collect();
+    let paths: Vec<Path> = (0..OBJECTS)
+        .map(|i| {
+            Path::from(format!(
+                "online-compact/partition-0000/object-{i:04}-padding-for-log-records.parquet"
+            ))
+        })
+        .collect();
+
+    crate::io::test_schedule::TestSchedule::check(move || {
+        for abandon_on_restart in [false, true] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let mut metas = Vec::with_capacity(OBJECTS);
+            for i in 0..OBJECTS {
+                put(inner.as_ref(), &paths[i], &payloads[i]);
+                metas.push(block_on(inner.head(&paths[i])).unwrap());
+            }
+            let open = || {
+                dir.holding(T4Caching::builder(
+                    Arc::clone(&inner) as Arc<dyn ObjectStore>
+                ))
+                .with_memory_capacity(2 * MIB)
+                .with_disk_file(dir.path().join("cache"), 4 * MIB)
+                .with_log_file(dir.log())
+                .with_max_log_bytes(MAX_LOG_BYTES)
+                .with_direct_io(false)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .build()
+                .unwrap()
+            };
+
+            let cache = open();
+            let mut prev_len = dir.file_len(&dir.log());
+            let mut max_len = prev_len;
+            let mut compactions = 0usize;
+            for i in 0..OBJECTS {
+                let bytes =
+                    block_on(cache.open_listed(metas[i].clone()).read(0..MIB, None)).unwrap();
+                cache.cache_store().owned().unwrap().wait_for_disk_writes();
+                assert_eq!(bytes, payloads[i]);
+
+                let len = dir.file_len(&dir.log());
+                if len < prev_len {
+                    compactions += 1;
+                }
+                max_len = max_len.max(len);
+                prev_len = len;
+            }
+            assert!(
+                compactions >= 2,
+                "expected multiple online compactions, saw {compactions}"
+            );
+            assert!(
+                max_len <= MAX_LOG_BYTES + 2048,
+                "log size {max_len} exceeded bound near base_bytes + {MAX_LOG_BYTES}"
+            );
+
+            // On simulated kill, the last batch's Add may still be pending if it did not itself
+            // trigger compaction, whereas the 3 earlier resident blocks' Adds were already flushed.
+            if abandon_on_restart {
+                cache.cache_store().owned().unwrap().abandon_persistence();
+            }
+            drop(cache);
+            inner.take_asked();
+
+            let restarted = open();
+            let recovered: Vec<usize> = (0..OBJECTS)
+                .filter(|&i| block_on(restarted.known_size(&paths[i])).is_some())
+                .collect();
+            let expected_min = if abandon_on_restart { 3 } else { 4 };
+            assert!(
+                recovered.len() >= expected_min,
+                "abandon={abandon_on_restart}: expected at least {expected_min} warm blocks, got {}",
+                recovered.len()
+            );
+            for i in recovered {
+                let bytes =
+                    block_on(restarted.open_listed(metas[i].clone()).read(0..MIB, None)).unwrap();
+                restarted
+                    .cache_store()
+                    .owned()
+                    .unwrap()
+                    .wait_for_disk_writes();
+                assert_eq!(bytes, payloads[i]);
+            }
+            assert_eq!(
+                inner.take_asked(),
+                [],
+                "abandon={abandon_on_restart}: resident disk blocks must recover warm with 0 GETs"
+            );
+        }
+    });
+}
+
+#[test]
+fn memory_only_pre_compaction_version_recovers_warm_after_compaction() {
+    use crate::cache::policy::{PlacementPolicy, VictimAction};
+
+    /// Admits `mem-only` and `mem-evictor-*` to memory (with `VictimAction::ToDisk` on eviction)
+    /// while routing churn objects straight to disk, then routes `mem-only` to disk once flipped.
+    struct MemThenDiskPolicy {
+        admit_mem_only_to_disk: Arc<AtomicBool>,
+        memory: Mutex<VecDeque<ChunkId>>,
+        disk: Mutex<VecDeque<ChunkId>>,
+    }
+
+    impl PlacementPolicy for MemThenDiskPolicy {
+        fn on_memory_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) {}
+
+        fn on_disk_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
+            DiskHit::Stay
+        }
+
+        fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+            if read.path() == b"mem-only" {
+                if self.admit_mem_only_to_disk.load(Ordering::Acquire) {
+                    Admit::Disk
+                } else {
+                    Admit::Memory
+                }
+            } else if read.path().starts_with(b"mem-evictor-") {
+                Admit::Memory
+            } else {
+                Admit::Disk
+            }
+        }
+
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, _block: BlockKey) {
+            match tier {
+                Tier::Memory => self.memory.lock().unwrap().push_back(chunk),
+                Tier::Disk => self.disk.lock().unwrap().push_back(chunk),
+            }
+        }
+
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            let mut q = self.memory.lock().unwrap();
+            let n = count.min(q.len());
+            q.drain(..n)
+                .map(|chunk| MemoryVictim::new(chunk, VictimAction::ToDisk))
+                .collect()
+        }
+
+        fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+            let mut q = self.disk.lock().unwrap();
+            let n = count.min(q.len());
+            q.drain(..n).collect()
+        }
+    }
+
+    const MAX_LOG_BYTES: u64 = 4096;
+    let mem_data = file_bytes(MIB, 0xA1);
+    let evictor_data = file_bytes(MIB, 0xB2);
+    let churn_data = file_bytes(MIB, 0xC3);
+    let sentinel_data = file_bytes(MIB, 0xD4);
+
+    crate::io::test_schedule::TestSchedule::check(move || {
+        for abandon_on_restart in [false, true] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let mem_path = Path::from("mem-only");
+            put(inner.as_ref(), &mem_path, &mem_data);
+            let mem_meta = block_on(inner.head(&mem_path)).unwrap();
+
+            let evictor_paths = [Path::from("mem-evictor-0"), Path::from("mem-evictor-1")];
+            let mut evictor_metas = Vec::new();
+            for p in &evictor_paths {
+                put(inner.as_ref(), p, &evictor_data);
+                evictor_metas.push(block_on(inner.head(p)).unwrap());
+            }
+
+            let sentinel_path = Path::from("disk-sentinel");
+            put(inner.as_ref(), &sentinel_path, &sentinel_data);
+            let sentinel_meta = block_on(inner.head(&sentinel_path)).unwrap();
+
+            let admit_mem_only_to_disk = Arc::new(AtomicBool::new(false));
+            let open = |admit_flag: &Arc<AtomicBool>| {
+                let flag = Arc::clone(admit_flag);
+                dir.holding(T4Caching::builder(
+                    Arc::clone(&inner) as Arc<dyn ObjectStore>
+                ))
+                .with_memory_capacity(2 * MIB)
+                .with_disk_file(dir.path().join("cache"), 4 * MIB)
+                .with_log_file(dir.log())
+                .with_max_log_bytes(MAX_LOG_BYTES)
+                .with_direct_io(false)
+                .with_placement_policy(move |_sizes| MemThenDiskPolicy {
+                    admit_mem_only_to_disk: flag,
+                    memory: Mutex::new(VecDeque::new()),
+                    disk: Mutex::new(VecDeque::new()),
+                })
+                .build()
+                .unwrap()
+            };
+
+            let cache = open(&admit_mem_only_to_disk);
+
+            // 1. Cache `mem-only` in MemoryPool (0 blocks on disk).
+            let bytes = block_on(cache.open_listed(mem_meta.clone()).read(0..MIB, None)).unwrap();
+            cache.cache_store().owned().unwrap().wait_for_disk_writes();
+            assert_eq!(bytes, mem_data);
+
+            // 2. Churn disk-admitted objects until online compaction fires while `mem-only` stays
+            // in MemoryPool with 0 disk blocks.
+            let mut prev_len = dir.file_len(&dir.log());
+            let mut compacted = false;
+            for step in 0..80usize {
+                let p = Path::from(format!(
+                    "mem-only-churn/partition-0000/item-{step:04}-padding-to-hit-compaction.parquet"
+                ));
+                put(inner.as_ref(), &p, &churn_data);
+                let meta = block_on(inner.head(&p)).unwrap();
+                let out = block_on(cache.open_listed(meta).read(0..MIB, None)).unwrap();
+                cache.cache_store().owned().unwrap().wait_for_disk_writes();
+                assert_eq!(out, churn_data);
+                let len = dir.file_len(&dir.log());
+                if len < prev_len {
+                    compacted = true;
+                    break;
+                }
+                prev_len = len;
+            }
+            assert!(compacted, "online compaction must fire during disk churn");
+
+            // 3. Evict `mem-only`'s pre-compaction memory chunk via `VictimAction::ToDisk`.
+            for meta in &evictor_metas {
+                let out = block_on(cache.open_listed(meta.clone()).read(0..MIB, None)).unwrap();
+                cache.cache_store().owned().unwrap().wait_for_disk_writes();
+                assert_eq!(out, evictor_data);
+            }
+
+            // 4. Read `mem-only` again so it gets a fresh version id >= compacted.next_id() and
+            // lands on disk, followed by a sentinel write so its Add is flushed before kill.
+            admit_mem_only_to_disk.store(true, Ordering::Release);
+            let out = block_on(cache.open_listed(mem_meta.clone()).read(0..MIB, None)).unwrap();
+            cache.cache_store().owned().unwrap().wait_for_disk_writes();
+            assert_eq!(out, mem_data);
+            let out =
+                block_on(cache.open_listed(sentinel_meta.clone()).read(0..MIB, None)).unwrap();
+            cache.cache_store().owned().unwrap().wait_for_disk_writes();
+            assert_eq!(out, sentinel_data);
+
+            if abandon_on_restart {
+                cache.cache_store().owned().unwrap().abandon_persistence();
+            }
+            drop(cache);
+            inner.take_asked();
+
+            // 5. Restart and verify `mem-only` is served warm with 0 GETs!
+            let restarted = open(&admit_mem_only_to_disk);
+            let out = block_on(restarted.open_listed(mem_meta.clone()).read(0..MIB, None)).unwrap();
+            restarted
+                .cache_store()
+                .owned()
+                .unwrap()
+                .wait_for_disk_writes();
+            assert_eq!(out, mem_data);
+            assert_eq!(
+                inner.take_asked(),
+                [],
+                "abandon={abandon_on_restart}: mem-only must recover warm with 0 GETs"
+            );
+        }
+    });
+}
+
+#[test]
 fn in_flight_wait_timeout_builder_validation_on_t4_caching() {
     let dir = CacheDirectory::new();
     let inner = Arc::new(CountingStore::default());
@@ -3105,6 +3508,235 @@ fn stalled_owner_reader_recovers_after_in_flight_wait_timeout() {
             owned.check_at_rest().unwrap();
         }
     });
+}
+
+#[test]
+fn online_compaction_failure_closes_disk_writes_without_corrupting_reads() {
+    const MAX_LOG_BYTES: u64 = 1024;
+    let kept_data = file_bytes(MIB, 0x51);
+    let churn_data = file_bytes(MIB, 0x52);
+    let after_data = file_bytes(MIB, 0x53);
+
+    crate::io::test_schedule::TestSchedule::check(move || {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let kept_path = Path::from("kept-before-failure");
+        put(inner.as_ref(), &kept_path, &kept_data);
+        let kept_meta = block_on(inner.head(&kept_path)).unwrap();
+
+        let after_path = Path::from("read-after-failure");
+        put(inner.as_ref(), &after_path, &after_data);
+        let after_meta = block_on(inner.head(&after_path)).unwrap();
+
+        let open = || {
+            dir.holding(T4Caching::builder(
+                Arc::clone(&inner) as Arc<dyn ObjectStore>
+            ))
+            .with_memory_capacity(2 * MIB)
+            .with_disk_file(dir.path().join("cache"), 4 * MIB)
+            .with_log_file(dir.log())
+            .with_max_log_bytes(MAX_LOG_BYTES)
+            .with_direct_io(false)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap()
+        };
+
+        let cache = open();
+        assert_eq!(
+            block_on(cache.open_listed(kept_meta.clone()).read(0..MIB, None)).unwrap(),
+            kept_data
+        );
+        cache.cache_store().owned().unwrap().wait_for_disk_writes();
+
+        // Block writes to `<log>.tmp` so the next online compaction fails gracefully.
+        let mut tmp = dir.log().into_os_string();
+        tmp.push(".tmp");
+        let tmp_path = std::path::PathBuf::from(tmp);
+        dir.fail_writes_to(&tmp_path);
+
+        // Churn enough objects to cross MAX_LOG_BYTES and trigger the failing compaction.
+        for step in 0..24usize {
+            let p = Path::from(format!(
+                "fail-compact/object-{step:04}-padding-to-cross-max-log-bytes.parquet"
+            ));
+            put(inner.as_ref(), &p, &churn_data);
+            let meta = block_on(inner.head(&p)).unwrap();
+            let out = block_on(cache.open_listed(meta).read(0..MIB, None)).unwrap();
+            cache.cache_store().owned().unwrap().wait_for_disk_writes();
+            assert_eq!(out, churn_data);
+        }
+
+        // Reads continue working cleanly after disk writes close (Decision 12).
+        let out = block_on(cache.open_listed(after_meta).read(0..MIB, None)).unwrap();
+        cache.cache_store().owned().unwrap().wait_for_disk_writes();
+        assert_eq!(out, after_data);
+        drop(cache);
+
+        // Once `<log>.tmp` is writable again, the untouched log replays cleanly on restart.
+        dir.allow_writes_to(&tmp_path);
+        let restarted = open();
+        let out = block_on(restarted.open_listed(kept_meta).read(0..MIB, None)).unwrap();
+        assert_eq!(out, kept_data);
+    });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePerms<'a>(&'a std::path::Path);
+    impl Drop for RestorePerms<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("cache");
+    let log_dir = dir.path().join("logs");
+    std::fs::create_dir(&log_dir).unwrap();
+    let log_path = log_dir.join("cache.log");
+    let inner = Arc::new(CountingStore::default());
+
+    let path_a = Path::from("reuse-a");
+    let path_c = Path::from("reuse-c");
+    let data_a = Bytes::from(vec![0x61u8; MIB as usize]);
+    let data_c = Bytes::from(vec![0x63u8; MIB as usize]);
+    put(inner.as_ref(), &path_a, &data_a);
+    put(inner.as_ref(), &path_c, &data_c);
+
+    let open = || {
+        T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(MIB)
+            .with_disk_file(&cache_path, MIB)
+            .with_log_file(&log_path)
+            .with_max_log_bytes(256)
+            .with_placement_policy(|sizes| {
+                crate::policy::FixedPlacementPolicy::new(sizes, Admit::Disk)
+            })
+            .build()
+            .unwrap()
+    };
+
+    let store = open();
+    assert_eq!(get_range(&store, &path_a, 0..MIB), data_a);
+    store.cache_store().owned().unwrap().wait_for_disk_writes();
+    // Flush A's `Add` into a committed record on disk before reusing chunk 0 for C.
+    store.cache_store().owned().unwrap().flush_persistence_log();
+    let len_after_a = std::fs::metadata(&log_path).unwrap().len();
+    let base_after_a =
+        crate::cache::storage::ObjectCache::replay_log(&log_path, &cache_path, 1).unwrap();
+    assert_eq!(base_after_a.versions().len(), 1);
+    assert_eq!(base_after_a.versions()[0].path(), b"reuse-a");
+
+    // Reuse the sole disk chunk for C (flushing `[Path(C), Free(0)]` as the next record), then
+    // cut that record to a 4-byte torn tail so startup replay would still accept A at chunk 0!
+    assert_eq!(get_range(&store, &path_c, 0..MIB), data_c);
+    store.cache_store().owned().unwrap().wait_for_disk_writes();
+
+    let shortened = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&log_path)
+        .unwrap();
+    shortened.set_len(len_after_a + 4).unwrap();
+    drop(shortened);
+
+    // Precondition: before compaction cleanup, startup replay still accepts the torn-tail prefix
+    // naming `reuse-a` at chunk 0 (which physically holds `data_c`).
+    let damaged_base =
+        crate::cache::storage::ObjectCache::replay_log(&log_path, &cache_path, 1).unwrap();
+    assert_eq!(damaged_base.versions().len(), 1);
+    assert_eq!(damaged_base.versions()[0].path(), b"reuse-a");
+
+    let _guard = RestorePerms(&log_dir);
+    std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    for step in 0..8usize {
+        let p = Path::from(format!("trigger-compact-{step:02}-padding-path"));
+        put(inner.as_ref(), &p, &data_c);
+        assert_eq!(get_range(&store, &p, 0..MIB), data_c);
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+    }
+    assert!(
+        log_path.exists(),
+        "0555 directory prevented unlink during compaction"
+    );
+    drop(store);
+    std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        crate::cache::storage::ObjectCache::replay_log(&log_path, &cache_path, 1).is_none(),
+        "compaction cleanup must invalidate the damaged log even when unlink fails"
+    );
+
+    inner.take_asked();
+    let reopened = open();
+    assert_eq!(get_range(&reopened, &path_a, 0..MIB), data_a);
+    assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..MIB)]);
+}
+
+mod bounded_paths;
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn replaced_log_snapshot_detected_during_compaction_forces_cold_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("cache");
+    let log_dir = dir.path().join("logs");
+    std::fs::create_dir(&log_dir).unwrap();
+    let log_path = log_dir.join("cache.log");
+    let inner = Arc::new(CountingStore::default());
+
+    let path_a = Path::from("reuse-a");
+    let path_c = Path::from("reuse-c");
+    let data_a = Bytes::from(vec![0x61u8; MIB as usize]);
+    let data_c = Bytes::from(vec![0x63u8; MIB as usize]);
+    put(inner.as_ref(), &path_a, &data_a);
+    put(inner.as_ref(), &path_c, &data_c);
+
+    let open = || {
+        T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(MIB)
+            .with_disk_file(&cache_path, MIB)
+            .with_log_file(&log_path)
+            .with_max_log_bytes(256)
+            .with_placement_policy(|sizes| {
+                crate::policy::FixedPlacementPolicy::new(sizes, Admit::Disk)
+            })
+            .build()
+            .unwrap()
+    };
+
+    let store = open();
+    assert_eq!(get_range(&store, &path_a, 0..MIB), data_a);
+    store.cache_store().owned().unwrap().wait_for_disk_writes();
+    store.cache_store().owned().unwrap().flush_persistence_log();
+
+    let snapshot = dir.path().join("saved.log");
+    std::fs::copy(&log_path, &snapshot).unwrap();
+
+    // Overwrite chunk 0 with C, then replace the log pathname with the pre-reuse snapshot.
+    assert_eq!(get_range(&store, &path_c, 0..MIB), data_c);
+    store.cache_store().owned().unwrap().wait_for_disk_writes();
+    std::fs::rename(&snapshot, &log_path).unwrap();
+
+    for step in 0..8usize {
+        let p = Path::from(format!("trigger-compact-{step:02}-padding-path"));
+        put(inner.as_ref(), &p, &data_c);
+        assert_eq!(get_range(&store, &p, 0..MIB), data_c);
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+    }
+    drop(store);
+
+    inner.take_asked();
+    let reopened = open();
+    assert_eq!(get_range(&reopened, &path_a, 0..MIB), data_a);
+    assert_eq!(
+        inner.take_asked(),
+        [Asked::Head, bounded(0..MIB)],
+        "detected log replacement must clear owner stamps so restart fetches A cold"
+    );
 }
 
 #[cfg(not(feature = "shuttle"))]

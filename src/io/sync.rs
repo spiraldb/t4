@@ -44,3 +44,15 @@ cfg_if::cfg_if! {
         }
     }
 }
+
+/// Runs a foreign callback (`Waker::wake`, `PlacementPolicy::on_admit`), isolating both a panic in
+/// `f` and a second panic when dropping `f`'s panic payload; leaks any second payload so a broken
+/// `Drop` cannot trigger a third unwind.
+pub(crate) fn catch_foreign_unwind<R>(f: impl FnOnce() -> R) -> Option<R> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+    }))
+    .map_err(std::mem::forget)
+    .ok()
+    .flatten()
+}

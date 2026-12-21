@@ -277,6 +277,10 @@ impl CacheStore for SuspendingAdmitStore {
         self.inner.known_size(path)
     }
 
+    fn shutdown(&self) -> BoxFuture<'_, crate::Result<()>> {
+        self.inner.shutdown()
+    }
+
     fn owned(&self) -> Option<&crate::cache::storage::ObjectCache> {
         self.inner.owned()
     }

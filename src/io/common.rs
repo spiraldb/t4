@@ -4,7 +4,9 @@ use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::io::sync::mpsc;
 
-use super::io_task::{FilePosition, PageWrite, ReadCompletion, WorkerRequest, WriteCompletion};
+use super::io_task::{
+    FilePosition, PageWrite, PendingReadCompletion, PendingWriteCompletion, WorkerRequest,
+};
 
 fn worker_failed_error(message: impl Into<String>) -> Error {
     Error::Io(std::io::Error::other(message.into()))
@@ -51,12 +53,12 @@ struct InflightRequest {
 enum InflightRequestKind {
     Read {
         buf: Option<AlignedBuf>,
-        completion: ReadCompletion,
+        completion: PendingReadCompletion,
         result: Option<usize>,
     },
     Write {
         pages: Vec<PageWrite>,
-        completion: WriteCompletion,
+        completion: PendingWriteCompletion,
     },
 }
 
@@ -152,6 +154,7 @@ pub(crate) struct BackendLoop<D: IoDriver> {
     receiver: mpsc::Receiver<WorkerRequest>,
     driver: D,
     queue_depth: usize,
+    pending_request: Option<WorkerRequest>,
     inflight_requests: HashMap<RequestId, InflightRequest>,
     next_request_id: RequestId,
 }
@@ -162,20 +165,20 @@ impl<D: IoDriver> BackendLoop<D> {
             receiver: rx,
             driver,
             queue_depth,
+            pending_request: None,
             inflight_requests: HashMap::new(),
             next_request_id: 0,
         }
     }
 
     pub(crate) fn run(mut self) {
-        let mut pending_request = None;
         loop {
             self.poll_completions();
 
-            let disconnected = match self.submit_requests(&mut pending_request) {
+            let disconnected = match self.submit_requests() {
                 Ok(disconnected) => disconnected,
                 Err(err) => {
-                    self.fail_all(err, pending_request.take());
+                    self.fail_all(err);
                     return;
                 }
             };
@@ -184,9 +187,9 @@ impl<D: IoDriver> BackendLoop<D> {
                 return;
             }
 
-            if self.inflight_requests.is_empty() && pending_request.is_none() {
+            if self.inflight_requests.is_empty() && self.pending_request.is_none() {
                 match self.receiver.recv() {
-                    Ok(request) => pending_request = Some(request),
+                    Ok(request) => self.pending_request = Some(request),
                     Err(_) => return,
                 }
             } else {
@@ -204,12 +207,12 @@ impl<D: IoDriver> BackendLoop<D> {
         }
     }
 
-    fn submit_requests(&mut self, pending_request: &mut Option<WorkerRequest>) -> Result<bool> {
+    fn submit_requests(&mut self) -> Result<bool> {
         let mut disconnected = false;
         let mut submitted_any = false;
 
         loop {
-            let request = match pending_request.take() {
+            let request = match self.pending_request.take() {
                 Some(request) => request,
                 None => match self.receiver.try_recv() {
                     Ok(request) => request,
@@ -236,7 +239,7 @@ impl<D: IoDriver> BackendLoop<D> {
                 continue;
             }
             if self.driver.available_submission_slots() < op_count {
-                *pending_request = Some(request);
+                self.pending_request = Some(request);
                 break;
             }
             if self.submit_request(request)? {
@@ -396,24 +399,44 @@ impl<D: IoDriver> BackendLoop<D> {
 
     /// Waits for the operations the kernel took first: they still use their buffers. Only the
     /// untaken ones, which nothing will fill, fail at once.
-    fn fail_all(&mut self, err: Error, pending_request: Option<WorkerRequest>) {
+    fn fail_all(&mut self, err: Error) {
         let msg = format!("io worker failed: {err}");
+        self.drain_submitted();
+        self.fail_remaining_with(&msg);
+    }
 
-        if let Some(request) = pending_request {
-            complete_request_with_error(request, worker_failed_error(msg.clone()));
+    fn fail_remaining_with(&mut self, msg: &str) {
+        let inflight: Vec<_> = self
+            .inflight_requests
+            .drain()
+            .map(|(_, request)| request)
+            .collect();
+        let pending = self.pending_request.take();
+        let mut queued = Vec::new();
+        while let Ok(request) = self.receiver.try_recv() {
+            queued.push(request);
         }
+        for request in inflight {
+            request.complete_with_error(worker_failed_error(msg));
+        }
+        if let Some(request) = pending {
+            complete_request_with_error(request, worker_failed_error(msg));
+        }
+        for request in queued {
+            complete_request_with_error(request, worker_failed_error(msg));
+        }
+    }
 
+    /// Waits for every kernel-taken operation so `inflight_requests` never drops `AlignedBuf` /
+    /// `OutputMemory` pages while kernel DMA still accesses them.
+    fn drain_submitted(&mut self) {
+        if self.inflight_requests.is_empty() {
+            return;
+        }
         let untaken = self.driver.unsubmitted();
         while self.operations_in_flight() > untaken {
             self.driver.wait_for_progress(&self.receiver);
             self.poll_completions();
-        }
-        for (_, request) in self.inflight_requests.drain() {
-            request.complete_with_error(worker_failed_error(msg.clone()));
-        }
-
-        while let Ok(request) = self.receiver.try_recv() {
-            complete_request_with_error(request, worker_failed_error(msg.clone()));
         }
     }
 
@@ -475,6 +498,186 @@ impl<D: IoDriver> BackendLoop<D> {
                 return self.next_request_id;
             }
         }
+    }
+}
+
+impl<D: IoDriver> Drop for BackendLoop<D> {
+    fn drop(&mut self) {
+        // Drain kernel-taken DMA operations first; remaining `pending_request`, unsubmitted
+        // `inflight_requests`, and any queued `receiver` items then drop their `PendingCompletion`
+        // guards and report disconnection automatically.
+        self.drain_submitted();
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        {
+            let queued: Vec<_> = std::iter::from_fn(|| self.receiver.try_recv().ok()).collect();
+            drop(queued);
+        }
+    }
+}
+
+#[cfg(test)]
+mod drop_and_waker_tests {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use super::*;
+    use crate::PAGE_SIZE_NZ_U32;
+    use crate::io::io_task::FileReadTask;
+
+    struct TestWaker {
+        woke: AtomicBool,
+        should_panic: bool,
+    }
+
+    impl TestWaker {
+        fn arm(task: &mut FileReadTask, should_panic: bool) -> StdArc<Self> {
+            let state = StdArc::new(Self {
+                woke: AtomicBool::new(false),
+                should_panic,
+            });
+            let waker = Waker::from(StdArc::clone(&state));
+            assert!(
+                Pin::new(task)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            state
+        }
+    }
+
+    impl Wake for TestWaker {
+        fn wake(self: StdArc<Self>) {
+            self.woke.store(true, Ordering::Release);
+            if self.should_panic {
+                panic!("foreign waker panicked");
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct StubIoDriver {
+        batch_limit: usize,
+        panic_on_submit: Option<usize>,
+        submits: usize,
+        queued: Vec<(u64, u32)>,
+        taken: VecDeque<(u64, u32)>,
+        completed: VecDeque<CompletionEvent>,
+    }
+
+    impl IoDriver for StubIoDriver {
+        fn available_submission_slots(&mut self) -> usize {
+            self.batch_limit.saturating_sub(self.queued.len())
+        }
+
+        fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
+            let SubmissionEntry::Read {
+                buf_len, user_data, ..
+            } = entry
+            else {
+                unreachable!("stub driver only accepts reads");
+            };
+            self.queued.push((user_data, buf_len));
+            Ok(())
+        }
+
+        fn submit(&mut self) -> Result<()> {
+            self.submits += 1;
+            if self.panic_on_submit == Some(self.submits) {
+                panic!("unexpected driver panic during submit");
+            }
+            self.taken.extend(self.queued.drain(..));
+            Ok(())
+        }
+
+        fn unsubmitted(&mut self) -> usize {
+            self.queued.len()
+        }
+
+        fn pop_completion(&mut self) -> Option<CompletionEvent> {
+            self.completed.pop_front()
+        }
+
+        fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {
+            if self.panic_on_submit.is_some_and(|n| self.submits < n) {
+                return;
+            }
+            if let Some((user_data, buf_len)) = self.taken.pop_front() {
+                self.completed.push_back(CompletionEvent {
+                    user_data,
+                    result: i32::try_from(buf_len).unwrap(),
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn panicking_waker_does_not_kill_worker_or_drop_other_inflight_requests() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let (tx, rx) = mpsc::channel();
+            let page = || AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+            let mut first = FileReadTask::new(tx.clone(), page(), FilePosition::new(0, 0)).unwrap();
+            let mut second = FileReadTask::new(tx, page(), FilePosition::new(0, 4096)).unwrap();
+            let panic_waker = TestWaker::arm(&mut first, true);
+            let ok_waker = TestWaker::arm(&mut second, false);
+
+            let driver = StubIoDriver {
+                batch_limit: 8,
+                ..Default::default()
+            };
+            BackendLoop::new(8, rx, driver).run();
+
+            assert!(panic_waker.woke.load(Ordering::Acquire));
+            assert!(ok_waker.woke.load(Ordering::Acquire));
+            for task in [&mut first, &mut second] {
+                let Poll::Ready(Ok((buf, n))) =
+                    Pin::new(task).poll(&mut Context::from_waker(Waker::noop()))
+                else {
+                    panic!("read should complete cleanly");
+                };
+                assert_eq!(n, buf.len());
+            }
+        });
+    }
+
+    #[test]
+    fn drop_drains_kernel_taken_operations_before_failing_unsubmitted_work() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let (tx, rx) = mpsc::channel();
+            let page = || AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+            let mut taken = FileReadTask::new(tx.clone(), page(), FilePosition::new(0, 0)).unwrap();
+            let mut rest = [
+                FileReadTask::new(tx.clone(), page(), FilePosition::new(0, 4096)).unwrap(),
+                FileReadTask::new(tx.clone(), page(), FilePosition::new(0, 8192)).unwrap(),
+                FileReadTask::new(tx, page(), FilePosition::new(0, 12288)).unwrap(),
+            ];
+
+            let driver = StubIoDriver {
+                batch_limit: 1,
+                panic_on_submit: Some(2),
+                ..Default::default()
+            };
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                BackendLoop::new(8, rx, driver).run();
+            }));
+            assert!(unwind.is_err(), "submit panic should propagate after drain");
+
+            let Poll::Ready(Ok((buf, n))) =
+                Pin::new(&mut taken).poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("kernel-taken read should complete during BackendLoop::drop");
+            };
+            assert_eq!(n, buf.len());
+            for task in &mut rest {
+                assert!(matches!(
+                    Pin::new(task).poll(&mut Context::from_waker(Waker::noop())),
+                    Poll::Ready(Err(_))
+                ));
+            }
+        });
     }
 }
 

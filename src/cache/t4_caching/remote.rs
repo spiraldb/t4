@@ -73,6 +73,14 @@ impl RemoteCache {
         }
     }
 
+    /// Drains pending disk writes, closes disk allocation, and flushes the persistence log.
+    ///
+    /// In multiprocess shared mode, only the owner can shut down the disk tier.
+    /// Clients return [`crate::Error::InvalidArgument`].
+    pub async fn shutdown(&self) -> crate::Result<()> {
+        self.inner.shutdown().await
+    }
+
     /// Best-effort write-through admission for an object whose bytes have already been
     /// committed to remote storage under `version` (or `None` for an immutable path).
     ///
@@ -732,6 +740,55 @@ mod tests {
             data.slice(0..10)
         );
         assert_eq!(source.gets.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn bounded_remote_cache_validates_zero_and_caps_tracked_paths() {
+        let data = Bytes::from_static(b"0123456789abcdef");
+        let source = Arc::new(PatternSource {
+            data: data.clone(),
+            gets: AtomicUsize::new(0),
+        });
+
+        let zero_builder = RemoteCache::builder(source.clone())
+            .with_memory_capacity(4 << 20)
+            .with_max_tracked_paths(0);
+        assert!(format!("{zero_builder:?}").contains("max_tracked_paths: Some(0)"));
+        assert!(matches!(
+            zero_builder.build(),
+            Err(crate::Error::InvalidArgument(
+                "max tracked paths must be > 0"
+            ))
+        ));
+
+        let default_cache = RemoteCache::builder(source.clone())
+            .with_memory_capacity(4 << 20)
+            .build()
+            .unwrap();
+        assert_eq!(
+            default_cache
+                .inner
+                .cache_store()
+                .owned()
+                .unwrap()
+                .tracked_paths_capacity(),
+            CacheBuilder::<RemoteCache>::DEFAULT_MIN_TRACKED_PATHS
+        );
+
+        let cache = RemoteCache::builder(source.clone())
+            .with_memory_capacity(4 << 20)
+            .with_max_tracked_paths(3)
+            .build()
+            .unwrap();
+        let store = cache.inner.cache_store();
+        let owned = store.owned().unwrap();
+        assert_eq!(owned.tracked_paths_capacity(), 3);
+
+        for i in 0..20 {
+            let file = cache.open(format!("obj-{i}"), Some("v1".into()), data.len() as u64);
+            assert_eq!(block_on(file.read(0..16, None)).unwrap(), data);
+            assert!(owned.tracked_paths_len() <= 3);
+        }
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -2212,6 +2269,230 @@ mod tests {
         drop(reader_a);
         drop(reader_b);
         cache.assert_idle();
+    }
+
+    #[cfg(unix)]
+    struct UniformSource(Bytes);
+
+    #[cfg(unix)]
+    #[async_trait]
+    impl RemoteStorage for UniformSource {
+        async fn get(
+            &self,
+            _path: &str,
+            _version: Option<&str>,
+            range: Range<u64>,
+        ) -> RemoteResult<RemoteByteStream> {
+            let slice = self.0.slice(range.start as usize..range.end as usize);
+            Ok(Box::pin(stream::iter([Ok(slice)])))
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_client_shutdown_returns_invalid_argument_while_owner_flushes_log() {
+        let mib = crate::cache::BLOCK_SIZE_U64;
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("shared.cache");
+        let log_path = dir.path().join("shared.log");
+        let data = Bytes::from(vec![0x7Cu8; mib as usize]);
+        let source = Arc::new(UniformSource(data.clone()));
+
+        let build = || {
+            RemoteCache::builder(source.clone())
+                .with_memory_capacity(mib)
+                .with_disk_file(&cache_path, 4 * mib)
+                .with_log_file(&log_path)
+                .with_direct_io(false)
+                .with_multiprocess_sharing()
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .build()
+                .unwrap()
+        };
+
+        let owner = build();
+        let client = build();
+
+        let cf = client.open("shared-obj", Some("v1".into()), mib);
+        assert_eq!(
+            block_on(cf.read(0..4096, None)).unwrap(),
+            data.slice(0..4096)
+        );
+
+        let client_res = block_on(client.shutdown());
+        assert!(
+            matches!(client_res, Err(crate::Error::InvalidArgument(_))),
+            "shared client shutdown must return InvalidArgument, got {client_res:?}"
+        );
+
+        let len_before = std::fs::metadata(&log_path).unwrap().len();
+        block_on(owner.shutdown()).unwrap();
+        let len_after = std::fs::metadata(&log_path).unwrap().len();
+        assert!(
+            len_after > len_before,
+            "owner shutdown must flush pending persistence log entries ({len_before} -> {len_after})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_landing_waker_does_not_stall_independent_shutdown() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::task::{Context, Poll, Wake, Waker};
+        use std::time::Duration;
+
+        struct ParkOnEvict {
+            inner: FixedPlacementPolicy,
+            gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        }
+
+        impl PlacementPolicy for ParkOnEvict {
+            fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+                self.inner.on_memory_hit(chunk, read);
+            }
+            fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+                self.inner.on_disk_hit(chunk, read)
+            }
+            fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+                self.inner.on_remote_read(read)
+            }
+            fn on_admit(&self, tier: Tier, chunk: ChunkId, block: crate::cache::BlockKey) {
+                self.inner.on_admit(tier, chunk, block);
+            }
+            fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+                self.inner.pick_memory_victims(count)
+            }
+            fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+                if let Some((entered_tx, release_rx)) = self.gate.lock().unwrap().take() {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                self.inner.pick_disk_victims(count)
+            }
+        }
+
+        struct BlockingLandingWaker {
+            hold_mutex: Arc<Mutex<()>>,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        }
+
+        impl Wake for BlockingLandingWaker {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                if std::thread::current().name() != Some("t4-disk-waker") {
+                    return;
+                }
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _guard = self.hold_mutex.lock().unwrap();
+            }
+        }
+
+        struct FlagWaker {
+            woke: AtomicBool,
+            woke_tx: Mutex<Option<mpsc::Sender<()>>>,
+        }
+
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.woke.store(true, Ordering::Release);
+                if let Some(tx) = self.woke_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let mib = crate::cache::BLOCK_SIZE_U64;
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(UniformSource(Bytes::from(vec![0x42u8; mib as usize])));
+        let (evict_entered_tx, evict_entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Mutex::new(Some((evict_entered_tx, release_rx)));
+        let cache = RemoteCache::builder(source)
+            .with_memory_capacity(4 * mib)
+            .with_disk_file(dir.path().join("blocked-landing.cache"), mib)
+            .with_log_file(dir.path().join("blocked-landing.log"))
+            .with_queue_depth(1)
+            .with_direct_io(false)
+            .with_placement_policy(move |sizes| ParkOnEvict {
+                inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
+                gate,
+            })
+            .build()
+            .unwrap();
+
+        let warm = cache.open("warm", Some("v1".into()), mib);
+        assert_eq!(block_on(warm.read(0..4096, None)).unwrap().len(), 4096);
+        drop(warm);
+        cache
+            .inner
+            .cache_store()
+            .owned()
+            .unwrap()
+            .wait_for_disk_writes();
+
+        let poll_ready = |key: &str| {
+            let file = cache.open(key, Some("v1".into()), mib);
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut fut = std::pin::pin!(file.read(0..4096, None));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+        };
+        poll_ready("q-0");
+        evict_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t4-disk-writer enters pick_disk_victims for q-0");
+        poll_ready("q-1");
+
+        let hold_mutex = Arc::new(Mutex::new(()));
+        let hold_guard = hold_mutex.lock().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let landing_waker = Waker::from(Arc::new(BlockingLandingWaker {
+            hold_mutex: Arc::clone(&hold_mutex),
+            entered_tx: Mutex::new(Some(entered_tx)),
+        }));
+        let mut landing_cx = Context::from_waker(&landing_waker);
+
+        let f2 = cache.open("q-2", Some("v1".into()), mib);
+        let mut fut2 = Box::pin(f2.read(0..4096, None));
+        assert!(fut2.as_mut().poll(&mut landing_cx).is_pending());
+
+        // Register an independent `shutdown()` waiter BEFORE releasing the writer.
+        let (shutdown_woke_tx, shutdown_woke_rx) = mpsc::channel();
+        let shutdown_state = Arc::new(FlagWaker {
+            woke: AtomicBool::new(false),
+            woke_tx: Mutex::new(Some(shutdown_woke_tx)),
+        });
+        let shutdown_waker = Waker::from(Arc::clone(&shutdown_state));
+        let mut shutdown_cx = Context::from_waker(&shutdown_waker);
+        let mut shutdown_fut = std::pin::pin!(cache.shutdown());
+        assert!(shutdown_fut.as_mut().poll(&mut shutdown_cx).is_pending());
+
+        // Release `t4-disk-writer`: `t4-disk-waker` blocks on `hold_mutex`, while `shutdown()`
+        // must still receive its wake and complete BEFORE `hold_guard` is released!
+        release_tx.send(()).unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("landing waker blocks on t4-disk-waker");
+        shutdown_woke_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shutdown waiter wakes independently while landing waker is blocked");
+        assert!(shutdown_state.woke.load(Ordering::Acquire));
+        assert!(matches!(
+            shutdown_fut.as_mut().poll(&mut shutdown_cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        drop(fut2);
+        drop(hold_guard);
     }
 }
 
