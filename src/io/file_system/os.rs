@@ -46,7 +46,6 @@ impl FileSystem {
         Ok(OpenFile(file))
     }
 
-    #[cfg(unix)]
     pub(crate) fn open_existing(&self, path: &Path, writable: bool) -> io::Result<OpenFile> {
         let file = File::options().read(true).write(writable).open(path)?;
         Ok(OpenFile(file))

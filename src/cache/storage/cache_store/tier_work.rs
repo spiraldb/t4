@@ -21,7 +21,7 @@ use super::eviction::Promotion;
 use super::locate::{HeldBlock, Located};
 use super::located_run::LocatedRun;
 use super::partial_read::{BlockFate, FetchBlockPlan, PartialRead, PlannedFetch};
-use super::{BlocksToFetch, CacheableFile, ObjectCache};
+use super::{BlocksToFetch, CacheableFile, ObjectCache, Tiers};
 
 impl ObjectCache {
     /// Submitted now, so reads started together run at once.
@@ -292,7 +292,8 @@ impl<'c> TierWork<'c> {
         wait_timer: Option<WaitTimer<'_>>,
     ) -> Result<BlocksToFetch> {
         let waits = std::mem::take(&mut self.waits);
-        let page_reads = Self::page_reads_done(std::mem::take(&mut self.page_reads));
+        let page_reads =
+            Self::page_reads_done(&self.cache.tiers, std::mem::take(&mut self.page_reads));
         let (pages_read, waited) = match self.cache.in_flight_wait_timeout.zip(wait_timer) {
             None => {
                 let ends = join_all(waits.into_iter().map(|(block, fetch)| async move {
@@ -333,7 +334,7 @@ impl<'c> TierWork<'c> {
                 HeldBlock::Remote => retry.push(block),
             }
         }
-        Self::page_reads_done(std::mem::take(&mut self.page_reads)).await?;
+        Self::page_reads_done(&self.cache.tiers, std::mem::take(&mut self.page_reads)).await?;
         let promotions = std::mem::take(&mut self.promotions);
         let (cache, reads) = (self.cache, self.reads);
         let promoted = join_all(promotions.into_iter().map(|(on_disk, block)| async move {
@@ -348,7 +349,8 @@ impl<'c> TierWork<'c> {
                 Promotion::NoRoom(on_disk) => {
                     let report = self.report_disk_read(&on_disk, &block);
                     let pages = cache.read_pages(read, &on_disk, &block)?;
-                    report.awaiting(pages).await?;
+                    Self::finish_page_read(&self.cache.tiers, on_disk, report.awaiting(pages))
+                        .await?;
                 }
             }
         }
@@ -356,16 +358,33 @@ impl<'c> TierWork<'c> {
     }
 
     /// Awaited together, so each reports its end as its bytes land, not after those before it.
+    /// Evicts any disk chunk whose read fails so later reads refetch fresh bytes from remote.
     async fn page_reads_done(
+        tiers: &Tiers,
         page_reads: Vec<(DiskChunkReader<'c>, BoxFuture<'c, Result<()>>)>,
     ) -> Result<()> {
-        join_all(page_reads.into_iter().map(|(held, pages)| async move {
-            let _held = held;
-            pages.await
-        }))
+        join_all(
+            page_reads
+                .into_iter()
+                .map(|(held, pages)| Self::finish_page_read(tiers, held, pages)),
+        )
         .await
         .into_iter()
         .collect()
+    }
+
+    async fn finish_page_read(
+        tiers: &Tiers,
+        held: DiskChunkReader<'c>,
+        pages: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        match pages.await {
+            Ok(()) => tiers.ensure_disk_reader_intact(&held),
+            Err(err) => {
+                tiers.quarantine_disk_read_error(held, &err);
+                Err(err)
+            }
+        }
     }
 }
 

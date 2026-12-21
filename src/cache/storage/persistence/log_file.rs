@@ -113,6 +113,17 @@ impl PersistenceLog {
         }
     }
 
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::cache) fn fail_appends_with_read_only_fd(&self) {
+        let read_only = self
+            .file_system
+            .open_existing(&self.path, false)
+            .expect("the persistence log file exists");
+        if let Some(append) = self.append.lock().unwrap().as_mut() {
+            append.file = read_only;
+        }
+    }
+
     #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(super) fn seed(&self, base: &LogBase) -> io::Result<()> {
         self.replace_base(base)
