@@ -12,8 +12,8 @@ use futures_util::stream::{self, BoxStream, StreamExt};
 use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, Extensions, GetOptions, GetRange, GetResult, GetResultPayload,
-    ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions,
-    PutOptions, PutPayload, PutResult, RenameOptions, UploadPart,
+    ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions,
+    PutPayload, PutResult, RenameOptions, UploadPart,
 };
 
 use super::write_staging::{MultipartStaging, WriteStagingBudget};
@@ -118,14 +118,17 @@ impl T4Caching {
 
     /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
     pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
-        let meta = self.meta_of(location).await?;
-        Ok(FileHandle::new(self.clone(), meta, false))
+        let known = self.known_file(location).await?;
+        Ok(FileHandle::new(self.clone(), known.meta, false))
     }
 
     /// Opens the file `listed` names with no `HEAD`; a path with store-verified metadata cached
     /// keeps that cached metadata, and otherwise the handle uses `listed` (whereas `open`, `head`,
     /// and unconditional `get` consult the store whenever store-verified metadata is absent).
     /// Without an `e_tag`, reads bypass the cache because the object can change.
+    ///
+    /// Until a `GET` or `HEAD` of the object, its [`Attributes`] are unknown, and a `get_opts` with
+    /// `If-Match` that the cache serves reports none rather than ask the store for them.
     pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
         let (meta, bypass_cache) = self.inner.backend.known.remember_listed(Arc::new(listed));
         FileHandle::new(self.clone(), meta, bypass_cache)
@@ -267,13 +270,55 @@ impl T4Caching {
             })
     }
 
-    async fn meta_of(&self, location: &Path) -> object_store::Result<Arc<ObjectMeta>> {
-        if let Some(meta) = self.inner.backend.known.get(location) {
-            return Ok(meta);
+    async fn known_file(&self, location: &Path) -> object_store::Result<KnownFile> {
+        if let Some(known) = self.inner.backend.known.get(location) {
+            return Ok(known);
         }
         let since = self.inner.backend.known.write_epoch();
-        let meta = Arc::new(self.inner.backend.inner.head(location).await?);
-        Ok(self.inner.backend.known.remember(location, meta, since))
+        let head = self.head_of(location).await?;
+        Ok(self.inner.backend.known.remember(location, head, since))
+    }
+
+    async fn head_of(&self, location: &Path) -> object_store::Result<KnownFile> {
+        let options = GetOptions::new().with_head(true);
+        let head = self.inner.backend.inner.get_opts(location, options).await?;
+        Ok(KnownFile::from(&head))
+    }
+
+    /// The attributes of `file`, if the store has told them, perhaps since `file` was looked up:
+    /// a read's own GETs do.
+    fn known_attributes(&self, file: &KnownFile) -> Option<Arc<Attributes>> {
+        file.attributes.clone().or_else(|| {
+            let known = self.inner.backend.known.get(&file.meta.location)?;
+            known
+                .is_version(&file.meta)
+                .then_some(known.attributes)
+                .flatten()
+        })
+    }
+
+    /// The attributes of `file`, with a HEAD if they are unknown, as they are after a listing.
+    /// `None` if the store no longer holds that version.
+    async fn attributes_of(
+        &self,
+        file: &KnownFile,
+    ) -> object_store::Result<Option<Arc<Attributes>>> {
+        if let Some(attributes) = self.known_attributes(file) {
+            return Ok(Some(attributes));
+        }
+        let known = &self.inner.backend.known;
+        let (location, e_tag) = (&file.meta.location, file.meta.e_tag.as_deref());
+        let since = known.write_epoch();
+        let head = self
+            .head_of(location)
+            .await
+            .inspect_err(|error| known.forget_on_error(location, e_tag, error))?;
+        if !head.is_version(&file.meta) {
+            known.forget_stale(location, e_tag);
+            return Ok(None);
+        }
+        known.remember(location, head.clone(), since);
+        Ok(head.attributes)
     }
 
     /// `If-Match` on a non-HEAD read is missing on purpose: `get_opts` checks it.
@@ -285,12 +330,17 @@ impl T4Caching {
             && !(options.head && (options.if_match.is_some() || options.range.is_some()))
     }
 
-    fn answer(meta: &ObjectMeta, range: Range<u64>, bytes: Bytes) -> GetResult {
+    fn answer(
+        meta: &ObjectMeta,
+        attributes: &Attributes,
+        range: Range<u64>,
+        bytes: Bytes,
+    ) -> GetResult {
         GetResult {
             payload: GetResultPayload::Stream(stream::once(ready(Ok(bytes))).boxed()),
             meta: meta.clone(),
             range,
-            attributes: Attributes::default(),
+            attributes: attributes.clone(),
             // The cache answers, not a response from the store: nothing to pass on.
             extensions: Extensions::new(),
         }
@@ -319,7 +369,7 @@ impl T4Caching {
             self.inner
                 .backend
                 .known
-                .remember(location, Arc::new(result.meta.clone()), since);
+                .remember(location, KnownFile::from(&result), since);
         }
         Ok(result)
     }
@@ -404,34 +454,48 @@ impl ObjectStore for T4Caching {
         if !options.head
             && let Some(expected) = options.if_match.clone()
         {
-            let (meta, is_listed) = match self.inner.backend.known.get_if_match(location, &expected)
-            {
-                Some(KnownEntry::Verified(meta)) => (meta, false),
-                Some(KnownEntry::Listed(meta)) if meta.size > 0 => (meta, true),
-                Some(KnownEntry::Listed(_)) | None => {
-                    return self
-                        .forward_if_match_get(location, &expected, options)
-                        .await;
-                }
-            };
+            let (known, is_listed) =
+                match self.inner.backend.known.get_if_match(location, &expected) {
+                    Some(KnownEntry::Verified(known)) => (known, false),
+                    Some(KnownEntry::Listed(meta)) if meta.size > 0 => {
+                        (KnownFile::listed(meta), true)
+                    }
+                    Some(KnownEntry::Listed(_)) | None => {
+                        return self
+                            .forward_if_match_get(location, &expected, options)
+                            .await;
+                    }
+                };
+            let meta = &known.meta;
             let range = match &options.range {
                 Some(range) => Self::bytes_of(range, meta.size)?,
                 None => 0..meta.size,
             };
             if !is_listed || !range.is_empty() {
-                let file = FileHandle::new(self.clone(), Arc::clone(&meta), false);
+                let file = FileHandle::new(self.clone(), Arc::clone(meta), false);
                 if let Some(bytes) = file.read_cached(range.clone(), &options.extensions).await? {
-                    return Ok(Self::answer(&meta, range, bytes));
+                    let attributes = if is_listed {
+                        // Its caller opened it to ask the store nothing (`open_listed`).
+                        Some(self.known_attributes(&known).unwrap_or_default())
+                    } else {
+                        self.attributes_of(&known).await?
+                    };
+                    if let Some(attributes) = attributes {
+                        return Ok(Self::answer(meta, &attributes, range, bytes));
+                    }
                 }
             }
             return self
                 .forward_if_match_get(location, &expected, options)
                 .await;
         }
-        let file = self.open(location).await?;
-        let meta = file.meta();
+        let known = self.known_file(location).await?;
+        let meta = &known.meta;
         if options.head {
-            return Ok(Self::answer(meta, 0..0, Bytes::new()));
+            return match self.attributes_of(&known).await? {
+                Some(attributes) => Ok(Self::answer(meta, &attributes, 0..0, Bytes::new())),
+                None => self.inner.backend.inner.get_opts(location, options).await,
+            };
         }
         let (Some(_), true) = (
             meta.e_tag.as_deref(),
@@ -443,11 +507,13 @@ impl ObjectStore for T4Caching {
             Some(range) => Self::bytes_of(range, meta.size)?,
             None => 0..meta.size,
         };
-        let read = file.read_cached(range.clone(), &options.extensions).await?;
-        match read {
-            Some(bytes) => Ok(Self::answer(meta, range, bytes)),
-            None => self.inner.backend.inner.get_opts(location, options).await,
+        let file = FileHandle::new(self.clone(), Arc::clone(meta), false);
+        if let Some(bytes) = file.read_cached(range.clone(), &options.extensions).await?
+            && let Some(attributes) = self.attributes_of(&known).await?
+        {
+            return Ok(Self::answer(meta, &attributes, range, bytes));
         }
+        self.inner.backend.inner.get_opts(location, options).await
     }
 
     fn delete_stream(
@@ -501,10 +567,11 @@ impl ObjectStore for T4Caching {
         let since = self.inner.backend.known.write_epoch();
         let listed = self.inner.backend.inner.list_with_delimiter(prefix).await?;
         for meta in &listed.objects {
-            self.inner
-                .backend
-                .known
-                .remember(&meta.location, Arc::new(meta.clone()), since);
+            self.inner.backend.known.remember(
+                &meta.location,
+                KnownFile::listed(Arc::new(meta.clone())),
+                since,
+            );
         }
         Ok(listed)
     }
@@ -649,10 +716,40 @@ impl MultipartUpload for ForgettingUpload {
     }
 }
 
+/// What the store told of one version of a file.
+#[derive(Clone)]
+struct KnownFile {
+    meta: Arc<ObjectMeta>,
+    /// `None` until a HEAD or a GET: a listing carries none.
+    attributes: Option<Arc<Attributes>>,
+}
+
+impl KnownFile {
+    fn listed(meta: Arc<ObjectMeta>) -> Self {
+        Self {
+            meta,
+            attributes: None,
+        }
+    }
+
+    fn is_version(&self, meta: &ObjectMeta) -> bool {
+        self.meta.e_tag == meta.e_tag && self.meta.size == meta.size
+    }
+}
+
+impl From<&GetResult> for KnownFile {
+    fn from(answer: &GetResult) -> Self {
+        Self {
+            meta: Arc::new(answer.meta.clone()),
+            attributes: Some(Arc::new(answer.attributes.clone())),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum KnownEntry {
     /// Store-verified metadata (`HEAD`, `LIST`, or `GET` response).
-    Verified(Arc<ObjectMeta>),
+    Verified(KnownFile),
     /// Caller-supplied metadata from `open_listed`: satisfies HEAD-free `If-Match` reads on
     /// unwritten paths while requiring `HEAD` for ordinary `open`, `head`, and unconditional
     /// `get_opts`.
@@ -662,7 +759,7 @@ enum KnownEntry {
 impl KnownEntry {
     fn e_tag(&self) -> Option<&str> {
         match self {
-            Self::Verified(meta) | Self::Listed(meta) => meta.e_tag.as_deref(),
+            Self::Verified(KnownFile { meta, .. }) | Self::Listed(meta) => meta.e_tag.as_deref(),
         }
     }
 }
@@ -721,10 +818,10 @@ impl KnownFiles {
         }
     }
 
-    fn get(&self, location: &Path) -> Option<Arc<ObjectMeta>> {
+    fn get(&self, location: &Path) -> Option<KnownFile> {
         self.metas
             .read(Self::key(location), |entry| match entry {
-                KnownEntry::Verified(meta) => Some(Arc::clone(meta)),
+                KnownEntry::Verified(known) => Some(known.clone()),
                 KnownEntry::Listed(_) => None,
             })
             .flatten()
@@ -737,8 +834,10 @@ impl KnownFiles {
         let entry = self.metas.read(key, Clone::clone);
         drop(writes);
         match entry {
-            Some(KnownEntry::Verified(meta)) if meta.e_tag.as_deref() == Some(expected_e_tag) => {
-                Some(KnownEntry::Verified(meta))
+            Some(KnownEntry::Verified(known))
+                if known.meta.e_tag.as_deref() == Some(expected_e_tag) =>
+            {
+                Some(KnownEntry::Verified(known))
             }
             Some(KnownEntry::Listed(meta))
                 if !written && meta.e_tag.as_deref() == Some(expected_e_tag) =>
@@ -753,27 +852,32 @@ impl KnownFiles {
         self.lock_writes().epoch
     }
 
-    fn remember(&self, location: &Path, mut meta: Arc<ObjectMeta>, since: u64) -> Arc<ObjectMeta> {
-        if meta.location != *location {
-            let mut normalized = (*meta).clone();
+    /// Keeps the first metadata the store told, and adds the attributes once it tells them.
+    fn remember(&self, location: &Path, mut file: KnownFile, since: u64) -> KnownFile {
+        if file.meta.location != *location {
+            let mut normalized = (*file.meta).clone();
             normalized.location = location.clone();
-            meta = Arc::new(normalized);
+            file.meta = Arc::new(normalized);
         }
         let writes = self.lock_writes();
         if writes.epoch != since {
-            return meta;
+            return file;
         }
         if let Some(kept) = self.get(location) {
-            drop(writes);
-            drop(meta);
-            return kept;
+            if kept.attributes.is_some()
+                || file.attributes.is_none()
+                || !file.is_version(&kept.meta)
+            {
+                return kept;
+            }
+            file.meta = kept.meta;
         }
         let previous = self
             .metas
-            .insert(Self::key(location), KnownEntry::Verified(Arc::clone(&meta)));
+            .insert(Self::key(location), KnownEntry::Verified(file.clone()));
         drop(writes);
         drop(previous);
-        meta
+        file
     }
 
     fn remember_listed(&self, meta: Arc<ObjectMeta>) -> (Arc<ObjectMeta>, bool) {
@@ -783,7 +887,7 @@ impl KnownFiles {
         if let Some(kept) = self.get(&meta.location) {
             drop(writes);
             drop(meta);
-            return (kept, false);
+            return (kept.meta, false);
         }
         let previous = self
             .metas
@@ -843,7 +947,11 @@ impl KnownFiles {
         listed
             .inspect(move |listed| {
                 if let Ok(meta) = listed {
-                    known.remember(&meta.location, Arc::new(meta.clone()), since);
+                    known.remember(
+                        &meta.location,
+                        KnownFile::listed(Arc::new(meta.clone())),
+                        since,
+                    );
                 }
             })
             .boxed()
@@ -914,7 +1022,7 @@ impl RangeReader for ObjectRead<'_> {
         {
             self.cache.inner.backend.known.remember(
                 &self.meta.location,
-                Arc::new(answer.meta.clone()),
+                KnownFile::from(&answer),
                 since,
             );
         }

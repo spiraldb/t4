@@ -199,6 +199,14 @@ chunk table the frame table.
     store, and the next read asks again. Until a remote read, a file changed
     behind the cache reads as it was: right for files that don't change in
     place, as a data lake's Parquet files don't.
+    An object's attributes (its content type and user metadata) are kept
+    beside its e_tag, in memory only, from the first HEAD or GET that tells
+    them; a listing doesn't. So a `head` of a listed file, or a `get_opts`
+    that finds its bytes cached but no attributes, as after a restart, sends
+    one HEAD rather than answer that the object has none. A file opened by
+    `open_listed` is the exception: its caller asked that the store be asked
+    nothing, so its `If-Match` reads answer with none until a GET tells them.
+    A `FileHandle`'s reads carry no attributes and never ask.
 
 ## Rejected
 
