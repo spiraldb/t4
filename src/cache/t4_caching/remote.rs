@@ -2273,7 +2273,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    struct UniformSource(Bytes);
+    pub(super) struct UniformSource(pub(super) Bytes);
 
     #[cfg(unix)]
     #[async_trait]
@@ -2496,6 +2496,10 @@ mod tests {
         drop(hold_guard);
     }
 }
+
+#[cfg(all(test, unix, not(feature = "shuttle")))]
+#[path = "shutdown_tests.rs"]
+mod shutdown_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests {
