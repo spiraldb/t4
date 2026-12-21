@@ -10,10 +10,12 @@ import argparse
 import contextlib
 import csv
 import datetime as dt
+import errno
 import functools
 import glob
 import json
 import math
+import mmap
 import os
 import platform
 import re
@@ -791,6 +793,134 @@ MIN_KEEP_TEMP_FREE_GIB = 100
 # Paired runs retain both base and head cache files (~35 GiB each, ~70 GiB with competitors)
 # on top of the per-run safety floor before enabling --keep-temp-dirs for both runs.
 MIN_PAIRED_KEEP_TEMP_FREE_GIB = 250
+# Sequential O_DIRECT random-data write budget used to exhaust fresh AWS Nitro SSD SLC
+# write-burst caches before running `base` so both `base` and `head` measure steady-state
+# NVMe write latency instead of biasing `base` ~6-12% faster on fresh instances.
+PRECONDITION_TOTAL_MIB = 64 * 1024
+PRECONDITION_CHUNK_BYTES = 16 << 20
+
+
+def precondition_nvme_dirs(
+    dirs: list[Path],
+    total_mib: int = PRECONDITION_TOTAL_MIB,
+    min_free_after_gib: int = MIN_PAIRED_KEEP_TEMP_FREE_GIB,
+) -> list[Path]:
+    """Write `total_mib` MiB of incompressible O_DIRECT data across `dirs` and keep the files.
+
+    Keeping the files allocated until post-run paired cleanup prevents ext4 from handing the
+    freshly written LBAs back to `base`, while ensuring the NVMe SLC write cache is saturated
+    before `base` starts. Skips cleanly if any filesystem lacks `min_free_after_gib` headroom.
+    """
+    if not dirs:
+        raise ValueError("precondition_nvme_dirs requires at least one directory")
+    if total_mib <= 0:
+        raise ValueError(f"total_mib must be positive, got {total_mib}")
+    if min_free_after_gib < 0:
+        raise ValueError(f"min_free_after_gib must be >= 0, got {min_free_after_gib}")
+
+    for path in dirs:
+        path.mkdir(parents=True, exist_ok=True)
+
+    per_dir_mib = math.ceil(total_mib / len(dirs))
+    per_dir_bytes = per_dir_mib << 20
+    min_free_after_bytes = min_free_after_gib << 30
+
+    needed_by_dev: dict[int, int] = {}
+    dev_by_dir: list[tuple[Path, int]] = []
+    for path in dirs:
+        try:
+            dev = os.stat(path).st_dev
+        except OSError as exc:
+            sys.stderr.write(f"warning: skipping NVMe preconditioning (stat {path}: {exc})\n")
+            return []
+        needed_by_dev[dev] = needed_by_dev.get(dev, 0) + per_dir_bytes
+        dev_by_dir.append((path, dev))
+
+    checked_devs: set[int] = set()
+    for path, dev in dev_by_dir:
+        if dev in checked_devs:
+            continue
+        checked_devs.add(dev)
+        required = needed_by_dev[dev] + min_free_after_bytes
+        try:
+            free = shutil.disk_usage(path).free
+        except OSError as exc:
+            sys.stderr.write(f"warning: skipping NVMe preconditioning (disk_usage {path}: {exc})\n")
+            return []
+        if free < required:
+            sys.stderr.write(
+                f"warning: skipping NVMe preconditioning on {path} "
+                f"(free={free / (1 << 30):.1f} GiB < required={required / (1 << 30):.1f} GiB)\n"
+            )
+            return []
+
+    chunk_bytes = min(PRECONDITION_CHUNK_BYTES, per_dir_bytes)
+    created_files: list[Path] = []
+    started = time.monotonic()
+
+    def write_file(file_path: Path, view: memoryview, flags: int) -> None:
+        fd = os.open(file_path, flags, 0o600)
+        if file_path not in created_files:
+            created_files.append(file_path)
+        try:
+            remaining = per_dir_bytes
+            while remaining > 0:
+                to_write = min(chunk_bytes, remaining)
+                written_chunk = 0
+                while written_chunk < to_write:
+                    with view[written_chunk:to_write] as part:
+                        written = os.write(fd, part)
+                    if written <= 0:
+                        raise OSError(f"short write to {file_path}")
+                    written_chunk += written
+                remaining -= to_write
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    buf = mmap.mmap(-1, chunk_bytes)
+    try:
+        buf[:] = os.urandom(chunk_bytes)
+        with memoryview(buf) as view:
+            base_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            direct_flag = getattr(os, "O_DIRECT", 0)
+            for path in dirs:
+                file_path = path / "precondition.bin"
+                try:
+                    write_file(file_path, view, base_flags | direct_flag)
+                except OSError as exc:
+                    if direct_flag and exc.errno == errno.EINVAL:
+                        write_file(file_path, view, base_flags)
+                    else:
+                        raise
+    except BaseException:
+        for file_path in created_files:
+            with contextlib.suppress(OSError):
+                file_path.unlink()
+        raise
+    finally:
+        buf.close()
+
+    elapsed = max(time.monotonic() - started, 1e-6)
+    total_written_gib = (per_dir_bytes * len(dirs)) / (1 << 30)
+    print(
+        f"Preconditioned {len(dirs)} NVMe dir(s) with {total_written_gib:.2f} GiB "
+        f"in {elapsed:.1f}s ({total_written_gib / elapsed:.2f} GiB/s)",
+        flush=True,
+    )
+    return created_files
+
+
+def cmd_precondition_nvme(args: argparse.Namespace) -> int:
+    nvme_dirs = [Path(d) for d in args.nvme_dirs.split(":") if d]
+    if not nvme_dirs:
+        raise ValueError("--nvme-dirs must list at least one directory")
+    precondition_nvme_dirs(
+        nvme_dirs,
+        total_mib=args.total_mib,
+        min_free_after_gib=args.min_free_after_gib,
+    )
+    return 0
 
 
 def has_enough_free_space(dirs: list[Path], min_free_gib: int = MIN_KEEP_TEMP_FREE_GIB) -> bool:
@@ -1477,6 +1607,25 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
     )
     pair_p.set_defaults(func=cmd_check_paired_retention)
+
+    pre_p = sub.add_parser(
+        "precondition-nvme",
+        help="write incompressible O_DIRECT data to exhaust fresh NVMe SLC burst caches before paired base",
+    )
+    pre_p.add_argument("--nvme-dirs", required=True, help="colon-separated preconditioning directories")
+    pre_p.add_argument(
+        "--total-mib",
+        type=int,
+        default=PRECONDITION_TOTAL_MIB,
+        help="total MiB to write across all directories (default: 65536 = 64 GiB)",
+    )
+    pre_p.add_argument(
+        "--min-free-after-gib",
+        type=int,
+        default=MIN_PAIRED_KEEP_TEMP_FREE_GIB,
+        help="minimum free GiB required to remain after preconditioning",
+    )
+    pre_p.set_defaults(func=cmd_precondition_nvme)
 
     cmp_p = sub.add_parser("compare", help="compare base and head results.json files")
     cmp_p.add_argument("--base", required=True)
