@@ -25,7 +25,7 @@ kismet-cache = "0.2.4"
 # The page-cache reference reads into a buffer nothing zeroes first, with
 # pread (`disk_caches::FreshRead`).
 libc = "0.2"
-sha2 = "0.10"
+sha2 = "0.11"
 http = "1"
 http-body-util = "0.1"
 httparse = "1"
