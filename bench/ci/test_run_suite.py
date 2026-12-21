@@ -463,6 +463,70 @@ class TestCmdCompare(unittest.TestCase):
         self.assertEqual(rc_zero, 1)
         self.assertEqual(summary_zero["regressions"], 2)
 
+    def test_new_striped_records_pass_against_legacy_base_and_gate_when_paired(
+        self,
+    ) -> None:
+        base_single = [
+            {
+                "id": "nvme/cold_reads/t4/throughput",
+                "suite": "nvme",
+                "name": "cold_reads::t4 (throughput)",
+                "metric": "gb_per_s",
+                "value": 18.8,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            }
+        ]
+        new_records = [
+            {
+                "id": "nvme/cold_reads/t4-striped/throughput",
+                "suite": "nvme",
+                "name": "cold_reads::t4-striped (throughput)",
+                "metric": "gb_per_s",
+                "value": 19.2,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            },
+            {
+                "id": "nvme/cold_reads/t4-striped/p99_us",
+                "suite": "nvme",
+                "name": "cold_reads::t4-striped (p99)",
+                "metric": "p99_us",
+                "value": 8900.0,
+                "unit": "us",
+                "higher_is_better": False,
+            },
+        ]
+        # Pre-PR base lacks t4-striped: head treats it cleanly as new.
+        rc_new, summary_new, md_new = self._run_compare(
+            base_single, base_single + new_records, fail_on_regression=True
+        )
+        self.assertEqual(rc_new, 0)
+        self.assertEqual(summary_new["regressions"], 0)
+        self.assertEqual(summary_new["missing"], 0)
+        self.assertEqual(summary_new["new"], 2)
+        by_id_new = {c["id"]: c for c in summary_new["comparisons"]}
+        self.assertEqual(by_id_new["nvme/cold_reads/t4-striped/throughput"]["status"], "new")
+        self.assertTrue(by_id_new["nvme/cold_reads/t4-striped/throughput"]["gated"])
+        self.assertFalse(by_id_new["nvme/cold_reads/t4-striped/p99_us"]["gated"])
+        self.assertIn("🆕", md_new)
+
+        # Once present on both base and head, throughput regressions fail the gate while p99 stays info.
+        paired_base = base_single + new_records
+        paired_head = [
+            base_single[0],
+            dict(new_records[0], value=16.5),  # -14.1% regression
+            dict(new_records[1], value=14000.0),  # +57.3% p99 -> informational
+        ]
+        rc_reg, summary_reg, _ = self._run_compare(
+            paired_base, paired_head, fail_on_regression=True
+        )
+        self.assertEqual(rc_reg, 1)
+        self.assertEqual(summary_reg["regressions"], 1)
+        by_id_reg = {c["id"]: c for c in summary_reg["comparisons"]}
+        self.assertEqual(by_id_reg["nvme/cold_reads/t4-striped/throughput"]["status"], "regression")
+        self.assertEqual(by_id_reg["nvme/cold_reads/t4-striped/p99_us"]["status"], "info")
+
     def test_missing_benchmark_is_reported_and_fails_gate(self) -> None:
         base = [
             {
@@ -833,6 +897,89 @@ out.write_text(
             # Non-smoke cold_reads uses 16384 blocks (16 GiB).
             self.assertEqual(by_id["nvme/cold_reads/t4/throughput"]["details"]["blocks"], 16384)
             self.assertEqual(by_id["nvme/cold_reads/t4-striped/throughput"]["details"]["blocks"], 16384)
+
+    def test_resolve_striped_dirs_passthrough_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            a, b = tmp_path / "a", tmp_path / "b"
+            self.assertEqual(run_suite.resolve_striped_dirs([a, b]), [a, b])
+            with self.assertRaisesRegex(ValueError, "resolve_striped_dirs"):
+                run_suite.resolve_striped_dirs([])
+            with self.assertRaisesRegex(ValueError, "resolve_striped_dirs"):
+                run_suite.resolve_striped_dirs([a], stripe_count=1)
+
+    def test_cmd_run_nvme_single_mount_runs_t4_striped_with_three_stripe_subdirs_and_cleans_up(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bin_dir = tmp_path / "bins"
+            bin_dir.mkdir()
+            recorded_path = tmp_path / "cold_dirs.json"
+            fake_cold = f"""\
+#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+out = Path(args[args.index("--out") + 1])
+label = args[args.index("--label") + 1]
+blocks = args[args.index("--blocks") + 1]
+dirs = [args[i + 1] for i, a in enumerate(args) if a == "--dir"]
+rec_file = Path({str(recorded_path)!r})
+history = json.loads(rec_file.read_text(encoding="utf-8")) if rec_file.exists() else {{}}
+history[label] = dirs
+rec_file.write_text(json.dumps(history), encoding="utf-8")
+for d in dirs:
+    assert Path(d).is_dir(), f"missing dir {{d}}"
+    (Path(d) / "t4.cache").write_bytes(b"s" * 4096)
+gb_per_s = 18.900 if len(dirs) >= 3 else 18.400
+out.write_text(
+    "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,misses,wrong,source_gets\\n"
+    f"T4,{{label}},1,{{blocks}},4,0.500,{{gb_per_s:.3f}},100.0,250.0,400.0,0,0,0\\n",
+    encoding="utf-8",
+)
+"""
+            write_executable(bin_dir / "cold_reads", fake_cold)
+            write_executable(bin_dir / "disk_restart", self.FAKE_DISK_RESTART_CHURN)
+            nvme0 = tmp_path / "ephemeral"
+            out_dir = tmp_path / "out"
+
+            args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bin_dir),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_dir),
+                    "--suite",
+                    "nvme",
+                    "--nvme-backed",
+                    "--keep-page-cache",
+                    "--commit",
+                    "cafebabe00",
+                ]
+            )
+            with mock.patch.object(
+                run_suite, "wrap_command", side_effect=lambda cmd, _cpus: list(cmd)
+            ):
+                self.assertEqual(run_suite.cmd_run(args), 0)
+
+            history = json.loads(recorded_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(history["t4"]), 1)
+            striped = [Path(p) for p in history["t4-striped"]]
+            self.assertEqual([p.name for p in striped], ["stripe-0", "stripe-1", "stripe-2"])
+            self.assertEqual({p.parent.parent for p in striped}, {nvme0})
+            # Without --keep-temp-dirs, all stripe subdirs and their parent phase dir are cleaned up.
+            self.assertEqual(list(nvme0.iterdir()), [])
+
+            payload = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+            by_id = {r["id"]: r for r in payload["results"]}
+            self.assertEqual(by_id["nvme/cold_reads/t4/throughput"]["value"], 18.4)
+            self.assertEqual(by_id["nvme/cold_reads/t4-striped/throughput"]["value"], 18.9)
+            self.assertIn("nvme/cold_reads/t4-striped/p99_us", by_id)
 
 
 class TestWrapCommand(unittest.TestCase):
@@ -1267,7 +1414,7 @@ Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8"
 
             ample = mock.Mock(total=200 << 30, used=10 << 30, free=190 << 30)
             low = mock.Mock(total=200 << 30, used=150 << 30, free=50 << 30)
-            # First two disk_usage checks (cold_reads before/after) pass; third (disk_restart) drops.
+            # First two disk_usage checks (cold_reads t4 before/after) pass; third (t4-striped) drops.
             # The run must abort rather than continue with partial retention, and clean up all dirs.
             usage_seq = [ample, ample, low]
             args = run_suite.build_parser().parse_args(

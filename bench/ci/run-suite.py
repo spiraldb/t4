@@ -46,6 +46,11 @@ TIME_UNIT_TO_NS = {
 # letting them trip the hard regression gate.
 INFORMATIONAL_METRICS = frozenset({"p99_ns", "p99_us", "drop_ms"})
 
+# On single-mount NVMe runners (e.g. RunsOn's `/mnt/ephemeral` RAID0), create 3 dedicated
+# stripe subdirectories inside the `t4-striped` phase directory so multi-file `DiskStriping`
+# / `CacheFiles` (> 1 cache file) is always benchmarked alongside single-file `t4`.
+SINGLE_MOUNT_STRIPE_COUNT = 3
+
 # Cap microbenchmark process affinity to a fixed contiguous CPU subset so divan's
 # multi-threaded benches (`t=16` in cache_paths, `t=4` in shared_reads) map onto the
 # exact same cores on every run instead of scattering across 90+ host cores.
@@ -927,6 +932,33 @@ def make_temp_dirs(nvme_dirs: list[str], prefix: str) -> list[Path]:
     return created
 
 
+def resolve_striped_dirs(
+    phase_dirs: list[Path],
+    stripe_count: int = SINGLE_MOUNT_STRIPE_COUNT,
+) -> list[Path]:
+    """Return multi-directory targets for `cold_reads --cache t4` (`t4-striped`).
+
+    Multi-mount hosts already supply one phase directory per physical NVMe mount. Single-mount
+    hosts (such as RunsOn's `/mnt/ephemeral` RAID0) get `stripe_count` dedicated subdirectories
+    (`stripe-0`..`stripe-(N-1)`) inside the phase directory so multi-file striping executes
+    and cleans up identically with its parent phase directory.
+    """
+    if len(phase_dirs) > 1:
+        return list(phase_dirs)
+    if len(phase_dirs) != 1 or stripe_count < 2:
+        raise ValueError(
+            f"resolve_striped_dirs requires >= 1 phase dir and stripe_count >= 2, "
+            f"got {len(phase_dirs)} dir(s), stripe_count={stripe_count}"
+        )
+    root = phase_dirs[0]
+    subdirs: list[Path] = []
+    for index in range(stripe_count):
+        subdir = root / f"stripe-{index}"
+        subdir.mkdir(parents=True, exist_ok=True)
+        subdirs.append(subdir)
+    return subdirs
+
+
 def can_retain_paired_runs(nvme_dirs: list[Path]) -> bool:
     """Return True when paired runs have enough NVMe headroom to retain temp dirs."""
     return has_enough_free_space(nvme_dirs, MIN_PAIRED_KEEP_TEMP_FREE_GIB)
@@ -1085,33 +1117,33 @@ def cmd_run(args: argparse.Namespace) -> int:
                     )
                     records.extend(parse_cold_reads_csv(cold_csv, cache_kind))
 
-            if len(nvme_dirs) > 1:
-                cold_csv = out_dir / "cold_reads-t4-striped.csv"
-                with phase_temp_dirs(nvme_dirs, "t4-bench-cold-t4-striped-") as striped_dirs:
-                    cmd = [str(cold_exe), "--cache", "t4"]
-                    for d in striped_dirs:
-                        cmd += ["--dir", str(d)]
-                    cmd += [
-                        "--blocks",
-                        cold_blocks,
-                        "--in-flight",
-                        cold_in_flight,
-                        "--passes",
-                        cold_passes,
-                        "--out",
-                        str(cold_csv),
-                        "--label",
-                        "t4-striped",
-                    ]
-                    if args.keep_page_cache:
-                        cmd.append("--keep-page-cache")
-                    run_cmd(
-                        cmd,
-                        bench_cpus=args.bench_cpus,
-                        timeout_s=300,
-                        log_path=out_dir / "cold_reads-t4-striped.log",
-                    )
-                    records.extend(parse_cold_reads_csv(cold_csv, "t4-striped"))
+            cold_csv = out_dir / "cold_reads-t4-striped.csv"
+            with phase_temp_dirs(nvme_dirs, "t4-bench-cold-t4-striped-") as striped_roots:
+                striped_dirs = resolve_striped_dirs(striped_roots)
+                cmd = [str(cold_exe), "--cache", "t4"]
+                for d in striped_dirs:
+                    cmd += ["--dir", str(d)]
+                cmd += [
+                    "--blocks",
+                    cold_blocks,
+                    "--in-flight",
+                    cold_in_flight,
+                    "--passes",
+                    cold_passes,
+                    "--out",
+                    str(cold_csv),
+                    "--label",
+                    "t4-striped",
+                ]
+                if args.keep_page_cache:
+                    cmd.append("--keep-page-cache")
+                run_cmd(
+                    cmd,
+                    bench_cpus=args.bench_cpus,
+                    timeout_s=300,
+                    log_path=out_dir / "cold_reads-t4-striped.log",
+                )
+                records.extend(parse_cold_reads_csv(cold_csv, "t4-striped"))
 
             restart_exe = find_executable(target_dir, "disk_restart")
             restart_cases: list[tuple[str, int, int, int, int, int, bool]] = (
