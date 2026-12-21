@@ -22,7 +22,7 @@ cargo add t4
 For an in-process cache in memory, set only the memory capacity.
 This works on Windows, macOS, and Linux. No cache file or disk worker is necessary.
 
-```rust
+```rust,no_run
 let store = T4Caching::builder(s3)
     .with_memory_capacity(256 << 20)
     .build()?;
@@ -31,7 +31,7 @@ let store = T4Caching::builder(s3)
 On Unix, add a disk tier to keep evicted blocks. A persistence log and
 multiprocess sharing both require a disk file.
 
-```rust
+```rust,no_run
 use std::sync::Arc;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use t4::T4Caching;
@@ -42,7 +42,8 @@ let store = T4Caching::builder(s3)
     .with_disk_file("/mnt/nvme0/t4.cache", 3 << 40)
     .with_disk_file("/mnt/nvme1/t4.cache", 3 << 40)
     .with_log_file("log/t4.log") // optional, for persistence
-    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk)) 
+    .with_max_tracked_paths(65_536) // optional, bounds path and metadata memory
+    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
     .with_read_policy(RaceStragglers::at(0.99).planning_as(FetchRuns::default()))
     .with_sleep(|after| Box::pin(tokio::time::sleep(after)))
     .build()?;
@@ -50,6 +51,9 @@ let store = T4Caching::builder(s3)
 let footer = store
     .get_range(&Path::from("data/part-0.parquet"), 0..8192)
     .await?;
+
+// Optional: drain pending disk writes and seal the log before drop.
+store.shutdown().await?;
 ```
 
 ### Read from a custom source
@@ -62,7 +66,7 @@ The optional `io-uring` feature works independently. A `RemoteStorage`
 source supplies one operation, `get(path, version, range)`, which returns
 a stream of bytes. The source must return an error if the version differs.
 
-```rust
+```rust,no_run
 let cache = t4::RemoteCache::builder(source)
     .with_memory_capacity(64 << 30)
     .with_disk_file("/mnt/nvme0/t4.cache", 3 << 40)
@@ -75,6 +79,86 @@ The caller supplies the size, so `open` sends no HEAD request.
 With `None`, the caller guarantees that the path always identifies the same
 bytes across processes and restarts. T4 caches those bytes separately from
 every explicit version, including `Some("")`.
+
+### Write-through
+
+Write-through is best effort. It caches the bytes of a committed write, in
+memory or on disk, so that the first read need not fetch them again.
+
+On `T4Caching`, `.with_write_through()` admits the payloads of committed `put`,
+`put_opts`, `put_multipart`, and `put_multipart_opts` calls that return an
+ETag. A shared cap bounds the staged bytes: 64 MiB by default, or the value
+passed to `.with_write_through_limit(bytes)`. An error in the cache or in
+staging never fails a committed remote write. While the blocks stay resident,
+the first read after an admitted write sends at most one `HEAD` and no body
+`GET`.
+
+```rust,no_run
+let store = T4Caching::builder(s3)
+    .with_memory_capacity(64 << 30)
+    .with_write_through()
+    .build()?;
+
+store.put(&Path::from("data/part-1.parquet"), payload.into()).await?;
+```
+
+On `RemoteCache`, call `admit_committed` after the remote write succeeds. It
+sends no `HEAD` or `GET` request, and it returns a `RemoteFile` that is ready
+to read. `try_read_memory` then reads the blocks resident in memory
+synchronously, with no async I/O.
+
+```rust,no_run
+let file = cache
+    .admit_committed("data/part-1.vortex", Some("v1".into()), payload)
+    .await;
+if let Some(footer) = file.try_read_memory(0..8192) {
+    // served from memory
+}
+```
+
+### Deterministic simulation
+
+The `simulation` feature lets an external test harness drive `t4`
+deterministically. Build a `t4::sim::Simulation` from a seed and pass it to
+`.with_simulation(&sim)`. A simulated cache starts no background OS thread. It
+runs on a deterministic virtual clock and timer queue (`sim.advance_time`,
+`sim.next_timer_deadline`). Its disk is in memory, with deterministic file
+identities and boot IDs, and the harness can inject faults into it.
+
+```toml
+t4 = { version = "0.4", features = ["simulation"] }
+```
+
+```rust,no_run
+use std::io;
+use t4::RemoteCache;
+use t4::sim::{IoCompletionOrder, Simulation};
+
+let sim = Simulation::manual(42);
+sim.set_completion_order(IoCompletionOrder::SeededRandom);
+
+let cache = RemoteCache::builder(source)
+    .with_memory_capacity(16 << 20)
+    .with_disk_file("/sim/t4.cache", 64 << 20)
+    .with_log_file("/sim/t4.log")
+    .with_simulation(&sim)
+    .build()?;
+
+// Run the queued disk I/O and writer batches, then advance virtual time to the next timer.
+while sim.step() {}
+if let Some(deadline) = sim.next_timer_deadline() {
+    sim.advance_time(deadline - sim.now());
+}
+
+// Inject disk and log faults, or crash the process. A crash keeps landed bytes and the boot ID.
+sim.fail_next_chunk_read(io::ErrorKind::Interrupted);
+sim.tear_next_log_append(8);
+sim.crash_process();
+```
+
+`Simulation::manual(seed)` keeps disk I/O and writer batches queued until the
+harness calls `sim.step()`. With `Simulation::new(seed)`, the simulation
+advances them as the caller awaits, so no `sim.step()` call is necessary.
 
 ## Policies
 
