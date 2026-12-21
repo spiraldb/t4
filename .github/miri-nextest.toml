@@ -4,22 +4,31 @@
 # incompatible tests `#[cfg_attr(miri, ignore)]`. Every filter must match real
 # pure-Rust unit tests in `package(t4)` under `--no-default-features --lib`
 # (avoiding Linux `io_uring` / `madvise(MADV_POPULATE_WRITE)`, sockets,
-# shared-memory `mmap` pools, and filesystem syscalls).
+# shared-memory `mmap` pools, clocks, and filesystem syscalls).
 
 [profile.default]
 default-filter = """
 package(t4) & (
-    test(/^cache::read_output::tests::/)
+    test(/^cache::bounded_path_map::tests::/)
+  | test(/^cache::read_output::tests::/)
   | test(/^cache::storage::chunks::free_chunks::tests::/)
   | test(/^cache::storage::chunks::chunk_table::tests::/)
   | test(/^cache::storage::memory::caller_pins::tests::/)
+  | test(/^cache::storage::memory::tests::/)
   | test(/^cache::storage::index::blocks::tests::/)
+  | test(/^cache::storage::index::file_version::tests::/)
   | test(/^cache::storage::index::page_window::tests::/)
   | test(/^cache::storage::index::paths::tests::/)
   | test(/^cache::storage::index::read_plan::tests::/)
   | test(/^cache::storage::disk::disk_chunks::tests::/)
   | test(/^cache::policy::clock::tests::/)
+  | test(/^cache::policy::fixed_placement::tests::/)
+  | test(/^cache::policy::stragglers::tests::/)
+  | test(/^cache::cache_stores::shared::protocol::frames::tests::/)
   | test(/^cache::cache_stores::shared::protocol::region::tests::spans_/)
+  | test(/^cache::cache_stores::shared::protocol::region::tests::copy_staged_volatile_/)
   | test(/^cache::tests::/)
+  | test(/^io::common::teardown_tests::/)
+  | test(/^io::io_task::tests::/)
 )
 """

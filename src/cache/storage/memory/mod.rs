@@ -1,4 +1,4 @@
-#[cfg(not(any(unix, windows)))]
+#[cfg(any(miri, not(any(unix, windows))))]
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::any::Any;
 use std::num::NonZeroU32;
@@ -6,9 +6,9 @@ use std::ops::Range;
 use std::ptr::NonNull;
 
 use bytes::Bytes;
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 use rustix::mm::{MapFlags, ProtFlags};
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
@@ -261,11 +261,12 @@ impl AsRef<[u8]> for PinnedMemorySlice {
     }
 }
 
-/// On Unix and Windows, the OS supplies zeroed pages on first access.
+/// On Unix and Windows, the OS supplies zeroed pages on first access; under Miri (and other
+/// platforms) the pool allocates aligned zeroed memory through the Rust allocator.
 struct PoolMemory {
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), not(miri)))]
     mapping: NonNull<u8>,
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(any(miri, not(any(unix, windows))))]
     layout: Layout,
     start: NonNull<u8>,
     chunk_count: u32,
@@ -282,7 +283,7 @@ impl PoolMemory {
     const HUGE_PAGE: usize = 2 << 20;
 
     fn map(chunk_count: NonZeroU32) -> Result<Self> {
-        #[cfg(any(unix, windows))]
+        #[cfg(all(any(unix, windows), not(miri)))]
         let memory = {
             let mapping_len = Self::mapping_len(chunk_count.get()).ok_or(
                 Error::InvalidArgument("memory pool larger than the address space"),
@@ -323,7 +324,7 @@ impl PoolMemory {
                 chunk_count: chunk_count.get(),
             }
         };
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(any(miri, not(any(unix, windows))))]
         let memory = {
             let len = Self::len_of(chunk_count.get()).ok_or(Error::InvalidArgument(
                 "memory pool larger than the address space",
@@ -344,7 +345,7 @@ impl PoolMemory {
     }
 
     /// Advice only: if refused, the chunks take small pages.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(miri)))]
     fn ask_for_huge_pages(&self) {
         let len = Self::len_of(self.chunk_count).expect("`map` checked the length");
         // SAFETY: the range is the chunks', within this mapping; advice changes no byte.
@@ -357,7 +358,7 @@ impl PoolMemory {
         };
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(miri))))]
     fn ask_for_huge_pages(&self) {}
 
     fn len_of(chunk_count: u32) -> Option<usize> {
@@ -365,7 +366,7 @@ impl PoolMemory {
     }
 
     /// A huge page more, to start the chunks at one's boundary.
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), not(miri)))]
     fn mapping_len(chunk_count: u32) -> Option<usize> {
         Self::len_of(chunk_count)?
             .checked_add(Self::HUGE_PAGE)
@@ -382,7 +383,7 @@ impl PoolMemory {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 impl Drop for PoolMemory {
     fn drop(&mut self) {
         let len = Self::mapping_len(self.chunk_count).expect("`map` checked the length");
@@ -391,7 +392,7 @@ impl Drop for PoolMemory {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(miri)))]
 impl Drop for PoolMemory {
     fn drop(&mut self) {
         // SAFETY: all pool borrows have ended. MEM_RELEASE requires the original base and size zero.
@@ -399,7 +400,7 @@ impl Drop for PoolMemory {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(any(miri, not(any(unix, windows))))]
 impl Drop for PoolMemory {
     fn drop(&mut self) {
         // SAFETY: allocated with `self.layout` in `PoolMemory::map`, and all pool borrows have ended.

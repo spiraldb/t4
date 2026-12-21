@@ -407,7 +407,12 @@ impl OwnerRegion {
             .mapping
             .at(span)
             .ok_or_else(|| Self::refused("span: past its end"))?;
-        let len = span.len as usize;
+        // SAFETY: `self.mapping.at(span)` validated `span.len` readable bytes from `start`.
+        Ok(unsafe { Self::copy_volatile(start, span.len as usize) })
+    }
+
+    /// SAFETY: `start` must be valid for volatile reads of `len` bytes.
+    unsafe fn copy_volatile(start: NonNull<u8>, len: usize) -> Bytes {
         let mut out = Vec::<u8>::with_capacity(len);
         let word = size_of::<usize>();
         let mut src = start.as_ptr().cast_const();
@@ -416,7 +421,7 @@ impl OwnerRegion {
 
         let prefix = src.align_offset(align_of::<usize>()).min(remaining);
         for _ in 0..prefix {
-            // SAFETY: `src` stays within the validated mapping span and `dst` within `out`.
+            // SAFETY: `src` stays within `start..start+len` and `dst` within `out`.
             unsafe {
                 dst.write(src.read_volatile());
                 src = src.add(1);
@@ -429,8 +434,8 @@ impl OwnerRegion {
         debug_assert!(words == 0 || src.cast::<usize>().is_aligned());
         for _ in 0..words {
             // SAFETY: when `words > 0`, `prefix == align_offset(align_of::<usize>())`, so `src`
-            // is `usize`-aligned with at least `word` bytes left in the mapping, and `dst` has
-            // at least `word` bytes left in `out`.
+            // is `usize`-aligned with at least `word` bytes left, and `dst` has at least `word`
+            // bytes left in `out`.
             unsafe {
                 dst.cast::<usize>()
                     .write_unaligned(src.cast::<usize>().read_volatile());
@@ -441,7 +446,7 @@ impl OwnerRegion {
         remaining %= word;
 
         for _ in 0..remaining {
-            // SAFETY: `src` stays within the validated mapping span and `dst` within `out`.
+            // SAFETY: `src` stays within `start..start+len` and `dst` within `out`.
             unsafe {
                 dst.write(src.read_volatile());
                 src = src.add(1);
@@ -453,7 +458,7 @@ impl OwnerRegion {
         unsafe {
             out.set_len(len);
         }
-        Ok(Bytes::from(out))
+        Bytes::from(out)
     }
 
     /// `keeper` is held till the output and every buffer it lends drop: the span is done then.

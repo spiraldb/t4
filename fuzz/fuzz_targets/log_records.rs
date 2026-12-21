@@ -1,10 +1,11 @@
 #![no_main]
 
+mod log_version;
+
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use t4::__fuzz::{FuzzedLogEntry, FuzzedLogRecords, FuzzedVersion};
-
-const MIB: u32 = 1 << 20;
+use log_version::{ArbitraryVersion, MIB};
+use t4::__fuzz::{FuzzedLogEntry, FuzzedLogRecords};
 
 fuzz_target!(|input: Input| {
     let records = input.into_fuzzed();
@@ -18,7 +19,7 @@ enum Input {
     AfterHeader(Vec<u8>),
     AfterBase(Vec<u8>),
     Structured {
-        base: Option<(u64, Vec<Version>)>,
+        base: Option<(u64, Vec<ArbitraryVersion>)>,
         batches: Vec<Vec<Entry>>,
         mutations: Vec<Mutation>,
     },
@@ -42,7 +43,10 @@ impl Input {
                 let mut records = match base {
                     Some((next_id, versions)) => FuzzedLogRecords::of_base_and_batches(
                         next_id,
-                        versions.into_iter().map(Version::into_fuzzed).collect(),
+                        versions
+                            .into_iter()
+                            .map(ArbitraryVersion::into_fuzzed)
+                            .collect(),
                         batches,
                     ),
                     None => FuzzedLogRecords::of_batches(batches),
@@ -53,21 +57,6 @@ impl Input {
                 records
             }
         }
-    }
-}
-
-#[derive(Debug)]
-struct Version {
-    id: u64,
-    size: u64,
-    path: Vec<u8>,
-    e_tag: String,
-    blocks: Vec<(u32, u32)>,
-}
-
-impl Version {
-    fn into_fuzzed(self) -> FuzzedVersion {
-        FuzzedVersion::new(self.id, self.size, self.path, self.e_tag, self.blocks)
     }
 }
 
@@ -145,12 +134,7 @@ impl<'a> Arbitrary<'a> for Input {
             _ => {
                 let base = if u.arbitrary()? {
                     let next_id = u.int_in_range(0..=6)?;
-                    let mut versions = (0..u.int_in_range(0..=3)?)
-                        .map(|_| Version::arbitrary(u))
-                        .collect::<arbitrary::Result<Vec<_>>>()?;
-                    if u.arbitrary()? {
-                        versions.sort_by(|one, other| one.path.cmp(&other.path));
-                    }
+                    let versions = ArbitraryVersion::arbitrary_list(u, 3)?;
                     Some((next_id, versions))
                 } else {
                     None
@@ -172,30 +156,6 @@ impl<'a> Arbitrary<'a> for Input {
                 })
             }
         }
-    }
-}
-
-impl<'a> Arbitrary<'a> for Version {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let id = u.int_in_range(0..=6)?;
-        let size = u64::from(u.int_in_range(0..=4 * MIB + 1)?);
-        let path = (0..u.int_in_range(0..=2)?)
-            .map(|_| u.int_in_range(b'a'..=b'c'))
-            .collect::<arbitrary::Result<_>>()?;
-        let e_tag = u.arbitrary()?;
-        let mut blocks = (0..u.int_in_range(0..=4)?)
-            .map(|_| Ok((u.int_in_range(0..=5)?, u.int_in_range(0..=8)?)))
-            .collect::<arbitrary::Result<Vec<_>>>()?;
-        if u.arbitrary()? {
-            blocks.sort_unstable();
-        }
-        Ok(Self {
-            id,
-            size,
-            path,
-            e_tag,
-            blocks,
-        })
     }
 }
 

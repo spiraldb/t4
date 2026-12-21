@@ -1,9 +1,9 @@
 # t4 fuzzing
 
 Six targets, each run for an hour every Monday by
-`.github/workflows/fuzz.yml`, from an empty corpus: nothing is kept between
-runs. The same workflow runs the shuttle tests on fresh seeds (A failure,
-below).
+`.github/workflows/fuzz.yml`, restoring and saving each target's corpus across
+runs via `actions/cache`. The same workflow runs the shuttle tests on fresh
+seeds (A failure, below).
 
 ## `cache_equivalence`
 
