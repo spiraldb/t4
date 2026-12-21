@@ -1,5 +1,5 @@
 use std::fmt;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use super::policy::Tier;
 use super::policy::{
     FetchRuns, PlacementPolicy, RaceStragglers, ReadIntent, ReadPolicy, TierSizes,
 };
-use super::storage::DiskFile;
+use super::storage::{DiskFile, PathTable};
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
 use bytes::Bytes;
@@ -34,6 +34,8 @@ struct Cache<B> {
 struct CacheResources {
     cache_store: Arc<dyn CacheStore>,
     network: Network,
+    #[cfg(feature = "object-store")]
+    known_files_capacity: NonZeroUsize,
     #[cfg(feature = "object-store")]
     write_through_limit: u64,
 }
@@ -52,6 +54,7 @@ pub struct CacheBuilder<T> {
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
     max_log_bytes: u64,
+    max_tracked_paths: Option<usize>,
     queue_depth: u32,
     direct_io: bool,
     placement: Option<PlacementMaker>,
@@ -81,6 +84,7 @@ impl<T> CacheBuilder<T> {
             disk_files: Vec::new(),
             log_file: None,
             max_log_bytes: Self::DEFAULT_MAX_LOG_BYTES,
+            max_tracked_paths: None,
             queue_depth: 64,
             direct_io: true,
             placement: None,
@@ -136,6 +140,8 @@ impl<T> CacheBuilder<T> {
     pub const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
     /// Default appended log record bytes before online compaction runs: 64 MiB.
     pub const DEFAULT_MAX_LOG_BYTES: u64 = 64 << 20;
+    /// Minimum default tracked path capacity (`65_536`).
+    pub const DEFAULT_MIN_TRACKED_PATHS: usize = PathTable::DEFAULT_MIN_CAPACITY;
     /// How long a cache built for sharing tries to reach its owner before `Error::Busy`: an
     /// owner starting or leaving refuses connections a while.
     pub const OWNER_WAIT: Duration = Duration::from_secs(10);
@@ -171,6 +177,19 @@ impl<T> CacheBuilder<T> {
     /// [`Self::DEFAULT_MAX_LOG_BYTES`] (64 MiB); must be greater than 0.
     pub fn with_max_log_bytes(mut self, max_bytes: u64) -> Self {
         self.max_log_bytes = max_bytes;
+        self
+    }
+
+    /// Bounds the live path-to-version entries held in the cache's path index and (with
+    /// `object-store`) the cached `ObjectMeta` entries in `T4Caching`.
+    ///
+    /// Evicting a path drops only its metadata mapping, leaving its cached data blocks to normal
+    /// tier eviction; a later read of that path (including through an existing handle) resolves a
+    /// fresh version ID and refetches blocks on miss. When unset, the path index defaults to
+    /// `max(65_536, 4 * total_chunks)` and `T4Caching`'s metadata cache defaults to
+    /// [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`); must be greater than 0.
+    pub fn with_max_tracked_paths(mut self, max_paths: usize) -> Self {
+        self.max_tracked_paths = Some(max_paths);
         self
     }
 
@@ -263,6 +282,17 @@ impl<T> CacheBuilder<T> {
         }
         let max_log_bytes = NonZeroU64::new(self.max_log_bytes)
             .ok_or(crate::Error::InvalidArgument("max log bytes must be > 0"))?;
+        let max_tracked_paths = match self.max_tracked_paths {
+            Some(max_paths) => Some(NonZeroUsize::new(max_paths).ok_or(
+                crate::Error::InvalidArgument("max tracked paths must be > 0"),
+            )?),
+            None => None,
+        };
+        #[cfg(feature = "object-store")]
+        let known_files_capacity = max_tracked_paths.unwrap_or_else(|| {
+            NonZeroUsize::new(Self::DEFAULT_MIN_TRACKED_PATHS)
+                .expect("default tracked paths is non-zero")
+        });
         let queue_depth = NonZeroU32::new(self.queue_depth)
             .ok_or(crate::Error::InvalidArgument("queue depth must be > 0"))?;
         if let Some(timeout) = self.in_flight_wait_timeout {
@@ -298,6 +328,7 @@ impl<T> CacheBuilder<T> {
         );
         tiers.set_clock(self.clock.clone());
         tiers.set_max_log_bytes(max_log_bytes);
+        tiers.set_max_tracked_paths(max_tracked_paths);
         tiers.set_in_flight_wait_timeout(self.in_flight_wait_timeout);
         tiers.set_sleep(self.sleep.clone());
         #[cfg(unix)]
@@ -328,6 +359,8 @@ impl<T> CacheBuilder<T> {
             cache_store,
             network,
             #[cfg(feature = "object-store")]
+            known_files_capacity,
+            #[cfg(feature = "object-store")]
             write_through_limit: self.write_through_limit.unwrap_or(0),
         }))
     }
@@ -346,6 +379,7 @@ impl<T> fmt::Debug for CacheBuilder<T> {
             .field("disk_files", &self.disk_files)
             .field("log_file", &self.log_file)
             .field("max_log_bytes", &self.max_log_bytes)
+            .field("max_tracked_paths", &self.max_tracked_paths)
             .field("queue_depth", &self.queue_depth)
             .field("direct_io", &self.direct_io)
             .field("in_flight_wait_timeout", &self.in_flight_wait_timeout)

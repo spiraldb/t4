@@ -209,7 +209,15 @@ impl Tiers {
                 self.leave_unmoved(moving, kept);
             }
         };
-        let frees_logged = files.log().is_none_or(|log| log.changes().flush().is_ok());
+        let frees_logged = files.log().is_none_or(|log| {
+            let batch_versions: Vec<u64> = moves
+                .iter()
+                .map(|(moving, _)| moving.block().file_version().get())
+                .collect();
+            log.changes()
+                .flush_for_batch(&self.paths, &batch_versions)
+                .is_ok()
+        });
         if !frees_logged {
             files.chunks().close();
             leave_all(moves, &mut kept);
@@ -236,9 +244,18 @@ impl Tiers {
             return kept;
         };
         let mut admitted = Vec::with_capacity(moves.len());
+        let mut retired_unlogged = Vec::new();
         let mut changes = files.log().map(|log| log.changes());
         for (moving, writer) in moves {
             let block = moving.block();
+            if changes
+                .as_ref()
+                .is_some_and(|log| !log.knows_version(block.file_version()))
+            {
+                drop(writer);
+                retired_unlogged.push(moving);
+                continue;
+            }
             let on_disk = writer.publish(block);
             let to = Location::Disk(on_disk.chunk());
             let cached = match &moving {
@@ -265,6 +282,9 @@ impl Tiers {
         }
         drop(changes);
         drop(unquarantined);
+        for moving in retired_unlogged {
+            self.discard_unlogged(moving);
+        }
         for (chunk, block) in admitted {
             self.placement.on_admit(Tier::Disk, chunk, block);
         }
@@ -285,7 +305,7 @@ impl Tiers {
         }
     }
 
-    fn compact_log_if_needed(&self) {
+    pub(super) fn compact_log_if_needed(&self) {
         let files = &self.disk().files;
         if let Some(log) = files.log()
             && !files.is_quarantined()

@@ -141,6 +141,18 @@ pub(super) enum LogEntry {
 }
 
 impl LogEntry {
+    pub(super) fn encoded_len(&self) -> usize {
+        match self {
+            Self::Path(version) => 1usize
+                .saturating_add(8 + 8 + 4)
+                .saturating_add(version.path.len())
+                .saturating_add(4)
+                .saturating_add(version.e_tag.len()),
+            Self::Add { .. } => 1 + 8 + 4 + 4,
+            Self::Free(_) => 1 + 4,
+        }
+    }
+
     fn encode(&self, out: &mut LogWriter) {
         match self {
             Self::Path(version) => {

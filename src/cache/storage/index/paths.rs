@@ -1,11 +1,10 @@
 use std::collections::HashSet;
-use std::ops::ControlFlow;
-
-use bbtree::BBTreeMap;
+use std::num::NonZeroUsize;
 
 pub(super) use super::file_version::FileVersion;
 use crate::cache::FileVersionId;
-use crate::cache::InsertOrAbort;
+use crate::cache::bounded_path_map::BoundedPathMap;
+use crate::cache::storage::persistence::VersionOnDisk;
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,19 +30,37 @@ impl FileEntry {
 
 /// Boxed keys: bbtree keeps their bytes out of its nodes, so long paths change no node size.
 pub(in crate::cache) struct PathTable {
-    paths: BBTreeMap<Box<[u8]>, FileEntry>,
+    paths: BoundedPathMap<FileEntry>,
     next_id: AtomicU64,
 }
 
 impl PathTable {
     /// Object stores' limit.
     pub(in crate::cache) const MAX_PATH_LEN: usize = 1024;
+    /// Minimum default tracked path capacity (`65_536`).
+    pub(in crate::cache) const DEFAULT_MIN_CAPACITY: usize = 65_536;
 
+    #[cfg(test)]
     pub(in crate::cache) fn new() -> Self {
+        Self::with_capacity(
+            NonZeroUsize::new(Self::DEFAULT_MIN_CAPACITY).expect("default path capacity > 0"),
+        )
+    }
+
+    pub(in crate::cache) fn with_capacity(max_paths: NonZeroUsize) -> Self {
         Self {
-            paths: BBTreeMap::new(),
+            paths: BoundedPathMap::new(max_paths),
             next_id: AtomicU64::new(0),
         }
+    }
+
+    pub(in crate::cache) fn capacity(&self) -> NonZeroUsize {
+        self.paths.capacity()
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache) fn len(&self) -> usize {
+        self.paths.len()
     }
 
     /// The version `path` holds at `e_tag` and `size`, if the cache knows it.
@@ -55,16 +72,15 @@ impl PathTable {
     ) -> Option<FileVersion> {
         let id = self
             .paths
-            .read(path, |_, entry| {
+            .read(path, |entry| {
                 entry.is_version(e_tag, size).then_some(entry.id)
             })
             .flatten()?;
         FileVersion::named(id, size)
     }
 
-    /// Names a new version of `path`; true if this call named it. A racing resolution of this
-    /// version may win: its id stands, and this one is wasted. A replaced version leaves its
-    /// blocks behind, for eviction to reclaim.
+    /// Names a new version of `path`; true if this call named it. A replaced or evicted version
+    /// leaves its blocks behind, for eviction to reclaim.
     pub(in crate::cache) fn name(
         &self,
         path: &[u8],
@@ -75,25 +91,22 @@ impl PathTable {
             size <= FileVersion::MAX_SIZE,
             "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
         );
-        let fresh = FileEntry {
-            id: self.take_fresh_id(),
-            e_tag: e_tag.into(),
-            size,
-        };
-        let fresh_id = fresh.id;
-        let id = self
-            .paths
-            .update_or_insert(path.into(), fresh, |_, stored, fresh| {
-                if !stored.is_version(e_tag, size) {
-                    *stored = fresh;
-                }
-                stored.id
-            })
-            .or_abort()
-            .unwrap_or(fresh_id);
+        let (id, created) = self.paths.get_or_replace_with(
+            path,
+            |stored| stored.is_version(e_tag, size).then_some((stored.id, false)),
+            || {
+                let id = self.take_fresh_id();
+                let entry = FileEntry {
+                    id,
+                    e_tag: e_tag.into(),
+                    size,
+                };
+                (entry, (id, true))
+            },
+        );
         let version =
             FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE");
-        (version, id == fresh_id)
+        (version, created)
     }
 
     /// As the cache resolves a path, less its log (`Tiers::resolve`).
@@ -113,22 +126,24 @@ impl PathTable {
 
     #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
-        self.paths.read(path, |_, entry| entry.size)
+        self.paths.read(path, |entry| entry.size)
     }
 
     pub(in crate::cache) fn next_id(&self) -> u64 {
         self.next_id.load(Ordering::Relaxed)
     }
 
-    /// Only as the cache opens, before any read resolves a path.
-    pub(in crate::cache) fn restore(&self, path: &[u8], e_tag: &str, version: FileVersion) {
-        let entry = FileEntry {
-            id: version.id(),
-            e_tag: e_tag.into(),
-            size: version.size(),
-        };
-        let held = self.paths.insert(path.into(), entry).or_abort();
-        assert!(held.is_none(), "a base names a path once");
+    /// Batch-restores persisted versions as the cache opens, before any read resolves a path.
+    pub(in crate::cache::storage) fn restore_versions(&self, versions: &[VersionOnDisk]) {
+        self.paths.restore_unique(versions.iter().map(|on_disk| {
+            let version = on_disk.version();
+            let entry = FileEntry {
+                id: version.id(),
+                e_tag: on_disk.e_tag().into(),
+                size: version.size(),
+            };
+            (on_disk.path(), entry)
+        }));
     }
 
     pub(in crate::cache) fn resume_ids_at(&self, next_id: u64) {
@@ -137,21 +152,8 @@ impl PathTable {
     }
 
     /// Retires every path whose current version id is absent from `keep`.
-    ///
-    /// Callers hold the persistence log lock so `name` cannot race with this retirement;
-    /// matching `entry.id == id` in `remove_if` still avoids removing a newer version.
     pub(in crate::cache) fn retain_versions(&self, keep: &HashSet<u64>) {
-        let mut retired: Vec<(Box<[u8]>, FileVersionId)> = Vec::new();
-        self.paths.scan::<Box<[u8]>, ()>(.., |path, entry| {
-            if !keep.contains(&entry.id.get()) {
-                retired.push((path.clone(), entry.id));
-            }
-            ControlFlow::Continue(())
-        });
-        for (path, id) in retired {
-            self.paths
-                .remove_if(path.as_ref(), |_, entry| entry.id == id);
-        }
+        self.paths.retain(|_, entry| keep.contains(&entry.id.get()));
     }
 
     /// `Relaxed` hands out each id once: every change to `next_id` is a read-modify-write.
@@ -323,6 +325,76 @@ mod tests {
                     assert!(seen.insert(id), "{id:?} handed out twice");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn bounded_path_table_evicts_fifo_and_caps_restore() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let table = PathTable::with_capacity(NonZeroUsize::new(2).unwrap());
+            let id_a = id_of(&table, "a", "v1", 100);
+            let id_b = id_of(&table, "b", "v1", 100);
+            assert_eq!(table.len(), 2);
+
+            // Resolving a 3rd path evicts `a` FIFO.
+            let id_c = id_of(&table, "c", "v1", 100);
+            assert_eq!(table.len(), 2);
+            assert_eq!(table.find(b"a", "v1", 100), None);
+            assert_eq!(table.find(b"b", "v1", 100).map(FileVersion::id), Some(id_b));
+            assert_eq!(table.find(b"c", "v1", 100).map(FileVersion::id), Some(id_c));
+
+            // Re-resolving evicted `a` allocates a fresh monotonic FileVersionId.
+            let id_a_again = id_of(&table, "a", "v1", 100);
+            assert!(id_a_again > id_c && id_a_again > id_a);
+            assert_eq!(table.len(), 2);
+
+            // Restoring more versions than capacity enforces the cap as well.
+            let restored = PathTable::with_capacity(NonZeroUsize::new(2).unwrap());
+            restored.resume_ids_at(10);
+            let versions: Vec<VersionOnDisk> = (0..5u64)
+                .map(|i| {
+                    let name = format!("restored-{i}");
+                    let v = FileVersion::named(FileVersionId::new(i), 64).unwrap();
+                    VersionOnDisk::new(name.into_bytes().into(), "e".into(), v, Vec::new())
+                })
+                .collect();
+            restored.restore_versions(&versions);
+            assert_eq!(restored.len(), 2);
+            assert_eq!(restored.find(b"restored-0", "e", 64), None);
+            assert_eq!(restored.find(b"restored-2", "e", 64), None);
+            assert!(restored.find(b"restored-3", "e", 64).is_some());
+            assert!(restored.find(b"restored-4", "e", 64).is_some());
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn bounded_concurrent_path_resolutions_and_evictions_under_small_cap() {
+        crate::io::test_schedule::TestSchedule::check(|| {
+            const THREADS: usize = 4;
+            let table = PathTable::with_capacity(NonZeroUsize::new(2).unwrap());
+            let barrier = Barrier::new(THREADS);
+            let ids: Vec<Vec<FileVersionId>> = crate::io::sync::thread::scope(|scope| {
+                let workers: Vec<_> = (0..THREADS)
+                    .map(|worker| {
+                        let (table, barrier) = (&table, &barrier);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            (0..4)
+                                .map(|step| {
+                                    let path = format!("p-{}", (worker + step) % 5);
+                                    let tag = format!("v{}", step % 2);
+                                    id_of(table, &path, &tag, 64)
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert!(table.len() <= 2);
+            let max_seen = ids.iter().flatten().copied().max().unwrap();
+            assert!(max_seen.get() < table.next_id());
         });
     }
 

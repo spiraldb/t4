@@ -16,11 +16,16 @@ use crate::io::sync::Arc;
 pub struct FileHandle {
     store: T4Caching,
     meta: Arc<ObjectMeta>,
+    bypass_cache: bool,
 }
 
 impl FileHandle {
-    pub(super) fn new(store: T4Caching, meta: Arc<ObjectMeta>) -> Self {
-        Self { store, meta }
+    pub(super) fn new(store: T4Caching, meta: Arc<ObjectMeta>, bypass_cache: bool) -> Self {
+        Self {
+            store,
+            meta,
+            bypass_cache,
+        }
     }
 
     pub fn meta(&self) -> &ObjectMeta {
@@ -37,6 +42,9 @@ impl FileHandle {
     ///
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
+        if self.bypass_cache {
+            return None;
+        }
         let e_tag = self.meta.e_tag.as_deref()?;
         let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.meta.size).ok()?;
         let path = self.meta.location.as_ref().as_bytes();
@@ -52,6 +60,9 @@ impl FileHandle {
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
         let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.meta.size)?;
+        if self.bypass_cache {
+            return self.read_from_inner(range, intent).await;
+        }
         if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
             return Ok(bytes);
         }
@@ -83,7 +94,7 @@ impl FileHandle {
             .await?
         {
             Some(bytes) => Ok(bytes),
-            None => self.read_from_inner(range).await,
+            None => self.read_from_inner(range, intent).await,
         }
     }
 
@@ -130,13 +141,24 @@ impl FileHandle {
         }
     }
 
-    async fn read_from_inner(&self, range: Range<u64>) -> object_store::Result<Bytes> {
+    async fn read_from_inner(
+        &self,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> object_store::Result<Bytes> {
+        let mut extensions = Extensions::new();
+        if let Some(intent) = intent {
+            extensions.insert(intent);
+        }
         let reader = ObjectRead {
             cache: &self.store,
             meta: &self.meta,
-            extensions: &Extensions::new(),
+            extensions: &extensions,
         };
-        let body = reader.get(range.clone()).await?;
+        let body = reader
+            .get(range.clone())
+            .await
+            .inspect_err(|error| reader.failed(error))?;
         ReadOutput::collect_range::<ObjectRead<'_>>(body, range).await
     }
 }

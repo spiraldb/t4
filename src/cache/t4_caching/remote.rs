@@ -734,6 +734,55 @@ mod tests {
         assert_eq!(source.gets.load(Ordering::Relaxed), 2);
     }
 
+    #[test]
+    fn bounded_remote_cache_validates_zero_and_caps_tracked_paths() {
+        let data = Bytes::from_static(b"0123456789abcdef");
+        let source = Arc::new(PatternSource {
+            data: data.clone(),
+            gets: AtomicUsize::new(0),
+        });
+
+        let zero_builder = RemoteCache::builder(source.clone())
+            .with_memory_capacity(4 << 20)
+            .with_max_tracked_paths(0);
+        assert!(format!("{zero_builder:?}").contains("max_tracked_paths: Some(0)"));
+        assert!(matches!(
+            zero_builder.build(),
+            Err(crate::Error::InvalidArgument(
+                "max tracked paths must be > 0"
+            ))
+        ));
+
+        let default_cache = RemoteCache::builder(source.clone())
+            .with_memory_capacity(4 << 20)
+            .build()
+            .unwrap();
+        assert_eq!(
+            default_cache
+                .inner
+                .cache_store()
+                .owned()
+                .unwrap()
+                .tracked_paths_capacity(),
+            CacheBuilder::<RemoteCache>::DEFAULT_MIN_TRACKED_PATHS
+        );
+
+        let cache = RemoteCache::builder(source.clone())
+            .with_memory_capacity(4 << 20)
+            .with_max_tracked_paths(3)
+            .build()
+            .unwrap();
+        let store = cache.inner.cache_store();
+        let owned = store.owned().unwrap();
+        assert_eq!(owned.tracked_paths_capacity(), 3);
+
+        for i in 0..20 {
+            let file = cache.open(format!("obj-{i}"), Some("v1".into()), data.len() as u64);
+            assert_eq!(block_on(file.read(0..16, None)).unwrap(), data);
+            assert!(owned.tracked_paths_len() <= 3);
+        }
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     struct RecordedWrite {
         path: Vec<u8>,
