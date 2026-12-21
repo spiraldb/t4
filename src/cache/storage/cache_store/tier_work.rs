@@ -43,7 +43,8 @@ impl ObjectCache {
             .read_into(on_disk, pages.start, into)?;
         Ok(async move {
             reading.await?;
-            fill.finish();
+            // SAFETY: `read_into` succeeded after verifying `read_len == buf.len()` across all lent pages.
+            unsafe { fill.assume_filled() };
             Ok(())
         })
     }

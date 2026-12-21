@@ -13,44 +13,112 @@ use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::{PAGE_SIZE, PAGE_SIZE_U64};
 
+/// Disjoint, sorted, coalesced non-empty byte ranges.
+#[derive(Debug, Default)]
+struct WrittenRanges {
+    ranges: Vec<Range<u64>>,
+}
+
+impl WrittenRanges {
+    fn add_checked_non_overlapping(&mut self, range: Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        // Fast path: sequential or forward writes append in O(1).
+        match self.ranges.last_mut() {
+            None => {
+                self.ranges.push(range);
+                return;
+            }
+            Some(last) if last.end == range.start => {
+                last.end = range.end;
+                return;
+            }
+            Some(last) if last.end < range.start => {
+                self.ranges.push(range);
+                return;
+            }
+            Some(_) => {}
+        }
+
+        let pos = self
+            .ranges
+            .partition_point(|existing| existing.start < range.start);
+        let merge_prev = if let Some(prev) = pos.checked_sub(1).and_then(|i| self.ranges.get(i)) {
+            assert!(
+                prev.end <= range.start,
+                "{range:?} overlaps a write before it"
+            );
+            prev.end == range.start
+        } else {
+            false
+        };
+        let merge_next = if let Some(next) = self.ranges.get(pos) {
+            assert!(
+                range.end <= next.start,
+                "{range:?} overlaps a write before it"
+            );
+            range.end == next.start
+        } else {
+            false
+        };
+
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_end = self.ranges.remove(pos).end;
+                self.ranges[pos - 1].end = next_end;
+            }
+            (true, false) => self.ranges[pos - 1].end = range.end,
+            (false, true) => self.ranges[pos].start = range.start,
+            (false, false) => self.ranges.insert(pos, range),
+        }
+    }
+
+    /// Because `self.ranges` coalesces adjacent intervals, `range` is 100% covered iff it
+    /// is empty or contained within a single coalesced interval.
+    fn covers(&self, range: &Range<u64>) -> bool {
+        range.is_empty()
+            || self
+                .ranges
+                .iter()
+                .any(|written| written.start <= range.start && range.end <= written.end)
+    }
+}
+
 /// Page-aligned to the file's pages, so a direct read from a disk chunk
 /// lands in place.
 #[derive(Debug)]
 pub(super) struct ReadOutput {
     memory: Arc<OutputMemory>,
     start: u64,
+    end: u64,
     asked: Range<u64>,
-    #[cfg(debug_assertions)]
     padding_zeroed: bool,
-    #[cfg(debug_assertions)]
-    written: Vec<Range<u64>>,
+    /// Disjoint byte ranges covered by `copy_in`, `new_zeroed_padding`, or `lend`.
+    written: WrittenRanges,
 }
 
 impl ReadOutput {
     pub(super) fn new(asked: Range<u64>) -> Result<Self> {
-        let memory = OutputMemory::new(Self::index(Self::padded_len(&asked)))?;
-        Self::over_memory(asked, memory)
+        let bounds = Self::padded_bounds(&asked)?;
+        let memory = OutputMemory::new(Self::alloc_len(&bounds)?)?;
+        Ok(Self::over_memory(asked, bounds, memory))
     }
 
     /// Allocates page-rounded output and zeroes its head and tail padding, for direct writes
     /// that flush whole pages to disk (`LandedBlock`).
     pub(super) fn new_zeroed_padding(asked: Range<u64>) -> Result<Self> {
-        let memory = OutputMemory::new(Self::index(Self::padded_len(&asked)))?;
-        let start = asked.start / PAGE_SIZE_U64 * PAGE_SIZE_U64;
-        let end = start + Self::padded_len(&asked);
+        let bounds = Self::padded_bounds(&asked)?;
+        let memory = OutputMemory::new(Self::alloc_len(&bounds)?)?;
         // SAFETY: both runs lie within the allocation, which nothing else holds yet.
         unsafe {
             let base = memory.ptr.as_ptr();
-            base.write_bytes(0, Self::index(asked.start - start));
-            base.add(Self::index(asked.end - start))
-                .write_bytes(0, Self::index(end - asked.end));
+            base.write_bytes(0, Self::index(asked.start - bounds.start));
+            base.add(Self::index(asked.end - bounds.start))
+                .write_bytes(0, Self::index(bounds.end - asked.end));
         }
-        let output = Self::over_memory(asked, memory)?;
-        #[cfg(debug_assertions)]
-        let output = Self {
-            padding_zeroed: true,
-            ..output
-        };
+        let mut output = Self::over_memory(asked, bounds, memory);
+        output.padding_zeroed = true;
         Ok(output)
     }
 
@@ -65,7 +133,8 @@ impl ReadOutput {
         len: usize,
         keeper: Box<dyn Any + Send + Sync>,
     ) -> Result<Self> {
-        if (len as u64) < Self::padded_len(&asked) {
+        let bounds = Self::padded_bounds(&asked)?;
+        if (len as u64) < bounds.end - bounds.start {
             return Err(Error::InvalidArgument(
                 "an output's memory is shorter than its bytes",
             ));
@@ -76,31 +145,51 @@ impl ReadOutput {
             place: OutputPlace::Kept { _keeper: keeper },
             incomplete: AtomicBool::new(false),
         };
-        Self::over_memory(asked, memory)
+        Ok(Self::over_memory(asked, bounds, memory))
     }
 
-    pub(super) fn padded_len(asked: &Range<u64>) -> u64 {
-        let start = asked.start / PAGE_SIZE_U64 * PAGE_SIZE_U64;
-        let end = (asked.end.div_ceil(PAGE_SIZE_U64) * PAGE_SIZE_U64).max(start + PAGE_SIZE_U64);
-        end - start
+    pub(super) fn padded_len(asked: &Range<u64>) -> Result<u64> {
+        let bounds = Self::padded_bounds(asked)?;
+        Ok(bounds.end - bounds.start)
     }
 
-    fn over_memory(asked: Range<u64>, memory: OutputMemory) -> Result<Self> {
+    fn padded_bounds(asked: &Range<u64>) -> Result<Range<u64>> {
+        if asked.start > asked.end {
+            return Err(Error::InvalidArgument("read range start exceeds end"));
+        }
         let start = asked.start / PAGE_SIZE_U64 * PAGE_SIZE_U64;
-        Ok(Self {
+        let min_end = start
+            .checked_add(PAGE_SIZE_U64)
+            .ok_or(Error::InvalidArgument("read range overflows u64"))?;
+        let rounded_end = asked
+            .end
+            .checked_next_multiple_of(PAGE_SIZE_U64)
+            .ok_or(Error::InvalidArgument("read range overflows u64"))?;
+        let end = rounded_end.max(min_end);
+        Ok(start..end)
+    }
+
+    fn alloc_len(bounds: &Range<u64>) -> Result<usize> {
+        usize::try_from(bounds.end - bounds.start)
+            .map_err(|_| Error::InvalidArgument("an output too large to allocate"))
+    }
+
+    fn over_memory(asked: Range<u64>, bounds: Range<u64>, memory: OutputMemory) -> Self {
+        Self {
             memory: Arc::new(memory),
-            start,
+            start: bounds.start,
+            end: bounds.end,
             asked,
-            #[cfg(debug_assertions)]
             padding_zeroed: false,
-            #[cfg(debug_assertions)]
-            written: Vec::new(),
-        })
+            written: WrittenRanges::default(),
+        }
     }
 
     pub(super) fn lend(&mut self, pages: Range<u64>) -> Result<(AlignedBuf, OutputFill)> {
-        let len = u32::try_from(pages.end - pages.start)
-            .ok()
+        let len = pages
+            .end
+            .checked_sub(pages.start)
+            .and_then(|n| u32::try_from(n).ok())
             .and_then(NonZeroU32::new)
             .ok_or(Error::InvalidArgument("a read fills a page or more"))?;
         assert!(
@@ -110,13 +199,21 @@ impl ReadOutput {
                 && pages.end <= self.end(),
             "{pages:?} are whole pages within the output"
         );
-        self.note_written(pages.clone());
-        // SAFETY: whole pages inside the allocation, which no other write touches (`note_written`).
+        self.written.add_checked_non_overlapping(pages.clone());
+        let offset = Self::index(pages.start - self.start);
+        // SAFETY: whole pages inside the allocation, which no other write touches (`written`).
         let buffer = unsafe {
-            let at = self.memory.ptr.add(Self::index(pages.start - self.start));
+            let at = self.memory.ptr.add(offset);
             AlignedBuf::lent(at, len, Arc::clone(&self.memory) as _)
         };
-        let fill = OutputFill(Some(Arc::clone(&self.memory)));
+        let required = pages.start.max(self.asked.start)..pages.end.min(self.asked.end);
+        let fill = OutputFill {
+            memory: Some(Arc::clone(&self.memory)),
+            pages,
+            required,
+            offset,
+            filled: 0..0,
+        };
         Ok((buffer, fill))
     }
 
@@ -142,18 +239,25 @@ impl ReadOutput {
             "{bytes:?} start on a page"
         );
         let start = bytes.start.max(self.start);
-        let end = bytes.end.next_multiple_of(PAGE_SIZE_U64).min(self.end());
+        let end = bytes
+            .end
+            .checked_next_multiple_of(PAGE_SIZE_U64)
+            .unwrap_or(self.end())
+            .min(self.end());
         (start < end).then_some(start..end)
     }
 
     pub(super) fn copy_in(&mut self, at: u64, bytes: &[u8]) {
-        let range = at..at + bytes.len() as u64;
+        let end = at
+            .checked_add(bytes.len() as u64)
+            .expect("copy_in range overflows u64");
+        let range = at..end;
         assert!(
             self.start <= range.start && range.end <= self.end(),
             "{range:?} lie within the output"
         );
-        self.note_written(range);
-        // SAFETY: inside the allocation, and no other write touches the range (`note_written`).
+        self.written.add_checked_non_overlapping(range);
+        // SAFETY: inside the allocation, and no other write touches the range (`written`).
         unsafe {
             let to = self.memory.ptr.add(Self::index(at - self.start));
             to.as_ptr()
@@ -177,8 +281,7 @@ impl ReadOutput {
     /// Returns the full page-rounded `Bytes` (length `padded_len`), keeping provenance over
     /// the zeroed tail padding for whole-page direct disk writes (`LandedBlock`).
     pub(super) fn into_padded_bytes(self) -> Option<Bytes> {
-        #[cfg(debug_assertions)]
-        debug_assert!(
+        assert!(
             self.padding_zeroed,
             "into_padded_bytes requires zeroed padding"
         );
@@ -188,11 +291,9 @@ impl ReadOutput {
 
     fn take_filled(self) -> Option<(OutputMemory, usize, usize)> {
         let mut memory = Arc::try_unwrap(self.memory).ok()?;
-        if *memory.incomplete.get_mut() {
+        if *memory.incomplete.get_mut() || !self.written.covers(&self.asked) {
             return None;
         }
-        #[cfg(debug_assertions)]
-        Self::assert_asked_written(&self.asked, &self.written);
         let at = Self::index(self.asked.start - self.start);
         let len = Self::index(self.asked.end - self.asked.start);
         Some((memory, at, len))
@@ -203,57 +304,88 @@ impl ReadOutput {
     }
 
     fn end(&self) -> u64 {
-        self.start + Self::padded_len(&self.asked)
+        self.end
     }
 
     fn index(within: u64) -> usize {
         usize::try_from(within).expect("an output fits in memory")
     }
-
-    #[cfg(debug_assertions)]
-    fn note_written(&mut self, range: Range<u64>) {
-        assert!(
-            self.written
-                .iter()
-                .all(|other| other.end <= range.start || range.end <= other.start),
-            "{range:?} overlaps a write before it"
-        );
-        self.written.push(range);
-    }
-
-    #[cfg(not(debug_assertions))]
-    fn note_written(&mut self, _range: Range<u64>) {}
-
-    #[cfg(debug_assertions)]
-    fn assert_asked_written(asked: &Range<u64>, written: &[Range<u64>]) {
-        let mut written = written.to_vec();
-        written.sort_by_key(|range| range.start);
-        let mut covered = asked.start;
-        for range in written {
-            if range.start <= covered {
-                covered = covered.max(range.end);
-            }
-        }
-        assert!(
-            covered >= asked.end,
-            "{asked:?} written up to {covered} only",
-        );
-    }
 }
 
-/// Drops unwritten if a lent fill fails or is abandoned, poisoning the output.
+/// Tracks contiguous initialization of a lent `AlignedBuf`; dropping without covering `required`
+/// via `finish` or calling `assume_filled` marks the output incomplete.
 #[derive(Debug)]
-pub(super) struct OutputFill(Option<Arc<OutputMemory>>);
+pub(super) struct OutputFill {
+    memory: Option<Arc<OutputMemory>>,
+    pages: Range<u64>,
+    required: Range<u64>,
+    offset: usize,
+    filled: Range<u64>,
+}
 
 impl OutputFill {
+    pub(super) fn copy_in(&mut self, buf: &mut AlignedBuf, at: u64, bytes: &[u8]) {
+        let memory = self
+            .memory
+            .as_ref()
+            .expect("OutputFill::copy_in called after finish");
+        let end = at
+            .checked_add(bytes.len() as u64)
+            .expect("OutputFill::copy_in range overflows u64");
+        assert!(
+            self.pages.start <= at && end <= self.pages.end,
+            "{at}..{end} lies within lent pages {:?}",
+            self.pages
+        );
+        assert_eq!(
+            buf.len() as u64,
+            self.pages.end - self.pages.start,
+            "lent buffer length must match OutputFill pages"
+        );
+        // SAFETY: `self.offset` was validated inside `memory` when this fill was lent.
+        let expected_ptr = unsafe { memory.ptr.add(self.offset).as_ptr() };
+        assert!(
+            std::ptr::eq(buf.as_ptr(), expected_ptr),
+            "OutputFill::copy_in must receive the AlignedBuf lent with this OutputFill"
+        );
+        if !bytes.is_empty() {
+            assert!(
+                self.filled.is_empty() || self.filled.end == at,
+                "{at}..{end} must append contiguously to {:?}",
+                self.filled
+            );
+            self.filled = if self.filled.is_empty() {
+                at..end
+            } else {
+                self.filled.start..end
+            };
+            buf.copy_in(ReadOutput::index(at - self.pages.start), bytes);
+        }
+    }
+
     pub(super) fn finish(mut self) {
-        self.0 = None;
+        if self.required.is_empty()
+            || (!self.filled.is_empty()
+                && self.filled.start <= self.required.start
+                && self.required.end <= self.filled.end)
+        {
+            self.memory = None;
+        }
+    }
+
+    /// Marks the entire lent page range (`self.pages`) as initialized and finishes the fill.
+    ///
+    /// # Safety
+    ///
+    /// Every byte of the lent `AlignedBuf` (`self.pages`) must have been initialized.
+    pub(super) unsafe fn assume_filled(mut self) {
+        self.memory = None;
     }
 }
 
 impl Drop for OutputFill {
     fn drop(&mut self) {
-        if let Some(memory) = self.0.take() {
+        if let Some(memory) = self.memory.take() {
             memory.incomplete.store(true, Ordering::Release);
         }
     }
@@ -328,7 +460,7 @@ impl OutputMemory {
             not(all(feature = "shuttle", any(test, t4_simulated)))
         )))]
         // SAFETY: `at..at + len` lies within this allocation and belongs exclusively to the
-        // just-lent disk read (`note_written`); zeroing initializes it before slice-based
+        // just-lent disk read (`claimed`); zeroing initializes it before slice-based
         // backends (`blocking` / `simulated`) form `&mut [u8]`.
         unsafe {
             self.ptr.add(at).as_ptr().write_bytes(0, len);
@@ -384,7 +516,8 @@ mod tests {
         let (mut lent, fill) = output.lend_to_disk_read(PAGE..3 * PAGE).unwrap();
         // SAFETY: the lent pages are this test's to write, as a read would.
         unsafe { lent.as_mut_ptr().write_bytes(2, 2 * PAGE as usize) };
-        fill.finish();
+        // SAFETY: all lent pages were written above.
+        unsafe { fill.assume_filled() };
         drop(lent);
         output.copy_in(3 * PAGE, &[3; 50]);
         let bytes = output.into_bytes().unwrap();
@@ -392,6 +525,41 @@ mod tests {
         expected.extend(vec![2; 2 * PAGE as usize]);
         expected.extend(vec![3; 50]);
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn finishing_lent_fill_without_writing_rejects_uninitialized_output() {
+        let mut output = ReadOutput::new(0..PAGE).unwrap();
+        let (lent, fill) = output.lend(0..PAGE).unwrap();
+        fill.finish();
+        drop(lent);
+        assert!(output.into_bytes().is_none());
+
+        let mut output = ReadOutput::new(0..PAGE).unwrap();
+        let (lent, fill) = output.lend(0..PAGE).unwrap();
+        fill.finish();
+        drop(lent);
+        assert!(!output.filled_in_place());
+
+        let mut output = ReadOutput::new_zeroed_padding(0..100).unwrap();
+        let (lent, fill) = output.lend(0..PAGE).unwrap();
+        fill.finish();
+        drop(lent);
+        assert!(output.into_padded_bytes().is_none());
+
+        let mut partial = ReadOutput::new(0..PAGE).unwrap();
+        let (mut lent, mut fill) = partial.lend(0..PAGE).unwrap();
+        fill.copy_in(&mut lent, 0, &[4; 100]);
+        fill.finish();
+        drop(lent);
+        assert!(partial.into_bytes().is_none());
+
+        let mut exact = ReadOutput::new(10..110).unwrap();
+        let (mut lent, mut fill) = exact.lend(0..PAGE).unwrap();
+        fill.copy_in(&mut lent, 10, &[9; 100]);
+        fill.finish();
+        drop(lent);
+        assert_eq!(exact.into_bytes().unwrap(), vec![9; 100]);
     }
 
     #[test]
@@ -486,10 +654,113 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "overlaps a write before it")]
-    #[cfg(debug_assertions)]
     fn overlapping_writes_are_refused() {
         let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
         let (_lent, _fill) = output.lend(0..PAGE).unwrap();
         output.copy_in(PAGE - 1, &[0; 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps a write before it")]
+    fn overlapping_higher_offset_write_is_refused() {
+        let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
+        let (_lent, _fill) = output.lend(PAGE..2 * PAGE).unwrap();
+        output.copy_in(PAGE - 1, &[0; 2]);
+    }
+
+    #[test]
+    fn ranges_near_u64_max_are_checked_without_overflow() {
+        let top_page_boundary = u64::MAX - (PAGE - 1);
+
+        for invalid in [
+            (u64::MAX - 8191)..(u64::MAX - 10),
+            (u64::MAX - 100)..u64::MAX,
+            top_page_boundary..top_page_boundary,
+            top_page_boundary..u64::MAX,
+            Range {
+                start: 100,
+                end: 50,
+            },
+        ] {
+            assert!(
+                matches!(
+                    ReadOutput::padded_len(&invalid),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "expected InvalidArgument for {invalid:?}"
+            );
+            assert!(
+                matches!(
+                    ReadOutput::new(invalid.clone()),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "expected ReadOutput::new Err for {invalid:?}"
+            );
+        }
+
+        // Highest representable single-page range ends at `top_page_boundary`.
+        let high_asked = (top_page_boundary - PAGE + 13)..(top_page_boundary - 7);
+        assert_eq!(ReadOutput::padded_len(&high_asked).unwrap(), PAGE);
+        let mut output = ReadOutput::new(high_asked.clone()).unwrap();
+        let payload = vec![0xAB; (high_asked.end - high_asked.start) as usize];
+        output.copy_in(high_asked.start, &payload);
+        assert_eq!(output.into_bytes().unwrap(), payload);
+    }
+
+    #[test]
+    fn pages_over_near_u64_max_does_not_overflow() {
+        let top_end = u64::MAX - (PAGE - 1);
+        let top_start = top_end - 2 * PAGE;
+        let output = ReadOutput::new((top_start + 5)..(top_end - 3)).unwrap();
+
+        assert_eq!(
+            output.pages_over(top_start..u64::MAX),
+            Some(top_start..top_end)
+        );
+        assert_eq!(
+            output.pages_over((top_start + PAGE)..(u64::MAX - 10)),
+            Some((top_start + PAGE)..top_end)
+        );
+        assert_eq!(output.pages_over(top_end..u64::MAX), None);
+        assert_eq!(output.pages_over(top_start..top_start), None);
+    }
+
+    #[test]
+    fn incomplete_fills_are_rejected_in_all_builds() {
+        assert!(ReadOutput::new(0..100).unwrap().into_bytes().is_none());
+        assert!(!ReadOutput::new(0..100).unwrap().filled_in_place());
+        assert!(
+            ReadOutput::new_zeroed_padding(0..100)
+                .unwrap()
+                .into_padded_bytes()
+                .is_none()
+        );
+
+        // Missing head byte.
+        let mut missing_head = ReadOutput::new(10..100).unwrap();
+        missing_head.copy_in(11, &[1; 89]);
+        assert!(missing_head.into_bytes().is_none());
+
+        // Missing tail byte.
+        let mut missing_tail = ReadOutput::new(10..100).unwrap();
+        missing_tail.copy_in(10, &[2; 89]);
+        assert!(missing_tail.into_bytes().is_none());
+
+        // Missing interior byte.
+        let mut missing_middle = ReadOutput::new(0..200).unwrap();
+        missing_middle.copy_in(0, &[3; 100]);
+        missing_middle.copy_in(101, &[4; 99]);
+        assert!(missing_middle.into_bytes().is_none());
+
+        // Bridging an interior gap coalesces intervals and succeeds.
+        let mut bridged = ReadOutput::new(0..200).unwrap();
+        bridged.copy_in(0, &[3; 100]);
+        bridged.copy_in(101, &[4; 99]);
+        bridged.copy_in(100, &[5; 1]);
+        assert_eq!(bridged.written.ranges.len(), 1);
+        let bytes = bridged.into_bytes().unwrap();
+        assert_eq!(&bytes[..100], &[3; 100]);
+        assert_eq!(bytes[100], 5);
+        assert_eq!(&bytes[101..], &[4; 99]);
     }
 }
