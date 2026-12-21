@@ -1,0 +1,298 @@
+# Comments on a PR when a merge-queue run of its checks fails.
+#
+# The merge queue runs CI on a temporary `gh-readonly-queue/<base>/pr-<N>-<sha>` commit, not on the
+# PR head, so its check runs never appear on the PR. When one fails GitHub only notes in the timeline
+# that the PR was removed from the queue, with no link to the failure. This workflow posts the failed
+# jobs on the PR so the author sees why.
+#
+# Each PR keeps one such comment. Every report lists the failed jobs of all queue workflows on the
+# same queue commit and replaces the previous bot comment, rather than editing it, so that the
+# author is notified each time the PR drops out of the queue.
+#
+# It reports only once the PR has left the queue without merging, and only for the PR's latest queue
+# entry. When a PR ahead fails, GitHub rebuilds the entries behind it on new queue commits without
+# cancelling their old runs, so a failure on an old entry is not the queued PR's.
+#
+# It runs from the default branch with the base repository's token, reads only run metadata, and
+# never checks out code.
+
+name: Merge Queue Failure Report
+
+on:
+  workflow_run:
+    workflows:
+      - "Rust CI"
+      - "Benchmarks"
+      - "PR Labels"
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  # Extract the PR number before entering the concurrency group so reports from separate queue
+  # entries (different base SHAs) for the same PR serialize against each other.
+  resolve:
+    if: >-
+      github.event.workflow_run.event == 'merge_group'
+      && (github.event.workflow_run.conclusion == 'failure'
+          || github.event.workflow_run.conclusion == 'timed_out')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      base: ${{ steps.parse.outputs.base }}
+      pr-number: ${{ steps.parse.outputs.pr-number }}
+    steps:
+      - name: Parse merge-queue branch
+        id: parse
+        shell: bash
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -Eeuo pipefail
+
+          # The queue branch is `gh-readonly-queue/<base>/pr-<N>-<base sha>`: the PR that the entry
+          # would merge is the last one in the group.
+          if [[ ! "$HEAD_BRANCH" =~ ^gh-readonly-queue/(.+)/pr-([0-9]+)-[0-9a-f]+$ ]]; then
+            echo "Not a merge-queue branch: $HEAD_BRANCH"
+            exit 0
+          fi
+          base="${BASH_REMATCH[1]}"
+          pr_number="${BASH_REMATCH[2]}"
+          if [[ "$base" == *$'\n'* || "$base" == *$'\r'* ]]; then
+            echo "Invalid base branch name"
+            exit 0
+          fi
+
+          {
+            echo "base=${base}"
+            echo "pr-number=${pr_number}"
+          } >> "$GITHUB_OUTPUT"
+
+  report:
+    needs: resolve
+    if: needs.resolve.outputs.pr-number != ''
+    # Serialize all reports for one PR across simultaneous workflow failures and separate queue
+    # entries. `queue: max` keeps newer pending reports from being displaced by a late failure on
+    # an older entry.
+    concurrency:
+      group: merge-queue-failure-pr-${{ needs.resolve.outputs.pr-number }}
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read # to list the failed jobs of the merge-queue runs
+      pull-requests: write # to comment on the PR
+    steps:
+      - name: Collect failed jobs and report on PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ needs.resolve.outputs.base }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr-number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
+          TRIGGER_WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          TRIGGER_RUN_URL: ${{ github.event.workflow_run.html_url }}
+          TRIGGER_CREATED_AT: ${{ github.event.workflow_run.created_at }}
+        run: |
+          set -Eeuo pipefail
+
+          BRANCH_PREFIX="gh-readonly-queue/${BASE}/pr-${PR_NUMBER}-"
+          COMMENT_MARKER="<!-- merge-queue-failure -->"
+
+          # Bound pagination to runs created from 24 hours before this run onward so a busy repo
+          # never walks years of history while still covering clock skew and PR-ahead rebuilds.
+          CREATED_SINCE="$(jq -rn --arg ts "$TRIGGER_CREATED_AT" '
+            if ($ts | length) > 0 then
+              try (($ts | fromdateiso8601 - 86400) | todateiso8601) catch ""
+            else
+              ""
+            end
+          ')"
+
+          # Call directly (never via `||` or `if`) so API or jq errors fail closed under `set -e`
+          # instead of suppressing errexit and publishing with unknown freshness.
+          require_latest_entry() {
+            local api_args=(
+              --paginate
+              -X GET "repos/${REPO}/actions/runs"
+              -f event=merge_group
+              -f per_page=100
+            )
+            if [[ -n "$CREATED_SINCE" ]]; then
+              api_args+=(-f "created=>=${CREATED_SINCE}")
+            fi
+
+            local runs_pages latest_sha
+            runs_pages="$(gh api "${api_args[@]}")"
+            latest_sha="$(jq -rs --arg prefix "$BRANCH_PREFIX" '
+              [.[].workflow_runs[]?
+               | select((.head_branch // "") | startswith($prefix))]
+              | sort_by([(.created_at // ""), (.id // 0)])
+              | last
+              | .head_sha // empty
+            ' <<<"$runs_pages")"
+
+            if [[ -z "$latest_sha" ]]; then
+              echo "::error::Could not determine latest merge-queue entry for #${PR_NUMBER} (${BRANCH_PREFIX}); suppressing report."
+              exit 1
+            fi
+            if [[ "$latest_sha" != "$HEAD_SHA" ]]; then
+              echo "Stale queue entry ${HEAD_SHA}: the latest entry of #${PR_NUMBER} is ${latest_sha}"
+              exit 0
+            fi
+          }
+
+          # A failure on an older queue entry of this PR is stale: the queue has since rebuilt or
+          # re-queued it, and a run on the latest entry reports for it.
+          require_latest_entry
+
+          # Report only once the PR has left the queue unmerged. GitHub removes the entry when a
+          # required check fails, which can land just after this run starts, so wait briefly for an
+          # entry on this commit to go. An entry on another commit is a newer one, still queued.
+          for attempt in $(seq 1 12); do
+            STATE="$(gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR_NUMBER" \
+              -f query='query($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $number) { state mergeQueueEntry { headCommit { oid } } }
+                }
+              }' \
+              | jq -r '.data.repository.pullRequest
+                       | if . == null then "MISSING none"
+                         elif .mergeQueueEntry == null then "\(.state) none"
+                         else "\(.state) \(.mergeQueueEntry.headCommit.oid // "pending")"
+                         end')"
+            read -r PR_STATE ENTRY_SHA <<<"$STATE"
+            if [[ "$PR_STATE" != "OPEN" ]]; then
+              echo "#${PR_NUMBER} is ${PR_STATE}"
+              exit 0
+            fi
+            [[ "$ENTRY_SHA" == "none" ]] && break
+            if [[ "$ENTRY_SHA" != "$HEAD_SHA" || "$attempt" == 12 ]]; then
+              echo "#${PR_NUMBER} is still queued on ${ENTRY_SHA}"
+              exit 0
+            fi
+            sleep 15
+          done
+
+          # Re-check after waiting in case the PR was re-queued and evicted on a newer entry while
+          # this job slept.
+          require_latest_entry
+
+          # Every failed or timed-out queue workflow on this commit, including ones that finished
+          # before this run. Always include the triggering run if eventual consistency omits it.
+          FAILED_RUNS_JSON="$(gh api --paginate -X GET "repos/${REPO}/actions/runs" \
+            -f event=merge_group -f "head_sha=${HEAD_SHA}" -f per_page=100 \
+            | jq -s '[.[].workflow_runs[]?
+                      | select(.conclusion == "failure" or .conclusion == "timed_out")
+                      | {id, name: (.name // ""), html_url: (.html_url // "")}]
+                     | unique_by(.id)')"
+          if [[ "$TRIGGER_RUN_ID" =~ ^[0-9]+$ ]]; then
+            FAILED_RUNS_JSON="$(jq \
+              --argjson id "$TRIGGER_RUN_ID" \
+              --arg name "$TRIGGER_WORKFLOW_NAME" \
+              --arg url "$TRIGGER_RUN_URL" \
+              'if any(.[]; .id == $id) then .
+               else (. + [{id: $id, name: $name, html_url: $url}] | unique_by(.id))
+               end' \
+              <<<"$FAILED_RUNS_JSON")"
+          fi
+
+          # Collect each failed workflow run and its failed/timed-out jobs as structured JSON so
+          # tabs, newlines, backslashes, or empty names never corrupt links.
+          SECTIONS_JSON="[]"
+          while IFS= read -r run_json; do
+            [[ -n "$run_json" ]] || continue
+            run_id="$(jq -r '.id' <<<"$run_json")"
+            jobs_pages="$(gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100")"
+            failed_jobs_json="$(jq -s '
+              [.[].jobs[]?
+               | select(.conclusion == "failure" or .conclusion == "timed_out")
+               | {name: (.name // ""), html_url: (.html_url // "")}]
+            ' <<<"$jobs_pages")"
+            SECTIONS_JSON="$(jq -n \
+              --argjson sections "$SECTIONS_JSON" \
+              --argjson run "$run_json" \
+              --argjson jobs "$failed_jobs_json" \
+              '$sections + [{run: $run, jobs: $jobs}]')"
+          done < <(jq -c '.[]' <<<"$FAILED_RUNS_JSON")
+
+          # Repeat the freshness check immediately before publishing so an entry that went stale
+          # while collecting jobs does not post.
+          require_latest_entry
+
+          jq -rn \
+            --arg marker "$COMMENT_MARKER" \
+            --arg head_sha "${HEAD_SHA:0:10}" \
+            --arg base "$BASE" \
+            --argjson sections "$SECTIONS_JSON" '
+            def clean_text:
+              tostring | gsub("[\r\n\t]+"; " ") | sub("^ +"; "") | sub(" +$"; "");
+            def md_label($fallback):
+              clean_text
+              | if length == 0 then $fallback else . end
+              | gsub("(?<c>[\\\\\\[\\]`*_~|<>])"; "\\\(.c)");
+            def md_url:
+              clean_text
+              | gsub(" "; "%20")
+              | gsub("\\("; "%28")
+              | gsub("\\)"; "%29");
+            def md_link($label; $url; $fallback):
+              ($label | md_label($fallback)) as $l
+              | ($url | md_url) as $u
+              | if ($u | length) > 0 then "[\($l)](\($u))" else $l end;
+            def code_span:
+              clean_text as $s
+              | ([$s | scan("`+") | length] | max // 0) as $max_ticks
+              | ("`" * ($max_ticks + 1)) as $fence
+              | if ($s | startswith("`")) or ($s | endswith("`"))
+                   or ($s | startswith(" ")) or ($s | endswith(" ")) then
+                  "\($fence) \($s) \($fence)"
+                else
+                  "\($fence)\($s)\($fence)"
+                end;
+
+            $marker,
+            "### Merge queue checks failed",
+            "",
+            "This PR was removed from the merge queue because checks failed on \($head_sha | code_span),",
+            "this PR merged onto the latest \($base | code_span) and any PRs ahead of it in the queue. These",
+            "checks do not appear on the PR itself.",
+            "",
+            (
+              $sections[]
+              | "\(md_link(.run.name; .run.html_url; "Workflow #\(.run.id)")):",
+                "",
+                (
+                  if (.jobs | length) > 0 then
+                    .jobs[] | "- \(md_link(.name; .html_url; "Unnamed job"))"
+                  else
+                    "- (no individual failed job recorded; see workflow run above)"
+                  end
+                ),
+                ""
+            ),
+            "If the PR'\''s own checks pass, the failure usually comes from a change that landed on",
+            "\($base | code_span) since the PR branched: merge \($base | code_span) into the PR to reproduce it."
+          ' > comment.md
+
+          # Identify prior failure comments owned by github-actions[bot] only so human comments
+          # quoting the report are never deleted. Post the replacement first so a transient POST
+          # error cannot leave the PR without a report, then delete the superseded bot comments.
+          PRIOR_COMMENT_IDS="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
+            | jq -rs --arg marker "$COMMENT_MARKER" '
+                [.[][]?
+                 | select((.user.login // "") == "github-actions[bot]"
+                          and (.user.type // "") == "Bot"
+                          and ((.body // "") | startswith($marker + "\n") or startswith($marker + "\r\n")))
+                 | .id]
+                | .[]')"
+
+          jq -Rs '{body: .}' comment.md \
+            | gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" --input - >/dev/null
+
+          while IFS= read -r comment_id; do
+            [[ -n "$comment_id" ]] || continue
+            gh api -X DELETE "repos/${REPO}/issues/comments/${comment_id}" >/dev/null
+          done <<<"$PRIOR_COMMENT_IDS"
