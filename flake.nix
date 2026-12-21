@@ -282,6 +282,36 @@
                 // {
                   cargoArtifacts = verusArtifacts;
                   doInstallCargoArtifacts = false;
+                  buildPhaseCargoCommand = ''
+                    log="$(mktemp)"
+                    trap 'rm -f "$log"' EXIT
+                    set -o pipefail
+                    cargo verus focus ${verusArgs.cargoExtraArgs} 2>&1 | tee "$log"
+                    awk -v min_verified=96 '
+                      /verification results:: [0-9]+ verified, [0-9]+ errors/ {
+                        found = 1
+                        line = $0
+                        sub(/.*verification results:: /, "", line)
+                        verified += line + 0
+                        sub(/^[0-9]+ verified, /, "", line)
+                        errors += line + 0
+                      }
+                      END {
+                        if (!found) {
+                          print "proofs check: missing Verus verification results summary" > "/dev/stderr"
+                          exit 1
+                        }
+                        if (errors != 0) {
+                          printf "proofs check: Verus reported %d errors\n", errors > "/dev/stderr"
+                          exit 1
+                        }
+                        if (verified < min_verified) {
+                          printf "proofs check: only %d verified items (expected at least %d)\n", verified, min_verified > "/dev/stderr"
+                          exit 1
+                        }
+                      }
+                    ' "$log"
+                  '';
                 }
               );
               # Every test, not a name filter: the concurrent ones run only in this build.

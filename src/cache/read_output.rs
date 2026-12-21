@@ -11,6 +11,7 @@ use bytes::Bytes;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
+use super::page_align::PageAlign;
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::{PAGE_SIZE, PAGE_SIZE_U64};
@@ -88,63 +89,6 @@ impl OutputLayout {
             &&& Self::is_padded_bounds(self.asked_start, self.asked_end, self.start, self.end)
             &&& self.end - self.start == self.alloc_len
         }
-
-        proof fn lemma_page_mask(value: u64)
-            ensures
-                ((value & sub(PAGE_SIZE_U64, 1)) == 0) <==> (value % PAGE_SIZE_U64 == 0),
-                (value & !sub(PAGE_SIZE_U64, 1)) == value - value % PAGE_SIZE_U64,
-                (value & !sub(PAGE_SIZE_U64, 1)) % PAGE_SIZE_U64 == 0,
-        {
-            let mask = sub(PAGE_SIZE_U64, 1);
-            assert((((value & mask) == 0) <==> (value % 4096u64 == 0))
-                && (value & !mask) == sub(value, value % 4096u64)
-                && (value & !mask) % 4096u64 == 0) by (bit_vector)
-                requires
-                    mask == 4095u64,
-            ;
-        }
-    }
-
-    #[cfg_attr(verus_only, verus_spec(aligned =>
-        ensures
-            aligned <==> value % PAGE_SIZE_U64 == 0,
-    ))]
-    fn is_page_aligned(value: u64) -> bool {
-        #[cfg(verus_only)]
-        proof! {
-            Self::lemma_page_mask(value);
-        }
-        (value & (PAGE_SIZE_U64 - 1)) == 0
-    }
-
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures
-            result == value - value % PAGE_SIZE_U64,
-            result % PAGE_SIZE_U64 == 0,
-    ))]
-    fn align_down_page(value: u64) -> u64 {
-        #[cfg(verus_only)]
-        proof! {
-            Self::lemma_page_mask(value);
-        }
-        value & !(PAGE_SIZE_U64 - 1)
-    }
-
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures
-            match result {
-                Some(aligned) => {
-                    &&& aligned >= value
-                    &&& aligned % PAGE_SIZE_U64 == 0
-                    &&& aligned - value < PAGE_SIZE_U64
-                    &&& (value % PAGE_SIZE_U64 == 0 ==> aligned == value)
-                }
-                None => value + PAGE_SIZE_U64 - 1 > u64::MAX,
-            },
-    ))]
-    fn align_up_page(value: u64) -> Option<u64> {
-        let sum = value.checked_add(PAGE_SIZE_U64 - 1)?;
-        Some(Self::align_down_page(sum))
     }
 
     #[cfg_attr(verus_only, verus_spec(bounds =>
@@ -169,11 +113,11 @@ impl OutputLayout {
         if asked_start > asked_end {
             return Err(LayoutError::StartExceedsEnd);
         }
-        let start = Self::align_down_page(asked_start);
+        let start = PageAlign::down(asked_start);
         let Some(min_end) = start.checked_add(PAGE_SIZE_U64) else {
             return Err(LayoutError::OverflowsU64);
         };
-        let Some(rounded_end) = Self::align_up_page(asked_end) else {
+        let Some(rounded_end) = PageAlign::up(asked_end) else {
             return Err(LayoutError::OverflowsU64);
         };
         let end = rounded_end.max(min_end);
@@ -390,8 +334,8 @@ impl OutputLayout {
         let Some(len) = NonZeroU32::new(len) else {
             return Err(LoanError::InvalidLength);
         };
-        if !Self::is_page_aligned(pages_start)
-            || !Self::is_page_aligned(pages_end)
+        if !PageAlign::is_aligned(pages_start)
+            || !PageAlign::is_aligned(pages_end)
             || pages_start < self.start
             || pages_end > self.end
         {
@@ -426,7 +370,7 @@ impl OutputLayout {
             use_type_invariant(self);
         }
         let start = bytes_start.max(self.start);
-        let rounded_end = match Self::align_up_page(bytes_end) {
+        let rounded_end = match PageAlign::up(bytes_end) {
             Some(aligned) => aligned,
             None => self.end,
         };
@@ -636,7 +580,7 @@ impl ReadOutput {
 
     pub(super) fn pages_over(&self, bytes: Range<u64>) -> Option<Range<u64>> {
         assert!(
-            OutputLayout::is_page_aligned(bytes.start),
+            PageAlign::is_aligned(bytes.start),
             "{bytes:?} start on a page"
         );
         self.layout

@@ -1,196 +1,11 @@
+use std::ops::Range;
+
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
 use crate::PAGE_SIZE_U32;
-use crate::PAGE_SIZE_U64;
-
-#[cfg_attr(verus_only, verus_spec(result =>
-    requires
-        alignment > 0,
-        alignment & sub(alignment, 1) == 0,
-
-    ensures
-        result <= value,
-        result & sub(alignment, 1) == 0,
-        value - result < alignment,
-        value & sub(alignment, 1) == 0 ==> result == value,
-))]
-fn align_down_u64(value: u64, alignment: u64) -> u64 {
-    let mask = alignment - 1;
-    let result = value & !mask;
-
-    #[cfg(verus_only)]
-    proof! {
-        assert(result <= value) by (bit_vector)
-            requires
-                alignment > 0,
-                alignment & sub(alignment, 1) == 0,
-                result == value & !sub(alignment, 1),
-        ;
-        assert(result & sub(alignment, 1) == 0u64) by (bit_vector)
-            requires
-                alignment > 0,
-                alignment & sub(alignment, 1) == 0,
-                result == value & !sub(alignment, 1),
-        ;
-        assert(value - result < alignment) by (bit_vector)
-            requires
-                alignment > 0,
-                alignment & sub(alignment, 1) == 0,
-                result == value & !sub(alignment, 1),
-                result <= value,
-        ;
-        assert(value & sub(alignment, 1) == 0 ==> result == value) by (bit_vector)
-            requires
-                alignment > 0,
-                alignment & sub(alignment, 1) == 0,
-                result == value & !sub(alignment, 1),
-        ;
-    }
-
-    result
-}
-
-#[cfg_attr(verus_only, verus_spec(result =>
-    requires
-        alignment > 0,
-        alignment & sub(alignment, 1) == 0,
-    ensures
-        result.is_some() ==> result.unwrap() >= value,
-        result.is_some() ==> result.unwrap() & sub(alignment, 1) == 0,
-        result.is_some() ==> result.unwrap() - value < alignment,
-        result.is_some() ==> (value & sub(alignment, 1) == 0 ==> result.unwrap() == value),
-        result.is_none() ==> value + alignment > u64::MAX,
-))]
-fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
-    let mask = alignment - 1;
-    let sum = value.checked_add(mask)?;
-    let result = sum & !mask;
-
-    #[cfg(verus_only)]
-    proof! {
-        assert(result >= value) by (bit_vector)
-            requires
-                alignment > 0,
-                alignment & sub(alignment, 1) == 0,
-                sum == add(value, sub(alignment, 1)),
-                sum >= value,
-                result == sum & !sub(alignment, 1),
-        ;
-        assert(result & sub(alignment, 1) == 0u64) by (bit_vector)
-            requires
-                alignment > 0,
-                alignment & sub(alignment, 1) == 0,
-                result == sum & !sub(alignment, 1),
-        ;
-        assert(result - value < alignment) by (bit_vector)
-            requires
-                alignment > 0,
-                alignment & sub(alignment, 1) == 0,
-                sum == add(value, sub(alignment, 1)),
-                sum >= value,
-                result == sum & !sub(alignment, 1),
-                result >= value,
-        ;
-        assert(value & sub(alignment, 1) == 0 ==> result == value) by (bit_vector)
-            requires
-                alignment > 0,
-                alignment & sub(alignment, 1) == 0,
-                sum == add(value, sub(alignment, 1)),
-                sum >= value,
-                result == sum & !sub(alignment, 1),
-        ;
-    }
-
-    Some(result)
-}
-
-#[cfg_attr(verus_only, verus_verify)]
-#[derive(Clone, Copy)]
-pub(super) struct RangeRequestU32 {
-    pub(super) start: u32,
-    pub(super) len: u32,
-    pub(super) end: u32,
-}
-
-#[cfg_attr(verus_only, verus_verify)]
-impl RangeRequestU32 {
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures
-            result.is_some() ==> result.unwrap().start == start,
-            result.is_some() ==> result.unwrap().len == len,
-            result.is_some() ==> result.unwrap().end >= start,
-            result.is_some() ==> result.unwrap().end - start == len,
-            result.is_none() ==> start + len > u32::MAX,
-    ))]
-    pub(super) fn from_u32(start: u32, len: u32) -> Option<Self> {
-        let end = start.checked_add(len)?;
-        Some(Self { start, len, end })
-    }
-
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures
-            result.is_some() ==> result.unwrap().start == self.start,
-            result.is_some() ==> result.unwrap().len == self.len,
-            result.is_some() ==> result.unwrap().end == self.end,
-            result.is_some() ==> result.unwrap().end <= upper_bound,
-            result.is_none() ==> self.end > upper_bound,
-    ))]
-    pub(super) fn checked_against(self, upper_bound: u32) -> Option<CheckedRangeU32> {
-        if self.end > upper_bound {
-            return None;
-        }
-        Some(CheckedRangeU32 {
-            start: self.start,
-            len: self.len,
-            end: self.end,
-        })
-    }
-}
-
-#[cfg_attr(verus_only, verus_verify)]
-#[derive(Clone, Copy)]
-pub(super) struct CheckedRangeU32 {
-    pub(super) start: u32,
-    pub(super) len: u32,
-    pub(super) end: u32,
-}
-
-#[cfg_attr(verus_only, verus_verify)]
-impl CheckedRangeU32 {
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures
-            result == self.start,
-    ))]
-    fn start(self) -> u32 {
-        self.start
-    }
-
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures
-            result == self.len,
-    ))]
-    fn len(self) -> u32 {
-        self.len
-    }
-
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures
-            result == self.end,
-    ))]
-    fn end(self) -> u32 {
-        self.end
-    }
-
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures
-            result <==> self.len == 0,
-    ))]
-    fn is_empty(self) -> bool {
-        self.len == 0
-    }
-}
+use crate::cache::page_align::PageAlign;
 
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,20 +35,20 @@ impl PageWindow {
 
     #[cfg_attr(verus_only, verus_spec(window =>
         requires
-            range.end == range.start + range.len,
+            bytes.start <= bytes.end,
         ensures
-            range.end + PAGE_SIZE_U32 <= u32::MAX + 1 ==> window is Some,
-            window is Some ==> window->0.len() == range.len,
-            window is Some && range.len > 0 ==> {
+            bytes.end + PAGE_SIZE_U32 <= u32::MAX + 1 ==> window is Some,
+            window is Some ==> window->0.len() == bytes.end - bytes.start,
+            window is Some && bytes.start < bytes.end ==> {
                 let pages = window->0;
                 &&& pages.first_byte() % PAGE_SIZE_U32 == 0
                 &&& pages.buffer_len() % PAGE_SIZE_U32 == 0
-                &&& pages.first_byte() <= range.start
-                &&& range.end <= pages.first_byte() + pages.buffer_len() < range.end + PAGE_SIZE_U32
+                &&& pages.first_byte() <= bytes.start
+                &&& bytes.end <= pages.first_byte() + pages.buffer_len() < bytes.end + PAGE_SIZE_U32
             },
     ))]
-    pub(super) fn of(range: CheckedRangeU32) -> Option<Self> {
-        if range.is_empty() {
+    pub(super) fn of(bytes: Range<u32>) -> Option<Self> {
+        if bytes.start >= bytes.end {
             return Some(Self {
                 first_byte: 0,
                 buffer_len: 0,
@@ -241,28 +56,16 @@ impl PageWindow {
                 len: 0,
             });
         }
-        #[cfg(verus_only)]
-        proof! {
-            assert(PAGE_SIZE_U64 & sub(PAGE_SIZE_U64, 1) == 0) by (compute_only);
-        }
-        let first_byte = align_down_u64(u64::from(range.start()), PAGE_SIZE_U64);
-        let last_byte = align_up_u64(u64::from(range.end()), PAGE_SIZE_U64)?;
+        let first_byte = PageAlign::down(u64::from(bytes.start));
+        let last_byte = PageAlign::up(u64::from(bytes.end))?;
         let buffer_len = u32::try_from(last_byte - first_byte).ok()?;
-        #[cfg(verus_only)]
-        proof! {
-            assert(first_byte % 4096 == 0 && last_byte % 4096 == 0) by (bit_vector)
-                requires
-                    first_byte & 4095 == 0,
-                    last_byte & 4095 == 0,
-            ;
-        }
-        // `first_byte` is at most `range.start()`, a `u32`.
+        // `first_byte` is at most `bytes.start`, a `u32`.
         let first_byte = first_byte as u32;
         Some(Self {
             first_byte,
             buffer_len,
-            start: range.start() - first_byte,
-            len: range.len(),
+            start: bytes.start - first_byte,
+            len: bytes.end - bytes.start,
         })
     }
 
@@ -309,8 +112,7 @@ mod tests {
     const PAGE: u32 = PAGE_SIZE as u32;
 
     fn window(start: u32, len: u32) -> PageWindow {
-        let range = RangeRequestU32::from_u32(start, len).unwrap();
-        PageWindow::of(range.checked_against(u32::MAX).unwrap()).unwrap()
+        PageWindow::of(start..start + len).unwrap()
     }
 
     #[test]
@@ -328,5 +130,10 @@ mod tests {
         assert_eq!(window(PAGE - 1, 2), expect(0, 2 * PAGE, PAGE - 1, 2));
         assert_eq!(window(PAGE + 5, 10), expect(PAGE, PAGE, 5, 10));
         assert_eq!(window(PAGE + 5, 10).first_byte(), PAGE);
+        assert_eq!(PageWindow::of(0..u32::MAX), None);
+        assert_eq!(
+            PageWindow::of(PAGE..u32::MAX),
+            Some(expect(PAGE, u32::MAX - PAGE + 1, 0, u32::MAX - PAGE))
+        );
     }
 }
