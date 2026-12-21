@@ -25,15 +25,6 @@ pub use cache::{
 pub use cache::{FileHandle, T4Caching, T4CachingBuilder};
 pub use io::error::{Error, Result};
 
-#[cfg(feature = "__bench")]
-#[doc(hidden)]
-pub mod __bench {
-    pub use crate::io::aligned_buf::AlignedBuf;
-    pub use crate::io::file_system::OpenFile;
-    pub use crate::io::io_task::{FilePosition, PageWrite};
-    pub use crate::io::io_worker::IoWorker;
-}
-
 #[cfg(all(unix, feature = "__fuzz"))]
 #[doc(hidden)]
 pub mod __fuzz {

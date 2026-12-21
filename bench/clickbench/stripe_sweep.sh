@@ -21,7 +21,7 @@ mounts=(/mnt/t4/[0-9]*)
 LOCAL=${mounts[0]}/data/hits.parquet
 OUT=${OUT:-$HOME/t4-results/stripe-sweep-$(date +%Y%m%d-%H%M%S)}
 
-cargo build --release -p t4-bench --bin replay_reads
+cargo build --release -p t4-bench --features query-bench --bin replay_reads
 mkdir -p "$OUT" "$(dirname "$LOCAL")"
 [ -e "$LOCAL" ] || gcloud storage cp gs://t4-bench-us-east4/clickbench/hits.parquet "$LOCAL"
 drives=()

@@ -1,7 +1,7 @@
 //! No range is fetched twice, so through t4 every block comes from the remote.
 //!
 //! ```text
-//! cargo run --release -p t4-bench --bin fetch_ranges -- \
+//! cargo run --release -p t4-bench --features query-bench --bin fetch_ranges -- \
 //!     --location s3://t4-bench-xiangpeng-use1/clickbench/copies/ --http ktls \
 //!     --in-flight 128 --range-mib 8 --gib 64 \
 //!     --cache-policy memory --cache-memory-mib 32768 \

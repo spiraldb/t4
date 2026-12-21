@@ -314,9 +314,8 @@ struct ColdReads {
 }
 
 impl ColdReads {
-    /// foyer fills one block at a time, so its flushers keep up.
     async fn fill(&self) -> Result<Duration, Error> {
-        let at_once = if matches!(*self.cache, DiskCache::Foyer(_)) {
+        let at_once = if self.cache.fills_serially() {
             1
         } else {
             self.in_flight

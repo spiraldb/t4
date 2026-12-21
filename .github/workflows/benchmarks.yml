@@ -261,6 +261,8 @@ jobs:
 
       # Build on all cores BEFORE setup-metal.sh pins background processes to HOUSEKEEPING_CPUS.
       - name: Build head benchmark binaries
+        env:
+          INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
         run: |
           set -Eeuo pipefail
           if command -v sccache >/dev/null 2>&1; then
@@ -268,9 +270,14 @@ jobs:
           else
             unset RUSTC_WRAPPER
           fi
+          extra=()
+          if [[ "$INCLUDE_COMPETITORS" == "true" ]]; then
+            extra+=(--include-competitors)
+          fi
           python3 "$RUNNER_TEMP/bench-ci/run-suite.py" build \
             --repo-root "$GITHUB_WORKSPACE" \
-            --out-dir "$RUNNER_TEMP/bins-head"
+            --out-dir "$RUNNER_TEMP/bins-head" \
+            "${extra[@]}"
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats || true
           fi
@@ -280,6 +287,7 @@ jobs:
         env:
           BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
           HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+          INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
         run: |
           set -Eeuo pipefail
           trap 'git checkout --force "$HEAD_SHA"' EXIT
@@ -288,10 +296,15 @@ jobs:
           else
             unset RUSTC_WRAPPER
           fi
+          extra=()
+          if [[ "$INCLUDE_COMPETITORS" == "true" ]]; then
+            extra+=(--include-competitors)
+          fi
           git checkout --force "$BASE_SHA"
           python3 "$RUNNER_TEMP/bench-ci/run-suite.py" build \
             --repo-root "$GITHUB_WORKSPACE" \
-            --out-dir "$RUNNER_TEMP/bins-base"
+            --out-dir "$RUNNER_TEMP/bins-base" \
+            "${extra[@]}"
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats || true
           fi

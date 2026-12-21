@@ -35,7 +35,7 @@ PARTS=${PARTS:-100}
 DATA=/mnt/t4/0/data
 TPCH_TABLES=(region nation supplier customer part partsupp orders lineitem)
 
-cargo build --release -p t4-bench --bin to_vortex
+cargo build --release -p t4-bench --features query-bench --bin to_vortex
 to_vortex=target/release/to_vortex
 tpchgen=target/tools/bin/tpchgen-cli
 command -v aws >/dev/null || aws() { nix run nixpkgs#awscli2 -- "$@"; }

@@ -1,7 +1,7 @@
 //! DataFusion keeps the footers that setup reads, so a cold query run reads only data.
 //!
 //! ```text
-//! cargo run --release -p t4-bench --bin run_queries -- \
+//! cargo run --release -p t4-bench --features query-bench --bin run_queries -- \
 //!     --table hits=s3://t4-bench-xiangpeng-use1/clickbench/partitioned/ \
 //!     --queries bench/clickbench/queries.sql --cold-runs 5 --passes 2 \
 //!     --cache-policy memory --cache-path /mnt/t4/0/t4.cache \
