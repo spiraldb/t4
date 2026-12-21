@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -1661,6 +1663,158 @@ class TestPrepareHostMemory(unittest.TestCase):
                 ) as prep_mock:
                     self.assertEqual(run_suite.cmd_run(args), 0)
                 self.assertEqual(prep_mock.call_count, expected_calls)
+
+
+class TestPreconditionNvme(unittest.TestCase):
+    def test_writes_nonzero_files_across_dirs_via_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d0 = Path(tmp) / "nvme0"
+            d1 = Path(tmp) / "nvme1"
+            args = run_suite.build_parser().parse_args(
+                [
+                    "precondition-nvme",
+                    "--nvme-dirs",
+                    f"{d0}:{d1}",
+                    "--total-mib",
+                    "3",
+                    "--min-free-after-gib",
+                    "0",
+                ]
+            )
+            self.assertEqual(run_suite.cmd_precondition_nvme(args), 0)
+            for d in (d0, d1):
+                data = (d / "precondition.bin").read_bytes()
+                # ceil(3 / 2) = 2 MiB per dir.
+                self.assertEqual(len(data), 2 << 20)
+                self.assertTrue(any(data))
+
+    def test_skips_cleanly_when_shared_filesystem_lacks_combined_headroom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d0 = Path(tmp) / "nvme0"
+            d1 = Path(tmp) / "nvme1"
+            # Two dirs on the same filesystem needing 2 MiB each = 4 MiB + 1 GiB headroom.
+            fake_usage = shutil._ntuple_diskusage(
+                total=2 << 30, used=1 << 30, free=(1 << 30) + (3 << 20)
+            )
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(run_suite.shutil, "disk_usage", return_value=fake_usage),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                created = run_suite.precondition_nvme_dirs(
+                    [d0, d1], total_mib=3, min_free_after_gib=1
+                )
+            self.assertEqual(created, [])
+            self.assertFalse((d0 / "precondition.bin").exists())
+            self.assertFalse((d1 / "precondition.bin").exists())
+            self.assertIn("skipping NVMe preconditioning", stderr_buf.getvalue())
+
+    def test_falls_back_when_o_direct_returns_einval_and_cleans_up_on_write_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d0 = Path(tmp) / "nvme0"
+            d1 = Path(tmp) / "nvme1"
+            real_open = os.open
+            direct_bit = 0x40000
+            seen_flags: list[int] = []
+
+            def fake_open(path: Any, flags: int, mode: int = 0o777) -> int:
+                seen_flags.append(flags)
+                if flags & direct_bit:
+                    raise OSError(errno.EINVAL, "O_DIRECT unsupported")
+                return real_open(path, flags, mode)
+
+            with (
+                mock.patch.object(run_suite.os, "O_DIRECT", direct_bit, create=True),
+                mock.patch.object(run_suite.os, "open", side_effect=fake_open),
+            ):
+                created = run_suite.precondition_nvme_dirs(
+                    [d0], total_mib=1, min_free_after_gib=0
+                )
+            self.assertEqual(created, [d0 / "precondition.bin"])
+            self.assertEqual(len(seen_flags), 2)
+            self.assertTrue(seen_flags[0] & direct_bit)
+            self.assertFalse(seen_flags[1] & direct_bit)
+            (d0 / "precondition.bin").unlink()
+
+            # Write-time EINVAL under O_DIRECT (e.g. after an unaligned short write) retries
+            # cleanly without O_DIRECT and writes the full file.
+            real_write = os.write
+            write_fallback_flags: list[int] = []
+            direct_fds: set[int] = set()
+
+            def open_accepting_direct(path: Any, flags: int, mode: int = 0o777) -> int:
+                write_fallback_flags.append(flags)
+                fd = real_open(path, flags & ~direct_bit, mode)
+                if flags & direct_bit:
+                    direct_fds.add(fd)
+                return fd
+
+            def write_failing_on_direct(fd: int, data: Any) -> int:
+                if fd in direct_fds:
+                    direct_fds.remove(fd)
+                    raise OSError(errno.EINVAL, "unaligned O_DIRECT write")
+                return real_write(fd, data)
+
+            with (
+                mock.patch.object(run_suite.os, "O_DIRECT", direct_bit, create=True),
+                mock.patch.object(run_suite.os, "open", side_effect=open_accepting_direct),
+                mock.patch.object(run_suite.os, "write", side_effect=write_failing_on_direct),
+            ):
+                created_wt = run_suite.precondition_nvme_dirs(
+                    [d0], total_mib=1, min_free_after_gib=0
+                )
+            self.assertEqual(created_wt, [d0 / "precondition.bin"])
+            self.assertEqual(len(write_fallback_flags), 2)
+            self.assertTrue(write_fallback_flags[0] & direct_bit)
+            self.assertFalse(write_fallback_flags[1] & direct_bit)
+            self.assertEqual((d0 / "precondition.bin").stat().st_size, 1 << 20)
+            (d0 / "precondition.bin").unlink()
+
+            # Write failure on second dir cleans up both first and second files and preserves ENOSPC.
+            calls = 0
+
+            def failing_write(fd: int, data: Any) -> int:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError(errno.ENOSPC, "no space left")
+                return real_write(fd, data)
+
+            with (
+                mock.patch.object(run_suite.os, "write", side_effect=failing_write),
+                self.assertRaises(OSError) as ctx,
+            ):
+                run_suite.precondition_nvme_dirs([d0, d1], total_mib=2, min_free_after_gib=0)
+            self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+            self.assertFalse((d0 / "precondition.bin").exists())
+            self.assertFalse((d1 / "precondition.bin").exists())
+
+            # Failed open on a preexisting file must not delete it while still cleaning earlier dirs.
+            d1.mkdir(exist_ok=True)
+            preexisting = d1 / "precondition.bin"
+            preexisting.write_bytes(b"keep-me")
+
+            def open_refusing_d1(path: Any, flags: int, mode: int = 0o777) -> int:
+                if Path(path) == preexisting:
+                    raise PermissionError(errno.EACCES, "read-only file", str(path))
+                return real_open(path, flags, mode)
+
+            with (
+                mock.patch.object(run_suite.os, "open", side_effect=open_refusing_d1),
+                self.assertRaises(PermissionError),
+            ):
+                run_suite.precondition_nvme_dirs([d0, d1], total_mib=2, min_free_after_gib=0)
+            self.assertFalse((d0 / "precondition.bin").exists())
+            self.assertEqual(preexisting.read_bytes(), b"keep-me")
+
+    def test_rejects_invalid_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                run_suite.precondition_nvme_dirs([], total_mib=1, min_free_after_gib=0)
+            with self.assertRaises(ValueError):
+                run_suite.precondition_nvme_dirs([Path(tmp)], total_mib=0, min_free_after_gib=0)
+            with self.assertRaises(ValueError):
+                run_suite.precondition_nvme_dirs([Path(tmp)], total_mib=1, min_free_after_gib=-1)
 
 
 if __name__ == "__main__":

@@ -312,6 +312,7 @@ jobs:
           resolved_dirs=()
           base_dirs=()
           head_dirs=()
+          precondition_dirs=()
           cleanup_dirs=()
           cleanup_partial() {
             for c in "${cleanup_dirs[@]+"${cleanup_dirs[@]}"}"; do
@@ -335,6 +336,11 @@ jobs:
             cleanup_dirs+=("$hdir")
             base_dirs+=("$bdir")
             head_dirs+=("$hdir")
+            if [[ "${T4_BENCH_NVME_BACKED:-false}" == "true" && "$SUITE" != "micro" ]]; then
+              pdir="$(sudo mktemp -d "${resolved}/t4-bench-paired-${GITHUB_RUN_ID}-precondition-XXXXXX")"
+              cleanup_dirs+=("$pdir")
+              precondition_dirs+=("$pdir")
+            fi
           done
           if [[ "${#base_dirs[@]}" -eq 0 ]]; then
             echo "No valid NVMe directories resolved from T4_BENCH_NVME_DIRS='$T4_BENCH_NVME_DIRS'" >&2
@@ -348,10 +354,18 @@ jobs:
           {
             echo "T4_BENCH_BASE_DIRS=$(IFS=':'; echo "${base_dirs[*]}")"
             echo "T4_BENCH_HEAD_DIRS=$(IFS=':'; echo "${head_dirs[*]}")"
+            echo "T4_BENCH_PRECONDITION_DIRS=$(IFS=':'; echo "${precondition_dirs[*]+"${precondition_dirs[*]}"}")"
             echo "T4_BENCH_PAIRED_CLEANUP_DIRS=$(IFS=':'; echo "${cleanup_dirs[*]}")"
             echo "T4_BENCH_KEEP_TEMP_DIRS=$keep_temp_dirs"
           } >> "$GITHUB_ENV"
           trap - EXIT
+
+      - name: Precondition paired NVMe drives
+        if: needs.plan.outputs.paired == 'true' && env.T4_BENCH_NVME_BACKED == 'true' && (inputs.suite || 'all') != 'micro' && env.T4_BENCH_PRECONDITION_DIRS != ''
+        run: |
+          set -Eeuo pipefail
+          sudo -E python3 "$RUNNER_TEMP/bench-ci/run-suite.py" precondition-nvme \
+            --nvme-dirs "$T4_BENCH_PRECONDITION_DIRS"
 
       - name: Run base benchmarks (paired mode)
         if: needs.plan.outputs.paired == 'true'

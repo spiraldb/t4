@@ -614,20 +614,29 @@ struct RemoteWriteThroughFixture {
 }
 
 impl RemoteWriteThroughFixture {
+    const CAPACITY_BYTES: u64 = 64 << 20;
+
     fn new(len: u64) -> Self {
         let payload = WarmFixture::pattern_bytes(len);
         let storage = Arc::new(StaticRemoteStorage::new(payload.clone()));
         storage.seal();
         let cache = RemoteCache::builder(Arc::clone(&storage) as Arc<dyn RemoteStorage>)
-            .with_memory_capacity(64 << 20)
+            .with_memory_capacity(Self::CAPACITY_BYTES)
             .build()
             .unwrap();
-        Self {
+        let fixture = Self {
             cache,
             storage,
             payload,
             next_version: AtomicUsize::new(0),
+        };
+        // Pre-fault all memory chunks and enter steady-state Clock eviction before Divan starts
+        // timing so samples do not hit virgin 2 MiB THP page faults or the fill-to-eviction cliff.
+        let warmup_ops = usize::try_from(Self::CAPACITY_BYTES / BLOCK_BYTES).unwrap();
+        for _ in 0..warmup_ops {
+            fixture.admit_and_try_read(fixture.next_version());
         }
+        fixture
     }
 
     fn next_version(&self) -> String {
@@ -665,6 +674,8 @@ struct T4WriteThroughFixture {
 }
 
 impl T4WriteThroughFixture {
+    const CAPACITY_BYTES: u64 = 64 << 20;
+
     fn new(len: u64) -> Self {
         let counter = Arc::new(RequestCounter::default());
         let store = Arc::new(CountedStore::new(
@@ -672,16 +683,23 @@ impl T4WriteThroughFixture {
             Arc::clone(&counter),
         ));
         let cache = T4Caching::builder(store)
-            .with_memory_capacity(64 << 20)
+            .with_memory_capacity(Self::CAPACITY_BYTES)
             .with_write_through()
             .build()
             .unwrap();
-        Self {
+        let fixture = Self {
             counter,
             cache,
             path: Path::from("wt"),
             payload: WarmFixture::pattern_bytes(len),
+        };
+        // Pre-fault all memory chunks and enter steady-state Clock eviction before Divan starts
+        // timing so samples do not hit virgin 2 MiB THP page faults or the fill-to-eviction cliff.
+        let warmup_ops = usize::try_from(Self::CAPACITY_BYTES / BLOCK_BYTES).unwrap();
+        for _ in 0..warmup_ops {
+            fixture.put_and_read();
         }
+        fixture
     }
 
     fn put_and_read(&self) {
