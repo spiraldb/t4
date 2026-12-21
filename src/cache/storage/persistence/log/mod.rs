@@ -185,7 +185,10 @@ impl LogEntry {
                 let (id, size) = (input.u64()?, input.u64()?);
                 let path = input.bytes()?;
                 let e_tag = std::str::from_utf8(input.bytes()?).ok()?;
-                if id >= FileVersionId::LIMIT || path.len() > PathTable::MAX_PATH_LEN {
+                if id >= FileVersionId::LIMIT
+                    || path.len() > PathTable::MAX_PATH_LEN
+                    || e_tag.len() > PathTable::MAX_ETAG_LEN
+                {
                     return None;
                 }
                 Some(Self::Path(VersionOnDisk::new(

@@ -10,6 +10,7 @@ use crate::io::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache) enum UncacheableObject {
     PathTooLong,
+    ETagTooLong,
     /// Nothing would tell a new version from the cached one.
     NoETag,
     TooLarge,
@@ -37,6 +38,7 @@ pub(in crate::cache) struct PathTable {
 impl PathTable {
     /// Object stores' limit.
     pub(in crate::cache) const MAX_PATH_LEN: usize = 1024;
+    pub(in crate::cache) const MAX_ETAG_LEN: usize = 1024;
     /// Minimum default tracked path capacity (`65_536`).
     pub(in crate::cache) const DEFAULT_MIN_CAPACITY: usize = 65_536;
 
@@ -187,7 +189,11 @@ impl PathTable {
         if size > FileVersion::MAX_SIZE {
             return Err(UncacheableObject::TooLarge);
         }
-        e_tag.ok_or(UncacheableObject::NoETag)
+        let e_tag = e_tag.ok_or(UncacheableObject::NoETag)?;
+        if e_tag.len() > Self::MAX_ETAG_LEN {
+            return Err(UncacheableObject::ETagTooLong);
+        }
+        Ok(e_tag)
     }
 }
 
@@ -273,6 +279,13 @@ mod tests {
             assert_eq!(
                 table.resolve(&too_long, Some("v1"), 100),
                 Err(UncacheableObject::PathTooLong)
+            );
+            let longest_e_tag = "e".repeat(PathTable::MAX_ETAG_LEN);
+            assert!(table.resolve(b"p", Some(&longest_e_tag), 100).is_ok());
+            let too_long_e_tag = "e".repeat(PathTable::MAX_ETAG_LEN + 1);
+            assert_eq!(
+                table.resolve(b"p", Some(&too_long_e_tag), 100),
+                Err(UncacheableObject::ETagTooLong)
             );
             assert!(
                 table

@@ -227,6 +227,12 @@ fn replay_rejects_impossible_ownership_and_reused_version_ids() {
             3,
             &vec![b'p'; PathTable::MAX_PATH_LEN + 1],
         )],
+        vec![LogEntry::Path(VersionOnDisk::new(
+            b"b".as_slice().into(),
+            "e".repeat(PathTable::MAX_ETAG_LEN + 1).into(),
+            FileVersion::named(FileVersionId::new(3), BLOCK_SIZE_U64).unwrap(),
+            Vec::new(),
+        ))],
     ];
     for entries in impossible {
         assert_eq!(fixture.replay(&fixture.with_entries(&entries)), None);

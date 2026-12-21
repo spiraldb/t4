@@ -126,6 +126,12 @@ fn bytes_no_cache_could_have_kept_are_no_base() {
     let a = |id, blocks: &[(u32, u32)]| on_disk(b"a", id, 2 * MIB, blocks);
     let b = |id, blocks: &[(u32, u32)]| on_disk(b"b", id, 2 * MIB, blocks);
     let long_path = vec![b'p'; PathTable::MAX_PATH_LEN + 1];
+    let long_e_tag = VersionOnDisk::new(
+        b"a".as_slice().into(),
+        "e".repeat(PathTable::MAX_ETAG_LEN + 1).into(),
+        FileVersion::named(FileVersionId::new(1), MIB).unwrap(),
+        vec![(0, ChunkId::new(0))],
+    );
     let impossible = [
         ("an id not below the next", vec![a(9, &[(0, 0)])]),
         ("an id twice", vec![a(1, &[(0, 0)]), b(1, &[(0, 1)])]),
@@ -135,6 +141,7 @@ fn bytes_no_cache_could_have_kept_are_no_base() {
             "a path too long",
             vec![on_disk(&long_path, 1, MIB, &[(0, 0)])],
         ),
+        ("an e_tag too long", vec![long_e_tag]),
         ("a chunk twice", vec![a(1, &[(0, 3)]), b(2, &[(0, 3)])]),
         ("a chunk past the tier", vec![a(1, &[(0, 8)])]),
         ("a block past the file", vec![a(1, &[(2, 0)])]),
