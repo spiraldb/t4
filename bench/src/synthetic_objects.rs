@@ -28,6 +28,10 @@ struct SyntheticObject {
 
 impl SyntheticObjects {
     const PATTERN_LEN: u64 = 64 << 20;
+    /// Point reads at or below 8 KiB return an owned copy instead of a refcounted slice of
+    /// `self.pattern`, matching real HTTP/object-store buffers and avoiding cross-core atomic
+    /// contention on `self.pattern`'s single shared refcount in multi-threaded cold-bypass runs.
+    const SMALL_COPY_MAX_BYTES: u64 = 8 << 10;
 
     pub fn new(objects: impl IntoIterator<Item = (Path, u64)>) -> Self {
         let objects = objects
@@ -60,12 +64,31 @@ impl SyntheticObjects {
         self.object_bytes(&self.objects[path], range)
     }
 
-    fn object_bytes(&self, object: &SyntheticObject, range: Range<u64>) -> Bytes {
-        let len = range.end - range.start;
-        let start = (object.pattern_offset + range.start) % Self::PATTERN_LEN;
-        if len <= Self::PATTERN_LEN {
-            return self.pattern.slice(start as usize..(start + len) as usize);
+    /// Borrows the exact byte slice from `self.pattern` without touching its `Bytes` refcount
+    /// whenever `path` exists and `range` fits inside a single pattern period (`<= PATTERN_LEN`).
+    pub fn pattern_slice(&self, path: &Path, range: Range<u64>) -> Option<&[u8]> {
+        let object = self.objects.get(path)?;
+        self.object_slice(object, range)
+    }
+
+    fn object_slice(&self, object: &SyntheticObject, range: Range<u64>) -> Option<&[u8]> {
+        let len = range.end.checked_sub(range.start)?;
+        if len > Self::PATTERN_LEN {
+            return None;
         }
+        let start = (object.pattern_offset + (range.start % Self::PATTERN_LEN)) % Self::PATTERN_LEN;
+        Some(&self.pattern[start as usize..(start + len) as usize])
+    }
+
+    fn object_bytes(&self, object: &SyntheticObject, range: Range<u64>) -> Bytes {
+        if let Some(slice) = self.object_slice(object, range.clone()) {
+            if slice.len() as u64 <= Self::SMALL_COPY_MAX_BYTES {
+                return Bytes::copy_from_slice(slice);
+            }
+            return self.pattern.slice_ref(slice);
+        }
+        let len = range.end - range.start;
+        let start = (object.pattern_offset + (range.start % Self::PATTERN_LEN)) % Self::PATTERN_LEN;
         let mut bytes = Vec::with_capacity(len as usize);
         let once = &self.pattern[..Self::PATTERN_LEN as usize];
         let mut at = start as usize;
@@ -281,5 +304,51 @@ mod tests {
             store.get_opts(&path, options).await,
             Err(object_store::Error::Precondition { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn pattern_slice_and_small_read_copies_match_bytes() {
+        let store = objects();
+        let path = Path::from("a");
+
+        assert!(store.pattern_slice(&path, 0..0).unwrap().is_empty());
+        assert!(store.bytes(&path, 0..0).is_empty());
+
+        for range in [
+            137..137 + 4096,
+            LEN - 1024..LEN + 3072,
+            0..SyntheticObjects::SMALL_COPY_MAX_BYTES,
+            0..SyntheticObjects::SMALL_COPY_MAX_BYTES + 1,
+            5..5 + LEN,
+        ] {
+            let borrowed = store.pattern_slice(&path, range.clone()).unwrap();
+            let owned = store.get_range(&path, range.clone()).await.unwrap();
+            assert_eq!(borrowed, owned.as_ref());
+            assert_eq!(borrowed, store.bytes(&path, range.clone()).as_ref());
+        }
+
+        let small = store.get_range(&path, 137..137 + 4096).await.unwrap();
+        let small_slice = store.pattern_slice(&path, 137..137 + 4096).unwrap();
+        assert_ne!(
+            small.as_ptr(),
+            small_slice.as_ptr(),
+            "small point reads must return owned copies instead of sharing pattern's refcount"
+        );
+
+        let large = store.get_range(&path, 0..64 << 10).await.unwrap();
+        let large_slice = store.pattern_slice(&path, 0..64 << 10).unwrap();
+        assert_eq!(
+            large.as_ptr(),
+            large_slice.as_ptr(),
+            "reads above SMALL_COPY_MAX_BYTES must stay zero-copy slices of pattern"
+        );
+
+        assert!(store.pattern_slice(&path, 0..LEN + 1).is_none());
+        assert!(
+            store
+                .pattern_slice(&path, Range { start: 10, end: 5 })
+                .is_none()
+        );
+        assert!(store.pattern_slice(&Path::from("missing"), 0..16).is_none());
     }
 }
