@@ -306,8 +306,8 @@ class TestCmdCompare(unittest.TestCase):
         *,
         fail_on_regression: bool = False,
         threshold: float = 10.0,
-        min_abs_delta_ns: float = 15.0,
-        min_abs_delta_ms: float = 0.5,
+        min_abs_delta_ns: float | None = None,
+        min_abs_delta_ms: float | None = None,
     ) -> tuple[int, dict[str, Any], str]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -335,11 +335,11 @@ class TestCmdCompare(unittest.TestCase):
                 str(out_json),
                 "--regression-threshold",
                 str(threshold),
-                "--min-abs-delta-ns",
-                str(min_abs_delta_ns),
-                "--min-abs-delta-ms",
-                str(min_abs_delta_ms),
             ]
+            if min_abs_delta_ns is not None:
+                argv += ["--min-abs-delta-ns", str(min_abs_delta_ns)]
+            if min_abs_delta_ms is not None:
+                argv += ["--min-abs-delta-ms", str(min_abs_delta_ms)]
             if fail_on_regression:
                 argv.append("--fail-on-regression")
             args = run_suite.build_parser().parse_args(argv)
@@ -389,13 +389,15 @@ class TestCmdCompare(unittest.TestCase):
         self.assertIn("🟢", md)
 
     def test_min_abs_delta_ns_suppresses_sub_floor_jitter_but_flags_real_regressions(self) -> None:
+        self.assertEqual(run_suite.DEFAULT_MIN_ABS_DELTA_NS, 5.0)
+        self.assertEqual(run_suite.DEFAULT_MIN_ABS_DELTA_MS, 0.25)
         base = [
             {
-                "id": "micro/cache_paths/tiny_jitter",
+                "id": "micro/cache_paths/try_read_memory_miss",
                 "suite": "micro",
-                "name": "cache_paths::tiny_jitter",
+                "name": "cache_paths::try_read_memory_miss",
                 "metric": "median_ns",
-                "value": 100.0,
+                "value": 28.32,
                 "unit": "ns",
                 "higher_is_better": False,
             },
@@ -404,57 +406,52 @@ class TestCmdCompare(unittest.TestCase):
                 "suite": "micro",
                 "name": "cache_paths::real_regression",
                 "metric": "median_ns",
-                "value": 100.0,
+                "value": 28.32,
                 "unit": "ns",
                 "higher_is_better": False,
             },
             {
-                "id": "nvme/disk_restart/64m-files/build_ms",
+                "id": "nvme/disk_restart/64m-churn/build_ms",
                 "suite": "nvme",
-                "name": "disk_restart::64m-files (rebuild)",
+                "name": "disk_restart::64m-churn (rebuild)",
                 "metric": "build_ms",
-                "value": 5.0,
+                "value": 1.22,
                 "unit": "ms",
                 "higher_is_better": False,
             },
         ]
-        # Case 1: tiny_jitter +12% (+12 ns < 15 ns) and sub-0.5ms rebuild jitter (+0.19 ms < 0.5 ms) -> neutral.
+        # Case 1: sub-floor shifts (+3.68 ns < 5.0 ns and +0.20 ms < 0.25 ms, both > 10%) -> neutral.
         head_clean = [
-            dict(base[0], value=112.0),
-            dict(base[1], value=105.0),
-            dict(base[2], value=1.78),
+            dict(base[0], value=32.0),
+            dict(base[1], value=30.0),
+            dict(base[2], value=1.42),
         ]
-        base_with_short_ms = [
-            base[0],
-            base[1],
-            dict(base[2], value=1.59),
-        ]
-        rc_clean, summary_clean, _ = self._run_compare(
-            base_with_short_ms, head_clean, fail_on_regression=True
-        )
+        rc_clean, summary_clean, _ = self._run_compare(base, head_clean, fail_on_regression=True)
         self.assertEqual(rc_clean, 0)
         self.assertEqual(summary_clean["regressions"], 0)
+        self.assertEqual(summary_clean["min_abs_delta_ns"], 5.0)
+        self.assertEqual(summary_clean["min_abs_delta_ms"], 0.25)
         statuses = {c["id"]: c["status"] for c in summary_clean["comparisons"]}
-        self.assertEqual(statuses["micro/cache_paths/tiny_jitter"], "neutral")
-        self.assertEqual(statuses["nvme/disk_restart/64m-files/build_ms"], "neutral")
+        self.assertEqual(statuses["micro/cache_paths/try_read_memory_miss"], "neutral")
+        self.assertEqual(statuses["nvme/disk_restart/64m-churn/build_ms"], "neutral")
 
-        # Case 2: real_regression +15 ns (+15% >= 10% and >= 15 ns) AND ms regression (+1 ms, +20%, not ns) -> both flagged.
+        # Case 2: real regressions above the tightened 5.0 ns / 0.25 ms floors -> both flagged.
         head_reg = [
-            dict(base[0], value=112.0),
-            dict(base[1], value=115.0),
-            dict(base[2], value=6.0),
+            dict(base[0], value=32.0),
+            dict(base[1], value=33.5),  # +5.18 ns (+18.3% >= 10% and >= 5.0 ns)
+            dict(base[2], value=1.50),  # +0.28 ms (+23.0% >= 10% and >= 0.25 ms)
         ]
         rc_reg, summary_reg, _ = self._run_compare(base, head_reg, fail_on_regression=True)
         self.assertEqual(rc_reg, 1)
         self.assertEqual(summary_reg["regressions"], 2)
         statuses = {c["id"]: c["status"] for c in summary_reg["comparisons"]}
-        self.assertEqual(statuses["micro/cache_paths/tiny_jitter"], "neutral")
+        self.assertEqual(statuses["micro/cache_paths/try_read_memory_miss"], "neutral")
         self.assertEqual(statuses["micro/cache_paths/real_regression"], "regression")
-        self.assertEqual(statuses["nvme/disk_restart/64m-files/build_ms"], "regression")
+        self.assertEqual(statuses["nvme/disk_restart/64m-churn/build_ms"], "regression")
 
         # Case 3: custom --min-abs-delta-ns 0.0 and --min-abs-delta-ms 0.0 flags both sub-floor shifts.
         rc_zero, summary_zero, _ = self._run_compare(
-            base_with_short_ms,
+            base,
             head_clean,
             fail_on_regression=True,
             min_abs_delta_ns=0.0,
