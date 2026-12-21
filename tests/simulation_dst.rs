@@ -633,12 +633,18 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
         );
         assert_eq!(store.gets(), 4);
 
-        // Subsequent read bypasses the quarantined disk tier and serves exact bytes from remote.
+        // Subsequent reads continue bypassing the quarantined disk tier (rather than refilling it)
+        // and serve exact bytes from remote.
+        assert_eq!(
+            file.read(range.clone(), None).await.unwrap(),
+            store.expected("obj", Some("v1"), range.clone())
+        );
+        assert_eq!(store.gets(), 5);
         assert_eq!(
             file.read(range.clone(), None).await.unwrap(),
             store.expected("obj", Some("v1"), range)
         );
-        assert_eq!(store.gets(), 5);
+        assert_eq!(store.gets(), 6);
 
         cache.shutdown().await.unwrap();
     });
