@@ -262,10 +262,54 @@ fn a_read_keeps_the_attributes_of_its_own_get() {
                 });
                 inner.take_asked();
                 let case = format!("opened={opened}, evicted={evicted}");
-                let answer = read(&store, &path, options);
+                let answer = read(&store, &path, options.clone());
                 assert_eq!(answer, (csv("gzip"), data.clone()), "{case}");
                 assert_eq!(inner.take_asked(), [bounded(0..100)], "{case}");
+                if evicted {
+                    continue;
+                }
+                if opened {
+                    store.open_listed(meta);
+                }
+                let again = read(&store, &path, options);
+                assert_eq!(again, (csv("gzip"), data.clone()), "{case}");
+                assert_eq!(inner.take_asked(), [], "{case}");
             }
         }
+    });
+}
+
+#[test]
+fn an_answer_sent_before_a_listing_does_not_take_the_place_of_a_newer_version_it_named() {
+    TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_max_tracked_paths(1)
+            .build()
+            .unwrap();
+        let path = Path::from("a");
+        let (old, new) = (file_bytes(100, 1), file_bytes(100, 2));
+        put_with(inner.as_ref(), &path, &old, csv("gzip"));
+        let opened = block_on(store.open(&path)).unwrap();
+        let mut unrelated = opened.meta().clone();
+        unrelated.location = Path::from("b");
+        store.open_listed(unrelated);
+
+        let (meanwhile, behind, changed) = (store.clone(), Arc::clone(&inner), new.clone());
+        inner.next_body(move |body| {
+            let change = async {
+                let path = Path::from("a");
+                let attributes = csv("zstd").into();
+                behind.put_opts(&path, changed.into(), attributes).await?;
+                meanwhile.list(None).try_collect::<Vec<_>>().await
+            };
+            change.now_or_never().expect("done at once").unwrap();
+            stream::once(async move { Ok(body) }).boxed()
+        });
+        assert_eq!(block_on(opened.read(0..100, None)).unwrap(), old);
+        let listed = read(&store, &path, GetOptions::default());
+        assert_eq!(listed, (csv("zstd"), new.clone()));
     });
 }

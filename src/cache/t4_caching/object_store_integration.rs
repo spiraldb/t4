@@ -276,16 +276,22 @@ impl T4Caching {
     async fn known_file(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
         match self.inner.backend.known.get(location) {
             Some(file) => Ok(file),
-            None => self.ask_store(location).await,
+            None => self.ask_store(location, None).await,
         }
     }
 
-    async fn ask_store(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
+    /// The answer takes the place of `untold`, a version known without its attributes.
+    async fn ask_store(
+        &self,
+        location: &Path,
+        untold: Option<&KnownFile>,
+    ) -> object_store::Result<Arc<KnownFile>> {
         let since = self.inner.backend.known.write_epoch();
         let options = GetOptions::new().with_head(true);
         let head = self.inner.backend.inner.get_opts(location, options).await?;
         let file = KnownFile::from(&head);
-        Ok(self.inner.backend.known.remember(location, file, since))
+        let known = &self.inner.backend.known;
+        Ok(known.remember(location, file, since, untold))
     }
 
     /// `file` once its attributes are known, with a HEAD if nothing told them yet. The store may
@@ -297,9 +303,11 @@ impl T4Caching {
             return Ok(file);
         }
         let meta = &file.meta;
-        self.ask_store(&meta.location).await.inspect_err(|error| {
-            known.forget_on_error(&meta.location, meta.e_tag.as_deref(), error);
-        })
+        self.ask_store(&meta.location, Some(&file))
+            .await
+            .inspect_err(|error| {
+                known.forget_on_error(&meta.location, meta.e_tag.as_deref(), error);
+            })
     }
 
     /// As `get_range` reads, but without the attributes its answer tells, which can cost a HEAD.
@@ -357,7 +365,7 @@ impl T4Caching {
             self.inner
                 .backend
                 .known
-                .remember(location, KnownFile::from(&result), since);
+                .remember(location, KnownFile::from(&result), since, None);
         }
         Ok(result)
     }
@@ -578,10 +586,12 @@ impl ObjectStore for T4Caching {
         let since = self.inner.backend.known.write_epoch();
         let listed = self.inner.backend.inner.list_with_delimiter(prefix).await?;
         for meta in &listed.objects {
-            self.inner
-                .backend
-                .known
-                .remember(&meta.location, KnownFile::from(meta.clone()), since);
+            self.inner.backend.known.remember(
+                &meta.location,
+                KnownFile::from(meta.clone()),
+                since,
+                None,
+            );
         }
         Ok(listed)
     }
@@ -865,8 +875,16 @@ impl KnownFiles {
         self.lock_writes().epoch
     }
 
-    /// Keeps the store's first answer, until one that tells the attributes too.
-    fn remember(&self, location: &Path, mut file: KnownFile, since: u64) -> Arc<KnownFile> {
+    /// Keeps the store's first answer. One kept without attributes gives way to one that tells them
+    /// if both are of one version, or if the one kept is `untold`, the version the answer was asked
+    /// for to complete. Of any other version, the answer may be the older of the two.
+    fn remember(
+        &self,
+        location: &Path,
+        mut file: KnownFile,
+        since: u64,
+        untold: Option<&KnownFile>,
+    ) -> Arc<KnownFile> {
         if file.meta.location != *location {
             file.meta.location = location.clone();
         }
@@ -875,12 +893,16 @@ impl KnownFiles {
         if writes.epoch != since {
             return file;
         }
-        if let Some(kept) = self.get(location)
-            && (kept.attributes.get().is_some() || file.attributes.get().is_none())
-        {
-            drop(writes);
-            drop(file);
-            return kept;
+        if let Some(kept) = self.get(location) {
+            if kept.attributes.get().is_some() || file.attributes.get().is_none() {
+                drop(writes);
+                drop(file);
+                return kept;
+            }
+            let keeps = |version: &KnownFile| kept.is_version(&version.meta);
+            if !keeps(&file) && !untold.is_some_and(keeps) {
+                return file;
+            }
         }
         let previous = self
             .metas
@@ -894,10 +916,18 @@ impl KnownFiles {
         let writes = self.lock_writes();
         let key = Self::key(&file.meta.location);
         let bypass_cache = writes.is_written(key);
-        if let Some(kept) = self.get(&file.meta.location) {
+        let kept = self.metas.read(key, |entry| match entry {
+            KnownEntry::Verified(kept) => Some((Arc::clone(kept), false)),
+            // Opened before: a GET may have told its attributes.
+            KnownEntry::Listed(kept) if kept.meta == file.meta => {
+                Some((Arc::clone(kept), bypass_cache))
+            }
+            KnownEntry::Listed(_) => None,
+        });
+        if let Some(kept) = kept.flatten() {
             drop(writes);
             drop(file);
-            return (kept, false);
+            return kept;
         }
         let previous = self
             .metas
@@ -957,7 +987,7 @@ impl KnownFiles {
         listed
             .inspect(move |listed| {
                 if let Ok(meta) = listed {
-                    known.remember(&meta.location, KnownFile::from(meta.clone()), since);
+                    known.remember(&meta.location, KnownFile::from(meta.clone()), since, None);
                 }
             })
             .boxed()
@@ -1023,13 +1053,14 @@ impl RangeReader for ObjectRead<'_> {
             .get_opts(&self.file.meta.location, options)
             .await?;
         if self.file.meta.e_tag.is_some() && self.file.is_version(&answer.meta) {
-            // Its own reader takes them from here, whatever becomes of the entry remembered.
-            let _ = self.file.attributes.set(answer.attributes.clone());
             self.cache.inner.backend.known.remember(
                 &self.file.meta.location,
                 KnownFile::from(&answer),
                 since,
+                None,
             );
+            // Its own reader takes them from here, whatever becomes of the entry remembered.
+            let _ = self.file.attributes.set(answer.attributes.clone());
         }
         Ok(answer.into_stream())
     }
