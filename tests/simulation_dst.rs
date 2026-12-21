@@ -24,44 +24,51 @@ struct LocalExecutor {
     sim: Simulation,
 }
 
-struct WakeFlag(AtomicBool);
+/// Reusable test waker tracking wake notifications and running an optional callback on wake.
+struct TestWaker {
+    woken: AtomicBool,
+    on_wake: Box<dyn Fn() + Send + Sync>,
+}
 
-impl Wake for WakeFlag {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Release);
+impl TestWaker {
+    fn flag() -> (Arc<Self>, Waker) {
+        Self::with_callback(|| {})
     }
 
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
+    fn with_callback(on_wake: impl Fn() + Send + Sync + 'static) -> (Arc<Self>, Waker) {
+        let state = Arc::new(Self {
+            woken: AtomicBool::new(false),
+            on_wake: Box::new(on_wake),
+        });
+        let waker = Waker::from(Arc::clone(&state));
+        (state, waker)
+    }
+
+    fn recording(id: usize, wakes: Arc<std::sync::Mutex<Vec<usize>>>) -> (Arc<Self>, Waker) {
+        Self::with_callback(move || wakes.lock().unwrap().push(id))
+    }
+
+    fn is_woken(&self) -> bool {
+        self.woken.load(Ordering::Acquire)
+    }
+
+    fn take_woken(&self) -> bool {
+        self.woken.swap(false, Ordering::AcqRel)
+    }
+
+    fn set_woken(&self) {
+        self.woken.store(true, Ordering::Release);
     }
 }
 
-struct RecordingWaker {
-    id: usize,
-    flag: Arc<WakeFlag>,
-    wakes: Arc<std::sync::Mutex<Vec<usize>>>,
-}
-
-impl RecordingWaker {
-    fn pair(id: usize, wakes: Arc<std::sync::Mutex<Vec<usize>>>) -> (Arc<WakeFlag>, Waker) {
-        let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
-        let waker = Waker::from(Arc::new(Self {
-            id,
-            flag: Arc::clone(&flag),
-            wakes,
-        }));
-        (flag, waker)
-    }
-}
-
-impl Wake for RecordingWaker {
+impl Wake for TestWaker {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.wakes.lock().unwrap().push(self.id);
-        self.flag.0.store(true, Ordering::Release);
+        self.woken.store(true, Ordering::Release);
+        (self.on_wake)();
     }
 }
 
@@ -70,32 +77,13 @@ impl LocalExecutor {
         Self { sim }
     }
 
-    fn drive<F: Future>(&self, future: F) -> F::Output {
-        let mut future = std::pin::pin!(future);
-        let flag = Arc::new(WakeFlag(AtomicBool::new(true)));
-        let waker = Waker::from(Arc::clone(&flag));
-        let mut cx = Context::from_waker(&waker);
-        for _ in 0..500_000 {
-            if flag.0.swap(false, Ordering::AcqRel)
-                && let Poll::Ready(output) = future.as_mut().poll(&mut cx)
-            {
-                return output;
-            }
-            if self.sim.step() {
-                continue;
-            }
-            if !flag.0.load(Ordering::Acquire) {
-                if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                    return output;
-                }
-                panic!(
-                    "single-threaded future stalled with no pending simulated work (pending_io={}, next_timer={:?})",
-                    self.sim.pending_io_count(),
-                    self.sim.next_timer_deadline()
-                );
-            }
-        }
-        panic!("LocalExecutor::drive exceeded step budget");
+    /// Drives a single future to completion strictly via wake notifications (never issuing an
+    /// unsolicited poll when the wake flag is clear).
+    fn drive<F: Future + Send>(&self, future: F) -> F::Output {
+        self.drive_all(vec![Box::pin(future)])
+            .into_iter()
+            .next()
+            .expect("single future returned one output")
     }
 
     /// Polls all futures round-robin until all return `Poll::Pending`, then advances `sim.step()`
@@ -111,19 +99,19 @@ impl LocalExecutor {
         let mut results: Vec<Option<T>> = (0..count).map(|_| None).collect();
         let mut remaining = count;
         let wakes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut flags = Vec::with_capacity(count);
+        let mut states = Vec::with_capacity(count);
         let mut wakers = Vec::with_capacity(count);
         for id in 0..count {
-            let (flag, waker) = RecordingWaker::pair(id, Arc::clone(&wakes));
-            flag.0.store(true, Ordering::Release);
-            flags.push(flag);
+            let (state, waker) = TestWaker::recording(id, Arc::clone(&wakes));
+            state.set_woken();
+            states.push(state);
             wakers.push(waker);
         }
 
         for _ in 0..500_000 {
             let mut polled_any = false;
             for idx in 0..count {
-                if slots[idx].is_none() || !flags[idx].0.swap(false, Ordering::AcqRel) {
+                if slots[idx].is_none() || !states[idx].take_woken() {
                     continue;
                 }
                 polled_any = true;
@@ -145,11 +133,12 @@ impl LocalExecutor {
                 continue;
             }
             panic!(
-                "LocalExecutor::drive_all_recording stalled with {remaining} tasks left (pending_io={})",
-                self.sim.pending_io_count()
+                "LocalExecutor stalled with {remaining} tasks left (pending_io={}, next_timer={:?})",
+                self.sim.pending_io_count(),
+                self.sim.next_timer_deadline()
             );
         }
-        panic!("LocalExecutor::drive_all_recording exceeded step budget");
+        panic!("LocalExecutor exceeded step budget");
     }
 }
 
@@ -544,8 +533,7 @@ fn virtual_clock_drives_race_stragglers_late_racer_without_wall_clock_wait() {
     // Issue read on stalled_path: primary GET stalls, late racer must trigger ONLY at +10ms.
     let slow_file = cache.open("slow_object", Some("v1".into()), data.len() as u64);
     let mut read_fut = std::pin::pin!(slow_file.read(0..8192, Some(ReadIntent::Latency)));
-    let woken = Arc::new(WakeFlag(AtomicBool::new(false)));
-    let waker = Waker::from(Arc::clone(&woken));
+    let (woken, waker) = TestWaker::flag();
     let mut cx = Context::from_waker(&waker);
 
     assert!(read_fut.as_mut().poll(&mut cx).is_pending());
@@ -559,13 +547,13 @@ fn virtual_clock_drives_race_stragglers_late_racer_without_wall_clock_wait() {
 
     // Advance 5ms (< 10ms threshold): timer must NOT fire yet.
     assert_eq!(sim.advance_time(Duration::from_millis(5)), 0);
-    assert!(!woken.0.load(Ordering::Acquire));
+    assert!(!woken.is_woken());
     assert!(read_fut.as_mut().poll(&mut cx).is_pending());
     assert_eq!(source.gets_started(), 1);
 
     // Advance remaining 5ms (reaches 10ms threshold): timer fires and late racer completes the read.
     assert_eq!(sim.advance_time(Duration::from_millis(5)), 1);
-    assert!(woken.0.load(Ordering::Acquire));
+    assert!(woken.is_woken());
     let Poll::Ready(result) = read_fut.as_mut().poll(&mut cx) else {
         panic!("late racer should resolve the read immediately once timer expires");
     };
@@ -975,14 +963,13 @@ fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
         data1.slice(0..4096)
     );
     let mut shutdown_fut = Box::pin(cache_mid_shutdown.shutdown());
-    let woken = Arc::new(WakeFlag(AtomicBool::new(false)));
-    let waker = Waker::from(Arc::clone(&woken));
+    let (woken, waker) = TestWaker::flag();
     let mut cx = Context::from_waker(&waker);
     assert!(shutdown_fut.as_mut().poll(&mut cx).is_pending());
     assert!(sim.step(), "writer submits shutdown flush write");
     assert!(sim.pending_io_count() > 0);
     sim.crash_process();
-    assert!(woken.0.load(Ordering::Acquire));
+    assert!(woken.is_woken());
     let Poll::Ready(Err(Error::Io(io_err))) = shutdown_fut.as_mut().poll(&mut cx) else {
         panic!("crashed shutdown must return BrokenPipe");
     };
@@ -998,6 +985,8 @@ fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
 struct ReplayTranscript {
     reads: Vec<Bytes>,
     wake_orders: Vec<Vec<usize>>,
+    v2_reads: usize,
+    sweep_bytes_written: u64,
     remote_gets: usize,
     chunk_reads: u64,
     chunk_writes: u64,
@@ -1009,159 +998,331 @@ struct ReplayTranscript {
     log_bytes: Vec<u8>,
 }
 
-fn run_seeded_workload(seed: u64, ops: &[u8]) -> ReplayTranscript {
-    let sim = Simulation::manual(seed);
-    sim.set_completion_order(IoCompletionOrder::SeededRandom);
-
-    let files_data: Vec<(String, Bytes)> = (0..4u8)
-        .map(|i| {
-            (
-                format!("obj_{i}"),
-                PatternBuilder::bytes(100 + i, (2 * BLOCK) as usize),
-            )
-        })
-        .collect();
-    let store = ReferenceStore::new(
-        files_data
-            .iter()
-            .map(|(p, b)| (p.clone(), Some("v1".into()), b.clone())),
-    );
-
-    let build = || {
-        RemoteCache::builder(store.clone())
-            .with_memory_capacity(2 * BLOCK)
-            .with_disk_file("nvme0.cache", 4 * BLOCK)
-            .with_disk_file("nvme1.cache", 4 * BLOCK)
-            .with_log_file("t4.log")
-            .with_simulation(&sim)
-            .build()
-            .unwrap()
-    };
-
-    let exec = LocalExecutor::new(sim.clone());
-    let mut cache = build();
-    let mut reads = Vec::new();
-    let mut wake_orders = Vec::new();
-
-    for &op in ops {
-        match op % 12 {
-            0..=3 => {
-                let file_idx = (op as usize) % files_data.len();
-                let block_idx = u64::from((op >> 2) & 1);
-                let offset = block_idx * BLOCK + u64::from(op % 37) * 64;
-                let len = 512 + u64::from(op % 13) * 512;
-                let (path, data) = &files_data[file_idx];
-                let range = offset..(offset + len).min(data.len() as u64);
-                let handle = cache.open(path, Some("v1".into()), data.len() as u64);
-                let expected = store.expected(path, Some("v1"), range.clone());
-                let (mut batch_reads, wakes) = exec
-                    .drive_all_recording(vec![Box::pin(async move {
-                        handle.read(range, None).await.unwrap()
-                    }) as BoxFuture<'_, Bytes>]);
-                let got = batch_reads.pop().unwrap();
-                assert_eq!(got, expected);
-                reads.push(got);
-                wake_orders.push(wakes);
-            }
-            4..=5 => {
-                // Issue 3 concurrent reads across files so completion reordering is captured.
-                let mut futs: Vec<BoxFuture<'_, Bytes>> = Vec::with_capacity(3);
-                let mut expected_slices = Vec::with_capacity(3);
-                for k in 0..3usize {
-                    let file_idx = (op as usize + k) % files_data.len();
-                    let block_idx = (((op >> 2) as usize + k) & 1) as u64;
-                    let offset =
-                        block_idx * BLOCK + u64::from((op.wrapping_add(k as u8)) % 37) * 64;
-                    let len = 512 + u64::from(op % 13) * 512;
-                    let (path, data) = &files_data[file_idx];
-                    let range = offset..(offset + len).min(data.len() as u64);
-                    expected_slices.push(store.expected(path, Some("v1"), range.clone()));
-                    let handle = cache.open(path, Some("v1".into()), data.len() as u64);
-                    futs.push(Box::pin(
-                        async move { handle.read(range, None).await.unwrap() },
-                    ));
-                }
-                let (got_batch, wakes) = exec.drive_all_recording(futs);
-                assert_eq!(got_batch, expected_slices);
-                reads.extend(got_batch);
-                wake_orders.push(wakes);
-            }
-            6 => {
-                // Inject a one-shot chunk read fault (EIO or short read).
-                if (op / 12) % 2 == 0 {
-                    sim.fail_next_chunk_read(io::ErrorKind::Other);
-                } else {
-                    sim.short_read_next_chunk(256);
-                }
-            }
-            7 => {
-                // Inject a one-shot chunk write EIO.
-                sim.fail_next_chunk_write(io::ErrorKind::Other);
-            }
-            8 => {
-                // Advance virtual clock and step background work.
-                sim.advance_time(Duration::from_millis(u64::from(op) + 1));
-                let _ = sim.run_until_idle();
-            }
-            9 => {
-                // Clean shutdown and warm restart.
-                let _ = exec.drive(cache.shutdown());
-                drop(cache);
-                cache = build();
-            }
-            10 => {
-                // Abrupt process crash (possibly mid-flight) and same-boot restart.
-                let _ = sim.step();
-                sim.crash_process();
-                let next = build();
-                drop(cache);
-                cache = next;
-            }
-            _ => {
-                // Host reboot and cold restart.
-                sim.reboot_host();
-                let next = build();
-                drop(cache);
-                cache = next;
-            }
-        }
+impl ReplayTranscript {
+    fn ops(seed: u64, count: usize) -> Vec<u8> {
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                ((z ^ (z >> 31)) & 0xFF) as u8
+            })
+            .collect()
     }
 
-    let _ = exec.drive(cache.shutdown());
-    drop(cache);
-    let _ = sim.run_until_idle();
+    fn run(seed: u64, ops: &[u8], entries: &[(String, Option<String>, Bytes)]) -> Self {
+        const VERSIONS: [&str; 2] = ["v1", "v2"];
+        const PATH_COUNT: usize = 4;
+        const BLOCKS_PER_FILE: u64 = 3;
 
-    let stats = sim.io_stats();
-    ReplayTranscript {
-        reads,
-        wake_orders,
-        remote_gets: store.gets(),
-        chunk_reads: stats.chunk_reads(),
-        chunk_writes: stats.chunk_writes(),
-        log_appends: stats.log_appends(),
-        bytes_read: stats.bytes_read(),
-        bytes_written: stats.bytes_written(),
-        boot_id: sim.boot_id(),
-        now: sim.now(),
-        log_bytes: sim.read_file("t4.log").unwrap_or_default(),
+        let sim = Simulation::manual(seed);
+        sim.set_completion_order(IoCompletionOrder::SeededRandom);
+
+        let file_len = (BLOCKS_PER_FILE * BLOCK) as usize;
+        let paths: Vec<String> = (0..PATH_COUNT).map(|i| format!("obj_{i}")).collect();
+        let store = ReferenceStore::new(entries.iter().cloned());
+
+        // 1 memory block + 4 disk chunks (2 drives x 2 chunks) < 12 blocks per version,
+        // so reads force disk eviction, chunk reuse, and persistence log churn/compaction.
+        let build = || {
+            RemoteCache::builder(store.clone())
+                .with_memory_capacity(BLOCK)
+                .with_disk_file("nvme0.cache", 2 * BLOCK)
+                .with_disk_file("nvme1.cache", 2 * BLOCK)
+                .with_log_file("t4.log")
+                .with_simulation(&sim)
+                .build()
+                .unwrap()
+        };
+
+        let exec = LocalExecutor::new(sim.clone());
+        let mut cache = build();
+        let mut active_version = [0usize; PATH_COUNT];
+        let mut reads = Vec::new();
+        let mut wake_orders = Vec::new();
+        let mut v2_reads = 0usize;
+
+        let mut verify_read = |cache: &RemoteCache,
+                               path_idx: usize,
+                               ver_idx: usize,
+                               block_idx: u64,
+                               op: u8,
+                               reads: &mut Vec<Bytes>,
+                               wake_orders: &mut Vec<Vec<usize>>| {
+            if ver_idx == 1 {
+                v2_reads += 1;
+            }
+            let path = &paths[path_idx];
+            let version = VERSIONS[ver_idx];
+            let offset = block_idx * BLOCK + u64::from(op % 37) * 64;
+            let len = 512 + u64::from(op % 13) * 512;
+            let range = offset..(offset + len).min(file_len as u64);
+            let handle = cache.open(path, Some(version.to_owned()), file_len as u64);
+            let expected = store.expected(path, Some(version), range.clone());
+            let (mut batch_reads, wakes) = exec
+                .drive_all_recording(vec![Box::pin(async move {
+                    handle.read(range, None).await.unwrap()
+                }) as BoxFuture<'_, Bytes>]);
+            let got = batch_reads.pop().unwrap();
+            assert_eq!(got, expected);
+            reads.push(got);
+            wake_orders.push(wakes);
+        };
+
+        // Deterministic 6-block warm-up on the 1-RAM + 4-disk cache: flushing 5 evicted blocks
+        // onto 4 disk chunks within one uninterrupted cache lifetime requires live disk eviction.
+        for idx in 0..6usize {
+            let path_idx = idx / BLOCKS_PER_FILE as usize;
+            let block_idx = (idx % BLOCKS_PER_FILE as usize) as u64;
+            verify_read(
+                &cache,
+                path_idx,
+                0,
+                block_idx,
+                idx as u8,
+                &mut reads,
+                &mut wake_orders,
+            );
+            let _ = sim.run_until_idle();
+        }
+        let warmup_eviction_bytes = sim.io_stats().bytes_written();
+
+        for &op in ops {
+            match op % 14 {
+                0..=3 => {
+                    let path_idx = (op as usize) % PATH_COUNT;
+                    let block_idx = u64::from((op >> 2) % BLOCKS_PER_FILE as u8);
+                    verify_read(
+                        &cache,
+                        path_idx,
+                        active_version[path_idx],
+                        block_idx,
+                        op,
+                        &mut reads,
+                        &mut wake_orders,
+                    );
+                }
+                4..=5 => {
+                    // Issue 3 concurrent reads across files/blocks to exercise SeededRandom reordering.
+                    let mut futs: Vec<BoxFuture<'_, Bytes>> = Vec::with_capacity(3);
+                    let mut expected_slices = Vec::with_capacity(3);
+                    for k in 0..3usize {
+                        let path_idx = (op as usize + k) % PATH_COUNT;
+                        let version = VERSIONS[active_version[path_idx]];
+                        let block_idx =
+                            (((op >> 2) as usize + k) % BLOCKS_PER_FILE as usize) as u64;
+                        let offset =
+                            block_idx * BLOCK + u64::from((op.wrapping_add(k as u8)) % 37) * 64;
+                        let len = 512 + u64::from(op % 13) * 512;
+                        let path = &paths[path_idx];
+                        let range = offset..(offset + len).min(file_len as u64);
+                        expected_slices.push(store.expected(path, Some(version), range.clone()));
+                        let handle = cache.open(path, Some(version.to_owned()), file_len as u64);
+                        futs.push(Box::pin(
+                            async move { handle.read(range, None).await.unwrap() },
+                        ));
+                    }
+                    let (got_batch, wakes) = exec.drive_all_recording(futs);
+                    assert_eq!(got_batch, expected_slices);
+                    reads.extend(got_batch);
+                    wake_orders.push(wakes);
+                }
+                6 => {
+                    // Flip a path to its other ETag version and read it to exercise stale-version
+                    // retirement and compaction/replay interactions.
+                    let path_idx = (op as usize / 14) % PATH_COUNT;
+                    active_version[path_idx] ^= 1;
+                    let block_idx = u64::from((op >> 3) % BLOCKS_PER_FILE as u8);
+                    verify_read(
+                        &cache,
+                        path_idx,
+                        active_version[path_idx],
+                        block_idx,
+                        op,
+                        &mut reads,
+                        &mut wake_orders,
+                    );
+                }
+                7 => {
+                    // Inject a one-shot chunk read fault (EIO or short read).
+                    if (op / 14).is_multiple_of(2) {
+                        sim.fail_next_chunk_read(io::ErrorKind::Other);
+                    } else {
+                        sim.short_read_next_chunk(256);
+                    }
+                }
+                8 => {
+                    // Inject a one-shot chunk write EIO.
+                    sim.fail_next_chunk_write(io::ErrorKind::Other);
+                }
+                9 => {
+                    // Inject a one-shot persistence log append fault (EIO or torn tail).
+                    if (op / 14).is_multiple_of(2) {
+                        sim.fail_next_log_append(io::ErrorKind::Other);
+                    } else {
+                        sim.tear_next_log_append(9);
+                    }
+                }
+                10 => {
+                    // Advance virtual clock and step background work.
+                    sim.advance_time(Duration::from_millis(u64::from(op) + 1));
+                    let _ = sim.run_until_idle();
+                }
+                11 => {
+                    // Clean shutdown, warm restart, and verify readable state.
+                    let _ = exec.drive(cache.shutdown());
+                    drop(cache);
+                    cache = build();
+                    let path_idx = (op as usize / 14) % PATH_COUNT;
+                    verify_read(
+                        &cache,
+                        path_idx,
+                        active_version[path_idx],
+                        0,
+                        op,
+                        &mut reads,
+                        &mut wake_orders,
+                    );
+                }
+                12 => {
+                    // Abrupt process crash (possibly mid-flight), same-boot restart, and verify read.
+                    let _ = sim.step();
+                    sim.crash_process();
+                    let next = build();
+                    drop(cache);
+                    cache = next;
+                    let path_idx = (op as usize / 14) % PATH_COUNT;
+                    verify_read(
+                        &cache,
+                        path_idx,
+                        active_version[path_idx],
+                        1,
+                        op,
+                        &mut reads,
+                        &mut wake_orders,
+                    );
+                }
+                _ => {
+                    // Host reboot, cold restart, and verify read.
+                    sim.reboot_host();
+                    let next = build();
+                    drop(cache);
+                    cache = next;
+                    let path_idx = (op as usize / 14) % PATH_COUNT;
+                    verify_read(
+                        &cache,
+                        path_idx,
+                        active_version[path_idx],
+                        2,
+                        op,
+                        &mut reads,
+                        &mut wake_orders,
+                    );
+                }
+            }
+        }
+
+        // Final shutdown + restart pass verifying every active path/version remains readable.
+        let _ = exec.drive(cache.shutdown());
+        drop(cache);
+        let verified = build();
+        for (path_idx, &ver_idx) in active_version.iter().enumerate() {
+            for block_idx in 0..BLOCKS_PER_FILE {
+                verify_read(
+                    &verified,
+                    path_idx,
+                    ver_idx,
+                    block_idx,
+                    path_idx as u8,
+                    &mut reads,
+                    &mut wake_orders,
+                );
+            }
+        }
+        let _ = exec.drive(verified.shutdown());
+        drop(verified);
+        let _ = sim.run_until_idle();
+
+        let stats = sim.io_stats();
+        Self {
+            reads,
+            wake_orders,
+            v2_reads,
+            sweep_bytes_written: warmup_eviction_bytes,
+            remote_gets: store.gets(),
+            chunk_reads: stats.chunk_reads(),
+            chunk_writes: stats.chunk_writes(),
+            log_appends: stats.log_appends(),
+            bytes_read: stats.bytes_read(),
+            bytes_written: stats.bytes_written(),
+            boot_id: sim.boot_id(),
+            now: sim.now(),
+            log_bytes: sim.read_file("t4.log").unwrap_or_default(),
+        }
     }
 }
 
 #[test]
-fn seeded_replay_is_bit_for_bit_deterministic_across_arbtest_seeds() {
-    arbtest::arbtest(|u| {
-        let seed: u64 = u.arbitrary()?;
-        let len: usize = u.int_in_range(8..=24)?;
-        let mut ops = Vec::with_capacity(len);
-        for _ in 0..len {
-            ops.push(u.arbitrary()?);
-        }
-        let first = run_seeded_workload(seed, &ops);
-        let second = run_seeded_workload(seed, &ops);
+fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
+    const SEEDS: [u64; 6] = [1, 7, 42, 99, 2025, 0x5eed_cafe];
+    const OPS_PER_SEED: usize = 48;
+
+    let file_len = (3 * BLOCK) as usize;
+    let entries: Vec<(String, Option<String>, Bytes)> = (0..4usize)
+        .flat_map(|i| {
+            let path = format!("obj_{i}");
+            ["v1", "v2"]
+                .into_iter()
+                .enumerate()
+                .map(move |(ver_idx, ver)| {
+                    let tag = (100 + ver_idx * 50 + i) as u8;
+                    (
+                        path.clone(),
+                        Some(ver.to_owned()),
+                        PatternBuilder::bytes(tag, file_len),
+                    )
+                })
+        })
+        .collect();
+
+    let mut total_chunk_writes = 0u64;
+    let mut total_failed_chunk_writes = 0u64;
+    let mut total_chunk_reads = 0u64;
+    let mut total_log_appends = 0u64;
+    let mut total_v2_reads = 0usize;
+
+    for seed in SEEDS {
+        let ops = ReplayTranscript::ops(seed, OPS_PER_SEED);
+        let first = ReplayTranscript::run(seed, &ops, &entries);
+        let second = ReplayTranscript::run(seed, &ops, &entries);
         assert_eq!(first, second, "seed {seed} produced divergent replay");
-        Ok(())
-    })
-    .budget_ms(1_500);
+        // Within `verified`'s single uninterrupted lifetime (4 disk chunks = 4 * BLOCK bytes),
+        // writing > 4 * BLOCK successful bytes requires evicting and reusing disk chunks.
+        assert!(
+            first.sweep_bytes_written > 4 * BLOCK,
+            "seed {seed} uninterrupted 12-block sweep must evict and reuse 4-chunk disk (wrote {} bytes)",
+            first.sweep_bytes_written
+        );
+        total_chunk_writes += first.chunk_writes;
+        total_failed_chunk_writes += first.chunk_writes - (first.bytes_written / BLOCK);
+        total_chunk_reads += first.chunk_reads;
+        total_log_appends += first.log_appends;
+        total_v2_reads += first.v2_reads;
+    }
+
+    assert!(total_chunk_writes > 24);
+    assert!(
+        total_failed_chunk_writes > 0,
+        "seeded replay must trigger injected chunk-write faults"
+    );
+    assert!(
+        total_v2_reads > 0,
+        "seeded replay must exercise v1 -> v2 version transitions"
+    );
+    assert!(total_chunk_reads > 0);
+    assert!(total_log_appends > 0);
 }
 
 #[test]
@@ -1198,25 +1359,6 @@ fn truncate_file_and_read_file_inspect_simulated_disk() {
 
 #[test]
 fn reentrant_io_completion_waker_does_not_deadlock() {
-    struct ReentrantIoWaker {
-        sim: Simulation,
-        fired: AtomicBool,
-    }
-
-    impl Wake for ReentrantIoWaker {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            if !self.fired.swap(true, Ordering::AcqRel) {
-                let _ = self.sim.now();
-                self.sim.crash_process();
-                let _ = self.sim.step();
-            }
-        }
-    }
-
     let sim = Simulation::manual(101);
     let data = PatternBuilder::bytes(61, BLOCK as usize);
     let store = ReferenceStore::new([("r".into(), Some("v1".into()), data.clone())]);
@@ -1238,18 +1380,23 @@ fn reentrant_io_completion_waker_does_not_deadlock() {
     sim.run_until_idle();
 
     let mut read_fut = Box::pin(file.read(0..4096, None));
-    let waker_state = Arc::new(ReentrantIoWaker {
-        sim: sim.clone(),
-        fired: AtomicBool::new(false),
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let sim_cb = sim.clone();
+    let (_state, waker) = TestWaker::with_callback(move || {
+        if !fired_cb.swap(true, Ordering::AcqRel) {
+            let _ = sim_cb.now();
+            sim_cb.crash_process();
+            let _ = sim_cb.step();
+        }
     });
-    let waker = Waker::from(Arc::clone(&waker_state));
     let mut cx = Context::from_waker(&waker);
     assert!(read_fut.as_mut().poll(&mut cx).is_pending());
     assert_eq!(sim.pending_io_count(), 1);
 
     assert!(sim.step());
     assert!(
-        waker_state.fired.load(Ordering::Acquire),
+        fired.load(Ordering::Acquire),
         "I/O completion waker must have fired and invoked sim methods re-entrantly"
     );
     assert_eq!(sim.pending_io_count(), 0);
@@ -1267,23 +1414,6 @@ fn reentrant_io_completion_waker_does_not_deadlock() {
 
 #[test]
 fn reentrant_writer_shutdown_waker_does_not_deadlock() {
-    struct ReentrantShutdownWaker {
-        sim: Simulation,
-        fired: AtomicBool,
-    }
-
-    impl Wake for ReentrantShutdownWaker {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            if !self.fired.swap(true, Ordering::AcqRel) {
-                self.sim.crash_process();
-            }
-        }
-    }
-
     let sim = Simulation::manual(102);
     let data = PatternBuilder::bytes(62, BLOCK as usize);
     let store = ReferenceStore::new([("w".into(), Some("v1".into()), data.clone())]);
@@ -1306,11 +1436,14 @@ fn reentrant_writer_shutdown_waker_does_not_deadlock() {
     sim.run_until_idle();
 
     let mut shutdown_fut = Box::pin(cache.shutdown());
-    let waker_state = Arc::new(ReentrantShutdownWaker {
-        sim: sim.clone(),
-        fired: AtomicBool::new(false),
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let sim_cb = sim.clone();
+    let (_state, waker) = TestWaker::with_callback(move || {
+        if !fired_cb.swap(true, Ordering::AcqRel) {
+            sim_cb.crash_process();
+        }
     });
-    let waker = Waker::from(Arc::clone(&waker_state));
     let mut cx = Context::from_waker(&waker);
     assert!(shutdown_fut.as_mut().poll(&mut cx).is_pending());
 
@@ -1318,7 +1451,7 @@ fn reentrant_writer_shutdown_waker_does_not_deadlock() {
     // re-entrantly invokes `sim.crash_process()` without deadlocking.
     sim.run_until_idle();
     assert!(
-        waker_state.fired.load(Ordering::Acquire),
+        fired.load(Ordering::Acquire),
         "shutdown completion waker must have fired and called sim.crash_process()"
     );
     let Poll::Ready(res) = shutdown_fut
@@ -1379,7 +1512,7 @@ fn crash_process_wakes_pending_reads_in_deterministic_order() {
             })
             .collect();
         for (id, fut) in pending_reads.iter_mut().enumerate() {
-            let (_flag, waker) = RecordingWaker::pair(id, Arc::clone(&wakes));
+            let (_flag, waker) = TestWaker::recording(id, Arc::clone(&wakes));
             let mut cx = Context::from_waker(&waker);
             assert!(fut.as_mut().poll(&mut cx).is_pending());
         }
@@ -1401,36 +1534,6 @@ fn crash_process_wakes_pending_reads_in_deterministic_order() {
 
 #[test]
 fn reboot_host_rotates_boot_id_before_abort_wakers_reopen_cache() {
-    struct ReopenOnAbortWaker {
-        sim: Simulation,
-        store: Arc<ReferenceStore>,
-        observed_boot_id: std::sync::Mutex<Option<String>>,
-        reopened: std::sync::Mutex<Option<RemoteCache>>,
-    }
-
-    impl Wake for ReopenOnAbortWaker {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            let mut slot = self.reopened.lock().unwrap();
-            if slot.is_some() {
-                return;
-            }
-            *self.observed_boot_id.lock().unwrap() = Some(self.sim.boot_id());
-            let cache = RemoteCache::builder(self.store.clone())
-                .with_memory_capacity(BLOCK)
-                .with_disk_file("reboot_reopen.cache", 4 * BLOCK)
-                .with_log_file("reboot_reopen.log")
-                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
-                .with_simulation(&self.sim)
-                .build()
-                .unwrap();
-            *slot = Some(cache);
-        }
-    }
-
     let sim = Simulation::manual(303);
     let data = PatternBuilder::bytes(88, BLOCK as usize);
     let store = ReferenceStore::new([("boot_obj".into(), Some("v1".into()), data.clone())]);
@@ -1464,13 +1567,28 @@ fn reboot_host_rotates_boot_id_before_abort_wakers_reopen_cache() {
     let live = build();
     let file = live.open("boot_obj", Some("v1".into()), BLOCK);
     let mut read_fut = Box::pin(file.read(0..4096, None));
-    let waker_state = Arc::new(ReopenOnAbortWaker {
-        sim: sim.clone(),
-        store: Arc::clone(&store),
-        observed_boot_id: std::sync::Mutex::new(None),
-        reopened: std::sync::Mutex::new(None),
+    let observed_boot_id = Arc::new(std::sync::Mutex::new(None));
+    let reopened_slot = Arc::new(std::sync::Mutex::new(None));
+    let observed_cb = Arc::clone(&observed_boot_id);
+    let reopened_cb = Arc::clone(&reopened_slot);
+    let sim_cb = sim.clone();
+    let store_cb = Arc::clone(&store);
+    let (_state, waker) = TestWaker::with_callback(move || {
+        let mut slot = reopened_cb.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        *observed_cb.lock().unwrap() = Some(sim_cb.boot_id());
+        let cache = RemoteCache::builder(store_cb.clone())
+            .with_memory_capacity(BLOCK)
+            .with_disk_file("reboot_reopen.cache", 4 * BLOCK)
+            .with_log_file("reboot_reopen.log")
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .with_simulation(&sim_cb)
+            .build()
+            .unwrap();
+        *slot = Some(cache);
     });
-    let waker = Waker::from(Arc::clone(&waker_state));
     let mut cx = Context::from_waker(&waker);
     assert!(read_fut.as_mut().poll(&mut cx).is_pending());
     assert_eq!(sim.pending_io_count(), 1);
@@ -1480,13 +1598,12 @@ fn reboot_host_rotates_boot_id_before_abort_wakers_reopen_cache() {
     let boot_after = sim.boot_id();
     assert_ne!(boot_after, boot_before);
     assert_eq!(
-        waker_state.observed_boot_id.lock().unwrap().as_deref(),
+        observed_boot_id.lock().unwrap().as_deref(),
         Some(boot_after.as_str()),
         "abort waker inside reboot_host must already observe the rotated boot_id"
     );
 
-    let reopened = waker_state
-        .reopened
+    let reopened = reopened_slot
         .lock()
         .unwrap()
         .take()
@@ -1616,8 +1733,8 @@ fn global_submission_sequence_orders_fifo_and_lifo_across_caches() {
 
         // Submit B's disk read BEFORE A's disk read without calling `intake` in between.
         let wakes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (flag_b, waker_b) = RecordingWaker::pair(1, Arc::clone(&wakes));
-        let (flag_a, waker_a) = RecordingWaker::pair(0, Arc::clone(&wakes));
+        let (flag_b, waker_b) = TestWaker::recording(1, Arc::clone(&wakes));
+        let (flag_a, waker_a) = TestWaker::recording(0, Arc::clone(&wakes));
         let mut fut_b = std::pin::pin!(fb.read(0..4096, None));
         let mut fut_a = std::pin::pin!(fa.read(0..4096, None));
         assert!(
@@ -1637,8 +1754,8 @@ fn global_submission_sequence_orders_fifo_and_lifo_across_caches() {
         // Step one I/O at a time and verify both complete from disk with zero remote GETs.
         assert!(sim.step());
         assert!(sim.step());
-        assert!(flag_a.0.load(Ordering::Acquire));
-        assert!(flag_b.0.load(Ordering::Acquire));
+        assert!(flag_a.is_woken());
+        assert!(flag_b.is_woken());
         let Poll::Ready(res_a) = fut_a.as_mut().poll(&mut Context::from_waker(&waker_a)) else {
             panic!("cache A read should be ready");
         };
@@ -1662,28 +1779,6 @@ fn global_submission_sequence_orders_fifo_and_lifo_across_caches() {
 
 #[test]
 fn reentrant_shutdown_from_read_waker_in_auto_mode_does_not_spin() {
-    struct PollShutdownOnWake {
-        shutdown_fut: std::sync::Mutex<Option<BoxFuture<'static, t4::Result<()>>>>,
-        shutdown_waker: Waker,
-        polled_pending: AtomicBool,
-    }
-
-    impl Wake for PollShutdownOnWake {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            let mut slot = self.shutdown_fut.lock().unwrap();
-            if let Some(fut) = slot.as_mut() {
-                let mut cx = Context::from_waker(&self.shutdown_waker);
-                if fut.as_mut().poll(&mut cx).is_pending() {
-                    self.polled_pending.store(true, Ordering::Release);
-                }
-            }
-        }
-    }
-
     let sim = Simulation::manual(601);
     let data_a = PatternBuilder::bytes(111, BLOCK as usize);
     let data_b = PatternBuilder::bytes(112, BLOCK as usize);
@@ -1714,18 +1809,24 @@ fn reentrant_shutdown_from_read_waker_in_auto_mode_does_not_spin() {
     store.reset_gets();
 
     // Queue a disk read of `a` with a waker that will poll `cache.shutdown()` once.
-    let shutdown_woken = Arc::new(WakeFlag(AtomicBool::new(false)));
-    let shutdown_waker = Waker::from(Arc::clone(&shutdown_woken));
+    let (shutdown_woken, shutdown_waker) = TestWaker::flag();
     let shutdown_cache = Arc::clone(&cache);
-    let shutdown_fut: BoxFuture<'static, t4::Result<()>> =
-        Box::pin(async move { shutdown_cache.shutdown().await });
-
-    let probe = Arc::new(PollShutdownOnWake {
-        shutdown_fut: std::sync::Mutex::new(Some(shutdown_fut)),
-        shutdown_waker,
-        polled_pending: AtomicBool::new(false),
+    let shutdown_slot: Arc<std::sync::Mutex<Option<BoxFuture<'static, t4::Result<()>>>>> =
+        Arc::new(std::sync::Mutex::new(Some(Box::pin(async move {
+            shutdown_cache.shutdown().await
+        }))));
+    let polled_pending = Arc::new(AtomicBool::new(false));
+    let slot_cb = Arc::clone(&shutdown_slot);
+    let pending_cb = Arc::clone(&polled_pending);
+    let (_state, read_waker) = TestWaker::with_callback(move || {
+        let mut slot = slot_cb.lock().unwrap();
+        if let Some(fut) = slot.as_mut() {
+            let mut cx = Context::from_waker(&shutdown_waker);
+            if fut.as_mut().poll(&mut cx).is_pending() {
+                pending_cb.store(true, Ordering::Release);
+            }
+        }
     });
-    let read_waker = Waker::from(Arc::clone(&probe));
     let mut read_a = Box::pin(fa.read(0..4096, None));
     assert!(
         read_a
@@ -1746,15 +1847,15 @@ fn reentrant_shutdown_from_read_waker_in_auto_mode_does_not_spin() {
     );
 
     assert!(
-        probe.polled_pending.load(Ordering::Acquire),
+        polled_pending.load(Ordering::Acquire),
         "re-entrant shutdown poll while writer is checked out must return Pending promptly"
     );
     assert!(
-        shutdown_woken.0.load(Ordering::Acquire),
+        shutdown_woken.is_woken(),
         "checking the writer back in must finish shutdown and wake the registered shutdown waker"
     );
 
-    let shutdown_fut = probe.shutdown_fut.lock().unwrap().take().unwrap();
+    let shutdown_fut = shutdown_slot.lock().unwrap().take().unwrap();
     pollster::block_on(shutdown_fut).unwrap();
     assert_eq!(pollster::block_on(read_a).unwrap(), data_a.slice(0..4096));
     assert_eq!(store.gets(), 1, "a was a disk hit, only b fetched remotely");
@@ -1762,47 +1863,6 @@ fn reentrant_shutdown_from_read_waker_in_auto_mode_does_not_spin() {
 
 #[test]
 fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spin() {
-    struct FillQueueOnWake {
-        cache: Arc<RemoteCache>,
-        waiting_waker: Waker,
-        waiting_fut: std::sync::Mutex<Option<BoxFuture<'static, RemoteResult<Bytes>>>>,
-        polled_pending: AtomicBool,
-    }
-
-    impl Wake for FillQueueOnWake {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            let mut slot = self.waiting_fut.lock().unwrap();
-            if slot.is_some() {
-                return;
-            }
-            // With `queue_depth == 2`, `max_batch == 2`. Enqueue two landed blocks (`c0`, `c1`)
-            // while the writer is checked out so the queue is completely full.
-            for name in ["c0", "c1"] {
-                let file = self.cache.open(name, Some("v1".into()), BLOCK);
-                let mut fut = std::pin::pin!(file.read(0..4096, None));
-                let Poll::Ready(Ok(_)) = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()))
-                else {
-                    panic!("{name} should enqueue into available queue slot without blocking");
-                };
-            }
-            // Now the queue is full (2/2) AND the writer is still checked out: polling `c2`
-            // enters full-queue `enqueue_landed`, must see 0 auto-steps, register its waker,
-            // and return `Poll::Pending` promptly without spinning.
-            let fc2 = self.cache.open("c2", Some("v1".into()), BLOCK);
-            let mut fut_c2: BoxFuture<'static, RemoteResult<Bytes>> =
-                Box::pin(async move { fc2.read(0..4096, None).await });
-            let mut cx = Context::from_waker(&self.waiting_waker);
-            if fut_c2.as_mut().poll(&mut cx).is_pending() {
-                self.polled_pending.store(true, Ordering::Release);
-            }
-            *slot = Some(fut_c2);
-        }
-    }
-
     let sim = Simulation::manual(602);
     let data_a = PatternBuilder::bytes(120, BLOCK as usize);
     let data_b = PatternBuilder::bytes(121, BLOCK as usize);
@@ -1836,15 +1896,40 @@ fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spi
     );
     sim.run_until_idle();
 
-    let waiting_woken = Arc::new(WakeFlag(AtomicBool::new(false)));
-    let waiting_waker = Waker::from(Arc::clone(&waiting_woken));
-    let probe = Arc::new(FillQueueOnWake {
-        cache: Arc::clone(&cache),
-        waiting_waker,
-        waiting_fut: std::sync::Mutex::new(None),
-        polled_pending: AtomicBool::new(false),
+    let (waiting_woken, waiting_waker) = TestWaker::flag();
+    let waiting_slot: Arc<std::sync::Mutex<Option<BoxFuture<'static, RemoteResult<Bytes>>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let polled_pending = Arc::new(AtomicBool::new(false));
+    let cache_cb = Arc::clone(&cache);
+    let slot_cb = Arc::clone(&waiting_slot);
+    let pending_cb = Arc::clone(&polled_pending);
+    let (_state, read_waker) = TestWaker::with_callback(move || {
+        let mut slot = slot_cb.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        // With `queue_depth == 2`, `max_batch == 2`. Enqueue two landed blocks (`c0`, `c1`)
+        // while the writer is checked out so the queue is completely full.
+        for name in ["c0", "c1"] {
+            let file = cache_cb.open(name, Some("v1".into()), BLOCK);
+            let mut fut = std::pin::pin!(file.read(0..4096, None));
+            let Poll::Ready(Ok(_)) = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("{name} should enqueue into available queue slot without blocking");
+            };
+        }
+        // Now the queue is full (2/2) AND the writer is still checked out: polling `c2`
+        // enters full-queue `enqueue_landed`, must see 0 auto-steps, register its waker,
+        // and return `Poll::Pending` promptly without spinning.
+        let fc2 = cache_cb.open("c2", Some("v1".into()), BLOCK);
+        let mut fut_c2: BoxFuture<'static, RemoteResult<Bytes>> =
+            Box::pin(async move { fc2.read(0..4096, None).await });
+        let mut cx = Context::from_waker(&waiting_waker);
+        if fut_c2.as_mut().poll(&mut cx).is_pending() {
+            pending_cb.store(true, Ordering::Release);
+        }
+        *slot = Some(fut_c2);
     });
-    let read_waker = Waker::from(Arc::clone(&probe));
     let mut read_a = Box::pin(fa.read(0..4096, None));
     assert!(
         read_a
@@ -1863,15 +1948,15 @@ fn reentrant_full_queue_enqueue_landed_from_read_waker_in_auto_mode_does_not_spi
     );
 
     assert!(
-        probe.polled_pending.load(Ordering::Acquire),
+        polled_pending.load(Ordering::Acquire),
         "full-queue enqueue_landed polled while writer is checked out must return Pending promptly"
     );
     assert!(
-        waiting_woken.0.load(Ordering::Acquire),
+        waiting_woken.is_woken(),
         "draining the next batch after writer check-in must wake waiting_landings"
     );
 
-    let fut_c2 = probe.waiting_fut.lock().unwrap().take().unwrap();
+    let fut_c2 = waiting_slot.lock().unwrap().take().unwrap();
     assert_eq!(pollster::block_on(fut_c2).unwrap(), data_c2.slice(0..4096));
     assert_eq!(pollster::block_on(read_a).unwrap(), data_a.slice(0..4096));
     pollster::block_on(cache.shutdown()).unwrap();
@@ -2273,15 +2358,13 @@ fn manual_simulation_writer_panic_recovers_slot_wakes_waiters_and_fails_shutdown
     drop(fut0);
     drop(f0);
 
-    let read_woken = Arc::new(WakeFlag(AtomicBool::new(false)));
-    let read_waker = Waker::from(Arc::clone(&read_woken));
+    let (read_woken, read_waker) = TestWaker::flag();
     let mut read_cx = Context::from_waker(&read_waker);
     let f1 = cache.open("p1", Some("v1".into()), BLOCK);
     let mut fut1 = Box::pin(f1.read(0..4096, None));
     assert!(fut1.as_mut().poll(&mut read_cx).is_pending());
 
-    let shut_woken = Arc::new(WakeFlag(AtomicBool::new(false)));
-    let shut_waker = Waker::from(Arc::clone(&shut_woken));
+    let (shut_woken, shut_waker) = TestWaker::flag();
     let mut shut_cx = Context::from_waker(&shut_waker);
     let mut shut_fut = Box::pin(cache.shutdown());
     assert!(shut_fut.as_mut().poll(&mut shut_cx).is_pending());
@@ -2303,11 +2386,11 @@ fn manual_simulation_writer_panic_recovers_slot_wakes_waiters_and_fails_shutdown
         "expected SimDiskWriter::step to unwind on on_admit panic"
     );
     assert!(
-        read_woken.0.load(Ordering::Acquire),
+        read_woken.is_woken(),
         "SimWriterSlot::step unwind must wake waiting_landings"
     );
     assert!(
-        shut_woken.0.load(Ordering::Acquire),
+        shut_woken.is_woken(),
         "SimWriterSlot::step unwind must wake shutdown_wakers"
     );
 
@@ -2376,14 +2459,6 @@ fn simulated_replay_panic_releases_locks_and_panicking_timer_wakes_siblings() {
         }
     }
 
-    struct PanicTimerWake(AtomicBool);
-    impl Wake for PanicTimerWake {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-            panic!("injected timer waker panic");
-        }
-    }
-
     // 1. Policy panic during persistence replay must not leak the simulated writer or file locks.
     let sim = Simulation::new(808);
     let data = PatternBuilder::bytes(99, BLOCK as usize);
@@ -2439,12 +2514,10 @@ fn simulated_replay_panic_releases_locks_and_panicking_timer_wakes_siblings() {
     let mut t2 = sim.sleep(Duration::from_millis(10));
     let mut t3 = sim.sleep(Duration::from_millis(20));
 
-    let panic_flag = Arc::new(PanicTimerWake(AtomicBool::new(false)));
-    let panic_waker = Waker::from(Arc::clone(&panic_flag));
-    let sibling_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
-    let sibling_waker = Waker::from(Arc::clone(&sibling_flag));
-    let later_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
-    let later_waker = Waker::from(Arc::clone(&later_flag));
+    let (panic_flag, panic_waker) =
+        TestWaker::with_callback(|| panic!("injected timer waker panic"));
+    let (sibling_flag, sibling_waker) = TestWaker::flag();
+    let (later_flag, later_waker) = TestWaker::flag();
 
     assert!(
         t1.as_mut()
@@ -2463,12 +2536,12 @@ fn simulated_replay_panic_releases_locks_and_panicking_timer_wakes_siblings() {
     );
 
     assert_eq!(sim.advance_time(Duration::from_millis(10)), 2);
-    assert!(panic_flag.0.load(Ordering::Acquire));
+    assert!(panic_flag.is_woken());
     assert!(
-        sibling_flag.0.load(Ordering::Acquire),
+        sibling_flag.is_woken(),
         "sibling timer at the same deadline must wake despite panicking timer waker"
     );
-    assert!(!later_flag.0.load(Ordering::Acquire));
+    assert!(!later_flag.is_woken());
     assert_eq!(sim.next_timer_deadline(), Some(Duration::from_millis(20)));
     assert!(
         t2.as_mut()
@@ -2477,7 +2550,7 @@ fn simulated_replay_panic_releases_locks_and_panicking_timer_wakes_siblings() {
     );
 
     assert_eq!(sim.advance_time(Duration::from_millis(10)), 1);
-    assert!(later_flag.0.load(Ordering::Acquire));
+    assert!(later_flag.is_woken());
     assert!(
         t3.as_mut()
             .poll(&mut Context::from_waker(&later_waker))
@@ -2570,13 +2643,6 @@ fn cache_open_rejects_reboot_during_placement_policy_construction() {
 
 #[test]
 fn stale_writer_resumed_across_reboot_in_queue_waker_does_not_consume_next_boot_fault() {
-    struct RebootOnWake(Simulation);
-    impl Wake for RebootOnWake {
-        fn wake(self: Arc<Self>) {
-            self.0.reboot_host();
-            self.0.fail_next_log_append(io::ErrorKind::Other);
-        }
-    }
     let sim = Simulation::manual(777);
     let data = PatternBuilder::bytes(88, BLOCK as usize);
     let store = ReferenceStore::new([
@@ -2603,7 +2669,11 @@ fn stale_writer_resumed_across_reboot_in_queue_waker_does_not_consume_next_boot_
     );
     let f1 = cache.open("p1", Some("v1".into()), BLOCK);
     let mut fut1 = std::pin::pin!(f1.read(0..4096, None));
-    let waker = Waker::from(Arc::new(RebootOnWake(sim.clone())));
+    let sim_cb = sim.clone();
+    let (_state, waker) = TestWaker::with_callback(move || {
+        sim_cb.reboot_host();
+        sim_cb.fail_next_log_append(io::ErrorKind::Other);
+    });
     assert!(
         fut1.as_mut()
             .poll(&mut Context::from_waker(&waker))
