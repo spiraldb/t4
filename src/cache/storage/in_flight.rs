@@ -12,7 +12,7 @@ use super::index::Location;
 use crate::cache::BlockKey;
 use crate::cache::network::Sleep;
 use crate::cache::policy::Admit;
-use crate::io::sync::{Arc, Mutex, MutexGuard};
+use crate::io::sync::{Arc, Mutex, MutexGuard, catch_foreign_unwind};
 use crate::io::time::Clock;
 
 #[derive(Debug, Default)]
@@ -183,7 +183,7 @@ impl BlockFetch {
         };
         in_flight.remove(self);
         for waiter in waiters {
-            waiter.wake();
+            catch_foreign_unwind(|| waiter.wake());
         }
         FetchEnd::Abandoned
     }
@@ -223,7 +223,7 @@ impl BlockFetch {
         };
         in_flight.remove(self);
         for waiter in waiters {
-            waiter.wake();
+            catch_foreign_unwind(|| waiter.wake());
         }
     }
 
@@ -253,7 +253,7 @@ impl WaitDeadline {
             slot.take_if(|(at, _)| now >= *at).map(|(_, waker)| waker)
         };
         if let Some(waker) = waker {
-            waker.wake();
+            catch_foreign_unwind(|| waker.wake());
         }
     }
 
@@ -291,11 +291,20 @@ impl<'a> WaitTimer<'a> {
 
     fn sample_clock(&self, clock: &Clock) -> Option<Duration> {
         #[cfg(unix)]
-        if matches!(self.0, TimerState::Session(_, None)) {
+        if matches!(self.0, TimerState::Session(..)) {
             return Some(clock.now());
         }
         let _ = clock;
         None
+    }
+
+    /// Resets any armed timer so `poll_expired` arms a fresh `timeout` window after progress.
+    fn reset(&mut self) {
+        match &mut self.0 {
+            TimerState::Sleep(_, active) => *active = None,
+            #[cfg(unix)]
+            TimerState::Session(_, deadline) => *deadline = None,
+        }
     }
 
     fn poll_expired(
@@ -366,24 +375,32 @@ impl<T: Unpin> Future for WaitBatch<'_, T> {
         if this.entries.is_empty() {
             return Poll::Ready(Vec::new());
         }
-        // Sample the clock before registering any waiter so a concurrent clock advance
-        // cannot push the first deadline past the caller's configured wait timeout.
+        // Sample the clock before polling any waiter so a concurrent clock advance
+        // cannot push an initial or re-armed deadline past the caller's configured wait timeout.
         let sampled_now = this.timer.sample_clock(this.clock);
         let mut any_pending = false;
+        let mut made_progress = false;
         for (_, state) in &mut this.entries {
             if let Err(fetch) = state {
                 match fetch.poll_ended(cx) {
-                    Poll::Ready(end) => *state = Ok(end),
+                    Poll::Ready(end) => {
+                        *state = Ok(end);
+                        made_progress = true;
+                    }
                     Poll::Pending => any_pending = true,
                 }
             }
         }
-        if any_pending
-            && !this
+        if any_pending {
+            if made_progress {
+                this.timer.reset();
+            }
+            if !this
                 .timer
                 .poll_expired(this.timeout, this.clock, sampled_now, cx)
-        {
-            return Poll::Pending;
+            {
+                return Poll::Pending;
+            }
         }
         this.timer.clear();
         let results = this
@@ -441,7 +458,9 @@ impl FetchClaim {
             state.landed = Some(bytes);
             std::mem::take(&mut state.waiters)
         };
-        waiters.into_iter().for_each(Waker::wake);
+        for waiter in waiters {
+            catch_foreign_unwind(|| waiter.wake());
+        }
     }
 
     fn end(&mut self, had: Option<FetchEnd>) {
@@ -810,13 +829,14 @@ mod tests {
             );
             assert_eq!(*seen_duration.lock().unwrap(), Some(timeout));
 
-            // Settle block 0 before timeout; remaining 35 stay stalled.
+            // Settle block 0 before timeout; progress resets the shared timer for remaining blocks.
             let mut claims = claims.into_iter();
             claims.next().unwrap().ended(Some(memory(99)));
             assert_eq!((&mut wait).now_or_never(), None);
             assert_eq!(
                 sleep_calls.load(crate::io::sync::atomic::Ordering::Relaxed),
-                1
+                2,
+                "completing a block resets the batch wait timer"
             );
 
             fired.store(true, crate::io::sync::atomic::Ordering::Release);
@@ -971,6 +991,261 @@ mod tests {
                 ) || timeout_end == FetchEnd::Abandoned
             );
             assert_eq!(fetch.requests(), 0);
+            assert!(in_flight.is_empty());
+        });
+    }
+
+    #[test]
+    fn wait_all_resets_timer_on_streaming_progress_without_false_abandonment() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let in_flight = Arc::new(InFlight::default());
+            let clock = Clock::default();
+            let timeout = Duration::from_millis(25);
+
+            // 1. Sleep timer: 64-block healthy stream completing one block per step resets its
+            // timer on every completed block instead of abandoning remaining blocks mid-stream.
+            let claims: Vec<_> = (0..64u32)
+                .map(|i| in_flight.claim(key(i), Admit::Memory).unwrap())
+                .collect();
+            let waits: Vec<_> = (0..64u32)
+                .map(|i| (i, in_flight.get(key(i)).unwrap()))
+                .collect();
+            let gates = Arc::new(Mutex::new(std::collections::VecDeque::<
+                Arc<crate::io::sync::atomic::AtomicBool>,
+            >::new()));
+            let sleep_gates = Arc::clone(&gates);
+            let sleep: Sleep = Arc::new(move |_| {
+                let fired = Arc::new(crate::io::sync::atomic::AtomicBool::new(false));
+                sleep_gates.lock().unwrap().push_back(Arc::clone(&fired));
+                Box::pin(poll_fn(move |_| {
+                    if fired.load(crate::io::sync::atomic::Ordering::Acquire) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }))
+            });
+            let mut wait = in_flight.wait_all(waits, timeout, WaitTimer::sleep(&sleep), &clock);
+            assert_eq!((&mut wait).now_or_never(), None);
+            assert_eq!(gates.lock().unwrap().len(), 1);
+
+            let mut claims = claims.into_iter();
+            for i in 0..63u32 {
+                // Even if the previous timer had just become ready, completing block `i` counts
+                // as forward progress and arms a fresh timer for the remaining blocks.
+                gates
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap()
+                    .store(true, crate::io::sync::atomic::Ordering::Release);
+                claims.next().unwrap().ended(Some(memory(i)));
+                assert_eq!((&mut wait).now_or_never(), None);
+                assert_eq!(gates.lock().unwrap().len(), 1);
+            }
+            claims.next().unwrap().ended(Some(memory(63)));
+            let ends = wait.now_or_never().expect("all 64 blocks completed");
+            let expected: Vec<_> = (0..64u32)
+                .map(|i| (i, FetchEnd::Cached(memory(i))))
+                .collect();
+            assert_eq!(ends, expected);
+            assert!(in_flight.is_empty());
+
+            // 2. Session deadline timer: 64-block stream at 1 ms/block (64 ms total > 25 ms
+            // timeout) completes all 64 blocks with zero abandonment, whereas stalling after 10
+            // blocks abandons blocks 10..20 at 10 + 25 = 35 ms.
+            #[cfg(unix)]
+            {
+                let deadline_slot = WaitDeadline::default();
+                let (woken, waker) = FlagWaker::new();
+
+                let claims: Vec<_> = (0..64u32)
+                    .map(|i| in_flight.claim(key(100 + i), Admit::Memory).unwrap())
+                    .collect();
+                let waits: Vec<_> = (0..64u32)
+                    .map(|i| (i, in_flight.get(key(100 + i)).unwrap()))
+                    .collect();
+                let mut wait = std::pin::pin!(in_flight.wait_all(
+                    waits,
+                    timeout,
+                    WaitTimer::session(&deadline_slot),
+                    &clock,
+                ));
+                assert!(
+                    wait.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+
+                let mut claims = claims.into_iter();
+                for i in 0..63u32 {
+                    clock.advance(Duration::from_millis(1));
+                    claims.next().unwrap().ended(Some(memory(i)));
+                    assert!(
+                        wait.as_mut()
+                            .poll(&mut Context::from_waker(&waker))
+                            .is_pending()
+                    );
+                    assert_eq!(
+                        deadline_slot.remaining(clock.now()),
+                        Some(timeout),
+                        "block {i} progress re-arms a full 25 ms session deadline"
+                    );
+                }
+                clock.advance(Duration::from_millis(1));
+                claims.next().unwrap().ended(Some(memory(63)));
+                let Poll::Ready(ends) = wait.as_mut().poll(&mut Context::from_waker(&waker)) else {
+                    panic!("64 ms streaming batch must complete without false abandonment");
+                };
+                assert_eq!(ends, expected);
+                assert_eq!(deadline_slot.remaining(clock.now()), None);
+                assert!(in_flight.is_empty());
+
+                // Partial progress (10 blocks) followed by a genuine stall still times out at +25 ms.
+                let claims: Vec<_> = (0..20u32)
+                    .map(|i| in_flight.claim(key(200 + i), Admit::Memory).unwrap())
+                    .collect();
+                let waits: Vec<_> = (0..20u32)
+                    .map(|i| (i, in_flight.get(key(200 + i)).unwrap()))
+                    .collect();
+                let mut wait = std::pin::pin!(in_flight.wait_all(
+                    waits,
+                    timeout,
+                    WaitTimer::session(&deadline_slot),
+                    &clock,
+                ));
+                assert!(
+                    wait.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                let mut claims = claims.into_iter();
+                for i in 0..10u32 {
+                    clock.advance(Duration::from_millis(1));
+                    claims.next().unwrap().ended(Some(memory(i)));
+                    assert!(woken.take());
+                    assert!(
+                        wait.as_mut()
+                            .poll(&mut Context::from_waker(&waker))
+                            .is_pending()
+                    );
+                }
+                clock.advance(Duration::from_millis(24));
+                deadline_slot.wake_if_due(clock.now());
+                assert!(!woken.take());
+                clock.advance(Duration::from_millis(1));
+                deadline_slot.wake_if_due(clock.now());
+                assert!(woken.take());
+                let Poll::Ready(ends) = wait.as_mut().poll(&mut Context::from_waker(&waker)) else {
+                    panic!("stalled tail must time out 25 ms after last progress");
+                };
+                for (i, (idx, end)) in ends.into_iter().enumerate() {
+                    assert_eq!(idx, i as u32);
+                    if i < 10 {
+                        assert_eq!(end, FetchEnd::Cached(memory(i as u32)));
+                    } else {
+                        assert_eq!(end, FetchEnd::Abandoned);
+                    }
+                }
+                drop(claims);
+                assert!(in_flight.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn panicking_waker_is_isolated_across_in_flight_wake_paths() {
+        struct PanicWaker;
+        impl std::task::Wake for PanicWaker {
+            fn wake(self: std::sync::Arc<Self>) {
+                panic!("injected in_flight waker panic");
+            }
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let in_flight = Arc::new(InFlight::default());
+            let panic_waker = Waker::from(std::sync::Arc::new(PanicWaker));
+
+            // 1. `FetchClaim::landed` isolates panicking waker and still wakes sibling.
+            {
+                let claim = in_flight.claim(key(1), Admit::Disk).unwrap();
+                let fetch = in_flight.get(key(1)).unwrap();
+                let (woken, sibling_waker) = FlagWaker::new();
+                let mut w1 = std::pin::pin!(fetch.ended());
+                let mut w2 = Box::pin(fetch.ended());
+                assert!(
+                    w1.as_mut()
+                        .poll(&mut Context::from_waker(&panic_waker))
+                        .is_pending()
+                );
+                assert!(
+                    w2.as_mut()
+                        .poll(&mut Context::from_waker(&sibling_waker))
+                        .is_pending()
+                );
+                claim.landed(Bytes::from_static(b"landed"));
+                assert!(woken.take(), "sibling woken despite panicking waker");
+                assert_eq!(
+                    w2.now_or_never(),
+                    Some(FetchEnd::Passed(Bytes::from_static(b"landed")))
+                );
+                claim.ended(Some(memory(1)));
+            }
+
+            // 2. `BlockFetch::end_requests` isolates panicking waker and still wakes sibling.
+            {
+                let claim = in_flight.claim(key(2), Admit::Memory).unwrap();
+                let fetch = in_flight.get(key(2)).unwrap();
+                let (woken, sibling_waker) = FlagWaker::new();
+                let mut w1 = std::pin::pin!(fetch.ended());
+                let mut w2 = Box::pin(fetch.ended());
+                assert!(
+                    w1.as_mut()
+                        .poll(&mut Context::from_waker(&panic_waker))
+                        .is_pending()
+                );
+                assert!(
+                    w2.as_mut()
+                        .poll(&mut Context::from_waker(&sibling_waker))
+                        .is_pending()
+                );
+                claim.ended(Some(memory(2)));
+                assert!(woken.take(), "sibling woken despite panicking waker");
+                assert_eq!(w2.now_or_never(), Some(FetchEnd::Cached(memory(2))));
+            }
+
+            // 3. `BlockFetch::abandon_if_stalled` isolates panicking waker and still wakes sibling.
+            {
+                let claim = in_flight.claim(key(3), Admit::Memory).unwrap();
+                let fetch = in_flight.get(key(3)).unwrap();
+                let (woken, sibling_waker) = FlagWaker::new();
+                let mut w1 = std::pin::pin!(fetch.ended());
+                let mut w2 = Box::pin(fetch.ended());
+                assert!(
+                    w1.as_mut()
+                        .poll(&mut Context::from_waker(&panic_waker))
+                        .is_pending()
+                );
+                assert!(
+                    w2.as_mut()
+                        .poll(&mut Context::from_waker(&sibling_waker))
+                        .is_pending()
+                );
+                assert_eq!(fetch.abandon_if_stalled(&in_flight), FetchEnd::Abandoned);
+                assert!(woken.take(), "sibling woken despite panicking waker");
+                assert_eq!(w2.now_or_never(), Some(FetchEnd::Abandoned));
+                drop(claim);
+            }
+
+            // 4. `WaitDeadline::wake_if_due` isolates a panicking waker without unwinding.
+            #[cfg(unix)]
+            {
+                let deadline = WaitDeadline::default();
+                deadline.set(Some((Duration::from_millis(10), panic_waker)));
+                deadline.wake_if_due(Duration::from_millis(10));
+                assert_eq!(deadline.remaining(Duration::from_millis(10)), None);
+            }
+
             assert!(in_flight.is_empty());
         });
     }
