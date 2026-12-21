@@ -875,3 +875,169 @@ fn blocked_landing_waker_does_not_stall_independent_shutdown() {
     drop(fut2);
     drop(hold_guard);
 }
+
+#[test]
+fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingSource {
+        data: Bytes,
+        gets: AtomicUsize,
+    }
+
+    impl CountingSource {
+        fn new(data: Bytes) -> Self {
+            Self {
+                data,
+                gets: AtomicUsize::new(0),
+            }
+        }
+
+        fn gets(&self) -> usize {
+            self.gets.load(Ordering::Acquire)
+        }
+    }
+
+    #[async_trait]
+    impl RemoteStorage for CountingSource {
+        async fn get(
+            &self,
+            _path: &str,
+            _version: Option<&str>,
+            range: Range<u64>,
+        ) -> RemoteResult<RemoteByteStream> {
+            self.gets.fetch_add(1, Ordering::AcqRel);
+            let slice = self.data.slice(range.start as usize..range.end as usize);
+            Ok(Box::pin(futures_util::stream::iter([Ok(slice)])))
+        }
+    }
+
+    let mib = crate::cache::BLOCK_SIZE_U64;
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("sealed.cache");
+    let log_path = dir.path().join("sealed.log");
+    let data = Bytes::from(vec![0x7Du8; mib as usize]);
+    let source = Arc::new(CountingSource::new(data.clone()));
+
+    let cache = RemoteCache::builder(source.clone())
+        .with_memory_capacity(4 * mib)
+        .with_disk_file(&cache_path, 4 * mib)
+        .with_log_file(&log_path)
+        .with_direct_io(false)
+        .with_placement_policy(|sizes| {
+            struct SplitPolicy(FixedPlacementPolicy);
+            impl PlacementPolicy for SplitPolicy {
+                fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+                    self.0.on_memory_hit(chunk, read);
+                }
+                fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+                    self.0.on_disk_hit(chunk, read)
+                }
+                fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+                    if read.path() == b"disk-file" {
+                        Admit::Disk
+                    } else {
+                        Admit::Memory
+                    }
+                }
+                fn on_admit(&self, tier: Tier, chunk: ChunkId, block: crate::cache::BlockKey) {
+                    self.0.on_admit(tier, chunk, block);
+                }
+                fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+                    self.0.pick_memory_victims(count)
+                }
+                fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+                    self.0.pick_disk_victims(count)
+                }
+            }
+            SplitPolicy(FixedPlacementPolicy::new(sizes, Admit::Memory))
+        })
+        .build()
+        .unwrap();
+
+    let ram = cache.open("ram-file", Some("v1".into()), mib);
+    let disk = cache.open("disk-file", Some("v1".into()), mib);
+    assert_eq!(
+        block_on(ram.read(0..4096, None)).unwrap(),
+        data.slice(0..4096)
+    );
+    assert_eq!(
+        block_on(disk.read(0..4096, None)).unwrap(),
+        data.slice(0..4096)
+    );
+    assert_eq!(source.gets(), 2, "cold RAM and disk reads each fetch once");
+    cache
+        .inner
+        .cache_store()
+        .owned()
+        .unwrap()
+        .wait_for_disk_writes();
+
+    // Shutdown drains writes and seals the persistence log.
+    block_on(cache.shutdown()).unwrap();
+    let log_after_shutdown = std::fs::read(&log_path).unwrap();
+
+    // Post-shutdown reads still serve RAM hits and disk hits with zero remote fetches,
+    // and brand-new remote misses do not append new `Path` records to the sealed log file.
+    let gets_before_post_shutdown_hits = source.gets();
+    assert_eq!(
+        block_on(ram.read(0..4096, None)).unwrap(),
+        data.slice(0..4096)
+    );
+    assert_eq!(
+        block_on(disk.read(0..4096, None)).unwrap(),
+        data.slice(0..4096)
+    );
+    assert_eq!(
+        source.gets(),
+        gets_before_post_shutdown_hits,
+        "post-shutdown RAM and disk hits must trigger 0 remote fetches"
+    );
+    for i in 0..16u32 {
+        let fresh = cache.open(format!("post-shutdown-{i}"), Some("v1".into()), mib);
+        assert_eq!(
+            block_on(fresh.read(0..4096, None)).unwrap(),
+            data.slice(0..4096)
+        );
+    }
+    assert_eq!(
+        source.gets(),
+        gets_before_post_shutdown_hits + 16,
+        "brand-new post-shutdown keys miss to remote storage"
+    );
+    assert_eq!(
+        std::fs::read(&log_path).unwrap(),
+        log_after_shutdown,
+        "sealed log must not grow during post-shutdown reads"
+    );
+
+    // Second shutdown and final Drop must remain idempotent and leave log bytes identical.
+    block_on(cache.shutdown()).unwrap();
+    drop((ram, disk, cache));
+    assert_eq!(
+        std::fs::read(&log_path).unwrap(),
+        log_after_shutdown,
+        "Drop after sealed shutdown must not append post-shutdown Path records"
+    );
+
+    // Reopening replays `disk-file` cleanly from the sealed log with zero remote fetches.
+    let gets_before_reopen_hit = source.gets();
+    let reopened = RemoteCache::builder(source.clone())
+        .with_memory_capacity(4 * mib)
+        .with_disk_file(&cache_path, 4 * mib)
+        .with_log_file(&log_path)
+        .with_direct_io(false)
+        .build()
+        .unwrap();
+    let warmed = reopened.open("disk-file", Some("v1".into()), mib);
+    assert_eq!(
+        block_on(warmed.read(0..4096, None)).unwrap(),
+        data.slice(0..4096)
+    );
+    assert_eq!(
+        source.gets(),
+        gets_before_reopen_hit,
+        "warm-reopened disk hit must trigger 0 remote fetches"
+    );
+    block_on(reopened.shutdown()).unwrap();
+}

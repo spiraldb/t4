@@ -66,7 +66,7 @@ impl ObjectCache {
         files.chunks().close();
         writer_res?;
         if let Some(log) = files.log() {
-            log.finish()?;
+            log.finish_and_seal()?;
         }
         Ok(())
     }
@@ -83,7 +83,7 @@ impl Drop for ObjectCache {
         let files = &self.tiers.disk().files;
         files.chunks().close();
         if flush_log && let Some(log) = files.log() {
-            let _ = log.finish();
+            let _ = log.finish_and_seal();
         }
     }
 }
