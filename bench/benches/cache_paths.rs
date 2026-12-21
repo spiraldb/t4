@@ -37,14 +37,14 @@ const FILE_BYTES: u64 = 4 << 20;
 const COLD_FILE_BYTES: u64 = 16 << 30;
 const UNALIGNED_OFFSET: u64 = 137;
 
-const WARM_READ_SIZES: [u64; 4] = [4 << 10, 64 << 10, 1 << 20, 2 << 20];
-const TRY_READ_SIZES: [u64; 4] = [64, 4 << 10, 1 << 20, 2 << 20];
 const COLD_POINT_SIZES: [u64; 2] = [4 << 10, 64 << 10];
 const REMOTE_TRY_READ_SIZES: [u64; 3] = [64, 4 << 10, 1 << 20];
 const SINGLE_BLOCK_READ_SIZES: [u64; 2] = [4 << 10, 1 << 20];
 const POOLED_FIXTURES: usize = 5;
 const POOLED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
 const SINGLE_BLOCK_SAMPLE_SIZE: u32 = 16;
+const MULTI_BLOCK_COPY_SAMPLE_SIZE: u32 = 1;
+const TRY_READ_MISS_SAMPLE_SIZE: u32 = 128;
 const PINS_EXHAUSTED_FIXTURES: usize = 32;
 const PINS_EXHAUSTED_ROUNDS_PER_FIXTURE: usize = 4;
 const PINS_EXHAUSTED_SAMPLE_COUNT: u32 =
@@ -390,30 +390,80 @@ impl ColdFixture {
 
 // Pool 5 live WarmFixture instances so the 2 MiB multi-block copy fallback (and zero-copy
 // sizes) rotate across distinct physical-page layouts instead of locking onto a single fixture's
-// L2/THP placement.
-#[divan::bench(args = WARM_READ_SIZES)]
-fn warm_ram_read(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(POOLED_FIXTURES, || {
-        WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
-    });
-    bencher
-        .counter(BytesCount::new(len))
-        .with_inputs(|| pool.acquire())
-        .bench_local_refs(|lease| lease.fixture().read_hot(len));
+// L2/THP placement. Pin sample_size=16 across the sub-microsecond single-block zero-copy sizes so
+// an occasional first-sample page fault or scheduler tick (> ~3 µs on ARM CNTVCT_EL0) cannot
+// freeze Divan's auto-tuner at sample_size=1, while keeping sample_size=1 on the 2 MiB
+// multi-block copy fallback so every sample rotates to the next pooled fixture (`--smoke` CLI
+// flags still override both).
+mod warm_ram_read {
+    use super::*;
+
+    fn run(bencher: Bencher, len: u64) {
+        let pool = FixturePool::new(POOLED_FIXTURES, || {
+            WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+        });
+        bencher
+            .counter(BytesCount::new(len))
+            .with_inputs(|| pool.acquire())
+            .bench_local_refs(|lease| lease.fixture().read_hot(len));
+    }
+
+    #[divan::bench(name = "4096", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    fn zero_copy_4k(bencher: Bencher) {
+        run(bencher, 4 << 10);
+    }
+
+    #[divan::bench(name = "65536", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    fn zero_copy_64k(bencher: Bencher) {
+        run(bencher, 64 << 10);
+    }
+
+    #[divan::bench(name = "1048576", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    fn zero_copy_1m(bencher: Bencher) {
+        run(bencher, 1 << 20);
+    }
+
+    #[divan::bench(name = "2097152", sample_size = MULTI_BLOCK_COPY_SAMPLE_SIZE)]
+    fn multi_block_copy_2m(bencher: Bencher) {
+        run(bencher, 2 << 20);
+    }
 }
 
-#[divan::bench(args = TRY_READ_SIZES)]
-fn try_read_memory_hit(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(POOLED_FIXTURES, || {
-        WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
-    });
-    bencher
-        .counter(BytesCount::new(len))
-        .with_inputs(|| pool.acquire())
-        .bench_local_refs(|lease| lease.fixture().try_read_hot(len));
+mod try_read_memory_hit {
+    use super::*;
+
+    fn run(bencher: Bencher, len: u64) {
+        let pool = FixturePool::new(POOLED_FIXTURES, || {
+            WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+        });
+        bencher
+            .counter(BytesCount::new(len))
+            .with_inputs(|| pool.acquire())
+            .bench_local_refs(|lease| lease.fixture().try_read_hot(len));
+    }
+
+    #[divan::bench(name = "64", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    fn zero_copy_64b(bencher: Bencher) {
+        run(bencher, 64);
+    }
+
+    #[divan::bench(name = "4096", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    fn zero_copy_4k(bencher: Bencher) {
+        run(bencher, 4 << 10);
+    }
+
+    #[divan::bench(name = "1048576", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    fn zero_copy_1m(bencher: Bencher) {
+        run(bencher, 1 << 20);
+    }
+
+    #[divan::bench(name = "2097152", sample_size = MULTI_BLOCK_COPY_SAMPLE_SIZE)]
+    fn multi_block_copy_2m(bencher: Bencher) {
+        run(bencher, 2 << 20);
+    }
 }
 
-#[divan::bench]
+#[divan::bench(sample_size = TRY_READ_MISS_SAMPLE_SIZE)]
 fn try_read_memory_miss(bencher: Bencher) {
     let fixture = WarmFixture::new();
     bencher.bench_local(|| fixture.try_read_cold());
@@ -435,7 +485,7 @@ fn cold_point_read_discard(bencher: Bencher, len: u64) {
         .bench_local(|| fixture.read(len));
 }
 
-#[divan::bench(args = REMOTE_TRY_READ_SIZES)]
+#[divan::bench(args = REMOTE_TRY_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn remote_try_read_memory_hit(bencher: Bencher, len: u64) {
     let fixture = RemoteWarmFixture::new();
     bencher
@@ -443,7 +493,7 @@ fn remote_try_read_memory_hit(bencher: Bencher, len: u64) {
         .bench_local(|| fixture.try_read_versioned(len));
 }
 
-#[divan::bench(args = REMOTE_TRY_READ_SIZES)]
+#[divan::bench(args = REMOTE_TRY_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn remote_immutable_try_read_memory_hit(bencher: Bencher, len: u64) {
     let fixture = RemoteWarmFixture::new();
     bencher
@@ -451,7 +501,7 @@ fn remote_immutable_try_read_memory_hit(bencher: Bencher, len: u64) {
         .bench_local(|| fixture.try_read_immutable(len));
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn remote_warm_ram_read(bencher: Bencher, len: u64) {
     let fixture = RemoteWarmFixture::new();
     bencher
@@ -459,7 +509,7 @@ fn remote_warm_ram_read(bencher: Bencher, len: u64) {
         .bench_local(|| fixture.read_versioned(len));
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES)]
+#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn remote_immutable_warm_ram_read(bencher: Bencher, len: u64) {
     let fixture = RemoteWarmFixture::new();
     bencher
