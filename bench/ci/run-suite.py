@@ -728,9 +728,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    wanted_bins = ["cold_reads", "disk_restart"]
-    if (repo_root / "bench/src/bin/tier_workload.rs").is_file():
-        wanted_bins.append("tier_workload")
+    wanted_bins = ["cold_reads", "disk_restart", "tier_workload"]
 
     bin_args: list[str] = []
     if getattr(args, "include_competitors", False) and bench_has_feature(repo_root, "query-bench"):
@@ -765,47 +763,6 @@ def cmd_build(args: argparse.Namespace) -> int:
         flush=True,
     )
     return 0
-
-
-def supports_multi_dir(cold_exe: Path) -> bool:
-    """Return True when cold_reads accepts repeated --dir flags (post-v0.3.2)."""
-    probe = subprocess.run(
-        [
-            str(cold_exe),
-            "--dir",
-            "/nonexistent-probe-0",
-            "--dir",
-            "/nonexistent-probe-1",
-            "--cache",
-            "__t4_probe_invalid__",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    out = probe.stdout.lower()
-    if "cannot be used multiple times" in out:
-        return False
-    if probe.returncode != 0 and (
-        "__t4_probe_invalid__" in out or "--cache" in out or "--out" in out
-    ):
-        return True
-
-    help_proc = subprocess.run(
-        [str(cold_exe), "--help"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    help_out = help_proc.stdout.lower()
-    return any(
-        marker in help_out
-        for marker in ("repeatable", "multiple directories", "--dir <dir>...")
-    )
 
 
 # Minimum free space required on every target NVMe directory before --keep-temp-dirs
@@ -970,67 +927,16 @@ def make_temp_dirs(nvme_dirs: list[str], prefix: str) -> list[Path]:
     return created
 
 
-def supports_flag(exe: Path, flag: str) -> bool:
-    """Return True when `exe --help` advertises `flag` as a standalone CLI token."""
-    help_proc = subprocess.run(
-        [str(exe), "--help"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    return re.search(rf"(?:^|\s){re.escape(flag)}(?:\s|,|$)", help_proc.stdout) is not None
-
-
-def supports_churn_flag(restart_exe: Path) -> bool:
-    """Return True when disk_restart accepts --churn (post-v0.3.2)."""
-    return supports_flag(restart_exe, "--churn")
-
-
-def can_retain_paired_runs(
-    base_target_dir: Path,
-    head_target_dir: Path,
-    nvme_dirs: list[Path],
-    suite: str = "all",
-) -> bool:
-    """Return True when both paired runs can symmetrically retain NVMe temp dirs."""
-    if not has_enough_free_space(nvme_dirs, MIN_PAIRED_KEEP_TEMP_FREE_GIB):
-        return False
-    suites = {"micro", "workloads", "nvme"} if suite == "all" else {suite}
-    checked_bins: list[str] = []
-    if "workloads" in suites:
-        checked_bins.append("tier_workload")
-    if "nvme" in suites:
-        checked_bins.append("disk_restart")
-    for bin_name in checked_bins:
-        base_has = False
-        head_has = False
-        try:
-            base_exe = find_executable(base_target_dir, bin_name, is_bench=False)
-            base_has = supports_flag(base_exe, "--keep-files")
-        except FileNotFoundError:
-            pass
-        try:
-            head_exe = find_executable(head_target_dir, bin_name, is_bench=False)
-            head_has = supports_flag(head_exe, "--keep-files")
-        except FileNotFoundError:
-            pass
-        if base_has != head_has:
-            return False
-    return True
+def can_retain_paired_runs(nvme_dirs: list[Path]) -> bool:
+    """Return True when paired runs have enough NVMe headroom to retain temp dirs."""
+    return has_enough_free_space(nvme_dirs, MIN_PAIRED_KEEP_TEMP_FREE_GIB)
 
 
 def cmd_check_paired_retention(args: argparse.Namespace) -> int:
     nvme_dirs = [Path(d) for d in args.nvme_dirs.split(":") if d]
     if not nvme_dirs:
         raise ValueError("--nvme-dirs must list at least one directory")
-    enabled = can_retain_paired_runs(
-        Path(args.base_target_dir).resolve(),
-        Path(args.head_target_dir).resolve(),
-        nvme_dirs,
-        suite=args.suite,
-    )
+    enabled = can_retain_paired_runs(nvme_dirs)
     print("true" if enabled else "false")
     return 0
 
@@ -1119,34 +1025,27 @@ def cmd_run(args: argparse.Namespace) -> int:
                 records.extend(parsed)
 
         if "workloads" in suites:
-            exe: Path | None = None
-            try:
-                exe = find_executable(target_dir, "tier_workload")
-            except FileNotFoundError:
-                if not args.allow_missing:
-                    raise
-                print("Skipping absent binary tier_workload (--allow-missing)", flush=True)
-            if exe is not None:
-                wl_json = out_dir / "tier_workload.json"
-                wl_csv = out_dir / "tier_workload.csv"
-                with phase_temp_dirs(nvme_dirs, "t4-bench-workload-") as wl_dirs:
-                    cmd = [str(exe)]
-                    for d in wl_dirs:
-                        cmd += ["--dir", str(d)]
-                    if args.smoke:
-                        cmd.append("--smoke")
-                    if args.keep_page_cache:
-                        cmd.append("--keep-page-cache")
-                    if keep_temp_dirs and supports_flag(exe, "--keep-files"):
-                        cmd.append("--keep-files")
-                    cmd += ["--out-csv", str(wl_csv), "--out-json", str(wl_json)]
-                    run_cmd(
-                        cmd,
-                        bench_cpus=args.bench_cpus,
-                        timeout_s=180,
-                        log_path=out_dir / "tier_workload.log",
-                    )
-                    records.extend(parse_tier_workload_json(wl_json))
+            exe = find_executable(target_dir, "tier_workload")
+            wl_json = out_dir / "tier_workload.json"
+            wl_csv = out_dir / "tier_workload.csv"
+            with phase_temp_dirs(nvme_dirs, "t4-bench-workload-") as wl_dirs:
+                cmd = [str(exe)]
+                for d in wl_dirs:
+                    cmd += ["--dir", str(d)]
+                if args.smoke:
+                    cmd.append("--smoke")
+                if args.keep_page_cache:
+                    cmd.append("--keep-page-cache")
+                if keep_temp_dirs:
+                    cmd.append("--keep-files")
+                cmd += ["--out-csv", str(wl_csv), "--out-json", str(wl_json)]
+                run_cmd(
+                    cmd,
+                    bench_cpus=args.bench_cpus,
+                    timeout_s=180,
+                    log_path=out_dir / "tier_workload.log",
+                )
+                records.extend(parse_tier_workload_json(wl_json))
 
         if "nvme" in suites:
             cold_exe = find_executable(target_dir, "cold_reads")
@@ -1187,60 +1086,45 @@ def cmd_run(args: argparse.Namespace) -> int:
                     records.extend(parse_cold_reads_csv(cold_csv, cache_kind))
 
             if len(nvme_dirs) > 1:
-                if supports_multi_dir(cold_exe):
-                    cold_csv = out_dir / "cold_reads-t4-striped.csv"
-                    with phase_temp_dirs(nvme_dirs, "t4-bench-cold-t4-striped-") as striped_dirs:
-                        cmd = [str(cold_exe), "--cache", "t4"]
-                        for d in striped_dirs:
-                            cmd += ["--dir", str(d)]
-                        cmd += [
-                            "--blocks",
-                            cold_blocks,
-                            "--in-flight",
-                            cold_in_flight,
-                            "--passes",
-                            cold_passes,
-                            "--out",
-                            str(cold_csv),
-                            "--label",
-                            "t4-striped",
-                        ]
-                        if args.keep_page_cache:
-                            cmd.append("--keep-page-cache")
-                        run_cmd(
-                            cmd,
-                            bench_cpus=args.bench_cpus,
-                            timeout_s=300,
-                            log_path=out_dir / "cold_reads-t4-striped.log",
-                        )
-                        records.extend(parse_cold_reads_csv(cold_csv, "t4-striped"))
-                else:
-                    print(
-                        "Skipping t4-striped cold_reads (binary does not support repeatable --dir)",
-                        flush=True,
+                cold_csv = out_dir / "cold_reads-t4-striped.csv"
+                with phase_temp_dirs(nvme_dirs, "t4-bench-cold-t4-striped-") as striped_dirs:
+                    cmd = [str(cold_exe), "--cache", "t4"]
+                    for d in striped_dirs:
+                        cmd += ["--dir", str(d)]
+                    cmd += [
+                        "--blocks",
+                        cold_blocks,
+                        "--in-flight",
+                        cold_in_flight,
+                        "--passes",
+                        cold_passes,
+                        "--out",
+                        str(cold_csv),
+                        "--label",
+                        "t4-striped",
+                    ]
+                    if args.keep_page_cache:
+                        cmd.append("--keep-page-cache")
+                    run_cmd(
+                        cmd,
+                        bench_cpus=args.bench_cpus,
+                        timeout_s=300,
+                        log_path=out_dir / "cold_reads-t4-striped.log",
                     )
+                    records.extend(parse_cold_reads_csv(cold_csv, "t4-striped"))
 
             restart_exe = find_executable(target_dir, "disk_restart")
             restart_cases: list[tuple[str, int, int, int, int, int, bool]] = (
-                [("smoke-4m", 8, 4, 1, 4, 4, False)]
+                [
+                    ("smoke-4m", 8, 4, 1, 4, 4, False),
+                    ("smoke-churn", 8, 4, 1, 4, 4, True),
+                ]
                 if args.smoke
                 else [
                     ("64m-files", 8192, 64, 2, 64, 64, False),
                     ("1m-files", 2048, 1, 2, 64, 64, False),
+                    ("64m-churn", 4096, 64, 2, 64, 64, True),
                 ]
-            )
-            if supports_churn_flag(restart_exe):
-                if args.smoke:
-                    restart_cases.append(("smoke-churn", 8, 4, 1, 4, 4, True))
-                else:
-                    restart_cases.append(("64m-churn", 4096, 64, 2, 64, 64, True))
-            else:
-                print(
-                    "Skipping churn disk_restart case (binary does not support --churn)",
-                    flush=True,
-                )
-            restart_supports_keep_files = keep_temp_dirs and supports_flag(
-                restart_exe, "--keep-files"
             )
 
             for case_name, blocks, file_blocks, restarts, in_flight, mem_mib, churn in restart_cases:
@@ -1267,7 +1151,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     ]
                     if churn:
                         cmd.append("--churn")
-                    if restart_supports_keep_files:
+                    if keep_temp_dirs:
                         cmd.append("--keep-files")
                     run_cmd(
                         cmd,

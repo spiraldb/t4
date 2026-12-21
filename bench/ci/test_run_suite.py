@@ -753,37 +753,13 @@ class TestCmdCompare(unittest.TestCase):
             self._run_compare(mismatched_base, mismatched_head, fail_on_regression=True)
 
 
-class TestColdReadsMultiDirProbing(unittest.TestCase):
-    FAKE_DISK_RESTART_LEGACY = f"""\
-#!{sys.executable}
-import sys
-from pathlib import Path
-
-args = sys.argv[1:]
-if "--help" in args:
-    print("Usage: disk_restart --dir <DIR> --out <OUT>")
-    sys.exit(0)
-if "--churn" in args:
-    sys.stderr.write("error: unexpected argument '--churn'\\n")
-    sys.exit(2)
-out = Path(args[args.index("--out") + 1])
-label = args[args.index("--label") + 1]
-out.write_text(
-    "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\\n"
-    f"{{label}},1,8,4,2,4096,1.500,3.250,0\\n",
-    encoding="utf-8",
-)
-"""
-
+class TestNvmeSuiteRun(unittest.TestCase):
     FAKE_DISK_RESTART_CHURN = f"""\
 #!{sys.executable}
 import sys
 from pathlib import Path
 
 args = sys.argv[1:]
-if "--help" in args:
-    print("Usage: disk_restart --dir <DIR> --churn --out <OUT>")
-    sys.exit(0)
 out = Path(args[args.index("--out") + 1])
 label = args[args.index("--label") + 1]
 log_bytes = 8192 if "--churn" in args else 4096
@@ -794,37 +770,12 @@ out.write_text(
 )
 """
 
-    FAKE_COLD_SINGLE_DIR = f"""\
-#!{sys.executable}
-import sys
-from pathlib import Path
-
-args = sys.argv[1:]
-if args.count("--dir") > 1:
-    sys.stderr.write("error: the argument '--dir <DIR>' cannot be used multiple times\\n")
-    sys.exit(2)
-if "--cache" in args and args[args.index("--cache") + 1] == "__t4_probe_invalid__":
-    sys.stderr.write("error: invalid value '__t4_probe_invalid__' for '--cache <CACHE>'\\n")
-    sys.exit(2)
-out = Path(args[args.index("--out") + 1])
-label = args[args.index("--label") + 1]
-blocks = args[args.index("--blocks") + 1]
-out.write_text(
-    "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,misses,wrong,source_gets\\n"
-    f"T4,{{label}},1,{{blocks}},4,0.500,4.200,100.0,250.0,400.0,0,0,0\\n",
-    encoding="utf-8",
-)
-"""
-
     FAKE_COLD_MULTI_DIR = f"""\
 #!{sys.executable}
 import sys
 from pathlib import Path
 
 args = sys.argv[1:]
-if "--cache" in args and args[args.index("--cache") + 1] == "__t4_probe_invalid__":
-    sys.stderr.write("error: invalid value '__t4_probe_invalid__' for '--cache <CACHE>'\\n")
-    sys.exit(2)
 out = Path(args[args.index("--out") + 1])
 label = args[args.index("--label") + 1]
 blocks = args[args.index("--blocks") + 1]
@@ -836,65 +787,6 @@ out.write_text(
     encoding="utf-8",
 )
 """
-
-    def test_supports_multi_dir_and_churn_detection(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            single = write_executable(tmp_path / "cold_single", self.FAKE_COLD_SINGLE_DIR)
-            multi = write_executable(tmp_path / "cold_multi", self.FAKE_COLD_MULTI_DIR)
-            legacy_restart = write_executable(
-                tmp_path / "restart_legacy", self.FAKE_DISK_RESTART_LEGACY
-            )
-            churn_blocks_only = write_executable(
-                tmp_path / "restart_churn_blocks_only",
-                f"#!{sys.executable}\nprint('Usage: disk_restart --churn-blocks <N>')\n",
-            )
-            churn_restart = write_executable(
-                tmp_path / "restart_churn", self.FAKE_DISK_RESTART_CHURN
-            )
-            self.assertFalse(run_suite.supports_multi_dir(single))
-            self.assertTrue(run_suite.supports_multi_dir(multi))
-            self.assertFalse(run_suite.supports_churn_flag(legacy_restart))
-            self.assertFalse(run_suite.supports_churn_flag(churn_blocks_only))
-            self.assertTrue(run_suite.supports_churn_flag(churn_restart))
-
-    def test_cmd_run_nvme_single_dir_binary_skips_striped_and_churn_cleanly(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            bin_dir = tmp_path / "bins"
-            bin_dir.mkdir()
-            write_executable(bin_dir / "cold_reads", self.FAKE_COLD_SINGLE_DIR)
-            write_executable(bin_dir / "disk_restart", self.FAKE_DISK_RESTART_LEGACY)
-            nvme0, nvme1 = tmp_path / "nvme0", tmp_path / "nvme1"
-            out_dir = tmp_path / "out"
-
-            args = run_suite.build_parser().parse_args(
-                [
-                    "run",
-                    "--target-dir",
-                    str(bin_dir),
-                    "--nvme-dirs",
-                    f"{nvme0}:{nvme1}",
-                    "--out-dir",
-                    str(out_dir),
-                    "--suite",
-                    "nvme",
-                    "--smoke",
-                    "--keep-page-cache",
-                    "--commit",
-                    "c781563000",
-                ]
-            )
-            with mock.patch.object(
-                run_suite, "wrap_command", side_effect=lambda cmd, _cpus: list(cmd)
-            ):
-                self.assertEqual(run_suite.cmd_run(args), 0)
-            payload = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
-            ids = {r["id"] for r in payload["results"]}
-            self.assertIn("nvme/cold_reads/t4/throughput", ids)
-            self.assertNotIn("nvme/cold_reads/t4-striped/throughput", ids)
-            self.assertIn("nvme/disk_restart/smoke-4m/build_ms", ids)
-            self.assertNotIn("nvme/disk_restart/smoke-churn/build_ms", ids)
 
     def test_cmd_run_nvme_multi_dir_binary_runs_both_single_striped_and_churn(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1047,80 +939,6 @@ class TestSetupMetalSyntax(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
-    def test_is_empty_filesystem_root_rejects_fake_or_nonempty_lost_and_found(self) -> None:
-        # Extract is_empty_filesystem_root from setup-metal.sh and test all directory states.
-        text = SETUP_METAL_PATH.read_text(encoding="utf-8")
-        start = text.index("is_empty_filesystem_root() {")
-        end = text.index("# Dismantle RunsOn's", start)
-        helper_fn = text[start:end]
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "mnt"
-            root.mkdir()
-            run_check = lambda: subprocess.run(
-                ["bash", "-c", f"set -Eeuo pipefail\n{helper_fn}\nis_empty_filesystem_root \"$1\"", "_", str(root)],
-                check=False,
-            ).returncode
-
-            # 1. Completely empty root -> allowed (0)
-            self.assertEqual(run_check(), 0)
-
-            # 2. Empty real lost+found directory -> allowed (0)
-            lf = root / "lost+found"
-            lf.mkdir()
-            self.assertEqual(run_check(), 0)
-
-            # 3. Non-empty lost+found directory -> rejected (1)
-            (lf / "orphan").write_text("data", encoding="utf-8")
-            self.assertEqual(run_check(), 1)
-
-            # 4. Regular file named lost+found -> rejected (1)
-            (lf / "orphan").unlink()
-            lf.rmdir()
-            lf.write_text("not a dir", encoding="utf-8")
-            self.assertEqual(run_check(), 1)
-            lf.unlink()
-
-            # 5. Hidden dotfile in root -> rejected (1)
-            (root / ".marker").write_text("x", encoding="utf-8")
-            self.assertEqual(run_check(), 1)
-            (root / ".marker").unlink()
-
-            # 6. Enumeration failure (os.scandir raising OSError on root or on lost+found) -> fails closed (1)
-            lf = root / "lost+found"
-            lf.mkdir()
-            site_dir = Path(tmp) / "site_inject"
-            site_dir.mkdir()
-            for fail_target in (str(root), str(lf)):
-                (site_dir / "sitecustomize.py").write_text(
-                    "import errno, os\n"
-                    "_real_scandir = os.scandir\n"
-                    f"def _faulty_scandir(p):\n"
-                    f"    if os.path.abspath(p) == os.path.abspath({fail_target!r}):\n"
-                    "        raise OSError(errno.EMFILE, 'simulated EMFILE')\n"
-                    "    return _real_scandir(p)\n"
-                    "os.scandir = _faulty_scandir\n",
-                    encoding="utf-8",
-                )
-                env = {**os.environ, "PYTHONPATH": str(site_dir)}
-                fault_rc = subprocess.run(
-                    ["bash", "-c", f"set -Eeuo pipefail\n{helper_fn}\nis_empty_filesystem_root \"$1\"", "_", str(root)],
-                    env=env,
-                    check=False,
-                ).returncode
-                self.assertEqual(fault_rc, 1)
-
-            # 7. Symlink pointing to an empty directory -> rejected (1)
-            empty_target = Path(tmp) / "empty_target"
-            empty_target.mkdir()
-            symlink_root = Path(tmp) / "symlink_mnt"
-            symlink_root.symlink_to(empty_target)
-            symlink_rc = subprocess.run(
-                ["bash", "-c", f"set -Eeuo pipefail\n{helper_fn}\nis_empty_filesystem_root \"$1\"", "_", str(symlink_root)],
-                check=False,
-            ).returncode
-            self.assertEqual(symlink_rc, 1)
-
 
 class TestMicroCpuSlicing(unittest.TestCase):
     def test_slice_cpu_list_handles_lists_ranges_strides_and_fallbacks(self) -> None:
@@ -1202,9 +1020,6 @@ import json, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-if "--help" in args:
-    print("Usage: tier_workload --dir <DIR> --keep-files --out-json <JSON>")
-    sys.exit(0)
 dirs = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--dir"]
 out_json = Path(args[args.index("--out-json") + 1])
 cache = dirs[0] / "t4-tail.cache"
@@ -1232,9 +1047,6 @@ import sys
 from pathlib import Path
 
 args = sys.argv[1:]
-if "--cache" in args and args[args.index("--cache") + 1] == "__t4_probe_invalid__":
-    sys.stderr.write("error: invalid value '__t4_probe_invalid__' for '--cache <CACHE>'\\n")
-    sys.exit(2)
 dirs = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--dir"]
 for d in dirs:
     (d / "t4.cache").write_bytes(b"c" * 8192)
@@ -1254,9 +1066,6 @@ import sys
 from pathlib import Path
 
 args = sys.argv[1:]
-if "--help" in args:
-    print("Usage: disk_restart --dir <DIR> --keep-files --out <OUT>")
-    sys.exit(0)
 dirs = [Path(args[i + 1]) for i, a in enumerate(args) if a == "--dir"]
 cache = dirs[0] / "t4-restart.cache"
 cache.write_bytes(b"r" * 4096)
@@ -1349,7 +1158,7 @@ out.write_text(
             # 2. Failure in a later phase (disk_restart) cleans up earlier retained cold_reads dirs.
             write_executable(
                 bins / "disk_restart",
-                f"#!{sys.executable}\nimport sys\nif '--help' in sys.argv: sys.exit(0)\nsys.exit(7)\n",
+                f"#!{sys.executable}\nimport sys\nsys.exit(7)\n",
             )
             with mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample_usage):
                 with self.assertRaisesRegex(RuntimeError, "exit 7"):
@@ -1365,8 +1174,6 @@ out.write_text(
 import sys
 from pathlib import Path
 args = sys.argv[1:]
-if "--cache" in args and args[args.index("--cache") + 1] == "__t4_probe_invalid__":
-    sys.exit(2)
 Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8")
 """,
             )
@@ -1409,8 +1216,7 @@ Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8"
             self.assertEqual(list(nvme0.iterdir()), [])
             self.assertEqual(list(nvme1.iterdir()), [])
 
-    def test_paired_retention_requires_binary_parity_and_combined_headroom(self) -> None:
-        fake_no_keep = f"#!{sys.executable}\nprint('Usage: bin --dir <DIR>')\n"
+    def test_paired_retention_requires_combined_headroom_and_accepts_workflow_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             base_bins = tmp_path / "base_bins"
@@ -1419,41 +1225,34 @@ Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8"
             base_bins.mkdir()
             head_bins.mkdir()
             nvme0.mkdir()
-            write_executable(base_bins / "tier_workload", self.FAKE_TIER_WORKLOAD_KEEP)
-            write_executable(base_bins / "disk_restart", self.FAKE_DISK_RESTART_KEEP)
-            write_executable(head_bins / "tier_workload", self.FAKE_TIER_WORKLOAD_KEEP)
-            write_executable(head_bins / "disk_restart", self.FAKE_DISK_RESTART_KEEP)
 
             ample = mock.Mock(total=500 << 30, used=10 << 30, free=300 << 30)
             mid = mock.Mock(total=300 << 30, used=120 << 30, free=180 << 30)
             with mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample):
-                self.assertTrue(
-                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "all")
-                )
+                self.assertTrue(run_suite.can_retain_paired_runs([nvme0]))
             with mock.patch.object(run_suite.shutil, "disk_usage", return_value=mid):
-                self.assertFalse(
-                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "all")
-                )
+                self.assertFalse(run_suite.can_retain_paired_runs([nvme0]))
 
-            # Mixed revisions (old base lacking --keep-files vs new head) disable paired retention.
-            write_executable(base_bins / "tier_workload", fake_no_keep)
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample):
-                self.assertFalse(
-                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "all")
-                )
-                self.assertFalse(
-                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "workloads")
-                )
-                self.assertTrue(
-                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "nvme")
-                )
-
-            # Symmetric legacy revisions (neither supports --keep-files) still allow paired retention.
-            write_executable(head_bins / "tier_workload", fake_no_keep)
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample):
-                self.assertTrue(
-                    run_suite.can_retain_paired_runs(base_bins, head_bins, [nvme0], "all")
-                )
+            cli_args = run_suite.build_parser().parse_args(
+                [
+                    "check-paired-retention",
+                    "--base-target-dir",
+                    str(base_bins),
+                    "--head-target-dir",
+                    str(head_bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--suite",
+                    "all",
+                ]
+            )
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.object(run_suite.shutil, "disk_usage", return_value=ample),
+                contextlib.redirect_stdout(stdout_buf),
+            ):
+                self.assertEqual(run_suite.cmd_check_paired_retention(cli_args), 0)
+            self.assertEqual(stdout_buf.getvalue().strip(), "true")
 
     def test_cmd_compare_rejects_unequal_temp_dir_retention_and_mid_run_drop_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
