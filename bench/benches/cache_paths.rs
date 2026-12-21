@@ -45,6 +45,10 @@ const SINGLE_BLOCK_READ_SIZES: [u64; 2] = [4 << 10, 1 << 20];
 const POOLED_FIXTURES: usize = 5;
 const POOLED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
 const SINGLE_BLOCK_SAMPLE_SIZE: u32 = 16;
+const PINS_EXHAUSTED_FIXTURES: usize = 32;
+const PINS_EXHAUSTED_ROUNDS_PER_FIXTURE: usize = 4;
+const PINS_EXHAUSTED_SAMPLE_COUNT: u32 =
+    (PINS_EXHAUSTED_FIXTURES * PINS_EXHAUSTED_ROUNDS_PER_FIXTURE) as u32;
 const CONTENDED_FIXTURES: usize = 32;
 const CONTENDED_FIXTURE_CAPACITY_BYTES: u64 = 8 << 20;
 const CONTENDED_MAX_THREADS: usize = 16;
@@ -282,14 +286,12 @@ struct PinsExhaustedFixture {
     _pins: [Bytes; 3],
     hot: FileHandle,
     _cache: T4Caching,
-    _dir: tempfile::TempDir,
 }
 
 impl PinsExhaustedFixture {
     const UNPINNED_BLOCK_START: u64 = 3 * BLOCK_BYTES;
 
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(InMemory::new());
         let hot_path = Path::from("hot");
         let data = WarmFixture::pattern_bytes(FILE_BYTES);
@@ -298,7 +300,6 @@ impl PinsExhaustedFixture {
 
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(FILE_BYTES)
-            .with_disk_file(dir.path().join("t4.cache"), POOLED_FIXTURE_CAPACITY_BYTES)
             .build()
             .unwrap();
         let hot = cache.open_listed(hot_meta);
@@ -339,7 +340,6 @@ impl PinsExhaustedFixture {
             _pins: pins,
             hot,
             _cache: cache,
-            _dir: dir,
         }
     }
 
@@ -558,13 +558,19 @@ impl<T> Drop for FixtureLease<'_, T> {
     }
 }
 
-// Pool 5 live PinsExhaustedFixture instances (5 × 1 MiB unpinned source chunks) so the 1 MiB copy
-// fallback rotates off Graviton4's 2 MiB L2 cache boundary and averages across independent
-// physical-page layouts. Pin sample_size=16 so an occasional first-sample allocation fault cannot
-// freeze Divan's auto-tuner at sample_size=1 on the 4 KiB case (overridden by `--smoke`).
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+// Pool 32 live memory-only PinsExhaustedFixture instances across 128 rounds (4 rounds per fixture)
+// instead of 5 so the 1 MiB -> 1 MiB copy fallback averages across 32 independent physical-page
+// pairings on Graviton4's 2 MiB 8-way L2 cache boundary (shrinking median page-coloring jitter
+// below the 10% gate without shifting the baseline regime). Pin sample_size=16 so an occasional
+// first-sample allocation fault cannot freeze Divan's auto-tuner at sample_size=1 on the 4 KiB
+// case (CLI `--sample-count` / `--sample-size` still override in `--smoke`).
+#[divan::bench(
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = PINS_EXHAUSTED_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
 fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(POOLED_FIXTURES, PinsExhaustedFixture::new);
+    let pool = FixturePool::new(PINS_EXHAUSTED_FIXTURES, PinsExhaustedFixture::new);
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
