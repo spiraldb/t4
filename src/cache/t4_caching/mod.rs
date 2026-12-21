@@ -236,8 +236,9 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Bounds how long a reader waits on another reader's stalled in-flight claim.
-    /// When it fires, the waiter evicts the stalled claim and fetches the block itself.
+    /// Bounds how long an in-flight batch wait can go without block progress before falling back.
+    /// Each completed block resets the timer; when a full `timeout` elapses with no block progress,
+    /// the waiter evicts the stalled claim(s) and fetches those blocks itself.
     ///
     /// Requires [`Self::with_sleep`] and a non-zero `timeout`.
     /// A stalled reader that later resumes or drops finishes cleanly without corrupting cached blocks.
