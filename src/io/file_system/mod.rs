@@ -77,7 +77,6 @@ mod dispatch {
             }
         }
 
-        #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
         pub(crate) fn open_existing(&self, path: &Path, writable: bool) -> io::Result<OpenFile> {
             match &self.0 {
                 FileSystemInner::Default(fs) => {

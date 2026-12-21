@@ -33,7 +33,6 @@ impl SimFileSystem {
         Ok(disk.open(&self.core, inode, true, direct_io))
     }
 
-    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
     pub(crate) fn open_existing(&self, path: &Path, writable: bool) -> io::Result<SimOpenFile> {
         let mut disk = self.core.disk();
         let inode = disk.named(path)?;
