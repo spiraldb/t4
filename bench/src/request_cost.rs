@@ -71,10 +71,6 @@ impl RequestCounts {
         self.gets
     }
 
-    pub fn heads(&self) -> u64 {
-        self.heads
-    }
-
     pub fn get_bytes(&self) -> u64 {
         self.get_bytes
     }

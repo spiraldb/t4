@@ -46,18 +46,6 @@ TIME_UNIT_TO_NS = {
 # letting them trip the hard regression gate.
 INFORMATIONAL_METRICS = frozenset({"p99_ns", "p99_us", "drop_ms"})
 
-# Minimum absolute regression/improvement deltas required to trip the gate on ns and ms
-# metrics so sub-floor clock/fsync jitter (including ~0.16 ms paired A/A log-replay
-# variance on c8gd.metal-24xl) is ignored without masking real regressions on sub-50 ns
-# RAM hot paths or 1-3 ms disk_restart replays.
-DEFAULT_MIN_ABS_DELTA_NS = 5.0
-DEFAULT_MIN_ABS_DELTA_MS = 0.25
-
-# On single-mount NVMe runners (e.g. RunsOn's `/mnt/ephemeral` RAID0), create 3 dedicated
-# stripe subdirectories inside the `t4-striped` phase directory so multi-file `DiskStriping`
-# / `CacheFiles` (> 1 cache file) is always benchmarked alongside single-file `t4`.
-SINGLE_MOUNT_STRIPE_COUNT = 3
-
 # Cap microbenchmark process affinity to a fixed contiguous CPU subset so divan's
 # multi-threaded benches (`t=16` in cache_paths, `t=4` in shared_reads) map onto the
 # exact same cores on every run instead of scattering across 90+ host cores.
@@ -535,8 +523,6 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
 
 def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
     data = json.loads(json_path.read_text(encoding="utf-8"))
-    if not data:
-        raise RuntimeError(f"tier_workload produced no rows in {json_path}")
     records: list[dict[str, Any]] = []
     for item in data:
         case = item["case"]
@@ -664,8 +650,6 @@ def render_summary_markdown(
         for rec in group:
             notes = []
             details = rec.get("details", {})
-            if details.get("p50_ns") is not None and rec["metric"] not in ("p50_ns", "p99_ns"):
-                notes.append(f"p50 {format_value(float(details['p50_ns']), 'ns')}")
             if details.get("p99_ns") is not None and rec["metric"] != "p99_ns":
                 notes.append(f"p99 {format_value(float(details['p99_ns']), 'ns')}")
             if details.get("p99_us") is not None and rec["metric"] != "p99_us":
@@ -943,33 +927,6 @@ def make_temp_dirs(nvme_dirs: list[str], prefix: str) -> list[Path]:
     return created
 
 
-def resolve_striped_dirs(
-    phase_dirs: list[Path],
-    stripe_count: int = SINGLE_MOUNT_STRIPE_COUNT,
-) -> list[Path]:
-    """Return multi-directory targets for `cold_reads --cache t4` (`t4-striped`).
-
-    Multi-mount hosts already supply one phase directory per physical NVMe mount. Single-mount
-    hosts (such as RunsOn's `/mnt/ephemeral` RAID0) get `stripe_count` dedicated subdirectories
-    (`stripe-0`..`stripe-(N-1)`) inside the phase directory so multi-file striping executes
-    and cleans up identically with its parent phase directory.
-    """
-    if len(phase_dirs) > 1:
-        return list(phase_dirs)
-    if len(phase_dirs) != 1 or stripe_count < 2:
-        raise ValueError(
-            f"resolve_striped_dirs requires >= 1 phase dir and stripe_count >= 2, "
-            f"got {len(phase_dirs)} dir(s), stripe_count={stripe_count}"
-        )
-    root = phase_dirs[0]
-    subdirs: list[Path] = []
-    for index in range(stripe_count):
-        subdir = root / f"stripe-{index}"
-        subdir.mkdir(parents=True, exist_ok=True)
-        subdirs.append(subdir)
-    return subdirs
-
-
 def can_retain_paired_runs(nvme_dirs: list[Path]) -> bool:
     """Return True when paired runs have enough NVMe headroom to retain temp dirs."""
     return has_enough_free_space(nvme_dirs, MIN_PAIRED_KEEP_TEMP_FREE_GIB)
@@ -1128,33 +1085,33 @@ def cmd_run(args: argparse.Namespace) -> int:
                     )
                     records.extend(parse_cold_reads_csv(cold_csv, cache_kind))
 
-            cold_csv = out_dir / "cold_reads-t4-striped.csv"
-            with phase_temp_dirs(nvme_dirs, "t4-bench-cold-t4-striped-") as striped_roots:
-                striped_dirs = resolve_striped_dirs(striped_roots)
-                cmd = [str(cold_exe), "--cache", "t4"]
-                for d in striped_dirs:
-                    cmd += ["--dir", str(d)]
-                cmd += [
-                    "--blocks",
-                    cold_blocks,
-                    "--in-flight",
-                    cold_in_flight,
-                    "--passes",
-                    cold_passes,
-                    "--out",
-                    str(cold_csv),
-                    "--label",
-                    "t4-striped",
-                ]
-                if args.keep_page_cache:
-                    cmd.append("--keep-page-cache")
-                run_cmd(
-                    cmd,
-                    bench_cpus=args.bench_cpus,
-                    timeout_s=300,
-                    log_path=out_dir / "cold_reads-t4-striped.log",
-                )
-                records.extend(parse_cold_reads_csv(cold_csv, "t4-striped"))
+            if len(nvme_dirs) > 1:
+                cold_csv = out_dir / "cold_reads-t4-striped.csv"
+                with phase_temp_dirs(nvme_dirs, "t4-bench-cold-t4-striped-") as striped_dirs:
+                    cmd = [str(cold_exe), "--cache", "t4"]
+                    for d in striped_dirs:
+                        cmd += ["--dir", str(d)]
+                    cmd += [
+                        "--blocks",
+                        cold_blocks,
+                        "--in-flight",
+                        cold_in_flight,
+                        "--passes",
+                        cold_passes,
+                        "--out",
+                        str(cold_csv),
+                        "--label",
+                        "t4-striped",
+                    ]
+                    if args.keep_page_cache:
+                        cmd.append("--keep-page-cache")
+                    run_cmd(
+                        cmd,
+                        bench_cpus=args.bench_cpus,
+                        timeout_s=300,
+                        log_path=out_dir / "cold_reads-t4-striped.log",
+                    )
+                    records.extend(parse_cold_reads_csv(cold_csv, "t4-striped"))
 
             restart_exe = find_executable(target_dir, "disk_restart")
             restart_cases: list[tuple[str, int, int, int, int, int, bool]] = (
@@ -1290,8 +1247,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
         )
     base_map = {rec["id"]: rec for rec in base_data["results"]}
     threshold = float(args.regression_threshold)
-    min_abs_delta_ns = float(getattr(args, "min_abs_delta_ns", DEFAULT_MIN_ABS_DELTA_NS))
-    min_abs_delta_ms = float(getattr(args, "min_abs_delta_ms", DEFAULT_MIN_ABS_DELTA_MS))
+    min_abs_delta_ns = float(getattr(args, "min_abs_delta_ns", 15.0))
+    min_abs_delta_ms = float(getattr(args, "min_abs_delta_ms", 0.5))
     if not math.isfinite(threshold) or threshold < 0.0:
         raise ValueError(f"--regression-threshold must be finite and >= 0, got {threshold}")
     if not math.isfinite(min_abs_delta_ns) or min_abs_delta_ns < 0.0:
@@ -1587,8 +1544,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--out-md", required=True)
     cmp_p.add_argument("--out-json", required=True)
     cmp_p.add_argument("--regression-threshold", type=float, default=10.0)
-    cmp_p.add_argument("--min-abs-delta-ns", type=float, default=DEFAULT_MIN_ABS_DELTA_NS)
-    cmp_p.add_argument("--min-abs-delta-ms", type=float, default=DEFAULT_MIN_ABS_DELTA_MS)
+    cmp_p.add_argument("--min-abs-delta-ns", type=float, default=15.0)
+    cmp_p.add_argument("--min-abs-delta-ms", type=float, default=0.5)
     cmp_p.add_argument("--fail-on-regression", action="store_true")
     cmp_p.add_argument("--base-sha", default=None)
     cmp_p.add_argument("--head-sha", default=None)

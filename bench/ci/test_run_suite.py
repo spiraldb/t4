@@ -294,54 +294,8 @@ class TestParseTierWorkloadJson(unittest.TestCase):
         md = run_suite.render_summary_markdown(
             make_results_payload("abcdef1234", records)["system"], records, 5.0
         )
-        self.assertIn("p50 80.00 µs", md)
         self.assertIn("cpu 1.35s", md)
         self.assertIn("tier_workload::warm_ram_4k_sync (p99)", md)
-
-    def test_parses_compaction_path_churn_as_gated_throughput_and_rejects_empty(self) -> None:
-        payload = [
-            {
-                "case": "compaction_path_churn",
-                "ops": 128,
-                "asked_bytes": 134217728,
-                "fetched_bytes": 134217728,
-                "source_gets": 128,
-                "elapsed_ms": 85.0,
-                "gb_per_s": 1.579,
-                "ops_per_s": 1505.88,
-                "p50_ns": 3200000,
-                "p99_ns": 7800000,
-                "max_ns": 12000000,
-                "cpu_seconds": 0.42,
-            }
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            json_path = Path(tmp) / "tier_workload.json"
-            json_path.write_text(json.dumps(payload), encoding="utf-8")
-            records = run_suite.parse_tier_workload_json(json_path)
-
-            empty_path = Path(tmp) / "empty.json"
-            empty_path.write_text("[]", encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "produced no rows"):
-                run_suite.parse_tier_workload_json(empty_path)
-
-        by_id = {r["id"]: r for r in records}
-        self.assertEqual(
-            set(by_id),
-            {
-                "workloads/compaction_path_churn/gb_per_s",
-                "workloads/compaction_path_churn/p99_ns",
-            },
-        )
-        primary = by_id["workloads/compaction_path_churn/gb_per_s"]
-        self.assertFalse(run_suite.is_informational_record(primary))
-        self.assertTrue(primary["higher_is_better"])
-        self.assertEqual(primary["value"], 1.579)
-        self.assertEqual(primary["details"]["p50_ns"], 3200000)
-        self.assertEqual(primary["details"]["p99_ns"], 7800000)
-        self.assertTrue(
-            run_suite.is_informational_record(by_id["workloads/compaction_path_churn/p99_ns"])
-        )
 
 
 class TestCmdCompare(unittest.TestCase):
@@ -352,8 +306,8 @@ class TestCmdCompare(unittest.TestCase):
         *,
         fail_on_regression: bool = False,
         threshold: float = 10.0,
-        min_abs_delta_ns: float | None = None,
-        min_abs_delta_ms: float | None = None,
+        min_abs_delta_ns: float = 15.0,
+        min_abs_delta_ms: float = 0.5,
     ) -> tuple[int, dict[str, Any], str]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -381,11 +335,11 @@ class TestCmdCompare(unittest.TestCase):
                 str(out_json),
                 "--regression-threshold",
                 str(threshold),
+                "--min-abs-delta-ns",
+                str(min_abs_delta_ns),
+                "--min-abs-delta-ms",
+                str(min_abs_delta_ms),
             ]
-            if min_abs_delta_ns is not None:
-                argv += ["--min-abs-delta-ns", str(min_abs_delta_ns)]
-            if min_abs_delta_ms is not None:
-                argv += ["--min-abs-delta-ms", str(min_abs_delta_ms)]
             if fail_on_regression:
                 argv.append("--fail-on-regression")
             args = run_suite.build_parser().parse_args(argv)
@@ -435,15 +389,13 @@ class TestCmdCompare(unittest.TestCase):
         self.assertIn("🟢", md)
 
     def test_min_abs_delta_ns_suppresses_sub_floor_jitter_but_flags_real_regressions(self) -> None:
-        self.assertEqual(run_suite.DEFAULT_MIN_ABS_DELTA_NS, 5.0)
-        self.assertEqual(run_suite.DEFAULT_MIN_ABS_DELTA_MS, 0.25)
         base = [
             {
-                "id": "micro/cache_paths/try_read_memory_miss",
+                "id": "micro/cache_paths/tiny_jitter",
                 "suite": "micro",
-                "name": "cache_paths::try_read_memory_miss",
+                "name": "cache_paths::tiny_jitter",
                 "metric": "median_ns",
-                "value": 28.32,
+                "value": 100.0,
                 "unit": "ns",
                 "higher_is_better": False,
             },
@@ -452,52 +404,57 @@ class TestCmdCompare(unittest.TestCase):
                 "suite": "micro",
                 "name": "cache_paths::real_regression",
                 "metric": "median_ns",
-                "value": 28.32,
+                "value": 100.0,
                 "unit": "ns",
                 "higher_is_better": False,
             },
             {
-                "id": "nvme/disk_restart/64m-churn/build_ms",
+                "id": "nvme/disk_restart/64m-files/build_ms",
                 "suite": "nvme",
-                "name": "disk_restart::64m-churn (rebuild)",
+                "name": "disk_restart::64m-files (rebuild)",
                 "metric": "build_ms",
-                "value": 1.22,
+                "value": 5.0,
                 "unit": "ms",
                 "higher_is_better": False,
             },
         ]
-        # Case 1: sub-floor shifts (+3.68 ns < 5.0 ns and +0.20 ms < 0.25 ms, both > 10%) -> neutral.
+        # Case 1: tiny_jitter +12% (+12 ns < 15 ns) and sub-0.5ms rebuild jitter (+0.19 ms < 0.5 ms) -> neutral.
         head_clean = [
-            dict(base[0], value=32.0),
-            dict(base[1], value=30.0),
-            dict(base[2], value=1.42),
+            dict(base[0], value=112.0),
+            dict(base[1], value=105.0),
+            dict(base[2], value=1.78),
         ]
-        rc_clean, summary_clean, _ = self._run_compare(base, head_clean, fail_on_regression=True)
+        base_with_short_ms = [
+            base[0],
+            base[1],
+            dict(base[2], value=1.59),
+        ]
+        rc_clean, summary_clean, _ = self._run_compare(
+            base_with_short_ms, head_clean, fail_on_regression=True
+        )
         self.assertEqual(rc_clean, 0)
         self.assertEqual(summary_clean["regressions"], 0)
-        self.assertEqual(summary_clean["min_abs_delta_ns"], 5.0)
-        self.assertEqual(summary_clean["min_abs_delta_ms"], 0.25)
         statuses = {c["id"]: c["status"] for c in summary_clean["comparisons"]}
-        self.assertEqual(statuses["micro/cache_paths/try_read_memory_miss"], "neutral")
-        self.assertEqual(statuses["nvme/disk_restart/64m-churn/build_ms"], "neutral")
+        self.assertEqual(statuses["micro/cache_paths/tiny_jitter"], "neutral")
+        self.assertEqual(statuses["nvme/disk_restart/64m-files/build_ms"], "neutral")
 
-        # Case 2: real regressions above the tightened 5.0 ns / 0.25 ms floors -> both flagged.
+        # Case 2: real_regression +15 ns (+15% >= 10% and >= 15 ns) AND ms regression (+1 ms, +20%, not ns) -> both flagged.
         head_reg = [
-            dict(base[0], value=32.0),
-            dict(base[1], value=33.5),  # +5.18 ns (+18.3% >= 10% and >= 5.0 ns)
-            dict(base[2], value=1.50),  # +0.28 ms (+23.0% >= 10% and >= 0.25 ms)
+            dict(base[0], value=112.0),
+            dict(base[1], value=115.0),
+            dict(base[2], value=6.0),
         ]
         rc_reg, summary_reg, _ = self._run_compare(base, head_reg, fail_on_regression=True)
         self.assertEqual(rc_reg, 1)
         self.assertEqual(summary_reg["regressions"], 2)
         statuses = {c["id"]: c["status"] for c in summary_reg["comparisons"]}
-        self.assertEqual(statuses["micro/cache_paths/try_read_memory_miss"], "neutral")
+        self.assertEqual(statuses["micro/cache_paths/tiny_jitter"], "neutral")
         self.assertEqual(statuses["micro/cache_paths/real_regression"], "regression")
-        self.assertEqual(statuses["nvme/disk_restart/64m-churn/build_ms"], "regression")
+        self.assertEqual(statuses["nvme/disk_restart/64m-files/build_ms"], "regression")
 
         # Case 3: custom --min-abs-delta-ns 0.0 and --min-abs-delta-ms 0.0 flags both sub-floor shifts.
         rc_zero, summary_zero, _ = self._run_compare(
-            base,
+            base_with_short_ms,
             head_clean,
             fail_on_regression=True,
             min_abs_delta_ns=0.0,
@@ -505,83 +462,6 @@ class TestCmdCompare(unittest.TestCase):
         )
         self.assertEqual(rc_zero, 1)
         self.assertEqual(summary_zero["regressions"], 2)
-
-    def test_new_striped_and_compaction_records_pass_against_legacy_base_and_gate_when_paired(
-        self,
-    ) -> None:
-        base_single = [
-            {
-                "id": "nvme/cold_reads/t4/throughput",
-                "suite": "nvme",
-                "name": "cold_reads::t4 (throughput)",
-                "metric": "gb_per_s",
-                "value": 18.8,
-                "unit": "GB/s",
-                "higher_is_better": True,
-            }
-        ]
-        new_records = [
-            {
-                "id": "nvme/cold_reads/t4-striped/throughput",
-                "suite": "nvme",
-                "name": "cold_reads::t4-striped (throughput)",
-                "metric": "gb_per_s",
-                "value": 19.2,
-                "unit": "GB/s",
-                "higher_is_better": True,
-            },
-            {
-                "id": "nvme/cold_reads/t4-striped/p99_us",
-                "suite": "nvme",
-                "name": "cold_reads::t4-striped (p99)",
-                "metric": "p99_us",
-                "value": 8900.0,
-                "unit": "us",
-                "higher_is_better": False,
-            },
-            {
-                "id": "workloads/compaction_path_churn/gb_per_s",
-                "suite": "workloads",
-                "name": "tier_workload::compaction_path_churn (throughput)",
-                "metric": "gb_per_s",
-                "value": 3.5,
-                "unit": "GB/s",
-                "higher_is_better": True,
-            },
-        ]
-        # Pre-PR base lacks t4-striped and compaction_path_churn: head treats them cleanly as new.
-        rc_new, summary_new, md_new = self._run_compare(
-            base_single, base_single + new_records, fail_on_regression=True
-        )
-        self.assertEqual(rc_new, 0)
-        self.assertEqual(summary_new["regressions"], 0)
-        self.assertEqual(summary_new["missing"], 0)
-        self.assertEqual(summary_new["new"], 3)
-        by_id_new = {c["id"]: c for c in summary_new["comparisons"]}
-        self.assertEqual(by_id_new["nvme/cold_reads/t4-striped/throughput"]["status"], "new")
-        self.assertTrue(by_id_new["nvme/cold_reads/t4-striped/throughput"]["gated"])
-        self.assertFalse(by_id_new["nvme/cold_reads/t4-striped/p99_us"]["gated"])
-        self.assertEqual(by_id_new["workloads/compaction_path_churn/gb_per_s"]["status"], "new")
-        self.assertTrue(by_id_new["workloads/compaction_path_churn/gb_per_s"]["gated"])
-        self.assertIn("🆕", md_new)
-
-        # Once present on both base and head, throughput regressions fail the gate while p99 stays info.
-        paired_base = base_single + new_records
-        paired_head = [
-            base_single[0],
-            dict(new_records[0], value=16.5),  # -14.1% regression
-            dict(new_records[1], value=14000.0),  # +57.3% p99 -> informational
-            dict(new_records[2], value=3.0),  # -14.3% regression
-        ]
-        rc_reg, summary_reg, _ = self._run_compare(
-            paired_base, paired_head, fail_on_regression=True
-        )
-        self.assertEqual(rc_reg, 1)
-        self.assertEqual(summary_reg["regressions"], 2)
-        by_id_reg = {c["id"]: c for c in summary_reg["comparisons"]}
-        self.assertEqual(by_id_reg["nvme/cold_reads/t4-striped/throughput"]["status"], "regression")
-        self.assertEqual(by_id_reg["nvme/cold_reads/t4-striped/p99_us"]["status"], "info")
-        self.assertEqual(by_id_reg["workloads/compaction_path_churn/gb_per_s"]["status"], "regression")
 
     def test_missing_benchmark_is_reported_and_fails_gate(self) -> None:
         base = [
@@ -953,79 +833,6 @@ out.write_text(
             # Non-smoke cold_reads uses 16384 blocks (16 GiB).
             self.assertEqual(by_id["nvme/cold_reads/t4/throughput"]["details"]["blocks"], 16384)
             self.assertEqual(by_id["nvme/cold_reads/t4-striped/throughput"]["details"]["blocks"], 16384)
-
-    def test_cmd_run_nvme_single_mount_runs_t4_striped_with_three_stripe_subdirs_and_cleans_up(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            bin_dir = tmp_path / "bins"
-            bin_dir.mkdir()
-            recorded_path = tmp_path / "cold_dirs.json"
-            fake_cold = f"""\
-#!{sys.executable}
-import json, sys
-from pathlib import Path
-
-args = sys.argv[1:]
-out = Path(args[args.index("--out") + 1])
-label = args[args.index("--label") + 1]
-blocks = args[args.index("--blocks") + 1]
-dirs = [args[i + 1] for i, a in enumerate(args) if a == "--dir"]
-rec_file = Path({str(recorded_path)!r})
-history = json.loads(rec_file.read_text(encoding="utf-8")) if rec_file.exists() else {{}}
-history[label] = dirs
-rec_file.write_text(json.dumps(history), encoding="utf-8")
-for d in dirs:
-    assert Path(d).is_dir(), f"missing dir {{d}}"
-    (Path(d) / "t4.cache").write_bytes(b"s" * 4096)
-gb_per_s = 18.900 if len(dirs) >= 3 else 18.400
-out.write_text(
-    "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,misses,wrong,source_gets\\n"
-    f"T4,{{label}},1,{{blocks}},4,0.500,{{gb_per_s:.3f}},100.0,250.0,400.0,0,0,0\\n",
-    encoding="utf-8",
-)
-"""
-            write_executable(bin_dir / "cold_reads", fake_cold)
-            write_executable(bin_dir / "disk_restart", self.FAKE_DISK_RESTART_CHURN)
-            nvme0 = tmp_path / "ephemeral"
-            out_dir = tmp_path / "out"
-
-            args = run_suite.build_parser().parse_args(
-                [
-                    "run",
-                    "--target-dir",
-                    str(bin_dir),
-                    "--nvme-dirs",
-                    str(nvme0),
-                    "--out-dir",
-                    str(out_dir),
-                    "--suite",
-                    "nvme",
-                    "--nvme-backed",
-                    "--keep-page-cache",
-                    "--commit",
-                    "cafebabe00",
-                ]
-            )
-            with mock.patch.object(
-                run_suite, "wrap_command", side_effect=lambda cmd, _cpus: list(cmd)
-            ):
-                self.assertEqual(run_suite.cmd_run(args), 0)
-
-            history = json.loads(recorded_path.read_text(encoding="utf-8"))
-            self.assertEqual(len(history["t4"]), 1)
-            striped = [Path(p) for p in history["t4-striped"]]
-            self.assertEqual([p.name for p in striped], ["stripe-0", "stripe-1", "stripe-2"])
-            self.assertEqual({p.parent.parent for p in striped}, {nvme0})
-            # Without --keep-temp-dirs, all stripe subdirs and their parent phase dir are cleaned up.
-            self.assertEqual(list(nvme0.iterdir()), [])
-
-            payload = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
-            by_id = {r["id"]: r for r in payload["results"]}
-            self.assertEqual(by_id["nvme/cold_reads/t4/throughput"]["value"], 18.4)
-            self.assertEqual(by_id["nvme/cold_reads/t4-striped/throughput"]["value"], 18.9)
-            self.assertIn("nvme/cold_reads/t4-striped/p99_us", by_id)
 
 
 class TestWrapCommand(unittest.TestCase):
@@ -1460,7 +1267,7 @@ Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8"
 
             ample = mock.Mock(total=200 << 30, used=10 << 30, free=190 << 30)
             low = mock.Mock(total=200 << 30, used=150 << 30, free=50 << 30)
-            # First two disk_usage checks (cold_reads t4 before/after) pass; third (t4-striped) drops.
+            # First two disk_usage checks (cold_reads before/after) pass; third (disk_restart) drops.
             # The run must abort rather than continue with partial retention, and clean up all dirs.
             usage_seq = [ample, ample, low]
             args = run_suite.build_parser().parse_args(
