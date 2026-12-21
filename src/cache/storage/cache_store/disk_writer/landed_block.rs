@@ -33,8 +33,9 @@ impl LandedBlock {
         debug_assert_eq!(asked.start, 0, "a landed block starts at offset 0");
         let logical_len =
             usize::try_from(asked.end - asked.start).expect("a block's length fits in memory");
-        let pages = u32::try_from(ReadOutput::padded_len(&asked))
+        let pages = ReadOutput::padded_len(&asked)
             .ok()
+            .and_then(|len| u32::try_from(len).ok())
             .and_then(NonZeroU32::new)
             .expect("a block is a page or more, and fits a u32");
         let padded_bytes = landing.into_padded_bytes()?;
