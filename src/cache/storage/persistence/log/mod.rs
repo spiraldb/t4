@@ -2,6 +2,9 @@ mod boot_id;
 
 use std::collections::{BTreeMap, HashSet};
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
 pub(super) use boot_id::BootId;
 
 use super::{CacheLayout, LogBase, LogReader, LogWriter, VersionOnDisk};
@@ -12,7 +15,9 @@ pub(super) struct DiskLog;
 
 impl DiskLog {
     const MAGIC: [u8; 8] = *b"t4 log\n\0";
-    const FORMAT: u32 = 1;
+    /// 2: each record carries a 12-byte checksummed header `[len, body_crc32c, header_crc32c]`.
+    const FORMAT: u32 = 2;
+    pub(super) const RECORD_HEADER_LEN: usize = 12;
 
     pub(super) fn base(log_base: &LogBase, layout: &CacheLayout, boot: BootId) -> Vec<u8> {
         let mut out = LogWriter::default();
@@ -27,13 +32,23 @@ impl DiskLog {
     }
 
     pub(super) fn record(entries: &[LogEntry]) -> Vec<u8> {
+        assert!(
+            !entries.is_empty(),
+            "a log record carries at least one entry"
+        );
         let mut body = LogWriter::default();
         for entry in entries {
             entry.encode(&mut body);
         }
+        let len = u32::try_from(body.0.len()).expect("a log record fits in 4 GiB");
+        let body_crc = crc32c::crc32c(&body.0);
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&len.to_le_bytes());
+        header[4..8].copy_from_slice(&body_crc.to_le_bytes());
+        let header_crc = crc32c::crc32c(&header);
         let mut out = LogWriter::default();
-        out.u32(u32::try_from(body.0.len()).expect("a log record fits in 4 GiB"));
-        out.u32(crc32c::crc32c(&body.0));
+        out.raw(&header);
+        out.u32(header_crc);
         out.raw(&body.0);
         out.0
     }
@@ -41,6 +56,25 @@ impl DiskLog {
     /// A log of another boot starts cold: a machine crash may lose a record whose later chunk
     /// write landed.
     pub(super) fn replay(bytes: &[u8], layout: &CacheLayout, boot: BootId) -> Option<LogBase> {
+        Self::replay_records(bytes, layout, boot, true)
+    }
+
+    /// Strict replay for live online compaction: every appended record must be complete, with no
+    /// torn tail permitted.
+    pub(super) fn replay_complete(
+        bytes: &[u8],
+        layout: &CacheLayout,
+        boot: BootId,
+    ) -> Option<LogBase> {
+        Self::replay_records(bytes, layout, boot, false)
+    }
+
+    fn replay_records(
+        bytes: &[u8],
+        layout: &CacheLayout,
+        boot: BootId,
+        allow_torn_tail: bool,
+    ) -> Option<LogBase> {
         let mut input = LogReader { bytes };
         if input.take(8)? != Self::MAGIC
             || input.u32()? != Self::FORMAT
@@ -54,28 +88,46 @@ impl DiskLog {
         if crc32c::crc32c(base) != checksum {
             return None;
         }
-        let mut replay = LogReplay::new(LogBase::decode(base, layout)?, layout.chunk_count()?);
+        let mut replay = LogReplay::new(LogBase::decode(base, layout)?, layout.chunk_count()?)?;
         while !input.bytes.is_empty() {
-            let Some((checksum, body)) = Self::take_record(&mut input) else {
-                break;
-            };
-            if crc32c::crc32c(body) != checksum {
-                return None;
-            }
-            let mut record = LogReader { bytes: body };
-            while !record.bytes.is_empty() {
-                replay.apply(LogEntry::decode(&mut record)?)?;
+            match Self::take_record(&mut input) {
+                NextRecord::Complete(body) => {
+                    let mut record = LogReader { bytes: body };
+                    while !record.bytes.is_empty() {
+                        replay.apply(LogEntry::decode(&mut record)?)?;
+                    }
+                }
+                NextRecord::TornTail if allow_torn_tail => break,
+                NextRecord::TornTail | NextRecord::Corrupt => return None,
             }
         }
         Some(replay.into_base())
     }
 
-    fn take_record<'b>(input: &mut LogReader<'b>) -> Option<(u32, &'b [u8])> {
-        let len = input.u32()? as usize;
-        let checksum = input.u32()?;
-        let body = input.take(len)?;
-        Some((checksum, body))
+    fn take_record<'b>(input: &mut LogReader<'b>) -> NextRecord<'b> {
+        let Some(header) = input.take(Self::RECORD_HEADER_LEN) else {
+            return NextRecord::TornTail;
+        };
+        let len = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let body_crc = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let header_crc = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        if crc32c::crc32c(&header[0..8]) != header_crc || len == 0 {
+            return NextRecord::Corrupt;
+        }
+        let Some(body) = input.take(len as usize) else {
+            return NextRecord::TornTail;
+        };
+        if crc32c::crc32c(body) != body_crc {
+            return NextRecord::Corrupt;
+        }
+        NextRecord::Complete(body)
     }
+}
+
+enum NextRecord<'b> {
+    Complete(&'b [u8]),
+    TornTail,
+    Corrupt,
 }
 
 pub(super) enum LogEntry {
@@ -89,6 +141,18 @@ pub(super) enum LogEntry {
 }
 
 impl LogEntry {
+    pub(super) fn encoded_len(&self) -> usize {
+        match self {
+            Self::Path(version) => 1usize
+                .saturating_add(8 + 8 + 4)
+                .saturating_add(version.path.len())
+                .saturating_add(4)
+                .saturating_add(version.e_tag.len()),
+            Self::Add { .. } => 1 + 8 + 4 + 4,
+            Self::Free(_) => 1 + 4,
+        }
+    }
+
     fn encode(&self, out: &mut LogWriter) {
         match self {
             Self::Path(version) => {
@@ -142,47 +206,348 @@ impl LogEntry {
     }
 }
 
-struct LogReplay {
+/// The replay's version-ID monotonicity, chunk ownership table, and occupied-block set,
+/// verified end-to-end by Verus across `HashSet<u64>` and `Vec<Option<BlockKey>>`.
+#[cfg_attr(verus_only, verus_verify)]
+struct ReplayChunks {
     minimum_new_id: u64,
     next_id: u64,
+    chunk_count: u32,
+    chunks: Vec<Option<BlockKey>>,
+    blocks: HashSet<u64>,
+}
+
+#[cfg_attr(verus_only, verus_verify)]
+impl ReplayChunks {
+    #[cfg(verus_only)]
+    verus_impl! {
+        spec fn chunks_wf(
+            chunks: Seq<Option<BlockKey>>,
+            blocks: Set<u64>,
+            next_id: u64,
+        ) -> bool {
+            forall|c: int|
+                #![trigger chunks[c]]
+                0 <= c < chunks.len() ==> match chunks[c] {
+                    Some(key) => {
+                        &&& key@.0.get() < next_id
+                        &&& key@.1 < BlockKey::INDEX_LIMIT
+                        &&& blocks.contains(key.packed())
+                    }
+                    None => true,
+                }
+        }
+
+        spec fn seq_unique_blocks(chunks: Seq<Option<BlockKey>>) -> bool {
+            forall|c1: int, c2: int|
+                #![trigger chunks[c1], chunks[c2]]
+                0 <= c1 < chunks.len()
+                    && 0 <= c2 < chunks.len()
+                    && c1 != c2
+                    && chunks[c1] is Some
+                    && chunks[c2] is Some
+                    ==> chunks[c1] != chunks[c2]
+        }
+
+        spec fn wf(self) -> bool {
+            &&& self.minimum_new_id <= self.next_id <= FileVersionId::LIMIT
+            &&& self.chunks@.len() == self.chunk_count as int
+            &&& Self::chunks_wf(self.chunks@, self.blocks@, self.next_id)
+            &&& Self::seq_unique_blocks(self.chunks@)
+        }
+
+        spec fn block_absent(self, key: BlockKey) -> bool {
+            forall|c: int|
+                #![trigger self.chunks@[c]]
+                0 <= c < self.chunks@.len() ==> self.chunks@[c] != Some(key)
+        }
+
+        spec fn inserted_block(
+            self,
+            post: &Self,
+            version: FileVersion,
+            index: u32,
+            chunk: u32,
+            id_limit: u64,
+            key: BlockKey,
+        ) -> bool {
+            &&& post.wf()
+            &&& post.minimum_new_id == self.minimum_new_id
+            &&& post.next_id == self.next_id
+            &&& post.chunk_count == self.chunk_count
+            &&& version.id().get() < id_limit
+            &&& index < BlockKey::INDEX_LIMIT
+            &&& index * BLOCK_SIZE_U64 < version.size()
+            &&& chunk < self.chunk_count
+            &&& self.chunks@[chunk as int] is None
+            &&& self.block_absent(key)
+            &&& !self.blocks@.contains(key.packed())
+            &&& key@ == (version.id(), index)
+            &&& post.chunks@ == self.chunks@.update(chunk as int, Some(key))
+            &&& post.blocks@ == self.blocks@.insert(key.packed())
+        }
+
+        spec fn unchanged(self, post: &Self) -> bool {
+            &&& post.wf()
+            &&& post.minimum_new_id == self.minimum_new_id
+            &&& post.next_id == self.next_id
+            &&& post.chunk_count == self.chunk_count
+            &&& post.chunks@ == self.chunks@
+            &&& post.blocks@ == self.blocks@
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(state =>
+        ensures
+            minimum_new_id > FileVersionId::LIMIT ==> state is None,
+            minimum_new_id <= FileVersionId::LIMIT ==> match state {
+                Some(state) => {
+                    &&& state.wf()
+                    &&& state.minimum_new_id == minimum_new_id
+                    &&& state.next_id == minimum_new_id
+                    &&& state.chunk_count == chunk_count
+                    &&& state.blocks@ == Set::<u64>::empty()
+                    &&& forall|c: int|
+                        #![trigger state.chunks@[c]]
+                        0 <= c < chunk_count ==> state.chunks@[c] is None
+                }
+                None => false,
+            },
+    ))]
+    fn new(minimum_new_id: u64, chunk_count: u32) -> Option<Self> {
+        if minimum_new_id > FileVersionId::LIMIT {
+            return None;
+        }
+        Some(Self {
+            minimum_new_id,
+            next_id: minimum_new_id,
+            chunk_count,
+            chunks: vec![None; chunk_count as usize],
+            blocks: HashSet::new(),
+        })
+    }
+
+    #[cfg_attr(verus_only, verus_spec(inserted =>
+        requires
+            old(self).wf(),
+            id_limit <= old(self).next_id,
+        ensures
+            match inserted {
+                Some(key) => old(self)
+                    .inserted_block(final(self), version, index, chunk, id_limit, key),
+                None => old(self).unchanged(final(self)),
+            },
+    ))]
+    fn insert_block(
+        &mut self,
+        version: FileVersion,
+        index: u32,
+        chunk: u32,
+        id_limit: u64,
+    ) -> Option<BlockKey> {
+        if version.id().get() >= id_limit
+            || index >= BlockKey::INDEX_LIMIT
+            || u64::from(index) * BLOCK_SIZE_U64 >= version.size()
+            || chunk >= self.chunk_count
+        {
+            return None;
+        }
+        let slot = chunk as usize;
+        if self.chunks[slot].is_some() {
+            return None;
+        }
+        let key = BlockKey::new(version.id(), index);
+        if !self.blocks.insert(key.packed()) {
+            #[cfg(verus_only)]
+            proof! {
+                assert(self.blocks@ =~= old(self).blocks@);
+            }
+            return None;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|c: int|
+                #![trigger old(self).chunks@[c]]
+                0 <= c < old(self).chunks@.len() implies old(self).chunks@[c] != Some(key) by {
+                if let Some(other) = old(self).chunks@[c] {
+                    BlockKey::lemma_packed_injective(other, key);
+                }
+            };
+        }
+        self.chunks[slot] = Some(key);
+        Some(key)
+    }
+
+    #[cfg_attr(verus_only, verus_spec(restored =>
+        requires
+            old(self).wf(),
+        ensures
+            match restored {
+                Some(key) => old(self).inserted_block(
+                    final(self), version, index, chunk@, old(self).minimum_new_id, key,
+                ),
+                None => old(self).unchanged(final(self)),
+            },
+    ))]
+    fn restore_base_block(
+        &mut self,
+        version: FileVersion,
+        index: u32,
+        chunk: ChunkId,
+    ) -> Option<BlockKey> {
+        self.insert_block(version, index, chunk.index(), self.minimum_new_id)
+    }
+
+    #[cfg_attr(verus_only, verus_spec(applied =>
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).minimum_new_id == old(self).minimum_new_id,
+            final(self).chunk_count == old(self).chunk_count,
+            final(self).chunks@ == old(self).chunks@,
+            final(self).blocks@ == old(self).blocks@,
+            applied <==> version.id().get() >= old(self).minimum_new_id,
+            applied ==> {
+                &&& old(self).next_id <= final(self).next_id <= FileVersionId::LIMIT
+                &&& version.id().get() < final(self).next_id
+            },
+            !applied ==> final(self).next_id == old(self).next_id,
+    ))]
+    fn apply_path(&mut self, version: FileVersion) -> bool {
+        let id = version.id().get();
+        if id < self.minimum_new_id {
+            return false;
+        }
+        let candidate = id + 1;
+        if candidate > self.next_id {
+            self.next_id = candidate;
+        }
+        true
+    }
+
+    #[cfg_attr(verus_only, verus_spec(added =>
+        requires
+            old(self).wf(),
+        ensures
+            match added {
+                Some(key) => old(self)
+                    .inserted_block(final(self), version, index, chunk, old(self).next_id, key),
+                None => old(self).unchanged(final(self)),
+            },
+    ))]
+    fn apply_add(&mut self, version: FileVersion, index: u32, chunk: u32) -> Option<BlockKey> {
+        self.insert_block(version, index, chunk, self.next_id)
+    }
+
+    #[cfg_attr(verus_only, verus_spec(freed =>
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).minimum_new_id == old(self).minimum_new_id,
+            final(self).next_id == old(self).next_id,
+            final(self).chunk_count == old(self).chunk_count,
+            match freed {
+                Some(key) => {
+                    &&& chunk < old(self).chunk_count
+                    &&& old(self).chunks@[chunk as int] == Some(key)
+                    &&& final(self).chunks@ == old(self).chunks@.update(chunk as int, None)
+                    &&& final(self).blocks@ == old(self).blocks@.remove(key.packed())
+                    &&& final(self).block_absent(key)
+                }
+                None => {
+                    &&& final(self).chunks@ == old(self).chunks@
+                    &&& final(self).blocks@ == old(self).blocks@
+                    &&& (chunk >= old(self).chunk_count
+                        || old(self).chunks@[chunk as int] is None)
+                }
+            },
+    ))]
+    fn apply_free(&mut self, chunk: u32) -> Option<BlockKey> {
+        if chunk >= self.chunk_count {
+            return None;
+        }
+        let slot = chunk as usize;
+        let key = self.chunks[slot]?;
+        let packed = key.packed();
+        self.chunks[slot] = None;
+        self.blocks.remove(&packed);
+        #[cfg(verus_only)]
+        proof! {
+            assert forall|c: int|
+                #![trigger self.chunks@[c]]
+                0 <= c < self.chunks@.len() implies {
+                    &&& self.chunks@[c] != Some(key)
+                    &&& match self.chunks@[c] {
+                        Some(other) => {
+                            &&& other@.0.get() < self.next_id
+                            &&& other@.1 < BlockKey::INDEX_LIMIT
+                            &&& self.blocks@.contains(other.packed())
+                        }
+                        None => true,
+                    }
+                } by {
+                if c != slot as int {
+                    if let Some(other) = old(self).chunks@[c] {
+                        assert(old(self).chunks@[slot as int] == Some(key));
+                        assert(other != key);
+                        BlockKey::lemma_packed_injective(other, key);
+                    }
+                }
+            };
+        }
+        Some(key)
+    }
+
+    #[cfg_attr(verus_only, verus_spec(parts =>
+        requires
+            self.wf(),
+        ensures
+            parts.0 == self.next_id,
+            parts.0 <= FileVersionId::LIMIT,
+            parts.1@ == self.chunks@,
+            parts.1@.len() == self.chunk_count as int,
+            Self::seq_unique_blocks(parts.1@),
+    ))]
+    fn into_parts(self) -> (u64, Vec<Option<BlockKey>>) {
+        (self.next_id, self.chunks)
+    }
+}
+
+struct LogReplay {
+    chunks: ReplayChunks,
     versions: BTreeMap<u64, VersionOnDisk>,
     paths: BTreeMap<Box<[u8]>, u64>,
-    chunks: Vec<Option<BlockKey>>,
-    blocks: HashSet<BlockKey>,
 }
 
 impl LogReplay {
-    fn new(base: LogBase, chunks: u32) -> Self {
+    fn new(base: LogBase, chunks: u32) -> Option<Self> {
         let mut replay = Self {
-            minimum_new_id: base.next_id,
-            next_id: base.next_id,
+            chunks: ReplayChunks::new(base.next_id, chunks)?,
             versions: BTreeMap::new(),
             paths: BTreeMap::new(),
-            chunks: vec![None; chunks as usize],
-            blocks: HashSet::new(),
         };
         for mut version in base.versions {
             for (index, chunk) in version.blocks.drain(..) {
-                let key = BlockKey::new(version.version.id(), index);
-                replay.chunks[chunk.index() as usize] = Some(key);
-                replay.blocks.insert(key);
+                replay
+                    .chunks
+                    .restore_base_block(version.version, index, chunk)?;
             }
-            replay
-                .paths
-                .insert(version.path.clone(), version.version.id().get());
-            replay.versions.insert(version.version.id().get(), version);
+            let id = version.version.id().get();
+            replay.paths.insert(version.path.clone(), id);
+            replay.versions.insert(id, version);
         }
-        replay
+        Some(replay)
     }
 
     fn apply(&mut self, entry: LogEntry) -> Option<()> {
         match entry {
             LogEntry::Path(version) => {
                 let id = version.version.id().get();
-                if id < self.minimum_new_id || self.versions.contains_key(&id) {
+                if self.versions.contains_key(&id) || !self.chunks.apply_path(version.version) {
                     return None;
                 }
-                self.next_id = self.next_id.max(id + 1);
                 self.paths.insert(version.path.clone(), id);
                 self.versions.insert(id, version);
             }
@@ -192,28 +557,18 @@ impl LogReplay {
                 chunk,
             } => {
                 let version = self.versions.get(&version)?.version;
-                if index >= BlockKey::INDEX_LIMIT
-                    || u64::from(index) * BLOCK_SIZE_U64 >= version.size()
-                {
-                    return None;
-                }
-                let held = self.chunks.get_mut(chunk as usize)?;
-                let key = BlockKey::new(version.id(), index);
-                if held.is_some() || !self.blocks.insert(key) {
-                    return None;
-                }
-                *held = Some(key);
+                self.chunks.apply_add(version, index, chunk)?;
             }
             LogEntry::Free(chunk) => {
-                let key = self.chunks.get_mut(chunk as usize)?.take()?;
-                self.blocks.remove(&key);
+                self.chunks.apply_free(chunk)?;
             }
         }
         Some(())
     }
 
     fn into_base(mut self) -> LogBase {
-        for (chunk, key) in self.chunks.into_iter().enumerate() {
+        let (next_id, chunks) = self.chunks.into_parts();
+        for (chunk, key) in chunks.into_iter().enumerate() {
             if let Some(key) = key {
                 self.versions
                     .get_mut(&key.file_version().get())
@@ -231,7 +586,7 @@ impl LogReplay {
                 (!version.blocks.is_empty()).then_some(version)
             })
             .collect();
-        LogBase::new(self.next_id, versions)
+        LogBase::new(next_id, versions)
     }
 }
 

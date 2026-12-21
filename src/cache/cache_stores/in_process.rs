@@ -1,4 +1,4 @@
-use std::num::{NonZeroU8, NonZeroU32};
+use std::num::{NonZeroU8, NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 #[cfg(unix)]
 use std::path::Path;
@@ -22,7 +22,7 @@ use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::WaitDeadline;
 use crate::cache::storage::{
     CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead,
-    TierWork, WaitTimer,
+    PersistenceLog, TierWork, WaitTimer,
 };
 use crate::io::error::{Error, Result};
 use crate::io::file_system::FileSystem;
@@ -48,6 +48,8 @@ pub(in crate::cache) struct TierSettings {
     memory_chunks: NonZeroU32,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
+    max_log_bytes: NonZeroU64,
+    max_tracked_paths: Option<NonZeroUsize>,
     queue_depth: NonZeroU32,
     direct_io: bool,
     placement: PlacementSource,
@@ -61,6 +63,17 @@ impl TierSettings {
     #[cfg(feature = "simulation")]
     pub(in crate::cache) fn set_simulation(&mut self, simulation: Option<crate::sim::Simulation>) {
         self.simulation = simulation;
+    }
+
+    pub(in crate::cache) fn set_max_log_bytes(&mut self, max_log_bytes: NonZeroU64) {
+        self.max_log_bytes = max_log_bytes;
+    }
+
+    pub(in crate::cache) fn set_max_tracked_paths(
+        &mut self,
+        max_tracked_paths: Option<NonZeroUsize>,
+    ) {
+        self.max_tracked_paths = max_tracked_paths;
     }
 
     pub(in crate::cache) fn set_in_flight_wait_timeout(&mut self, timeout: Option<Duration>) {
@@ -90,6 +103,9 @@ impl TierSettings {
             memory_chunks,
             disk_files,
             log_file,
+            max_log_bytes: NonZeroU64::new(PersistenceLog::DEFAULT_MAX_LOG_BYTES)
+                .expect("default max log bytes is non-zero"),
+            max_tracked_paths: None,
             queue_depth,
             direct_io,
             placement: placement.map_or(PlacementSource::Clock, PlacementSource::Given),
@@ -136,13 +152,16 @@ impl InProcessCacheStore {
         let disk = if tiers.disk_files.is_empty() {
             None
         } else {
-            Some(CacheFiles::open(
-                &tiers.file_system,
-                &tiers.disk_files,
-                tiers.log_file.as_deref(),
-                tiers.queue_depth,
-                tiers.direct_io,
-            )?)
+            Some(
+                CacheFiles::open(
+                    &tiers.file_system,
+                    &tiers.disk_files,
+                    tiers.log_file.as_deref(),
+                    tiers.queue_depth,
+                    tiers.direct_io,
+                )?
+                .with_max_log_bytes(tiers.max_log_bytes),
+            )
         };
         let disk_chunks = disk.as_ref().map(|files| {
             NonZeroU32::new(files.chunks().chunk_count())
@@ -154,6 +173,7 @@ impl InProcessCacheStore {
             tiers.memory_chunks,
             disk,
             placement,
+            tiers.max_tracked_paths,
             clock,
             #[cfg(feature = "simulation")]
             open_epoch,

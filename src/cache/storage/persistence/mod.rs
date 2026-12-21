@@ -1,10 +1,14 @@
 mod log;
 mod log_file;
+#[cfg(all(unix, feature = "__fuzz"))]
+mod replay_oracle;
 
 use std::collections::HashSet;
 
 use log_file::CacheLayout;
 pub(in crate::cache) use log_file::PersistenceLog;
+#[cfg(all(unix, feature = "__fuzz"))]
+pub(in crate::cache::storage) use replay_oracle::{CommittedLogPrefixes, LogMutation};
 
 use super::index::{FileVersion, PathTable};
 use crate::cache::{BLOCK_SIZE, BLOCK_SIZE_U64, ChunkId, FileVersionId};
@@ -71,6 +75,10 @@ impl LogBase {
 
     pub(in crate::cache) fn versions(&self) -> &[VersionOnDisk] {
         &self.versions
+    }
+
+    pub(in crate::cache) fn into_versions(self) -> Vec<VersionOnDisk> {
+        self.versions
     }
 
     fn encode(&self, layout: &CacheLayout) -> Vec<u8> {

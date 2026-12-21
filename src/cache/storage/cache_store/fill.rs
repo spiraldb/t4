@@ -118,12 +118,7 @@ impl ObjectCache {
     }
 
     fn disk_landing(&self, len: usize) -> Landing<'_> {
-        if !self
-            .tiers
-            .disk
-            .as_ref()
-            .is_some_and(|disk| disk.files.takes_a_block())
-        {
+        if !self.tiers.takes_disk_block() {
             return Landing::Nowhere;
         }
         match ReadOutput::new_zeroed_padding(0..len as u64) {

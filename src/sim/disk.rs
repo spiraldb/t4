@@ -40,10 +40,25 @@ impl SimFileSystem {
         Ok(disk.open(&self.core, inode, writable, false))
     }
 
-    pub(crate) fn open_to_append(&self, path: &Path) -> io::Result<SimOpenFile> {
+    pub(crate) fn write_and_open_read_append(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> io::Result<SimOpenFile> {
+        let now = self.core.clock.now();
         let mut disk = self.core.disk();
-        let inode = disk.named(path)?;
+        let inode = disk.named_or_made(path, now);
+        disk.write_whole_inode(inode, bytes)?;
         Ok(disk.open(&self.core, inode, true, false))
+    }
+
+    pub(crate) fn resolve_path(&self, path: &Path) -> io::Result<PathBuf> {
+        Ok(path.to_owned())
+    }
+
+    pub(crate) fn file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        let disk = self.core.disk();
+        Ok(FileIdentity::new(SimDisk::DEVICE, disk.named(path)?))
     }
 
     pub(crate) fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -57,6 +72,7 @@ impl SimFileSystem {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let now = self.core.clock.now();
         let mut disk = self.core.disk();

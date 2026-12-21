@@ -4,6 +4,8 @@
 //! system call does, and adds no point where shuttle may switch threads.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::mem::MaybeUninit;
@@ -34,8 +36,26 @@ impl FileSystem {
         Ok(disk.open(self, inode, writable, false))
     }
 
-    pub(crate) fn open_to_append(&self, path: &Path) -> io::Result<OpenFile> {
-        self.open_existing(path, true)
+    pub(crate) fn write_and_open_read_append(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> io::Result<OpenFile> {
+        let mut disk = self.disk();
+        #[cfg(test)]
+        if disk.fail_writes_to.contains(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated write failure",
+            ));
+        }
+        let inode = disk.named_or_made(path);
+        {
+            let entry = disk.inode_mut(inode);
+            entry.data.set_size(0);
+            entry.data.write_at(bytes, 0);
+        }
+        Ok(disk.open(self, inode, true, false))
     }
 
     pub(crate) fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
@@ -50,13 +70,35 @@ impl FileSystem {
         Ok(())
     }
 
+    pub(crate) fn resolve_path(&self, path: &Path) -> io::Result<PathBuf> {
+        Ok(path.to_owned())
+    }
+
+    pub(crate) fn file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        let disk = self.disk();
+        Ok(FileIdentity::new(Disk::DEVICE, disk.named(path)?))
+    }
+
+    #[cfg(feature = "__fuzz")]
     pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.write_and_open_read_append(path, bytes).map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_writes_to(&self, path: &Path) {
+        self.disk().fail_writes_to.insert(path.to_owned());
+    }
+
+    #[cfg(all(unix, test, feature = "object-store"))]
+    pub(crate) fn allow_writes_to(&self, path: &Path) {
+        self.disk().fail_writes_to.remove(path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_data_writes_to(&self, path: &Path) {
         let mut disk = self.disk();
-        let inode = disk.named_or_made(path);
-        let inode = disk.inode_mut(inode);
-        inode.data.set_size(0);
-        inode.data.write_at(bytes, 0);
-        Ok(())
+        let inode = disk.named(path).expect("target file exists");
+        disk.fail_data_inodes.insert(inode);
     }
 
     pub(crate) fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -111,6 +153,10 @@ struct Disk {
     inodes_made: u64,
     opens: u64,
     ids_made: u64,
+    #[cfg(test)]
+    fail_writes_to: BTreeSet<PathBuf>,
+    #[cfg(test)]
+    fail_data_inodes: BTreeSet<u64>,
 }
 
 impl Disk {
@@ -284,6 +330,10 @@ impl OpenFile {
         #[cfg(test)]
         self.0.wait_if_paused();
         let mut disk = self.0.file_system.disk();
+        #[cfg(test)]
+        if offset >= PAGE_SIZE_U64 && disk.fail_data_inodes.contains(&self.0.inode) {
+            return Err(io::Error::other("simulated chunk data write failure"));
+        }
         disk.inode_mut(self.0.inode).data.write_at(bytes, offset);
         Ok(bytes.len())
     }

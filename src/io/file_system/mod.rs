@@ -29,7 +29,7 @@ mod simulated;
 mod dispatch {
     use std::fmt;
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use super::FileIdentity;
@@ -89,10 +89,32 @@ mod dispatch {
             }
         }
 
-        pub(crate) fn open_to_append(&self, path: &Path) -> io::Result<OpenFile> {
+        pub(crate) fn write_and_open_read_append(
+            &self,
+            path: &Path,
+            bytes: &[u8],
+        ) -> io::Result<OpenFile> {
             match &self.0 {
-                FileSystemInner::Default(fs) => fs.open_to_append(path).map(OpenFile::from_default),
-                FileSystemInner::Sim(fs) => fs.open_to_append(path).map(OpenFile::from_sim),
+                FileSystemInner::Default(fs) => fs
+                    .write_and_open_read_append(path, bytes)
+                    .map(OpenFile::from_default),
+                FileSystemInner::Sim(fs) => fs
+                    .write_and_open_read_append(path, bytes)
+                    .map(OpenFile::from_sim),
+            }
+        }
+
+        pub(crate) fn resolve_path(&self, path: &Path) -> io::Result<PathBuf> {
+            match &self.0 {
+                FileSystemInner::Default(fs) => fs.resolve_path(path),
+                FileSystemInner::Sim(fs) => fs.resolve_path(path),
+            }
+        }
+
+        pub(crate) fn file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
+            match &self.0 {
+                FileSystemInner::Default(fs) => fs.file_identity(path),
+                FileSystemInner::Sim(fs) => fs.file_identity(path),
             }
         }
 
@@ -110,10 +132,39 @@ mod dispatch {
             }
         }
 
+        #[cfg(all(unix, any(feature = "__fuzz", all(test, not(feature = "shuttle")))))]
         pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
             match &self.0 {
                 FileSystemInner::Default(fs) => fs.write(path, bytes),
                 FileSystemInner::Sim(fs) => fs.write(path, bytes),
+            }
+        }
+
+        #[cfg(all(test, feature = "shuttle"))]
+        pub(crate) fn fail_writes_to(&self, path: &Path) {
+            match &self.0 {
+                FileSystemInner::Default(fs) => fs.fail_writes_to(path),
+                FileSystemInner::Sim(_) => panic!("fail_writes_to is only for shuttle unit tests"),
+            }
+        }
+
+        #[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
+        pub(crate) fn allow_writes_to(&self, path: &Path) {
+            match &self.0 {
+                FileSystemInner::Default(fs) => fs.allow_writes_to(path),
+                FileSystemInner::Sim(_) => {
+                    panic!("allow_writes_to is only for shuttle unit tests")
+                }
+            }
+        }
+
+        #[cfg(all(test, feature = "shuttle"))]
+        pub(crate) fn fail_data_writes_to(&self, path: &Path) {
+            match &self.0 {
+                FileSystemInner::Default(fs) => fs.fail_data_writes_to(path),
+                FileSystemInner::Sim(_) => {
+                    panic!("fail_data_writes_to is only for shuttle unit tests")
+                }
             }
         }
 
