@@ -260,24 +260,26 @@ High-Performance Analytics", PVLDB 16(11), 2023):
     frozen GET keeps its HTTP stream, but admission no longer counts its
     bytes. So the byte cap is a soft limit on admission: a frozen GET
     that lands bytes again counts its cost against `bytes_in_flight` at
-    once. If several frozen waves resume together, they stream at once,
-    `K * most` bytes for `K` waves, and no new GET is admitted until the
-    unfrozen bytes in flight drain below `most`. A merged peer watches
+    once. If frozen waves resume while another wave is active, `K` waves
+    stream together and `K * most` bytes can be in flight. `GetQueue`
+    then admits no new GET until the unfrozen bytes in flight drain
+    below `most`. A merged peer watches
     the progress counter of the GET that sends for it. If that GET makes
     no progress for a full `timeout`, the peer joins `GetQueue` again
     with merging off, so its retry still respects the cap.
 
     `InFlight` applies the same `timeout` to block waits. Its `WaitBatch`
     awaits a read's in-flight blocks under one timer, which each
-    completed block resets, so a healthy GET that streams many blocks is
-    never abandoned early. Only when a full `timeout` passes with no
-    awaited block complete does it abandon the claims still stalled and
-    retry them. A read takes its `InFlight` claims before `GetQueue`
-    admits its GET, and `note_progress` fires only once body chunks land,
-    after the remote's TTFB. So `timeout` bounds how long a dead owner
-    stalls its waiters, and it should be several seconds: more than a
-    normal wait in `GetQueue`, plus the remote's TTFB, plus a 1 MiB
-    transfer. For tail latency under a second, use `RaceStragglers`.
+    completed block resets. So a healthy GET that streams many blocks
+    gets a full `timeout` for each block, not for its whole body. Only
+    when a full `timeout` passes with no awaited block complete does it
+    abandon the claims still stalled and retry them. A read takes its
+    `InFlight` claims before `GetQueue` admits its GET, and
+    `note_progress` fires only once body chunks land, after the remote's
+    TTFB. So `timeout` bounds how long a dead owner stalls its waiters,
+    and it should be several seconds: more than a normal wait in
+    `GetQueue`, plus the remote's TTFB, plus a 1 MiB transfer. For tail
+    latency under a second, use `RaceStragglers`.
 
     On an i7i.48xlarge (100 Gbit/s, so 400 MB), ClickBench's queries 20 to
     34 with the cap, merging and racing at the p90: Vortex's raw reads,

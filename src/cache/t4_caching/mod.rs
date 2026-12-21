@@ -174,7 +174,7 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Sets how many bytes of appended records start an online log compaction. Defaults to
+    /// Sets the size trigger for online log compaction, in bytes of appended records. Defaults to
     /// [`Self::DEFAULT_MAX_LOG_BYTES`] (64 MiB), and must be greater than 0.
     ///
     /// Compaction runs between disk-writer batches and rebases the log through `<log>.tmp`. Any
@@ -243,8 +243,8 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// Bounds how long a reader waits with no progress, on in-flight blocks or in the network
-    /// queue, before it proceeds without the stalled owner.
+    /// Bounds how long an in-flight block fetch or an active network GET can make no progress
+    /// before its waiters stop waiting on it.
     ///
     /// A wait on in-flight blocks has one shared timer, which each completed block resets. When
     /// a full `timeout` elapses with no block complete, the waiter evicts the claims still

@@ -102,9 +102,10 @@ bytes.
      drain `DiskWriter`, close disk chunk allocation, then flush and seal
      `PersistenceLog` (`AppendState::Sealed`). A read after the shutdown
      appends no record, and neither does the final `Drop`.
-   - A drop with no `shutdown()` before it takes the same three steps
-     synchronously and ignores persistence errors. It appends the last
-     batch's adds, which a kill loses.
+   - In threaded mode, a drop with no `shutdown()` before it takes the
+     same three steps synchronously and ignores persistence errors. It
+     appends the last batch's adds, which a kill loses. In simulation a
+     drop neither drains nor flushes: only `shutdown()` does.
    - As the next cache builds, it takes the log back, then writes it again
      as a base alone with its own boot id, renamed into place, before it
      writes a chunk, so that each record appended after applies to it.
@@ -199,14 +200,14 @@ bytes.
    which only the writer empties; its fetch stays open until it is
    written, and serves the reads that find it from its pages, so none
    fetches it again. In threaded mode, the caller whose landing first
-   finds the 16-block `PendingDisk` queue full starts a helper thread,
-   `t4-disk-waker`. That thread calls each waiter's `Waker::wake()`, so
-   `t4-disk-writer` never calls one inline, where an executor's lock
-   could deadlock it. If the OS can't create the thread (`EAGAIN`), the
-   cache leaves the block uncached (`leave_uncached`): the read still
-   succeeds, and nothing risks that deadlock. Once written, the block is
-   cached on disk. A block with no disk room, or whose write fails, ends
-   uncached. Waiting only on the
+   finds the `PendingDisk` queue full starts a helper thread,
+   `t4-disk-waker`. That thread calls `Waker::wake()` for the landings
+   that wait for room, so `t4-disk-writer` never calls theirs inline,
+   where an executor's lock could deadlock it. If the OS can't create
+   the thread (`EAGAIN`), the cache leaves the block uncached
+   (`leave_uncached`): the read still succeeds, and nothing risks that
+   deadlock. Once written, the block is cached on disk. A block with no
+   disk room, or whose write fails, ends uncached. Waiting only on the
    writer, never on another fetch, it can't wait on a client's fetch that
    never finishes: a shared cache's owner lands those one frame at a
    time.

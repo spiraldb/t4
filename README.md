@@ -82,8 +82,8 @@ every explicit version, including `Some("")`.
 
 ### Write-through
 
-Write-through caches the bytes of a write as it commits, in memory or on disk,
-so the first read does not fetch them again.
+Write-through is best effort. It caches the bytes of a committed write, in
+memory or on disk, so that the first read need not fetch them again.
 
 On `T4Caching`, `.with_write_through()` admits the payloads of committed `put`,
 `put_opts`, `put_multipart`, and `put_multipart_opts` calls that return an
@@ -118,10 +118,10 @@ if let Some(footer) = file.try_read_memory(0..8192) {
 
 ### Deterministic simulation
 
-The `simulation` feature lets an external deterministic simulation testing
-(DST) harness drive `t4`. Build a `t4::sim::Simulation` from a seed and pass it
-to `.with_simulation(&sim)`. A simulated cache starts no background OS thread.
-It runs on a deterministic virtual clock and timer queue (`sim.advance_time`,
+The `simulation` feature lets an external test harness drive `t4`
+deterministically. Build a `t4::sim::Simulation` from a seed and pass it to
+`.with_simulation(&sim)`. A simulated cache starts no background OS thread. It
+runs on a deterministic virtual clock and timer queue (`sim.advance_time`,
 `sim.next_timer_deadline`). Its disk is in memory, with deterministic file
 identities and boot IDs, and the harness can inject faults into it.
 
