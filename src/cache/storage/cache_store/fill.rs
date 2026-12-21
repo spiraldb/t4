@@ -84,7 +84,7 @@ impl ObjectCache {
     /// in flight lands its blocks however small the tier. A memory-admitted block whose tier is
     /// still full after eviction falls back to disk when the placement policy allows spillover
     /// and disk can take a block, or passes its bytes to waiting reads when there is no disk tier.
-    async fn landing(&self, key: BlockKey, admit: Admit, len: usize) -> Landing<'_> {
+    fn landing(&self, key: BlockKey, admit: Admit, len: usize) -> Landing<'_> {
         if self.tiers.blocks.get(key).is_some() {
             return Landing::Nowhere;
         }
@@ -98,17 +98,16 @@ impl ObjectCache {
                     .ok()
                     .and_then(NonZeroU32::new)
                     .expect("a block is a chunk's bytes or fewer, one or more");
-                // An eviction's failed write leaves the block uncached, not the read failed.
-                match self.tiers.allocate_memory().await {
-                    Ok(Some(writer)) => {
+                match self.tiers.allocate_memory() {
+                    Some(writer) => {
                         let (chunk, lent) = writer.lend_for_read(&self.tiers.memory, pages);
                         Landing::Memory { chunk, lent }
                     }
-                    Ok(None) if self.tiers.disk.is_none() => Landing::Passing(Passing::new(len)),
-                    Ok(None) if self.tiers.placement.spill_to_disk_when_memory_full() => {
+                    None if self.tiers.disk.is_none() => Landing::Passing(Passing::new(len)),
+                    None if self.tiers.placement.spill_to_disk_when_memory_full() => {
                         self.disk_landing(len)
                     }
-                    Ok(None) | Err(_) => Landing::Nowhere,
+                    None => Landing::Nowhere,
                 }
             }
             Admit::Disk => self.disk_landing(len),
@@ -210,7 +209,7 @@ impl FetchedBlocks<'_> {
             let index = PartialRead::offset(block_number - u64::from(self.first));
             let within = PartialRead::offset(at % BLOCK_SIZE_U64);
             if within == 0 {
-                self.decide_landing(index).await;
+                self.decide_landing(index);
             }
             let block_end = ((block_number + 1) * BLOCK_SIZE_U64).min(self.range.end);
             let taken = piece.chunk().len().min(PartialRead::offset(block_end - at));
@@ -262,10 +261,10 @@ impl FetchedBlocks<'_> {
         }
     }
 
-    async fn decide_landing(&mut self, index: usize) {
+    fn decide_landing(&mut self, index: usize) {
         if let Landing::Due(admit) = self.blocks[index].landing {
             let key = self.key(index);
-            let landing = self.cache.landing(key, admit, self.block_len(index)).await;
+            let landing = self.cache.landing(key, admit, self.block_len(index));
             self.blocks[index].landing = landing;
         }
     }
