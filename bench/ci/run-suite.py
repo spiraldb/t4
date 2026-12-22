@@ -58,6 +58,14 @@ GATED_TAIL_IDS = frozenset({"workloads/net_straggler_raced/p99_ns"})
 DEFAULT_MIN_ABS_DELTA_NS = 5.0
 DEFAULT_MIN_ABS_DELTA_MS = 0.25
 
+# `net_straggler_raced` runs over `SimulatedStore` + `tokio::time::sleep`, whose 1 ms timer-wheel
+# ticks quantize the two cascaded sleeps (hedge trigger + racer first-byte arrival) into ~1.1 ms
+# steps (e.g. 7.46 ms vs 8.58 ms), whereas degraded or broken straggler racing adds >= 3-34 ms.
+TOKIO_TIMER_MIN_ABS_DELTA_NS: dict[str, float] = {
+    "workloads/net_straggler_raced/p50_ns": 1_500_000.0,
+    "workloads/net_straggler_raced/p99_ns": 1_500_000.0,
+}
+
 # On single-mount NVMe runners (e.g. RunsOn's `/mnt/ephemeral` RAID0), create 3 dedicated
 # stripe subdirectories inside the `t4-striped` phase directory so multi-file `DiskStriping`
 # / `CacheFiles` (> 1 cache file) is always benchmarked alongside single-file `t4`.
@@ -1858,7 +1866,12 @@ def compare_payloads(
             gated_compared += 1
             unit = head_rec["unit"]
             if unit == "ns":
-                above_noise_floor = abs_delta >= min_abs_delta_ns
+                effective_min_ns = (
+                    max(min_abs_delta_ns, TOKIO_TIMER_MIN_ABS_DELTA_NS.get(rec_id, 0.0))
+                    if min_abs_delta_ns > 0.0
+                    else 0.0
+                )
+                above_noise_floor = abs_delta >= effective_min_ns
             elif unit == "ms":
                 above_noise_floor = abs_delta >= min_abs_delta_ms
             else:

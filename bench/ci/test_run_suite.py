@@ -1227,6 +1227,32 @@ class TestCmdCompare(unittest.TestCase):
         self.assertEqual(by_id["workloads/net_straggler_raced/p99_ns"]["status"], "regression")
         self.assertIn("🔴", md)
 
+        # A single 1 ms Tokio timer-wheel tick (7.46 ms -> 8.58 ms, +1.12 ms = +15.0%) stays
+        # below the 1.5 ms timer-wheel quantization floor, while a +2.0 ms degradation fails.
+        tick_base = [
+            dict(base[0], value=3_180_000.0),
+            dict(base[1], value=7_460_000.0),
+        ]
+        tick_head = [
+            dict(base[0], value=3_190_000.0),
+            dict(base[1], value=8_580_000.0),
+        ]
+        rc_tick, summary_tick, _ = self._run_compare(
+            tick_base, tick_head, fail_on_regression=True
+        )
+        self.assertEqual(rc_tick, 0)
+        self.assertEqual(summary_tick["regressions"], 0)
+
+        degraded_head = [
+            dict(base[0], value=3_200_000.0),
+            dict(base[1], value=10_550_000.0),
+        ]
+        rc_deg, summary_deg, _ = self._run_compare(
+            base, degraded_head, fail_on_regression=True
+        )
+        self.assertEqual(rc_deg, 1)
+        self.assertEqual(summary_deg["regressions"], 1)
+
     def test_net_straggler_raced_requires_p99_whenever_p50_is_present(self) -> None:
         p50 = {
             "id": "workloads/net_straggler_raced/p50_ns",
