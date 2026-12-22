@@ -3840,6 +3840,7 @@ mod restarts;
 #[cfg(feature = "shuttle")]
 mod sharing;
 
+mod known_files_and_deletes;
 #[cfg(feature = "shuttle")]
 mod timing;
 mod write_through;
