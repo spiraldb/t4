@@ -315,6 +315,7 @@ impl LogOracle {
             if id >= base.next_id()
                 || versions.contains_key(&id)
                 || entry.path().len() > PathTable::MAX_PATH_LEN
+                || entry.e_tag().len() > PathTable::MAX_ETAG_LEN
                 || last_path.is_some_and(|prev| prev >= entry.path())
                 || entry.blocks().is_empty()
             {
@@ -372,6 +373,7 @@ impl LogOracle {
                 };
                 let id = version.id().get();
                 if path.len() > PathTable::MAX_PATH_LEN
+                    || e_tag.len() > PathTable::MAX_ETAG_LEN
                     || id < self.minimum_new_id
                     || self.versions.contains_key(&id)
                 {
@@ -581,6 +583,44 @@ mod tests {
         let mut with_invalid = make_batches();
         with_invalid.push(vec![FuzzedLogEntry::Free { chunk: 0 }]);
         FuzzedLogRecords::of_batches(with_invalid).check(dir.path());
+
+        // Boundary and oversized ETags in both base versions and appended Path records.
+        let max_e_tag = "e".repeat(PathTable::MAX_ETAG_LEN);
+        let too_long_e_tag = "e".repeat(PathTable::MAX_ETAG_LEN + 1);
+        FuzzedLogRecords::of_base_and_batches(
+            1,
+            vec![FuzzedVersion::new(
+                0,
+                BLOCK_SIZE_U64,
+                b"a".to_vec(),
+                max_e_tag.clone(),
+                vec![(0, 0)],
+            )],
+            vec![vec![FuzzedLogEntry::Path {
+                id: 1,
+                size: BLOCK_SIZE_U64,
+                path: b"b".to_vec(),
+                e_tag: too_long_e_tag.clone(),
+            }]],
+        )
+        .check(dir.path());
+        FuzzedLogRecords::of_base_and_batches(
+            1,
+            vec![FuzzedVersion::new(
+                0,
+                BLOCK_SIZE_U64,
+                b"a".to_vec(),
+                too_long_e_tag,
+                vec![(0, 0)],
+            )],
+            vec![vec![FuzzedLogEntry::Path {
+                id: 1,
+                size: BLOCK_SIZE_U64,
+                path: b"b".to_vec(),
+                e_tag: max_e_tag,
+            }]],
+        )
+        .check(dir.path());
     }
 
     #[test]

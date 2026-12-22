@@ -26,11 +26,10 @@ use super::protocol::{
     MOST_READ_BYTES, NextStep, OwnerAddress, OwnerFrame, PROTOCOL_VERSION, SpanName,
 };
 use crate::cache::policy::{
-    Admit, BlockSource, FixedPlacementPolicy, IoPhase, PlannedGet, ReadPlan,
+    Admit, BlockSource, FetchRuns, FixedPlacementPolicy, IoPhase, PlannedGet, ReadPlan,
 };
 use crate::cache::read_output::ReadOutput;
-use crate::cache::storage::FileVersion;
-use crate::cache::storage::LocatedRun;
+use crate::cache::storage::{FileVersion, LocatedRun, PathTable};
 use crate::cache::{FileVersionId, T4Caching, T4CachingBuilder};
 use crate::io::file_system::{FileIdentity, FileSystem, OpenFile};
 use crate::io::sync::Arc;
@@ -851,6 +850,41 @@ fn a_read_longer_than_a_client_asks_fails_at_once() {
         });
         assert_eq!(client.answer(), OwnerFrame::Failed { call });
         assert!(client.quiet(), "the client is still served");
+    });
+}
+
+#[test]
+fn an_oversized_e_tag_bypasses_client_ipc_and_is_refused_by_owner() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let _owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+
+        let store = client.cache_store();
+        let before = socket_bytes(&client);
+        let long_e_tag = "e".repeat(PathTable::MAX_ETAG_LEN + 1);
+        assert!(
+            block_on(store.start_read(b"a", &long_e_tag, MIB, 0..64, None, &FetchRuns::default()))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(socket_bytes(&client), before);
+        #[cfg(feature = "shuttle")]
+        assert!(store.owner_connection().unwrap().region_all_free());
+
+        let mut raw = RawClient::admitted(&dir);
+        raw.send(&ClientFrame::StartRead {
+            call: 1,
+            read: 1,
+            path: Bytes::from_static(b"a"),
+            e_tag: long_e_tag,
+            size: MIB,
+            range: 0..64,
+            intent: None,
+            output: None,
+        });
+        assert_eq!(raw.answer(), OwnerFrame::Uncacheable { call: 1 });
     });
 }
 

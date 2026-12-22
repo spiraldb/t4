@@ -56,8 +56,9 @@ impl RemoteCache {
     /// The `ObjectStore` adapter bypasses the cache for objects that lack an ETag.
     ///
     /// Paths up to 1024 bytes are cached when versioned, or 1023 bytes when
-    /// `version` is `None` (one byte is reserved for the immutable key prefix);
-    /// longer paths bypass the cache and read straight from [`RemoteStorage`].
+    /// `version` is `None` (one byte is reserved for the immutable key prefix),
+    /// and versions up to 1024 bytes are cached. Longer paths or versions
+    /// bypass the cache and read straight from [`RemoteStorage`].
     pub fn open(&self, path: impl Into<String>, version: Option<String>, size: u64) -> RemoteFile {
         let path = path.into();
         // The index, log and shared protocol preserve raw path bytes. No UTF-8

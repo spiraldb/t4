@@ -17,7 +17,7 @@ use crate::cache::cache_stores::{
 };
 use crate::cache::policy::{ReadIntent, ReadPlan, ReadPolicy};
 use crate::cache::read_output::ReadOutput;
-use crate::cache::storage::{CacheableFile, FileVersion};
+use crate::cache::storage::{CacheableFile, FileVersion, PathTable};
 use crate::io::error::{Error, Result};
 
 /// What a client's read keeps from round to round.
@@ -48,7 +48,9 @@ impl<'c> ClientRead<'c> {
         intent: Option<ReadIntent>,
         reads: &'c dyn ReadPolicy,
     ) -> Result<Option<ClientRound<'c>>> {
-        if range.end - range.start > MOST_READ_BYTES {
+        if range.end - range.start > MOST_READ_BYTES
+            || PathTable::cacheable(path, Some(e_tag), size).is_err()
+        {
             return Ok(None);
         }
         let number = ReadNumber::take(std::sync::Arc::clone(&owner));

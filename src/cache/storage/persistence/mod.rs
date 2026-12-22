@@ -134,7 +134,7 @@ impl LogBase {
             if id >= next_id || !ids.insert(id) || !in_order {
                 return None;
             }
-            if path.len() > PathTable::MAX_PATH_LEN {
+            if path.len() > PathTable::MAX_PATH_LEN || e_tag.len() > PathTable::MAX_ETAG_LEN {
                 return None;
             }
             let version = FileVersion::named(FileVersionId::new(id), size)?;
