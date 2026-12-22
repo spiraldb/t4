@@ -4,14 +4,12 @@ use std::future::Future;
 use std::mem::discriminant;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::pin::Pin;
 use std::sync::{OnceLock, PoisonError, Weak};
-use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::ready;
-use futures_util::stream::{self, BoxStream, Stream, StreamExt};
+use futures_util::stream::{self, BoxStream, StreamExt};
 use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, Extensions, GetOptions, GetRange, GetResult, GetResultPayload,
@@ -27,7 +25,7 @@ use crate::cache::cache_stores::CacheStore;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 use crate::cache::read_output::ReadOutput;
-use crate::cache::storage::{PathRetirement, PathTable};
+use crate::cache::storage::{FileVersion, PathRetirement, PathTable};
 use crate::io::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
@@ -411,7 +409,7 @@ impl T4Caching {
             return Ok(bytes);
         }
         let body = reader.get(known.clone()).await?;
-        ReadOutput::collect_range::<ObjectRead<'_>>(body, known).await
+        ReadOutput::collect_range(&reader, body, known).await
     }
 
     /// Fetches one coalesced span for an untagged object, validating the returned range,
@@ -501,7 +499,7 @@ impl T4Caching {
         let answer = answer.inspect_err(|error| {
             known.forget_on_error(location, &conditions, error, Some(&before));
         })?;
-        known.remember(&Arc::new(KnownFile::told_by(location, &answer)), &before);
+        known.remember_answer(location, &answer, &before);
         Ok(answer)
     }
 }
@@ -559,22 +557,27 @@ impl ObjectStore for T4Caching {
         // ETag on single-tag PutMode::Update Precondition) before checking `result?` or awaiting
         // `admit_written`: cancellation during `admit_written` must never leave stale metadata
         // behind, and failed writes still drop any cached metadata conservatively.
-        drop(forget);
-        let result = result?;
-        if let (Some(e_tag), Some(staged), Some(admission)) =
-            (result.e_tag.as_deref(), staged, admission.as_mut())
+        if let (Ok(put_result), Some(staged), Some(admission)) =
+            (&result, staged.as_ref(), admission.as_mut())
+            && let Some(e_tag) = put_result.e_tag.as_deref()
         {
-            admission
-                .admit_if_current(
-                    &self.inner.cache_store,
-                    e_tag,
-                    staged.total_bytes(),
-                    staged.pieces(),
-                )
-                .await;
-            drop(staged);
+            let version = forget.finish_write_admission(
+                &self.inner.cache_store,
+                admission,
+                e_tag,
+                staged.total_bytes(),
+            );
+            let put_result = result?;
+            if let Some(version) = version {
+                self.inner
+                    .cache_store
+                    .admit_written_version(location.as_ref().as_bytes(), version, staged.pieces())
+                    .await;
+            }
+            return Ok(put_result);
         }
-        Ok(result)
+        drop(forget);
+        result
     }
 
     async fn put_multipart_opts(
@@ -626,8 +629,8 @@ impl ObjectStore for T4Caching {
         }
         let (file, is_listed) = if let Some(expected) = options.if_match.as_deref() {
             match self.inner.backend.known.get_if_match(location, expected) {
-                Some(KnownEntry::Verified(file, _)) => (file, false),
-                Some(KnownEntry::Listed(file))
+                Some((file, false)) => (file, false),
+                Some((file, true))
                     if file.meta.size > 0
                         && !options.range.as_ref().is_some_and(|range| {
                             Self::range_crosses_eof(range, file.meta.size)
@@ -635,7 +638,7 @@ impl ObjectStore for T4Caching {
                 {
                     (file, true)
                 }
-                Some(KnownEntry::Listed(_)) | None => {
+                Some((_, true)) | None => {
                     return self.forward(location, options).await;
                 }
             }
@@ -919,6 +922,7 @@ struct ForgetOnDrop<'a, const N: usize> {
     retirement: Option<PathRetirement<'a>>,
     admission_ticket: Option<u64>,
     created_path: Option<&'a Path>,
+    disarmed: bool,
 }
 
 impl<'a, const N: usize> ForgetOnDrop<'a, N> {
@@ -929,6 +933,7 @@ impl<'a, const N: usize> ForgetOnDrop<'a, N> {
             retirement: Some(PathRetirement::All),
             admission_ticket,
             created_path: None,
+            disarmed: false,
         }
     }
 
@@ -945,8 +950,26 @@ impl<'a, const N: usize> ForgetOnDrop<'a, N> {
     }
 }
 
+impl<'a> ForgetOnDrop<'a, 1> {
+    fn finish_write_admission(
+        mut self,
+        cache_store: &Arc<dyn CacheStore>,
+        admission: &mut WriteAdmissionGuard<'_>,
+        e_tag: &str,
+        size: u64,
+    ) -> Option<FileVersion> {
+        self.disarmed = true;
+        let ticket = admission.disarm();
+        self.known
+            .finish_write_admission(self.paths[0], cache_store, ticket, e_tag, size)
+    }
+}
+
 impl<const N: usize> Drop for ForgetOnDrop<'_, N> {
     fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
         for path in self.paths {
             let created = self.created_path == Some(path);
             self.known.forget_write_with_ticket(
@@ -965,8 +988,9 @@ impl<const N: usize> Drop for ForgetOnDrop<'_, N> {
 /// never resurrect a deleted or overwritten version in `PathTable`.
 struct WriteAdmissionGuard<'a> {
     known: &'a KnownFiles,
-    key: Box<[u8]>,
+    key: &'a [u8],
     ticket: u64,
+    active: bool,
 }
 
 impl WriteAdmissionGuard<'_> {
@@ -974,36 +998,24 @@ impl WriteAdmissionGuard<'_> {
         self.ticket
     }
 
-    async fn admit_if_current(
-        &mut self,
-        cache_store: &Arc<dyn CacheStore>,
-        e_tag: &str,
-        size: u64,
-        pieces: &[Bytes],
-    ) {
-        let version = {
-            let writes = self.known.lock_writes();
-            if !writes.ticket_is_current(&self.key, self.ticket) {
-                return;
-            }
-            cache_store.begin_admit_written(&self.key, e_tag, size)
-        };
-        if let Some(version) = version {
-            cache_store
-                .admit_written_version(&self.key, version, pieces)
-                .await;
-        }
+    fn disarm(&mut self) -> u64 {
+        debug_assert!(self.active, "WriteAdmissionGuard disarmed twice");
+        self.active = false;
+        self.ticket
     }
 }
 
 impl Drop for WriteAdmissionGuard<'_> {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         self.known.active_admissions.fetch_sub(1, Ordering::AcqRel);
         let mut writes = self.known.lock_writes();
-        if let Some(track) = writes.in_flight_admissions.get_mut(&self.key) {
+        if let Some(track) = writes.in_flight_admissions.get_mut(self.key) {
             track.active -= 1;
             if track.active == 0 {
-                writes.in_flight_admissions.remove(&self.key);
+                writes.in_flight_admissions.remove(self.key);
             }
         }
     }
@@ -1168,20 +1180,29 @@ impl MultipartUpload for ForgettingUpload {
             forget.keep_path_table();
         }
         // Invalidate KnownFiles before checking `result?` or awaiting `admit_written`.
-        drop(forget);
-        let result = result?;
-        if let (Some(e_tag), Some(staged), Some(cache_store), Some(admission)) = (
-            result.e_tag.as_deref(),
-            staged,
+        if let (Ok(put_result), Some(staged), Some(cache_store), Some(admission)) = (
+            &result,
+            staged.as_ref(),
             cache_store.and_then(|store| store.upgrade()),
             admission.as_mut(),
-        ) {
-            admission
-                .admit_if_current(&cache_store, e_tag, staged.total_bytes(), staged.pieces())
-                .await;
-            drop(staged);
+        ) && let Some(e_tag) = put_result.e_tag.as_deref()
+        {
+            let version =
+                forget.finish_write_admission(&cache_store, admission, e_tag, staged.total_bytes());
+            let put_result = result?;
+            if let Some(version) = version {
+                cache_store
+                    .admit_written_version(
+                        self.location.as_ref().as_bytes(),
+                        version,
+                        staged.pieces(),
+                    )
+                    .await;
+            }
+            return Ok(put_result);
         }
-        Ok(result)
+        drop(forget);
+        result
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
@@ -1202,6 +1223,10 @@ pub(super) struct KnownFile {
     /// What a GET for this one's readers told, if more or other than this. Not a `KnownFile`: each
     /// would hold the next, and the first reader's handle all of them.
     later: OnceLock<(ObjectMeta, Attributes)>,
+    /// Non-zero monotonic observation generation while this version is currently the live
+    /// `Verified` entry in `KnownFiles::metas` (cleared to `0` on replacement, removal, or FIFO
+    /// eviction), enabling shared-read-only L1 checks without `BBTreeMap` leaf-latch contention.
+    verified_obs: AtomicU64,
 }
 
 impl KnownFile {
@@ -1214,16 +1239,52 @@ impl KnownFile {
             },
             attributes: Some(answer.attributes.clone()),
             later: OnceLock::new(),
+            verified_obs: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn is_live_verified(&self) -> bool {
+        self.verified_obs.load(Ordering::Acquire) != 0 && self.meta.e_tag.is_some()
+    }
+
+    fn live_observation(&self) -> u64 {
+        self.verified_obs.load(Ordering::Acquire)
+    }
+
+    fn meta_matches_answer(meta: &ObjectMeta, location: &Path, answer: &GetResult) -> bool {
+        meta.location == *location
+            && meta.last_modified == answer.meta.last_modified
+            && meta.size == answer.meta.size
+            && meta.e_tag == answer.meta.e_tag
+            && meta.version == answer.meta.version
     }
 
     fn tells_as_much(&self, told: &Self) -> bool {
         self.meta == told.meta && self.attributes == told.attributes
     }
 
+    fn tells_as_much_as_answer(&self, location: &Path, answer: &GetResult) -> bool {
+        Self::meta_matches_answer(&self.meta, location, answer)
+            && self.attributes.as_ref() == Some(&answer.attributes)
+    }
+
+    fn already_captured_answer(&self, answer: &GetResult) -> bool {
+        if self.tells_as_much_as_answer(&self.meta.location, answer) {
+            return true;
+        }
+        self.later.get().is_some_and(|(meta, attrs)| {
+            Self::meta_matches_answer(meta, &self.meta.location, answer)
+                && attrs == &answer.attributes
+        })
+    }
+
     /// False without an e_tag: nothing tells then.
     fn has_bytes_of(&self, meta: &ObjectMeta) -> bool {
         meta.e_tag.is_some() && self.meta.e_tag == meta.e_tag && self.meta.size == meta.size
+    }
+
+    fn answer_has_bytes_of(answer: &GetResult, meta: &ObjectMeta) -> bool {
+        meta.e_tag.is_some() && answer.meta.e_tag == meta.e_tag && answer.meta.size == meta.size
     }
 }
 
@@ -1233,15 +1294,20 @@ impl From<ObjectMeta> for KnownFile {
             meta,
             attributes: None,
             later: OnceLock::new(),
+            verified_obs: AtomicU64::new(0),
         }
     }
 }
 
-#[derive(Clone)]
 enum KnownEntry {
-    /// Store-verified metadata (`HEAD`, `LIST`, or `GET` response) with the most recent
-    /// local-write sequence recorded for this path when it was verified (`0` if none).
-    Verified(Arc<KnownFile>, u64),
+    /// Store-verified metadata (`HEAD`, `LIST`, or `GET` response) with any promoted `open_listed`
+    /// handle sharing the same bytes and the most recent local-write sequence recorded for this
+    /// path when it was verified (`0` if none).
+    Verified {
+        file: Arc<KnownFile>,
+        listed: Option<Arc<KnownFile>>,
+        write_seq: u64,
+    },
     /// Caller-supplied metadata from `open_listed`: satisfies HEAD-free `If-Match` reads on
     /// unwritten paths while requiring `HEAD` for ordinary `open`, `head`, and unconditional
     /// `get_opts`.
@@ -1249,14 +1315,46 @@ enum KnownEntry {
 }
 
 impl KnownEntry {
+    fn new_verified(
+        file: Arc<KnownFile>,
+        listed: Option<Arc<KnownFile>>,
+        write_seq: u64,
+        observed_gen: u64,
+    ) -> Self {
+        file.verified_obs.store(observed_gen, Ordering::Release);
+        if let Some(ref listed) = listed {
+            listed.verified_obs.store(observed_gen, Ordering::Release);
+        }
+        Self::Verified {
+            file,
+            listed,
+            write_seq,
+        }
+    }
+
+    fn clear_live(&self) {
+        if let Self::Verified { file, listed, .. } = self {
+            file.verified_obs.store(0, Ordering::Release);
+            if let Some(listed) = listed {
+                listed.verified_obs.store(0, Ordering::Release);
+            }
+        }
+    }
+
     fn file(&self) -> &Arc<KnownFile> {
         match self {
-            Self::Verified(file, _) | Self::Listed(file) => file,
+            Self::Verified { file, .. } | Self::Listed(file) => file,
         }
     }
 
     fn e_tag(&self) -> Option<&str> {
         self.file().meta.e_tag.as_deref()
+    }
+}
+
+impl Drop for KnownEntry {
+    fn drop(&mut self) {
+        self.clear_live();
     }
 }
 
@@ -1267,8 +1365,8 @@ struct AdmissionTrack {
 
 #[derive(Default)]
 struct LocalWriteHistory {
-    by_path: HashMap<Box<[u8]>, u64>,
-    order: VecDeque<(Box<[u8]>, u64)>,
+    by_path: HashMap<Arc<[u8]>, u64>,
+    order: VecDeque<(Arc<[u8]>, u64)>,
 }
 
 impl LocalWriteHistory {
@@ -1277,9 +1375,12 @@ impl LocalWriteHistory {
     }
 
     fn record(&mut self, key: &[u8], seq: u64, capacity: usize) {
-        let key_box: Box<[u8]> = Box::from(key);
-        self.by_path.insert(key_box.clone(), seq);
-        self.order.push_back((key_box, seq));
+        let shared = match self.by_path.get_key_value(key) {
+            Some((existing, _)) => Arc::clone(existing),
+            None => Arc::from(key),
+        };
+        self.by_path.insert(Arc::clone(&shared), seq);
+        self.order.push_back((shared, seq));
         while self.by_path.len() > capacity {
             let Some((old_key, old_seq)) = self.order.pop_front() else {
                 break;
@@ -1350,8 +1451,9 @@ impl WriteState {
 }
 
 /// What was known when a request was sent: its answer is newer.
+#[derive(Clone, Copy)]
 struct KnownBefore {
-    kept: Option<KnownEntry>,
+    kept_observation: Option<u64>,
     epoch: u64,
     observation: u64,
     next_version_id: Option<u64>,
@@ -1402,7 +1504,7 @@ impl KnownFiles {
     fn get(&self, location: &Path) -> Option<Arc<KnownFile>> {
         self.metas
             .read(Self::key(location), |entry| match entry {
-                KnownEntry::Verified(file, _) => Some(Arc::clone(file)),
+                KnownEntry::Verified { file, .. } => Some(Arc::clone(file)),
                 KnownEntry::Listed(_) => None,
             })
             .flatten()
@@ -1415,6 +1517,7 @@ impl KnownFiles {
                 meta: meta.clone(),
                 attributes: Some(attributes.clone()),
                 later: OnceLock::new(),
+                verified_obs: AtomicU64::new(0),
             });
         }
         if file.attributes.is_some() {
@@ -1451,7 +1554,7 @@ impl KnownFiles {
         match self
             .metas
             .read(key, |entry| match entry {
-                KnownEntry::Verified(known, _) => Some(known.has_bytes_of(meta)),
+                KnownEntry::Verified { file, .. } => Some(file.has_bytes_of(meta)),
                 KnownEntry::Listed(_) => None,
             })
             .flatten()
@@ -1461,17 +1564,25 @@ impl KnownFiles {
         }
     }
 
-    fn get_if_match(&self, location: &Path, expected_e_tag: &str) -> Option<KnownEntry> {
+    fn get_if_match(
+        &self,
+        location: &Path,
+        expected_e_tag: &str,
+    ) -> Option<(Arc<KnownFile>, bool)> {
         let key = Self::key(location);
-        let entry = self.metas.read(key, Clone::clone)?;
-        if entry.e_tag() != Some(expected_e_tag) {
+        let (file, is_listed) = self.metas.read(key, |entry| {
+            if entry.e_tag() != Some(expected_e_tag) {
+                return None;
+            }
+            match entry {
+                KnownEntry::Verified { file, .. } => Some((Arc::clone(file), false)),
+                KnownEntry::Listed(file) => Some((Arc::clone(file), true)),
+            }
+        })??;
+        if is_listed && self.is_client_unverified(key) {
             return None;
         }
-        match entry {
-            KnownEntry::Verified(_, _) => Some(entry),
-            KnownEntry::Listed(_) if !self.is_client_unverified(key) => Some(entry),
-            KnownEntry::Listed(_) => None,
-        }
+        Some((file, is_listed))
     }
 
     /// To take before a request about `location` is sent. Without the lock, which all readers of a
@@ -1481,7 +1592,26 @@ impl KnownFiles {
         let epoch = self.epoch.load(Ordering::Acquire);
         let observation = self.metas.current_observation();
         KnownBefore {
-            kept: self.metas.read(Self::key(location), Clone::clone),
+            kept_observation: self.metas.observation_of(Self::key(location)),
+            epoch,
+            observation,
+            next_version_id,
+            write_seq,
+        }
+    }
+
+    fn before_for_file(&self, file: &KnownFile, next_version_id: Option<u64>) -> KnownBefore {
+        let write_seq = self.write_seq.load(Ordering::Acquire);
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let observation = self.metas.current_observation();
+        let live_obs = file.live_observation();
+        let kept_observation = if live_obs != 0 {
+            Some(live_obs)
+        } else {
+            self.metas.observation_of(Self::key(&file.meta.location))
+        };
+        KnownBefore {
+            kept_observation,
             epoch,
             observation,
             next_version_id,
@@ -1494,7 +1624,7 @@ impl KnownFiles {
     fn before_listing(&self, next_version_id: Option<u64>) -> KnownBefore {
         let write_seq = self.write_seq.load(Ordering::Acquire);
         KnownBefore {
-            kept: None,
+            kept_observation: None,
             epoch: self.epoch.load(Ordering::Acquire),
             observation: self.metas.current_observation(),
             next_version_id,
@@ -1502,17 +1632,48 @@ impl KnownFiles {
         }
     }
 
+    fn remember_answer_for_file(&self, file: &KnownFile, answer: &GetResult, before: &KnownBefore) {
+        if self.active_admissions.load(Ordering::Acquire) == 0
+            && file.is_live_verified()
+            && file.already_captured_answer(answer)
+        {
+            return;
+        }
+        self.remember_answer(&file.meta.location, answer, before);
+    }
+
+    fn remember_answer(&self, location: &Path, answer: &GetResult, before: &KnownBefore) {
+        let key = Self::key(location);
+        let tells_nothing_new = |kept: &KnownEntry| {
+            matches!(
+                kept,
+                KnownEntry::Verified { file, .. }
+                    if file.tells_as_much_as_answer(location, answer)
+            )
+        };
+        if self.active_admissions.load(Ordering::Acquire) == 0
+            && self.metas.read(key, tells_nothing_new) == Some(true)
+        {
+            return;
+        }
+        let told = Arc::new(KnownFile::told_by(location, answer));
+        self.remember(&told, before);
+    }
+
     /// Keeps `told` where it is surely the newest answer: in place of the very entry kept `before`
     /// its request, or where nothing was kept before and neither `epoch` moved nor any entry with
     /// an observation newer than `before.observation` was FIFO-evicted since. Any other answer may
     /// be newer, and one gone since may have been.
     fn remember(&self, told: &Arc<KnownFile>, before: &KnownBefore) {
-        use KnownEntry::{Listed, Verified};
         let key = Self::key(&told.meta.location);
         // Most answers tell nothing new. Checked without the lock when no write-through admission
         // is in flight.
-        let tells_nothing_new =
-            |kept: &KnownEntry| matches!(kept, Verified(kept, _) if kept.tells_as_much(told));
+        let tells_nothing_new = |kept: &KnownEntry| {
+            matches!(
+                kept,
+                KnownEntry::Verified { file, .. } if file.tells_as_much(told)
+            )
+        };
         if self.active_admissions.load(Ordering::Acquire) == 0
             && self.metas.read(key, tells_nothing_new) == Some(true)
         {
@@ -1520,16 +1681,29 @@ impl KnownFiles {
         }
         let mut writes = self.lock_writes();
         writes.note_mutation(key, None);
-        let kept = self.metas.read(key, Clone::clone);
-        if kept.as_ref().is_some_and(tells_nothing_new) {
+        let mut promoted_listed = None;
+        let current = self.metas.read_with_observation(key, |obs, entry| {
+            let is_verified = match entry {
+                KnownEntry::Verified { .. } => true,
+                KnownEntry::Listed(listed) => {
+                    if told.has_bytes_of(&listed.meta) {
+                        promoted_listed = Some(Arc::clone(listed));
+                    }
+                    false
+                }
+            };
+            (obs, is_verified, tells_nothing_new(entry))
+        });
+        if matches!(current, Some((_, _, true))) {
             return;
         }
-        let keeps_told = match (&before.kept, &kept) {
-            // Its path wasn't written since: a write forgets the entry.
-            (Some(before), Some(kept)) if Arc::ptr_eq(before.file(), kept.file()) => true,
+        let keeps_told = match (before.kept_observation, current) {
+            // Its path wasn't written or replaced since: a write forgets the entry and any update
+            // advances the slot's monotonic observation generation.
+            (Some(before_obs), Some((kept_obs, _, _))) if before_obs == kept_obs => true,
             (Some(_), _) => false,
-            (None, Some(Verified(_, _))) => false,
-            (None, None | Some(Listed(_))) => {
+            (None, Some((_, true, _))) => false,
+            (None, None | Some((_, false, _))) => {
                 self.epoch.load(Ordering::Acquire) == before.epoch
                     && self.metas.max_evicted_observation() <= before.observation
             }
@@ -1554,9 +1728,12 @@ impl KnownFiles {
         // owner's `PathTable`, so evicting this `Verified` entry later must still guard
         // `open_listed` against stale owner versions.
         let local_write_seq = writes.local_writes.get(key);
-        let previous = self
-            .metas
-            .insert(key, Verified(Arc::clone(told), local_write_seq));
+        let previous = self.metas.insert_observed(key, |obs| {
+            KnownEntry::new_verified(Arc::clone(told), promoted_listed, local_write_seq, obs)
+        });
+        if let Some(ref prev) = previous {
+            prev.clear_live();
+        }
         drop(writes);
         drop(previous);
     }
@@ -1565,7 +1742,7 @@ impl KnownFiles {
         let writes = self.lock_writes();
         let key = Self::key(&file.meta.location);
         let kept = self.metas.read(key, |entry| match entry {
-            KnownEntry::Verified(kept, _) => Some(Arc::clone(kept)),
+            KnownEntry::Verified { file: kept, .. } => Some(Arc::clone(kept)),
             // Opened before: a GET may have told its attributes.
             KnownEntry::Listed(kept) if kept.meta == file.meta => Some(Arc::clone(kept)),
             KnownEntry::Listed(_) => None,
@@ -1578,31 +1755,79 @@ impl KnownFiles {
         let previous = self
             .metas
             .insert(key, KnownEntry::Listed(Arc::clone(&file)));
+        if let Some(ref prev) = previous {
+            prev.clear_live();
+        }
         drop(writes);
         drop(previous);
         file
     }
 
-    fn begin_write_admission(&self, location: &Path) -> WriteAdmissionGuard<'_> {
-        let key: Box<[u8]> = Box::from(Self::key(location));
+    fn begin_write_admission<'a>(&'a self, location: &'a Path) -> WriteAdmissionGuard<'a> {
+        let key = Self::key(location);
         let mut writes = self.lock_writes();
         let ticket = writes.next_ticket();
-        let entry = writes
-            .in_flight_admissions
-            .entry(key.clone())
-            .or_insert(AdmissionTrack {
-                active: 0,
-                latest_ticket: ticket,
-            });
-        entry.active += 1;
-        entry.latest_ticket = ticket;
+        if let Some(track) = writes.in_flight_admissions.get_mut(key) {
+            track.active += 1;
+            track.latest_ticket = ticket;
+        } else {
+            writes.in_flight_admissions.insert(
+                Box::from(key),
+                AdmissionTrack {
+                    active: 1,
+                    latest_ticket: ticket,
+                },
+            );
+        }
         self.active_admissions.fetch_add(1, Ordering::AcqRel);
         drop(writes);
         WriteAdmissionGuard {
             known: self,
             key,
             ticket,
+            active: true,
         }
+    }
+
+    fn finish_write_admission(
+        &self,
+        location: &Path,
+        cache_store: &Arc<dyn CacheStore>,
+        ticket: u64,
+        e_tag: &str,
+        size: u64,
+    ) -> Option<FileVersion> {
+        let key = Self::key(location);
+        self.active_admissions.fetch_sub(1, Ordering::AcqRel);
+        let mut writes = self.lock_writes();
+        let ticket_current = writes.ticket_is_current(key, ticket);
+        if let Some(track) = writes.in_flight_admissions.get_mut(key) {
+            track.active -= 1;
+            if track.active == 0 {
+                writes.in_flight_admissions.remove(key);
+            }
+        }
+        writes.note_mutation(key, Some(ticket));
+        let seq = self.write_seq.fetch_add(1, Ordering::Release) + 1;
+        writes
+            .local_writes
+            .record(key, seq, self.metas.capacity().get());
+        let removed = self.metas.remove(key);
+        if let Some(ref entry) = removed {
+            entry.clear_live();
+        }
+        let version = if ticket_current && cache_store.is_local_owner() {
+            cache_store.begin_admit_written(key, e_tag, size)
+        } else {
+            None
+        };
+        if version.is_none() {
+            self.retire_cache_path(&mut writes, key, PathRetirement::All);
+        }
+        self.epoch.fetch_add(1, Ordering::Release);
+        drop(writes);
+        drop(removed);
+        version
     }
 
     fn forget_write(&self, location: &Path, retire_cache: bool) {
@@ -1629,6 +1854,9 @@ impl KnownFiles {
             writes.local_writes.remove_through(key, None);
         }
         let removed = self.metas.remove(key);
+        if let Some(ref entry) = removed {
+            entry.clear_live();
+        }
         if let Some(scope) = retirement {
             self.retire_cache_path(&mut writes, key, scope);
         }
@@ -1654,6 +1882,7 @@ impl KnownFiles {
                 writes.note_mutation(key, None);
                 writes.local_writes.remove_through(key, None);
                 if let Some(entry) = self.metas.remove(key) {
+                    entry.clear_live();
                     removed.push(entry);
                 }
                 self.retire_cache_path(&mut writes, key, PathRetirement::All);
@@ -1679,7 +1908,7 @@ impl KnownFiles {
             self.metas.read(key, |entry| {
                 matches!(
                     entry,
-                    KnownEntry::Verified(_, written_at) if *written_at > before.write_seq
+                    KnownEntry::Verified { write_seq, .. } if *write_seq > before.write_seq
                 )
             }) == Some(true)
         });
@@ -1691,6 +1920,9 @@ impl KnownFiles {
             .local_writes
             .remove_through(key, before.map(|b| b.write_seq));
         let removed = self.metas.remove(key);
+        if let Some(ref entry) = removed {
+            entry.clear_live();
+        }
         self.retire_cache_path(&mut writes, key, scope);
         self.epoch.fetch_add(1, Ordering::Release);
         drop(writes);
@@ -1754,7 +1986,7 @@ impl KnownFiles {
             let failed = conditions.check_preconditions(&entry.file().meta).err();
             let stale = failed.map(|failed| discriminant(&failed)) != Some(discriminant(error));
             let verified_tag = match entry {
-                KnownEntry::Verified(cur, _) => Some(cur.meta.e_tag.clone()),
+                KnownEntry::Verified { file, .. } => Some(file.meta.e_tag.clone()),
                 KnownEntry::Listed(_) => None,
             };
             (stale, verified_tag)
@@ -1769,6 +2001,9 @@ impl KnownFiles {
             return;
         }
         let removed = self.metas.remove(key);
+        if let Some(ref entry) = removed {
+            entry.clear_live();
+        }
         let scope = retirement.or_else(|| {
             removed
                 .as_ref()
@@ -1886,7 +2121,7 @@ impl ObjectRead<'_> {
     /// uncacheable, or bypassed because `KnownFiles` already knows a different version.
     async fn read_cached(&self, range: Range<u64>) -> object_store::Result<Option<Bytes>> {
         let meta = &self.file.meta;
-        if !self.cache.can_read_cache(meta) {
+        if !self.file.is_live_verified() && !self.cache.can_read_cache(meta) {
             return Ok(None);
         }
         let Some(e_tag) = meta.e_tag.as_deref() else {
@@ -1900,19 +2135,17 @@ impl ObjectRead<'_> {
         if resident.is_some() {
             return Ok(resident);
         }
-        self.read_through_slow(range, intent).await
+        self.read_through_checked(range, intent).await
     }
 
-    /// As `read_cached`, after its look for a resident block. Propagates `Precondition` directly.
-    pub(super) async fn read_through_slow(
+    /// As `read_cached`, after both `can_read_cache` and its look for a resident block.
+    /// Propagates `Precondition` directly.
+    pub(super) async fn read_through_checked(
         &self,
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Option<Bytes>> {
         let meta = &self.file.meta;
-        if !self.cache.can_read_cache(meta) {
-            return Ok(None);
-        }
         let Some(e_tag) = meta.e_tag.as_deref() else {
             return Ok(None);
         };
@@ -1923,30 +2156,9 @@ impl ObjectRead<'_> {
     }
 }
 
-pub(super) struct ObjectReadBody {
-    inner: BoxStream<'static, object_store::Result<Bytes>>,
-    known: Arc<KnownFiles>,
-    location: Path,
-    if_match: Option<String>,
-}
-
-impl Stream for ObjectReadBody {
-    type Item = object_store::Result<Bytes>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let next = self.inner.as_mut().poll_next(cx);
-        if let Poll::Ready(Some(Err(error))) = &next {
-            let conditions = GetOptions::new().with_if_match(self.if_match.clone());
-            self.known
-                .forget_on_error(&self.location, &conditions, error, None);
-        }
-        next
-    }
-}
-
 impl RangeReader for ObjectRead<'_> {
     type Error = object_store::Error;
-    type Body = ObjectReadBody;
+    type Body = BoxStream<'static, object_store::Result<Bytes>>;
 
     fn path(&self) -> &str {
         self.file.meta.location.as_ref()
@@ -1955,7 +2167,7 @@ impl RangeReader for ObjectRead<'_> {
     async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body> {
         let known = &self.cache.inner.backend.known;
         let next_version_id = self.cache.inner.cache_store.next_version_id();
-        let before = known.before(&self.file.meta.location, next_version_id);
+        let before = known.before_for_file(self.file, next_version_id);
         let options = GetOptions {
             range: Some(GetRange::Bounded(range.clone())),
             if_match: self.file.meta.e_tag.clone(),
@@ -1977,11 +2189,9 @@ impl RangeReader for ObjectRead<'_> {
                 return Err(error);
             }
         };
-        let told = Arc::new(KnownFile::told_by(&self.file.meta.location, &answer));
-        known.remember(&told, &before);
-        if self.file.meta.e_tag.is_some()
-            && (!told.has_bytes_of(&self.file.meta) || answer.range != range)
-        {
+        known.remember_answer_for_file(self.file, &answer, &before);
+        let matches_bytes = KnownFile::answer_has_bytes_of(&answer, &self.file.meta);
+        if self.file.meta.e_tag.is_some() && (!matches_bytes || answer.range != range) {
             let error = object_store::Error::Precondition {
                 path: self.file.meta.location.to_string(),
                 source: format!(
@@ -1990,8 +2200,8 @@ impl RangeReader for ObjectRead<'_> {
                     self.file.meta.e_tag,
                     self.file.meta.size,
                     range,
-                    told.meta.e_tag,
-                    told.meta.size,
+                    answer.meta.e_tag,
+                    answer.meta.size,
                     answer.range,
                 )
                 .into(),
@@ -2000,17 +2210,20 @@ impl RangeReader for ObjectRead<'_> {
             known.forget_on_error(&self.file.meta.location, &conditions, &error, Some(&before));
             return Err(error);
         }
-        if told.has_bytes_of(&self.file.meta) && !self.file.tells_as_much(&told) {
+        if matches_bytes
+            && self.file.later.get().is_none()
+            && !self
+                .file
+                .tells_as_much_as_answer(&self.file.meta.location, &answer)
+        {
             // Its own readers take it from here, whatever becomes of the entry remembered.
-            let later = (told.meta.clone(), answer.attributes.clone());
-            let _ = self.file.later.set(later);
+            let meta = ObjectMeta {
+                location: self.file.meta.location.clone(),
+                ..answer.meta.clone()
+            };
+            let _ = self.file.later.set((meta, answer.attributes.clone()));
         }
-        Ok(ObjectReadBody {
-            inner: answer.into_stream(),
-            known: Arc::clone(known),
-            location: self.file.meta.location.clone(),
-            if_match: self.file.meta.e_tag.clone(),
-        })
+        Ok(answer.into_stream())
     }
 
     fn cache_error(error: crate::io::error::Error) -> object_store::Error {
@@ -2025,6 +2238,16 @@ impl RangeReader for ObjectRead<'_> {
             store: "t4",
             source: message.into(),
         }
+    }
+
+    fn stream_failed(&self, error: &object_store::Error) {
+        let conditions = GetOptions::new().with_if_match(self.file.meta.e_tag.clone());
+        self.cache.inner.backend.known.forget_on_error(
+            &self.file.meta.location,
+            &conditions,
+            error,
+            None,
+        );
     }
 }
 
