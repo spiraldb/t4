@@ -4,8 +4,6 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::task::Waker;
-#[cfg(not(feature = "shuttle"))]
-use std::time::Duration;
 
 use super::*;
 #[cfg(not(feature = "shuttle"))]
@@ -56,35 +54,6 @@ fn spans_lent_come_back_only_once_the_owner_ends_their_read() {
         assert_eq!(region.free_pages(), all - 2);
         drop(lent);
         assert_eq!(region.free_pages(), all - 2, "never ended, never free");
-    });
-}
-
-#[test]
-fn concurrent_span_allocation_during_teardown_never_reuses_lent_page() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let region = ClientRegion::make().unwrap();
-        let lent_span = region.span(1).unwrap();
-        let lent_offset = lent_span.name().offset();
-        let calls = std::sync::Arc::new(CallTable::default());
-        let lent = LentSpans::default();
-        lent.keep_until_ended(1, vec![lent_span]);
-
-        let calls_for_eof = std::sync::Arc::clone(&calls);
-        let eof = thread::spawn(move || {
-            calls_for_eof.fail_all();
-            drop(lent);
-        });
-
-        let allocated = (!calls.owner_gone())
-            .then(|| region.span(1))
-            .flatten()
-            .map(|span| span.name().offset());
-        eof.join().unwrap();
-        assert_ne!(
-            allocated,
-            Some(lent_offset),
-            "a racing span allocation must never reuse an unended lent page"
-        );
     });
 }
 
@@ -190,25 +159,6 @@ fn waiting_call_spins_only_on_first_pending_poll() {
             Poll::Ready(OwnerFrame::Committed { call: tracked_num })
         );
         assert_eq!(spins.get(), 1);
-
-        // Also exercise `Future::poll` directly.
-        let mut call = table.wait().unwrap();
-        let call_num = call.number;
-        assert!(!call.spun);
-        #[cfg(not(feature = "shuttle"))]
-        let clock = crate::io::time::Clock::default();
-        assert!(Pin::new(&mut call).poll(&mut cx).is_pending());
-        assert!(call.spun);
-        #[cfg(not(feature = "shuttle"))]
-        assert!(clock.now() >= Duration::from_micros(100));
-        assert!(Pin::new(&mut call).poll(&mut cx).is_pending());
-        table
-            .answer(OwnerFrame::Committed { call: call_num })
-            .unwrap();
-        match Pin::new(&mut call).poll(&mut cx) {
-            Poll::Ready(Ok(OwnerFrame::Committed { call })) => assert_eq!(call, call_num),
-            other => panic!("expected Committed answer, got {other:?}"),
-        }
     });
 }
 

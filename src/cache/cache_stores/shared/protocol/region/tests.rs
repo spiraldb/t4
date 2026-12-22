@@ -172,78 +172,48 @@ fn active_output_spans_reject_overlaps_until_read_output_and_lent_buffers_drop()
     let region = ClientRegion::make().unwrap();
     let owner =
         Arc::new(OwnerRegion::accept(region.descriptor().try_clone_to_owned().unwrap()).unwrap());
+    let claim = |off, len| owner.output(SpanName::new(off, len), off..off + len, ());
 
-    let mut active = owner
-        .output(SpanName::new(PAGE, 2 * PAGE), PAGE..3 * PAGE, ())
-        .unwrap();
+    let mut active = claim(PAGE, 2 * PAGE).unwrap();
 
-    // Overlapping `output` claims fail across exact, partial, enclosed, and enclosing ranges.
-    for (offset, len) in [
+    // Overlapping `output`, `ensure_unclaimed`, and `copy_staged` fail.
+    for (off, len) in [
         (PAGE, 2 * PAGE),
         (0, 2 * PAGE),
         (2 * PAGE, 2 * PAGE),
         (2 * PAGE, PAGE),
         (0, 4 * PAGE),
     ] {
-        assert!(
-            owner
-                .output(SpanName::new(offset, len), offset..offset + len, ())
-                .is_err(),
-            "expected overlap failure for output ({offset}, {len})"
-        );
+        assert!(claim(off, len).is_err(), "output ({off}, {len})");
     }
-
-    // Overlapping `copy_staged` and `ensure_unclaimed` calls also fail while `active` is held.
-    for (offset, len) in [
+    for (off, len) in [
         (PAGE, 16),
         (PAGE - 1, 2),
         (2 * PAGE + 17, 32),
         (3 * PAGE - 1, 2),
     ] {
-        let span = SpanName::new(offset, len);
-        assert!(owner.ensure_unclaimed(span).is_err(), "{span:?}");
-        assert!(owner.copy_staged(span).is_err(), "{span:?}");
+        let span = SpanName::new(off, len);
+        assert!(owner.ensure_unclaimed(span).is_err() && owner.copy_staged(span).is_err());
     }
 
-    // Zero-length spans touch zero bytes and behave consistently at boundary and interior offsets.
-    for offset in [0, PAGE, 2 * PAGE, 3 * PAGE] {
-        let empty = SpanName::new(offset, 0);
-        assert!(owner.ensure_unclaimed(empty).is_ok(), "{empty:?}");
-        assert!(owner.copy_staged(empty).unwrap().is_empty(), "{empty:?}");
+    // Zero-length spans and non-overlapping adjacent spans succeed.
+    for off in [0, PAGE, 2 * PAGE, 3 * PAGE] {
+        let empty = SpanName::new(off, 0);
+        assert!(owner.ensure_unclaimed(empty).is_ok());
+        assert!(owner.copy_staged(empty).unwrap().is_empty());
     }
-
-    // Non-overlapping adjacent spans succeed concurrently.
-    let before = owner.output(SpanName::new(0, PAGE), 0..PAGE, ()).unwrap();
-    let after = owner
-        .output(SpanName::new(3 * PAGE, PAGE), 3 * PAGE..4 * PAGE, ())
-        .unwrap();
+    let adjacent = (claim(0, PAGE).unwrap(), claim(3 * PAGE, PAGE).unwrap());
     assert!(owner.copy_staged(SpanName::new(4 * PAGE, 64)).is_ok());
-    drop((before, after));
+    drop(adjacent);
 
-    // Lending an `AlignedBuf` keeps the span claimed even after `ReadOutput` and `OutputFill` drop.
+    // Lending an `AlignedBuf` keeps the entire span claimed after `ReadOutput`/`OutputFill` drop.
     let (lent_buf, fill) = active.lend(PAGE..2 * PAGE).unwrap();
-    drop(fill);
-    drop(active);
-
-    assert!(
-        owner
-            .output(SpanName::new(PAGE, PAGE), PAGE..2 * PAGE, ())
-            .is_err(),
-        "first half still held by lent AlignedBuf"
-    );
-    assert!(
-        owner
-            .output(SpanName::new(2 * PAGE, PAGE), 2 * PAGE..3 * PAGE, ())
-            .is_err(),
-        "entire span remains claimed until lent AlignedBuf drops"
-    );
+    drop((fill, active));
+    assert!(claim(PAGE, PAGE).is_err() && claim(2 * PAGE, PAGE).is_err());
     assert!(owner.copy_staged(SpanName::new(PAGE + 8, 16)).is_err());
 
-    // Once the last lent buffer drops, the span can be reused cleanly for both output and staging.
+    // Dropping the last lent buffer frees the span for output and staging again.
     drop(lent_buf);
-    let reused = owner
-        .output(SpanName::new(PAGE, 2 * PAGE), PAGE..3 * PAGE, ())
-        .unwrap();
-    drop(reused);
+    drop(claim(PAGE, 2 * PAGE).unwrap());
     assert!(owner.copy_staged(SpanName::new(PAGE, 2 * PAGE)).is_ok());
 }

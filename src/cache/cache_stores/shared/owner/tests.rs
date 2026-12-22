@@ -91,7 +91,16 @@ fn acceptor_rejects_mismatched_peer_uid_and_caps_and_reaps_live_sessions() {
     use crate::cache::policy::{ClockPolicy, PlacementPolicy};
     use crate::cache::storage::ObjectCache;
     use crate::io::file_system::FileIdentity;
-    use crate::io::sync::{Arc, Mutex, thread};
+    use crate::io::sync::{Arc, Mutex, MutexGuard, thread};
+
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        while !ready() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn lock_sessions(sessions: &Mutex<Vec<Session>>) -> MutexGuard<'_, Vec<Session>> {
+        sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let policy: Arc<dyn PlacementPolicy> =
@@ -108,35 +117,36 @@ fn acceptor_rejects_mismatched_peer_uid_and_caps_and_reaps_live_sessions() {
         )
         .unwrap(),
     );
+    let make_acceptor = |name: &str, user: Uid, max_live_sessions: usize| {
+        let sock = dir.path().join(name);
+        let stopping = std::sync::Arc::new(AtomicBool::new(false));
+        let sessions: std::sync::Arc<Mutex<Vec<Session>>> = std::sync::Arc::default();
+        let acceptor = Acceptor {
+            listener: UnixListener::bind(&sock).unwrap(),
+            user,
+            max_live_sessions,
+            stopping: std::sync::Arc::clone(&stopping),
+            sessions: std::sync::Arc::clone(&sessions),
+            cache: Arc::clone(&cache),
+            first_file: FileIdentity::new(1, 1),
+        };
+        (sock, stopping, sessions, acceptor)
+    };
+    let mut buf = [0_u8; 1];
 
     // 1. Mismatched peer UID is rejected before spawning any `"t4-session"` thread.
-    let mismatch_sock = dir.path().join("mismatch.sock");
-    let listener = UnixListener::bind(&mismatch_sock).unwrap();
-    let stopping = std::sync::Arc::new(AtomicBool::new(false));
-    let sessions: std::sync::Arc<Mutex<Vec<Session>>> = std::sync::Arc::default();
     let other_uid = Uid::from_raw(geteuid().as_raw().wrapping_add(1));
-    let acceptor = Acceptor {
-        listener,
-        user: other_uid,
-        max_live_sessions: 4,
-        stopping: std::sync::Arc::clone(&stopping),
-        sessions: std::sync::Arc::clone(&sessions),
-        cache: Arc::clone(&cache),
-        first_file: FileIdentity::new(1, 1),
-    };
+    let (mismatch_sock, stopping, sessions, acceptor) =
+        make_acceptor("mismatch.sock", other_uid, 4);
     let accept_thread = thread::spawn(move || acceptor.run());
 
     let mut rejected = UnixStream::connect(&mismatch_sock).unwrap();
     rejected
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let mut buf = [0_u8; 1];
     assert_eq!(rejected.read(&mut buf).unwrap(), 0);
     assert!(
-        sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty(),
+        lock_sessions(&sessions).is_empty(),
         "no session thread may spawn for another UID"
     );
     stopping.store(true, Ordering::Release);
@@ -144,30 +154,11 @@ fn acceptor_rejects_mismatched_peer_uid_and_caps_and_reaps_live_sessions() {
     accept_thread.join().unwrap();
 
     // 2. Live-session cap drops excess connections cleanly, and finished sessions are reaped.
-    let capped_sock = dir.path().join("capped.sock");
-    let listener = UnixListener::bind(&capped_sock).unwrap();
-    let stopping = std::sync::Arc::new(AtomicBool::new(false));
-    let sessions: std::sync::Arc<Mutex<Vec<Session>>> = std::sync::Arc::default();
-    let acceptor = Acceptor {
-        listener,
-        user: geteuid(),
-        max_live_sessions: 1,
-        stopping: std::sync::Arc::clone(&stopping),
-        sessions: std::sync::Arc::clone(&sessions),
-        cache: Arc::clone(&cache),
-        first_file: FileIdentity::new(1, 1),
-    };
+    let (capped_sock, stopping, sessions, acceptor) = make_acceptor("capped.sock", geteuid(), 1);
     let accept_thread = thread::spawn(move || acceptor.run());
 
-    // Hold `first` open waiting for `Hello` so it occupies the single live session slot.
     let first = UnixStream::connect(&capped_sock).unwrap();
-    while sessions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_empty()
-    {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_until(|| !lock_sessions(&sessions).is_empty());
 
     let mut excess = UnixStream::connect(&capped_sock).unwrap();
     excess
@@ -178,61 +169,33 @@ fn acceptor_rejects_mismatched_peer_uid_and_caps_and_reaps_live_sessions() {
         0,
         "excess connection dropped"
     );
-    assert_eq!(
-        sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len(),
-        1
-    );
+    assert_eq!(lock_sessions(&sessions).len(), 1);
 
-    // Dropping `first` finishes its session thread; the next connection reaps it and takes the slot.
     drop(first);
-    loop {
-        let finished = sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    wait_until(|| {
+        lock_sessions(&sessions)
             .iter()
-            .all(|s| s.thread.is_finished());
-        if finished {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+            .all(|s| s.thread.is_finished())
+    });
     let _admitted_after_reap = UnixStream::connect(&capped_sock).unwrap();
-    loop {
-        let guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.len() == 1 && !guard[0].thread.is_finished() {
-            break;
-        }
-        drop(guard);
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_until(|| {
+        let guard = lock_sessions(&sessions);
+        guard.len() == 1 && !guard[0].thread.is_finished()
+    });
 
     stopping.store(true, Ordering::Release);
     let _ = UnixStream::connect(&capped_sock);
     accept_thread.join().unwrap();
-    for session in std::mem::take(&mut *sessions.lock().unwrap_or_else(PoisonError::into_inner)) {
+    for session in std::mem::take(&mut *lock_sessions(&sessions)) {
         if let Some(socket) = session.socket.upgrade() {
             socket.shut_down();
         }
         session.thread.join().unwrap();
     }
 
-    // 3. Shutdown triggered during accept-error backoff (when `wake()` also fails under `EMFILE`)
-    // exits immediately without blocking in another `accept()`.
-    let backoff_sock = dir.path().join("backoff.sock");
-    let listener = UnixListener::bind(&backoff_sock).unwrap();
-    let stopping = std::sync::Arc::new(AtomicBool::new(false));
-    let acceptor = Acceptor {
-        listener,
-        user: geteuid(),
-        max_live_sessions: 1,
-        stopping: std::sync::Arc::clone(&stopping),
-        sessions: std::sync::Arc::default(),
-        cache,
-        first_file: FileIdentity::new(1, 1),
-    };
+    // 3. Shutdown during accept-error backoff exits immediately without re-entering `accept()`.
+    let (_backoff_sock, stopping, _sessions, acceptor) =
+        make_acceptor("backoff.sock", geteuid(), 1);
     let mut attempts = 0usize;
     let mut scripted = std::iter::from_fn(|| {
         attempts += 1;
