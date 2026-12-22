@@ -623,8 +623,8 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
         );
         assert_eq!(store.gets(), 3);
 
-        // Inject partial read followed by 0-byte EOF (`UnexpectedEof`): must fall back to remote,
-        // return exact bytes, and quarantine the disk tier against suspected truncation.
+        // Inject partial read followed by 0-byte EOF (`UnexpectedEof`): must evict only the failed
+        // disk chunk and fall back to remote without quarantining the disk tier.
         sim.short_read_next_chunk(PAGE_SIZE);
         sim.short_read_next_chunk(0);
         assert_eq!(
@@ -633,8 +633,7 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
         );
         assert_eq!(store.gets(), 4);
 
-        // Subsequent reads continue bypassing the quarantined disk tier (rather than refilling it)
-        // and serve exact bytes from remote.
+        // Subsequent read refills the evicted block to disk, and the following read hits disk.
         assert_eq!(
             file.read(range.clone(), None).await.unwrap(),
             store.expected("obj", Some("v1"), range.clone())
@@ -644,10 +643,47 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
             file.read(range.clone(), None).await.unwrap(),
             store.expected("obj", Some("v1"), range)
         );
-        assert_eq!(store.gets(), 6);
+        assert_eq!(store.gets(), 5);
 
         cache.shutdown().await.unwrap();
     });
+}
+
+#[test]
+fn sparse_batch_reservations_preserve_drive_headroom_reserve() {
+    for striped_files in [1usize, 2usize] {
+        let sim = Simulation::manual(17 + striped_files as u64);
+        let bytes = PatternBuilder::bytes(90 + striped_files as u8, BLOCK as usize);
+        let store = ReferenceStore::new(
+            ["a", "b", "c"].map(|k| (k.into(), Some("v1".into()), bytes.clone())),
+        );
+        let mut builder = RemoteCache::builder(store)
+            .with_memory_capacity(BLOCK)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .with_simulation(&sim);
+        for idx in 0..striped_files {
+            builder = builder.with_disk_file(format!("reserve-{idx}.cache"), 4 * BLOCK);
+        }
+        let cache = builder.build().unwrap();
+        let exec = LocalExecutor::new(sim.clone());
+
+        sim.set_free_space(Some(66 * BLOCK));
+        exec.drive(async {
+            let [a, b, c] = ["a", "b", "c"].map(|k| cache.open(k, Some("v1".into()), BLOCK));
+            let (ra, rb, rc) = futures_util::future::join3(
+                a.read(0..BLOCK, None),
+                b.read(0..BLOCK, None),
+                c.read(0..BLOCK, None),
+            )
+            .await;
+            assert_eq!(
+                (ra.unwrap(), rb.unwrap(), rc.unwrap()),
+                (bytes.clone(), bytes.clone(), bytes)
+            );
+            cache.shutdown().await.unwrap();
+        });
+        assert_eq!(sim.free_space(), Some(65 * BLOCK));
+    }
 }
 
 #[test]
@@ -2156,10 +2192,9 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
     });
     drop(cache);
 
-    // Truncate back to the 1-page leading owner header -> both the 1 MiB chunk and the trailing
-    // guard page allocated at open are credited back.
+    // Truncate back to the 1-page leading owner header -> the 1 MiB chunk is credited back.
     sim.truncate_file("space.cache", PAGE_SIZE as u64).unwrap();
-    assert_eq!(sim.free_space(), Some(budget + PAGE_SIZE as u64));
+    assert_eq!(sim.free_space(), Some(budget));
 
     // Verify ENOSPC when free space is smaller than 1 MiB, then recovery after truncating `b0`.
     let sim_enospc = Simulation::manual(606);
@@ -2192,14 +2227,11 @@ fn simulated_free_space_recovers_on_file_truncation_and_log_removal() {
     assert_eq!(sim_enospc.free_space(), Some(BLOCK / 2));
     exec.drive(cache_enospc.shutdown()).unwrap();
     drop(cache_enospc);
-    // Truncating past the leading owner page recovers both the 1 MiB chunk and trailing guard page.
+    // Truncating past the leading owner page recovers the 1 MiB chunk.
     sim_enospc
         .truncate_file("enospc_recover.cache", PAGE_SIZE as u64)
         .unwrap();
-    assert_eq!(
-        sim_enospc.free_space(),
-        Some(BLOCK / 2 + BLOCK + PAGE_SIZE as u64)
-    );
+    assert_eq!(sim_enospc.free_space(), Some(BLOCK / 2 + BLOCK));
 
     // Also verify log removal on reboot recovers the log's allocated pages.
     let sim_log = Simulation::new(605);

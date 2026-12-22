@@ -45,20 +45,22 @@ Array of Independent Disks).
    `PlacementPolicy`, eviction, and `ObjectCache::check_at_rest` do not depend
    on drive count.
 
-   Each cache file has three contiguous regions:
+   Each cache file has two contiguous regions:
    - A leading `4 KiB` owner page (`CacheFileOwner::PAGE`) holds the file owner
      stamp.
    - A chunk region of `chunks_per_file * 1 MiB` bytes stores cached blocks.
-   - A trailing `4 KiB` guard page (`CacheFiles::GUARD_PAGE`) repeats the owner
-     stamp at the final 24 bytes.
 
-   Total file length is `CacheFileOwner::PAGE + chunks_per_file * 1 MiB +
-   CacheFiles::GUARD_PAGE`. Before writing a block, `DriveHeadroom`
-   (`src/cache/storage/disk/headroom.rs`) checks that every drive keeps
-   `64 MiB + 2 MiB` of free space. It also checks each file's trailing guard
-   stamp through a buffered file descriptor. If an external process truncates
-   any cache file, `t4` latches global disk quarantine, unpublishes all disk
-   chunks, and logs `Free` records (`13-persistence.md`, decision 13).
+   Total file length is `CacheFileOwner::PAGE + chunks_per_file * 1 MiB`. After
+   taking `flock`, `CacheFiles::open` checks that each path still names the
+   locked inode (failing `build` if replaced during open), checks that the file
+   is at least `expected_file_len` bytes long, and verifies its leading owner
+   stamp. A file shortened or replaced between runs starts the cache cold
+   (`13-persistence.md`, decision 13). While open, no other process may write,
+   truncate, or replace the cache files: `t4` does not detect that. Before
+   writing a batch, `DriveHeadroom` (`src/cache/storage/disk/headroom.rs`)
+   admits blocks only while each distinct filesystem keeps a best-effort
+   reserve of `64 MiB` plus two blocks free (`13-persistence.md`,
+   decision 13).
 
    Because a chunk is one `1 MiB` block, a block never spans two drives.
    Adjacent chunk IDs map to different drives, and `FreeChunks` allocates
@@ -376,8 +378,8 @@ striping matters mainly for wide scans.
 | `src/io/io_uring.rs` | `UringDriver`: `SINGLE_ISSUER \| DEFER_TASKRUN` ring setup, independent write batches, `IORING_ENTER_GETEVENTS` flushing | 4 |
 | `src/io/common.rs` | `BackendLoop`: submission/completion loop, idle channel parking, and DMA-safe teardown drain | 4 |
 | `src/io/` | Fallback thread-pool driver, simulated driver, `FilePosition`, and `AlignedBuf` | 4 |
-| `src/cache/storage/disk/cache_files.rs` | `CacheFiles`: uniform file sizing, `GUARD_PAGE`, truncation quarantine, and `IoWorker` ownership | 2, 3 |
+| `src/cache/storage/disk/cache_files.rs` | `CacheFiles`: uniform file sizing, startup pathname/owner verification, and `IoWorker` ownership | 2, 3 |
 | `src/cache/storage/disk/disk_chunks.rs` | `DiskChunks`: chunk striping (`c mod n`, offset `CacheFileOwner::PAGE + (c / n) MiB`) | 2 |
-| `src/cache/storage/disk/headroom.rs` | `DriveHeadroom`: `64 MiB + 2 MiB` free-space check and buffered trailing-guard verification | 2 |
-| `src/cache/storage/disk/owner.rs` | `CacheFileOwner`: leading owner page and trailing 24-byte guard stamp | 2 |
+| `src/cache/storage/disk/headroom.rs` | `DriveHeadroom`: deduplicated per-filesystem `64 MiB + 2 MiB` best-effort free-space reserve with amortized probes and atomic batch reservations | 2 |
+| `src/cache/storage/disk/owner.rs` | `CacheFileOwner`: leading 4 KiB owner page | 2 |
 | `src/cache/t4_caching/` | `CacheBuilder::with_disk_file` | 1 |
