@@ -204,6 +204,8 @@ chunk table the frame table.
     sent. Any other may be newer, and an e_tag can't say, as S3 can give the
     same content the same e_tag. So metadata and attributes are always of
     one answer. A listing takes no answer's place: it may be the older.
+    A conditional read that fails tells of the version too: where that rules
+    out the one kept, the cache forgets it.
     An object's attributes (its content type and user metadata) are kept in
     memory only, from the first HEAD or GET that tells them; a listing
     doesn't. So a `head` of a listed file, or a `get_opts` that finds its

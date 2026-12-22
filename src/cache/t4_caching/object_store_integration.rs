@@ -13,8 +13,8 @@ use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, Extensions, GetOptions, GetRange, GetResult, GetResultPayload,
     ListResult, MultipartUpload, OBJECT_STORE_COALESCE_DEFAULT, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    UploadPart, coalesce_ranges,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, UploadPart,
+    coalesce_ranges,
 };
 
 use super::write_staging::{MultipartStaging, WriteStagingBudget};
@@ -317,7 +317,8 @@ impl T4Caching {
                 return Ok(bytes);
             }
         }
-        self.inner.backend.inner.get_range(location, range).await
+        let options = GetOptions::new().with_range(Some(range));
+        self.forward(location, options).await?.bytes().await
     }
 
     /// `If-Match` on a non-HEAD read is missing on purpose: `get_opts` checks it.
@@ -348,10 +349,14 @@ impl T4Caching {
     ) -> object_store::Result<GetResult> {
         let known = &self.inner.backend.known;
         let before = known.before(location);
-        let expected_e_tag = options.if_match.clone();
+        let (if_match, if_none_match) = (options.if_match.clone(), options.if_none_match.clone());
         let answer = self.inner.backend.inner.get_opts(location, options).await;
-        let answer = answer.inspect_err(|error| {
-            known.forget_on_error(location, expected_e_tag.as_deref(), error);
+        let answer = answer.inspect_err(|error| match (error, &if_none_match) {
+            // Unmodified since a version other than the one kept.
+            (object_store::Error::NotModified { .. }, Some(e_tags)) => {
+                known.forget_if(location, |entry| !entry.is_among(e_tags));
+            }
+            _ => known.forget_on_error(location, if_match.as_deref(), error),
         })?;
         known.remember(&Arc::new(KnownFile::told_by(location, &answer)), &before);
         Ok(answer)
@@ -729,7 +734,7 @@ pub(super) struct KnownFile {
     pub(super) meta: ObjectMeta,
     /// `None` from a listing, which doesn't tell them.
     attributes: Option<Attributes>,
-    /// A later answer that told the attributes of the same bytes, for the readers of this one.
+    /// What a GET for this one's readers told, if more or other than this.
     later: OnceLock<Arc<KnownFile>>,
 }
 
@@ -785,6 +790,12 @@ impl KnownEntry {
 
     fn e_tag(&self) -> Option<&str> {
         self.file().meta.e_tag.as_deref()
+    }
+
+    /// Whether `e_tags`, as a condition lists them, name its version.
+    fn is_among(&self, e_tags: &str) -> bool {
+        let mut e_tags = e_tags.split(',').map(str::trim);
+        e_tags.any(|e_tag| e_tag == "*" || Some(e_tag) == self.e_tag())
     }
 }
 
@@ -859,11 +870,11 @@ impl KnownFiles {
 
     /// `file`, or what the store has told of the same bytes since.
     fn refreshed(&self, file: &Arc<KnownFile>) -> Arc<KnownFile> {
-        if file.attributes.is_some() {
-            return Arc::clone(file);
-        }
         if let Some(later) = file.later.get() {
             return Arc::clone(later);
+        }
+        if file.attributes.is_some() {
+            return Arc::clone(file);
         }
         self.get(&file.meta.location)
             .filter(|known| known.has_bytes_of(&file.meta))
@@ -973,13 +984,13 @@ impl KnownFiles {
     fn forget_on_error(
         &self,
         location: &Path,
-        expected_e_tag: Option<&str>,
+        if_match: Option<&str>,
         error: &object_store::Error,
     ) {
         match error {
             object_store::Error::NotFound { .. } => self.forget_if(location, |_| true),
             object_store::Error::Precondition { .. } => self.forget_if(location, |entry| {
-                expected_e_tag.is_none() || entry.e_tag() == expected_e_tag
+                if_match.is_none_or(|e_tags| entry.is_among(e_tags))
             }),
             _ => {}
         }
@@ -1061,12 +1072,10 @@ impl RangeReader for ObjectRead<'_> {
             .get_opts(&self.file.meta.location, options)
             .await?;
         let told = Arc::new(KnownFile::told_by(&self.file.meta.location, &answer));
-        if told.has_bytes_of(&self.file.meta) {
-            known.remember(&told, &before);
-            if self.file.attributes.is_none() {
-                // Its own readers take them from here, whatever becomes of the entry remembered.
-                let _ = self.file.later.set(told);
-            }
+        known.remember(&told, &before);
+        if told.has_bytes_of(&self.file.meta) && !self.file.tells_as_much(&told) {
+            // Its own readers take it from here, whatever becomes of the entry remembered.
+            let _ = self.file.later.set(told);
         }
         Ok(answer.into_stream())
     }
