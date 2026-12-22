@@ -213,6 +213,15 @@ impl CacheFiles {
         self.io.queue_depth()
     }
 
+    pub(in crate::cache::storage) fn is_io_worker_thread(&self) -> bool {
+        self.io.is_current_thread()
+    }
+
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    pub(in crate::cache) fn pausing_next_read(&self) -> crate::io::common::ReadPause {
+        self.io.pausing_next_read()
+    }
+
     #[cfg(unix)]
     pub(in crate::cache) fn first_file(&self) -> Option<FileIdentity> {
         self.first_file

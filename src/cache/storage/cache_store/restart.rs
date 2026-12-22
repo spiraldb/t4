@@ -84,8 +84,22 @@ impl Drop for ObjectCache {
         let Some(writer) = &self.writer else {
             return;
         };
-        let flush_log = writer.stop();
         let files = &self.tiers.disk().files;
+        if files.is_io_worker_thread() {
+            // A foreign disk-read waker dropped the final cache handle inline on `t4-io-worker`:
+            // `t4-disk-writer` may be blocked waiting for this thread to finish a pending write
+            // batch, so do not block here. Mark the log failed, close disk allocation, and signal
+            // the writer to stop asynchronously; `t4-disk-writer` retains `Arc<Tiers>` ->
+            // `CacheFiles` -> `IoWorker` -> `Arc<UnlockOnDrop>`, so `flock` releases only after
+            // both threads exit cleanly.
+            if let Some(log) = files.log() {
+                log.mark_failed();
+            }
+            files.chunks().close();
+            writer.stop_without_waiting();
+            return;
+        }
+        let flush_log = writer.stop();
         files.chunks().close();
         if let Some(log) = files.log() {
             if flush_log {

@@ -614,9 +614,19 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
         );
         assert_eq!(store.gets(), 3);
 
-        // Inject non-page-aligned short read (`UnexpectedEof`) -> must fall back to remote,
+        // Inject a page-aligned partial positive read (`PAGE_SIZE` of `2 * PAGE_SIZE` bytes):
+        // BackendLoop resumes the remaining tail bytes from disk transparently with 0 extra GETs.
+        sim.short_read_next_chunk(PAGE_SIZE);
+        assert_eq!(
+            file.read(range.clone(), None).await.unwrap(),
+            store.expected("obj", Some("v1"), range.clone())
+        );
+        assert_eq!(store.gets(), 3);
+
+        // Inject partial read followed by 0-byte EOF (`UnexpectedEof`): must fall back to remote,
         // return exact bytes, and quarantine the disk tier against suspected truncation.
-        sim.short_read_next_chunk(137);
+        sim.short_read_next_chunk(PAGE_SIZE);
+        sim.short_read_next_chunk(0);
         assert_eq!(
             file.read(range.clone(), None).await.unwrap(),
             store.expected("obj", Some("v1"), range.clone())
