@@ -702,10 +702,11 @@ impl RemoteWriteThroughFixture {
 
     fn admit_and_try_read(&self, version: String) {
         let len = self.payload.len() as u64;
-        let file = block_on(
-            self.cache
-                .admit_committed("wt", Some(version), self.payload.clone()),
-        );
+        let file = block_on(self.cache.admit_committed(
+            "wt",
+            Some(version),
+            [self.payload.clone()],
+        ));
         let bytes = file.try_read_memory(0..len).unwrap();
         WarmFixture::assert_aligned(&bytes, 0, len);
         divan::black_box(bytes);

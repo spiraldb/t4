@@ -8,6 +8,7 @@ use super::{Cache, CacheBuilder};
 use crate::cache::network::{RangeReader, RemoteByteStream, RemoteError, RemoteResult};
 use crate::cache::policy::ReadIntent;
 use crate::cache::read_output::ReadOutput;
+use crate::cache::storage::PathTable;
 use crate::io::sync::Arc;
 
 /// A source of byte ranges. The caller supplies all metadata at open time.
@@ -82,30 +83,130 @@ impl RemoteCache {
         self.inner.shutdown().await
     }
 
-    /// Best-effort write-through admission for an object whose bytes have already been
-    /// committed to remote storage under `version` (or `None` for an immutable path).
+    /// Admits an object's bytes to the cache after the caller writes them to remote storage.
     ///
-    /// Callers must invoke this method only *after* the remote write has durably succeeded.
+    /// Call this method only after remote storage confirms the write. Pass exactly the bytes
+    /// that the write committed under `version`. T4 serves these bytes as the object's
+    /// contents and does not check them against [`RemoteStorage`]. With `None`, the caller
+    /// makes the same promise as for [`open`](Self::open): the path always names the same bytes.
     ///
-    /// Issues zero `HEAD` or `GET` requests against [`RemoteStorage`] and returns a
-    /// ready-to-read [`RemoteFile`] bound to `(path, version, payload.len())`. Subsequent
-    /// reads via the returned [`RemoteFile`] (including synchronous
-    /// [`RemoteFile::try_read_memory`] when admitted to memory) hit with zero
-    /// [`RemoteStorage::get`] calls and preserve 4 KiB page-offset alignment while blocks
-    /// remain resident and the path is not displaced by a concurrent or later version.
+    /// `pieces` yields the object's bytes in offset order. This call skips empty pieces. It
+    /// returns the same [`RemoteFile`] as [`open`](Self::open), with the total length of the
+    /// pieces as the size. It sends no request to [`RemoteStorage`].
+    ///
+    /// A read of an admitted block does not call [`RemoteStorage::get`] until the cache evicts
+    /// the block or another version of `path` replaces this one.
+    /// [`RemoteFile::try_read_memory`] returns bytes only while every block in its range is in
+    /// memory. The placement policy or memory pressure can put a block on disk instead.
+    ///
+    /// Admission is best-effort. This call can admit only some blocks, or none, and it still
+    /// returns the file. For a cacheable `(path, Some(version), size)` on the owner, it also
+    /// replaces any other cached version of `path`. A later read fetches each missing block
+    /// from [`RemoteStorage`]. Causes include:
+    ///
+    /// - The [`PlacementPolicy`](crate::policy::PlacementPolicy) bypasses or discards a block.
+    /// - A read of the same block is already in flight.
+    /// - `pieces` yields more than 16,384 non-empty pieces.
+    /// - The path is longer than [`open`](Self::open) caches.
+    /// - This process is a client of a multiprocess shared cache. Only the owner admits blocks.
     pub async fn admit_committed(
         &self,
         path: impl Into<String>,
         version: Option<String>,
-        payload: Bytes,
+        pieces: impl IntoIterator<Item = Bytes>,
     ) -> RemoteFile {
-        let file = self.open(path, version, payload.len() as u64);
-        let (key_path, tag) = file.key();
-        self.inner
-            .cache_store
-            .admit_written(key_path, tag, file.size(), std::slice::from_ref(&payload))
-            .await;
+        let mut file = self.open(path, version, 0);
+        let (total_bytes, admitted) = {
+            let (key_path, tag) = file.key();
+            AdmittedPieces::collect(key_path, tag, pieces)
+        };
+        file.size = total_bytes;
+        if let Some(admitted) = admitted {
+            let (key_path, tag) = file.key();
+            self.inner
+                .cache_store
+                .admit_written(key_path, tag, file.size(), admitted.as_slice())
+                .await;
+        }
         file
+    }
+}
+
+enum AdmittedPieces {
+    Empty,
+    Single(Bytes),
+    Many(Vec<Bytes>),
+}
+
+impl AdmittedPieces {
+    const MAX_PREALLOC: usize = 64;
+    /// Matches `WriteStagingBudget::MAX_STAGED_PIECES` so pathological one-byte piece streams
+    /// cannot retain unbounded `Vec<Bytes>` buffers before admission.
+    pub(super) const MAX_ADMITTED_PIECES: usize = 16_384;
+
+    fn collect(
+        key_path: &[u8],
+        tag: &str,
+        pieces: impl IntoIterator<Item = Bytes>,
+    ) -> (u64, Option<Self>) {
+        let mut iter = pieces.into_iter();
+        if PathTable::cacheable(key_path, Some(tag), 0).is_err() {
+            return (Self::sum_remaining(0, iter), None);
+        }
+
+        let mut total_bytes = 0u64;
+        let mut collected = Self::Empty;
+        while let Some(piece) = iter.next() {
+            if piece.is_empty() {
+                continue;
+            }
+            let Some(next_total) = total_bytes
+                .checked_add(piece.len() as u64)
+                .filter(|&size| PathTable::cacheable(key_path, Some(tag), size).is_ok())
+            else {
+                let start = total_bytes.saturating_add(piece.len() as u64);
+                drop(piece);
+                drop(collected);
+                return (Self::sum_remaining(start, iter), None);
+            };
+            total_bytes = next_total;
+            collected = match collected {
+                Self::Empty => Self::Single(piece),
+                Self::Single(first) => {
+                    let mut many =
+                        Vec::with_capacity(iter.size_hint().0.min(Self::MAX_PREALLOC) + 2);
+                    many.push(first);
+                    many.push(piece);
+                    Self::Many(many)
+                }
+                Self::Many(mut many) => {
+                    if many.len() >= Self::MAX_ADMITTED_PIECES {
+                        drop(piece);
+                        drop(many);
+                        let final_bytes = Self::sum_remaining(total_bytes, iter);
+                        let displace_only = PathTable::cacheable(key_path, Some(tag), final_bytes)
+                            .is_ok()
+                            .then_some(Self::Empty);
+                        return (final_bytes, displace_only);
+                    }
+                    many.push(piece);
+                    Self::Many(many)
+                }
+            };
+        }
+        (total_bytes, Some(collected))
+    }
+
+    fn sum_remaining(initial: u64, iter: impl Iterator<Item = Bytes>) -> u64 {
+        iter.fold(initial, |acc, piece| acc.saturating_add(piece.len() as u64))
+    }
+
+    fn as_slice(&self) -> &[Bytes] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(piece) => std::slice::from_ref(piece),
+            Self::Many(pieces) => pieces.as_slice(),
+        }
     }
 }
 
