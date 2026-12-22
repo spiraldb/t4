@@ -72,15 +72,27 @@ impl MonitoredDrive {
 
     fn try_reserve(&self, bytes: u64, keep_free: u64) -> bool {
         let cached = self.cached_free.load(Ordering::Acquire);
-        cached != Self::UNPROBED
-            && self
-                .reserved_bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
-                    (cached.saturating_sub(reserved) >= keep_free)
-                        .then(|| reserved.checked_add(bytes))
-                        .flatten()
-                })
-                .is_ok()
+        if cached == Self::UNPROBED {
+            return false;
+        }
+        let mut reserved = self.reserved_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = (cached.saturating_sub(reserved) >= keep_free)
+                .then(|| reserved.checked_add(bytes))
+                .flatten()
+            else {
+                return false;
+            };
+            match self.reserved_bytes.compare_exchange_weak(
+                reserved,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => reserved = actual,
+            }
+        }
     }
 
     fn release(&self, bytes: u64, consume_cached: bool) {
@@ -90,11 +102,18 @@ impl MonitoredDrive {
         // Decrement `cached_free` before releasing `reserved_bytes` so concurrent admission checks
         // never observe a transient upward spike in available headroom.
         if consume_cached {
-            let _ = self
-                .cached_free
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cached| {
-                    (cached != Self::UNPROBED).then(|| cached.saturating_sub(bytes))
-                });
+            let mut cached = self.cached_free.load(Ordering::Acquire);
+            while cached != Self::UNPROBED {
+                match self.cached_free.compare_exchange_weak(
+                    cached,
+                    cached.saturating_sub(bytes),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cached = actual,
+                }
+            }
         }
         let prev = self.reserved_bytes.fetch_sub(bytes, Ordering::AcqRel);
         debug_assert!(prev >= bytes, "released more headroom than reserved");

@@ -313,7 +313,17 @@ impl CacheFiles {
         path: &Path,
         opened: &OpenFile,
     ) -> Result<()> {
-        if file_system.file_identity(path)? != opened.identity()? {
+        let expected = match opened.identity() {
+            Ok(id) => id,
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let current = match file_system.open_existing(path, false)?.identity() {
+            Ok(id) => id,
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        if current != expected {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "cache file was replaced during open",
@@ -332,20 +342,27 @@ mod tests {
     fn startup_identity_check_rejects_unlinked_or_replaced_cache_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache.dat");
+        let link = dir.path().join("cache.link");
         let fs = FileSystem::default();
 
         let opened = fs.open_cache_file(&path, false).unwrap();
         opened.try_lock().unwrap();
         CacheFiles::verify_opened_identity(&fs, &path, &opened).unwrap();
 
+        // Symlink-backed cache files follow the target inode while still rejecting replacement.
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        CacheFiles::verify_opened_identity(&fs, &link, &opened).unwrap();
+
         // Replacing the pathname with a new inode fails startup verification.
         std::fs::remove_file(&path).unwrap();
         let replacement = fs.open_cache_file(&path, false).unwrap();
-        let err = CacheFiles::verify_opened_identity(&fs, &path, &opened).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput
-        ));
+        for candidate in [&path, &link] {
+            let err = CacheFiles::verify_opened_identity(&fs, candidate, &opened).unwrap_err();
+            assert!(matches!(
+                err,
+                Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput
+            ));
+        }
         drop(replacement);
 
         // Unlinking the pathname before verification fails with NotFound.
