@@ -240,7 +240,7 @@ impl ObjectCache {
         self.tiers.disk.as_ref()?.files.first_file()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
     pub(in crate::cache) fn resolve<'p>(
         &self,
         path: &'p [u8],
@@ -497,6 +497,7 @@ impl<'p> CacheableFile<'p> {
         Self { path, version }
     }
 
+    #[cfg(any(unix, all(test, feature = "shuttle")))]
     pub(in crate::cache) fn version(&self) -> FileVersion {
         self.version
     }
