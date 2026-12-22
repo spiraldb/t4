@@ -212,7 +212,7 @@
               );
 
               # bench (with query-bench), ephyra and fuzz compile nowhere else in CI. Type-checked only, but for
-              # ephyra's tests: a fixed seed, so that a PR fails on its own changes, for about 80 seconds.
+              # ephyra's tests: a fixed seed, so that a PR fails on its own changes, for two or three minutes.
               workspaceArgs = commonArgs // {
                 pname = "t4-workspace";
                 cargoExtraArgs = "--locked --offline --workspace --all-features";
