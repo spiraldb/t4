@@ -99,7 +99,7 @@ jobs:
               fi
             done'
 
-  # The PR gate runs one fixed seed for 2,000 cases; this runs a fresh one. ephyra prints the case
+  # The PR gate runs one fixed seed for 20,000 cases; this runs a fresh one. ephyra prints the case
   # that failed, and the seed is printed first in case the process dies.
   ephyra-fresh-seed:
     runs-on: ubuntu-latest
