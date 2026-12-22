@@ -6,6 +6,7 @@ use super::paths::FileVersion;
 use super::read_plan::{ReadPlan, ReadPlanner};
 use crate::cache::InsertOrAbort;
 use crate::cache::{BlockKey, ChunkId};
+use crate::io::sync::cooperative_yield;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache) enum Location {
@@ -27,11 +28,13 @@ impl BlockTable {
     }
 
     pub(in crate::cache) fn get(&self, key: BlockKey) -> Option<Location> {
+        cooperative_yield();
         self.blocks.get_copied(&key.packed())
     }
 
     #[cfg(test)]
     pub(in crate::cache) fn insert(&self, key: BlockKey, location: Location) -> Option<Location> {
+        cooperative_yield();
         self.blocks.insert(key.packed(), location).or_abort()
     }
 
@@ -46,6 +49,7 @@ impl BlockTable {
     }
 
     pub(in crate::cache) fn insert_if_absent(&self, key: BlockKey, location: Location) -> bool {
+        cooperative_yield();
         self.blocks
             .update_or_insert(key.packed(), location, |_, _, _| ())
             .or_abort()
@@ -58,6 +62,7 @@ impl BlockTable {
         expected: Location,
         new: Location,
     ) -> bool {
+        cooperative_yield();
         self.blocks
             .update(&key.packed(), |_, location| {
                 let at_expected = *location == expected;
@@ -70,6 +75,7 @@ impl BlockTable {
     }
 
     pub(in crate::cache) fn remove_if(&self, key: BlockKey, expected: Location) -> bool {
+        cooperative_yield();
         self.blocks
             .remove_if(&key.packed(), |_, location| *location == expected)
             .is_some()
@@ -77,6 +83,7 @@ impl BlockTable {
 
     /// Neither a snapshot nor a hold: a block may move or leave as eviction goes on.
     pub(in crate::cache) fn plan_read(&self, version: FileVersion, range: Range<u64>) -> ReadPlan {
+        cooperative_yield();
         let mut planner = ReadPlanner::new(version, range);
         let keys = planner.keys();
         if !keys.is_empty() {
@@ -109,48 +116,56 @@ mod tests {
 
     #[test]
     fn insert_replaces_and_returns_the_old_location() {
-        let table = BlockTable::new();
-        assert_eq!(table.get(key(1, 0)), None);
-        assert_eq!(table.insert(key(1, 0), disk(5)), None);
-        assert_eq!(table.insert(key(1, 0), memory(3)), Some(disk(5)));
-        assert_eq!(table.get(key(1, 0)), Some(memory(3)));
-        assert_eq!(table.get(key(1, 1)), None);
-        assert_eq!(table.get(key(2, 0)), None);
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let table = BlockTable::new();
+            assert_eq!(table.get(key(1, 0)), None);
+            assert_eq!(table.insert(key(1, 0), disk(5)), None);
+            assert_eq!(table.insert(key(1, 0), memory(3)), Some(disk(5)));
+            assert_eq!(table.get(key(1, 0)), Some(memory(3)));
+            assert_eq!(table.get(key(1, 1)), None);
+            assert_eq!(table.get(key(2, 0)), None);
+        });
     }
 
     #[test]
     fn insert_if_absent_keeps_the_first() {
-        let table = BlockTable::new();
-        assert!(table.insert_if_absent(key(1, 0), memory(3)));
-        assert!(!table.insert_if_absent(key(1, 0), memory(4)));
-        assert_eq!(table.get(key(1, 0)), Some(memory(3)));
-        assert!(table.insert_if_absent(key(1, 1), memory(4)));
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let table = BlockTable::new();
+            assert!(table.insert_if_absent(key(1, 0), memory(3)));
+            assert!(!table.insert_if_absent(key(1, 0), memory(4)));
+            assert_eq!(table.get(key(1, 0)), Some(memory(3)));
+            assert!(table.insert_if_absent(key(1, 1), memory(4)));
+        });
     }
 
     #[test]
     fn replace_if_moves_a_block_only_from_where_it_is_expected() {
-        let table = BlockTable::new();
-        assert!(!table.replace_if(key(1, 0), memory(3), disk(4)));
-        assert_eq!(table.get(key(1, 0)), None);
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let table = BlockTable::new();
+            assert!(!table.replace_if(key(1, 0), memory(3), disk(4)));
+            assert_eq!(table.get(key(1, 0)), None);
 
-        table.insert(key(1, 0), memory(3));
-        // Same chunk number, other tier: not the expected location.
-        assert!(!table.replace_if(key(1, 0), disk(3), disk(4)));
-        assert_eq!(table.get(key(1, 0)), Some(memory(3)));
-        assert!(table.replace_if(key(1, 0), memory(3), disk(4)));
-        assert_eq!(table.get(key(1, 0)), Some(disk(4)));
+            table.insert(key(1, 0), memory(3));
+            // Same chunk number, other tier: not the expected location.
+            assert!(!table.replace_if(key(1, 0), disk(3), disk(4)));
+            assert_eq!(table.get(key(1, 0)), Some(memory(3)));
+            assert!(table.replace_if(key(1, 0), memory(3), disk(4)));
+            assert_eq!(table.get(key(1, 0)), Some(disk(4)));
+        });
     }
 
     #[test]
     fn remove_if_forgets_a_block_only_where_it_is_expected() {
-        let table = BlockTable::new();
-        assert!(!table.remove_if(key(1, 0), disk(4)));
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let table = BlockTable::new();
+            assert!(!table.remove_if(key(1, 0), disk(4)));
 
-        table.insert(key(1, 0), disk(4));
-        assert!(!table.remove_if(key(1, 0), disk(3)));
-        assert_eq!(table.get(key(1, 0)), Some(disk(4)));
-        assert!(table.remove_if(key(1, 0), disk(4)));
-        assert_eq!(table.get(key(1, 0)), None);
-        assert!(!table.remove_if(key(1, 0), disk(4)));
+            table.insert(key(1, 0), disk(4));
+            assert!(!table.remove_if(key(1, 0), disk(3)));
+            assert_eq!(table.get(key(1, 0)), Some(disk(4)));
+            assert!(table.remove_if(key(1, 0), disk(4)));
+            assert_eq!(table.get(key(1, 0)), None);
+            assert!(!table.remove_if(key(1, 0), disk(4)));
+        });
     }
 }

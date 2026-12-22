@@ -276,9 +276,11 @@ impl ReadPlanner {
 
     /// Called in key order, within [`Self::keys`].
     pub(super) fn found(&mut self, key: BlockKey, location: Location) {
-        debug_assert!(
+        assert!(
             key.file_version() == self.blocks.version.id()
-                && self.blocks.unplanned.contains(&key.index())
+                && self.blocks.unplanned.contains(&key.index()),
+            "found block {key:?} out of order or outside unplanned range {:?}",
+            self.blocks.unplanned
         );
         for remote in self.blocks.take_through(key) {
             self.plan(remote, None);
@@ -529,5 +531,24 @@ mod tests {
     #[should_panic(expected = "a block window must be non-empty and within the block")]
     fn block_window_rejects_block_len_past_chunk() {
         let _ = BlockWindow::new(0..1, MIB_U32 + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of order or outside unplanned range")]
+    fn read_planner_found_rejects_wrong_version() {
+        let paths = PathTable::new();
+        let target = paths.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+        let other = paths.resolve(b"b", Some("v1"), 2 * MIB).unwrap();
+        let mut planner = ReadPlanner::new(target, 0..2 * MIB);
+        planner.found(BlockKey::new(other.id(), 0), memory(0));
+    }
+
+    #[test]
+    #[should_panic(expected = "out of order or outside unplanned range")]
+    fn read_planner_found_rejects_out_of_order_block() {
+        let target = file(3 * MIB);
+        let mut planner = ReadPlanner::new(target, 0..3 * MIB);
+        planner.found(BlockKey::new(target.id(), 1), memory(0));
+        planner.found(BlockKey::new(target.id(), 1), memory(1));
     }
 }

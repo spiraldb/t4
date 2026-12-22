@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::num::NonZeroU8;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
@@ -14,6 +14,67 @@ use crate::cache::network::Sleep;
 use crate::cache::policy::Admit;
 use crate::io::sync::{Arc, Mutex, MutexGuard, catch_foreign_unwind};
 use crate::io::time::Clock;
+
+#[derive(Debug, Default)]
+pub(in crate::cache::storage) struct WakerSlots {
+    next_id: u64,
+    entries: Vec<(u64, Waker)>,
+}
+
+impl WakerSlots {
+    /// Inserts or updates `slot`, returning any displaced `Waker` so callers drop it outside the
+    /// enclosing mutex.
+    pub(in crate::cache::storage) fn register(
+        &mut self,
+        slot: &mut Option<u64>,
+        waker: Waker,
+    ) -> Option<Waker> {
+        if let Some(id) = *slot
+            && let Some((_, existing)) = self
+                .entries
+                .iter_mut()
+                .find(|(entry_id, _)| *entry_id == id)
+        {
+            return Some(std::mem::replace(existing, waker));
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        *slot = Some(id);
+        self.entries.push((id, waker));
+        None
+    }
+
+    pub(in crate::cache::storage) fn remove(&mut self, id: u64) -> Option<Waker> {
+        self.entries
+            .iter()
+            .position(|(entry_id, _)| *entry_id == id)
+            .map(|idx| self.entries.swap_remove(idx).1)
+    }
+
+    pub(in crate::cache::storage) fn take_all(&mut self) -> Vec<Waker> {
+        std::mem::take(&mut self.entries)
+            .into_iter()
+            .map(|(_, waker)| waker)
+            .collect()
+    }
+
+    fn will_wake(&self, id: u64, waker: &Waker) -> bool {
+        self.entries
+            .iter()
+            .find(|(entry_id, _)| *entry_id == id)
+            .is_some_and(|(_, existing)| existing.will_wake(waker))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache::storage) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
 
 #[derive(Debug, Default)]
 pub(in crate::cache) struct InFlight {
@@ -49,7 +110,7 @@ impl InFlight {
                 requests: 1,
                 ended: None,
                 landed: None,
-                waiters: Vec::new(),
+                waiters: WakerSlots::default(),
             }),
         });
         fetches.insert(key.packed(), Arc::clone(&fetch));
@@ -69,7 +130,7 @@ impl InFlight {
     ) -> WaitBatch<'a, T> {
         let entries = waits
             .into_iter()
-            .map(|(item, fetch)| (item, Err(fetch)))
+            .map(|(item, fetch)| (item, WaitEntry::Pending { fetch, slot: None }))
             .collect();
         WaitBatch {
             in_flight: self,
@@ -125,7 +186,17 @@ struct FetchState {
     ended: Option<FetchEnd>,
     /// A block bound for disk, all in, waiting for its write.
     landed: Option<Bytes>,
-    waiters: Vec<Waker>,
+    waiters: WakerSlots,
+}
+
+impl FetchState {
+    fn ready_end(&self) -> Option<FetchEnd> {
+        if let Some(ended) = &self.ended {
+            Some(ended.clone())
+        } else {
+            self.landed.as_ref().cloned().map(FetchEnd::Passed)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,8 +234,11 @@ impl BlockFetch {
     }
 
     /// A landed block ends a wait at once: its bytes are in, though not yet on disk.
-    pub(in crate::cache) async fn ended(&self) -> FetchEnd {
-        poll_fn(|cx| self.poll_ended(cx)).await
+    pub(in crate::cache) fn ended(&self) -> impl Future<Output = FetchEnd> + '_ {
+        FetchWait {
+            fetch: self,
+            slot: None,
+        }
     }
 
     /// Evicts a stalled in-flight claim once a waiter times out, waking all concurrent waiters
@@ -172,14 +246,11 @@ impl BlockFetch {
     fn abandon_if_stalled(self: &Arc<Self>, in_flight: &InFlight) -> FetchEnd {
         let waiters = {
             let mut state = self.state();
-            if let Some(ended) = &state.ended {
-                return ended.clone();
-            }
-            if let Some(landed) = &state.landed {
-                return FetchEnd::Passed(landed.clone());
+            if let Some(end) = state.ready_end() {
+                return end;
             }
             state.ended = Some(FetchEnd::Abandoned);
-            std::mem::take(&mut state.waiters)
+            state.waiters.take_all()
         };
         in_flight.remove(self);
         for waiter in waiters {
@@ -188,22 +259,46 @@ impl BlockFetch {
         FetchEnd::Abandoned
     }
 
-    fn poll_ended(&self, cx: &mut Context<'_>) -> Poll<FetchEnd> {
-        let mut state = self.state();
-        if let Some(ended) = &state.ended {
-            return Poll::Ready(ended.clone());
-        }
-        if let Some(landed) = &state.landed {
-            return Poll::Ready(FetchEnd::Passed(landed.clone()));
-        }
-        if !state
-            .waiters
-            .iter()
-            .any(|waiter| waiter.will_wake(cx.waker()))
+    fn poll_ended_slot(&self, slot: &mut Option<u64>, cx: &mut Context<'_>) -> Poll<FetchEnd> {
         {
-            state.waiters.push(cx.waker().clone());
+            let mut state = self.state();
+            if let Some(end) = state.ready_end() {
+                let old = slot.take().and_then(|id| state.waiters.remove(id));
+                drop(state);
+                drop(old);
+                return Poll::Ready(end);
+            }
+            if let Some(id) = *slot
+                && state.waiters.will_wake(id, cx.waker())
+            {
+                return Poll::Pending;
+            }
         }
-        Poll::Pending
+        // Clone outside `self.state` and drop any unused or displaced waker outside the lock so
+        // custom `RawWaker` clone/drop callbacks dropping a `FetchClaim` cannot re-enter `self.state`.
+        let new_waker = cx.waker().clone();
+        let (poll, drop_a, drop_b) = {
+            let mut state = self.state();
+            if let Some(end) = state.ready_end() {
+                let old = slot.take().and_then(|id| state.waiters.remove(id));
+                (Poll::Ready(end), Some(new_waker), old)
+            } else {
+                let displaced = state.waiters.register(slot, new_waker);
+                (Poll::Pending, displaced, None)
+            }
+        };
+        drop((drop_a, drop_b));
+        poll
+    }
+
+    fn remove_waiter(&self, slot: &mut Option<u64>) {
+        if let Some(id) = slot.take() {
+            let removed = {
+                let mut state = self.state();
+                state.waiters.remove(id)
+            };
+            drop(removed);
+        }
     }
 
     fn end_requests(self: &Arc<Self>, in_flight: &InFlight, requests: u32, had: Option<FetchEnd>) {
@@ -219,7 +314,7 @@ impl BlockFetch {
                 None => return,
             };
             state.ended = Some(ended);
-            std::mem::take(&mut state.waiters)
+            state.waiters.take_all()
         };
         in_flight.remove(self);
         for waiter in waiters {
@@ -232,6 +327,26 @@ impl BlockFetch {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct FetchWait<'a> {
+    fetch: &'a BlockFetch,
+    slot: Option<u64>,
+}
+
+impl Future for FetchWait<'_> {
+    type Output = FetchEnd;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        this.fetch.poll_ended_slot(&mut this.slot, cx)
+    }
+}
+
+impl Drop for FetchWait<'_> {
+    fn drop(&mut self) {
+        self.fetch.remove_waiter(&mut self.slot);
     }
 }
 
@@ -357,11 +472,19 @@ impl Drop for WaitTimer<'_> {
     }
 }
 
+enum WaitEntry {
+    Pending {
+        fetch: Arc<BlockFetch>,
+        slot: Option<u64>,
+    },
+    Ready(FetchEnd),
+}
+
 /// Awaits a batch of in-flight block fetches directly under one waker and one shared timeout,
 /// avoiding `join_all` / `FuturesOrdered` sub-waker stalls above 30 blocks.
 pub(in crate::cache) struct WaitBatch<'a, T> {
     in_flight: &'a InFlight,
-    entries: Vec<(T, Result<FetchEnd, Arc<BlockFetch>>)>,
+    entries: Vec<(T, WaitEntry)>,
     timeout: Duration,
     timer: WaitTimer<'a>,
     clock: &'a Clock,
@@ -380,11 +503,11 @@ impl<T: Unpin> Future for WaitBatch<'_, T> {
         let sampled_now = this.timer.sample_clock(this.clock);
         let mut any_pending = false;
         let mut made_progress = false;
-        for (_, state) in &mut this.entries {
-            if let Err(fetch) = state {
-                match fetch.poll_ended(cx) {
+        for (_, entry) in &mut this.entries {
+            if let WaitEntry::Pending { fetch, slot } = entry {
+                match fetch.poll_ended_slot(slot, cx) {
                     Poll::Ready(end) => {
-                        *state = Ok(end);
+                        *entry = WaitEntry::Ready(end);
                         made_progress = true;
                     }
                     Poll::Pending => any_pending = true,
@@ -406,12 +529,28 @@ impl<T: Unpin> Future for WaitBatch<'_, T> {
         let results = this
             .entries
             .drain(..)
-            .map(|(item, state)| {
-                let end = state.unwrap_or_else(|fetch| fetch.abandon_if_stalled(this.in_flight));
+            .map(|(item, entry)| {
+                let end = match entry {
+                    WaitEntry::Ready(end) => end,
+                    WaitEntry::Pending { fetch, mut slot } => {
+                        fetch.remove_waiter(&mut slot);
+                        fetch.abandon_if_stalled(this.in_flight)
+                    }
+                };
                 (item, end)
             })
             .collect();
         Poll::Ready(results)
+    }
+}
+
+impl<T> Drop for WaitBatch<'_, T> {
+    fn drop(&mut self) {
+        for (_, entry) in &mut self.entries {
+            if let WaitEntry::Pending { fetch, slot } = entry {
+                fetch.remove_waiter(slot);
+            }
+        }
     }
 }
 
@@ -456,7 +595,7 @@ impl FetchClaim {
                 return;
             }
             state.landed = Some(bytes);
-            std::mem::take(&mut state.waiters)
+            state.waiters.take_all()
         };
         for waiter in waiters {
             catch_foreign_unwind(|| waiter.wake());
@@ -479,6 +618,8 @@ impl Drop for FetchClaim {
 
 #[cfg(all(test, feature = "shuttle"))]
 mod tests {
+    use std::future::poll_fn;
+
     use futures_util::FutureExt;
 
     use super::*;
@@ -1246,6 +1387,86 @@ mod tests {
                 assert_eq!(deadline.remaining(Duration::from_millis(10)), None);
             }
 
+            assert!(in_flight.is_empty());
+        });
+    }
+
+    #[test]
+    fn reentrant_waker_clone_dropping_last_claim_does_not_deadlock_poll_ended() {
+        use crate::cache::test_waker::ReentrantWaker;
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let in_flight = Arc::new(InFlight::default());
+
+            // 1. Reentrant `RawWaker::clone` dropping the last `FetchClaim` completes immediately
+            //    as `FetchEnd::Abandoned` without re-entering `BlockFetch::state`.
+            let claim = in_flight.claim(key(10), Admit::Memory).unwrap();
+            let fetch = in_flight.get(key(10)).unwrap();
+            let (state, waker) = ReentrantWaker::new(Some(Box::new(move || drop(claim))), None);
+            let mut wait = Box::pin(fetch.ended());
+            let poll = wait.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(state.was_cloned());
+            assert_eq!(poll, Poll::Ready(FetchEnd::Abandoned));
+
+            // 2. When `clone` settles the fetch, the unused clone drops outside `BlockFetch::state`
+            //    so `RawWaker::drop` releasing a sibling `FetchClaim` cannot deadlock.
+            let claim = in_flight.claim(key(11), Admit::Memory).unwrap();
+            let fetch = in_flight.get(key(11)).unwrap();
+            let sibling = fetch.join(&in_flight, 1);
+            let (state, waker) = ReentrantWaker::new(
+                Some(Box::new(move || claim.ended(Some(memory(1))))),
+                Some(Box::new(move || drop(sibling))),
+            );
+            let mut wait = Box::pin(fetch.ended());
+            let poll = wait.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(state.was_cloned());
+            assert!(state.was_dropped());
+            assert_eq!(poll, Poll::Ready(FetchEnd::Cached(memory(1))));
+            assert_eq!(fetch.requests(), 0);
+
+            assert!(in_flight.is_empty());
+        });
+    }
+
+    #[test]
+    fn dropped_fetch_wait_and_wait_batch_release_retained_wakers() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let in_flight = Arc::new(InFlight::default());
+            let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
+            let fetch = in_flight.get(key(0)).unwrap();
+
+            for _ in 0..64 {
+                let (_, waker) = FlagWaker::new();
+                let mut wait = Box::pin(fetch.ended());
+                assert!(
+                    wait.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                assert_eq!(fetch.state().waiters.len(), 1);
+            }
+            assert!(fetch.state().waiters.is_empty());
+
+            let clock = Clock::default();
+            let sleep: Sleep = Arc::new(|_| Box::pin(std::future::pending()));
+            for i in 0..64u32 {
+                let (_, waker) = FlagWaker::new();
+                let mut batch = in_flight.wait_all(
+                    vec![(i, Arc::clone(&fetch))],
+                    Duration::from_secs(1),
+                    WaitTimer::sleep(&sleep),
+                    &clock,
+                );
+                assert!(
+                    Pin::new(&mut batch)
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                assert_eq!(fetch.state().waiters.len(), 1);
+            }
+            assert!(fetch.state().waiters.is_empty());
+
+            claim.ended(Some(memory(1)));
             assert!(in_flight.is_empty());
         });
     }

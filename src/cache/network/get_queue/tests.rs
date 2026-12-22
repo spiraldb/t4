@@ -661,3 +661,223 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
         assert_eq!(merged.in_flight(), 0);
     });
 }
+
+#[test]
+fn reentrant_waker_clone_and_drop_do_not_deadlock_waiting_turn() {
+    use crate::cache::test_waker::ReentrantWaker;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        // 1. Reentrant `RawWaker::clone` dropping the active `GetPlace` delivers the turn
+        //    immediately without deadlocking on `TurnSlot::state`.
+        let capped = queue(MIB, 0);
+        let (first, _) = at_once(&capped, file(1), 0..MIB);
+        let mut second = capped.turn(file(1), MIB..2 * MIB, ONE, false, None).boxed();
+
+        let (state, waker) = ReentrantWaker::new(Some(Box::new(move || drop(first))), None);
+        let outcome = second.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(state.was_cloned());
+        let Poll::Ready(turn) = outcome else {
+            panic!("queued GET must receive its turn after waker clone releases active permit");
+        };
+        drop(sent(turn));
+        assert_eq!(capped.in_flight(), 0);
+
+        // 2. Replacing a stored waker drops the displaced waker outside `TurnSlot::state`.
+        let (active, _) = at_once(&capped, file(2), 0..MIB);
+        let mut waiter = capped.turn(file(2), MIB..2 * MIB, ONE, false, None).boxed();
+        let (old_state, old_waker) = ReentrantWaker::new(None, None);
+        assert!(
+            waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(&old_waker))
+                .is_pending()
+        );
+        old_state.arm_drop(move || drop(active));
+        assert!(
+            waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(noop_waker_ref()))
+                .is_pending()
+        );
+        assert!(old_state.was_dropped());
+        let granted = sent(polled(&mut waiter).expect("displaced waker released active permit"));
+        drop(granted);
+        assert_eq!(capped.in_flight(), 0);
+    });
+}
+
+#[test]
+fn reentrant_waker_clone_and_drop_do_not_deadlock_handoff() {
+    use crate::cache::test_waker::ReentrantWaker;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        // 1. Reentrant `RawWaker::clone` dropping the merged sender completes as `Abandoned`
+        //    without deadlocking on `Handoff::state`.
+        let merged = queue(2 * MIB, 2 * MIB);
+        let blocker = at_once(&merged, file(9), 0..2 * MIB);
+        let mut low = merged.turn(file(1), 0..MIB, ONE, true, None).boxed();
+        let mut high = merged.turn(file(1), MIB..2 * MIB, ONE, true, None).boxed();
+        assert!(polled(&mut low).is_none());
+        assert!(polled(&mut high).is_none());
+        drop(blocker);
+
+        let joined_get = joined(polled(&mut low).unwrap());
+        let sender = sent(polled(&mut high).unwrap());
+        let (state, waker) = ReentrantWaker::new(Some(Box::new(move || drop(sender))), None);
+        let mut wait = joined_get.wait_bytes(None).boxed();
+        let outcome = wait.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(state.was_cloned());
+        assert!(matches!(outcome, Poll::Ready(JoinedOutcome::Abandoned)));
+        assert_eq!(merged.in_flight(), 0);
+
+        // 2. Replacing a stored waker drops the displaced waker outside `Handoff::state`.
+        let blocker = at_once(&merged, file(9), 0..2 * MIB);
+        let mut low = merged.turn(file(2), 0..MIB, ONE, true, None).boxed();
+        let mut high = merged.turn(file(2), MIB..2 * MIB, ONE, true, None).boxed();
+        assert!(polled(&mut low).is_none());
+        assert!(polled(&mut high).is_none());
+        drop(blocker);
+
+        let joined_get = joined(polled(&mut low).unwrap());
+        let sender = sent(polled(&mut high).unwrap());
+        let (old_state, old_waker) = ReentrantWaker::new(None, None);
+        let mut wait = joined_get.wait_bytes(None).boxed();
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&old_waker))
+                .is_pending()
+        );
+        old_state.arm_drop(move || drop(sender));
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(noop_waker_ref()))
+                .is_pending()
+        );
+        assert!(old_state.was_dropped());
+        assert!(matches!(polled(&mut wait), Some(JoinedOutcome::Abandoned)));
+        assert_eq!(merged.in_flight(), 0);
+    });
+}
+
+#[test]
+fn blocked_first_waker_does_not_prevent_second_admitted_turn_delivery() {
+    struct BlockingWaker {
+        entered: crate::io::sync::mpsc::Sender<()>,
+        release: crate::io::sync::Mutex<crate::io::sync::mpsc::Receiver<()>>,
+    }
+
+    impl std::task::Wake for BlockingWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            let _ = self.entered.send(());
+            let _ = self.release.lock().unwrap().recv();
+        }
+    }
+
+    struct FlagWaker(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let capped = queue(2 * MIB, 0);
+        let blocker = at_once(&capped, file(9), 0..2 * MIB);
+        let mut first = capped.turn(file(1), 0..MIB, ONE, false, None).boxed();
+        let mut second = capped.turn(file(2), 0..MIB, ONE, false, None).boxed();
+
+        let (entered_tx, entered_rx) = crate::io::sync::mpsc::channel();
+        let (release_tx, release_rx) = crate::io::sync::mpsc::channel();
+        let first_waker = Waker::from(std::sync::Arc::new(BlockingWaker {
+            entered: entered_tx,
+            release: crate::io::sync::Mutex::new(release_rx),
+        }));
+        let second_woke = std::sync::Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
+        let second_waker = Waker::from(std::sync::Arc::clone(&second_woke));
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&first_waker))
+                .is_pending()
+        );
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(&second_waker))
+                .is_pending()
+        );
+
+        let releaser = crate::io::sync::thread::spawn(move || {
+            drop(blocker);
+        });
+        entered_rx.recv().unwrap();
+
+        // While the first waker is still blocked, the second admitted TurnSlot must already
+        // hold its GetTurn.
+        let second_turn = sent(
+            polled(&mut second)
+                .expect("second admitted turn must be populated before first waker returns"),
+        );
+
+        release_tx.send(()).unwrap();
+        releaser.join().unwrap();
+        assert!(
+            second_woke.0.load(std::sync::atomic::Ordering::Acquire),
+            "second waker runs once first waker returns"
+        );
+        let first_turn = sent(polled(&mut first).expect("first admitted turn"));
+        drop((first_turn, second_turn));
+        assert_eq!(capped.in_flight(), 0);
+    });
+}
+
+#[test]
+fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Observe(Arc<TurnSlot>, AtomicBool);
+
+    impl std::task::Wake for Observe {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.1
+                .store(self.0.state().turn.is_some(), Ordering::SeqCst);
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let q = tracked_queue(2 * MIB, 0);
+        let blocker = at_once(&q, file(9), 0..2 * MIB);
+        let mut first = q.turn(file(1), 0..MIB, ONE, false, None).boxed();
+        let mut second = q.turn(file(2), 0..MIB, ONE, false, None).boxed();
+        let mut third = q.turn(file(3), 0..MIB, ONE, false, None).boxed();
+        assert!(polled(&mut first).is_none());
+        assert!(polled(&mut second).is_none());
+        let slot = {
+            let state = q.state();
+            Arc::clone(&state.waiting[&state.order[1]].turn)
+        };
+        let observer = std::sync::Arc::new(Observe(slot, AtomicBool::new(false)));
+        let waker = Waker::from(observer.clone());
+        assert!(
+            third
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let snapshot = q.snapshot_unfrozen();
+        let turns = {
+            let mut state = q.state();
+            assert!(state.freeze_stalled(&snapshot));
+            q.admit(&mut state)
+        };
+        assert_eq!(turns.len(), 2);
+        drop(first);
+        TurnSlot::hand_all(turns);
+        assert!(
+            observer.1.load(Ordering::SeqCst),
+            "third waker ran before second turn was stored"
+        );
+        drop(blocker);
+    });
+}

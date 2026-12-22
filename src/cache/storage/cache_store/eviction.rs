@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use crate::PAGE_SIZE_U32;
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::{Io, MemoryVictim, ReadPolicy, Tier, VictimAction};
+use crate::cache::storage::chunks::ChunkTier;
 use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
 use crate::cache::storage::index::{Location, PlannedBlock};
 use crate::cache::storage::memory::{MemoryChunkReader, MemoryChunkWriter};
@@ -57,14 +58,18 @@ impl ObjectCache {
         let mut changes = tiers.disk().files.log().map(|log| log.changes());
         let replaced = tiers.blocks.replace_if(block, from, to);
         if replaced {
-            if let Some(log) = &mut changes {
+            if on_disk.unpublish()
+                && let Some(log) = &mut changes
+            {
                 log.free(block.file_version(), on_disk.chunk());
             }
-            on_disk.unpublish();
+            let still_published = tiers.confirm_chunk_published(block, to);
             drop(changes);
-            tiers
-                .placement
-                .on_admit(Tier::Memory, in_memory.chunk(), block);
+            if still_published {
+                tiers
+                    .placement
+                    .on_admit(Tier::Memory, in_memory.chunk(), block);
+            }
         } else {
             in_memory.unpublish();
             drop(changes);
@@ -260,6 +265,7 @@ impl Tiers {
             return;
         }
         let mut admitted = Vec::with_capacity(moves.len());
+        let mut landed_to_finish = Vec::new();
         let mut retired_unlogged = Vec::new();
         let mut changes = files.log().map(|log| log.changes());
         for (moving, writer) in moves {
@@ -282,21 +288,26 @@ impl Tiers {
                 DiskMove::Landed(_) => self.blocks.insert_if_absent(block, to),
             };
             if cached {
-                if let Some(log) = &mut changes {
-                    log.add(block, on_disk.chunk());
-                }
                 if let DiskMove::Victim(victim) = &moving {
                     victim.unpublish();
                 }
-                admitted.push((on_disk.chunk(), block));
+                if self.confirm_chunk_published(block, to) {
+                    if let Some(log) = &mut changes {
+                        log.add(block, on_disk.chunk());
+                    }
+                    admitted.push((on_disk.chunk(), block));
+                }
             } else {
                 on_disk.unpublish();
             }
             if let DiskMove::Landed(landed) = moving {
-                self.leave_uncached(landed);
+                landed_to_finish.push(landed);
             }
         }
         drop(changes);
+        for landed in landed_to_finish {
+            self.leave_uncached(landed);
+        }
         for moving in retired_unlogged {
             self.discard_unlogged(moving);
         }
@@ -367,6 +378,21 @@ impl Tiers {
             log.free(victim.block().file_version(), chunk);
         }
         self.forget_if_closed(closed, victim.block(), Location::Disk(chunk))
+    }
+
+    /// Confirms the pinned chunk named by `location` is still published after indexing `key`.
+    /// If a concurrent eviction unpublished it before the index update, the caller's reader pin
+    /// still holds `READERS >= 1` (preventing reuse/ABA until it drops), so `remove_if` clears
+    /// only this stale entry and returns `false`.
+    pub(super) fn confirm_chunk_published(&self, key: BlockKey, location: Location) -> bool {
+        let published = match location {
+            Location::Memory(chunk) => self.memory.chunk_table().is_published(chunk),
+            Location::Disk(chunk) => self.disk().files.chunks().chunk_table().is_published(chunk),
+        };
+        if !published {
+            self.blocks.remove_if(key, location);
+        }
+        published
     }
 
     /// Closed first, so a read that finds the entry from then on finds the chunk closed.
