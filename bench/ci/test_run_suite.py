@@ -1933,5 +1933,394 @@ class TestCmdBuild(unittest.TestCase):
         self.assertNotIn("--features", legacy_calls[0])
 
 
+class TestConfirmationRetry(unittest.TestCase):
+    def _sample_records(
+        self,
+        *,
+        micro_val: float = 150.0,
+        workload_val: float = 9.13,
+        replay_val: float = 1.38,
+        cold_val: float = 18.8,
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "micro/cache_paths/warm_ram_read/4096",
+                "suite": "micro",
+                "name": "cache_paths::warm_ram_read/4096",
+                "metric": "median_ns",
+                "value": micro_val,
+                "unit": "ns",
+                "higher_is_better": False,
+            },
+            {
+                "id": "workloads/spillover_scan_pass1_cold/gb_per_s",
+                "suite": "workloads",
+                "name": "tier_workload::spillover_scan_pass1_cold (throughput)",
+                "metric": "gb_per_s",
+                "value": workload_val,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            },
+            {
+                "id": "nvme/cold_reads/t4/throughput",
+                "suite": "nvme",
+                "name": "cold_reads::t4 (throughput)",
+                "metric": "gb_per_s",
+                "value": cold_val,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            },
+            {
+                "id": "nvme/disk_restart/64m-churn/log_replay_ms",
+                "suite": "nvme",
+                "name": "disk_restart::64m-churn (log replay)",
+                "metric": "log_replay_ms",
+                "value": replay_val,
+                "unit": "ms",
+                "higher_is_better": False,
+            },
+        ]
+
+    def _make_payload(
+        self,
+        commit: str,
+        records: list[dict[str, Any]],
+        *,
+        temp_dirs_retained: bool | None = True,
+    ) -> dict[str, Any]:
+        payload = make_results_payload(commit, records)
+        if temp_dirs_retained is not None:
+            payload["system"]["temp_dirs_retained"] = temp_dirs_retained
+        return payload
+
+    def test_extract_regressed_suites_covers_clean_single_multi_missing_and_malformed(
+        self,
+    ) -> None:
+        # 0 regressions -> empty.
+        self.assertEqual(
+            run_suite.extract_regressed_suites(
+                {"regressions": 0, "missing": 0, "comparisons": []}
+            ),
+            [],
+        )
+        # 1 regressed suite.
+        one_suite = {
+            "regressions": 1,
+            "missing": 0,
+            "comparisons": [
+                {"id": "micro/a", "suite": "micro", "status": "neutral"},
+                {"id": "nvme/a", "suite": "nvme", "status": "regression"},
+            ],
+        }
+        self.assertEqual(run_suite.extract_regressed_suites(one_suite), ["nvme"])
+
+        # Multiple regressed suites returned deduplicated in canonical order.
+        multi_suite = {
+            "regressions": 3,
+            "missing": 0,
+            "comparisons": [
+                {"id": "nvme/a", "suite": "nvme", "status": "regression"},
+                {"id": "micro/a", "suite": "micro", "status": "regression"},
+                {"id": "nvme/b", "suite": "nvme", "status": "regression"},
+                {"id": "workloads/a", "suite": "workloads", "status": "improvement"},
+            ],
+        }
+        self.assertEqual(run_suite.extract_regressed_suites(multi_suite), ["micro", "nvme"])
+
+        # missing > 0 refuses retry even when regressions > 0.
+        with_missing = {
+            "regressions": 1,
+            "missing": 1,
+            "comparisons": [
+                {"id": "nvme/a", "suite": "nvme", "status": "regression"},
+                {"id": "micro/b", "suite": "micro", "status": "missing"},
+            ],
+        }
+        self.assertEqual(run_suite.extract_regressed_suites(with_missing), [])
+
+        # CLI prints space-separated suites or empty output.
+        with tempfile.TemporaryDirectory() as tmp:
+            cmp_path = Path(tmp) / "comparison.json"
+            cmp_path.write_text(json.dumps(multi_suite), encoding="utf-8")
+            stdout_buf = io.StringIO()
+            args = run_suite.build_parser().parse_args(
+                ["regressed-suites", "--comparison", str(cmp_path)]
+            )
+            with contextlib.redirect_stdout(stdout_buf):
+                self.assertEqual(run_suite.cmd_regressed_suites(args), 0)
+            self.assertEqual(stdout_buf.getvalue().strip(), "micro nvme")
+
+            cmp_path.write_text(json.dumps(with_missing), encoding="utf-8")
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                self.assertEqual(run_suite.cmd_regressed_suites(args), 0)
+            self.assertEqual(stdout_buf.getvalue().strip(), "")
+
+        # Malformed payloads raise ValueError.
+        for bad in (
+            [],
+            {"regressions": True, "missing": 0, "comparisons": []},
+            {"regressions": 1, "missing": -1, "comparisons": []},
+            {"regressions": 1, "missing": 0, "comparisons": "not-a-list"},
+            {"regressions": 1, "missing": 0, "comparisons": []},
+            {
+                "regressions": 1,
+                "missing": 0,
+                "comparisons": [{"id": "x", "suite": "gpu", "status": "regression"}],
+            },
+        ):
+            with self.assertRaises(ValueError):
+                run_suite.extract_regressed_suites(bad)  # type: ignore[arg-type]
+
+    def _run_confirm_cli(
+        self,
+        tmp_path: Path,
+        init_base: dict[str, Any],
+        init_head: dict[str, Any],
+        retry_base_nvme: dict[str, Any],
+        retry_head_nvme: dict[str, Any],
+        *,
+        init_cmp: dict[str, Any] | None = None,
+        retry_base_flag: str | None = None,
+        retry_head_flag: str | None = None,
+        write_merged: bool = False,
+    ) -> tuple[int, Path, Path, Path, Path]:
+        if init_cmp is None:
+            init_cmp, _ = run_suite.compare_payloads(init_base, init_head)
+        files = {
+            "init_base": (tmp_path / "base-initial.json", init_base),
+            "init_head": (tmp_path / "head-initial.json", init_head),
+            "init_cmp": (tmp_path / "comparison-initial.json", init_cmp),
+            "retry_base": (tmp_path / "retry-base-nvme.json", retry_base_nvme),
+            "retry_head": (tmp_path / "retry-head-nvme.json", retry_head_nvme),
+        }
+        for path, payload in files.values():
+            path.write_text(json.dumps(payload), encoding="utf-8")
+        out_base = tmp_path / "base-confirmed.json"
+        out_head = tmp_path / "head-confirmed.json"
+        out_md = tmp_path / "comparison.md"
+        out_json = tmp_path / "comparison.json"
+        argv = [
+            "confirm-retry",
+            "--initial-base",
+            str(files["init_base"][0]),
+            "--initial-head",
+            str(files["init_head"][0]),
+            "--initial-comparison",
+            str(files["init_cmp"][0]),
+            "--retry-base",
+            retry_base_flag or f"nvme={files['retry_base'][0]}",
+            "--retry-head",
+            retry_head_flag or f"nvme={files['retry_head'][0]}",
+            "--out-md",
+            str(out_md),
+            "--out-json",
+            str(out_json),
+            "--fail-on-regression",
+        ]
+        if write_merged:
+            argv += ["--out-base", str(out_base), "--out-head", str(out_head)]
+        args = run_suite.build_parser().parse_args(argv)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = run_suite.cmd_confirm_retry(args)
+        return rc, out_md, out_json, out_base, out_head
+
+    def test_confirm_retry_clears_unreproduced_regression_and_preserves_new_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            extra_head_nvme = {
+                "id": "nvme/cold_reads/t4-new/throughput",
+                "suite": "nvme",
+                "name": "cold_reads::t4-new (throughput)",
+                "metric": "gb_per_s",
+                "value": 19.5,
+                "unit": "GB/s",
+                "higher_is_better": True,
+            }
+            init_base = self._make_payload("1111111111", self._sample_records())
+            init_head = self._make_payload(
+                "2222222222", self._sample_records(replay_val=1.64) + [extra_head_nvme]
+            )
+            retry_base_nvme = self._make_payload(
+                "1111111111",
+                [r for r in self._sample_records(cold_val=19.0, replay_val=1.38) if r["suite"] == "nvme"],
+            )
+            retry_head_nvme = self._make_payload(
+                "2222222222",
+                [r for r in self._sample_records(cold_val=18.9, replay_val=1.39) if r["suite"] == "nvme"]
+                + [extra_head_nvme],
+            )
+            rc, out_md_p, out_json_p, out_base_p, out_head_p = self._run_confirm_cli(
+                tmp_path, init_base, init_head, retry_base_nvme, retry_head_nvme, write_merged=True
+            )
+            self.assertEqual(rc, 0)
+
+            confirmed = json.loads(out_json_p.read_text(encoding="utf-8"))
+            self.assertEqual(confirmed["regressions"], 0)
+            self.assertEqual(confirmed["missing"], 0)
+            self.assertEqual(confirmed["new"], 1)
+            self.assertEqual(confirmed["confirmation_retry"]["retried_suites"], ["nvme"])
+            self.assertTrue(confirmed["confirmation_retry"]["cleared"])
+            self.assertEqual(
+                confirmed["confirmation_retry"]["initial_regressions"][0]["id"],
+                "nvme/disk_restart/64m-churn/log_replay_ms",
+            )
+
+            base_by_id = {
+                r["id"]: r["value"] for r in json.loads(out_base_p.read_text(encoding="utf-8"))["results"]
+            }
+            head_by_id = {
+                r["id"]: r["value"] for r in json.loads(out_head_p.read_text(encoding="utf-8"))["results"]
+            }
+            self.assertEqual(base_by_id["micro/cache_paths/warm_ram_read/4096"], 150.0)
+            self.assertEqual(base_by_id["nvme/cold_reads/t4/throughput"], 19.0)
+            self.assertEqual(head_by_id["nvme/disk_restart/64m-churn/log_replay_ms"], 1.39)
+
+            md = out_md_p.read_text(encoding="utf-8")
+            self.assertIn("The retry did not reproduce the regression", md)
+            self.assertIn("comparison-initial.md", md)
+
+            drift_summary, _ = run_suite.compare_payloads(
+                init_base, json.loads(out_head_p.read_text(encoding="utf-8"))
+            )
+            self.assertEqual(drift_summary["regressions"], 0)
+            self.assertEqual(drift_summary["missing"], 0)
+
+    def test_confirm_retry_fails_on_persisted_shifted_dropped_or_nonfinite_results(self) -> None:
+        init_base = self._make_payload("1111111111", self._sample_records())
+        init_head = self._make_payload("2222222222", self._sample_records(replay_val=1.64))
+        nvme_base_full = self._make_payload(
+            "1111111111", [r for r in self._sample_records() if r["suite"] == "nvme"]
+        )
+        nvme_head_clean = self._make_payload(
+            "2222222222", [r for r in self._sample_records(replay_val=1.39) if r["suite"] == "nvme"]
+        )
+
+        # Persisted and shifted regressions exit 1 with cleared=False.
+        for label, head_recs in (
+            ("persists", [r for r in self._sample_records(replay_val=1.66) if r["suite"] == "nvme"]),
+            (
+                "shifted",
+                [r for r in self._sample_records(cold_val=15.0, replay_val=1.39) if r["suite"] == "nvme"],
+            ),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                rc, out_md, out_json, _, _ = self._run_confirm_cli(
+                    Path(tmp),
+                    init_base,
+                    init_head,
+                    nvme_base_full,
+                    self._make_payload("2222222222", head_recs),
+                )
+                self.assertEqual(rc, 1)
+                summary = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(summary["regressions"], 1)
+                self.assertFalse(summary["confirmation_retry"]["cleared"])
+                self.assertIn("confirmation **failed**", out_md.read_text(encoding="utf-8"))
+
+        # Dropping a metric on base, head, or both sides must raise ValueError (never false-pass).
+        nvme_base_dropped = self._make_payload(
+            "1111111111",
+            [r for r in self._sample_records() if r["id"] == "nvme/cold_reads/t4/throughput"],
+        )
+        nvme_head_dropped = self._make_payload(
+            "2222222222",
+            [r for r in self._sample_records(replay_val=1.39) if r["id"] == "nvme/cold_reads/t4/throughput"],
+        )
+        for label, r_base, r_head in (
+            ("base_drops_regressed", nvme_base_dropped, nvme_head_clean),
+            ("head_drops_regressed", nvme_base_full, nvme_head_dropped),
+            ("both_drop_regressed", nvme_base_dropped, nvme_head_dropped),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, "record IDs do not match initial results"):
+                    self._run_confirm_cli(Path(tmp), init_base, init_head, r_base, r_head)
+                self.assertFalse((Path(tmp) / "comparison.json").exists())
+
+        # Nonfinite (NaN / inf) measurements cannot clear a regression.
+        for bad_val in (float("nan"), float("inf")):
+            with self.subTest(bad_val=bad_val), tempfile.TemporaryDirectory() as tmp:
+                bad_head = self._make_payload(
+                    "2222222222",
+                    [r for r in self._sample_records(replay_val=bad_val) if r["suite"] == "nvme"],
+                )
+                with self.assertRaisesRegex(ValueError, "finite number"):
+                    self._run_confirm_cli(Path(tmp), init_base, init_head, nvme_base_full, bad_head)
+                self.assertFalse((Path(tmp) / "comparison.json").exists())
+
+        # Mid-write failure on out_md leaves out_json absent (no partial verdict marker).
+        with tempfile.TemporaryDirectory() as tmp:
+            real_atomic = run_suite._atomic_write_text
+
+            def fail_md(path: Path, text: str) -> None:
+                if path.name == "comparison.md":
+                    raise OSError("simulated disk full")
+                real_atomic(path, text)
+
+            with (
+                mock.patch.object(run_suite, "_atomic_write_text", side_effect=fail_md),
+                self.assertRaisesRegex(OSError, "simulated disk full"),
+            ):
+                self._run_confirm_cli(
+                    Path(tmp), init_base, init_head, nvme_base_full, nvme_head_clean
+                )
+            self.assertFalse((Path(tmp) / "comparison.json").exists())
+
+    def test_confirm_retry_rejects_mismatched_retention_and_malformed_payloads(self) -> None:
+        init_base = self._make_payload("1111111111", self._sample_records(), temp_dirs_retained=True)
+        init_head = self._make_payload(
+            "2222222222", self._sample_records(replay_val=1.64), temp_dirs_retained=True
+        )
+        nvme_base_recs = [r for r in self._sample_records() if r["suite"] == "nvme"]
+        nvme_head_recs = [r for r in self._sample_records(replay_val=1.39) if r["suite"] == "nvme"]
+
+        for bad_retained in (False, None):
+            bad_retry = self._make_payload(
+                "2222222222", nvme_head_recs, temp_dirs_retained=bad_retained
+            )
+            with self.assertRaisesRegex(ValueError, "unequal temp-dir retention"):
+                run_suite.merge_suite_results(init_head, {"nvme": bad_retry}, ["nvme"])
+
+        wrong_commit = self._make_payload("1111111111", nvme_head_recs, temp_dirs_retained=True)
+        with self.assertRaisesRegex(ValueError, "mismatched commit"):
+            run_suite.merge_suite_results(init_head, {"nvme": wrong_commit}, ["nvme"])
+
+        wrong_suite_rec = self._make_payload(
+            "2222222222",
+            [r for r in self._sample_records() if r["suite"] == "micro"],
+            temp_dirs_retained=True,
+        )
+        with self.assertRaisesRegex(ValueError, "from suite 'micro'"):
+            run_suite.merge_suite_results(init_head, {"nvme": wrong_suite_rec}, ["nvme"])
+
+        empty_retry = self._make_payload("2222222222", [], temp_dirs_retained=True)
+        with self.assertRaisesRegex(ValueError, "contains no results"):
+            run_suite.merge_suite_results(init_head, {"nvme": empty_retry}, ["nvme"])
+
+        dup_retry = self._make_payload(
+            "2222222222", [nvme_head_recs[0], nvme_head_recs[0]], temp_dirs_retained=True
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate record id"):
+            run_suite.merge_suite_results(init_head, {"nvme": dup_retry}, ["nvme"])
+
+        nvme_base = self._make_payload("1111111111", nvme_base_recs)
+        nvme_head = self._make_payload("2222222222", nvme_head_recs)
+        init_cmp, _ = run_suite.compare_payloads(init_base, init_head)
+        for label, kwargs, pattern in (
+            ("bad_spec", {"retry_base_flag": "no-equals-sign"}, "SUITE=PATH"),
+            ("wrong_suite", {"retry_head_flag": "workloads=/tmp/unused.json"}, "do not match initial regressed suites"),
+            ("missing_init", {"init_cmp": dict(init_cmp, missing=1)}, "not eligible for confirmation retry"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                if label == "wrong_suite":
+                    dummy = tmp_path / "dummy.json"
+                    dummy.write_text(json.dumps(nvme_head), encoding="utf-8")
+                    kwargs = {"retry_head_flag": f"workloads={dummy}"}
+                with self.assertRaisesRegex(ValueError, pattern):
+                    self._run_confirm_cli(tmp_path, init_base, init_head, nvme_base, nvme_head, **kwargs)
+                self.assertFalse((tmp_path / "comparison.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
