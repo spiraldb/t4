@@ -212,7 +212,7 @@
               );
 
               # bench (with query-bench), ephyra and fuzz compile nowhere else in CI. Type-checked only, but for
-              # ephyra's tests: a fixed seed, so that a PR fails on its own changes.
+              # ephyra's tests: a fixed seed, so that a PR fails on its own changes, for about 80 seconds.
               workspaceArgs = commonArgs // {
                 pname = "t4-workspace";
                 cargoExtraArgs = "--locked --offline --workspace --all-features";
@@ -222,7 +222,7 @@
                 buildPhaseCargoCommand = ''
                   cargoWithProfile check --locked --offline --workspace --all-targets --all-features
                   RUSTFLAGS="--cfg t4_simulated" cargoWithProfile check --locked --offline --package t4-fuzz --bins
-                  EPHYRA_SEED=1 cargoWithProfile test --locked --offline --package t4-ephyra
+                  EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargoWithProfile test --locked --offline --package t4-ephyra
                 '';
               };
               workspaceArtifacts = craneLib.buildDepsOnly workspaceArgs;
