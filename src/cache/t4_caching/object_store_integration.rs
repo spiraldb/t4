@@ -893,14 +893,18 @@ impl KnownFiles {
 
     /// Keeps the store's first answer, `told` or one before it. `told` takes the place only of
     /// `known`, the answer kept when `told` was asked for, to add the attributes it lacks: of any
-    /// other, `told` may be the older.
+    /// other, `told` may be the older. `since` is the epoch then: a write forgets what is kept of
+    /// its path, so only where nothing is kept can one have made `told` old.
     fn remember(&self, told: &Arc<KnownFile>, since: u64, known: Option<&Arc<KnownFile>>) {
         let location = &told.meta.location;
         let writes = self.lock_writes();
-        let replaces = |kept: &Arc<KnownFile>| {
-            kept.attributes.is_none() && known.is_some_and(|known| Arc::ptr_eq(known, kept))
+        let keeps_told = match self.get(location) {
+            Some(kept) => {
+                kept.attributes.is_none() && known.is_some_and(|known| Arc::ptr_eq(known, &kept))
+            }
+            None => writes.epoch == since,
         };
-        if writes.epoch != since || self.get(location).is_some_and(|kept| !replaces(&kept)) {
+        if !keeps_told {
             return;
         }
         let previous = self

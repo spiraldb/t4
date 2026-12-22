@@ -205,8 +205,8 @@ chunk table the frame table.
     bytes cached but no attributes, as after a restart, sends one HEAD rather
     than answer that the object has none; reads at once may each send it. Its
     answer takes the place of the listing it was asked for and of no other:
-    one kept since may be newer, and an e_tag can't say, as S3 gives the same
-    content the same e_tag. Metadata and attributes are always of one answer,
+    one kept since may be newer, and an e_tag can't say, as S3 can give the
+    same content the same e_tag. Metadata and attributes are always of one answer,
     for the same reason. A file opened by `open_listed`, and not named by a
     list through the cache, is the exception: its caller asked that the store
     be asked nothing, so its `If-Match` reads answer with none if no GET or

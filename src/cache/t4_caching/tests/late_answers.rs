@@ -1,5 +1,5 @@
-//! Which of a store's answers the cache keeps when e_tags don't tell a file's versions apart: S3
-//! gives the same content the same e_tag, and some stores give none.
+//! Which of a store's answers the cache keeps when one comes late. An e_tag can't always tell them
+//! apart: S3 can give the same content the same e_tag, and some stores give none.
 
 use object_store::{Attribute, Attributes};
 
@@ -297,5 +297,29 @@ fn a_late_head_that_finds_no_file_does_not_forget_one_written_since() {
         store.take_asked();
         assert_eq!(read(&cache, true), answer_of(&written, true));
         assert_eq!(store.take_asked(), []);
+    });
+}
+
+#[test]
+fn a_head_that_finds_the_file_changed_is_kept_whatever_else_is_written_meanwhile() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let old = Version::new("1", Some("old"), "gzip", 1);
+        let new = Version::new("2", Some("new"), "zstd", 2);
+        store.hold(Some(&old));
+        read(&cache, false);
+        forget(&cache);
+        list(&cache);
+
+        store.hold(Some(&new));
+        let meanwhile = cache.clone();
+        store.once_answered(move || {
+            let other = Path::from("b");
+            let write = meanwhile.put(&other, PutPayload::new()).now_or_never();
+            write.expect("written at once").unwrap();
+        });
+        assert_eq!(read(&cache, true), answer_of(&new, true));
+        let bytes = block_on(cache.get_ranges(&OneFileStore::path(), &[0..50, 50..100])).unwrap();
+        assert_eq!(bytes.concat(), new.data);
     });
 }
