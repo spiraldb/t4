@@ -1293,3 +1293,68 @@ fn concurrent_multi_piece_discarded_reads_handle_mid_stream_cancellation() {
         cache.check_at_rest().unwrap();
     });
 }
+
+#[test]
+fn promotion_versus_memory_eviction_leaves_no_stale_index_entry() {
+    use crate::cache::policy::{BlockRead, MemoryVictim, Tier, VictimAction};
+
+    struct Zero;
+    impl PlacementPolicy for Zero {
+        fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {}
+        fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
+            DiskHit::Promote
+        }
+        fn on_remote_read(&self, _: &BlockRead<'_>) -> Admit {
+            Admit::Disk
+        }
+        fn on_admit(&self, _: Tier, _: ChunkId, _: BlockKey) {}
+        fn pick_memory_victims(&self, _: usize) -> Vec<MemoryVictim> {
+            vec![MemoryVictim::new(ChunkId::new(0), VictimAction::Drop)]
+        }
+        fn pick_disk_victims(&self, _: usize) -> Vec<ChunkId> {
+            vec![]
+        }
+    }
+
+    TestSchedule::iterations(128, || {
+        let disk = CacheFiles::in_memory(NonZeroU32::MIN, NonZeroU32::MIN, 1).unwrap();
+        let cache = Arc::new(ObjectCache::new(NonZeroU32::MIN, disk, Arc::new(Zero)).unwrap());
+        let a = resolve(&cache, b"a");
+        read(&cache, &a, true);
+        assert!(disk_chunk(&cache, &a).is_some());
+        join_all([
+            spawn(&cache, move |cache| read(cache, &a, false)),
+            spawn(&cache, |cache| {
+                for _ in 0..4 {
+                    drop(cache.tiers.allocate_memory());
+                }
+            }),
+        ]);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn disk_republish_vs_delayed_plan_io_error_leaves_no_stale_index_entry() {
+    TestSchedule::iterations(128, || {
+        let (cache, policy) = cache(1, 1);
+        policy.set_admit(Admit::Disk);
+        let a = resolve(&cache, b"a");
+        read(&cache, &a, true);
+        let old = location(&cache, &a);
+        let key = BlockKey::new(a.version().id(), 0);
+        assert!(cache.tiers.evict_from_disk(disk_chunk(&cache, &a).unwrap()));
+        join_all([
+            spawn(&cache, move |cache| read(cache, &a, true)),
+            spawn(&cache, move |cache| {
+                for _ in 0..8 {
+                    if let super::locate::HeldBlock::Disk(reader) = cache.hold(key, old) {
+                        cache.tiers.evict_disk_reader(reader);
+                        break;
+                    }
+                }
+            }),
+        ]);
+        cache.check_at_rest().unwrap();
+    });
+}

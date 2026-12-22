@@ -2,7 +2,7 @@ use std::sync::PoisonError;
 
 use super::free_chunks::FreeChunks;
 use crate::cache::{BlockKey, ChunkId};
-use crate::io::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::io::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 pub(in crate::cache::storage) struct ChunkTable {
@@ -119,11 +119,24 @@ impl ChunkTable {
         })
     }
 
+    /// Whether `chunk` currently has `PUBLISHED` set. Callers relying on `true` to guard against
+    /// concurrent eviction must still hold a [`ChunkPin`] (`READERS >= 1`) so `chunk` cannot be
+    /// freed and republished meanwhile.
+    pub(in crate::cache::storage) fn is_published(&self, chunk: ChunkId) -> bool {
+        // SeqCst fence + Acquire: pairs with `unpublish`'s SeqCst fence so an `insert_if_absent`
+        // followed by `is_published` cannot miss `!PUBLISHED` when a concurrent `unpublish`
+        // followed by `BlockTable::remove_if` saw no entry (including an empty-root Acquire load).
+        fence(Ordering::SeqCst);
+        self.slots
+            .get(chunk.index() as usize)
+            .is_some_and(|slot| slot.state.load(Ordering::Acquire) & Self::PUBLISHED != 0)
+    }
+
     fn publish(&self, chunk: ChunkId, block: BlockKey) {
         let slot = self.slot(chunk);
         slot.set_owner(block);
-        // Release: the owner and the bytes come before any pin that sees `PUBLISHED`.
-        let state = slot.state.fetch_or(Self::PUBLISHED, Ordering::Release);
+        // AcqRel: publishes owner/bytes before any pin sees `PUBLISHED` and orders transitions.
+        let state = slot.state.fetch_or(Self::PUBLISHED, Ordering::AcqRel);
         assert_eq!(
             state & Self::PUBLISHED,
             0,
@@ -142,12 +155,17 @@ impl ChunkTable {
     }
 
     fn unpublish(&self, chunk: ChunkId) -> bool {
-        // Relaxed: unpublishing hands nothing over; the last unpin does.
+        // AcqRel + SeqCst fence: pairs with `is_published` so `unpublish` -> `remove_if` and
+        // `insert_if_absent` -> `is_published` establish Dekker ordering across `BlockTable`.
         let state = self
             .slot(chunk)
             .state
-            .fetch_and(!Self::PUBLISHED, Ordering::Relaxed);
-        state & Self::PUBLISHED != 0
+            .fetch_and(!Self::PUBLISHED, Ordering::AcqRel);
+        let closed = state & Self::PUBLISHED != 0;
+        if closed {
+            fence(Ordering::SeqCst);
+        }
+        closed
     }
 
     fn unpin(&self, chunk: ChunkId) {
@@ -272,6 +290,11 @@ impl ChunkPin<'_> {
         }
     }
 
+    #[cfg(all(test, not(feature = "shuttle")))]
+    pub(in crate::cache::storage) fn is_published(&self) -> bool {
+        self.table.is_published(self.chunk)
+    }
+
     pub(in crate::cache::storage) fn unpublish(&self) -> bool {
         self.table.unpublish(self.chunk)
     }
@@ -366,7 +389,11 @@ mod tests {
         let reader = table.pin_block(chunk, block(1)).unwrap();
 
         let evictor = table.pin(chunk).unwrap();
+        assert!(reader.is_published());
+        assert!(evictor.is_published());
         assert!(evictor.unpublish());
+        assert!(!reader.is_published());
+        assert!(!evictor.is_published());
         assert!(!evictor.unpublish(), "one eviction goes on");
         drop(evictor);
         assert!(table.pin(chunk).is_none(), "no new pin once unpublished");
@@ -569,6 +596,65 @@ mod loom_tests {
             let u2 = t2.join().unwrap();
             assert_ne!(u1, u2, "exactly one thread must win unpublish");
             assert_eq!(table.free_count(), 1);
+        });
+    }
+
+    #[test]
+    fn loom_publish_unpublish_and_is_published_never_leaves_stale_index() {
+        use loom::sync::atomic::AtomicUsize;
+
+        loom::model(|| {
+            let table = Arc::new(ChunkTable::new(1));
+            // Models `BlockTable`'s entry for `block(1)` (0 = absent, 1 = Memory(chunk 0)),
+            // including an Acquire-only empty-root fast path on `remove_if`.
+            let indexed = Arc::new(AtomicUsize::new(0));
+
+            let t1_table = Arc::clone(&table);
+            let t1_indexed = Arc::clone(&indexed);
+            let filler = thread::spawn(move || {
+                let lease = t1_table.allocate().unwrap();
+                let pin = lease.publish(block(1));
+                t1_indexed.store(1, Ordering::Release);
+                if !pin.is_published() {
+                    let _ = t1_indexed.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
+                drop(pin);
+            });
+
+            let t2_table = Arc::clone(&table);
+            let t2_indexed = Arc::clone(&indexed);
+            let evictor = thread::spawn(move || {
+                let Some(ev) = t2_table.pin(ChunkId::new(0)) else {
+                    return false;
+                };
+                if !ev.unpublish() {
+                    return false;
+                }
+                if t2_indexed.load(Ordering::Acquire) == 1 {
+                    let _ = t2_indexed.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
+                true
+            });
+
+            filler.join().unwrap();
+            let evicted = evictor.join().unwrap();
+            if evicted {
+                assert_eq!(
+                    indexed.load(Ordering::Acquire),
+                    0,
+                    "an unpublished chunk must never remain indexed"
+                );
+                assert_eq!(table.free_count(), 1);
+                assert!(table.pin(ChunkId::new(0)).is_none());
+            } else {
+                assert_eq!(indexed.load(Ordering::Acquire), 1);
+                let pin = table.pin(ChunkId::new(0)).unwrap();
+                assert!(pin.is_published());
+                assert!(pin.unpublish());
+                assert!(!pin.is_published());
+                drop(pin);
+                assert_eq!(table.free_count(), 1);
+            }
         });
     }
 }

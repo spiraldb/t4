@@ -137,19 +137,18 @@ impl ObjectCache {
         }
     }
 
-    async fn cache_landed(&self, key: BlockKey, landing: Landing<'_>) {
+    fn cache_landed(&self, key: BlockKey, landing: Landing<'_>) {
         match landing {
             Landing::Memory { chunk, lent } => {
                 // Published before the index names it: a read that finds the entry finds it open.
                 let reader = lent.publish(chunk, key);
-                if self
-                    .tiers
-                    .blocks
-                    .insert_if_absent(key, Location::Memory(reader.chunk()))
-                {
-                    self.tiers
-                        .placement
-                        .on_admit(Tier::Memory, reader.chunk(), key);
+                let location = Location::Memory(reader.chunk());
+                if self.tiers.blocks.insert_if_absent(key, location) {
+                    if self.tiers.confirm_chunk_published(key, location) {
+                        self.tiers
+                            .placement
+                            .on_admit(Tier::Memory, reader.chunk(), key);
+                    }
                 } else {
                     // Another fetch cached it first; the chunk goes back when `reader` drops.
                     reader.unpublish();
@@ -252,7 +251,7 @@ impl FetchedBlocks<'_> {
             }
             Landing::Disk(pages) => self.cache.write_landed(key, pages, claim).await,
             landing => {
-                self.cache.cache_landed(key, landing).await;
+                self.cache.cache_landed(key, landing);
                 // Ends with wherever a tier holds the block, even if another fetch put it there.
                 if let Some(claim) = claim {
                     claim.ended(self.cache.tiers.blocks.get(key));
@@ -462,5 +461,82 @@ mod tests {
         assert_eq!(coalesced.len(), 1);
         let expected: Vec<u8> = (0..over_count).map(|i| (i % 251) as u8).collect();
         assert_eq!(coalesced[0].as_ref(), expected.as_slice());
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn concurrent_eviction_during_cache_landed_leaves_no_stale_index_entry() {
+        use crate::cache::ChunkId;
+        use crate::cache::policy::{
+            BlockRead, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, VictimAction,
+        };
+        use crate::io::sync::{Arc, thread};
+
+        struct AlwaysPickChunkZero;
+
+        impl PlacementPolicy for AlwaysPickChunkZero {
+            fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {}
+            fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
+                DiskHit::Stay
+            }
+            fn on_remote_read(&self, _: &BlockRead<'_>) -> Admit {
+                Admit::Memory
+            }
+            fn on_admit(&self, _: Tier, _: ChunkId, _: BlockKey) {}
+            fn pick_memory_victims(&self, _: usize) -> Vec<MemoryVictim> {
+                vec![MemoryVictim::new(ChunkId::new(0), VictimAction::Drop)]
+            }
+            fn pick_disk_victims(&self, _: usize) -> Vec<ChunkId> {
+                Vec::new()
+            }
+        }
+
+        const SIZE: u64 = 64;
+        crate::io::test_schedule::TestSchedule::iterations(128, move || {
+            let cache = Arc::new(
+                ObjectCache::new(NonZeroU32::MIN, None, Arc::new(AlwaysPickChunkZero)).unwrap(),
+            );
+            let a = cache.resolve(b"evict-race-a", Some("v1"), SIZE).unwrap();
+            let b = cache.resolve(b"evict-race-b", Some("v1"), SIZE).unwrap();
+            let data_a = vec![0x11u8; SIZE as usize];
+            let data_b = vec![0x22u8; SIZE as usize];
+
+            let fill_once = |cache: &ObjectCache,
+                             file: &super::super::CacheableFile<'_>,
+                             bytes: &[u8]|
+             -> (Vec<u8>, usize) {
+                let mut read = shuttle::future::block_on(cache.read(
+                    file,
+                    0..SIZE,
+                    None,
+                    &FetchRuns::default(),
+                ))
+                .unwrap();
+                let fetches = read.fetches().to_vec();
+                for fetch in &fetches {
+                    let slice = &bytes[fetch.start as usize..fetch.end as usize];
+                    shuttle::future::block_on(cache.take_fetched(&mut read, fetch.clone(), slice))
+                        .unwrap();
+                }
+                (read.into_bytes().unwrap().to_vec(), fetches.len())
+            };
+
+            let (c1, d1) = (Arc::clone(&cache), data_a.clone());
+            let t1 = thread::spawn(move || fill_once(&c1, &a, &d1));
+            let (c2, d2) = (Arc::clone(&cache), data_b.clone());
+            let t2 = thread::spawn(move || fill_once(&c2, &b, &d2));
+            assert_eq!(t1.join().unwrap().0, data_a);
+            assert_eq!(t2.join().unwrap().0, data_b);
+            cache.check_at_rest().unwrap();
+
+            // Subsequent reads of `a` must admit cleanly instead of permanently missing behind a
+            // stale closed `ChunkId(0)` index entry.
+            let (out1, _) = fill_once(&cache, &a, &data_a);
+            assert_eq!(out1, data_a);
+            let (out2, fetches2) = fill_once(&cache, &a, &data_a);
+            assert_eq!(out2, data_a);
+            assert_eq!(fetches2, 0, "second read of `a` must hit in memory");
+            cache.check_at_rest().unwrap();
+        });
     }
 }

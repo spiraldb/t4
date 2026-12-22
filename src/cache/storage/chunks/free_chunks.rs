@@ -95,13 +95,13 @@ impl FreeChunks {
         ensures
             final(self).wf(),
             match chunk {
-                Some(chunk) => old(self)@.contains(chunk@ as int) && final(self)@ == old(
-                    self,
-                )@.remove(chunk@ as int),
-                None => final(self)@ == old(self)@ && (old(self)@.is_empty() || old(
-                    self,
-                ).is_closed()),
+                Some(chunk) => !old(self).is_closed()
+                    && old(self)@.contains(chunk@ as int)
+                    && final(self)@ == old(self)@.remove(chunk@ as int),
+                None => final(self)@ == old(self)@
+                    && (old(self)@.is_empty() || old(self).is_closed()),
             },
+            final(self).is_closed() == old(self).is_closed(),
     ))]
     pub(super) fn allocate(&mut self) -> Option<ChunkId> {
         if self.free_count == 0 || self.closed {
@@ -181,6 +181,7 @@ impl FreeChunks {
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.remove(chunk@ as int),
+            final(self).is_closed() == old(self).is_closed(),
     ))]
     pub(super) fn take(&mut self, chunk: ChunkId) {
         let (word_index, mask) = self.bit_of(chunk);
@@ -202,6 +203,7 @@ impl FreeChunks {
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.insert(chunk@ as int),
+            final(self).is_closed() == old(self).is_closed(),
     ))]
     pub(super) fn free(&mut self, chunk: ChunkId) {
         let (word_index, mask) = self.bit_of(chunk);
@@ -226,6 +228,7 @@ impl FreeChunks {
             final(self)@ == old(self)@.remove(chunk@),
             final(self).cursor == old(self).cursor,
             final(self).taken@.len() == old(self).taken@.len(),
+            final(self).is_closed() == old(self).is_closed(),
     ))]
     fn take_bit(&mut self, word_index: usize, mask: u64, #[cfg(verus_only)] chunk: Ghost<int>) {
         self.taken[word_index] |= mask;

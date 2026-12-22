@@ -112,9 +112,7 @@ impl GetQueue {
                 }
             }
         };
-        for (slot, turn) in turns {
-            slot.hand(turn);
-        }
+        TurnSlot::hand_all(turns);
     }
 
     /// First come, first served: a GET without room holds up those behind it.
@@ -145,9 +143,7 @@ impl GetQueue {
             }
             self.admit(&mut state)
         };
-        for (slot, turn) in turns {
-            slot.hand(turn);
-        }
+        TurnSlot::hand_all(turns);
     }
 
     fn group(&self, state: &QueueState, number: u64, first: &WaitingGet) -> Vec<u64> {
@@ -216,9 +212,7 @@ impl GetQueue {
             // A GET too big for the room left held up those behind it.
             self.admit(&mut state)
         };
-        for (slot, turn) in turns {
-            slot.hand(turn);
-        }
+        TurnSlot::hand_all(turns);
     }
 
     #[cfg(test)]
@@ -518,14 +512,18 @@ impl WaitingTurn {
     }
 
     fn poll_taken(&self, cx: &mut Context<'_>) -> Poll<GetTurn> {
-        let mut slot = self.slot.state();
-        match slot.turn.take() {
-            Some(turn) => Poll::Ready(turn),
-            None => {
-                slot.waker = Some(cx.waker().clone());
-                Poll::Pending
+        // Clone before locking `self.slot` and drop any unused/replaced waker outside the lock
+        // so custom `RawWaker` clone/drop callbacks cannot re-enter `TurnSlot::state`.
+        let new_waker = cx.waker().clone();
+        let (poll, dropped_waker) = {
+            let mut slot = self.slot.state();
+            match slot.turn.take() {
+                Some(turn) => (Poll::Ready(turn), Some(new_waker)),
+                None => (Poll::Pending, slot.waker.replace(new_waker)),
             }
-        }
+        };
+        drop(dropped_waker);
+        poll
     }
 }
 
@@ -556,13 +554,31 @@ impl std::fmt::Debug for SlotState {
 }
 
 impl TurnSlot {
-    fn hand(&self, turn: GetTurn) {
-        let waker = {
+    fn store_turn(&self, turn: GetTurn) -> Option<Waker> {
+        let (waker, replaced) = {
             let mut slot = self.state();
-            slot.turn = Some(turn);
-            slot.waker.take()
+            (slot.waker.take(), slot.turn.replace(turn))
         };
-        if let Some(waker) = waker {
+        debug_assert!(replaced.is_none(), "a TurnSlot receives at most one turn");
+        drop(replaced);
+        waker
+    }
+
+    /// Stores every admitted turn before dropping any `Arc<TurnSlot>` or waking any waiter, so a
+    /// cancelled earlier waiter's `GetPlace::drop -> give_back` cannot admit and wake a later
+    /// waiter before sibling turns are stored, and a slow earlier waker never delays sibling
+    /// visibility.
+    fn hand_all(turns: Vec<(Arc<Self>, GetTurn)>) {
+        let mut slots = Vec::with_capacity(turns.len());
+        let mut wakers = Vec::with_capacity(turns.len());
+        for (slot, turn) in turns {
+            if let Some(waker) = slot.store_turn(turn) {
+                wakers.push(waker);
+            }
+            slots.push(slot);
+        }
+        drop(slots);
+        for waker in wakers {
             catch_foreign_unwind(|| waker.wake());
         }
     }
@@ -722,14 +738,22 @@ impl Handoff {
     }
 
     fn poll_ready(&self, waker: Option<&Waker>) -> Option<JoinedOutcome> {
-        match &mut *self.state() {
-            Handed::Bytes(pieces) => Some(JoinedOutcome::Bytes(std::mem::take(pieces))),
-            Handed::Never => Some(JoinedOutcome::Abandoned),
-            Handed::Not(slot) => {
-                *slot = waker.cloned();
-                None
+        // Clone before locking `self.state` and drop any unused/replaced waker outside the lock
+        // so custom `RawWaker` clone/drop callbacks cancelling the sender cannot re-enter `Handoff`.
+        let new_waker = waker.cloned();
+        let (outcome, dropped_waker) = {
+            let mut handed = self.state();
+            match &mut *handed {
+                Handed::Bytes(pieces) => (
+                    Some(JoinedOutcome::Bytes(std::mem::take(pieces))),
+                    new_waker,
+                ),
+                Handed::Never => (Some(JoinedOutcome::Abandoned), new_waker),
+                Handed::Not(slot) => (None, std::mem::replace(slot, new_waker)),
             }
-        }
+        };
+        drop(dropped_waker);
+        outcome
     }
 
     fn end(&self, pieces: Option<Vec<Bytes>>) {

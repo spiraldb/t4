@@ -4,6 +4,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use super::Tiers;
 use crate::cache::policy::Tier;
+use crate::cache::storage::in_flight::WakerSlots;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::Result;
 #[cfg(test)]
@@ -14,51 +15,6 @@ use crate::io::sync::{Arc, Condvar, Mutex, catch_foreign_unwind, mpsc};
 mod landed_block;
 
 pub(super) use landed_block::LandedBlock;
-
-#[derive(Default)]
-struct WakerSlots {
-    next_id: u64,
-    entries: Vec<(u64, Waker)>,
-}
-
-impl WakerSlots {
-    /// Inserts or updates `slot`, returning any displaced `Waker` so callers drop it outside the
-    /// `DiskQueue` mutex.
-    fn register(&mut self, slot: &mut Option<u64>, waker: Waker) -> Option<Waker> {
-        if let Some(id) = *slot
-            && let Some((_, existing)) = self
-                .entries
-                .iter_mut()
-                .find(|(entry_id, _)| *entry_id == id)
-        {
-            return Some(std::mem::replace(existing, waker));
-        }
-        self.next_id += 1;
-        let id = self.next_id;
-        *slot = Some(id);
-        self.entries.push((id, waker));
-        None
-    }
-
-    fn remove(&mut self, id: u64) -> Option<Waker> {
-        self.entries
-            .iter()
-            .position(|(entry_id, _)| *entry_id == id)
-            .map(|idx| self.entries.swap_remove(idx).1)
-    }
-
-    fn take_all(&mut self) -> Vec<Waker> {
-        std::mem::take(&mut self.entries)
-            .into_iter()
-            .map(|(_, waker)| waker)
-            .collect()
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
 
 #[derive(Default)]
 struct WakerChannel {
