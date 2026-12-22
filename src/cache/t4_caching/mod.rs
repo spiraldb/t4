@@ -157,8 +157,15 @@ impl<T> CacheBuilder<T> {
     }
 
     /// Adds a Unix cache file of `capacity` bytes, one per drive. Each file holds as many
-    /// chunks as the smallest has room for. Files take room as blocks are written, and a block
-    /// goes to disk only while every drive keeps 64 MiB and two blocks free.
+    /// chunks as the smallest has room for.
+    ///
+    /// `build` locks each file and fails if the path is replaced while it opens. A file that was
+    /// truncated or replaced since the last run starts the cache cold. While the cache is open, no
+    /// other process may write, truncate, or replace its files: `t4` does not detect that.
+    ///
+    /// Files take room as blocks are written. A block goes to disk only while each filesystem
+    /// keeps 64 MiB and two blocks free. The check is best effort: another writer on the same
+    /// filesystem can still fill it.
     pub fn with_disk_file(mut self, path: impl Into<PathBuf>, capacity: u64) -> Self {
         self.disk_files.push(DiskFile::new(path.into(), capacity));
         self

@@ -8,9 +8,8 @@ use super::locate::HeldBlock;
 use super::test_policy::{Heard, RacesInFlight, TestPolicy};
 use super::*;
 use crate::cache::policy::{
-    Admit, BlockRead, BlockSource, ClockPolicy, DiskHit, FetchRuns, FixedPlacementPolicy, Io,
-    IoEvent, IoPhase, LocatedRead, MemoryVictim, PlannedGet, ReadPlan, Tier, TierSizes,
-    VictimAction,
+    Admit, BlockRead, BlockSource, ClockPolicy, DiskHit, FetchRuns, FixedPlacementPolicy, IoEvent,
+    LocatedRead, MemoryVictim, PlannedGet, ReadPlan, Tier, TierSizes, VictimAction,
 };
 use crate::cache::storage::DiskFile;
 use crate::cache::storage::index::Location;
@@ -892,8 +891,8 @@ fn a_cache_file_takes_room_as_blocks_are_written() {
         let path = Path::new("cache");
         let allocated = || file_system.allocated(path).unwrap();
         let size = file_system.open_existing(path, false).unwrap().size();
-        // Its owner's page, its chunks, and a trailing guard page.
-        assert_eq!(size.unwrap(), 2 * crate::PAGE_SIZE_U64 + 8 * MIB, "sized");
+        // Its owner's page and its chunks.
+        assert_eq!(size.unwrap(), crate::PAGE_SIZE_U64 + 8 * MIB, "sized");
         assert!(allocated() < MIB, "not allocated: {}", allocated());
 
         let data = file_bytes(3 * MIB);
@@ -1634,27 +1633,6 @@ fn discarded_block_coalesces_highly_fragmented_pieces_for_waiter() {
     });
 }
 
-#[derive(Clone, Copy, Debug)]
-enum DiskReadMode {
-    Stay,
-    Promote,
-    NoRoom,
-}
-
-impl DiskReadMode {
-    const ALL: [Self; 3] = [Self::Stay, Self::Promote, Self::NoRoom];
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SeedMode {
-    /// Leaves the last `Add` record pending (unflushed) in the persistence log.
-    PendingLogTail,
-    /// Flushes the live log so all seeded blocks are durably recorded in appended records.
-    FlushedLog,
-    /// Closes and reopens so all seeded blocks live in the rebased log base.
-    Rebased,
-}
-
 struct TruncationFixture {
     file_system: FileSystem,
     disk_chunks: u32,
@@ -1674,19 +1652,18 @@ impl TruncationFixture {
         }
     }
 
-    fn expected_len(&self) -> u64 {
-        CacheFiles::expected_file_len(self.disk_chunks)
-    }
-
-    fn try_open_drives(
+    fn try_open(
         &self,
         names: &[&str],
+        memory_chunks: u32,
+        max_log_bytes: Option<u64>,
+        admit: Admit,
     ) -> crate::io::error::Result<(ObjectCache, Arc<TestPolicy>)> {
         let files: Vec<_> = names
             .iter()
             .map(|name| DiskFile::new((*name).into(), u64::from(self.disk_chunks) * MIB))
             .collect();
-        let disk = CacheFiles::open(
+        let mut disk = CacheFiles::open(
             &self.file_system,
             &files,
             Some(Path::new("cache.log")),
@@ -1694,10 +1671,13 @@ impl TruncationFixture {
             true,
         )?
         .keeping_free(0);
+        if let Some(limit) = max_log_bytes {
+            disk = disk.with_max_log_bytes(std::num::NonZeroU64::new(limit).unwrap());
+        }
         let policy = Arc::new(TestPolicy::new());
-        policy.set_admit(Admit::Disk);
+        policy.set_admit(admit);
         let cache = ObjectCache::new(
-            NonZeroU32::MIN,
+            NonZeroU32::new(memory_chunks).unwrap(),
             disk,
             Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
         )?;
@@ -1705,7 +1685,7 @@ impl TruncationFixture {
     }
 
     fn open_drives(&self, names: &[&str]) -> (ObjectCache, Arc<TestPolicy>) {
-        self.try_open_drives(names).unwrap()
+        self.try_open(names, 1, None, Admit::Disk).unwrap()
     }
 
     fn open_with_max_log_bytes(
@@ -1714,103 +1694,30 @@ impl TruncationFixture {
         max_log_bytes: u64,
         admit: Admit,
     ) -> (ObjectCache, Arc<TestPolicy>) {
-        let file = DiskFile::new("cache".into(), u64::from(self.disk_chunks) * MIB);
-        let disk = CacheFiles::open(
-            &self.file_system,
-            &[file],
-            Some(Path::new("cache.log")),
-            NonZeroU32::new(8).unwrap(),
-            true,
-        )
-        .unwrap()
-        .with_max_log_bytes(std::num::NonZeroU64::new(max_log_bytes).unwrap())
-        .keeping_free(0);
-        let policy = Arc::new(TestPolicy::new());
-        policy.set_admit(admit);
-        let cache = ObjectCache::new(
-            NonZeroU32::new(memory_chunks).unwrap(),
-            disk,
-            Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
-        )
-        .unwrap();
-        (cache, policy)
+        self.try_open(&["cache"], memory_chunks, Some(max_log_bytes), admit)
+            .unwrap()
     }
 
-    fn open(&self) -> (ObjectCache, Arc<TestPolicy>) {
-        self.open_drives(&["cache"])
-    }
-
-    /// Seeds `blocks` of `path` onto disk chunks `0..blocks` according to `mode`.
-    fn seed_blocks(
-        &self,
-        path: &[u8],
-        data: &[u8],
-        blocks: u32,
-        mode: SeedMode,
-    ) -> (ObjectCache, Arc<TestPolicy>) {
-        let size = data.len() as u64;
-        let (cache, policy) = self.open();
-        let file = cache.resolve(path, Some("v1"), size).unwrap();
+    /// Seeds `blocks` of `path` onto disk chunks `0..blocks` and flushes the log.
+    fn seed_blocks(&self, path: &[u8], data: &[u8], blocks: u32) -> (ObjectCache, Arc<TestPolicy>) {
+        let (cache, policy) = self.open_drives(&["cache"]);
+        let file = cache.resolve(path, Some("v1"), data.len() as u64).unwrap();
         for index in 0..blocks {
             let start = u64::from(index) * MIB;
             let (out, _) = read_through(&cache, &file, data, start..start + MIB);
             assert_eq!(out, data[start as usize..(start + MIB) as usize]);
             assert_eq!(disk_chunk(&cache, &file, index), ChunkId::new(index));
         }
-        match mode {
-            SeedMode::PendingLogTail => (cache, policy),
-            SeedMode::FlushedLog => {
-                cache
-                    .tiers
-                    .disk()
-                    .files
-                    .log()
-                    .unwrap()
-                    .changes()
-                    .flush()
-                    .unwrap();
-                assert_eq!(Self::persisted_version_count(&cache), 1);
-                (cache, policy)
-            }
-            SeedMode::Rebased => {
-                drop(cache);
-                let (reopened, policy) = self.open();
-                let file = reopened.resolve(path, Some("v1"), size).unwrap();
-                for index in 0..blocks {
-                    assert_eq!(disk_chunk(&reopened, &file, index), ChunkId::new(index));
-                }
-                assert_eq!(Self::persisted_version_count(&reopened), 1);
-                (reopened, policy)
-            }
-        }
-    }
-
-    fn prepare_read_mode<'c>(
-        cache: &'c ObjectCache,
-        policy: &TestPolicy,
-        mode: DiskReadMode,
-        blocker_bytes: &[u8],
-    ) -> Option<crate::cache::storage::memory::MemoryChunkReader<'c>> {
-        match mode {
-            DiskReadMode::Stay => {
-                policy.set_disk_hit(DiskHit::Stay);
-                None
-            }
-            DiskReadMode::Promote => {
-                policy.set_disk_hit(DiskHit::Promote);
-                None
-            }
-            DiskReadMode::NoRoom => {
-                policy.set_admit(Admit::Memory);
-                policy.set_victim_action(VictimAction::Drop);
-                let blocker = cache.resolve(b"blocker", Some("v1"), MIB).unwrap();
-                read_through(cache, &blocker, blocker_bytes, 0..MIB);
-                let mem = memory_chunk(cache, &blocker, 0);
-                policy.set_disk_hit(DiskHit::Promote);
-                policy.set_admit(Admit::Disk);
-                Some(cache.tiers.memory.read(mem, key(&blocker, 0)).unwrap())
-            }
-        }
+        cache
+            .tiers
+            .disk()
+            .files
+            .log()
+            .unwrap()
+            .changes()
+            .flush()
+            .unwrap();
+        (cache, policy)
     }
 
     fn set_size(&self, name: &str, size: u64) {
@@ -1829,19 +1736,6 @@ impl TruncationFixture {
             .unwrap()
     }
 
-    fn persisted_version_count(cache: &ObjectCache) -> usize {
-        cache
-            .tiers
-            .disk()
-            .files
-            .log()
-            .unwrap()
-            .replay()
-            .unwrap()
-            .versions()
-            .len()
-    }
-
     fn close_for_restart(cache: ObjectCache, abandon_on_restart: bool) {
         #[cfg(all(unix, feature = "object-store"))]
         if abandon_on_restart {
@@ -1851,73 +1745,12 @@ impl TruncationFixture {
         drop(cache);
     }
 
-    fn assert_unexpected_eof(err: crate::io::error::Error, context: &str) {
-        assert!(
-            matches!(
-                err,
-                crate::io::error::Error::Io(ref io_err)
-                    if io_err.kind() == std::io::ErrorKind::UnexpectedEof
-            ),
-            "{context}: expected UnexpectedEof, got {err:?}"
-        );
-    }
-
-    fn assert_quarantined(
-        cache: &ObjectCache,
-        evicted: &[(&CacheableFile<'_>, u32)],
-        expect_empty_log: bool,
-        context: &str,
-    ) {
-        assert!(
-            cache.tiers.disk().files.is_quarantined(),
-            "{context}: disk tier must be quarantined"
-        );
-        assert!(
-            cache.tiers.disk().files.chunks().is_closed(),
-            "{context}: disk tier must be closed"
-        );
-        for &(file, index) in evicted {
-            assert_eq!(
-                location(cache, file, index),
-                None,
-                "{context}: block {index} must be evicted"
-            );
-        }
-        if expect_empty_log {
-            assert_eq!(
-                Self::persisted_version_count(cache),
-                0,
-                "{context}: quarantine sweep must synchronously flush Free records"
-            );
-        }
-    }
-
-    fn assert_live_refetch(
-        cache: &ObjectCache,
-        file: &CacheableFile<'_>,
-        data: &[u8],
-        range: Range<u64>,
-        context: &str,
-    ) {
-        let (out, fetches) = read_through(cache, file, data, range.clone());
-        assert_eq!(
-            fetches.as_slice(),
-            std::slice::from_ref(&range),
-            "{context}: refetched from remote"
-        );
-        assert_eq!(
-            out,
-            data[range.start as usize..range.end as usize],
-            "{context}: returned exact remote bytes"
-        );
-    }
-
     fn assert_cold_restart_refetch(
         &self,
         drives: &[&str],
         path: &[u8],
         data: &[u8],
-        ranges: &[Range<u64>],
+        range: Range<u64>,
         context: &str,
     ) {
         let (cache, policy) = self.open_drives(drives);
@@ -1926,13 +1759,16 @@ impl TruncationFixture {
             "{context}: restart must start cold"
         );
         let file = cache.resolve(path, Some("v1"), data.len() as u64).unwrap();
-        let blocks = (data.len() as u64).div_ceil(MIB) as u32;
-        for index in 0..blocks {
+        for index in 0..(data.len() as u64).div_ceil(MIB) as u32 {
             assert_eq!(location(&cache, &file, index), None);
         }
-        for range in ranges {
-            Self::assert_live_refetch(&cache, &file, data, range.clone(), context);
-        }
+        let (out, fetches) = read_through(&cache, &file, data, range.clone());
+        assert_eq!(
+            fetches.as_slice(),
+            std::slice::from_ref(&range),
+            "{context}"
+        );
+        assert_eq!(out, data[range.start as usize..range.end as usize]);
         cache.check_at_rest().unwrap();
     }
 }
@@ -1945,16 +1781,10 @@ fn cold_restart_and_multi_drive_truncation_guards() {
         // (a) Shortened single cache file starts cold instead of serving zeros.
         {
             let fixture = TruncationFixture::new(2);
-            let (cache, _) = fixture.seed_blocks(b"a", &data, 2, SeedMode::FlushedLog);
+            let (cache, _) = fixture.seed_blocks(b"a", &data, 2);
             drop(cache);
             fixture.set_size("cache", crate::PAGE_SIZE_U64 + MIB);
-            fixture.assert_cold_restart_refetch(
-                &["cache"],
-                b"a",
-                &data,
-                &[0..2 * MIB],
-                "single-drive cold start",
-            );
+            fixture.assert_cold_restart_refetch(&["cache"], b"a", &data, 0..2 * MIB, "shortened");
         }
 
         // (b) A busy second drive prevents resizing a truncated first drive before locking all.
@@ -1963,8 +1793,7 @@ fn cold_restart_and_multi_drive_truncation_guards() {
             {
                 let (cache, _) = fixture.open_drives(&["a", "b"]);
                 let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
-                let (out, _) = read_through(&cache, &file, &data, 0..2 * MIB);
-                assert_eq!(out, data);
+                assert_eq!(read_through(&cache, &file, &data, 0..2 * MIB).0, data);
                 disk_chunk(&cache, &file, 0);
                 disk_chunk(&cache, &file, 1);
             }
@@ -1974,514 +1803,50 @@ fn cold_restart_and_multi_drive_truncation_guards() {
                 .open_existing(Path::new("b"), true)
                 .unwrap();
             lock_b.try_lock().unwrap();
-
-            assert!(
-                matches!(
-                    fixture.try_open_drives(&["a", "b"]),
-                    Err(crate::io::error::Error::Busy)
-                ),
-                "reopen fails with Busy while `b` is locked"
-            );
-            assert_eq!(
-                fixture.size("a"),
-                TruncationFixture::OWNER_PAGE,
-                "failed open must not extend truncated `a` before locking all drives"
-            );
+            assert!(matches!(
+                fixture.try_open(&["a", "b"], 1, None, Admit::Disk),
+                Err(crate::io::error::Error::Busy)
+            ));
+            assert_eq!(fixture.size("a"), TruncationFixture::OWNER_PAGE);
             drop(lock_b);
-            fixture.assert_cold_restart_refetch(
-                &["a", "b"],
-                b"a",
-                &data,
-                &[0..2 * MIB],
-                "post-busy cold start",
-            );
-        }
-
-        // (c) Multi-drive live reads inspect only the serving drive until the corrupt drive
-        // triggers global quarantine and flushes all Free records.
-        {
-            let fixture = TruncationFixture::new(1);
-            let expected_len = fixture.expected_len();
-            let (cache, policy) = fixture.open_drives(&["drive_a", "drive_b"]);
-            policy.set_disk_hit(DiskHit::Stay);
-
-            let file = cache.resolve(b"striped", Some("v1"), 2 * MIB).unwrap();
-            read_through(&cache, &file, &data, 0..MIB);
-            read_through(&cache, &file, &data, MIB..2 * MIB);
-            assert_eq!(disk_chunk(&cache, &file, 0), ChunkId::new(0));
-            assert_eq!(disk_chunk(&cache, &file, 1), ChunkId::new(1));
-            cache
-                .tiers
-                .disk()
-                .files
-                .log()
-                .unwrap()
-                .changes()
-                .flush()
-                .unwrap();
-
-            fixture.set_size("drive_b", expected_len - 1);
-            fixture.set_size("drive_b", expected_len);
-
-            let (out_0, fetches_0) = read_through(&cache, &file, &data, 0..MIB);
-            assert!(fetches_0.is_empty());
-            assert_eq!(out_0, data[..MIB as usize]);
-            assert!(!cache.tiers.disk().files.is_quarantined());
-
-            let err = block_on(cache.read(&file, MIB..2 * MIB, None, &FetchRuns::default()))
-                .expect_err("corrupt drive_b read must fail");
-            TruncationFixture::assert_unexpected_eof(err, "corrupt drive_b");
-            TruncationFixture::assert_quarantined(
-                &cache,
-                &[(&file, 0), (&file, 1)],
-                true,
-                "corrupt drive_b",
-            );
-            cache.check_at_rest().unwrap();
+            fixture.assert_cold_restart_refetch(&["a", "b"], b"a", &data, 0..2 * MIB, "post-busy");
         }
     });
 }
 
-#[derive(Clone, Copy, Debug)]
-enum LiveTruncationCase {
-    ReadSibling { restore_size: bool },
-    DirectDiskAdmission { rebased: bool, restore_size: bool },
-    BackgroundVictimWrite,
-    FailedQuarantineLogAppend { truncated_len: u64 },
-}
-
 #[test]
-fn live_truncation_quarantine_and_cold_restart_matrix() {
+fn live_disk_read_eof_evicts_only_the_failed_chunk() {
     crate::io::test_schedule::TestSchedule::once(|| {
-        let owner_page = TruncationFixture::OWNER_PAGE;
-        let expected_len = CacheFiles::expected_file_len(2);
-        let data_2m = file_bytes(2 * MIB);
-        let data_a = vec![0x77u8; MIB as usize];
-        let data_c = vec![0x3Cu8; MIB as usize];
-        let data_d = vec![0x6Du8; MIB as usize];
+        let data = file_bytes(2 * MIB);
+        let fixture = TruncationFixture::new(2);
+        let (cache, policy) = fixture.seed_blocks(b"a", &data, 2);
+        policy.set_disk_hit(DiskHit::Stay);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
 
-        let cases = [
-            LiveTruncationCase::ReadSibling {
-                restore_size: false,
-            },
-            LiveTruncationCase::ReadSibling { restore_size: true },
-            LiveTruncationCase::DirectDiskAdmission {
-                rebased: false,
-                restore_size: false,
-            },
-            LiveTruncationCase::DirectDiskAdmission {
-                rebased: true,
-                restore_size: true,
-            },
-            LiveTruncationCase::BackgroundVictimWrite,
-            LiveTruncationCase::FailedQuarantineLogAppend {
-                truncated_len: owner_page,
-            },
-            LiveTruncationCase::FailedQuarantineLogAppend {
-                truncated_len: expected_len - 1,
-            },
-        ];
+        // Shorten the file so chunk 1 hits 0-byte EOF while chunk 0 remains intact.
+        fixture.set_size("cache", TruncationFixture::OWNER_PAGE + MIB);
+        let err = block_on(cache.read(&file, MIB..2 * MIB, None, &FetchRuns::default()))
+            .expect_err("truncated chunk 1 read must fail with UnexpectedEof");
+        assert!(matches!(
+            err,
+            crate::io::error::Error::Io(ref io_err)
+                if io_err.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        assert_eq!(location(&cache, &file, 1), None);
+        assert!(matches!(
+            location(&cache, &file, 0),
+            Some(Location::Disk(_))
+        ));
+        assert!(!cache.tiers.disk().files.chunks().is_closed());
 
-        for case in cases {
-            for &abandon_on_restart in TruncationFixture::RESTART_MODES {
-                let ctx = format!("{case:?} abandon={abandon_on_restart}");
-                let fixture = TruncationFixture::new(2);
-                let (seed_data, blocks, seed_mode) = match case {
-                    LiveTruncationCase::ReadSibling {
-                        restore_size: false,
-                    } => (data_2m.as_slice(), 2, SeedMode::PendingLogTail),
-                    LiveTruncationCase::ReadSibling { restore_size: true } => {
-                        (data_2m.as_slice(), 2, SeedMode::Rebased)
-                    }
-                    LiveTruncationCase::DirectDiskAdmission { rebased, .. } => (
-                        data_a.as_slice(),
-                        1,
-                        if rebased {
-                            SeedMode::Rebased
-                        } else {
-                            SeedMode::FlushedLog
-                        },
-                    ),
-                    LiveTruncationCase::BackgroundVictimWrite => {
-                        (data_a.as_slice(), 1, SeedMode::FlushedLog)
-                    }
-                    LiveTruncationCase::FailedQuarantineLogAppend { .. } => {
-                        (data_a.as_slice(), 1, SeedMode::Rebased)
-                    }
-                };
-
-                {
-                    let (cache, policy) = fixture.seed_blocks(b"a", seed_data, blocks, seed_mode);
-                    let file_a = cache
-                        .resolve(b"a", Some("v1"), seed_data.len() as u64)
-                        .unwrap();
-
-                    match case {
-                        LiveTruncationCase::ReadSibling { restore_size } => {
-                            fixture.set_size("cache", owner_page);
-                            let err = block_on(cache.read(
-                                &file_a,
-                                MIB..2 * MIB,
-                                None,
-                                &FetchRuns::default(),
-                            ))
-                            .expect_err("truncated sibling read must fail");
-                            TruncationFixture::assert_unexpected_eof(err, &ctx);
-                            TruncationFixture::assert_quarantined(
-                                &cache,
-                                &[(&file_a, 0), (&file_a, 1)],
-                                true,
-                                &ctx,
-                            );
-                            assert_eq!(cache.tiers.disk().files.chunks().free_count(), 2);
-                            if restore_size {
-                                fixture.set_size("cache", expected_len);
-                            } else {
-                                TruncationFixture::assert_live_refetch(
-                                    &cache,
-                                    &file_a,
-                                    seed_data,
-                                    MIB..2 * MIB,
-                                    &ctx,
-                                );
-                                TruncationFixture::assert_live_refetch(
-                                    &cache,
-                                    &file_a,
-                                    seed_data,
-                                    0..MIB,
-                                    &ctx,
-                                );
-                                assert_eq!(location(&cache, &file_a, 0), None);
-                                assert_eq!(location(&cache, &file_a, 1), None);
-                                assert_eq!(fixture.size("cache"), owner_page);
-                            }
-                        }
-                        LiveTruncationCase::DirectDiskAdmission { restore_size, .. } => {
-                            fixture.set_size("cache", owner_page);
-                            let file_c = cache.resolve(b"c", Some("v1"), MIB).unwrap();
-                            let (out_c, _) = read_through(&cache, &file_c, &data_c, 0..MIB);
-                            assert_eq!(out_c, data_c);
-                            assert_eq!(location(&cache, &file_c, 0), None, "{ctx}");
-                            TruncationFixture::assert_quarantined(
-                                &cache,
-                                &[(&file_a, 0)],
-                                true,
-                                &ctx,
-                            );
-                            assert_eq!(fixture.size("cache"), owner_page);
-                            if restore_size {
-                                fixture.set_size("cache", expected_len);
-                            } else {
-                                TruncationFixture::assert_live_refetch(
-                                    &cache,
-                                    &file_a,
-                                    seed_data,
-                                    0..MIB,
-                                    &ctx,
-                                );
-                                assert_eq!(fixture.size("cache"), owner_page);
-                            }
-                        }
-                        LiveTruncationCase::BackgroundVictimWrite => {
-                            let file_c = cache.resolve(b"c", Some("v1"), MIB).unwrap();
-                            policy.set_admit(Admit::Memory);
-                            policy.set_victim_action(VictimAction::ToDisk);
-                            let (out_c, _) = read_through(&cache, &file_c, &data_c, 0..MIB);
-                            assert_eq!(out_c, data_c);
-                            memory_chunk(&cache, &file_c, 0);
-
-                            fixture.set_size("cache", owner_page);
-                            let file_d = cache.resolve(b"d", Some("v1"), MIB).unwrap();
-                            let (out_d, _) = read_through(&cache, &file_d, &data_d, 0..MIB);
-                            assert_eq!(out_d, data_d);
-
-                            TruncationFixture::assert_quarantined(
-                                &cache,
-                                &[(&file_a, 0)],
-                                true,
-                                &ctx,
-                            );
-                            assert_eq!(fixture.size("cache"), owner_page);
-                            TruncationFixture::assert_live_refetch(
-                                &cache,
-                                &file_a,
-                                seed_data,
-                                0..MIB,
-                                &ctx,
-                            );
-                            assert_eq!(fixture.size("cache"), owner_page);
-                        }
-                        LiveTruncationCase::FailedQuarantineLogAppend { truncated_len } => {
-                            let log_before =
-                                fixture.file_system.read(Path::new("cache.log")).unwrap();
-                            cache
-                                .tiers
-                                .disk()
-                                .files
-                                .log()
-                                .unwrap()
-                                .fail_appends_with_read_only_fd();
-                            fixture.set_size("cache", truncated_len);
-
-                            let file_c = cache.resolve(b"c", Some("v1"), MIB).unwrap();
-                            let (out_c, _) = read_through(&cache, &file_c, &data_c, 0..MIB);
-                            assert_eq!(out_c, data_c);
-                            TruncationFixture::assert_quarantined(
-                                &cache,
-                                &[(&file_a, 0)],
-                                false,
-                                &ctx,
-                            );
-                            assert_eq!(
-                                fixture.file_system.read(Path::new("cache.log")).unwrap(),
-                                log_before,
-                                "{ctx}: failed append must leave persistence log unchanged"
-                            );
-                            fixture.set_size("cache", expected_len);
-                            assert!(
-                                !cache.tiers.disk().files.verify_all_intact(),
-                                "{ctx}: truncation observation stays latched after size restore"
-                            );
-                        }
-                    }
-
-                    cache.check_at_rest().unwrap();
-                    TruncationFixture::close_for_restart(cache, abandon_on_restart);
-                }
-
-                if blocks == 2 {
-                    fixture.assert_cold_restart_refetch(
-                        &["cache"],
-                        b"a",
-                        seed_data,
-                        &[0..MIB, MIB..2 * MIB],
-                        &ctx,
-                    );
-                } else {
-                    fixture.assert_cold_restart_refetch(
-                        &["cache"],
-                        b"a",
-                        seed_data,
-                        &[0..MIB],
-                        &ctx,
-                    );
-                }
-            }
-        }
-    });
-}
-
-#[derive(Clone, Copy, Debug)]
-enum ReadTruncationCase {
-    ShortReadBeforeGuard,
-    UnobservedTruncateAndRestore { truncated_len: u64 },
-    PinnedReaderAcrossQuarantineAndZeroExtend,
-    NoRoomHookOnDiskReadStart { restore_size: bool },
-}
-
-#[test]
-fn live_disk_read_truncation_and_zero_extension_matrix() {
-    struct OnDiskReadStart<F>(Mutex<Option<F>>);
-
-    impl<F: FnOnce() + Send> ReadPolicy for OnDiskReadStart<F> {
-        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
-            FetchRuns::default().plan(read)
-        }
-
-        fn on_io(&self, event: &IoEvent<'_>) {
-            if matches!(
-                (event.io(), event.phase()),
-                (Io::DiskRead { .. }, IoPhase::Started)
-            ) && let Some(inject) = self.0.lock().unwrap().take()
-            {
-                inject();
-            }
-        }
-    }
-
-    crate::io::test_schedule::TestSchedule::once(|| {
-        let owner_page = TruncationFixture::OWNER_PAGE;
-        let expected_len = CacheFiles::expected_file_len(2);
-        let data_2m = file_bytes(2 * MIB);
-        let data_a = vec![0x77u8; MIB as usize];
-        let data_b = vec![0x55u8; MIB as usize];
-
-        let cases = [
-            ReadTruncationCase::ShortReadBeforeGuard,
-            ReadTruncationCase::UnobservedTruncateAndRestore {
-                truncated_len: owner_page,
-            },
-            ReadTruncationCase::UnobservedTruncateAndRestore {
-                truncated_len: expected_len - 1,
-            },
-            ReadTruncationCase::PinnedReaderAcrossQuarantineAndZeroExtend,
-            ReadTruncationCase::NoRoomHookOnDiskReadStart {
-                restore_size: false,
-            },
-            ReadTruncationCase::NoRoomHookOnDiskReadStart { restore_size: true },
-        ];
-
-        for case in cases {
-            let modes: &[DiskReadMode] = match case {
-                ReadTruncationCase::NoRoomHookOnDiskReadStart { .. } => &[DiskReadMode::NoRoom],
-                _ => &DiskReadMode::ALL,
-            };
-            for &mode in modes {
-                let ctx = format!("{case:?} mode={mode:?}");
-                let fixture = TruncationFixture::new(2);
-                let (seed_data, blocks) = match case {
-                    ReadTruncationCase::PinnedReaderAcrossQuarantineAndZeroExtend => {
-                        (data_2m.as_slice(), 2)
-                    }
-                    _ => (data_a.as_slice(), 1),
-                };
-                let (cache, policy) =
-                    fixture.seed_blocks(b"a", seed_data, blocks, SeedMode::FlushedLog);
-                let file = cache
-                    .resolve(b"a", Some("v1"), seed_data.len() as u64)
-                    .unwrap();
-                let memory_pin =
-                    TruncationFixture::prepare_read_mode(&cache, &policy, mode, &data_b);
-
-                match case {
-                    ReadTruncationCase::ShortReadBeforeGuard => {
-                        fixture.set_size("cache", crate::PAGE_SIZE_U64);
-                        let err = block_on(cache.read(&file, 0..MIB, None, &FetchRuns::default()))
-                            .expect_err("shortened disk read must fail");
-                        TruncationFixture::assert_unexpected_eof(err, &ctx);
-                        TruncationFixture::assert_quarantined(&cache, &[(&file, 0)], true, &ctx);
-                        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 2, "{ctx}");
-                        fixture.set_size("cache", expected_len);
-                    }
-                    ReadTruncationCase::UnobservedTruncateAndRestore { truncated_len } => {
-                        fixture.set_size("cache", truncated_len);
-                        fixture.set_size("cache", expected_len);
-                        let err = block_on(cache.read(&file, 0..MIB, None, &FetchRuns::default()))
-                            .expect_err("unobserved truncate+restore must fail live read");
-                        TruncationFixture::assert_unexpected_eof(err, &ctx);
-                        TruncationFixture::assert_quarantined(&cache, &[(&file, 0)], true, &ctx);
-                    }
-                    ReadTruncationCase::PinnedReaderAcrossQuarantineAndZeroExtend => {
-                        let reads = FetchRuns::default();
-                        let (mut read_a, work_a) = cache
-                            .start_planned_read(&file, 0..MIB, None, &reads)
-                            .unwrap();
-                        assert!(read_a.fetches().is_empty(), "{ctx}: chunk 0 pinned");
-
-                        fixture.set_size("cache", owner_page);
-                        assert!(
-                            block_on(cache.read(&file, MIB..2 * MIB, None, &reads)).is_err(),
-                            "{ctx}: block_b detects truncation"
-                        );
-                        fixture.set_size("cache", expected_len);
-
-                        let err = block_on(work_a.finish(&mut read_a, None))
-                            .expect_err("pinned reader must reject bytes after zero-extension");
-                        TruncationFixture::assert_unexpected_eof(err, &ctx);
-                        TruncationFixture::assert_quarantined(
-                            &cache,
-                            &[(&file, 0), (&file, 1)],
-                            true,
-                            &ctx,
-                        );
-                        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 2, "{ctx}");
-                    }
-                    ReadTruncationCase::NoRoomHookOnDiskReadStart { restore_size } => {
-                        assert!(memory_pin.is_some());
-                        let fs = fixture.file_system.clone();
-                        let triggered = Arc::new(crate::io::sync::atomic::AtomicBool::new(false));
-                        let triggered_in_hook = Arc::clone(&triggered);
-                        let reads = OnDiskReadStart(Mutex::new(Some(move || {
-                            triggered_in_hook
-                                .store(true, crate::io::sync::atomic::Ordering::SeqCst);
-                            let file = fs.open_existing(Path::new("cache"), true).unwrap();
-                            file.set_size(owner_page).unwrap();
-                            if restore_size {
-                                file.set_size(expected_len).unwrap();
-                            }
-                        })));
-                        let err = block_on(cache.read(&file, 0..MIB, None, &reads))
-                            .expect_err("NoRoom fallback must reject truncated read");
-                        assert!(
-                            triggered.load(crate::io::sync::atomic::Ordering::SeqCst),
-                            "{ctx}: NoRoom disk read hook must fire"
-                        );
-                        TruncationFixture::assert_unexpected_eof(err, &ctx);
-                        TruncationFixture::assert_quarantined(&cache, &[(&file, 0)], true, &ctx);
-                    }
-                }
-
-                drop(memory_pin);
-                TruncationFixture::assert_live_refetch(&cache, &file, seed_data, 0..MIB, &ctx);
-                cache.check_at_rest().unwrap();
-            }
-        }
-    });
-}
-
-#[test]
-fn an_in_flight_disk_write_racing_live_truncation_never_hides_truncation_or_serves_zeros() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let owner_page = TruncationFixture::OWNER_PAGE;
-        let expected_len = CacheFiles::expected_file_len(2);
-        let data_0 = vec![0x77u8; MIB as usize];
-        let data_1 = vec![0x55u8; MIB as usize];
-        let mut data = Vec::with_capacity((2 * MIB) as usize);
-        data.extend_from_slice(&data_0);
-        data.extend_from_slice(&data_1);
-
-        for mode in DiskReadMode::ALL {
-            for &abandon_on_restart in TruncationFixture::RESTART_MODES {
-                let ctx = format!("mode={mode:?} abandon={abandon_on_restart}");
-                let fixture = TruncationFixture::new(2);
-                {
-                    let (cache, policy) = fixture.seed_blocks(b"a", &data, 1, SeedMode::Rebased);
-                    let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
-                    let memory_pin =
-                        TruncationFixture::prepare_read_mode(&cache, &policy, mode, &data_1);
-
-                    // Pause `write_at` on drive 0, submit chunk 1, and wait until it is in flight.
-                    let pause = cache.tiers.disk().files.pause_next_write(0);
-                    let mut write_1 =
-                        block_on(cache.read(&file, MIB..2 * MIB, None, &FetchRuns::default()))
-                            .unwrap();
-                    assert_eq!(write_1.fetches(), [MIB..2 * MIB]);
-                    block_on(cache.take_fetched(&mut write_1, MIB..2 * MIB, &data_1)).unwrap();
-                    assert_eq!(write_1.into_bytes().unwrap(), data_1);
-                    pause.wait_until_started();
-
-                    // Pin chunk 0, inject truncation, then let chunk 1's write finish.
-                    let reads = FetchRuns::default();
-                    let (mut read_0, work_0) = cache
-                        .start_planned_read(&file, 0..MIB, None, &reads)
-                        .unwrap();
-                    assert!(read_0.fetches().is_empty(), "{ctx}: chunk 0 pinned");
-                    fixture.set_size("cache", owner_page);
-                    pause.resume();
-                    cache.wait_for_disk_writes();
-
-                    assert_eq!(fixture.size("cache"), owner_page + 2 * MIB, "{ctx}");
-                    assert!(owner_page + 2 * MIB < expected_len);
-                    TruncationFixture::assert_quarantined(
-                        &cache,
-                        &[(&file, 0), (&file, 1)],
-                        true,
-                        &ctx,
-                    );
-
-                    let err = block_on(work_0.finish(&mut read_0, None))
-                        .expect_err("pinned reader must reject zeroed chunk after raced write");
-                    TruncationFixture::assert_unexpected_eof(err, &ctx);
-                    assert_eq!(location(&cache, &file, 0), None, "{ctx}");
-                    drop(memory_pin);
-
-                    TruncationFixture::assert_live_refetch(&cache, &file, &data, 0..MIB, &ctx);
-                    cache.check_at_rest().unwrap();
-                    TruncationFixture::close_for_restart(cache, abandon_on_restart);
-                }
-                fixture.assert_cold_restart_refetch(&["cache"], b"a", &data, &[0..MIB], &ctx);
-            }
-        }
+        let (out0, fetches0) = read_through(&cache, &file, &data, 0..MIB);
+        assert!(fetches0.is_empty() && out0 == data[..MIB as usize]);
+        let (out1, fetches1) = read_through(&cache, &file, &data, MIB..2 * MIB);
+        assert_eq!(
+            (fetches1, out1),
+            (vec![MIB..2 * MIB], data[MIB as usize..].to_vec())
+        );
+        cache.check_at_rest().unwrap();
     });
 }
 

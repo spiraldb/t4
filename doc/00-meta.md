@@ -30,12 +30,12 @@ The project removed numbers `01` and `02` before the cache pivot, so the index s
 
 - [`00-meta.md`](00-meta.md): overview, performance goals, platform targets, verification summary, and document index.
 - [`03-cache.md`](03-cache.md): core cache architecture, memory and disk tiers, metadata and index, placement policies, write-through, `T4Caching`, and `RemoteCache`.
-- [`04-multi-device.md`](04-multi-device.md): disk tier, multi-device chunk striping, `io_uring`, `O_DIRECT`, guard pages, and free-space headroom.
+- [`04-multi-device.md`](04-multi-device.md): disk tier, multi-device chunk striping, `io_uring`, `O_DIRECT`, owner pages, and free-space headroom.
 - [`05-network.md`](05-network.md): remote HTTPS transport measurements (`object_store` HTTP vs. kTLS) and `FetchedBlocks` streaming into memory.
 - [`06-read-modes.md`](06-read-modes.md): read intents, `ReadPolicy`, `GetQueue`, straggler racing, and stall timeouts.
 - [`11-shared-mode.md`](11-shared-mode.md): Unix multiprocess cache sharing over Unix sockets and shared memory.
 - [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md): Shuttle seeded concurrency tests (Probabilistic Concurrency Testing, PCT), simulated OS boundaries, and real-OS coverage inventory.
-- [`13-persistence.md`](13-persistence.md): boot-scoped persistence log, online compaction, `shutdown()`, and truncation quarantine.
+- [`13-persistence.md`](13-persistence.md): boot-scoped persistence log, online compaction, `shutdown()`, and cache-file verification at open.
 - [`14-simulation-and-verification.md`](14-simulation-and-verification.md): deterministic simulation engine (`t4::sim`), reference models, Loom, Miri, Verus, fuzzing, and CI verification gates.
 
 Related crate and harness guides:

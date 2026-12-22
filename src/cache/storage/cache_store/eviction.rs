@@ -7,7 +7,7 @@ use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
 use crate::cache::storage::index::{Location, PlannedBlock};
 use crate::cache::storage::memory::{MemoryChunkReader, MemoryChunkWriter};
 use crate::cache::{BlockKey, ChunkId};
-use crate::io::error::{Error, Result};
+use crate::io::error::Result;
 
 use super::disk_writer::{LandedBlock, PendingWrite};
 use super::{ObjectCache, Tiers};
@@ -44,11 +44,10 @@ impl ObjectCache {
         {
             Ok(filled) => filled,
             Err(err) => {
-                tiers.quarantine_disk_read_error(on_disk, &err);
+                tiers.evict_disk_reader(on_disk);
                 return Err(err);
             }
         };
-        tiers.ensure_disk_reader_intact(&on_disk)?;
         let block = on_disk.block();
         let in_memory = lent.publish(filled, block);
         let (from, to) = (
@@ -69,10 +68,6 @@ impl ObjectCache {
         } else {
             in_memory.unpublish();
             drop(changes);
-            if tiers.disk().files.is_quarantined() {
-                tiers.quarantine_disk();
-                return Err(CacheFiles::truncated_error());
-            }
         }
         Ok(Promotion::InMemory(in_memory))
     }
@@ -100,18 +95,24 @@ impl Tiers {
         self.memory.allocate()
     }
 
-    /// Checks that the disk tier exists, its cache files remain intact (quarantining and flushing
-    /// `Free`s if truncated), and every drive retains headroom for a block.
+    /// Checks that the disk tier exists, is open, and every drive retains headroom for a block.
     pub(super) fn takes_disk_block(&self) -> bool {
-        self.verify_disk_intact() && self.disk().files.takes_a_block()
+        self.disk
+            .as_ref()
+            .is_some_and(|disk| disk.files.takes_a_block())
     }
 
     /// Evicts nothing if the tier takes no block: a freed chunk keeps its room in the file.
+    #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn allocate_disk(&self) -> Option<DiskChunkWriter<'_>> {
         let files = &self.disk.as_ref()?.files;
         if !files.takes_a_block() {
             return None;
         }
+        self.allocate_disk_chunk(files)
+    }
+
+    fn allocate_disk_chunk<'a>(&'a self, files: &'a CacheFiles) -> Option<DiskChunkWriter<'a>> {
         for _ in 0..Self::EVICTION_ROUNDS {
             if let Some(writer) = files.chunks().allocate() {
                 return Some(writer);
@@ -176,19 +177,10 @@ impl Tiers {
     pub(super) async fn write_disk_batch(&self, batch: Vec<PendingWrite>) {
         let mut batch_victims = super::disk_writer::UnwindVictims::new(self, &batch);
         let files = &self.disk().files;
+        let mut headroom = files.begin_disk_batch();
         let mut moves = Vec::new();
         let mut writes = Vec::new();
         let mut kept = Vec::new();
-        if !self.verify_disk_intact() {
-            for write in batch {
-                match write {
-                    PendingWrite::Victim { chunk, block } => kept.push((chunk, block)),
-                    PendingWrite::Landed(landed) => self.leave_uncached(landed),
-                }
-            }
-            batch_victims.return_kept(kept);
-            return;
-        }
         for write in batch {
             let moving = match write {
                 PendingWrite::Victim { chunk, block } => match self.memory.read(chunk, block) {
@@ -208,7 +200,13 @@ impl Tiers {
                 self.discard_unlogged(moving);
                 continue;
             }
-            let Some(writer) = self.allocate_disk() else {
+            let writer = if !files.chunks().is_closed() && headroom.has_free_space() {
+                self.allocate_disk_chunk(files)
+                    .filter(|writer| headroom.try_reserve(writer.position().file()))
+            } else {
+                None
+            };
+            let Some(writer) = writer else {
                 self.leave_unmoved(moving, &mut kept);
                 continue;
             };
@@ -239,35 +237,28 @@ impl Tiers {
                 .is_ok()
         });
         if !frees_logged {
+            drop(headroom);
             files.chunks().close();
             leave_all(moves, &mut kept);
             batch_victims.return_kept(kept);
             return;
         }
         if writes.is_empty() {
+            drop(headroom);
             leave_all(moves, &mut kept);
             self.compact_log_if_needed();
             batch_victims.return_kept(kept);
             return;
         }
+        headroom.mark_writes_submitted();
         let write_ok = files.write_batch(writes).await.is_ok();
-        if !self.verify_disk_intact() {
-            leave_all(moves, &mut kept);
-            batch_victims.return_kept(kept);
-            return;
-        }
+        drop(headroom);
         if !write_ok {
             leave_all(moves, &mut kept);
             self.compact_log_if_needed();
             batch_victims.return_kept(kept);
             return;
         }
-        let Some(unquarantined) = files.hold_unquarantined() else {
-            self.quarantine_disk();
-            leave_all(moves, &mut kept);
-            batch_victims.return_kept(kept);
-            return;
-        };
         let mut admitted = Vec::with_capacity(moves.len());
         let mut retired_unlogged = Vec::new();
         let mut changes = files.log().map(|log| log.changes());
@@ -306,7 +297,6 @@ impl Tiers {
             }
         }
         drop(changes);
-        drop(unquarantined);
         for moving in retired_unlogged {
             self.discard_unlogged(moving);
         }
@@ -333,7 +323,6 @@ impl Tiers {
     pub(super) fn compact_log_if_needed(&self) {
         let files = &self.disk().files;
         if let Some(log) = files.log()
-            && !files.is_quarantined()
             && log.compact_if_needed(&self.paths).is_err()
         {
             files.chunks().close();
@@ -367,55 +356,9 @@ impl Tiers {
         self.evict_disk_reader(victim)
     }
 
-    /// Returns `true` if the disk tier exists and every cache file retains its trailing guard
-    /// stamp. Otherwise runs the one-time truncation quarantine (or waits for it to finish) and
-    /// returns `false`.
-    fn verify_disk_intact(&self) -> bool {
-        let Some(disk) = &self.disk else {
-            return false;
-        };
-        if disk.files.verify_all_intact() {
-            return true;
-        }
-        self.quarantine_disk();
-        false
-    }
-
-    /// Verifies that `reader`'s serving drive retains its trailing guard stamp (and the disk tier
-    /// has not been quarantined), quarantining the disk tier if not.
-    pub(super) fn ensure_disk_reader_intact(&self, reader: &DiskChunkReader<'_>) -> Result<()> {
-        if self
-            .disk()
-            .files
-            .verify_drive_intact(reader.position().file())
-        {
-            Ok(())
-        } else {
-            self.quarantine_disk();
-            Err(CacheFiles::truncated_error())
-        }
-    }
-
-    /// Evicts the disk chunk whose read failed. On a short read (`UnexpectedEof`), quarantines
-    /// the disk tier and atomically sweeps every published disk chunk under one log guard so no
-    /// later write can extend a shortened cache file across still-indexed chunks.
-    pub(super) fn quarantine_disk_read_error(&self, victim: DiskChunkReader<'_>, err: &Error) {
-        if matches!(err, Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof) {
-            self.quarantine_disk();
-        } else {
-            self.evict_disk_reader(victim);
-        }
-    }
-
-    fn quarantine_disk(&self) {
-        self.disk().files.quarantine(|block, chunk| {
-            self.blocks.remove_if(block, Location::Disk(chunk));
-        });
-    }
-
     /// Evicts the disk chunk pinned by `victim`, logging `Free` if this call closed it,
     /// and releases the reader pin.
-    fn evict_disk_reader(&self, victim: DiskChunkReader<'_>) -> bool {
+    pub(super) fn evict_disk_reader(&self, victim: DiskChunkReader<'_>) -> bool {
         let files = &self.disk().files;
         let mut changes = files.log().map(|log| log.changes());
         let chunk = victim.chunk();

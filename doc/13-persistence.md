@@ -14,7 +14,7 @@ pending disk writes and seal the log (`AppendState::Sealed`).
 | Process termination | Stage 1 (snapshot, superseded) | Stage 2 (current log) |
 |---|---|---|
 | Clean drop or `shutdown().await` | Warm | Warm |
-| `SIGKILL` or process crash | Cold | Warm (at most 32 MiB lost) |
+| `SIGKILL` or process crash | Cold | Warm (at most 48 MiB lost) |
 | Any exit followed by host reboot | Warm after clean drop, else cold | Cold |
 
 ## Terms
@@ -26,7 +26,7 @@ pending disk writes and seal the log (`AppendState::Sealed`).
 | **Record** | Checksummed batch of entries: 12-byte header (`[len, body_crc32c, header_crc32c]`) followed by encoded entries (at most `16 MiB` per record body) |
 | **Entry** | `Path` (path, `e_tag`, size, version ID), `Add` (version ID, block index, chunk), or `Free` (chunk) |
 | **Batch** | Up to `min(16, queue_depth)` blocks written to disk together, one batch at a time |
-| **Owner & guard pages** | First 4 KiB page and trailing 4 KiB guard page (`CacheFiles::GUARD_PAGE`) of every cache file, stamped with a 16-byte owner ID and `b"t4 owner"` magic |
+| **Owner page** | First 4 KiB page (`CacheFileOwner::PAGE`) of every cache file, stamped with `b"t4 owner"` magic and a 16-byte owner ID |
 
 ## Decisions
 
@@ -66,8 +66,9 @@ pending disk writes and seal the log (`AppendState::Sealed`).
 
 4. **Appends never call `fsync`.** After a process dies, the OS page cache
    retains appended log bytes, and completed direct-I/O chunk writes are
-   already on the drive. A `SIGKILL` loses at most the in-flight batch plus
-   queued pending blocks (at most 32 MiB to refetch).
+   already on the drive. A `SIGKILL` loses at most the last written batch
+   awaiting piggybacked `Add` entries, the batch in flight, and the queued
+   batch waiting behind it (at most 48 MiB to refetch).
 
 5. **Log lifetime is scoped to one host boot.** A machine crash can lose dirty
    page-cache bytes or reorder volatile drive writes, which breaks the
@@ -96,9 +97,12 @@ pending disk writes and seal the log (`AppendState::Sealed`).
      `shutdown().await` synchronously stops the writer, drains queued writes,
      and closes disk allocation. It then seals the log (or calls
      `mark_failed()` if the writer failed), ignoring persistence I/O errors.
-     In simulation mode (`--features simulation`), `Drop` simulates process
-     termination and skips draining and flushing. Only `shutdown().await`
-     performs a clean shutdown in simulation mode.
+     If the last handle drops inside a waker running on `t4-io-worker`, `Drop`
+     skips waiting and log sealing: it marks the log failed, closes disk
+     allocation, and stops the writer asynchronously so it cannot deadlock
+     against the worker. In simulation mode (`--features simulation`), `Drop`
+     simulates process termination and skips draining and flushing. Only
+     `shutdown().await` performs a clean shutdown in simulation mode.
    - **Startup rebase:** When a new cache opens and replays a valid log, it
      writes a fresh base file stamped with the current boot ID (`<log>.tmp`
      renamed over `<log>`) before writing any chunk. When replay fails or no
@@ -218,33 +222,36 @@ pending disk writes and seal the log (`AppendState::Sealed`).
     are unavailable, `t4` deletes any stale log and runs without persistence.
     Legacy `.snapshot` files from Stage 1 are ignored.
 
-13. **Owner and guard pages catch stale logs and live file truncation.** A
-    cache file can be shared across different file sets in the same boot. For
-    example, a cache on `[a, b]` logs to `a.log`. A later cache on `[b]`
-    starts cold, overwrites `b`'s chunks, and leaves `a.log` stale. External
-    processes can also truncate or zero-extend live cache files.
+13. **Owner pages and file-length checks catch stale logs and offline truncation at open.**
+    A cache file can be shared across different file sets in the same boot. For
+    example, a cache on `[a, b]` logs to `a.log`. A later cache on `[b]` starts
+    cold, overwrites `b`'s chunks, and leaves `a.log` stale. External processes
+    can also truncate or replace cache files between runs.
 
-    To close both hazards, every cache file expects length
-    `CacheFileOwner::PAGE + chunks_per_file * 1 MiB + CacheFiles::GUARD_PAGE`:
+    Every cache file expects length
+    `CacheFileOwner::PAGE + chunks_per_file * 1 MiB`:
     - **Leading owner page (offset 0, 4 KiB):** The page starts with a
       24-byte stamp `[b"t4 owner", owner_id]` where `owner_id` is 16 random
       bytes. Any cold build stamps fresh owners on all files before writing
       any chunk and records each file's owner in `LogBase`.
-    - **Trailing guard page (final 4 KiB):** The page ends with the 24-byte
-      stamp `[owner_id, b"t4 owner"]` at the last 24 bytes of the file. No
-      chunk write reaches the guard page, so an in-flight write cannot
-      re-extend a truncated file to its expected length. Even a 1-byte
-      truncation removes the non-zero trailing `'r'` byte, so later
-      zero-extension still fails the guard check.
-    - **Live checks and quarantine:** `DriveHeadroom` checks drive free space
-      (`64 MiB + 2 MiB`) and the trailing guard stamp through a buffered
-      descriptor (`guard_matches_on_buffered_fd`). The page cache keeps that
-      stamp warm without extra NVMe reads. On any truncation or
-      `UnexpectedEof` disk read error, `CacheFiles::quarantine` latches
-      monotonic quarantine (`is_quarantined()`) and closes disk allocation.
-      It then unpublishes every published disk chunk, removes its index
-      entry, and flushes `Free` records to the log. Non-truncation disk read
-      errors evict only the affected chunk (`quarantine_disk_read_error`).
+    - **At open:** After taking `flock`, `CacheFiles::open_file` verifies that
+      each pathname still resolves to the locked inode and fails `build` if the
+      path was replaced during open. If every file has length at least
+      `expected_len` and matches the `LogBase` owner stamp on its leading page
+      (`CacheFileOwner::of`), replay proceeds; otherwise the cache claims all
+      files with a fresh owner and starts cold.
+    - **While open:** The running cache (or shared-mode owner) must exclusively
+      own its cache files. No other process may write, truncate, or replace
+      them while open: `t4` does not detect external modifications at runtime.
+      Any live disk read error (`EIO` or a short read returning
+      `UnexpectedEof`) evicts only the failed chunk (`evict_disk_reader`), so
+      the read falls back to the remote store while the disk tier stays open.
+    - **Free space:** Before writing a batch, `DriveHeadroom` checks that every
+      distinct filesystem has at least `64 MiB` plus two blocks (`66 MiB`)
+      free, using amortized `fstatvfs` probes and atomic per-block batch
+      reservations (`66 MiB` free admits one `1 MiB` block, leaving `65 MiB`,
+      and declines the next). The check is best effort: another writer on the
+      same filesystem can still fill it.
 
 14. **Persistence is opt-in and accepts any log path.** Persistence runs only
     when the caller sets `CacheBuilder::with_log_file(path)`. Without it,
@@ -325,12 +332,12 @@ files. Stage 2 removed those syncs.
 | `src/cache/storage/persistence/log/` | `DiskLog` format 2 framing, `BootId`, record replay, Verus-verified `ReplayChunks` | 5, 7, 11 |
 | `src/cache/storage/persistence/log_file.rs` | `PersistenceLog`, `BasePaths`, pending-path pruning, online compaction, `finish_and_seal`, `mark_failed` | 6, 8, 12 |
 | `src/cache/storage/persistence/replay_oracle.rs` | `CommittedLogPrefixes` and mutation oracle for fuzzing and unit tests | 7 |
-| `src/cache/storage/disk/owner.rs` | Leading owner page and trailing guard-page stamps (`CacheFileOwner`) | 13 |
-| `src/cache/storage/disk/headroom.rs` | `DriveHeadroom` free-space checks and buffered guard-stamp verification | 13 |
-| `src/cache/storage/disk/cache_files.rs` | `CacheFiles::GUARD_PAGE`, open/replay/claim flow, monotonic quarantine sweep | 6, 13, 14 |
+| `src/cache/storage/disk/owner.rs` | Leading 4 KiB owner-page stamp (`CacheFileOwner`) | 13 |
+| `src/cache/storage/disk/headroom.rs` | `DriveHeadroom` amortized `fstatvfs` checks and atomic batch space reservations | 13 |
+| `src/cache/storage/disk/cache_files.rs` | `CacheFiles` open/replay/claim flow and startup pathname/owner verification | 6, 13, 14 |
 | `src/cache/storage/cache_store/restart.rs` | `Tiers::restore`, `ObjectCache::shutdown`, `Drop` drain and failure latching | 6, 12 |
 | `src/cache/storage/cache_store/disk_writer/` | `PendingDisk`, `t4-disk-writer`, lazy `t4-disk-waker`, `LandedBlock` | 3, 9 |
-| `src/cache/storage/cache_store/eviction.rs` | `write_disk_batch`, log ordering, `quarantine_disk_read_error`, per-chunk eviction | 3, 12, 13 |
+| `src/cache/storage/cache_store/eviction.rs` | `write_disk_batch`, log ordering, batch headroom reservations, and per-chunk eviction (`evict_disk_reader`) | 3, 12, 13 |
 | `src/cache/t4_caching/shutdown_tests.rs` | Multi-waker and writer-panic teardown tests for `shutdown().await` and `Drop` | 6, 9, 12 |
 | `tests/simulation_dst.rs` | Seeded deterministic crash, torn-write, compaction-fault, and reboot tests (`14-simulation-and-verification.md`) | 5, 7, 8, 13 |
 | `bench/src/bin/disk_restart.rs`, `bench/disk_restart/` | Restart and log-replay benchmark | Measurements |

@@ -28,6 +28,7 @@ impl PersistenceLog {
     /// Default appended record bytes before online log compaction (64 MiB).
     pub(in crate::cache) const DEFAULT_MAX_LOG_BYTES: u64 = 64 << 20;
 
+    #[cfg(any(all(unix, test, not(feature = "shuttle")), feature = "__fuzz"))]
     pub(in crate::cache) fn at(
         file_system: &FileSystem,
         path: &Path,
@@ -36,6 +37,24 @@ impl PersistenceLog {
     ) -> io::Result<Option<Self>> {
         let boot = BootId::current(file_system).ok();
         Self::at_in_boot(file_system, path, opened, chunks_per_file, boot)
+    }
+
+    pub(in crate::cache) fn at_with_owners(
+        file_system: &FileSystem,
+        path: &Path,
+        opened: &[OpenFile],
+        owners: &[CacheFileOwner],
+        chunks_per_file: u32,
+    ) -> io::Result<Option<Self>> {
+        let boot = BootId::current(file_system).ok();
+        Self::at_in_boot_with_owners(
+            file_system,
+            path,
+            opened,
+            Some(owners),
+            chunks_per_file,
+            boot,
+        )
     }
 
     pub(in crate::cache) fn set_max_log_bytes(&mut self, max_log_bytes: NonZeroU64) {
@@ -48,6 +67,7 @@ impl PersistenceLog {
 
     /// With no boot id, nothing could tell a log of another boot, and without a file's creation
     /// time or owner nothing could tell it from another: no log, and none left behind.
+    #[cfg(any(all(unix, test, not(feature = "shuttle")), feature = "__fuzz"))]
     pub(super) fn at_in_boot(
         file_system: &FileSystem,
         path: &Path,
@@ -55,8 +75,38 @@ impl PersistenceLog {
         chunks_per_file: u32,
         boot: Option<BootId>,
     ) -> io::Result<Option<Self>> {
+        Self::at_in_boot_with_owners(file_system, path, opened, None, chunks_per_file, boot)
+    }
+
+    /// With no boot id, nothing could tell a log of another boot, and without a file's creation
+    /// time or owner nothing could tell it from another: no log, and none left behind.
+    fn at_in_boot_with_owners(
+        file_system: &FileSystem,
+        path: &Path,
+        opened: &[OpenFile],
+        owners: Option<&[CacheFileOwner]>,
+        chunks_per_file: u32,
+        boot: Option<BootId>,
+    ) -> io::Result<Option<Self>> {
         let path = file_system.resolve_path(path)?;
-        let files = opened.iter().map(FileStamp::of).collect::<Option<_>>();
+        let files = match owners {
+            Some(owners) => {
+                debug_assert_eq!(owners.len(), opened.len());
+                (owners.len() == opened.len())
+                    .then(|| {
+                        opened
+                            .iter()
+                            .zip(owners.iter().copied())
+                            .map(|(file, owner)| FileStamp::of(file, Some(owner)))
+                            .collect::<Option<_>>()
+                    })
+                    .flatten()
+            }
+            None => opened
+                .iter()
+                .map(|file| FileStamp::of(file, None))
+                .collect::<Option<_>>(),
+        };
         let (Some(boot), Some(files)) = (boot, files) else {
             match file_system.remove(&path) {
                 Ok(()) => {}
@@ -377,17 +427,6 @@ impl PersistenceLog {
         }
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
-    pub(in crate::cache) fn fail_appends_with_read_only_fd(&self) {
-        let read_only = self
-            .file_system
-            .open_existing(&self.path, false)
-            .expect("the persistence log file exists");
-        if let Some(append) = self.append.lock().unwrap().as_mut() {
-            append.file = read_only;
-        }
-    }
-
     #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(super) fn seed(&self, base: &LogBase) -> io::Result<()> {
         self.replace_base(base)
@@ -427,6 +466,10 @@ impl BaseWriteError {
 
 impl LogChanges<'_> {
     /// Before any chunk the pending frees name is written again.
+    #[cfg(any(
+        all(unix, any(test, feature = "__fuzz")),
+        all(test, feature = "shuttle")
+    ))]
     pub(in crate::cache) fn flush(&mut self) -> io::Result<()> {
         let append = self
             .append
@@ -892,11 +935,17 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn of(file: &OpenFile) -> Option<Self> {
+    fn of(file: &OpenFile, owner: Option<CacheFileOwner>) -> Option<Self> {
+        let identity = file.identity().ok()?;
+        let created = file.created()?;
+        let owner = match owner {
+            Some(owner) => owner,
+            None => CacheFileOwner::of(file).ok()??,
+        };
         Some(Self {
-            identity: file.identity().ok()?,
-            created: file.created()?,
-            owner: CacheFileOwner::of(file).ok()??,
+            identity,
+            created,
+            owner,
         })
     }
 }
@@ -997,5 +1046,40 @@ mod tests {
                 && failed.base_paths.bytes.is_empty()
                 && failed.logged_paths.is_empty()
         );
+    }
+
+    #[test]
+    fn at_with_owners_reuses_supplied_owners_without_rereading_leading_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FileSystem::default();
+        let cache_path = dir.path().join("cache.dat");
+        let log_path = dir.path().join("cache.log");
+        let file = fs.open_cache_file(&cache_path, false).unwrap();
+        let owner = CacheFileOwner::new([0x2A; 16]);
+
+        // An unclaimed file has no leading owner page on disk, so `PersistenceLog::at` returns
+        // `None`, while `at_with_owners` succeeds directly from the supplied owner without
+        // re-reading page 0.
+        assert!(
+            PersistenceLog::at(&fs, &log_path, std::slice::from_ref(&file), 4)
+                .unwrap()
+                .is_none()
+        );
+        let supplied = PersistenceLog::at_with_owners(
+            &fs,
+            &log_path,
+            std::slice::from_ref(&file),
+            std::slice::from_ref(&owner),
+            4,
+        )
+        .unwrap()
+        .expect("at_with_owners uses caller-provided owners");
+
+        // Once claimed on disk, `at` and `at_with_owners` produce identical layouts.
+        owner.claim(std::slice::from_ref(&file)).unwrap();
+        let from_disk = PersistenceLog::at(&fs, &log_path, std::slice::from_ref(&file), 4)
+            .unwrap()
+            .expect("claimed file opens via PersistenceLog::at");
+        assert_eq!(supplied.layout(), from_disk.layout());
     }
 }

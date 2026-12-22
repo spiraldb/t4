@@ -380,9 +380,9 @@ impl<'c> TierWork<'c> {
         pages: impl Future<Output = Result<()>>,
     ) -> Result<()> {
         match pages.await {
-            Ok(()) => tiers.ensure_disk_reader_intact(&held),
+            Ok(()) => Ok(()),
             Err(err) => {
-                tiers.quarantine_disk_read_error(held, &err);
+                tiers.evict_disk_reader(held);
                 Err(err)
             }
         }
