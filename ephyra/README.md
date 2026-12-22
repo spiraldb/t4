@@ -7,8 +7,9 @@ changes code (`rust-ci.yml`), and on a fresh one for 50 minutes a week (`fuzz.ym
 `tests/store_transparency.rs` checks that `T4Caching` answers each `ObjectStore` read as the store
 under it does, errors included: conditional reads, HEADs, `get_ranges` and listings, between writes
 of every mode, restarts and `open_listed` calls. An `If-Match` read of a file so opened may lack its
-attributes, if the cache holds its bytes and nothing told it of them. All writes go through the cache. `fuzz/`'s `cache_equivalence` covers writes behind it,
-given-up reads, kills and scripted policies.
+attributes, if the cache holds its bytes and nothing told it of them. All writes go through the
+cache. `fuzz/`'s `cache_equivalence` covers writes behind it, given-up reads, kills and scripted
+policies.
 
 ```bash
 cargo test -p t4-ephyra
