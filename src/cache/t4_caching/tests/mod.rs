@@ -3694,7 +3694,11 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
     assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..MIB)]);
 }
 
+#[cfg(feature = "shuttle")]
+mod attributes;
 mod bounded_paths;
+#[cfg(feature = "shuttle")]
+mod late_answers;
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn replaced_log_snapshot_detected_during_compaction_forces_cold_restart() {

@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
+use std::mem::discriminant;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::{PoisonError, Weak};
+use std::sync::{OnceLock, PoisonError, Weak};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -13,8 +14,8 @@ use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, Extensions, GetOptions, GetRange, GetResult, GetResultPayload,
     ListResult, MultipartUpload, OBJECT_STORE_COALESCE_DEFAULT, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    UploadPart, coalesce_ranges,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, UploadPart,
+    coalesce_ranges,
 };
 
 use super::write_staging::{MultipartStaging, WriteStagingBudget};
@@ -24,6 +25,7 @@ use crate::cache::cache_stores::CacheStore;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 use crate::cache::storage::PathTable;
+use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Debug)]
@@ -119,17 +121,22 @@ impl T4Caching {
 
     /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
     pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
-        let meta = self.meta_of(location).await?;
-        Ok(FileHandle::new(self.clone(), meta, false))
+        let file = self.known_file(location).await?;
+        Ok(FileHandle::new(self.clone(), file, false))
     }
 
     /// Opens the file `listed` names with no `HEAD`; a path with store-verified metadata cached
     /// keeps that cached metadata, and otherwise the handle uses `listed` (whereas `open`, `head`,
     /// and unconditional `get` consult the store whenever store-verified metadata is absent).
     /// Without an `e_tag`, reads bypass the cache because the object can change.
+    ///
+    /// A `get_opts` with `If-Match` that the cache serves then answers with the object's
+    /// [`Attributes`] if a `GET` or `HEAD` told them, and with none otherwise: it doesn't ask the
+    /// store for them, unless a list through the cache named the file.
     pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
-        let (meta, bypass_cache) = self.inner.backend.known.remember_listed(Arc::new(listed));
-        FileHandle::new(self.clone(), meta, bypass_cache)
+        let listed = Arc::new(KnownFile::from(listed));
+        let (file, bypass_cache) = self.inner.backend.known.remember_listed(listed);
+        FileHandle::new(self.clone(), file, bypass_cache)
     }
 
     /// The size of the version of `location` the cache holds, asking the inner store nothing: a
@@ -268,13 +275,57 @@ impl T4Caching {
             })
     }
 
-    async fn meta_of(&self, location: &Path) -> object_store::Result<Arc<ObjectMeta>> {
-        if let Some(meta) = self.inner.backend.known.get(location) {
-            return Ok(meta);
+    async fn known_file(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
+        let known = &self.inner.backend.known;
+        if let Some(file) = known.get(location) {
+            return Ok(file);
         }
-        let since = self.inner.backend.known.write_epoch();
-        let meta = Arc::new(self.inner.backend.inner.head(location).await?);
-        Ok(self.inner.backend.known.remember(location, meta, since))
+        let told = self.ask_store(location).await?;
+        Ok(known.get(location).unwrap_or(told))
+    }
+
+    /// The store's own answer, whether or not it is kept.
+    async fn ask_store(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
+        let before = self.inner.backend.known.before(location);
+        let options = GetOptions::new().with_head(true);
+        let head = self.inner.backend.inner.get_opts(location, options).await?;
+        let told = Arc::new(KnownFile::told_by(location, &head));
+        self.inner.backend.known.remember(&told, &before);
+        Ok(told)
+    }
+
+    /// `file` once its attributes are known, with a HEAD if nothing told them yet. The store may
+    /// answer with another version.
+    async fn with_attributes(&self, file: &Arc<KnownFile>) -> object_store::Result<Arc<KnownFile>> {
+        let known = &self.inner.backend.known;
+        let file = known.refreshed(file);
+        if file.attributes.is_some() {
+            return Ok(file);
+        }
+        let location = &file.meta.location;
+        self.ask_store(location).await.inspect_err(|error| {
+            if matches!(error, object_store::Error::NotFound { .. }) {
+                known.forget_if(location, |entry| Arc::ptr_eq(entry.file(), &file));
+            }
+        })
+    }
+
+    /// As `get_range` reads, but without the attributes its answer tells, which can cost a HEAD.
+    async fn read_bytes(&self, location: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
+        let file = self.known_file(location).await?;
+        if file.meta.e_tag.is_some() {
+            let known = Self::bytes_of(&GetRange::Bounded(range.clone()), file.meta.size)?;
+            let reader = ObjectRead {
+                cache: self,
+                file: &file,
+                extensions: &Extensions::new(),
+            };
+            if let Some(bytes) = reader.read_cached(known).await? {
+                return Ok(bytes);
+            }
+        }
+        let options = GetOptions::new().with_range(Some(range));
+        self.forward(location, options).await?.bytes().await
     }
 
     /// `If-Match` on a non-HEAD read is missing on purpose: `get_opts` checks it.
@@ -282,47 +333,35 @@ impl T4Caching {
         options.if_none_match.is_none()
             && options.if_modified_since.is_none()
             && options.if_unmodified_since.is_none()
-            && options.version.is_none()
             && !(options.head && (options.if_match.is_some() || options.range.is_some()))
     }
 
-    fn answer(meta: &ObjectMeta, range: Range<u64>, bytes: Bytes) -> GetResult {
+    fn answer(file: &KnownFile, range: Range<u64>, bytes: Bytes) -> GetResult {
         GetResult {
             payload: GetResultPayload::Stream(stream::once(ready(Ok(bytes))).boxed()),
-            meta: meta.clone(),
+            meta: file.meta.clone(),
             range,
-            attributes: Attributes::default(),
+            attributes: file.attributes.clone().unwrap_or_default(),
             // The cache answers, not a response from the store: nothing to pass on.
             extensions: Extensions::new(),
         }
     }
 
-    async fn forward_if_match_get(
+    /// The store's answer to a read the cache can't serve: it may find the file changed, so it is
+    /// kept.
+    async fn forward(
         &self,
         location: &Path,
-        expected_e_tag: &str,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        let since = self.inner.backend.known.write_epoch();
-        let result = self
-            .inner
-            .backend
-            .inner
-            .get_opts(location, options)
-            .await
-            .inspect_err(|error| {
-                self.inner
-                    .backend
-                    .known
-                    .forget_on_error(location, Some(expected_e_tag), error);
-            })?;
-        if result.meta.e_tag.as_deref() == Some(expected_e_tag) {
-            self.inner
-                .backend
-                .known
-                .remember(location, Arc::new(result.meta.clone()), since);
-        }
-        Ok(result)
+        let known = &self.inner.backend.known;
+        let before = known.before(location);
+        let conditions = options.clone();
+        let answer = self.inner.backend.inner.get_opts(location, options).await;
+        let answer =
+            answer.inspect_err(|error| known.forget_on_error(location, &conditions, error))?;
+        known.remember(&Arc::new(KnownFile::told_by(location, &answer)), &before);
+        Ok(answer)
     }
 }
 
@@ -399,56 +438,76 @@ impl ObjectStore for T4Caching {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        if !Self::serves(&options) {
+        if options.version.is_some() {
+            // Of a version named, not of the file as it is: nothing to keep.
             return self.inner.backend.inner.get_opts(location, options).await;
+        }
+        if !Self::serves(&options) {
+            return self.forward(location, options).await;
         }
         if !options.head
             && let Some(expected) = options.if_match.clone()
         {
-            let (meta, is_listed) = match self.inner.backend.known.get_if_match(location, &expected)
+            let (file, is_listed) = match self.inner.backend.known.get_if_match(location, &expected)
             {
-                Some(KnownEntry::Verified(meta)) => (meta, false),
-                Some(KnownEntry::Listed(meta)) if meta.size > 0 => (meta, true),
+                Some(KnownEntry::Verified(file)) => (file, false),
+                Some(KnownEntry::Listed(file)) if file.meta.size > 0 => (file, true),
                 Some(KnownEntry::Listed(_)) | None => {
-                    return self
-                        .forward_if_match_get(location, &expected, options)
-                        .await;
+                    return self.forward(location, options).await;
                 }
             };
             let range = match &options.range {
-                Some(range) => Self::bytes_of(range, meta.size)?,
-                None => 0..meta.size,
+                Some(range) => Self::bytes_of(range, file.meta.size)?,
+                None => 0..file.meta.size,
             };
             if !is_listed || !range.is_empty() {
-                let file = FileHandle::new(self.clone(), Arc::clone(&meta), false);
-                if let Some(bytes) = file.read_cached(range.clone(), &options.extensions).await? {
-                    return Ok(Self::answer(&meta, range, bytes));
+                let reader = ObjectRead {
+                    cache: self,
+                    file: &file,
+                    extensions: &options.extensions,
+                };
+                if let Some(bytes) = reader.read_cached(range.clone()).await? {
+                    let told = if is_listed {
+                        // Its caller opened it to ask the store nothing (`open_listed`).
+                        self.inner.backend.known.refreshed(&file)
+                    } else {
+                        self.with_attributes(&file).await?
+                    };
+                    if told.has_bytes_of(&file.meta) {
+                        return Ok(Self::answer(&told, range, bytes));
+                    }
                 }
             }
-            return self
-                .forward_if_match_get(location, &expected, options)
-                .await;
+            return self.forward(location, options).await;
         }
-        let file = self.open(location).await?;
-        let meta = file.meta();
+        let file = self.known_file(location).await?;
         if options.head {
-            return Ok(Self::answer(meta, 0..meta.size, Bytes::new()));
+            let file = self.with_attributes(&file).await?;
+            return Ok(Self::answer(&file, 0..file.meta.size, Bytes::new()));
         }
+        let meta = &file.meta;
         let (Some(_), true) = (
             meta.e_tag.as_deref(),
             options.if_match.is_none() || options.if_match == meta.e_tag,
         ) else {
-            return self.inner.backend.inner.get_opts(location, options).await;
+            return self.forward(location, options).await;
         };
         let range = match &options.range {
             Some(range) => Self::bytes_of(range, meta.size)?,
             None => 0..meta.size,
         };
-        let read = file.read_cached(range.clone(), &options.extensions).await?;
-        match read {
-            Some(bytes) => Ok(Self::answer(meta, range, bytes)),
-            None => self.inner.backend.inner.get_opts(location, options).await,
+        let reader = ObjectRead {
+            cache: self,
+            file: &file,
+            extensions: &options.extensions,
+        };
+        if let Some(bytes) = reader.read_cached(range.clone()).await? {
+            let told = self.with_attributes(&file).await?;
+            if told.has_bytes_of(meta) {
+                return Ok(Self::answer(&told, range, bytes));
+            }
         }
+        self.forward(location, options).await
     }
 
     /// Merges ranges as the trait's default does, but fails on an empty range or one past the
@@ -460,7 +519,7 @@ impl ObjectStore for T4Caching {
     ) -> object_store::Result<Vec<Bytes>> {
         let empty = ranges.iter().find(|range| range.is_empty());
         let fetch = |merged: Range<u64>| async move {
-            let bytes = self.get_range(location, merged.clone()).await?;
+            let bytes = self.read_bytes(location, merged.clone()).await?;
             if let Some(empty) = empty {
                 Self::bytes_of(&GetRange::Bounded(empty.clone()), merged.end)?;
             }
@@ -504,11 +563,11 @@ impl ObjectStore for T4Caching {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let since = self.inner.backend.known.write_epoch();
+        let before = self.inner.backend.known.before_listing();
         self.inner
             .backend
             .known
-            .remembering(since, self.inner.backend.inner.list(prefix))
+            .remembering(before, self.inner.backend.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -516,21 +575,19 @@ impl ObjectStore for T4Caching {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let since = self.inner.backend.known.write_epoch();
+        let before = self.inner.backend.known.before_listing();
         self.inner.backend.known.remembering(
-            since,
+            before,
             self.inner.backend.inner.list_with_offset(prefix, offset),
         )
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        let since = self.inner.backend.known.write_epoch();
+        let before = self.inner.backend.known.before_listing();
         let listed = self.inner.backend.inner.list_with_delimiter(prefix).await?;
         for meta in &listed.objects {
-            self.inner
-                .backend
-                .known
-                .remember(&meta.location, Arc::new(meta.clone()), since);
+            let told = Arc::new(KnownFile::from(meta.clone()));
+            self.inner.backend.known.remember(&told, &before);
         }
         Ok(listed)
     }
@@ -675,32 +732,78 @@ impl MultipartUpload for ForgettingUpload {
     }
 }
 
-#[derive(Clone)]
-enum KnownEntry {
-    /// Store-verified metadata (`HEAD`, `LIST`, or `GET` response).
-    Verified(Arc<ObjectMeta>),
-    /// Caller-supplied metadata from `open_listed`: satisfies HEAD-free `If-Match` reads on
-    /// unwritten paths while requiring `HEAD` for ordinary `open`, `head`, and unconditional
-    /// `get_opts`.
-    Listed(Arc<ObjectMeta>),
+/// What one answer of the store told of a file.
+#[derive(Debug)]
+pub(super) struct KnownFile {
+    pub(super) meta: ObjectMeta,
+    /// `None` from a listing, which doesn't tell them.
+    attributes: Option<Attributes>,
+    /// What a GET for this one's readers told, if more or other than this. Not a `KnownFile`: each
+    /// would hold the next, and the first reader's handle all of them.
+    later: OnceLock<(ObjectMeta, Attributes)>,
 }
 
-impl KnownEntry {
-    fn e_tag(&self) -> Option<&str> {
-        match self {
-            Self::Verified(meta) | Self::Listed(meta) => meta.e_tag.as_deref(),
+impl KnownFile {
+    fn told_by(location: &Path, answer: &GetResult) -> Self {
+        let location = location.clone();
+        Self {
+            meta: ObjectMeta {
+                location,
+                ..answer.meta.clone()
+            },
+            attributes: Some(answer.attributes.clone()),
+            later: OnceLock::new(),
+        }
+    }
+
+    fn tells_as_much(&self, told: &Self) -> bool {
+        self.meta == told.meta && self.attributes == told.attributes
+    }
+
+    /// False without an e_tag: nothing tells then.
+    fn has_bytes_of(&self, meta: &ObjectMeta) -> bool {
+        meta.e_tag.is_some() && self.meta.e_tag == meta.e_tag && self.meta.size == meta.size
+    }
+}
+
+impl From<ObjectMeta> for KnownFile {
+    fn from(meta: ObjectMeta) -> Self {
+        Self {
+            meta,
+            attributes: None,
+            later: OnceLock::new(),
         }
     }
 }
 
-/// One epoch for every path, plus bounded tracking of paths written through this [`T4Caching`]
-/// instance.
+#[derive(Clone)]
+enum KnownEntry {
+    /// Store-verified metadata (`HEAD`, `LIST`, or `GET` response).
+    Verified(Arc<KnownFile>),
+    /// Caller-supplied metadata from `open_listed`: satisfies HEAD-free `If-Match` reads on
+    /// unwritten paths while requiring `HEAD` for ordinary `open`, `head`, and unconditional
+    /// `get_opts`.
+    Listed(Arc<KnownFile>),
+}
+
+impl KnownEntry {
+    fn file(&self) -> &Arc<KnownFile> {
+        match self {
+            Self::Verified(file) | Self::Listed(file) => file,
+        }
+    }
+
+    fn e_tag(&self) -> Option<&str> {
+        self.file().meta.e_tag.as_deref()
+    }
+}
+
+/// Bounded tracking of paths written through this [`T4Caching`] instance.
 ///
 /// Once more than `capacity` distinct paths are locally written on this instance, `overflowed`
 /// latches `true` and caller-supplied `Listed` metadata conservatively bypasses cached blocks
 /// until a store read, `HEAD`, or listing re-establishes `Verified` metadata for that path.
 struct WriteState {
-    epoch: u64,
     capacity: usize,
     overflowed: bool,
     written_paths: HashSet<Box<[u8]>>,
@@ -709,7 +812,6 @@ struct WriteState {
 impl WriteState {
     fn new(capacity: NonZeroUsize) -> Self {
         Self {
-            epoch: 0,
             capacity: capacity.get(),
             overflowed: false,
             written_paths: HashSet::new(),
@@ -732,11 +834,19 @@ impl WriteState {
     }
 }
 
+/// What was known when a request was sent: its answer is newer.
+struct KnownBefore {
+    kept: Option<KnownEntry>,
+    epoch: u64,
+}
+
 /// Lock order invariant: whenever both `writes` and `metas` are touched, `writes` is always
 /// acquired first (`writes` -> `BoundedPathMap::eviction` -> `BBTreeMap` leaf latch).
 struct KnownFiles {
     metas: BoundedPathMap<KnownEntry>,
     writes: Mutex<WriteState>,
+    /// One for every path. Moves on only under `writes`, with each write or entry forgotten.
+    epoch: AtomicU64,
 }
 
 impl KnownFiles {
@@ -744,16 +854,34 @@ impl KnownFiles {
         Self {
             metas: BoundedPathMap::new(capacity),
             writes: Mutex::new(WriteState::new(capacity)),
+            epoch: AtomicU64::new(0),
         }
     }
 
-    fn get(&self, location: &Path) -> Option<Arc<ObjectMeta>> {
+    fn get(&self, location: &Path) -> Option<Arc<KnownFile>> {
         self.metas
             .read(Self::key(location), |entry| match entry {
-                KnownEntry::Verified(meta) => Some(Arc::clone(meta)),
+                KnownEntry::Verified(file) => Some(Arc::clone(file)),
                 KnownEntry::Listed(_) => None,
             })
             .flatten()
+    }
+
+    /// `file`, or what the store has told of the same bytes since.
+    fn refreshed(&self, file: &Arc<KnownFile>) -> Arc<KnownFile> {
+        if let Some((meta, attributes)) = file.later.get() {
+            return Arc::new(KnownFile {
+                meta: meta.clone(),
+                attributes: Some(attributes.clone()),
+                later: OnceLock::new(),
+            });
+        }
+        if file.attributes.is_some() {
+            return Arc::clone(file);
+        }
+        self.get(&file.meta.location)
+            .filter(|known| known.has_bytes_of(&file.meta))
+            .unwrap_or_else(|| Arc::clone(file))
     }
 
     fn get_if_match(&self, location: &Path, expected_e_tag: &str) -> Option<KnownEntry> {
@@ -763,113 +891,136 @@ impl KnownFiles {
         let entry = self.metas.read(key, Clone::clone);
         drop(writes);
         match entry {
-            Some(KnownEntry::Verified(meta)) if meta.e_tag.as_deref() == Some(expected_e_tag) => {
-                Some(KnownEntry::Verified(meta))
-            }
-            Some(KnownEntry::Listed(meta))
-                if !written && meta.e_tag.as_deref() == Some(expected_e_tag) =>
-            {
-                Some(KnownEntry::Listed(meta))
-            }
-            _ => None,
+            Some(KnownEntry::Listed(_)) if written => None,
+            entry => entry.filter(|entry| entry.e_tag() == Some(expected_e_tag)),
         }
     }
 
-    fn write_epoch(&self) -> u64 {
-        self.lock_writes().epoch
+    /// To take before a request about `location` is sent. Without the lock, which all readers of a
+    /// file would wait for: an epoch read too early only keeps less.
+    fn before(&self, location: &Path) -> KnownBefore {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        KnownBefore {
+            kept: self.metas.read(Self::key(location), Clone::clone),
+            epoch,
+        }
     }
 
-    fn remember(&self, location: &Path, mut meta: Arc<ObjectMeta>, since: u64) -> Arc<ObjectMeta> {
-        if meta.location != *location {
-            let mut normalized = (*meta).clone();
-            normalized.location = location.clone();
-            meta = Arc::new(normalized);
+    /// To take before a listing is sent: it may answer from before anything kept.
+    fn before_listing(&self) -> KnownBefore {
+        KnownBefore {
+            kept: None,
+            epoch: self.epoch.load(Ordering::Acquire),
+        }
+    }
+
+    /// Keeps `told` where it is surely the newest answer: in place of the very entry kept `before`
+    /// its request, or where the store has told nothing, then or since, and nothing was written
+    /// since. Any other answer may be newer, and one gone since may have been. Unseen: where
+    /// nothing was kept before, a newer answer both kept and evicted meanwhile.
+    fn remember(&self, told: &Arc<KnownFile>, before: &KnownBefore) {
+        use KnownEntry::Verified;
+        let key = Self::key(&told.meta.location);
+        // Most answers tell nothing new. Checked without the lock, for the reason `before` gives.
+        let tells_nothing_new =
+            |kept: &KnownEntry| matches!(kept, Verified(kept) if kept.tells_as_much(told));
+        if self.metas.read(key, tells_nothing_new) == Some(true) {
+            return;
         }
         let writes = self.lock_writes();
-        if writes.epoch != since {
-            return meta;
+        let kept = self.metas.read(key, Clone::clone);
+        let keeps_told = match (&before.kept, &kept) {
+            // Its path wasn't written since: a write forgets the entry.
+            (Some(before), Some(kept)) if Arc::ptr_eq(before.file(), kept.file()) => true,
+            (Some(Verified(_)), _) | (_, Some(Verified(_))) => false,
+            _ => self.epoch.load(Ordering::Acquire) == before.epoch,
+        };
+        if !keeps_told {
+            return;
         }
-        if let Some(kept) = self.get(location) {
+        let previous = self.metas.insert(key, Verified(Arc::clone(told)));
+        drop(writes);
+        drop(previous);
+    }
+
+    fn remember_listed(&self, file: Arc<KnownFile>) -> (Arc<KnownFile>, bool) {
+        let writes = self.lock_writes();
+        let key = Self::key(&file.meta.location);
+        let bypass_cache = writes.is_written(key);
+        let kept = self.metas.read(key, |entry| match entry {
+            KnownEntry::Verified(kept) => Some((Arc::clone(kept), false)),
+            // Opened before: a GET may have told its attributes.
+            KnownEntry::Listed(kept) if kept.meta == file.meta => {
+                Some((Arc::clone(kept), bypass_cache))
+            }
+            KnownEntry::Listed(_) => None,
+        });
+        if let Some(kept) = kept.flatten() {
             drop(writes);
-            drop(meta);
+            drop(file);
             return kept;
         }
         let previous = self
             .metas
-            .insert(Self::key(location), KnownEntry::Verified(Arc::clone(&meta)));
+            .insert(key, KnownEntry::Listed(Arc::clone(&file)));
         drop(writes);
         drop(previous);
-        meta
-    }
-
-    fn remember_listed(&self, meta: Arc<ObjectMeta>) -> (Arc<ObjectMeta>, bool) {
-        let writes = self.lock_writes();
-        let key = Self::key(&meta.location);
-        let bypass_cache = writes.is_written(key);
-        if let Some(kept) = self.get(&meta.location) {
-            drop(writes);
-            drop(meta);
-            return (kept, false);
-        }
-        let previous = self
-            .metas
-            .insert(key, KnownEntry::Listed(Arc::clone(&meta)));
-        drop(writes);
-        drop(previous);
-        (meta, bypass_cache)
+        (file, bypass_cache)
     }
 
     fn forget_write(&self, location: &Path) {
         let key = Self::key(location);
         let mut writes = self.lock_writes();
         writes.record_write(key);
-        writes.epoch = writes.epoch.wrapping_add(1);
+        self.epoch.fetch_add(1, Ordering::Release);
         let removed = self.metas.remove(key);
         drop(writes);
         drop(removed);
     }
 
-    fn forget_stale(&self, location: &Path, expected_e_tag: Option<&str>) {
+    /// Forgets the path's entry if `stale`. With no entry, answers under way are not kept either.
+    fn forget_if(&self, location: &Path, stale: impl FnOnce(&KnownEntry) -> bool) {
         let key = Self::key(location);
-        let mut writes = self.lock_writes();
-        if let Some(expected) = expected_e_tag {
-            let other_version = self
-                .metas
-                .read(key, |entry| entry.e_tag() != Some(expected))
-                .unwrap_or(false);
-            if other_version {
-                return;
-            }
+        let writes = self.lock_writes();
+        if self.metas.read(key, stale) == Some(false) {
+            return;
         }
-        writes.epoch = writes.epoch.wrapping_add(1);
+        self.epoch.fetch_add(1, Ordering::Release);
         let removed = self.metas.remove(key);
         drop(writes);
         drop(removed);
     }
 
+    /// Forgets an entry that shows to be of another version than the store's: of it, a read under
+    /// `conditions` wouldn't have failed with `error`.
     fn forget_on_error(
         &self,
         location: &Path,
-        expected_e_tag: Option<&str>,
+        conditions: &GetOptions,
         error: &object_store::Error,
     ) {
-        match error {
-            object_store::Error::NotFound { .. } => self.forget_stale(location, None),
-            object_store::Error::Precondition { .. } => self.forget_stale(location, expected_e_tag),
-            _ => {}
+        use object_store::Error::{NotFound, NotModified, Precondition};
+        if matches!(
+            error,
+            NotFound { .. } | NotModified { .. } | Precondition { .. }
+        ) {
+            self.forget_if(location, |entry| {
+                let failed = conditions.check_preconditions(&entry.file().meta).err();
+                failed.map(|failed| discriminant(&failed)) != Some(discriminant(error))
+            });
         }
     }
 
     fn remembering(
         self: &Arc<Self>,
-        since: u64,
+        before: KnownBefore,
         listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let known = Arc::clone(self);
         listed
             .inspect(move |listed| {
                 if let Ok(meta) = listed {
-                    known.remember(&meta.location, Arc::new(meta.clone()), since);
+                    known.remember(&Arc::new(KnownFile::from(meta.clone())), &before);
                 }
             })
             .boxed()
@@ -907,8 +1058,48 @@ impl fmt::Debug for KnownFiles {
 
 pub(super) struct ObjectRead<'a> {
     pub(super) cache: &'a T4Caching,
-    pub(super) meta: &'a ObjectMeta,
+    pub(super) file: &'a Arc<KnownFile>,
     pub(super) extensions: &'a Extensions,
+}
+
+impl ObjectRead<'_> {
+    /// `range` through the cache, or `None` if it can't serve the file: without an e_tag, or once
+    /// it has changed.
+    async fn read_cached(&self, range: Range<u64>) -> object_store::Result<Option<Bytes>> {
+        let meta = &self.file.meta;
+        let Some(e_tag) = meta.e_tag.as_deref() else {
+            return Ok(None);
+        };
+        let path = meta.location.as_ref().as_bytes();
+        let intent = self.extensions.get::<ReadIntent>().copied();
+        let resident =
+            self.cache
+                .try_read_resident_block(path, e_tag, meta.size, range.clone(), intent);
+        if resident.is_some() {
+            return Ok(resident);
+        }
+        self.read_through_slow(range, intent).await
+    }
+
+    /// As `read_cached`, after its look for a resident block.
+    pub(super) async fn read_through_slow(
+        &self,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> object_store::Result<Option<Bytes>> {
+        let meta = &self.file.meta;
+        let Some(e_tag) = meta.e_tag.as_deref() else {
+            return Ok(None);
+        };
+        let path = meta.location.as_ref().as_bytes();
+        let read = self
+            .cache
+            .read_through_slow(self, path, e_tag, meta.size, range, intent);
+        match read.await {
+            Err(object_store::Error::Precondition { .. }) => Ok(None),
+            result => result,
+        }
+    }
 }
 
 impl RangeReader for ObjectRead<'_> {
@@ -916,14 +1107,15 @@ impl RangeReader for ObjectRead<'_> {
     type Body = BoxStream<'static, object_store::Result<Bytes>>;
 
     fn path(&self) -> &str {
-        self.meta.location.as_ref()
+        self.file.meta.location.as_ref()
     }
 
     async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body> {
-        let since = self.cache.inner.backend.known.write_epoch();
+        let known = &self.cache.inner.backend.known;
+        let before = known.before(&self.file.meta.location);
         let options = GetOptions {
             range: Some(GetRange::Bounded(range)),
-            if_match: self.meta.e_tag.clone(),
+            if_match: self.file.meta.e_tag.clone(),
             extensions: self.extensions.clone(),
             ..Default::default()
         };
@@ -932,17 +1124,14 @@ impl RangeReader for ObjectRead<'_> {
             .inner
             .backend
             .inner
-            .get_opts(&self.meta.location, options)
+            .get_opts(&self.file.meta.location, options)
             .await?;
-        if self.meta.e_tag.is_some()
-            && answer.meta.e_tag == self.meta.e_tag
-            && answer.meta.size == self.meta.size
-        {
-            self.cache.inner.backend.known.remember(
-                &self.meta.location,
-                Arc::new(answer.meta.clone()),
-                since,
-            );
+        let told = Arc::new(KnownFile::told_by(&self.file.meta.location, &answer));
+        known.remember(&told, &before);
+        if told.has_bytes_of(&self.file.meta) && !self.file.tells_as_much(&told) {
+            // Its own readers take it from here, whatever becomes of the entry remembered.
+            let later = (told.meta.clone(), answer.attributes.clone());
+            let _ = self.file.later.set(later);
         }
         Ok(answer.into_stream())
     }
@@ -962,11 +1151,9 @@ impl RangeReader for ObjectRead<'_> {
     }
 
     fn failed(&self, error: &object_store::Error) {
-        self.cache.inner.backend.known.forget_on_error(
-            &self.meta.location,
-            self.meta.e_tag.as_deref(),
-            error,
-        );
+        let known = &self.cache.inner.backend.known;
+        let conditions = GetOptions::new().with_if_match(self.file.meta.e_tag.clone());
+        known.forget_on_error(&self.file.meta.location, &conditions, error);
     }
 }
 
@@ -980,13 +1167,13 @@ mod shuttle_unit_tests {
             || {
                 let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(1).unwrap()));
                 let meta = |path: &str| {
-                    Arc::new(ObjectMeta {
+                    Arc::new(KnownFile::from(ObjectMeta {
                         location: Path::from(path),
                         size: 42,
                         e_tag: Some("t".to_string()),
                         last_modified: std::time::UNIX_EPOCH.into(),
                         version: None,
-                    })
+                    }))
                 };
                 files.remember_listed(meta("a"));
                 files.remember_listed(meta("b"));

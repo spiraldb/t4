@@ -186,23 +186,41 @@ chunk table the frame table.
     deletes and lists go to the inner store, and the cache forgets the
     paths they change. A file with no e_tag is read from the store each
     time, never cached (decision 5). For a GET with `If-Match`, the cache
-    sends no HEAD, and it can serve the read itself when its cached e_tag
-    matches. Every other `If-Match` read goes to the inner store. So do
+    sends no HEAD first, and it can serve the read itself when its cached
+    e_tag matches, with a HEAD only for attributes it lacks (decision 11).
+    Every other `If-Match` read goes to the inner store. So do
     reads with `If-None-Match`, `If-Modified-Since` or
     `If-Unmodified-Since`, conditional or ranged HEADs, and reads of a
     named version.
 11. **The cache trusts the store's first answer for a path.** A list
     through the cache answers for each file it names, its e_tag and size;
     a path's first read that no list named asks the inner store (a HEAD).
-    The cache keeps the first answer: a hit asks the store nothing, and a
-    reader that lists a table's files first, as DataFusion does, sends no
-    HEAD. Every answer kept costs memory until a write forgets it, so
-    listing a large bucket through the cache keeps each object's. A remote
-    read fetches with `If-Match` on that e_tag, so a file changed since is
-    caught there: the cache forgets the path, the read goes to the inner
-    store, and the next read asks again. Until a remote read, a file changed
-    behind the cache reads as it was: right for files that don't change in
-    place, as a data lake's Parquet files don't.
+    The cache keeps the first answer: a hit asks the store nothing for
+    bytes, and a reader that lists a table's files first, as DataFusion
+    does, reads them without a HEAD. Every answer kept costs memory until a
+    write forgets it, so listing a large bucket through the cache keeps each
+    object's. A remote read fetches with `If-Match` on that e_tag, so a file
+    changed since is caught there: the cache forgets the path, the read goes
+    to the inner store, and its answer is kept. Until a remote read, a file
+    changed behind the cache reads as it was: right for files that don't
+    change in place, as a data lake's Parquet files don't.
+    Any other GET or HEAD the store answers of the file as it is, not of a
+    version named, is kept too, in place of the very answer kept when it was
+    sent. Any other may be newer, and an e_tag can't say, as S3 can give the
+    same content the same e_tag. So metadata and attributes are always of
+    one answer. A listing takes no answer's place: it may be the older.
+    A conditional read that fails tells of the version too: where that rules
+    out the one kept, the cache forgets it.
+    An object's attributes (its content type and user metadata) are kept in
+    memory only, from the first HEAD or GET that tells them; a listing
+    doesn't. So a `head` of a listed file, or a `get_opts` that finds its
+    bytes cached but no attributes, as after a restart, sends one HEAD rather
+    than answer that the object has none; reads at once may each send it. A
+    file opened by `open_listed`, and not named by a list through the cache,
+    is the exception: its caller asked that the store be asked nothing, so
+    its `If-Match` reads answer with none if no GET or HEAD told them.
+    A `FileHandle`'s reads and `get_ranges` answer with bytes alone and
+    never ask.
 
 ## Rejected
 

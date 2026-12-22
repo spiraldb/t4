@@ -361,8 +361,9 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
         );
 
         // 3) Unraced store-confirmed GET on fresh `open_listed(meta_a2)` after local write
-        // reverifies `Verified(A2)` so subsequent handles hit warm with 0 GETs and 0 HEADs, while
-        // a concurrent write bumping the epoch during an in-flight GET rejects promotion.
+        // reverifies `Verified(A2)` so subsequent handles hit warm with 0 GETs and 0 HEADs. So
+        // does one that a write to another path races with: A2's entry, still there, shows that
+        // A wasn't written.
         inner.take_asked();
         let verify_a2 = store.open_listed(meta_a2.clone());
         assert_eq!(verify_a2.try_read_memory(0..64), None);
@@ -391,7 +392,7 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
         inner.take_asked();
         let got_a = block_on(async { store.get(&path_a).await?.bytes().await }).unwrap();
         assert_eq!(got_a, a2_bytes);
-        assert_eq!(inner.take_asked()[0], Asked::Head);
+        assert!(!inner.take_asked().contains(&Asked::Head));
 
         // 4) Delayed in-flight HEAD and LIST racing with a concurrent `put` are rejected by epoch.
         block_on(store.head(&path_b)).unwrap(); // evict A2 so next `head(&path_a)` issues HEAD
