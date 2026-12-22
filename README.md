@@ -5,28 +5,13 @@
 [![CI](https://github.com/spiraldb/t4/actions/workflows/rust-ci.yml/badge.svg)](https://github.com/spiraldb/t4/actions/workflows/rust-ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-`t4` is a fast object store downloader and cache.
+`t4` is a fast object store downloader and cache built to saturate both your NIC on cache misses and your local NVMe drives on cache hits.
 
-- Exclusive memory and optional disk cache tiers with 1 MiB blocks. On Linux, the disk tier stripes blocks round-robin across multiple devices over `O_DIRECT` and `io_uring`. On macOS and other Unix platforms, the disk tier uses a blocking thread pool (with `F_NOCACHE` on macOS). Windows runs in memory-only mode.
-- Automatic request coalescing, splitting, and merging, with opt-in straggler racing and opt-in footer racing.
-- Pluggable placement (`PlacementPolicy`) and read (`ReadPolicy`) policies, optional write-through caching, a boot-scoped persistence log with online compaction, and Unix multiprocess sharing.
-- Async-runtime agnostic. The default `object-store` feature wraps `object_store` 0.14 (`T4Caching`). Disable default features to use a custom `RemoteStorage` (`RemoteCache`).
-
-## Feature Flags and Platform Support
-
-| Feature | Default | Description |
-| --- | --- | --- |
-| `object-store` | Yes | Provides `T4Caching` and `FileHandle` over `object_store` 0.14. |
-| `io-uring` | Yes (Linux) | Uses Linux `io_uring` for the disk tier instead of the blocking thread pool. |
-| `simulation` | No | Provides `t4::sim::Simulation` for deterministic, zero-thread testing with fault injection. |
-| `shuttle` | No | Uses Shuttle concurrency primitives for seeded schedule testing. |
-| `verus` | No | Enables `vstd` specifications for Verus formal verification. |
-
-| Platform | Support |
-| --- | --- |
-| Linux | Memory tier, disk tier (`io_uring` + `O_DIRECT`, or blocking thread pool without `io-uring`), persistence log, multiprocess sharing, and `simulation`. |
-| macOS (and other Unix) | Memory tier, disk tier (blocking thread pool + `F_NOCACHE` on macOS), persistence log, multiprocess sharing, and `simulation`. |
-| Windows | Memory tier and `simulation` (with simulated disk). Native disk tier, persistence log, and multiprocess sharing are not supported. |
+- **Saturates memory and multi-NVMe disk tiers:** Exclusive 1 MiB block tiers with zero-copy single-block memory hits (~235 ns at 1 MiB on bare-metal ARM64, [baselines](bench/baselines/README.md)), direct-to-output `O_DIRECT` disk reads, and round-robin striping over Linux `io_uring` (47.8 GiB/s across 12 NVMe drives from one I/O worker, [doc/04](doc/04-multi-device.md)).
+- **Cuts tail latency on noisy object stores:** Automatic request coalescing, range splitting, queued-GET merging, p90 straggler racing (with `.with_sleep(...)`), and opt-in Parquet/Vortex footer racing.
+- **Survives restarts and scales across processes:** Boot-scoped persistence log with online compaction (~2 ms warm restarts on bare-metal NVMe across clean shutdowns and `SIGKILL`, [baselines](bench/baselines/README.md)), optional write-through caching, and zero-daemon Unix multiprocess sharing over shared memory.
+- **Pluggable and runtime-agnostic:** Drop-in `object_store` 0.14 wrapper (`T4Caching`) or `object_store`-free core API (`RemoteCache`), customizable `PlacementPolicy` and `ReadPolicy` traits, and a built-in deterministic simulation engine (`simulation`).
+- **Verified end to end:** Checked by Verus formal proofs, Loom weak-memory model checking, Miri, seeded Shuttle concurrency tests, deterministic fault/crash simulation, and continuous fuzzing ([doc/14](doc/14-simulation-and-verification.md)).
 
 ## Usage
 
@@ -256,6 +241,22 @@ pub trait ReadPolicy: Send + Sync {
 
 Callers can pass a `ReadIntent` (`Latency`, `Throughput`, or `Warm`) via `GetOptions::extensions` on `T4Caching`, or as an argument to `FileHandle::read` and `RemoteFile::read`. Policies read this intent through `LocatedRead::intent` and `BlockRead::intent`.
 
+## Feature Flags and Platform Support
+
+| Feature | Default | Description |
+| --- | --- | --- |
+| `object-store` | Yes | Provides `T4Caching` and `FileHandle` over `object_store` 0.14. |
+| `io-uring` | Yes (Linux) | Uses Linux `io_uring` for the disk tier instead of the blocking thread pool. |
+| `simulation` | No | Provides `t4::sim::Simulation` for deterministic, zero-thread testing with fault injection. |
+| `shuttle` | No | Uses Shuttle concurrency primitives for seeded schedule testing. |
+| `verus` | No | Enables `vstd` specifications for Verus formal verification. |
+
+| Platform | Support |
+| --- | --- |
+| Linux | Memory tier, disk tier (`io_uring` + `O_DIRECT`, or blocking thread pool without `io-uring`), persistence log, multiprocess sharing, and `simulation`. |
+| macOS (and other Unix) | Memory tier, disk tier (blocking thread pool + `F_NOCACHE` on macOS), persistence log, multiprocess sharing, and `simulation`. |
+| Windows | Memory tier and `simulation` (with simulated disk). Native disk tier, persistence log, and multiprocess sharing are not supported. |
+
 ## Tests and Verification
 
 Run the local verification suites from the repository root:
@@ -273,7 +274,7 @@ See [doc/14-simulation-and-verification.md](doc/14-simulation-and-verification.m
 
 1. **Fixed 1 MiB block granularity.** Cache slots are 1 MiB. Small point reads inside larger files widen to 1 MiB unless you bypass them with `ClockPolicy::with_bypass_below` or a custom policy that returns `Admit::Bypass`.
 2. **Platform support.** Native disk caching, the persistence log, and multiprocess sharing are Unix-only. See [Feature Flags and Platform Support](#feature-flags-and-platform-support) for per-platform backends and capabilities.
-3. **Boot-scoped persistence.** The persistence log preserves cached disk blocks across clean shutdowns and process kills within one OS boot. A host reboot starts cold.
+3. **Boot-scoped persistence.** The persistence log preserves cached disk blocks across clean shutdowns and process kills within one host boot. A host reboot starts cold.
 
 ## License
 
