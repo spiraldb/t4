@@ -43,7 +43,7 @@ impl SpanName {
 
     pub(in crate::cache::cache_stores::shared) fn overlaps(self, other: Self) -> bool {
         let end = |span: Self| span.offset.saturating_add(span.len);
-        self.offset < end(other) && other.offset < end(self)
+        self.len > 0 && other.len > 0 && self.offset < end(other) && other.offset < end(self)
     }
 }
 
@@ -282,7 +282,8 @@ impl RegionSpan {
     pub(in crate::cache::cache_stores::shared) fn copy_in(&mut self, at: usize, bytes: &[u8]) {
         let name = self.name();
         assert!(
-            at + bytes.len() <= name.len() as usize,
+            at.checked_add(bytes.len())
+                .is_some_and(|end| end <= name.len() as usize),
             "{} bytes from {at} lie within the span",
             bytes.len()
         );
@@ -343,6 +344,29 @@ impl AsRef<[u8]> for ServedSpan {
 
 pub(in crate::cache::cache_stores::shared) struct OwnerRegion {
     mapping: Arc<SharedMapping>,
+    active: Mutex<BTreeMap<u64, u64>>,
+}
+
+struct ActiveOwnerSpan {
+    region: Arc<OwnerRegion>,
+    span: SpanName,
+}
+
+impl Drop for ActiveOwnerSpan {
+    fn drop(&mut self) {
+        self.region.leave_span(self.span);
+    }
+}
+
+struct BorrowedOwnerSpan<'a> {
+    region: &'a OwnerRegion,
+    span: SpanName,
+}
+
+impl Drop for BorrowedOwnerSpan<'_> {
+    fn drop(&mut self) {
+        self.region.leave_span(self.span);
+    }
 }
 
 impl OwnerRegion {
@@ -360,6 +384,7 @@ impl OwnerRegion {
         let mapping = SharedMapping::map(memory.as_fd(), bytes as usize)?;
         Ok(Self {
             mapping: Arc::new(mapping),
+            active: Mutex::default(),
         })
     }
 
@@ -367,7 +392,10 @@ impl OwnerRegion {
     pub(in crate::cache::cache_stores::shared) fn accept(
         mapping: RegionDescriptor,
     ) -> Result<Self> {
-        Ok(Self { mapping })
+        Ok(Self {
+            mapping,
+            active: Mutex::default(),
+        })
     }
 
     #[cfg(all(
@@ -405,6 +433,63 @@ impl OwnerRegion {
             .ok_or_else(|| Self::refused("span: past its end"))
     }
 
+    pub(in crate::cache::cache_stores::shared) fn ensure_unclaimed(
+        &self,
+        span: SpanName,
+    ) -> Result<()> {
+        self.contains(span)?;
+        let start = span.offset;
+        let end = start + span.len;
+        if Self::has_overlap(&self.active(), start, end) {
+            return Err(Self::refused("span: overlaps an active span"));
+        }
+        Ok(())
+    }
+
+    fn claim_span(self: &Arc<Self>, span: SpanName) -> Result<ActiveOwnerSpan> {
+        self.enter_span(span)?;
+        Ok(ActiveOwnerSpan {
+            region: Arc::clone(self),
+            span,
+        })
+    }
+
+    fn enter_span(&self, span: SpanName) -> Result<NonNull<u8>> {
+        let memory = self
+            .mapping
+            .at(span)
+            .ok_or_else(|| Self::refused("span: past its end"))?;
+        let start = span.offset;
+        let end = start + span.len;
+        let mut active = self.active();
+        if Self::has_overlap(&active, start, end) {
+            return Err(Self::refused("span: overlaps an active span"));
+        }
+        if span.len > 0 {
+            active.insert(start, end);
+        }
+        Ok(memory)
+    }
+
+    fn leave_span(&self, span: SpanName) {
+        if span.len > 0 {
+            let removed = self.active().remove(&span.offset);
+            debug_assert_eq!(removed, Some(span.offset + span.len));
+        }
+    }
+
+    fn has_overlap(active: &BTreeMap<u64, u64>, start: u64, end: u64) -> bool {
+        start < end
+            && active
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, &existing_end)| existing_end > start)
+    }
+
+    fn active(&self) -> MutexGuard<'_, BTreeMap<u64, u64>> {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Copies `span`'s bytes out of the shared mapping into owned memory using raw volatile reads.
     ///
     /// Never forms a `&[u8]` over the peer-writable `MAP_SHARED` mapping, avoiding aliasing UB
@@ -413,11 +498,10 @@ impl OwnerRegion {
         &self,
         span: SpanName,
     ) -> Result<Bytes> {
-        let start = self
-            .mapping
-            .at(span)
-            .ok_or_else(|| Self::refused("span: past its end"))?;
-        // SAFETY: `self.mapping.at(span)` validated `span.len` readable bytes from `start`.
+        let start = self.enter_span(span)?;
+        let _active = BorrowedOwnerSpan { region: self, span };
+        // SAFETY: `enter_span` validated `span.len` readable bytes from `start` and excluded
+        // concurrent owner writes across `[span.offset, span.offset + span.len)`.
         Ok(unsafe { Self::copy_volatile(start, span.len as usize) })
     }
 
@@ -482,12 +566,15 @@ impl OwnerRegion {
         if !span.offset.is_multiple_of(PAGE_SIZE_U64) {
             return Err(Self::refused("span: off a page boundary"));
         }
+        let active_span = self.claim_span(span)?;
         let memory = self
             .mapping
             .at(span)
-            .ok_or_else(|| Self::refused("span: past its end"))?;
-        let kept = Box::new((Arc::clone(self), keeper));
-        // SAFETY: page-aligned, in the mapping `kept` holds, lent for this read alone (decision 8).
+            .expect("claim_span validated span bounds");
+        // `active_span` drops before `keeper` so the span releases before `Ended` is queued.
+        let kept = Box::new((active_span, keeper));
+        // SAFETY: page-aligned, in the mapping `kept` holds, exclusively claimed by
+        // `active_span` until `ReadOutput` and every buffer it lends drop (decision 8).
         unsafe { ReadOutput::over(asked, memory, span.len() as usize, kept) }
     }
 

@@ -1845,3 +1845,40 @@ fn a_silent_hello_expires_only_when_the_test_advances_time() {
         address.remove();
     });
 }
+
+#[test]
+fn overlapping_active_spans_across_reads_close_the_connection() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (_data_a, meta_a) = put_file(&inner, &Path::from("a"), MIB);
+        let (_data_b, meta_b) = put_file(&inner, &Path::from("b"), MIB);
+        let _owner = shared(&inner, &dir).build().unwrap();
+
+        // 1. Two concurrent `StartRead`s claiming overlapping `output` spans close the connection.
+        let (mut client, region) = RawClient::admitted_with_region(&dir);
+        let span = region
+            .span(ReadOutput::padded_len(&(0..MIB)).unwrap() + crate::PAGE_SIZE_U64)
+            .unwrap();
+        let first_span = SpanName::new(span.name().offset(), MIB);
+        let overlapping_span = SpanName::new(span.name().offset() + crate::PAGE_SIZE_U64, MIB);
+        client.start_remote_read(1, 10, &meta_a, 0..MIB, Some(first_span));
+        client.send(&start_read_into(2, &meta_b, 0..MIB, overlapping_span));
+        assert!(client.closed());
+        drop(span);
+
+        // 2. Read 2 staging bytes via `LandStaged` from Read 1's active `output` span closes too.
+        let (mut client, region) = RawClient::admitted_with_region(&dir);
+        let active_output = region
+            .span(ReadOutput::padded_len(&(0..MIB)).unwrap())
+            .unwrap();
+        client.start_remote_read(1, 10, &meta_a, 0..MIB, Some(active_output.name()));
+        client.start_remote_read(2, 20, &meta_b, 0..MIB, None);
+        client.send(&ClientFrame::LandStaged {
+            read: 2,
+            fetch: 0,
+            staged: SpanName::new(active_output.name().offset(), 4096),
+        });
+        assert!(client.closed());
+    });
+}

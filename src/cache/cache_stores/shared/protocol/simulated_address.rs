@@ -27,6 +27,12 @@ impl OwnerAddress {
     ) -> Result<FrameSocket> {
         Ok(self.transport.connect(self.file)?)
     }
+    pub(in crate::cache::cache_stores::shared) fn admit_peer(
+        stream: FrameSocket,
+        _: rustix::fs::Uid,
+    ) -> io::Result<FrameSocket> {
+        Ok(stream)
+    }
     pub(in crate::cache::cache_stores::shared) fn wake(&self) {
         let _ = self.transport.connect(self.file);
     }

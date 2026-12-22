@@ -330,6 +330,7 @@ impl CallTable {
             table: std::sync::Arc::clone(self),
             number,
             answer,
+            spun: false,
         })
     }
 
@@ -387,15 +388,33 @@ pub(super) struct WaitingCall {
     table: std::sync::Arc<CallTable>,
     number: u64,
     answer: Arc<TaskCompletion<OwnerFrame>>,
+    spun: bool,
+}
+
+impl WaitingCall {
+    fn poll_once(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        spin: impl FnOnce(&TaskCompletion<OwnerFrame>),
+    ) -> Poll<Result<OwnerFrame>> {
+        let this = self.get_mut();
+        if !this.spun {
+            this.spun = true;
+            spin(&this.answer);
+        }
+        this.answer.poll_result(cx)
+    }
 }
 
 impl Future for WaitingCall {
     type Output = Result<OwnerFrame>;
 
-    /// Waits a while before it leaves the task to sleep: answered meanwhile, it needs no wakeup.
+    /// Spins once on the first poll before leaving the task to sleep: answered meanwhile, it
+    /// needs no wakeup, while subsequent re-polls do not spin again.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _ = SpinWait::BEFORE_SLEEP.until(|| Ok::<_, Infallible>(self.answer.is_ready()));
-        self.answer.poll_result(cx)
+        self.poll_once(cx, |answer| {
+            let _ = SpinWait::BEFORE_SLEEP.until(|| Ok::<_, Infallible>(answer.is_ready()));
+        })
     }
 }
 
@@ -456,11 +475,19 @@ struct Traffic {
     taken: AtomicU64,
 }
 
+struct OwnerFramesShutdown<'a>(&'a mut OwnerFrames);
+
+impl Drop for OwnerFramesShutdown<'_> {
+    fn drop(&mut self) {
+        self.0.calls.fail_all();
+        self.0.frames.shut_down();
+    }
+}
+
 impl OwnerFrames {
     fn run(mut self) {
-        let _ = self.take_frames();
-        self.calls.fail_all();
-        self.frames.shut_down();
+        let shutdown = OwnerFramesShutdown(&mut self);
+        let _ = shutdown.0.take_frames();
     }
 
     fn take_frames(&mut self) -> Result<()> {
