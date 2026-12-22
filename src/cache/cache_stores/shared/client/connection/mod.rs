@@ -220,8 +220,10 @@ impl OwnerConnection {
         self.next_read.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// None once the owner is gone: it would never come back.
     pub(super) fn span(&self, len: u64) -> Option<RegionSpan> {
-        self.region.as_ref().and_then(|region| region.span(len))
+        let region = self.region.as_ref().filter(|_| !self.owner_gone())?;
+        region.span(len)
     }
 
     pub(super) fn keep_until_ended(&self, read: u64, spans: Vec<RegionSpan>) {
@@ -404,18 +406,11 @@ impl Drop for WaitingCall {
     }
 }
 
-/// Spans of reads the client ended that the owner may still touch, until it ends them too;
-/// `None` once the owner is gone, so spans lent after free at once.
+/// Spans of reads the client ended that the owner may still touch, until it ends them too.
+/// A closed connection ends none: the owner may still be landing bytes staged in them.
+#[derive(Default)]
 struct LentSpans {
-    reads: Mutex<Option<BTreeMap<u64, Vec<RegionSpan>>>>,
-}
-
-impl Default for LentSpans {
-    fn default() -> Self {
-        Self {
-            reads: Mutex::new(Some(BTreeMap::new())),
-        }
-    }
+    reads: Mutex<BTreeMap<u64, Vec<RegionSpan>>>,
 }
 
 impl LentSpans {
@@ -423,25 +418,25 @@ impl LentSpans {
         if spans.is_empty() {
             return;
         }
-        let mut reads = self.reads();
-        if let Some(reads) = reads.as_mut() {
-            reads.entry(read).or_default().extend(spans);
-        }
-        // The owner gone, the spans drop here, free.
+        self.reads().entry(read).or_default().extend(spans);
     }
 
     fn ended(&self, read: u64) {
-        let spans = self.reads().as_mut().and_then(|reads| reads.remove(&read));
+        let spans = self.reads().remove(&read);
         drop(spans);
     }
 
-    fn owner_gone(&self) {
-        let reads = self.reads().take();
-        drop(reads);
-    }
-
-    fn reads(&self) -> crate::io::sync::MutexGuard<'_, Option<BTreeMap<u64, Vec<RegionSpan>>>> {
+    fn reads(&self) -> crate::io::sync::MutexGuard<'_, BTreeMap<u64, Vec<RegionSpan>>> {
         self.reads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for LentSpans {
+    fn drop(&mut self) {
+        let reads = self.reads.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for span in std::mem::take(reads).into_values().flatten() {
+            span.leave_to_owner();
+        }
     }
 }
 
@@ -465,7 +460,6 @@ impl OwnerFrames {
     fn run(mut self) {
         let _ = self.take_frames();
         self.calls.fail_all();
-        self.lent.owner_gone();
         self.frames.shut_down();
     }
 
@@ -496,5 +490,5 @@ impl OwnerFrames {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
 mod tests;
