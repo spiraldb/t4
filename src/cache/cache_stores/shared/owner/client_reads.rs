@@ -596,8 +596,8 @@ impl LandingFetch<'_> {
         staged: SpanName,
     ) -> std::result::Result<(), &'static str> {
         region
-            .ensure_unclaimed(staged)
-            .map_err(|_| "staged bytes: unusable span")?;
+            .contains(staged)
+            .map_err(|_| "staged bytes: past the region")?;
         let blocks = match self {
             Self::Landing(blocks) => blocks,
             Self::Overflowed => return Ok(()),
@@ -613,7 +613,7 @@ impl LandingFetch<'_> {
             let step = left.min(BLOCK_SIZE_U64);
             let piece = region
                 .copy_staged(SpanName::new(offset, step))
-                .map_err(|_| "staged bytes: unusable span")?;
+                .map_err(|_| "staged bytes: past the region")?;
             if blocks.land(piece).await.is_err() {
                 *self = Self::Overflowed;
                 return Ok(());

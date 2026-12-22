@@ -220,10 +220,10 @@ impl OwnerConnection {
         self.next_read.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// None once the owner is gone: it would never come back.
     pub(super) fn span(&self, len: u64) -> Option<RegionSpan> {
-        self.calls
-            .when_owner_live(|| self.region.as_ref().and_then(|region| region.span(len)))
-            .flatten()
+        let region = self.region.as_ref().filter(|_| !self.owner_gone())?;
+        region.span(len)
     }
 
     pub(super) fn keep_until_ended(&self, read: u64, spans: Vec<RegionSpan>) {
@@ -330,7 +330,6 @@ impl CallTable {
             table: std::sync::Arc::clone(self),
             number,
             answer,
-            spun: false,
         })
     }
 
@@ -358,11 +357,6 @@ impl CallTable {
 
     fn owner_gone(&self) -> bool {
         self.calls().owner_gone
-    }
-
-    fn when_owner_live<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
-        let calls = self.calls();
-        (!calls.owner_gone).then(f)
     }
 
     fn fail_all(&self) {
@@ -393,33 +387,15 @@ pub(super) struct WaitingCall {
     table: std::sync::Arc<CallTable>,
     number: u64,
     answer: Arc<TaskCompletion<OwnerFrame>>,
-    spun: bool,
-}
-
-impl WaitingCall {
-    fn poll_once(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        spin: impl FnOnce(&TaskCompletion<OwnerFrame>),
-    ) -> Poll<Result<OwnerFrame>> {
-        let this = self.get_mut();
-        if !this.spun {
-            this.spun = true;
-            spin(&this.answer);
-        }
-        this.answer.poll_result(cx)
-    }
 }
 
 impl Future for WaitingCall {
     type Output = Result<OwnerFrame>;
 
-    /// Spins once on the first poll before leaving the task to sleep: answered meanwhile, it
-    /// needs no wakeup, while subsequent re-polls do not spin again.
+    /// Waits a while before it leaves the task to sleep: answered meanwhile, it needs no wakeup.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.poll_once(cx, |answer| {
-            let _ = SpinWait::BEFORE_SLEEP.until(|| Ok::<_, Infallible>(answer.is_ready()));
-        })
+        let _ = SpinWait::BEFORE_SLEEP.until(|| Ok::<_, Infallible>(self.answer.is_ready()));
+        self.answer.poll_result(cx)
     }
 }
 
@@ -480,17 +456,11 @@ struct Traffic {
     taken: AtomicU64,
 }
 
-/// However the reader ends, a policy's panic included, no call is left waiting.
-impl Drop for OwnerFrames {
-    fn drop(&mut self) {
-        self.calls.fail_all();
-        self.frames.shut_down();
-    }
-}
-
 impl OwnerFrames {
     fn run(mut self) {
         let _ = self.take_frames();
+        self.calls.fail_all();
+        self.frames.shut_down();
     }
 
     fn take_frames(&mut self) -> Result<()> {

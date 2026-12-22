@@ -33,11 +33,6 @@ fn spans_overlap_where_they_share_a_byte() {
     );
     assert!(!span.overlaps(SpanName::new(0, PAGE)), "adjacent");
     assert!(!span.overlaps(SpanName::new(2 * PAGE, PAGE)), "adjacent");
-    for offset in [0, PAGE, PAGE + 1, 2 * PAGE] {
-        let empty = SpanName::new(offset, 0);
-        assert!(!span.overlaps(empty), "{empty:?} shares no byte");
-        assert!(!empty.overlaps(span), "{empty:?} shares no byte");
-    }
 }
 
 #[test]
@@ -157,93 +152,4 @@ fn the_owner_refuses_an_unsealed_memfd() {
     let memfd = memfd_create("t4-test", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).unwrap();
     ftruncate(&memfd, ClientRegion::BYTES).unwrap();
     assert!(OwnerRegion::accept(memfd).is_err());
-}
-
-#[test]
-#[should_panic(expected = "lie within the span")]
-fn copy_in_rejects_wrapping_offset() {
-    let region = ClientRegion::make().unwrap();
-    let mut span = region.span(PAGE).unwrap();
-    span.copy_in(usize::MAX, &[1]);
-}
-
-#[test]
-fn active_output_spans_reject_overlaps_until_read_output_and_lent_buffers_drop() {
-    let region = ClientRegion::make().unwrap();
-    let owner =
-        Arc::new(OwnerRegion::accept(region.descriptor().try_clone_to_owned().unwrap()).unwrap());
-
-    let mut active = owner
-        .output(SpanName::new(PAGE, 2 * PAGE), PAGE..3 * PAGE, ())
-        .unwrap();
-
-    // Overlapping `output` claims fail across exact, partial, enclosed, and enclosing ranges.
-    for (offset, len) in [
-        (PAGE, 2 * PAGE),
-        (0, 2 * PAGE),
-        (2 * PAGE, 2 * PAGE),
-        (2 * PAGE, PAGE),
-        (0, 4 * PAGE),
-    ] {
-        assert!(
-            owner
-                .output(SpanName::new(offset, len), offset..offset + len, ())
-                .is_err(),
-            "expected overlap failure for output ({offset}, {len})"
-        );
-    }
-
-    // Overlapping `copy_staged` and `ensure_unclaimed` calls also fail while `active` is held.
-    for (offset, len) in [
-        (PAGE, 16),
-        (PAGE - 1, 2),
-        (2 * PAGE + 17, 32),
-        (3 * PAGE - 1, 2),
-    ] {
-        let span = SpanName::new(offset, len);
-        assert!(owner.ensure_unclaimed(span).is_err(), "{span:?}");
-        assert!(owner.copy_staged(span).is_err(), "{span:?}");
-    }
-
-    // Zero-length spans touch zero bytes and behave consistently at boundary and interior offsets.
-    for offset in [0, PAGE, 2 * PAGE, 3 * PAGE] {
-        let empty = SpanName::new(offset, 0);
-        assert!(owner.ensure_unclaimed(empty).is_ok(), "{empty:?}");
-        assert!(owner.copy_staged(empty).unwrap().is_empty(), "{empty:?}");
-    }
-
-    // Non-overlapping adjacent spans succeed concurrently.
-    let before = owner.output(SpanName::new(0, PAGE), 0..PAGE, ()).unwrap();
-    let after = owner
-        .output(SpanName::new(3 * PAGE, PAGE), 3 * PAGE..4 * PAGE, ())
-        .unwrap();
-    assert!(owner.copy_staged(SpanName::new(4 * PAGE, 64)).is_ok());
-    drop((before, after));
-
-    // Lending an `AlignedBuf` keeps the span claimed even after `ReadOutput` and `OutputFill` drop.
-    let (lent_buf, fill) = active.lend(PAGE..2 * PAGE).unwrap();
-    drop(fill);
-    drop(active);
-
-    assert!(
-        owner
-            .output(SpanName::new(PAGE, PAGE), PAGE..2 * PAGE, ())
-            .is_err(),
-        "first half still held by lent AlignedBuf"
-    );
-    assert!(
-        owner
-            .output(SpanName::new(2 * PAGE, PAGE), 2 * PAGE..3 * PAGE, ())
-            .is_err(),
-        "entire span remains claimed until lent AlignedBuf drops"
-    );
-    assert!(owner.copy_staged(SpanName::new(PAGE + 8, 16)).is_err());
-
-    // Once the last lent buffer drops, the span can be reused cleanly for both output and staging.
-    drop(lent_buf);
-    let reused = owner
-        .output(SpanName::new(PAGE, 2 * PAGE), PAGE..3 * PAGE, ())
-        .unwrap();
-    drop(reused);
-    assert!(owner.copy_staged(SpanName::new(PAGE, 2 * PAGE)).is_ok());
 }

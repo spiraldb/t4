@@ -308,7 +308,8 @@ impl<'s> ScenarioRun<'s> {
     }
 
     /// Once no read is in flight: every claim and call ended, every span of a live connection
-    /// free, a session for each client, and each block fetched no more often than the script explains.
+    /// free, a session for each client, and each block fetched no more often than the script
+    /// explains.
     fn check_quiet(&self, step: usize, after: &SharedOperation) {
         self.check_model();
         let mut unsettled = None;

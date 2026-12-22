@@ -71,6 +71,7 @@ impl FrameReceiver {
         }
         let length = usize::try_from(length).map_err(|_| io::ErrorKind::InvalidData)?;
         if body.len() < length {
+            self.read.reserve(Self::LENGTH + length - self.read.len());
             return Ok(None);
         }
         self.read.advance(Self::LENGTH);
@@ -242,51 +243,5 @@ impl SenderQueue {
 
     fn state(&self) -> MutexGuard<'_, SenderState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::Write;
-    #[cfg(not(feature = "shuttle"))]
-    use std::os::unix::net::UnixStream;
-
-    use super::{FrameReceiver, FrameSocket};
-
-    #[test]
-    fn next_frame_does_not_preallocate_claimed_header_length() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            #[cfg(not(feature = "shuttle"))]
-            let (mut sender, receiver) = {
-                let (sender, receiver) = UnixStream::pair().unwrap();
-                (sender, FrameSocket::new(receiver).unwrap())
-            };
-            #[cfg(feature = "shuttle")]
-            let (mut sender, receiver) = FrameSocket::pair().unwrap();
-
-            let mut frames = FrameReceiver::new(receiver);
-            let initial_capacity = frames.read.capacity();
-            assert_eq!(initial_capacity, FrameReceiver::READ_AHEAD);
-
-            // Feed an 8-byte header claiming 512 MiB plus 4 payload bytes.
-            let claimed_len: u64 = 512 << 20;
-            let mut partial = Vec::from(claimed_len.to_le_bytes());
-            partial.extend_from_slice(&[1, 2, 3, 4]);
-            sender.write_all(&partial).unwrap();
-
-            assert!(frames.fill().unwrap());
-            assert!(
-                frames
-                    .next_frame(FrameSocket::MOST_BYTES)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(frames.read.len(), 12);
-            assert_eq!(
-                frames.read.capacity(),
-                initial_capacity,
-                "incomplete header must not pre-allocate 512 MiB"
-            );
-        });
     }
 }

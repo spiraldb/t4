@@ -86,21 +86,6 @@ impl OwnerAddress {
         Ok(stream)
     }
 
-    /// On Linux any local user may connect to an abstract socket name: accept only `user`
-    /// before spawning a session thread.
-    pub(in crate::cache::cache_stores::shared) fn admit_peer(
-        stream: UnixStream,
-        user: Uid,
-    ) -> io::Result<UnixStream> {
-        if Self::peer_user(&stream)? != user {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the peer is another user's process",
-            ));
-        }
-        Ok(stream)
-    }
-
     pub(in crate::cache::cache_stores::shared) fn wake(&self) {
         let _ = self.stream();
     }
