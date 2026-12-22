@@ -15,7 +15,7 @@ exclude = [
 ]
 
 [workspace]
-members = [".", "bench", "fuzz", "models"]
+members = [".", "bench", "ephyra", "fuzz", "models"]
 
 [features]
 default = ["io-uring", "object-store"]
