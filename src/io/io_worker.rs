@@ -77,7 +77,7 @@ impl Drop for UnlockOnDrop {
 struct WorkerThread {
     thread: Option<JoinHandle<()>>,
     _unlock: Arc<UnlockOnDrop>,
-    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    #[cfg(all(unix, test))]
     read_gate: Option<Arc<crate::io::common::ReadGate>>,
     #[cfg(feature = "simulation")]
     _sim_worker: Option<crate::sim::SimIoWorkerRegistration>,
@@ -162,7 +162,7 @@ impl IoWorker {
             _thread: Arc::new(WorkerThread {
                 thread: None,
                 _unlock: Arc::new(UnlockOnDrop::default()),
-                #[cfg(all(test, any(unix, feature = "shuttle")))]
+                #[cfg(all(unix, test))]
                 read_gate: None,
                 _sim_worker: Some(registration),
             }),
@@ -180,7 +180,7 @@ impl IoWorker {
             .is_some_and(|thread| thread.thread().id() == thread::current().id())
     }
 
-    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    #[cfg(all(unix, test))]
     pub(crate) fn pausing_next_read(&self) -> crate::io::common::ReadPause {
         self._thread
             .read_gate
@@ -199,9 +199,9 @@ impl IoWorker {
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
         let unlock = Arc::new(unlock_on_drop);
         let worker_unlock = Arc::clone(&unlock);
-        #[cfg(test)]
+        #[cfg(all(unix, test))]
         let read_gate = Arc::new(crate::io::common::ReadGate::default());
-        #[cfg(test)]
+        #[cfg(all(unix, test))]
         let worker_read_gate = Arc::clone(&read_gate);
 
         let thread = thread::Builder::new()
@@ -210,7 +210,7 @@ impl IoWorker {
                 // Declared before `backend` so `backend` (and its files/ring) drops completely
                 // before `worker_unlock` drops.
                 let _unlock = worker_unlock;
-                #[cfg_attr(not(test), allow(unused_mut))]
+                #[cfg_attr(not(all(unix, test)), allow(unused_mut))]
                 let mut backend = match backend(rx) {
                     Ok(backend) => {
                         let _ = init_tx.send(Ok(()));
@@ -221,7 +221,7 @@ impl IoWorker {
                         return;
                     }
                 };
-                #[cfg(test)]
+                #[cfg(all(unix, test))]
                 backend.set_read_gate(worker_read_gate);
                 backend.run();
             })?;
@@ -235,7 +235,7 @@ impl IoWorker {
                 _thread: Arc::new(WorkerThread {
                     thread: Some(thread),
                     _unlock: unlock,
-                    #[cfg(test)]
+                    #[cfg(all(unix, test))]
                     read_gate: Some(read_gate),
                     #[cfg(feature = "simulation")]
                     _sim_worker: None,
