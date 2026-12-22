@@ -123,6 +123,15 @@ impl ProvisionalVersions {
         });
     }
 
+    fn retire_before(&mut self, path: &[u8], newer_id: FileVersionId) {
+        if let Some(entries) = self.0.get_mut(path) {
+            entries.retain(|staged| staged.entry.id >= newer_id);
+            if entries.is_empty() {
+                self.0.remove(path);
+            }
+        }
+    }
+
     #[cfg(any(test, feature = "object-store"))]
     fn forget(&mut self, path: &[u8], scope: PathRetirement<'_>) {
         if matches!(scope, PathRetirement::All) {
@@ -214,6 +223,7 @@ impl PathTable {
         let mut provisional = self.lock_provisional();
         let reused = provisional.take(path, |e| e.is_version(e_tag, size));
         let (id, created) = self.publish_locked(path, e_tag, size, reused);
+        provisional.retire_before(path, id);
         drop(provisional);
         let version =
             FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE");
@@ -250,8 +260,8 @@ impl PathTable {
 
     /// Promotes a staged provisional version into `paths` once remote bytes land, returning `true`
     /// if this call committed it (so the caller should log `LogEntry::Path` under the log lock).
-    /// Returns `false` if the provisional entry was already committed, invalidated by `forget`,
-    /// or retired by online compaction.
+    /// Returns `false` if the provisional entry was already committed, superseded by a newer
+    /// published version, invalidated by `forget`, or retired by online compaction.
     pub(in crate::cache) fn commit_provisional(
         &self,
         path: &[u8],
@@ -264,9 +274,19 @@ impl PathTable {
         }) else {
             return false;
         };
-        let (_, created) = self.publish_locked(path, e_tag, version.size(), Some(taken));
+        let committed = self.paths.get_or_replace_with(
+            path,
+            |stored| {
+                (stored.is_version(e_tag, version.size()) || stored.id > version.id())
+                    .then_some(false)
+            },
+            || (taken, true),
+        );
+        if committed {
+            provisional.retire_before(path, version.id());
+        }
         drop(provisional);
-        created
+        committed
     }
 
     fn publish_locked(
@@ -709,6 +729,24 @@ mod tests {
             assert_eq!(table.find(b"c", "new-prov", 128), Some(new_prov));
             table.forget(b"c", PathRetirement::All);
             assert_eq!(table.find(b"c", "new-prov", 128), None);
+
+            // Committing or naming a newer version retires earlier staged provisional reads so a
+            // late-settling older read cannot regress the published mapping (even after eviction).
+            let (early_v1, is_prov) = table.stage_read(b"d", "v1", 100);
+            assert!(is_prov);
+            let (newer_v2, is_prov) = table.stage_read(b"d", "v2", 200);
+            assert!(is_prov && newer_v2.id() > early_v1.id());
+            assert!(table.commit_provisional(b"d", "v2", newer_v2));
+            assert!(!table.commit_provisional(b"d", "v1", early_v1));
+            assert_eq!(table.find(b"d", "v2", 200), Some(newer_v2));
+            assert_eq!(table.find(b"d", "v1", 100), None);
+
+            let (early_e1, is_prov) = table.stage_read(b"e", "v1", 100);
+            assert!(is_prov);
+            let (named_e2, created) = table.name(b"e", "v2", 200);
+            assert!(created && named_e2.id() > early_e1.id());
+            assert!(!table.commit_provisional(b"e", "v1", early_e1));
+            assert_eq!(table.find(b"e", "v2", 200), Some(named_e2));
         });
     }
 

@@ -1092,6 +1092,73 @@ fn client_only_timeout_waits_under_unbounded_owner_then_governs_after_takeover()
     });
 }
 
+#[test]
+fn late_client_provisional_commit_does_not_regress_newer_published_version() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let path = Path::from("provisional_fence");
+        let (v1, v2) = (file_bytes(4096, 0x11), file_bytes(8192, 0x22));
+        put(inner.as_ref(), &path, &v1);
+        let meta_v1 = listed(&inner, &path);
+
+        let owner = sharing_builder(&inner, &dir, &transport).build().unwrap();
+        let client_a = sharing_builder(&inner, &dir, &transport).build().unwrap();
+        let client_b = sharing_builder(&inner, &dir, &transport).build().unwrap();
+        assert!(reads_through_an_owner(&client_a));
+        assert!(reads_through_an_owner(&client_b));
+
+        let v1_gate = Arc::new(ManualGate::default());
+        let gate_for_v1 = Arc::clone(&v1_gate);
+        inner.next_body(move |bytes| {
+            Box::pin(stream::unfold(Some(bytes), move |pending| {
+                let gate = Arc::clone(&gate_for_v1);
+                async move {
+                    let bytes = pending?;
+                    gate.wait().await;
+                    Some((Ok(bytes), None))
+                }
+            }))
+        });
+
+        let meta_v1_for_a = meta_v1.clone();
+        let handle_a =
+            crate::io::sync::thread::spawn(move || read_listed(&client_a, &meta_v1_for_a, 0..4096));
+        wait_until(
+            || inner.gets_out_now() == 1,
+            "client_a started remote V1 GET after staging provisional V1",
+        );
+
+        put(inner.as_ref(), &path, &v2);
+        let meta_v2 = listed(&inner, &path);
+        assert_eq!(get_range(&client_b, &path, 0..8192), v2);
+
+        v1_gate.open();
+        assert_eq!(handle_a.join().unwrap(), v1);
+        let owner_store = owner.cache_store();
+        let owned = owner_store.owned().unwrap();
+        owned.wait_for_disk_writes();
+
+        assert_eq!(
+            block_on(owner_store.known_size(path.as_ref().as_bytes())),
+            Some(8192)
+        );
+        inner.take_asked();
+        assert_eq!(read_listed(&owner, &meta_v2, 0..8192), v2);
+        assert_eq!(
+            inner.take_asked(),
+            Vec::<Asked>::new(),
+            "late V1 commit must not displace warm V2 mapping on owner"
+        );
+        assert!(matches!(
+            block_on(owner.open_listed(meta_v1).read(0..4096, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        owned.check_at_rest().unwrap();
+    });
+}
+
 fn sharing_builder(
     inner: &Arc<CountingStore>,
     dir: &CacheDirectory,
