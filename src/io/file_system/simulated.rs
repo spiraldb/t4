@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -539,29 +538,33 @@ impl OpenFile {
     }
 
     pub(crate) fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        // SAFETY: `MaybeUninit<u8>` has `u8`'s layout, and `read_at_uninit_capped` writes only
-        // initialized bytes.
-        let uninit = unsafe {
-            std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), buf.len())
-        };
-        self.read_at_uninit_capped(uninit, offset, uninit.len())
+        // SAFETY: `buf` is valid for `buf.len()` writable bytes and disjoint from the simulated disk.
+        unsafe { self.read_at_ptr_capped(buf.as_mut_ptr(), buf.len(), offset, buf.len()) }
     }
 
-    pub(crate) fn read_at_uninit_capped(
+    /// Reads up to `max_bytes.min(buf_len)` bytes into `buf_ptr` without forming a Rust slice
+    /// reference over potentially peer-writable shared-memory pages.
+    ///
+    /// # Safety
+    ///
+    /// `buf_ptr` must be valid for `buf_len` writable bytes for the duration of this call.
+    pub(crate) unsafe fn read_at_ptr_capped(
         &self,
-        buf: &mut [MaybeUninit<u8>],
+        buf_ptr: *mut u8,
+        buf_len: usize,
         offset: u64,
         max_bytes: usize,
     ) -> io::Result<usize> {
-        self.0
-            .check_direct(offset, buf.as_ptr().cast::<u8>(), buf.len())?;
+        self.0.check_direct(offset, buf_ptr.cast_const(), buf_len)?;
         let disk = self.0.file_system.disk();
         self.0.check_epoch(&disk)?;
-        let cap = max_bytes.min(buf.len());
-        Ok(disk
-            .inode(self.0.inode)
-            .data
-            .read_at(&mut buf[..cap], offset))
+        let cap = max_bytes.min(buf_len);
+        // SAFETY: caller guarantees `buf_ptr` is valid for `buf_len >= cap` writable bytes.
+        Ok(unsafe {
+            disk.inode(self.0.inode)
+                .data
+                .read_at_ptr(buf_ptr, cap, offset)
+        })
     }
 
     pub(crate) fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
@@ -728,24 +731,38 @@ impl SparsePages {
     fn read_all(&self) -> Vec<u8> {
         let size = self.size as usize;
         let mut bytes = Vec::with_capacity(size);
-        let read = self.read_at(&mut bytes.spare_capacity_mut()[..size], 0);
-        // SAFETY: `read_at` initialized `read` bytes at the start of `bytes`.
+        // SAFETY: `bytes` has capacity for `size` writable bytes.
+        let read = unsafe { self.read_at_ptr(bytes.as_mut_ptr(), size, 0) };
+        // SAFETY: `read_at_ptr` initialized `read` bytes at the start of `bytes`.
         unsafe { bytes.set_len(read) };
         bytes
     }
 
     /// As `pread`: short past the end; a page never written reads as zeros.
-    fn read_at(&self, buf: &mut [MaybeUninit<u8>], offset: u64) -> usize {
-        let len = self.size.saturating_sub(offset).min(buf.len() as u64) as usize;
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be valid for `max_len` writable bytes and must not overlap `self.pages`.
+    unsafe fn read_at_ptr(&self, dst: *mut u8, max_len: usize, offset: u64) -> usize {
+        let len = self.size.saturating_sub(offset).min(max_len as u64) as usize;
         let mut done = 0;
         while done < len {
             let (page, within, n) = Self::span(offset + done as u64, len - done);
-            let into = &mut buf[done..done + n];
+            // SAFETY: `done + n <= len <= max_len`, so `dst.add(done)` is writable for `n` bytes.
+            let into = unsafe { dst.add(done) };
             match self.pages.get(&page) {
                 Some(bytes) => {
-                    into.write_copy_of_slice(&bytes[within..within + n]);
+                    // SAFETY: `bytes` and `into` are disjoint and valid for `n` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr().add(within), into, n);
+                    }
                 }
-                None => into.fill(MaybeUninit::new(0)),
+                None => {
+                    // SAFETY: `into` is writable for `n` bytes.
+                    unsafe {
+                        std::ptr::write_bytes(into, 0, n);
+                    }
+                }
             }
             done += n;
         }

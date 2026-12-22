@@ -12,9 +12,7 @@ use crate::io::io_task::worker_disconnected_error;
 use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerRequest};
 use crate::io::sync::Arc;
 use crate::io::sync::mpsc;
-#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
-use crate::io::sync::thread;
-use crate::io::sync::thread::JoinHandle;
+use crate::io::sync::thread::{self, JoinHandle};
 use crate::{Error, Result};
 use core::fmt;
 use std::num::NonZeroU32;
@@ -34,30 +32,63 @@ pub struct IoWorker {
     _thread: Arc<WorkerThread>,
 }
 
-/// The thread holds no `IoWorker` itself, so the join never waits on itself.
+/// Releases open-file-description `flock`s once BOTH the last `IoWorker` handle and
+/// `t4-io-worker` (after `BackendLoop` finishes draining and drops its ring/files) have dropped.
+/// Without an explicit `unlock()`, both Linux `io-wq` (`cq.tail` published nanoseconds before
+/// `fput`) and concurrent subprocess spawns (`fork`/`posix_spawn` transiently duplicating
+/// descriptors before `CLOEXEC`) can keep the kernel file reference above zero briefly after
+/// userspace closes them.
+#[derive(Default)]
+struct UnlockOnDrop {
+    #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+    files: Vec<OpenFile>,
+}
+
+impl UnlockOnDrop {
+    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+    fn share(files: &[OpenFile]) -> std::io::Result<Self> {
+        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+        let files = files
+            .iter()
+            .map(OpenFile::try_clone)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        #[cfg(not(all(unix, not(all(feature = "shuttle", any(test, t4_simulated))))))]
+        let _ = files;
+        Ok(Self {
+            #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+            files,
+        })
+    }
+}
+
+impl Drop for UnlockOnDrop {
+    fn drop(&mut self) {
+        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
+        for file in &self.files {
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// Tracks the worker thread and file locks released once both the owner and `t4-io-worker` finish.
+/// A foreign `Waker` can hold the final `IoWorker` clone and drop it inline on `t4-io-worker`, so
+/// `Drop` joins only when called from another thread; the worker closure's own `Arc<UnlockOnDrop>`
+/// keeps `flock`s held until `BackendLoop` finishes draining and drops.
 struct WorkerThread {
     thread: Option<JoinHandle<()>>,
-    #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-    unlock_on_drop: Vec<OpenFile>,
+    _unlock: Arc<UnlockOnDrop>,
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    read_gate: Option<Arc<crate::io::common::ReadGate>>,
     #[cfg(feature = "simulation")]
     _sim_worker: Option<crate::sim::SimIoWorkerRegistration>,
 }
 
 impl Drop for WorkerThread {
     fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            // A panic on the worker thread was reported where it happened.
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != thread::current().id()
+        {
             let _ = thread.join();
-        }
-        // Release open-file-description `flock`s synchronously after joining the worker thread
-        // (and only when the last `IoWorker` drops). Without an explicit `unlock()`, both Linux
-        // `io-wq` (`cq.tail` published nanoseconds before `fput`) and concurrent subprocess spawns
-        // (`fork`/`posix_spawn` transiently duplicating open descriptors before `CLOEXEC` closes
-        // on `exec`) can keep the kernel file reference above zero briefly after userspace closes
-        // its descriptors. Unlocking here never releases a live owner's lock on early worker exit.
-        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-        for file in &self.unlock_on_drop {
-            let _ = file.unlock();
         }
     }
 }
@@ -93,17 +124,10 @@ impl IoWorker {
         }
         #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
         {
-            #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-            let unlock_on_drop = files
-                .iter()
-                .map(OpenFile::try_clone)
-                .collect::<std::io::Result<Vec<_>>>()?;
-            Self::start(
-                queue_depth,
-                #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-                unlock_on_drop,
-                move |rx| new_backend(files, queue_depth.get(), rx),
-            )
+            let unlock_on_drop = UnlockOnDrop::share(&files)?;
+            Self::start(queue_depth, unlock_on_drop, move |rx| {
+                new_backend(files, queue_depth.get(), rx)
+            })
         }
         #[cfg(not(any(unix, all(feature = "shuttle", any(test, t4_simulated)))))]
         {
@@ -137,8 +161,9 @@ impl IoWorker {
             sim: Some(notify),
             _thread: Arc::new(WorkerThread {
                 thread: None,
-                #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-                unlock_on_drop: Vec::new(),
+                _unlock: Arc::new(UnlockOnDrop::default()),
+                #[cfg(all(unix, test, not(feature = "shuttle")))]
+                read_gate: None,
                 _sim_worker: Some(registration),
             }),
         })
@@ -148,20 +173,45 @@ impl IoWorker {
         self.queue_depth
     }
 
+    pub(crate) fn is_current_thread(&self) -> bool {
+        self._thread
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.thread().id() == thread::current().id())
+    }
+
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    pub(crate) fn pausing_next_read(&self) -> crate::io::common::ReadPause {
+        self._thread
+            .read_gate
+            .as_ref()
+            .expect("simulated IoWorker does not use ReadGate")
+            .pause_next()
+    }
+
     #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
     fn start<D: IoDriver>(
         queue_depth: NonZeroU32,
-        #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-        unlock_on_drop: Vec<OpenFile>,
+        unlock_on_drop: UnlockOnDrop,
         backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<BackendLoop<D>> + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
+        let unlock = Arc::new(unlock_on_drop);
+        let worker_unlock = Arc::clone(&unlock);
+        #[cfg(all(unix, test, not(feature = "shuttle")))]
+        let read_gate = Arc::new(crate::io::common::ReadGate::default());
+        #[cfg(all(unix, test, not(feature = "shuttle")))]
+        let worker_read_gate = Arc::clone(&read_gate);
 
         let thread = thread::Builder::new()
             .name("t4-io-worker".into())
             .spawn(move || {
-                let backend = match backend(rx) {
+                // Declared before `backend` so `backend` (and its files/ring) drops completely
+                // before `worker_unlock` drops.
+                let _unlock = worker_unlock;
+                #[cfg_attr(not(all(unix, test, not(feature = "shuttle"))), allow(unused_mut))]
+                let mut backend = match backend(rx) {
                     Ok(backend) => {
                         let _ = init_tx.send(Ok(()));
                         backend
@@ -171,6 +221,8 @@ impl IoWorker {
                         return;
                     }
                 };
+                #[cfg(all(unix, test, not(feature = "shuttle")))]
+                backend.set_read_gate(worker_read_gate);
                 backend.run();
             })?;
 
@@ -182,8 +234,9 @@ impl IoWorker {
                 sim: None,
                 _thread: Arc::new(WorkerThread {
                     thread: Some(thread),
-                    #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-                    unlock_on_drop,
+                    _unlock: unlock,
+                    #[cfg(all(unix, test, not(feature = "shuttle")))]
+                    read_gate: Some(read_gate),
                     #[cfg(feature = "simulation")]
                     _sim_worker: None,
                 }),
@@ -210,6 +263,9 @@ impl IoWorker {
     }
 
     pub fn write(&self, writes: Vec<PageWrite>) -> Result<FileWriteTask> {
+        if writes.is_empty() {
+            return Ok(FileWriteTask::ready(Ok(())));
+        }
         FileWriteTask::submit(
             &self.tx,
             #[cfg(feature = "simulation")]
@@ -597,25 +653,19 @@ mod test {
             let file = fs.open_cache_file(path, false).unwrap();
             file.try_lock().unwrap();
             let headroom_file = file.try_clone().unwrap();
-            #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-            let unlock_on_drop = vec![file.try_clone().unwrap()];
+            let unlock_on_drop = super::UnlockOnDrop::share(std::slice::from_ref(&file)).unwrap();
 
             let (dropped_tx, dropped_rx) = mpsc::channel();
-            let worker = IoWorker::start(
-                NonZero::new(4).unwrap(),
-                #[cfg(all(unix, not(all(feature = "shuttle", any(test, t4_simulated)))))]
-                unlock_on_drop,
-                move |rx| {
-                    Ok(BackendLoop::new(
-                        4,
-                        rx,
-                        FailingSubmitDriver {
-                            _file: file,
-                            dropped_tx: Some(dropped_tx),
-                        },
-                    ))
-                },
-            )
+            let worker = IoWorker::start(NonZero::new(4).unwrap(), unlock_on_drop, move |rx| {
+                Ok(BackendLoop::new(
+                    4,
+                    rx,
+                    FailingSubmitDriver {
+                        _file: file,
+                        dropped_tx: Some(dropped_tx),
+                    },
+                ))
+            })
             .unwrap();
 
             let buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
@@ -635,5 +685,147 @@ mod test {
                 .try_lock()
                 .expect("file lock must be released once cloned descriptor and IoWorker drop");
         });
+    }
+
+    #[test]
+    fn empty_write_completes_immediately_without_panicking_worker() {
+        crate::io::test_schedule::TestSchedule::check(|| {
+            let io_worker = IoWorker::new(NonZero::new(4).unwrap(), scratch_files(1)).unwrap();
+            block_on(io_worker.write(Vec::new()).unwrap()).unwrap();
+            let start = FilePosition::new(0, 0);
+            block_on(
+                io_worker
+                    .write(vec![PageWrite {
+                        buf: page_of("ok"),
+                        at: start,
+                    }])
+                    .unwrap(),
+            )
+            .unwrap();
+            let buf = block_on(
+                io_worker.read_exact_at(AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(), start),
+            )
+            .unwrap();
+            assert_eq!(&buf.as_slice()[..2], b"ok");
+        });
+    }
+
+    #[cfg(all(unix, not(feature = "shuttle")))]
+    #[test]
+    fn self_drop_in_waker_completes_callback_and_releases_flock() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex as StdMutex;
+        use std::task::{Context, Poll, Wake, Waker};
+        use std::time::{Duration, Instant};
+
+        use crate::io::common::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+        use crate::io::file_system::FileSystem;
+        use crate::io::io_task::WorkerRequest;
+        use crate::io::sync::mpsc;
+
+        struct GatedDriver {
+            _file: OpenFile,
+            inflight: Option<(u64, u32)>,
+            completed: Option<CompletionEvent>,
+            release_rx: mpsc::Receiver<()>,
+        }
+        impl IoDriver for GatedDriver {
+            fn available_submission_slots(&mut self) -> usize {
+                usize::from(self.inflight.is_none())
+            }
+            fn push(&mut self, entry: SubmissionEntry) -> crate::Result<()> {
+                let SubmissionEntry::Read {
+                    buf_len, user_data, ..
+                } = entry
+                else {
+                    unreachable!()
+                };
+                self.inflight = Some((user_data, buf_len));
+                Ok(())
+            }
+            fn submit(&mut self) -> crate::Result<()> {
+                Ok(())
+            }
+            fn unsubmitted(&mut self) -> usize {
+                0
+            }
+            fn pop_completion(&mut self) -> Option<CompletionEvent> {
+                self.completed.take()
+            }
+            fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) {
+                if self.release_rx.recv().is_ok()
+                    && let Some((user_data, len)) = self.inflight.take()
+                {
+                    self.completed = Some(CompletionEvent {
+                        user_data,
+                        result: len as i32,
+                    });
+                }
+            }
+        }
+
+        struct SelfDropWaker(StdMutex<Option<IoWorker>>, mpsc::Sender<(String, bool)>);
+        impl Wake for SelfDropWaker {
+            fn wake(self: Arc<Self>) {
+                drop(self.0.lock().unwrap().take());
+                let name = std::thread::current().name().unwrap_or("").to_owned();
+                let _ = self.1.send((name, std::thread::panicking()));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("self-drop.cache");
+        let fs = FileSystem::default();
+        let file = fs.open_cache_file(&path, false).unwrap();
+        file.try_lock().unwrap();
+        let unlock = super::UnlockOnDrop::share(std::slice::from_ref(&file)).unwrap();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = IoWorker::start(NonZero::new(2).unwrap(), unlock, move |rx| {
+            Ok(BackendLoop::new(
+                2,
+                rx,
+                GatedDriver {
+                    _file: file,
+                    inflight: None,
+                    completed: None,
+                    release_rx,
+                },
+            ))
+        })
+        .unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(SelfDropWaker(
+            StdMutex::new(Some(worker.clone())),
+            done_tx,
+        )));
+        let mut task = worker
+            .read_at(
+                AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+                FilePosition::new(0, 0),
+            )
+            .unwrap();
+        assert!(matches!(
+            Pin::new(&mut task).poll(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        ));
+        drop((waker, worker));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("t4-io-worker".into(), false)
+        );
+        drop(task);
+
+        let probe = fs.open_existing(&path, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(probe.try_lock(), Err(Error::Busy)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        probe
+            .try_lock()
+            .expect("flock must release after self-drop teardown");
     }
 }

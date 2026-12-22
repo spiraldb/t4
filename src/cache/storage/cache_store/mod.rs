@@ -193,9 +193,8 @@ impl ObjectCache {
             }),
             placement,
         });
-        if let Some(kept) = kept {
-            tiers.restore(&kept);
-        }
+        // Start fallible `DiskWriter` before `tiers.restore(&kept)` calls `placement.on_admit`,
+        // so a spawn failure never mutates a retained `PlacementPolicy`.
         let writer = if tiers.disk.is_some() {
             #[cfg(feature = "simulation")]
             let writer = match sim {
@@ -210,13 +209,17 @@ impl ObjectCache {
         } else {
             None
         };
-        Ok(Self {
+        let cache = Self {
             clock,
             in_flight_wait_timeout: None,
             tiers,
             in_flight: Arc::default(),
             writer,
-        })
+        };
+        if let Some(kept) = kept {
+            cache.tiers.restore(&kept);
+        }
+        Ok(cache)
     }
 
     pub(in crate::cache) fn default_tracked_paths(

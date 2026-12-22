@@ -766,3 +766,170 @@ fn live_sender_drop_transitions_wait_for_progress_to_none() {
         Poll::Ready(Ok(_))
     ));
 }
+
+#[test]
+fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero() {
+    use crate::io::io_task::{FileWriteTask, PageWrite};
+
+    struct PartialDriver {
+        queue_depth: usize,
+        storage: Vec<u8>,
+        read_caps: VecDeque<usize>,
+        write_caps: VecDeque<usize>,
+        inflight: VecDeque<SubmissionEntry>,
+        completed: VecDeque<CompletionEvent>,
+    }
+
+    impl IoDriver for PartialDriver {
+        fn available_submission_slots(&mut self) -> usize {
+            self.queue_depth.saturating_sub(self.inflight.len())
+        }
+        fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
+            self.inflight.push_back(entry);
+            Ok(())
+        }
+        fn submit(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn unsubmitted(&mut self) -> usize {
+            0
+        }
+        fn pop_completion(&mut self) -> Option<CompletionEvent> {
+            self.completed.pop_front()
+        }
+        fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) {
+            let Some(entry) = self.inflight.pop_front() else {
+                return;
+            };
+            let (user_data, result) = match entry {
+                SubmissionEntry::Read {
+                    buf_ptr,
+                    buf_len,
+                    at,
+                    user_data,
+                } => {
+                    let cap = self.read_caps.pop_front().unwrap_or(buf_len as usize);
+                    let off = at.offset() as usize;
+                    let n = (buf_len as usize)
+                        .min(cap)
+                        .min(self.storage.len().saturating_sub(off));
+                    if n > 0 {
+                        // SAFETY: `BackendLoop` keeps `buf_ptr` valid until reaped.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                self.storage.as_ptr().add(off),
+                                buf_ptr,
+                                n,
+                            )
+                        };
+                    }
+                    (user_data, n as i32)
+                }
+                SubmissionEntry::Write {
+                    buf_ptr,
+                    buf_len,
+                    at,
+                    user_data,
+                } => {
+                    let cap = self.write_caps.pop_front().unwrap_or(buf_len as usize);
+                    let off = at.offset() as usize;
+                    let n = (buf_len as usize).min(cap);
+                    if n > 0 {
+                        if self.storage.len() < off + n {
+                            self.storage.resize(off + n, 0);
+                        }
+                        // SAFETY: `BackendLoop` keeps `buf_ptr` valid until reaped.
+                        self.storage[off..off + n]
+                            .copy_from_slice(unsafe { std::slice::from_raw_parts(buf_ptr, n) });
+                    }
+                    (user_data, n as i32)
+                }
+            };
+            self.completed
+                .push_back(CompletionEvent { user_data, result });
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let payload: Vec<u8> = (0..4096usize).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        let noop = &mut Context::from_waker(Waker::noop());
+        let submit_write = |tx: &mpsc::Sender<WorkerRequest>, buf: AlignedBuf, off: u64| {
+            FileWriteTask::submit(
+                tx,
+                #[cfg(feature = "simulation")]
+                None,
+                vec![PageWrite {
+                    buf,
+                    at: FilePosition::new(0, off),
+                }],
+            )
+            .unwrap()
+        };
+
+        // 1. Multi-step partial write + read (queue depth 1, completing during `finish_in_flight`).
+        let (tx, rx) = mpsc::channel();
+        let mut wbuf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        wbuf.as_mut_slice().copy_from_slice(&payload);
+        let mut write = submit_write(&tx, wbuf, 0);
+        let mut read = FileReadTask::new(
+            tx,
+            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            FilePosition::new(0, 0),
+        )
+        .unwrap();
+        BackendLoop::new(
+            1,
+            rx,
+            PartialDriver {
+                queue_depth: 1,
+                storage: Vec::new(),
+                read_caps: VecDeque::from([137, 2000]),
+                write_caps: VecDeque::from([1000, 1500]),
+                inflight: VecDeque::new(),
+                completed: VecDeque::new(),
+            },
+        )
+        .run();
+        assert!(matches!(
+            Pin::new(&mut write).poll(noop),
+            Poll::Ready(Ok(()))
+        ));
+        let Poll::Ready(Ok((rbuf, n))) = Pin::new(&mut read).poll(noop) else {
+            panic!("partial read failed")
+        };
+        assert_eq!((n, rbuf.as_slice()), (payload.len(), payload.as_slice()));
+
+        // 2. Partial read hitting 0-byte EOF returns bytes read so far; 0-byte write fails WriteZero.
+        let (tx, rx) = mpsc::channel();
+        let mut eof_read = FileReadTask::new(
+            tx.clone(),
+            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            FilePosition::new(0, 0),
+        )
+        .unwrap();
+        let mut zero_write =
+            submit_write(&tx, AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(), 4096);
+        drop(tx);
+        BackendLoop::new(
+            4,
+            rx,
+            PartialDriver {
+                queue_depth: 4,
+                storage: payload[..500].to_vec(),
+                read_caps: VecDeque::from([200, 150, 0]),
+                write_caps: VecDeque::from([300, 0]),
+                inflight: VecDeque::new(),
+                completed: VecDeque::new(),
+            },
+        )
+        .run();
+        let Poll::Ready(Ok((ebuf, en))) = Pin::new(&mut eof_read).poll(noop) else {
+            panic!("eof read failed")
+        };
+        assert_eq!((en, &ebuf.as_slice()[..350]), (350, &payload[..350]));
+        assert!(matches!(
+            Pin::new(&mut zero_write).poll(noop),
+            Poll::Ready(Err(Error::Io(err))) if err.kind() == std::io::ErrorKind::WriteZero
+        ));
+    });
+}

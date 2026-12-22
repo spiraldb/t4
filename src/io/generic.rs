@@ -32,16 +32,36 @@ impl GenericIoDriver {
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())?
             .min(queue_size.max(1));
+        Self::with_spawner(files, queue_size, num_threads, |work| {
+            std::thread::Builder::new()
+                .name("t4-io-pool".into())
+                .spawn(work)
+        })
+    }
+
+    fn with_spawner(
+        files: Vec<File>,
+        queue_size: usize,
+        num_threads: usize,
+        mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Self> {
+        // Declared before `job_tx` so even an unwind drops `job_tx` before joining `pool`.
+        let mut pool = IoThreadPool(Vec::with_capacity(num_threads));
         let (job_tx, job_rx) = unbounded::<IoJob>();
         let (completion_tx, completion_rx) = unbounded::<CompletionEvent>();
 
-        let threads = (0..num_threads)
-            .map(|_| {
-                let job_rx = job_rx.clone();
-                let completion_tx = completion_tx.clone();
-                std::thread::spawn(move || worker_loop(job_rx, completion_tx))
-            })
-            .collect();
+        for _ in 0..num_threads {
+            let job_rx = job_rx.clone();
+            let completion_tx = completion_tx.clone();
+            match spawn(Box::new(move || worker_loop(job_rx, completion_tx))) {
+                Ok(handle) => pool.0.push(handle),
+                Err(err) => {
+                    drop(job_tx);
+                    drop(pool);
+                    return Err(Error::Io(err));
+                }
+            }
+        }
 
         Ok(Self {
             files: files.into(),
@@ -49,7 +69,7 @@ impl GenericIoDriver {
             inflight: 0,
             job_tx,
             completion_rx,
-            _pool: IoThreadPool(threads),
+            _pool: pool,
         })
     }
 }
@@ -133,4 +153,36 @@ pub(crate) fn new_backend(
     let queue_depth = queue_depth as usize;
     let driver = GenericIoDriver::new(files.into_iter().map(File::from).collect(), queue_depth)?;
     Ok(BackendLoop::new(queue_depth, rx, driver))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn pool_spawn_failure_joins_started_threads_and_returns_os_error() {
+        let exited = Arc::new(AtomicUsize::new(0));
+        let mut attempts = 0usize;
+        let Err(err) =
+            GenericIoDriver::with_spawner(vec![tempfile::tempfile().unwrap()], 4, 4, |work| {
+                attempts += 1;
+                if attempts == 3 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+                }
+                let exited = Arc::clone(&exited);
+                std::thread::Builder::new()
+                    .name("t4-io-pool".into())
+                    .spawn(move || {
+                        work();
+                        exited.fetch_add(1, Ordering::AcqRel);
+                    })
+            })
+        else {
+            panic!("third pool thread refusal must fail driver creation");
+        };
+        assert!(matches!(err, Error::Io(ref e) if e.raw_os_error() == Some(libc::EAGAIN)));
+        assert_eq!(exited.load(Ordering::Acquire), 2);
+    }
 }

@@ -72,8 +72,7 @@ pub(crate) struct TaskCompletion<T> {
 }
 
 enum TaskCompletionState<T> {
-    PendingUnpolled,
-    Pending { waker: Waker },
+    Pending(Option<Waker>),
     Ready(Result<T>),
     Consumed,
 }
@@ -81,7 +80,13 @@ enum TaskCompletionState<T> {
 impl<T> TaskCompletion<T> {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Mutex::new(TaskCompletionState::PendingUnpolled),
+            inner: Mutex::new(TaskCompletionState::Pending(None)),
+        }
+    }
+
+    pub(crate) fn ready(result: Result<T>) -> Self {
+        Self {
+            inner: Mutex::new(TaskCompletionState::Ready(result)),
         }
     }
 
@@ -93,8 +98,7 @@ impl<T> TaskCompletion<T> {
                 .expect("task completion mutex poisoned while completing"),
             TaskCompletionState::Ready(result),
         ) {
-            TaskCompletionState::PendingUnpolled => None,
-            TaskCompletionState::Pending { waker } => Some(waker),
+            TaskCompletionState::Pending(waker) => waker,
             TaskCompletionState::Ready(_) => panic!("task completion completed twice"),
             TaskCompletionState::Consumed => {
                 panic!("task completion completed after result was consumed")
@@ -116,6 +120,20 @@ impl<T> TaskCompletion<T> {
         )
     }
 
+    pub(crate) fn cancel(&self) {
+        let waker = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &mut *inner {
+                TaskCompletionState::Pending(waker) => waker.take(),
+                TaskCompletionState::Ready(_) | TaskCompletionState::Consumed => None,
+            }
+        };
+        drop(waker);
+    }
+
     pub(crate) fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T>> {
         // Clone before acquiring `self.inner` so custom `RawWaker` vtables cannot deadlock.
         let new_waker = cx.waker().clone();
@@ -125,14 +143,7 @@ impl<T> TaskCompletion<T> {
                 .lock()
                 .expect("task completion mutex poisoned while polling");
             match &mut *inner {
-                TaskCompletionState::PendingUnpolled => {
-                    *inner = TaskCompletionState::Pending { waker: new_waker };
-                    (Poll::Pending, None)
-                }
-                TaskCompletionState::Pending { waker } => {
-                    let old_waker = std::mem::replace(waker, new_waker);
-                    (Poll::Pending, Some(old_waker))
-                }
+                TaskCompletionState::Pending(waker) => (Poll::Pending, waker.replace(new_waker)),
                 TaskCompletionState::Ready(_) => {
                     let TaskCompletionState::Ready(result) =
                         std::mem::replace(&mut *inner, TaskCompletionState::Consumed)
@@ -242,6 +253,14 @@ struct WorkerTask<T> {
 }
 
 impl<T> WorkerTask<T> {
+    fn ready(result: Result<T>) -> Self {
+        Self {
+            completion: Some(Arc::new(TaskCompletion::ready(result))),
+            #[cfg(feature = "simulation")]
+            sim: None,
+        }
+    }
+
     fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
         #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
@@ -279,6 +298,14 @@ impl<T> WorkerTask<T> {
             self.completion = None;
         }
         poll
+    }
+}
+
+impl<T> Drop for WorkerTask<T> {
+    fn drop(&mut self) {
+        if let Some(completion) = self.completion.take() {
+            completion.cancel();
+        }
     }
 }
 
@@ -333,6 +360,10 @@ impl Future for FileReadTask {
 pub struct FileWriteTask(WorkerTask<()>);
 
 impl FileWriteTask {
+    pub(crate) fn ready(result: Result<()>) -> Self {
+        Self(WorkerTask::ready(result))
+    }
+
     /// Sends now, not on first poll, so the channel's order is the callers', not the poll order.
     pub(crate) fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
@@ -399,6 +430,91 @@ mod tests {
 
             let poll = completion.poll_result(&mut Context::from_waker(Waker::noop()));
             assert!(matches!(poll, Poll::Ready(Ok(42))));
+        });
+    }
+
+    #[test]
+    fn dropping_pending_worker_task_cancels_waker_and_leaves_ready_intact() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TrackingWaker {
+            wakes: StdArc<AtomicUsize>,
+            drops: StdArc<AtomicUsize>,
+            drop_thread: StdArc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+        }
+
+        impl Wake for TrackingWaker {
+            fn wake(self: StdArc<Self>) {
+                self.wakes.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        impl Drop for TrackingWaker {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::AcqRel);
+                *self.drop_thread.lock().unwrap() = Some(std::thread::current().id());
+            }
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            // 1. Cancelling a pending task extracts and drops its waker on the caller thread so
+            //    a subsequent completion never invokes the cancelled waker.
+            let completion = Arc::new(TaskCompletion::<usize>::new());
+            let mut task = WorkerTask {
+                completion: Some(Arc::clone(&completion)),
+                #[cfg(feature = "simulation")]
+                sim: None,
+            };
+            let wakes = StdArc::new(AtomicUsize::new(0));
+            let drops = StdArc::new(AtomicUsize::new(0));
+            let drop_thread = StdArc::new(std::sync::Mutex::new(None));
+            let tracker = StdArc::new(TrackingWaker {
+                wakes: StdArc::clone(&wakes),
+                drops: StdArc::clone(&drops),
+                drop_thread: StdArc::clone(&drop_thread),
+            });
+            let waker = Waker::from(tracker);
+            assert!(
+                task.poll(&mut Context::from_waker(&waker), "test")
+                    .is_pending()
+            );
+            drop(waker);
+            assert_eq!(drops.load(Ordering::Acquire), 0);
+
+            drop(task);
+            assert_eq!(
+                drops.load(Ordering::Acquire),
+                1,
+                "cancelled task must drop its waker immediately on the caller thread"
+            );
+            assert_eq!(
+                *drop_thread.lock().unwrap(),
+                Some(std::thread::current().id())
+            );
+
+            completion.complete(Ok(7));
+            assert_eq!(
+                wakes.load(Ordering::Acquire),
+                0,
+                "completing a cancelled task must not invoke its waker"
+            );
+            assert!(matches!(
+                completion.poll_result(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(7))
+            ));
+
+            // 2. Cancelling an already-ready task leaves Ready(_) intact without overwriting it.
+            let ready_completion = Arc::new(TaskCompletion::ready(Ok(99_usize)));
+            let ready_task = WorkerTask {
+                completion: Some(Arc::clone(&ready_completion)),
+                #[cfg(feature = "simulation")]
+                sim: None,
+            };
+            drop(ready_task);
+            assert!(matches!(
+                ready_completion.poll_result(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(99))
+            ));
         });
     }
 }

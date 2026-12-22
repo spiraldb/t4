@@ -4,7 +4,9 @@ use crate::io::common::{CompletionEvent, SubmissionEntry};
 use crate::io::io_task::FilePosition;
 
 impl SubmissionEntry {
-    /// Reports as an io_uring completion would: the byte count, or a negated errno.
+    /// Performs a single `EINTR`-retried `pread`/`pwrite` transfer and reports as an `io_uring`
+    /// completion would: the byte count, or a negated errno. Partial transfers are resumed by
+    /// `BackendLoop`.
     pub(crate) fn execute(&self, files: &[File]) -> CompletionEvent {
         let (user_data, result) = match *self {
             Self::Read {
@@ -38,7 +40,7 @@ impl SubmissionEntry {
         let result = match result {
             Ok(n) => n as i32,
             // EIO (5) when the error carries no errno.
-            Err(err) => -err.raw_os_error().unwrap_or(5),
+            Err(err) => -err.raw_os_error().unwrap_or(libc::EIO),
         };
         CompletionEvent { user_data, result }
     }
@@ -56,24 +58,60 @@ impl SubmissionEntry {
         offset: u64,
     ) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd;
-        let offset = libc::off_t::try_from(offset)
+        let fd = file.as_raw_fd();
+        let pos = libc::off_t::try_from(offset)
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-        loop {
+        Self::retry_eintr(|| {
             // SAFETY: caller guarantees `buf_ptr` is valid for `buf_len` writable bytes;
-            // `file.as_raw_fd()` is a live descriptor.
-            let n = unsafe { libc::pread(file.as_raw_fd(), buf_ptr.cast(), buf_len, offset) };
+            // `fd` is a live descriptor for the duration of this call.
+            let n = unsafe { libc::pread(fd, buf_ptr.cast(), buf_len, pos) };
             if n >= 0 {
-                return Ok(n as usize);
+                Ok(n as usize)
+            } else {
+                Err(std::io::Error::last_os_error())
             }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
+        })
     }
 
     fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
         use std::os::unix::fs::FileExt;
-        file.write_at(buf, offset)
+        Self::retry_eintr(|| file.write_at(buf, offset))
+    }
+
+    fn retry_eintr(mut transfer: impl FnMut() -> std::io::Result<usize>) -> std::io::Result<usize> {
+        loop {
+            match transfer() {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn retry_eintr_retries_interrupted_and_returns_single_transfer_result() {
+        let mut steps = [
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(137),
+            Ok(999),
+        ]
+        .into_iter();
+        assert_eq!(
+            SubmissionEntry::retry_eintr(|| steps.next().unwrap()).unwrap(),
+            137
+        );
+        assert_eq!(steps.next().unwrap().unwrap(), 999);
+
+        assert_eq!(SubmissionEntry::retry_eintr(|| Ok(0)).unwrap(), 0);
+        let err = SubmissionEntry::retry_eintr(|| Err(io::Error::from_raw_os_error(libc::EIO)))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
     }
 }
