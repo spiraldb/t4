@@ -211,6 +211,7 @@ impl ClientRegion {
             region: Arc::clone(self),
             first_page,
             pages,
+            left_to_owner: false,
         })
     }
 
@@ -270,6 +271,7 @@ pub(in crate::cache::cache_stores::shared) struct RegionSpan {
     region: Arc<ClientRegion>,
     first_page: u64,
     pages: u64,
+    left_to_owner: bool,
 }
 
 impl RegionSpan {
@@ -307,11 +309,19 @@ impl RegionSpan {
         );
         Bytes::from_owner(ServedSpan(self)).slice(within)
     }
+
+    /// Drops the span without freeing its pages: the owner may still touch them. Their memory
+    /// goes once both processes have unmapped the region.
+    pub(in crate::cache::cache_stores::shared) fn leave_to_owner(mut self) {
+        self.left_to_owner = true;
+    }
 }
 
 impl Drop for RegionSpan {
     fn drop(&mut self) {
-        self.region.give_back(self.first_page, self.pages);
+        if !self.left_to_owner {
+            self.region.give_back(self.first_page, self.pages);
+        }
     }
 }
 
