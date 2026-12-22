@@ -3710,6 +3710,129 @@ fn replaced_log_snapshot_detected_during_compaction_forces_cold_restart() {
     );
 }
 
+#[test]
+fn known_files_refresh_via_epochs_and_single_etag_if_match() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .holding(T4Caching::builder(
+                Arc::clone(&inner) as Arc<dyn ObjectStore>
+            ))
+            .with_memory_capacity(4 * MIB)
+            .with_max_tracked_paths(2)
+            .build()
+            .unwrap();
+
+        let path = Path::from("coherence/refresh");
+        let v1 = file_bytes(64, 0x11);
+        let v2 = file_bytes(64, 0x22);
+        put(inner.as_ref(), &path, &v1);
+        let meta_v1 = block_on(store.head(&path)).unwrap();
+        assert_eq!(get_range(&store, &path, 0..64), v1);
+
+        // External same-size replacement: `list` refreshes `Verified`, wildcard and multi-ETag
+        // `If-Match` validate against the backend rather than serving resident `v1`.
+        put(inner.as_ref(), &path, &v2);
+        let listed: Vec<_> = block_on(store.list(None).try_collect()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(get_range(&store, &path, 0..64), v2);
+        assert!(matches!(
+            block_on(store.get_opts(
+                &path,
+                GetOptions {
+                    if_match: Some(format!("\"other\", {}", meta_v1.e_tag.unwrap())),
+                    ..GetOptions::default()
+                },
+            )),
+            Err(object_store::Error::Precondition { .. })
+        ));
+
+        // Unrelated writes past `max_tracked_paths` do not disable `open_listed` block hits.
+        for i in 0..4usize {
+            let other = Path::from(format!("coherence/other-{i}"));
+            put(&store, &other, &file_bytes(32, i as u8));
+        }
+        let meta_v2 = block_on(inner.head(&path)).unwrap();
+        inner.take_asked();
+        assert_eq!(
+            block_on(store.open_listed(meta_v2).read(0..64, None)).unwrap(),
+            v2
+        );
+        assert!(inner.take_asked().is_empty());
+    });
+}
+
+#[test]
+fn chunked_delete_stream_retires_deleted_paths_and_isolates_input_errors() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+        let kept = Path::from("del/kept");
+        let payload = file_bytes(64, 0x55);
+        put(inner.as_ref(), &kept, &payload);
+        let paths: Vec<Path> = (0..260)
+            .map(|i| Path::from(format!("del/{i:03}")))
+            .collect();
+        for p in &paths {
+            put(inner.as_ref(), p, &payload);
+            assert_eq!(get_range(&store, p, 0..16), payload.slice(0..16));
+        }
+        let inputs = stream::iter([Err(object_store::Error::Generic {
+            store: "input",
+            source: "bad input item".into(),
+        })])
+        .chain(stream::iter(paths.clone()).map(Ok))
+        .boxed();
+        let results: Vec<_> = block_on(store.delete_stream(inputs).collect());
+        assert_eq!(results.len(), 261);
+        assert!(results[0].is_err());
+        assert!(results[1..].iter().all(Result::is_ok));
+        assert_eq!(block_on(store.known_size(&paths[0])), None);
+        assert_eq!(block_on(store.known_size(&paths[259])), None);
+        assert!(matches!(
+            block_on(store.get(&paths[259])),
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert_eq!(get_range(&store, &kept, 0..64), payload);
+    });
+}
+
+#[test]
+fn local_mutations_retire_persisted_paths_across_restart() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let build = || {
+            dir.builder(&inner)
+                .with_direct_io(false)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .build()
+                .unwrap()
+        };
+        let overwritten = Path::from("persist/overwritten");
+        let deleted = Path::from("persist/deleted");
+        put(inner.as_ref(), &overwritten, &file_bytes(512, 1));
+        put(inner.as_ref(), &deleted, &file_bytes(512, 2));
+        let old_meta = block_on(inner.head(&overwritten)).unwrap();
+        {
+            let store = build();
+            assert_eq!(get_range(&store, &overwritten, 0..32).len(), 32);
+            assert_eq!(get_range(&store, &deleted, 0..32).len(), 32);
+            store.cache_store().owned().unwrap().wait_for_disk_writes();
+            put(&store, &overwritten, &file_bytes(1024, 3));
+            block_on(store.delete(&deleted)).unwrap();
+            block_on(store.shutdown()).unwrap();
+        }
+        let reopened = build();
+        assert_eq!(block_on(reopened.known_size(&overwritten)), None);
+        assert_eq!(block_on(reopened.known_size(&deleted)), None);
+        assert!(matches!(
+            block_on(reopened.open_listed(old_meta).read(0..32, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+    });
+}
+
 #[cfg(not(feature = "shuttle"))]
 mod processes;
 #[cfg(feature = "shuttle")]
@@ -3717,7 +3840,6 @@ mod restarts;
 #[cfg(feature = "shuttle")]
 mod sharing;
 
-mod known_files_and_deletes;
 #[cfg(feature = "shuttle")]
 mod timing;
 mod write_through;
