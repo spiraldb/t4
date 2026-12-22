@@ -20,7 +20,7 @@ use object_store::{
 
 use super::write_staging::{MultipartStaging, WriteStagingBudget};
 use super::{Cache, CacheBuilder, FileHandle};
-use crate::cache::bounded_path_map::BoundedPathMap;
+use crate::cache::bounded_path_map::ObservedPathMap;
 use crate::cache::cache_stores::CacheStore;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
@@ -1464,7 +1464,7 @@ struct KnownBefore {
 /// `metas`, `writes` is always acquired first (`writes` -> `PersistenceLog::append` ->
 /// `PathTable::provisional` -> `BoundedPathMap::eviction` -> `BBTreeMap` leaf latch).
 struct KnownFiles {
-    metas: BoundedPathMap<KnownEntry>,
+    metas: ObservedPathMap<KnownEntry>,
     cache_store: Weak<dyn CacheStore>,
     writes: Mutex<WriteState>,
     /// Fast-path flag avoiding `writes` lock on pure owners and on shared clients with no
@@ -1483,7 +1483,7 @@ struct KnownFiles {
 impl KnownFiles {
     fn new(capacity: NonZeroUsize, cache_store: Weak<dyn CacheStore>) -> Self {
         Self {
-            metas: BoundedPathMap::new(capacity),
+            metas: ObservedPathMap::new_observed(capacity),
             cache_store,
             writes: Mutex::new(WriteState::default()),
             has_client_unverified: AtomicBool::new(false),
