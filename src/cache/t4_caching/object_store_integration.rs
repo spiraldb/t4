@@ -730,8 +730,9 @@ pub(super) struct KnownFile {
     pub(super) meta: ObjectMeta,
     /// `None` from a listing, which doesn't tell them.
     attributes: Option<Attributes>,
-    /// What a GET for this one's readers told, if more or other than this.
-    later: OnceLock<Arc<KnownFile>>,
+    /// What a GET for this one's readers told, if more or other than this. Not a `KnownFile`: each
+    /// would hold the next, and the first reader's handle all of them.
+    later: OnceLock<(ObjectMeta, Attributes)>,
 }
 
 impl KnownFile {
@@ -860,8 +861,12 @@ impl KnownFiles {
 
     /// `file`, or what the store has told of the same bytes since.
     fn refreshed(&self, file: &Arc<KnownFile>) -> Arc<KnownFile> {
-        if let Some(later) = file.later.get() {
-            return Arc::clone(later);
+        if let Some((meta, attributes)) = file.later.get() {
+            return Arc::new(KnownFile {
+                meta: meta.clone(),
+                attributes: Some(attributes.clone()),
+                later: OnceLock::new(),
+            });
         }
         if file.attributes.is_some() {
             return Arc::clone(file);
@@ -1074,7 +1079,8 @@ impl RangeReader for ObjectRead<'_> {
         known.remember(&told, &before);
         if told.has_bytes_of(&self.file.meta) && !self.file.tells_as_much(&told) {
             // Its own readers take it from here, whatever becomes of the entry remembered.
-            let _ = self.file.later.set(told);
+            let later = (told.meta.clone(), answer.attributes.clone());
+            let _ = self.file.later.set(later);
         }
         Ok(answer.into_stream())
     }
