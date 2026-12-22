@@ -69,10 +69,8 @@ impl OneFileStore {
             let source = "deleted".into();
             return Err(object_store::Error::NotFound { path, source });
         };
-        if options.if_match.is_some() && options.if_match != meta.e_tag {
-            let source = "changed".into();
-            return Err(object_store::Error::Precondition { path, source });
-        }
+        // Fails as a store does.
+        options.check_preconditions(&meta)?;
         let range = match &options.range {
             Some(range) => range.as_range(meta.size).unwrap(),
             None => 0..meta.size,
@@ -256,12 +254,16 @@ fn a_late_first_head_does_not_replace_a_listing_of_the_same_e_tag_or_none() {
 #[test]
 fn metadata_and_attributes_are_of_one_answer_when_the_same_bytes_are_written_again() {
     TestSchedule::once(|| {
-        for forgotten in [false, true] {
+        for (listed, forgotten) in [(true, false), (true, true), (false, false), (false, true)] {
             let (_dir, cache, store) = cached();
             let old = Version::new("1", Some("same"), "gzip", 1);
             let new = Version::new("2", Some("same"), "zstd", 1);
             store.hold(Some(&old));
-            list(&cache);
+            if listed {
+                list(&cache);
+            } else {
+                read(&cache, true);
+            }
             store.hold(Some(&new));
             if forgotten {
                 let meanwhile = cache.clone();
@@ -269,7 +271,7 @@ fn metadata_and_attributes_are_of_one_answer_when_the_same_bytes_are_written_aga
             }
             for _ in 0..2 {
                 let answer = read(&cache, false);
-                assert_eq!(answer, answer_of(&new, false), "forgotten={forgotten}");
+                assert_eq!(answer, answer_of(&new, false), "{listed} {forgotten}");
             }
         }
     });
@@ -372,6 +374,60 @@ fn a_forwarded_read_that_finds_the_file_changed_is_kept() {
             assert_eq!(read(&cache, true), answer_of(&new, true), "{case}");
             assert_eq!(store.take_asked(), [], "{case}");
             assert_eq!(read(&cache, false), answer_of(&new, false), "{case}");
+        }
+    });
+}
+
+#[test]
+fn a_read_of_bytes_alone_that_finds_the_file_changed_is_kept() {
+    TestSchedule::once(|| {
+        for by_handle in [false, true] {
+            let (_dir, cache, store) = cached();
+            let old = Version::new("1", None, "gzip", 1);
+            let new = Version::new("2", None, "zstd", 2);
+            store.hold(Some(&old));
+            let path = OneFileStore::path();
+            let handle = block_on(cache.open(&path)).unwrap();
+
+            store.hold(Some(&new));
+            let bytes = if by_handle {
+                block_on(handle.read(0..100, None)).unwrap()
+            } else {
+                let ranges = block_on(cache.get_ranges(&path, &[0..50, 50..100])).unwrap();
+                ranges.concat().into()
+            };
+            assert_eq!(bytes, new.data);
+            assert_eq!(read(&cache, true), answer_of(&new, true), "{by_handle}");
+        }
+    });
+}
+
+#[test]
+fn a_condition_that_rules_out_the_version_kept_forgets_it() {
+    TestSchedule::once(|| {
+        let if_none_match = |e_tags| GetOptions::new().with_if_none_match(Some(e_tags));
+        let if_match = |e_tags| GetOptions::new().with_if_match(Some(e_tags));
+        for (options, changed) in [
+            (if_none_match("new"), true),
+            (if_match("old, other"), true),
+            (if_none_match("old"), false),
+            (if_none_match("other, old"), false),
+            (if_none_match("*"), false),
+            (if_match("other"), false),
+        ] {
+            let (_dir, cache, store) = cached();
+            let old = Version::new("1", Some("old"), "gzip", 1);
+            let new = Version::new("2", Some("new"), "zstd", 2);
+            store.hold(Some(&old));
+            read(&cache, false);
+            let held = if changed { &new } else { &old };
+            store.hold(Some(held));
+
+            let case = format!("{options:?}");
+            block_on(cache.get_opts(&OneFileStore::path(), options)).unwrap_err();
+            store.take_asked();
+            assert_eq!(read(&cache, false), answer_of(held, false), "{case}");
+            assert_eq!(store.take_asked().is_empty(), !changed, "{case}");
         }
     });
 }
