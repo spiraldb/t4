@@ -169,3 +169,8 @@ mod scenario {
         }
     }
 }
+
+#[cfg(not(t4_simulated))]
+libfuzzer_sys::fuzz_target!(|_input: &[u8]| {
+    panic!("shared_mode runs on shuttle: build it with RUSTFLAGS=\"--cfg t4_simulated\"");
+});

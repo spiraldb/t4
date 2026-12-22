@@ -45,6 +45,7 @@ pub(super) struct SessionWaker {
     latch: BellLatch,
     ring: UnixStream,
     bell: UnixStream,
+    idle: AtomicBool,
 }
 
 impl SessionWaker {
@@ -57,7 +58,13 @@ impl SessionWaker {
             latch: BellLatch::new(),
             ring,
             bell,
+            idle: AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_idle(&self) -> bool {
+        self.idle.load(Ordering::Relaxed)
     }
 
     pub(super) fn wait_for(
@@ -70,7 +77,9 @@ impl SessionWaker {
             PollFd::new(&self.bell, PollFlags::IN),
         ];
         let now = Timespec::default();
-        if !SpinWait::BEFORE_SLEEP.until(|| Self::poll(&mut ready, &now))? {
+        let woke = !self.idle.load(Ordering::Relaxed)
+            && SpinWait::BEFORE_SLEEP.until(|| Self::poll(&mut ready, &now))?;
+        let timed_out = if !woke {
             let timeout = match wait_limit {
                 Some(limit) if limit < FrameSocket::RECHECK => Timespec {
                     tv_sec: limit.as_secs().try_into().expect("smaller than RECHECK"),
@@ -78,8 +87,11 @@ impl SessionWaker {
                 },
                 _ => FrameSocket::recheck(),
             };
-            Self::poll(&mut ready, &timeout)?;
-        }
+            !Self::poll(&mut ready, &timeout)?
+        } else {
+            false
+        };
+        self.idle.store(timed_out, Ordering::Relaxed);
         let [socket, bell] = ready.map(|ready| !ready.revents().is_empty());
         if bell {
             // A bell drained whenever it rang never holds a byte when it hasn't: no spin.

@@ -53,7 +53,9 @@ impl<'c> ClientRead<'c> {
         {
             return Ok(None);
         }
-        let number = ReadNumber::take(std::sync::Arc::clone(&owner));
+        let Some(number) = ReadNumber::try_take(std::sync::Arc::clone(&owner)) else {
+            return Ok(None);
+        };
         let output = ReadOutput::padded_len(&range)
             .ok()
             .and_then(|len| owner.span(len));
@@ -183,14 +185,25 @@ impl ServedOutput for ClientOutput<'_> {
 impl<'c> ReadRound<'c> for ClientRound<'c> {
     fn plan_gets(self: Box<Self>) -> BoxFuture<'c, Result<RoundFetches<'c>>> {
         Box::pin(async move {
-            let Self { read, next, finish } = *self;
+            let Self {
+                read,
+                next,
+                mut finish,
+            } = *self;
             let specs = match next {
                 NextStep::Plan(run) => {
+                    // Cold misses and in-flight waits settle over the network, never in 100 µs.
+                    finish.disable_spin();
                     let file = CacheableFile::named(read.path, read.version);
                     let gets = run.planned_by(read.reads, &file, read.intent);
                     read.take_gets(gets).await?
                 }
-                NextStep::Fetch(specs) => specs,
+                NextStep::Fetch(specs) => {
+                    if !specs.is_empty() {
+                        finish.disable_spin();
+                    }
+                    specs
+                }
             };
             let fetches = read.fetches(specs);
             let ended = Box::pin(read.finish(finish));
@@ -210,13 +223,14 @@ pub(super) struct ReadNumber {
 }
 
 impl ReadNumber {
-    fn take(owner: std::sync::Arc<OwnerConnection>) -> Self {
-        Self {
-            number: owner.take_read_number(),
+    fn try_take(owner: std::sync::Arc<OwnerConnection>) -> Option<Self> {
+        let number = owner.try_take_read_number()?;
+        Some(Self {
+            number,
             owner,
             output: Mutex::default(),
             staged: Mutex::default(),
-        }
+        })
     }
 
     fn lend_output(&self, output: Option<RegionSpan>) -> Option<SpanName> {
@@ -258,5 +272,8 @@ impl Drop for ReadNumber {
         self.owner.keep_until_ended(self.number, spans);
         self.owner
             .tell(&[ClientFrame::EndRead { read: self.number }]);
+        // Release the client-side read slot only after `EndRead` is queued on the ordered socket
+        // ahead of any subsequent `StartRead`.
+        self.owner.release_read();
     }
 }

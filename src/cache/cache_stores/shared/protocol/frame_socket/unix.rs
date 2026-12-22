@@ -2,7 +2,7 @@ use std::io::{self, IoSlice, Read};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use rustix::event::{PollFd, PollFlags, Timespec};
@@ -14,6 +14,7 @@ use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 /// may not ignore.
 pub(in crate::cache::cache_stores::shared) struct FrameSocket {
     stream: UnixStream,
+    io_timeout: Duration,
 }
 
 impl FrameSocket {
@@ -44,18 +45,46 @@ impl FrameSocket {
     /// (about 1 in 300, `doc/11-shared-mode.md`, Cost): every long wait looks again this often.
     pub(in crate::cache::cache_stores::shared) const RECHECK: Duration = Duration::from_secs(1);
 
+    /// Conservative IPC stall bound: disconnect if an active peer makes zero socket progress
+    /// for this long.
+    pub(in crate::cache::cache_stores::shared) const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
     /// `IOV_MAX` on Linux and macOS.
     const MOST_SLICES: usize = 1024;
 
     pub(in crate::cache::cache_stores::shared) fn new(stream: UnixStream) -> io::Result<Self> {
         #[cfg(target_vendor = "apple")]
-        rustix::net::sockopt::set_socket_nosigpipe(&stream, true)?;
-        Ok(Self { stream })
+        {
+            rustix::net::sockopt::set_socket_nosigpipe(&stream, true)?;
+            stream.set_write_timeout(Some(Self::RECHECK))?;
+        }
+        Ok(Self {
+            stream,
+            io_timeout: Self::IO_TIMEOUT,
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache::cache_stores::shared) fn with_io_timeout(
+        mut self,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        self.io_timeout = timeout;
+        #[cfg(target_vendor = "apple")]
+        if timeout < Self::RECHECK {
+            self.stream.set_write_timeout(Some(timeout))?;
+        }
+        Ok(self)
+    }
+
+    pub(super) fn io_timeout(&self) -> Duration {
+        self.io_timeout
     }
 
     pub(in crate::cache::cache_stores::shared) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             stream: self.stream.try_clone()?,
+            io_timeout: self.io_timeout,
         })
     }
 
@@ -69,12 +98,28 @@ impl FrameSocket {
     ) -> io::Result<()> {
         let mut slices = Self::slices(frames);
         let mut unsent = &mut slices[..];
+        let mut stalled_since: Option<Instant> = None;
         while !unsent.is_empty() {
-            match self.send_slices(unsent, Self::SEND_FLAGS) {
-                Ok(sent) => IoSlice::advance_slices(&mut unsent, sent),
-                // The write timeout ran out: wait for room.
+            match self.send_slices(unsent, Self::SEND_SOME_FLAGS) {
+                Ok(sent) => {
+                    IoSlice::advance_slices(&mut unsent, sent);
+                    stalled_since = None;
+                }
+                // Buffer full (non-blocking on Linux, write timeout on macOS): wait for room up
+                // to `io_timeout`, rechecking every `RECHECK` so shutdowns wake promptly.
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.wait(PollFlags::OUT)?;
+                    let since = *stalled_since.get_or_insert_with(Instant::now);
+                    let remaining = self.io_timeout.saturating_sub(since.elapsed());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "shared cache peer stopped reading from the socket",
+                        ));
+                    }
+                    self.poll(
+                        PollFlags::OUT,
+                        &Self::timespec(remaining.min(Self::RECHECK)),
+                    )?;
                 }
                 Err(error) => return Err(error),
             }
@@ -119,10 +164,6 @@ impl FrameSocket {
             .map(drop)
     }
 
-    fn wait(&self, ready: PollFlags) -> io::Result<()> {
-        self.poll(ready, &Self::recheck()).map(drop)
-    }
-
     fn poll(&self, ready: PollFlags, timeout: &Timespec) -> io::Result<bool> {
         let mut socket = [PollFd::new(&self.stream, ready)];
         loop {
@@ -133,11 +174,15 @@ impl FrameSocket {
         }
     }
 
-    pub(in crate::cache::cache_stores::shared) fn recheck() -> Timespec {
+    pub(in crate::cache::cache_stores::shared) fn timespec(duration: Duration) -> Timespec {
         Timespec {
-            tv_sec: Self::RECHECK.as_secs().try_into().expect("a second fits"),
-            tv_nsec: Self::RECHECK.subsec_nanos().into(),
+            tv_sec: duration.as_secs().try_into().expect("duration fits"),
+            tv_nsec: duration.subsec_nanos().into(),
         }
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn recheck() -> Timespec {
+        Self::timespec(Self::RECHECK)
     }
 
     pub(in crate::cache::cache_stores::shared) fn set_read_timeout(

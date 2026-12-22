@@ -1,4 +1,5 @@
 use crate::io::sync::Mutex;
+use crate::io::sync::atomic::{AtomicU64, Ordering};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
@@ -16,11 +17,12 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use super::session_waker::SessionWaker;
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::cache_stores::shared::protocol::{
-    ClientFrame, FetchSpec, FrameReader, MOST_READ_BYTES, NextStep, OwnerFrame, OwnerRegion,
-    SpanName,
+    ClientFrame, FetchSpec, FrameReader, MAX_OPEN_READS, MOST_READ_BYTES, NextStep, OwnerFrame,
+    OwnerRegion, SpanName,
 };
 use crate::cache::cache_stores::{InProcessRound, RoundEnd};
 use crate::cache::policy::{FetchRuns, Io, IoEvent, LocatedRead, ReadIntent, ReadPlan, ReadPolicy};
+use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::FileVersion;
 use crate::cache::storage::{FetchedBlocks, ObjectCache, WaitDeadline};
 use crate::io::error::Result;
@@ -30,10 +32,14 @@ pub(super) struct ClientReads<'c> {
     region: Option<std::sync::Arc<OwnerRegion>>,
     outbox: Outbox,
     reads: BTreeMap<u64, ReadInbox>,
+    heap_output_bytes: std::sync::Arc<AtomicU64>,
     tasks: FuturesUnordered<Abortable<LocalBoxFuture<'c, ()>>>,
 }
 
 impl<'c> ClientReads<'c> {
+    pub(super) const MAX_OPEN_READS: usize = MAX_OPEN_READS;
+    pub(super) const MAX_HEAP_OUTPUT_BYTES: u64 = 32 << 20;
+
     pub(super) fn new(
         cache: &'c ObjectCache,
         region: Option<std::sync::Arc<OwnerRegion>>,
@@ -44,6 +50,7 @@ impl<'c> ClientReads<'c> {
             region,
             outbox: Outbox::new(session),
             reads: BTreeMap::new(),
+            heap_output_bytes: std::sync::Arc::new(AtomicU64::new(0)),
             tasks: FuturesUnordered::new(),
         }
     }
@@ -64,12 +71,44 @@ impl<'c> ClientReads<'c> {
                 if self.reads.contains_key(&read) {
                     return Err(FrameReader::malformed("read number: started twice"));
                 }
-                let output = match (output, &self.region) {
-                    (Some(span), Some(region)) => Some((std::sync::Arc::clone(region), span)),
+                if self.reads.len() >= Self::MAX_OPEN_READS {
+                    return Err(FrameReader::malformed("read count: too many open reads"));
+                }
+                let (output, heap_lease) = match (output, &self.region) {
+                    (Some(span), Some(region)) => {
+                        (Some((std::sync::Arc::clone(region), span)), None)
+                    }
                     (Some(_), None) => {
                         return Err(FrameReader::malformed("output: a span of no region"));
                     }
-                    (None, _) => None,
+                    (None, _) => {
+                        let Some(guard) =
+                            Self::heap_output_bytes_for(&range, size).and_then(|bytes| {
+                                HeapOutputGuard::reserve(
+                                    &self.heap_output_bytes,
+                                    bytes,
+                                    Self::MAX_HEAP_OUTPUT_BYTES,
+                                )
+                            })
+                        else {
+                            self.outbox.send(OwnerFrame::Failed { call });
+                            let end = std::sync::Arc::new(ReadEnd {
+                                read,
+                                outbox: self.outbox.clone(),
+                            });
+                            self.reads.insert(
+                                read,
+                                ReadInbox {
+                                    frames: Rc::default(),
+                                    wait_deadline: None,
+                                    abort: None,
+                                    _end: end,
+                                },
+                            );
+                            return Ok(());
+                        };
+                        (None, Some(guard))
+                    }
                 };
                 let (abort, registration) = AbortHandle::new_pair();
                 let frames = Rc::default();
@@ -88,6 +127,7 @@ impl<'c> ClientReads<'c> {
                     outbox: self.outbox.clone(),
                     frames: Rc::clone(&frames),
                     wait_deadline: wait_deadline.clone(),
+                    heap_guard: heap_lease,
                     end: std::sync::Arc::clone(&end),
                 };
                 let start = ReadStart {
@@ -104,7 +144,7 @@ impl<'c> ClientReads<'c> {
                 let inbox = ReadInbox {
                     frames,
                     wait_deadline,
-                    abort,
+                    abort: Some(abort),
                     _end: end,
                 };
                 self.reads.insert(read, inbox);
@@ -118,7 +158,9 @@ impl<'c> ClientReads<'c> {
             ClientFrame::EndRead { read } => {
                 // Ended goes with the last of its inbox, its task and the buffers over its spans.
                 let ended = self.reads.remove(&read).ok_or_else(Self::no_read)?;
-                ended.abort.abort();
+                if let Some(abort) = ended.abort {
+                    abort.abort();
+                }
                 Ok(())
             }
             ClientFrame::TakeGets { read, .. }
@@ -161,15 +203,55 @@ impl<'c> ClientReads<'c> {
         self.outbox.take()
     }
 
+    #[cfg(test)]
+    pub(super) fn heap_output_bytes(&self) -> u64 {
+        self.heap_output_bytes.load(Ordering::Acquire)
+    }
+
+    fn heap_output_bytes_for(range: &Range<u64>, size: u64) -> Option<u64> {
+        let end = range.end.min(size);
+        let start = range.start.min(end);
+        ReadOutput::padded_len(&(start..end)).ok()
+    }
+
     fn no_read() -> crate::io::error::Error {
         FrameReader::malformed("read number: of no read started")
+    }
+}
+
+/// RAII guard that keeps reserved `output: None` heap budget accounted until the task aborts
+/// before allocation or the final `Arc<OutputMemory>` holding the allocation drops (including
+/// across threads when a disk read finishes on `t4-io-worker`).
+struct HeapOutputGuard {
+    used: std::sync::Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl HeapOutputGuard {
+    fn reserve(used: &std::sync::Arc<AtomicU64>, bytes: u64, limit: u64) -> Option<Self> {
+        used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            let next = current.checked_add(bytes)?;
+            (next <= limit).then_some(next)
+        })
+        .ok()?;
+        Some(Self {
+            used: std::sync::Arc::clone(used),
+            bytes,
+        })
+    }
+}
+
+impl Drop for HeapOutputGuard {
+    fn drop(&mut self) {
+        let prev = self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        debug_assert!(prev >= self.bytes, "heap output bytes underflow");
     }
 }
 
 struct ReadInbox {
     frames: Rc<RefCell<ReadFrames>>,
     wait_deadline: Option<Rc<WaitDeadline>>,
-    abort: AbortHandle,
+    abort: Option<AbortHandle>,
     _end: std::sync::Arc<ReadEnd>,
 }
 
@@ -318,11 +400,12 @@ struct ServedRead<'c> {
     outbox: Outbox,
     frames: Rc<RefCell<ReadFrames>>,
     wait_deadline: Option<Rc<WaitDeadline>>,
+    heap_guard: Option<HeapOutputGuard>,
     end: std::sync::Arc<ReadEnd>,
 }
 
 impl<'c> ServedRead<'c> {
-    async fn serve(self, start: ReadStart) {
+    async fn serve(mut self, start: ReadStart) {
         let ReadStart {
             call,
             path,
@@ -359,9 +442,13 @@ impl<'c> ServedRead<'c> {
                     region.output(span, asked, std::sync::Arc::clone(&self.end))
                 })
             }
-            None => Ok(InProcessRound::start(
-                self.cache, None, &reads, file, range, intent,
-            )),
+            None => InProcessRound::start_into(self.cache, &reads, file, range, intent, |asked| {
+                let guard = self
+                    .heap_guard
+                    .take()
+                    .expect("output: None StartRead reserves a HeapOutputGuard");
+                ReadOutput::new_with_guard(asked, Box::new(guard))
+            }),
         };
         let mut round = match started {
             Ok(round) => round,

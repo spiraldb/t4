@@ -13,11 +13,15 @@ use crate::io::error::{Error, Result};
 
 /// `Hello` and `Welcome` stay the same in every version, so that peers of different versions
 /// learn each other's; a version that needs more handshake adds frames after the welcome.
-pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 5;
+pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 6;
 
 /// A read's bytes come back in one frame, which holds 2 GiB, or in a span of a 1 GiB region: a
 /// client asks for no more, and its owner serves no more.
 pub(in crate::cache::cache_stores::shared) const MOST_READ_BYTES: u64 = 1 << 30;
+
+/// Maximum concurrent open reads allowed per client session. Clients enforce this as a soft bypass
+/// (falling back to remote storage) while the owner enforces it as a hard protocol cap.
+pub(in crate::cache::cache_stores::shared) const MAX_OPEN_READS: usize = 256;
 
 /// A frame with a `call` is answered by that number.
 #[derive(Clone, Debug, PartialEq, Eq)]
