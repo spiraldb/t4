@@ -107,9 +107,11 @@ impl IoDriver for GenericIoDriver {
         }
     }
 
-    fn wait_for_progress(&mut self, request_rx: &mpsc::Receiver<WorkerRequest>) {
+    fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
         let mut sel = Select::new();
-        sel.recv(request_rx);
+        if let Some(rx) = request_rx {
+            sel.recv(rx);
+        }
         sel.recv(&self.completion_rx);
         sel.ready();
     }

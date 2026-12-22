@@ -89,55 +89,14 @@ impl FileHandle {
         if let Some(intent) = intent {
             extensions.insert(intent);
         }
-        match self
-            .read_cached_slow(range.clone(), &extensions, intent)
-            .await?
-        {
-            Some(bytes) => Ok(bytes),
-            None => self.read_from_inner(range, intent).await,
-        }
-    }
-
-    pub(super) async fn read_cached(
-        &self,
-        range: Range<u64>,
-        extensions: &Extensions,
-    ) -> object_store::Result<Option<Bytes>> {
-        let intent = extensions.get::<ReadIntent>().copied();
-        if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
-            return Ok(Some(bytes));
-        }
-        self.read_cached_slow(range, extensions, intent).await
-    }
-
-    async fn read_cached_slow(
-        &self,
-        range: Range<u64>,
-        extensions: &Extensions,
-        intent: Option<ReadIntent>,
-    ) -> object_store::Result<Option<Bytes>> {
-        let Some(e_tag) = self.file.meta.e_tag.as_deref() else {
-            return Ok(None);
-        };
         let reader = ObjectRead {
             cache: &self.store,
             file: &self.file,
-            extensions,
+            extensions: &extensions,
         };
-        match self
-            .store
-            .read_through_slow(
-                &reader,
-                self.file.meta.location.as_ref().as_bytes(),
-                e_tag,
-                self.file.meta.size,
-                range,
-                intent,
-            )
-            .await
-        {
-            Err(object_store::Error::Precondition { .. }) => Ok(None),
-            result => result,
+        match reader.read_through_slow(range.clone(), intent).await? {
+            Some(bytes) => Ok(bytes),
+            None => self.read_from_inner(range, intent).await,
         }
     }
 

@@ -48,7 +48,7 @@ impl IoDriver for SimulatedDriver {
         self.completions.pop_front()
     }
 
-    fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {
+    fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
         shuttle::thread::yield_now();
         let files = &self.files;
         let completions = &mut self.completions;

@@ -77,7 +77,7 @@ impl IoDriver for PanicOnSecondSubmitDriver {
         self.completed.pop_front()
     }
 
-    fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {
+    fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
         // During unwind (`BackendLoop::drop`), kernel-taken buffers must still be alive until
         // their completions are reaped.
         if self.submits >= 2 && !self.taken.is_empty() {
@@ -233,7 +233,7 @@ fn concurrent_send_during_backend_drop_never_leaves_pending_future() {
             self.completed.pop_front()
         }
 
-        fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {
+        fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
             if self.submits < 2 {
                 return;
             }
@@ -339,7 +339,7 @@ fn failed_submit_snapshots_channel_before_retrying_waker_runs() {
             None
         }
 
-        fn wait_for_progress(&mut self, _: &mpsc::Receiver<WorkerRequest>) {
+        fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) {
             unreachable!()
         }
     }
@@ -454,7 +454,7 @@ fn panicking_waker_preserves_tracked_buffer_lifetimes_until_caller_drops() {
             self.completed.pop_front()
         }
 
-        fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {
+        fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
             if let Some((user_data, buf_len)) = self.taken.pop_front() {
                 self.completed.push_back(CompletionEvent {
                     user_data,
@@ -540,4 +540,229 @@ fn panicking_waker_preserves_tracked_buffer_lifetimes_until_caller_drops() {
         assert!(first_dropped.load(Ordering::Acquire));
         assert!(second_dropped.load(Ordering::Acquire));
     });
+}
+
+struct GatedProgressDriver {
+    queue_depth: usize,
+    inflight: VecDeque<(u64, u32)>,
+    completed: VecDeque<CompletionEvent>,
+    wait_tx: mpsc::Sender<bool>,
+    release_rx: mpsc::Receiver<()>,
+}
+
+impl GatedProgressDriver {
+    fn new(queue_depth: usize) -> (Self, mpsc::Receiver<bool>, mpsc::Sender<()>) {
+        let (wait_tx, wait_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        (
+            Self {
+                queue_depth,
+                inflight: VecDeque::new(),
+                completed: VecDeque::new(),
+                wait_tx,
+                release_rx,
+            },
+            wait_rx,
+            release_tx,
+        )
+    }
+
+    fn complete_one(&mut self) {
+        if let Some((user_data, buf_len)) = self.inflight.pop_front() {
+            self.completed.push_back(CompletionEvent {
+                user_data,
+                result: i32::try_from(buf_len).unwrap(),
+            });
+        }
+    }
+}
+
+impl IoDriver for GatedProgressDriver {
+    fn available_submission_slots(&mut self) -> usize {
+        self.queue_depth.saturating_sub(self.inflight.len())
+    }
+
+    fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
+        let SubmissionEntry::Read {
+            buf_len, user_data, ..
+        } = entry
+        else {
+            panic!("the test only reads");
+        };
+        self.inflight.push_back((user_data, buf_len));
+        Ok(())
+    }
+
+    fn submit(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn unsubmitted(&mut self) -> usize {
+        0
+    }
+
+    fn pop_completion(&mut self) -> Option<CompletionEvent> {
+        self.completed.pop_front()
+    }
+
+    fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+        let _ = self.wait_tx.send(request_rx.is_some());
+        #[cfg(not(feature = "shuttle"))]
+        if let Some(rx) = request_rx {
+            let mut sel = crossbeam_channel::Select::new();
+            sel.recv(rx);
+            sel.recv(&self.release_rx);
+            sel.ready();
+            if self.release_rx.try_recv().is_ok() {
+                self.complete_one();
+            }
+            return;
+        }
+        if self.release_rx.recv().is_ok() {
+            self.complete_one();
+        }
+    }
+}
+
+#[test]
+fn backpressure_wait_for_progress_omits_request_rx() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (tx, rx) = mpsc::channel();
+        let mut first = FileReadTask::new(
+            tx.clone(),
+            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            FilePosition::new(0, 0),
+        )
+        .unwrap();
+        let mut second = FileReadTask::new(
+            tx.clone(),
+            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            FilePosition::new(0, 4096),
+        )
+        .unwrap();
+        let mut third = FileReadTask::new(
+            tx.clone(),
+            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            FilePosition::new(0, 8192),
+        )
+        .unwrap();
+
+        let (driver, wait_rx, release_tx) = GatedProgressDriver::new(1);
+        let backend = crate::io::sync::thread::spawn(move || BackendLoop::new(1, rx, driver).run());
+
+        // `first` is in flight, `second` is buffered in `pending_request`, `third` sits unread in
+        // `rx` while `tx` stays alive. Waiting must omit `request_rx` and park instead of spinning.
+        assert!(
+            !wait_rx.recv().unwrap(),
+            "wait_for_progress must receive None while pending_request is buffered and queue is full"
+        );
+        assert!(matches!(wait_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        release_tx.send(()).unwrap();
+        assert!(
+            !wait_rx.recv().unwrap(),
+            "wait_for_progress must receive None while second is in flight and third is pending"
+        );
+        assert!(matches!(wait_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        release_tx.send(()).unwrap();
+        assert!(
+            !wait_rx.recv().unwrap(),
+            "wait_for_progress must receive None while queue is full even with pending_request empty"
+        );
+        assert!(matches!(wait_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        release_tx.send(()).unwrap();
+        drop(tx);
+        assert!(
+            wait_rx.recv().is_err(),
+            "worker should exit without spinning after all in-flight ops complete"
+        );
+        backend.join().unwrap();
+
+        for task in [&mut first, &mut second, &mut third] {
+            assert!(matches!(
+                Pin::new(task).poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(_))
+            ));
+        }
+    });
+}
+
+#[test]
+fn disconnected_sender_finish_in_flight_omits_request_rx() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (tx, rx) = mpsc::channel();
+        let mut inflight = FileReadTask::new(
+            tx.clone(),
+            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            FilePosition::new(0, 0),
+        )
+        .unwrap();
+        drop(tx);
+
+        // `queue_depth = 2` leaves a free submission slot so only channel disconnect suppresses
+        // `request_rx`.
+        let (driver, wait_rx, release_tx) = GatedProgressDriver::new(2);
+        let backend = crate::io::sync::thread::spawn(move || BackendLoop::new(2, rx, driver).run());
+
+        assert!(
+            !wait_rx.recv().unwrap(),
+            "finish_in_flight must pass None to wait_for_progress when receiver is disconnected"
+        );
+        assert!(matches!(wait_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        release_tx.send(()).unwrap();
+        assert!(
+            wait_rx.recv().is_err(),
+            "finish_in_flight must park until completion without spinning"
+        );
+        backend.join().unwrap();
+
+        assert!(matches!(
+            Pin::new(&mut inflight).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(_))
+        ));
+    });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn live_sender_drop_transitions_wait_for_progress_to_none() {
+    let (tx, rx) = mpsc::channel();
+    let mut inflight = FileReadTask::new(
+        tx.clone(),
+        AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+        FilePosition::new(0, 0),
+    )
+    .unwrap();
+
+    let (driver, wait_rx, release_tx) = GatedProgressDriver::new(2);
+    let backend = crate::io::sync::thread::spawn(move || BackendLoop::new(2, rx, driver).run());
+
+    // With a free slot and connected sender, wait_for_progress selects on request_rx too.
+    assert!(
+        wait_rx.recv().unwrap(),
+        "wait_for_progress should receive Some(request_rx) when a slot is free and sender lives"
+    );
+
+    // Dropping the sender wakes the active Select once, then finish_in_flight parks with None.
+    drop(tx);
+    assert!(
+        !wait_rx.recv().unwrap(),
+        "after sender drops, wait_for_progress must switch to None instead of spinning on disconnect"
+    );
+    assert!(matches!(wait_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    release_tx.send(()).unwrap();
+    assert!(
+        wait_rx.recv().is_err(),
+        "worker must exit cleanly after in-flight op completes"
+    );
+    backend.join().unwrap();
+
+    assert!(matches!(
+        Pin::new(&mut inflight).poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(_))
+    ));
 }
