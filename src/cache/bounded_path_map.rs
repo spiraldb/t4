@@ -162,6 +162,23 @@ impl<V> BoundedPathMap<V> {
         self.entries.read(key, |_, slot| f(&slot.value))
     }
 
+    /// Lock-free lookup of `key`'s unique monotonic observation generation.
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn observation_of(&self, key: &[u8]) -> Option<u64> {
+        self.entries.read(key, |_, slot| slot.observed_gen)
+    }
+
+    /// Lock-free read path passing both the slot's observation generation and its value.
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn read_with_observation<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(u64, &V) -> R,
+    ) -> Option<R> {
+        self.entries
+            .read(key, |_, slot| f(slot.observed_gen, &slot.value))
+    }
+
     /// Batch-restores pre-deduplicated `(key, value)` pairs (such as a persisted `LogBase`
     /// snapshot in `PathTable::restore_versions`) into an empty map under a single eviction lock.
     ///
@@ -232,7 +249,24 @@ impl<V> BoundedPathMap<V> {
     pub(in crate::cache) fn insert(&self, key: &[u8], value: V) -> Option<V> {
         let mut state = self.lock_state();
         let existing_fifo_gen = self.entries.read(key, |_, slot| slot.fifo_gen);
-        let (previous, evicted) = self.store_locked(&mut state, key, existing_fifo_gen, value);
+        let (previous, evicted) =
+            self.store_locked_with(&mut state, key, existing_fifo_gen, |_| value);
+        drop(state);
+        drop(evicted);
+        previous
+    }
+
+    /// As [`Self::insert`], passing the newly assigned monotonic observation generation to `make`
+    /// under the eviction mutex right before inserting into `entries`.
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn insert_observed(
+        &self,
+        key: &[u8],
+        make: impl FnOnce(u64) -> V,
+    ) -> Option<V> {
+        let mut state = self.lock_state();
+        let existing_fifo_gen = self.entries.read(key, |_, slot| slot.fifo_gen);
+        let (previous, evicted) = self.store_locked_with(&mut state, key, existing_fifo_gen, make);
         drop(state);
         drop(evicted);
         previous
@@ -256,7 +290,8 @@ impl<V> BoundedPathMap<V> {
             return reused;
         }
         let (value, output) = make_value();
-        let (previous, evicted) = self.store_locked(&mut state, key, existing_fifo_gen, value);
+        let (previous, evicted) =
+            self.store_locked_with(&mut state, key, existing_fifo_gen, |_| value);
         drop(state);
         drop(previous);
         drop(evicted);
@@ -341,16 +376,17 @@ impl<V> BoundedPathMap<V> {
         self.lock_state().queue.bytes_len()
     }
 
-    fn store_locked(
+    fn store_locked_with(
         &self,
         state: &mut EvictionState,
         key: &[u8],
         existing_fifo_gen: Option<u64>,
-        value: V,
+        make: impl FnOnce(u64) -> V,
     ) -> (Option<V>, Vec<V>) {
         if let Some(fifo_gen) = existing_fifo_gen {
             state.next_observed_gen = state.next_observed_gen.wrapping_add(1);
             let observed_gen = state.next_observed_gen;
+            let value = make(observed_gen);
             let previous = self
                 .entries
                 .insert(
@@ -390,6 +426,7 @@ impl<V> BoundedPathMap<V> {
         state.next_observed_gen = state.next_observed_gen.wrapping_add(1);
         let observed_gen = state.next_observed_gen;
         let fifo_gen = observed_gen;
+        let value = make(observed_gen);
         let previous = self
             .entries
             .insert(

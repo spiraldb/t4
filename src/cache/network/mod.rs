@@ -89,10 +89,12 @@ pub(super) trait RangeReader: Sync {
     fn cache_error(error: crate::io::error::Error) -> Self::Error;
     fn wrong_length(message: String) -> Self::Error;
     fn failed(&self, _error: &Self::Error) {}
+    fn stream_failed(&self, _error: &Self::Error) {}
 }
 
 impl ReadOutput {
     pub(super) async fn collect_range<R: RangeReader>(
+        reader: &R,
         mut body: R::Body,
         range: Range<u64>,
     ) -> Result<Bytes, R::Error> {
@@ -103,7 +105,11 @@ impl ReadOutput {
                 "the inner store's body for {range:?} held other bytes"
             ))
         };
-        while let Some(piece) = body.try_next().await? {
+        while let Some(piece) = body
+            .try_next()
+            .await
+            .inspect_err(|error| reader.stream_failed(error))?
+        {
             if piece.len() as u64 > range.end - at {
                 return Err(wrong_length());
             }

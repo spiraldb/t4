@@ -53,6 +53,7 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
     /// counting bytes the blocks never took.
     async fn land_first<'a, R: RangeReader, Late>(
         &mut self,
+        reader: &R,
         first: impl Future<Output = Result<(R::Body, IoReport<'a>), R::Error>>,
         mut late: Pin<&mut impl Future<Output = Late>>,
         len: u64,
@@ -67,7 +68,10 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
                 match select(pieces.try_next(), late.as_mut()).await {
                     Either::Left((Ok(Some(piece)), _)) => self.land::<R>(piece).await?,
                     Either::Left((Ok(None), _)) => return Ok(None),
-                    Either::Left((Err(error), _)) => return Err(error),
+                    Either::Left((Err(error), _)) => {
+                        reader.stream_failed(&error);
+                        return Err(error);
+                    }
                     Either::Right((late, _)) => return Ok(Some(late)),
                 }
             }
@@ -137,7 +141,7 @@ impl Network {
         };
         let first = self.first_answer(reader, path, &bytes, racers);
         let report = match body
-            .land_first::<R, _>(first, pin!(late), bytes.end - bytes.start)
+            .land_first::<R, _>(reader, first, pin!(late), bytes.end - bytes.start)
             .await?
         {
             Either::Left(report) => report,
@@ -276,7 +280,7 @@ impl Network {
         };
         report.answered();
         let expected = rest.end - rest.start;
-        match ReadOutput::collect_range::<R>(answer, rest.clone()).await {
+        match ReadOutput::collect_range(reader, answer, rest.clone()).await {
             Ok(body) => {
                 report.finished(expected);
                 Some((rest.start, body, report))
