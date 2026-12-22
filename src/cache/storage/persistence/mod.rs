@@ -68,6 +68,12 @@ impl LogBase {
     const FORMAT: u32 = 2;
 
     pub(in crate::cache) fn new(next_id: u64, versions: Vec<VersionOnDisk>) -> Self {
+        // `__fuzz` harnesses encode arbitrary unsorted version lists to fuzz `decode` and `replay`.
+        #[cfg(not(feature = "__fuzz"))]
+        debug_assert!(
+            versions.windows(2).all(|w| w[0].path() < w[1].path()),
+            "LogBase versions must be strictly ascending by path"
+        );
         Self { next_id, versions }
     }
 

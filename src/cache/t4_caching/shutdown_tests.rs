@@ -597,6 +597,7 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             matches!(shut_res, Err(crate::Error::Io(_))),
             "shutdown must report writer panic error, got {shut_res:?}"
         );
+        let log_after_panic_shutdown = std::fs::read(dir.path().join("panic-async.log")).unwrap();
 
         // Reading a brand-new path after `on_admit` panicked must succeed without encountering
         // a poisoned `PersistenceLog` mutex.
@@ -606,11 +607,29 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             data.slice(0..4096)
         );
         drop(post_panic);
+        #[cfg(feature = "object-store")]
+        assert_eq!(
+            cache
+                .inner
+                .cache_store()
+                .owned()
+                .unwrap()
+                .pending_log_metadata_counts(),
+            (0, 0)
+        );
+        assert!(matches!(
+            block_on(cache.shutdown()),
+            Err(crate::Error::Io(_))
+        ));
 
         drop(shut_fut);
         drop(fut2);
         drop(f2);
         drop(cache);
+        assert_eq!(
+            std::fs::read(dir.path().join("panic-async.log")).unwrap(),
+            log_after_panic_shutdown
+        );
     }
 
     // 3. A panicking waker registered in `waiting_landings` or `shutdown_wakers` during normal
@@ -672,13 +691,16 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
         assert!(block_on(shut2).is_ok());
     }
 
-    // 2. Synchronous `Drop` without `shutdown()` also unblocks when the writer panics.
+    // 2. Synchronous `Drop` without `shutdown()` also unblocks when the writer panics and never
+    // flushes post-panic pending `Path` entries to `<log>`.
     {
-        let panic_flag = Arc::new(AtomicBool::new(true));
+        let panic_flag = Arc::new(AtomicBool::new(false));
         let panic_for_policy = Arc::clone(&panic_flag);
+        let sync_log_path = dir.path().join("panic-sync.log");
         let cache = RemoteCache::builder(source)
             .with_memory_capacity(4 * mib)
             .with_disk_file(dir.path().join("panic-sync.cache"), mib)
+            .with_log_file(&sync_log_path)
             .with_direct_io(false)
             .with_placement_policy(move |sizes| PanickingDiskPolicy {
                 inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
@@ -688,20 +710,50 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             .build()
             .unwrap();
 
+        let warm = cache.open("warm-sync", Some("v1".into()), mib);
+        assert_eq!(
+            block_on(warm.read(0..4096, None)).unwrap(),
+            data.slice(0..4096)
+        );
+        drop(warm);
+        cache
+            .inner
+            .cache_store()
+            .owned()
+            .unwrap()
+            .wait_for_disk_writes();
+
+        panic_flag.store(true, Ordering::Release);
         let f = cache.open("boom", Some("v1".into()), mib);
         assert_eq!(
             block_on(f.read(0..4096, None)).unwrap(),
             data.slice(0..4096)
         );
         drop(f);
+        cache
+            .inner
+            .cache_store()
+            .owned()
+            .unwrap()
+            .wait_for_disk_writes();
+        let log_after_panic = std::fs::read(&sync_log_path).unwrap();
+
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let post = cache.open("after-boom-before-drop", Some("v1".into()), mib);
+            let _ = block_on(post.read(0..4096, None)).unwrap();
+            drop(post);
             drop(cache);
             let _ = done_tx.send(());
         });
         done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("synchronous Drop must not hang after writer panic");
+        assert_eq!(
+            std::fs::read(&sync_log_path).unwrap(),
+            log_after_panic,
+            "synchronous Drop after writer panic must not flush unverified pending tail entries"
+        );
     }
 }
 
