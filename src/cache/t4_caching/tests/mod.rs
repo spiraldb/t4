@@ -859,11 +859,9 @@ fn a_range_past_the_end_of_a_file_cut_short_behind_the_cache_fails() {
         block_on(store.head(&path)).unwrap();
         put(inner.as_ref(), &path, &file_bytes(500, 1));
 
-        let read = block_on(store.get_ranges(&path, &[0..10, 600..610]));
-        assert!(
-            matches!(read, Err(object_store::Error::Generic { .. })),
-            "{read:?}"
-        );
+        let error = block_on(store.get_ranges(&path, &[0..10, 600..610])).unwrap_err();
+        let past_the_end = "starting at 600, but object was only 500 bytes long";
+        assert!(error.to_string().contains(past_the_end), "{error}");
     });
 }
 
@@ -1295,6 +1293,8 @@ fn conditional_and_ranged_head_goes_to_the_store() {
         let plain = block_on(store.get_opts(&path, head)).unwrap();
         assert_eq!(plain.meta, meta);
         assert_eq!(plain.range, 0..meta.size);
+        let body = block_on(plain.into_stream().try_collect::<Vec<_>>()).unwrap();
+        assert!(body.iter().all(Bytes::is_empty), "a HEAD has no body");
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
     });
 }
@@ -3697,6 +3697,8 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
 #[cfg(feature = "shuttle")]
 mod attributes;
 mod bounded_paths;
+#[cfg(feature = "shuttle")]
+mod repeated_e_tags;
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn replaced_log_snapshot_detected_during_compaction_forces_cold_restart() {
