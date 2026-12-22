@@ -18,11 +18,13 @@ use crate::cache::policy::{
 };
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
+#[cfg(feature = "object-store")]
+use crate::cache::storage::FileVersion;
 #[cfg(unix)]
 use crate::cache::storage::WaitDeadline;
 use crate::cache::storage::{
     CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead,
-    PersistenceLog, TierWork, WaitTimer,
+    PersistenceLog, ProvisionalRead, TierWork, WaitTimer,
 };
 use crate::io::error::{Error, Result};
 use crate::io::file_system::FileSystem;
@@ -231,11 +233,19 @@ impl CacheStore for InProcessCacheStore {
         reads: &'s dyn ReadPolicy,
     ) -> BoxFuture<'s, Result<Option<Box<dyn ReadRound<'s> + 's>>>> {
         Box::pin(async move {
-            let Ok(file) = self.cache.resolve(path, Some(e_tag), size) else {
+            let Ok((file, provisional)) = self.cache.resolve_provisional(path, Some(e_tag), size)
+            else {
                 return Ok(None);
             };
-            let round =
-                InProcessRound::start(&self.cache, self.sleep.as_ref(), reads, file, range, intent);
+            let round = InProcessRound::start(
+                &self.cache,
+                self.sleep.as_ref(),
+                reads,
+                file,
+                provisional,
+                range,
+                intent,
+            );
             let round: Box<dyn ReadRound<'s> + 's> = Box::new(round);
             Ok(Some(round))
         })
@@ -262,8 +272,38 @@ impl CacheStore for InProcessCacheStore {
     }
 
     #[cfg(feature = "object-store")]
+    fn begin_admit_written(&self, path: &[u8], e_tag: &str, size: u64) -> Option<FileVersion> {
+        self.cache.begin_admit_written(path, e_tag, size)
+    }
+
+    #[cfg(feature = "object-store")]
+    fn admit_written_version<'s>(
+        &'s self,
+        path: &'s [u8],
+        version: FileVersion,
+        pieces: &'s [Bytes],
+    ) -> BoxFuture<'s, ()> {
+        Box::pin(self.cache.admit_written_version(path, version, pieces))
+    }
+
+    #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         Box::pin(std::future::ready(self.cache.known_size(path)))
+    }
+
+    #[cfg(feature = "object-store")]
+    fn next_version_id(&self) -> Option<u64> {
+        Some(self.cache.next_version_id())
+    }
+
+    #[cfg(feature = "object-store")]
+    fn forget_path(&self, path: &[u8], scope: crate::cache::storage::PathRetirement<'_>) {
+        self.cache.forget_path(path, scope);
+    }
+
+    #[cfg(feature = "object-store")]
+    fn forget_all_paths(&self) {
+        self.cache.forget_all_paths();
     }
 
     fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
@@ -298,6 +338,7 @@ impl<'s> InProcessRound<'s> {
         sleep: Option<&'s Sleep>,
         reads: &'s dyn ReadPolicy,
         file: CacheableFile<'s>,
+        provisional: Option<Arc<ProvisionalRead>>,
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> Self {
@@ -309,7 +350,7 @@ impl<'s> InProcessRound<'s> {
             file,
             range,
             intent,
-            read,
+            read: read.with_provisional(provisional),
             work,
         }
     }
@@ -319,6 +360,7 @@ impl<'s> InProcessRound<'s> {
         cache: &'s ObjectCache,
         reads: &'s dyn ReadPolicy,
         file: CacheableFile<'s>,
+        provisional: Option<Arc<ProvisionalRead>>,
         range: Range<u64>,
         intent: Option<ReadIntent>,
         output: impl FnOnce(Range<u64>) -> Result<ReadOutput>,
@@ -331,7 +373,7 @@ impl<'s> InProcessRound<'s> {
             file,
             range,
             intent,
-            read,
+            read: read.with_provisional(provisional),
             work,
         })
     }

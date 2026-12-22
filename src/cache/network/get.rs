@@ -224,6 +224,7 @@ impl Network {
                     Ok((answer, report))
                 }
                 Err(error) => {
+                    reader.failed(&error);
                     report.failed();
                     Err(error)
                 }
@@ -265,9 +266,13 @@ impl Network {
             racer,
         };
         let mut report = IoReport::start_at(&*self.reads, get, sent, &self.clock);
-        let Ok(answer) = reader.get(rest.clone()).await else {
-            report.failed();
-            return None;
+        let answer = match reader.get(rest.clone()).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                reader.failed(&error);
+                report.failed();
+                return None;
+            }
         };
         report.answered();
         let expected = rest.end - rest.start;
@@ -276,7 +281,8 @@ impl Network {
                 report.finished(expected);
                 Some((rest.start, body, report))
             }
-            _ => {
+            Err(error) => {
+                reader.failed(&error);
                 report.failed();
                 None
             }

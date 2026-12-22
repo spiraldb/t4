@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use object_store::ObjectStore;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
 use t4::T4Caching;
 use t4::policy::{
     Admit, BlockKey, BlockRead, ChunkId, DiskHit, FileVersionId, FixedPlacementPolicy,

@@ -10,22 +10,19 @@ use crate::cache::policy::ReadIntent;
 use crate::cache::read_output::ReadOutput;
 use crate::io::sync::Arc;
 
-/// A remote file opened through a [`T4Caching`]. Its reads are of the version opened: a read of a
-/// file changed since fails rather than mix two versions.
+/// A remote file opened through a [`T4Caching`]. When [`Self::meta`] carries an `e_tag`, reads
+/// are pinned to the version opened via `If-Match`: a read of a file changed since fails rather
+/// than mix two versions. Objects without an `e_tag` bypass the cache and forward unconditioned
+/// range `GET`s to the inner store, which can observe concurrent overwrites.
 #[derive(Clone, Debug)]
 pub struct FileHandle {
     store: T4Caching,
     file: Arc<KnownFile>,
-    bypass_cache: bool,
 }
 
 impl FileHandle {
-    pub(super) fn new(store: T4Caching, file: Arc<KnownFile>, bypass_cache: bool) -> Self {
-        Self {
-            store,
-            file,
-            bypass_cache,
-        }
+    pub(super) fn new(store: T4Caching, file: Arc<KnownFile>) -> Self {
+        Self { store, file }
     }
 
     pub fn meta(&self) -> &ObjectMeta {
@@ -42,7 +39,9 @@ impl FileHandle {
     ///
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
-        if self.bypass_cache {
+        if !self.store.can_probe_local_cache_directly()
+            && !self.store.can_read_cache(&self.file.meta)
+        {
             return None;
         }
         let e_tag = self.file.meta.e_tag.as_deref()?;
@@ -60,11 +59,20 @@ impl FileHandle {
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
         let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.file.meta.size)?;
-        if self.bypass_cache {
-            return self.read_from_inner(range, intent).await;
-        }
-        if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
-            return Ok(bytes);
+        if self.store.can_probe_local_cache_directly() {
+            if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
+                return Ok(bytes);
+            }
+            if !self.store.can_read_cache(&self.file.meta) {
+                return self.read_from_inner(range, intent).await;
+            }
+        } else {
+            if !self.store.can_read_cache(&self.file.meta) {
+                return self.read_from_inner(range, intent).await;
+            }
+            if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
+                return Ok(bytes);
+            }
         }
         self.read_slow(range, intent).await
     }
@@ -114,10 +122,7 @@ impl FileHandle {
             file: &self.file,
             extensions: &extensions,
         };
-        let body = reader
-            .get(range.clone())
-            .await
-            .inspect_err(|error| reader.failed(error))?;
+        let body = reader.get(range.clone()).await?;
         ReadOutput::collect_range::<ObjectRead<'_>>(body, range).await
     }
 }

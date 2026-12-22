@@ -14,8 +14,8 @@ use clap::ValueEnum;
 use foyer::{BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder};
 #[cfg(feature = "query-bench")]
 use kismet_cache::{CacheBuilder, CacheHitAction};
+use object_store::ObjectStore;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
 #[cfg(feature = "query-bench")]
 use sha2::{Digest, Sha256};
 use t4::T4Caching;

@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
+#[cfg(feature = "object-store")]
+use super::index::PathRetirement;
 use super::index::{BlockTable, FileVersion, PathTable, PlannedBlock, UncacheableObject};
 use super::memory::MemoryPool;
 use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
@@ -15,6 +17,7 @@ use crate::io::error::Result;
 #[cfg(unix)]
 use crate::io::file_system::FileIdentity;
 use crate::io::sync::Arc;
+use crate::io::sync::atomic::{AtomicBool, Ordering};
 use disk_writer::{DiskWriter, PendingDisk};
 
 #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
@@ -237,6 +240,7 @@ impl ObjectCache {
         self.tiers.disk.as_ref()?.files.first_file()
     }
 
+    #[cfg(test)]
     pub(in crate::cache) fn resolve<'p>(
         &self,
         path: &'p [u8],
@@ -245,6 +249,45 @@ impl ObjectCache {
     ) -> std::result::Result<CacheableFile<'p>, UncacheableObject> {
         let version = self.tiers.resolve(path, e_tag, size)?;
         Ok(CacheableFile { path, version })
+    }
+
+    /// Resolves `path` for a read without overwriting an existing committed version in `PathTable`
+    /// until remote bytes actually settle. Returns `(file, Some(lease))` when a provisional entry
+    /// was staged; `lease` commits on the first settled block and releases automatically on drop.
+    pub(in crate::cache) fn resolve_provisional<'p>(
+        &self,
+        path: &'p [u8],
+        e_tag: Option<&str>,
+        size: u64,
+    ) -> std::result::Result<(CacheableFile<'p>, Option<Arc<ProvisionalRead>>), UncacheableObject>
+    {
+        let e_tag = PathTable::cacheable(path, e_tag, size)?;
+        let (version, staged) = self.tiers.paths.stage_read(path, e_tag, size);
+        let provisional = staged.then(|| {
+            Arc::new(ProvisionalRead {
+                tiers: Arc::clone(&self.tiers),
+                path: Box::from(path),
+                e_tag: Box::from(e_tag),
+                version,
+                committed: AtomicBool::new(false),
+            })
+        });
+        Ok((CacheableFile { path, version }, provisional))
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn next_version_id(&self) -> u64 {
+        self.tiers.paths.next_id()
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
+        self.tiers.paths.forget(path, scope);
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn forget_all_paths(&self) {
+        self.tiers.paths.clear();
     }
 
     pub(in crate::cache) fn start_read<'c>(
@@ -385,6 +428,61 @@ impl Tiers {
         }
         Ok(version)
     }
+
+    /// Commits a provisional version into `PathTable` and logs `LogEntry::Path` under the log lock
+    /// before its first settled block can enter `BlockTable` or `PendingDisk`.
+    fn commit_provisional(&self, path: &[u8], e_tag: &str, version: FileVersion) {
+        let mut changes = self
+            .disk
+            .as_ref()
+            .and_then(|disk| disk.files.log())
+            .map(|log| log.changes());
+        if self.paths.commit_provisional(path, e_tag, version)
+            && let Some(log) = &mut changes
+        {
+            log.record_path(path, e_tag, version, &self.paths);
+        }
+    }
+}
+
+/// RAII lease for a staged cold-miss version in `PathTable`. Commits on the first settled remote
+/// block and releases its provisional slot on drop if the read ends without landing valid bytes.
+pub(in crate::cache) struct ProvisionalRead {
+    tiers: Arc<Tiers>,
+    path: Box<[u8]>,
+    e_tag: Box<str>,
+    version: FileVersion,
+    committed: AtomicBool,
+}
+
+impl std::fmt::Debug for ProvisionalRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProvisionalRead")
+            .field("version", &self.version)
+            .field("committed", &self.committed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProvisionalRead {
+    pub(super) fn commit(&self) {
+        if self.committed.load(Ordering::Acquire) {
+            return;
+        }
+        self.tiers
+            .commit_provisional(&self.path, &self.e_tag, self.version);
+        self.committed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ProvisionalRead {
+    fn drop(&mut self) {
+        if !self.committed.load(Ordering::Acquire) {
+            self.tiers
+                .paths
+                .release_provisional(&self.path, &self.e_tag, self.version);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -399,7 +497,6 @@ impl<'p> CacheableFile<'p> {
         Self { path, version }
     }
 
-    #[cfg(any(unix, all(test, feature = "shuttle")))]
     pub(in crate::cache) fn version(&self) -> FileVersion {
         self.version
     }

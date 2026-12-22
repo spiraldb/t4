@@ -375,7 +375,7 @@ impl PersistenceLog {
         {
             append.prune_scans = prune_scans;
         }
-        paths.retain_versions(&append.known_versions);
+        paths.retain_versions(&append.known_versions, next_id);
         Ok(())
     }
 

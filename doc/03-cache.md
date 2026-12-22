@@ -136,8 +136,9 @@ table.
 
 6. **Index memory sits outside the chunk budget.** Index nodes come from the
    global allocator. Their size stays bounded. `BlockTable` holds at most one
-   entry per chunk across both tiers, and `BoundedPathMap` caps tracked paths
-   in `PathTable` and `KnownFiles`.
+   entry per chunk across both tiers, and `BoundedPathMap` bounds tracked paths
+   in both `PathTable` and `KnownFiles` with FIFO eviction
+   (`CacheBuilder::with_max_tracked_paths`).
 
 ### Eviction
 
@@ -224,9 +225,14 @@ table.
    disk allocation, and seal the log within the boot. While running,
    `DiskWriter` compacts the log online between batches once appended records
    reach `with_max_log_bytes` (64 MiB default) or metadata bounds trigger
-   (`13-persistence.md`, decision 8). `CacheFiles` also checks a trailing
-   `4 KiB` guard page on each cache file (`DriveHeadroom`) and quarantines the
-   disk tier on external truncation (`13-persistence.md`, decision 13).
+   (`13-persistence.md`, decision 8). At open, `CacheFiles` checks each locked
+   file's pathname identity (failing `build` if replaced during open), checks
+   that its length is at least `CacheFiles::expected_file_len`, and verifies
+   its leading `4 KiB` owner page, starting cold if any file was shortened or
+   replaced between runs (`13-persistence.md`, decision 13). While open, no
+   other process may write, truncate, or replace the cache files;
+   `DriveHeadroom` keeps a best-effort reserve of `64 MiB` plus two blocks free
+   on each distinct filesystem before writing blocks.
 
 ### Front end
 
@@ -255,8 +261,11 @@ table.
     exact-range `GET` without claiming an in-flight block slot.
 
     **Writes and mutations.** Copies, renames, deletes, and listings forward to
-    the inner store. Mutating operations invalidate cached `KnownFiles`
-    metadata for affected paths. By default, writes only invalidate metadata.
+    the inner store. By default, mutating operations retire both cached
+    `KnownFiles` metadata and local `PathTable` mappings for affected paths
+    (preserving `PathTable` mappings when a conditional write, copy, or rename
+    fails with `AlreadyExists` or `Precondition`), without caching newly
+    written bytes.
 
     Opt-in write-through (`T4CachingBuilder::with_write_through` for the 64 MiB
     default budget, or `with_write_through_limit(bytes)`) stages `put`,
@@ -306,19 +315,32 @@ table.
     response. Local mutations and invalidations advance a write epoch in
     `KnownFiles` and drop the path entry. In-flight responses or listings
     started before the mutation cannot re-insert stale metadata. Until a remote
-    read or local mutation occurs, an externally overwritten object serves
-    cached bytes, matching immutable data-lake files.
+    read, local mutation, or FIFO metadata eviction (`with_max_tracked_paths`)
+    occurs, an externally overwritten object serves cached bytes, matching
+    immutable data-lake files.
 
     A non-versioned `GET` or `HEAD` response from the inner store updates
     `KnownFiles` in two cases:
     - The map still holds the exact entry observed when the request started.
-    - No `Verified` entry existed and the write epoch did not advance. Stale concurrent responses
-    therefore never overwrite newer metadata or attributes, even when S3 reuses
-    an `e_tag` for identical content. A listing never replaces a `Verified`
-    entry because a listing may reflect older state. A conditional read that
-    fails with `NotFound`, `NotModified`, or `Precondition` invalidates the
-    cached entry whenever that error rules out the cached metadata. A
-    `NotFound` during attribute refresh invalidates the entry as well.
+    - No `Verified` entry existed, the write epoch did not advance, and no
+      entry with an observation generation newer than the request's start was
+      FIFO-evicted since (`BoundedPathMap` advances its observation generation
+      on both new insertions and in-place replacements). A single `LIST`
+      therefore populates at most `with_max_tracked_paths` entries before its
+      own evictions stop further admissions.
+
+    Stale concurrent responses never overwrite newer metadata or attributes,
+    even when S3 reuses an `e_tag` for identical content. A listing never
+    replaces a `Verified` entry because a listing may reflect older state. A
+    conditional read that fails with `NotFound`, `NotModified`, or
+    `Precondition` invalidates cached `KnownFiles` metadata whenever that error
+    rules out the cached entry and marks shared clients unverified for that
+    path. On a local owner, it also retires contradicted in-memory `PathTable`
+    mappings: `NotFound` retires versions created before the request started,
+    `Precondition` retires the rejected ETag, and `NotModified` preserves
+    matching single-ETag and `If-Modified-Since` mappings while retiring
+    mismatched ones. A `NotFound` during attribute refresh invalidates the
+    entry as well.
 
     `Attributes` (content type and user metadata) live in memory only. They
     come from the first `HEAD` or `GET` response that carries them, because

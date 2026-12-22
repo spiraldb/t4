@@ -419,7 +419,8 @@ impl<'c> ServedRead<'c> {
             intent,
             output,
         } = start;
-        let Ok(file) = self.cache.resolve(&path, Some(&e_tag), size) else {
+        let Ok((file, provisional)) = self.cache.resolve_provisional(&path, Some(&e_tag), size)
+        else {
             self.outbox.send(OwnerFrame::Uncacheable { call });
             return;
         };
@@ -441,18 +442,30 @@ impl<'c> ServedRead<'c> {
         };
         let output_span = output.as_ref().map(|&(_, span)| span);
         let started = match output {
-            Some((region, span)) => {
-                InProcessRound::start_into(self.cache, &reads, file, range, intent, |asked| {
-                    region.output(span, asked, std::sync::Arc::clone(&self.end))
-                })
-            }
-            None => InProcessRound::start_into(self.cache, &reads, file, range, intent, |asked| {
-                let guard = self
-                    .heap_guard
-                    .take()
-                    .expect("output: None StartRead reserves a HeapOutputGuard");
-                ReadOutput::new_with_guard(asked, Box::new(guard))
-            }),
+            Some((region, span)) => InProcessRound::start_into(
+                self.cache,
+                &reads,
+                file,
+                provisional,
+                range,
+                intent,
+                |asked| region.output(span, asked, std::sync::Arc::clone(&self.end)),
+            ),
+            None => InProcessRound::start_into(
+                self.cache,
+                &reads,
+                file,
+                provisional,
+                range,
+                intent,
+                |asked| {
+                    let guard = self
+                        .heap_guard
+                        .take()
+                        .expect("output: None StartRead reserves a HeapOutputGuard");
+                    ReadOutput::new_with_guard(asked, Box::new(guard))
+                },
+            ),
         };
         let mut round = match started {
             Ok(round) => round,

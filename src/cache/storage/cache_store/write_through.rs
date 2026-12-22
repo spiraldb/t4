@@ -1,12 +1,35 @@
 use bytes::Bytes;
 
 use crate::cache::policy::{Admit, BlockWrite};
+use crate::cache::storage::FileVersion;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 
 use super::ObjectCache;
 use super::fill::FetchedBlocks;
 
 impl ObjectCache {
+    /// Resolves and publishes `path` in `PathTable` (queueing `LogEntry::Path` in memory with no
+    /// disk I/O) before block admission begins.
+    pub(in crate::cache) fn begin_admit_written(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> Option<FileVersion> {
+        self.tiers.resolve(path, Some(e_tag), size).ok()
+    }
+
+    fn pieces_match_size(pieces: &[Bytes], size: u64) -> bool {
+        let total = pieces
+            .iter()
+            .try_fold(0u64, |acc, piece| acc.checked_add(piece.len() as u64));
+        debug_assert!(
+            pieces.is_empty() || total == Some(size),
+            "admit_written piece lengths ({total:?}) must equal size ({size})"
+        );
+        pieces.is_empty() || total == Some(size)
+    }
+
     /// Best-effort write-through admission for an object whose bytes have already been
     /// committed to remote storage. Reuses [`FetchedBlocks`] so memory allocation, eviction,
     /// disk spillover, concurrent in-flight reader wakeup, and persistence-log ordering match
@@ -18,24 +41,27 @@ impl ObjectCache {
         size: u64,
         pieces: &[Bytes],
     ) {
-        if pieces.is_empty() {
-            let _ = self.tiers.resolve(path, Some(e_tag), size);
+        if !Self::pieces_match_size(pieces, size) {
             return;
         }
-        let total = pieces
-            .iter()
-            .try_fold(0u64, |acc, piece| acc.checked_add(piece.len() as u64));
-        if total != Some(size) {
-            debug_assert_eq!(
-                total,
-                Some(size),
-                "admit_written piece lengths must equal size"
-            );
-            return;
-        }
-        let Ok(version) = self.tiers.resolve(path, Some(e_tag), size) else {
+        let Some(version) = self.begin_admit_written(path, e_tag, size) else {
             return;
         };
+        self.admit_written_version(path, version, pieces).await;
+    }
+
+    /// Admits committed bytes directly under a pre-resolved `version` without touching `PathTable`
+    /// again.
+    pub(in crate::cache) async fn admit_written_version(
+        &self,
+        path: &[u8],
+        version: FileVersion,
+        pieces: &[Bytes],
+    ) {
+        let size = version.size();
+        if pieces.is_empty() || !Self::pieces_match_size(pieces, size) {
+            return;
+        }
         let block_count =
             u32::try_from(size.div_ceil(BLOCK_SIZE_U64)).expect("cacheable file blocks fit a u32");
         let mut scheduled = Vec::with_capacity(block_count as usize);

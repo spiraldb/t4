@@ -8,6 +8,7 @@ use object_store::PutMode;
 use super::*;
 use crate::cache::cache_stores::{CacheStore, ReadRound};
 use crate::cache::policy::ReadPolicy;
+use crate::cache::storage::FileVersion;
 use crate::cache::t4_caching::write_staging::WriteStagingBudget;
 use crate::io::error::Result as CacheResult;
 use crate::io::test_schedule::TestSchedule;
@@ -194,30 +195,51 @@ impl ObjectStore for ScriptedMultipartStore {
     }
 }
 
-/// Wraps a [`CacheStore`] so tests can deterministically suspend `admit_written` after remote
-/// commit, or pause a specific `admit_written` call to reorder concurrent admissions.
-struct SuspendingAdmitStore {
+/// Wraps a [`CacheStore`] so tests can deterministically suspend `admit_written_version` after
+/// remote commit, or pause before/after inner block admission to test concurrent invalidations.
+pub(super) struct SuspendingAdmitStore {
     inner: Arc<dyn CacheStore>,
     suspend_next: AtomicBool,
+    gate: Mutex<Option<Arc<ManualGate>>>,
+    after_gate: Mutex<Option<Arc<ManualGate>>>,
     entered: AtomicBool,
+    after_entered: AtomicBool,
 }
 
 impl SuspendingAdmitStore {
-    fn new(inner: Arc<dyn CacheStore>) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<dyn CacheStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             suspend_next: AtomicBool::new(false),
+            gate: Mutex::new(None),
+            after_gate: Mutex::new(None),
             entered: AtomicBool::new(false),
+            after_entered: AtomicBool::new(false),
         })
     }
 
     fn arm_suspend(&self) {
         self.entered.store(false, Ordering::Release);
+        self.after_entered.store(false, Ordering::Release);
         self.suspend_next.store(true, Ordering::Release);
     }
 
-    fn entered(&self) -> bool {
+    pub(super) fn arm_split_gates(&self) -> (Arc<ManualGate>, Arc<ManualGate>) {
+        let before = Arc::new(ManualGate::default());
+        let after = Arc::new(ManualGate::default());
+        self.entered.store(false, Ordering::Release);
+        self.after_entered.store(false, Ordering::Release);
+        *self.gate.lock().unwrap() = Some(Arc::clone(&before));
+        *self.after_gate.lock().unwrap() = Some(Arc::clone(&after));
+        (before, after)
+    }
+
+    pub(super) fn entered(&self) -> bool {
         self.entered.load(Ordering::Acquire)
+    }
+
+    pub(super) fn after_entered(&self) -> bool {
+        self.after_entered.load(Ordering::Acquire)
     }
 }
 
@@ -264,17 +286,63 @@ impl CacheStore for SuspendingAdmitStore {
         size: u64,
         pieces: &'s [Bytes],
     ) -> BoxFuture<'s, ()> {
+        self.inner.admit_written(path, e_tag, size, pieces)
+    }
+
+    fn begin_admit_written(&self, path: &[u8], e_tag: &str, size: u64) -> Option<FileVersion> {
+        self.inner.begin_admit_written(path, e_tag, size)
+    }
+
+    fn admit_written_version<'s>(
+        &'s self,
+        path: &'s [u8],
+        version: FileVersion,
+        pieces: &'s [Bytes],
+    ) -> BoxFuture<'s, ()> {
         if self.suspend_next.swap(false, Ordering::AcqRel) {
             return Box::pin(async move {
                 self.entered.store(true, Ordering::Release);
                 pending::<()>().await;
             });
         }
-        self.inner.admit_written(path, e_tag, size, pieces)
+        let before_gate = self.gate.lock().unwrap().take();
+        let after_gate = self.after_gate.lock().unwrap().take();
+        if before_gate.is_some() || after_gate.is_some() {
+            return Box::pin(async move {
+                self.entered.store(true, Ordering::Release);
+                if let Some(gate) = before_gate {
+                    gate.wait().await;
+                }
+                self.inner
+                    .admit_written_version(path, version, pieces)
+                    .await;
+                if let Some(gate) = after_gate {
+                    self.after_entered.store(true, Ordering::Release);
+                    gate.wait().await;
+                }
+            });
+        }
+        self.inner.admit_written_version(path, version, pieces)
     }
 
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         self.inner.known_size(path)
+    }
+
+    fn is_local_owner(&self) -> bool {
+        self.inner.is_local_owner()
+    }
+
+    fn next_version_id(&self) -> Option<u64> {
+        self.inner.next_version_id()
+    }
+
+    fn forget_path(&self, path: &[u8], scope: crate::cache::storage::PathRetirement<'_>) {
+        self.inner.forget_path(path, scope);
+    }
+
+    fn forget_all_paths(&self) {
+        self.inner.forget_all_paths();
     }
 
     fn shutdown(&self) -> BoxFuture<'_, crate::Result<()>> {
@@ -886,6 +954,17 @@ fn shared_cache_owner_admits_write_through_and_client_falls_back() {
         inner.take_asked();
         assert_eq!(get_range(&client, &client_path, 0..64 * 1024), client_data);
         assert_eq!(inner.take_asked(), [Asked::Head, bounded(0..64 * 1024)]);
+
+        // Shared client skips multipart write-through staging completely while uploading parts.
+        let client_mp_path = Path::from("shared-client-mp");
+        block_on(async {
+            let mut upload = client.put_multipart(&client_mp_path).await.unwrap();
+            upload.put_part(client_data.clone().into()).await.unwrap();
+            assert_eq!(client.staged_bytes(), 0);
+            assert_eq!(client.staged_pieces(), 0);
+            upload.complete().await.unwrap();
+        });
+        assert_eq!(client.staged_bytes(), 0);
     });
 }
 
