@@ -1,3 +1,7 @@
+# 08 — Spiral Presentation Outline
+
+> **Status: Historical presentation outline (Oct–Nov 2026).** Early speaker notes for the companion deck in `doc/archive/08-spiral-presentation/`. Preserved for historical context. See `../00-meta.md` and `../03-cache.md` for current `t4` behavior.
+
 This is the draft for the presentation at spiral, first given Oct 30 and refreshed Nov 18: persistence across restarts, shared mode for multi-process Python, how t4 is checked, "tiered cache" for section 3; Spiral numbers left out. The live deck is the claude.ai Slides artifact; these files are synced from it.
 
 Meta guide:

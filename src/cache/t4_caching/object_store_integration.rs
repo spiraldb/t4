@@ -64,10 +64,11 @@ impl CacheBuilder<T4Caching> {
     /// Enables best-effort write-through caching with the 64 MiB default staging budget
     /// ([`Self::DEFAULT_WRITE_THROUGH_LIMIT`]).
     ///
-    /// Committed `put`, `put_opts`, `put_multipart`, and `put_multipart_opts` payloads with an
-    /// `e_tag` are admitted while staged bytes fit. Live staged writes across all clones also
-    /// share a 16,384-piece limit. Exhausted staging, missing `e_tag`, uncacheable paths, or
-    /// local cache errors never fail a committed remote write.
+    /// Committed `put`, `put_opts`, `put_multipart`, and `put_multipart_opts` payloads with a
+    /// cacheable `e_tag` (at most 1,024 bytes) are admitted while staged bytes fit. Live staged
+    /// writes across all clones also share a 16,384-piece limit. Exhausted staging, missing or
+    /// oversized `e_tag`, uncacheable paths, or local cache errors never fail a committed remote
+    /// write.
     ///
     /// [`PutResult`] carries no `last_modified`, so writes invalidate cached metadata instead of
     /// fabricating [`ObjectMeta`]. The first read after an admitted write issues one `HEAD` and
@@ -130,9 +131,9 @@ impl T4Caching {
     /// and unconditional `get` consult the store whenever store-verified metadata is absent).
     /// Without an `e_tag`, reads bypass the cache because the object can change.
     ///
-    /// A `get_opts` with `If-Match` that the cache serves then answers with the object's
-    /// [`Attributes`] if a `GET` or `HEAD` told them, and with none otherwise: it doesn't ask the
-    /// store for them, unless a list through the cache named the file.
+    /// A `get_opts` with `If-Match` that the cache serves returns the object's [`Attributes`] if
+    /// a `GET` or `HEAD` previously returned them, and empty attributes otherwise: it does not
+    /// query the store for attributes unless a list through the cache named the file.
     pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
         let listed = Arc::new(KnownFile::from(listed));
         let (file, bypass_cache) = self.inner.backend.known.remember_listed(listed);

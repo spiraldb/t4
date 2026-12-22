@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs on the dev box: Spiral's local I/O cache, Kismet against t4, on a Spiral project's
-# tables read as desktop Studio reads them (doc/10-spiral-integration.md, plan step 2):
+# tables read as desktop Studio reads them (doc/archive/10-spiral-integration.md, plan step 2):
 # spiraldb's engine-bench with `--spiral-project`, DataFusion over the project's Arbor tables
 # through an embedded scandal and its disk cache, at a desktop's settings (a 20 GiB budget),
 # each cache in its own directory on the same RAID0 of all the box's local SSDs, OS defaults

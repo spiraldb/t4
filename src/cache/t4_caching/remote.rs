@@ -108,7 +108,9 @@ impl RemoteCache {
     /// - The [`PlacementPolicy`](crate::policy::PlacementPolicy) bypasses or discards a block.
     /// - A read of the same block is already in flight.
     /// - `pieces` yields more than 16,384 non-empty pieces.
-    /// - The path is longer than [`open`](Self::open) caches.
+    /// - The path, version, or total byte length exceeds the limits that [`open`](Self::open)
+    ///   caches (path > 1,024 bytes, or > 1,023 bytes when `version` is `None`; version > 1,024
+    ///   bytes; size > `FileVersion::MAX_SIZE`).
     /// - This process is a client of a multiprocess shared cache. Only the owner admits blocks.
     pub async fn admit_committed(
         &self,

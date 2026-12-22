@@ -1,220 +1,131 @@
 # t4 fuzzing
 
-Six targets, each run for an hour every Monday by
-`.github/workflows/fuzz.yml`, restoring and saving each target's corpus across
-runs via `actions/cache`. The same workflow runs the shuttle tests on fresh
-seeds (A failure, below).
+Six libFuzzer targets run for one hour every Monday in `.github/workflows/fuzz.yml`. The workflow restores and saves each target's corpus across runs through `actions/cache`. It also runs weekly Shuttle tests on fresh seeds (`shuttle-fresh-seeds`) and weekly ephyra tests on a fresh seed (`ephyra-fresh-seed`). See [ephyra/README.md](../ephyra/README.md) for ephyra details.
+
+| Target | Scope | Extra flags |
+| --- | --- | --- |
+| `cache_equivalence` | `T4Caching` end-to-end operations, restarts, and scripted policies | None (`TMPDIR=/dev/shm` recommended) |
+| `shared_mode` | Shared-mode owner and clients under Shuttle PCT schedules | `RUSTFLAGS="--cfg t4_simulated"` |
+| `frames` | Shared-mode wire frame decode/encode round-trip | None |
+| `log_base` | Persistence log base parser and cache reload consistency | None |
+| `log_records` | Persistence log appended record parser and replay consistency | None |
+| `shared_owner` | Shared-mode owner resilience against malformed or hostile clients | `RUSTFLAGS="--cfg t4_simulated"` |
 
 ## `cache_equivalence`
 
-Random sequences of operations on `T4Caching` over an in-memory
-`object_store`:
+`cache_equivalence` runs random sequences of operations on `T4Caching` over an in-memory `object_store`. It shares its harness (`tests/support/equivalence.rs`) and `t4-models::Scenario` generator with the PR-gated property suite in `tests/properties.rs`. Scenarios cover small `max_log_bytes` compaction caps, small `max_tracked_paths` limits, `write_through_limit` settings, and up to 8 paths.
 
-- writes through the cache: puts, multipart puts, deletes, copies and
-  renames;
-- writes behind its back, straight to the store;
-- heads, and reads of every shape: whole, `GetRange::Bounded`, `Offset` and
-  `Suffix`, some joined so they interleave at each I/O, and some given up
-  on after a few polls, their futures dropped midway through a fetch, a
-  fill, an eviction or a promotion;
-- restarts: the cache dropped, keeping its disk tier in a log, and built
-  again on its files, replaying and rebasing it. A simulated kill leaves
-  the last batch's adds unappended before rebuilding, so the next build
-  replays the live appends alone. One restart in three moves to other cache
-  files, one to three of the same three in any order, so a build may find
-  files another build wrote and a log beside a file that is no longer
-  first. Where the cache files' file system reports no creation time, the
-  cache keeps none, and a restart starts cold.
+Each scenario exercises:
 
-Its tiers are 1 to 4 blocks of memory and 1 to 6 on disk, and its files up
-to four blocks, so eviction, moves to disk and promotions start within a few
-operations. Its placement policy is the default CLOCK, or one the input
-scripts, which also picks victims that hold nothing. Its read policy is the
-default, or one whose plans the input scripts, many of which the cache must
-refuse.
+- Writes through the cache: puts, multipart puts, deletes, copies, and renames.
+- Direct writes to the underlying store that bypass the cache.
+- `HEAD` requests and reads of every shape: whole object, `GetRange::Bounded`, `GetRange::Offset`, and `GetRange::Suffix`. Some reads run concurrently so they interleave at each I/O. The harness cancels other reads after a few polls so their futures drop midway through a fetch, fill, eviction, or promotion.
+- Restarts: the harness drops the cache, keeps its disk tier and persistence log, and builds a new cache on those files. The new cache replays and rebases the log. A simulated kill leaves the last batch's add records unappended before rebuilding, so the next build replays only the live appends. One restart in three switches to a different ordered subset of one to three cache files. As a result, a build can encounter files written by another build or a log beside a file that is no longer first. If the file system reports no creation time for the cache files, the cache keeps no state and starts cold.
 
-It checks that:
+Tiers hold 1 to 4 blocks in memory and 1 to 6 blocks on disk, with files up to 4 blocks long. Eviction, spillover to disk, and promotion start within a few operations. The placement policy is either the default `ClockPolicy` or a scripted policy that also picks empty chunks. The read policy is either the default or a scripted policy whose plans include invalid plans that the cache must reject.
 
-- every answer is one the cache may give: the file as the store holds it,
-  or, after a write behind the cache's back, a version the cache may still
-  trust (`doc/03-cache.md`, decision 11);
-- after every operation, once the I/O a given-up read left in flight is
-  done, the cache's index and tiers agree: each entry names a chunk that
-  holds its block, each chunk that holds a block has an entry, and every
-  other chunk is free (`T4Caching::check_at_rest`, behind the `__fuzz`
-  feature);
-- the scripted policy can still pick every chunk that holds a block: the
-  cache frees each victim, or gives it back;
-- the cache never names a chunk past its tier's to the policy;
-- after every operation, what a build after a kill there would serve from
-  disk: the log as it is on disk replays, and each chunk it names holds its
-  block's bytes, of a version the store held
-  (`T4Caching::check_what_a_kill_keeps`). A kill is checked at every step,
-  not only where a scenario has one.
+The harness verifies these invariants:
 
-A build the system refuses for want of threads or io_uring rings (`EAGAIN`,
-`ENOMEM`, `EMFILE`, `ENFILE`) is tried again for about a second, as the kernel
-retires the last scenario's: at a fork run's start, workers build and drop
-caches thousands of times a second, and every one of 14 once aborted together.
-Where io_uring is refused (`EPERM` or `ENOSYS`), it skips every scenario and
-passes. GitHub's runners allow io_uring, as CI's tests use it; a runner that
-didn't would make the Monday run pass without testing anything.
+- Every response returns valid bytes (`doc/03-cache.md`, decision 11). That means the current version in the store, or an older version the cache may still serve after a direct store write.
+- After every operation and any in-flight I/O from a canceled read completes, the cache's index and tiers agree (`T4Caching::check_at_rest`, behind the `__fuzz` feature). Each index entry names a chunk holding its block, each occupied chunk has an index entry, and every other chunk is free.
+- The scripted placement policy can still pick every occupied chunk: the cache either frees each victim or returns it.
+- The cache never passes an out-of-range chunk index to the placement policy.
+- After every operation, a restart following an abrupt kill would serve valid bytes from disk (`T4Caching::check_what_a_kill_keeps`). The on-disk log replays without error, and every chunk it names holds the exact bytes of a version the store previously held. The harness checks this invariant at every step, not only on explicit kill operations.
 
-Its cache files stay real: it runs the production I/O driver, for io_uring's
-late, out-of-order completions on tmpfs (Run it, below), and the in-memory
-disk exists only in the shuttle build. Its temporary directory and its log's
-syncs come with that, and cost little on tmpfs.
+The kernel can reject a cache build due to temporary thread or `io_uring` ring exhaustion (`EAGAIN`, `ENOMEM`, `EMFILE`, `ENFILE`). In that case, the harness retries with backoff for roughly one second while the kernel reclaims resources from recently dropped caches. If the host disallows `io_uring` (`EPERM` or `ENOSYS`), the target skips the scenario and exits with status 0. GitHub Actions runners allow `io_uring`, which CI tests rely on.
+
+`cache_equivalence` uses real temporary cache files to exercise the production I/O driver. On `tmpfs`, `io_uring` produces late, out-of-order completions (see [Run a target](#run-a-target)). Although `InMemoryDisk` exists in both the `shuttle` and `simulation` (`t4::sim`) builds, this target intentionally tests the real OS I/O path. Using `tmpfs` keeps temporary directory and log operations fast.
 
 ## `shared_mode`
 
-Shared mode's owner and two or three clients in one process, as the sharing
-tests build them, on the simulated socket, clock and disk
-(`doc/12-seeded-concurrency-tests.md`), driven by a script
-(`src/cache/t4_caching/shared_scenario/`). Its input is the script and a
-shuttle seed: the target runs the one PCT schedule the seed picks, so an
-input replays exactly. The script, each step aimed at any process:
+`shared_mode` runs one shared-mode owner and one to three clients in one process over the simulated socket, clock, and in-memory disk (`doc/12-seeded-concurrency-tests.md`), driven by `src/cache/t4_caching/shared_scenario/`. Each fuzz input supplies an operation script and a Shuttle seed. The target executes the single PCT schedule selected by that seed so every input replays deterministically.
 
-- reads of every shape, on the script's thread, joined so they interleave,
-  or on threads of their own, answered at a later step; some given up on
-  after a few polls;
-- writes behind every cache's back, straight to the store;
-- a process dropped (an owner's files handed to the next to try them),
-  killed (its appended log kept, less the last batch's adds), dropped
-  mid-read, or built again on the same files;
-- every process dropped and built again on another ordered set of the three
-  cache files, as a machine whose config drops a drive and later adds it
-  back: a log may then lie beside files another build has written;
-- a process's GETs held until released, time passing, and the script's
-  thread stepping aside so that the others run till they wait.
+Each script step targets any process and exercises:
 
-The processes' tiers hold every block a script fetches; or 16 chunks of
-memory, the least that writes the disk in batches of 16, so that whole reads
-of two files of up to eight blocks write a full batch; or a few. Blocks go to memory by CLOCK,
-or all to disk. A socket's shutdown may lose the wakeup
-of a thread reading its own end, as macOS does; time passes while every
-thread waits, so a wait that looks again a second later comes due.
+- Reads of every shape on the script thread, joined concurrently to interleave, or spawned on separate threads to complete later. The harness cancels some reads after a few polls.
+- Direct writes to the underlying store that bypass every cache.
+- Process lifecycle events: dropping a process, dropping a process mid-read, killing a process, or rebuilding on the same files. Dropping an owner hands its files to the next process that opens them. Killing a process keeps its appended log without the last batch's add records.
+- Dropping every process and rebuilding on a different ordered subset of the three cache files. This simulates removing and re-adding a drive, so a log can sit beside files written by another build.
+- Holding a process's GET requests until released, advancing virtual time, and yielding the script thread so other threads run until blocked.
 
-It checks that:
+The generator chooses one of three tier sizes:
 
-- every read answers bytes a cache may give: the file as the store holds
-  it, or a version written over since the process was built, which its
-  cache may still trust (`doc/03-cache.md`, decision 11);
-- once no read is in flight: the owner's index and tiers agree, no claim
-  or call waits, every client's region spans are free, and the owner runs
-  a session for each client connected;
-- each block of a file written once is fetched once, and once more for
-  each step since that could drop it or abandon its fetch: a process
-  dropped, killed or restarted, or a read given up. Unchecked for a file
-  written again, as the owner keeps one version of a path and a process
-  that still trusts another replaces it at each read; where more blocks
-  were fetched than the tier holds beside those of the reads given up, as
-  a given-up read's write to a tier goes on after it, holding its chunk,
-  and a block that finds no room isn't cached; for blocks bound for disk,
-  where more were fetched than memory holds too, as each waits in memory
-  till written (`doc/13-persistence.md`, decision 9);
-- once no read is in flight, a build after a kill then would serve only
-  right bytes: each chunk the owner's log on disk names holds its block's
-  bytes (`check_what_a_kill_keeps`);
-- no thread is left waiting once every process is dropped: shuttle reports
-  a deadlock.
+- Large enough to hold all fetched blocks.
+- 16 memory chunks, matching the 16-block disk write batch size so two 8-block files fill a full batch.
+- Only a few chunks.
 
-The processes' files live on a disk in memory that each input's run owns, so
-an input touches no file system. Like `shared_owner`, it runs on shuttle only
-when built with `--cfg t4_simulated`.
+Placement uses either `ClockPolicy` or disk-only admission. Simulated socket shutdowns can drop the wakeup of a thread reading its own end, matching macOS behavior. Virtual time advances while all threads wait so periodic re-checks wake up.
+
+The harness verifies these invariants:
+
+- Every read returns valid bytes (`doc/03-cache.md`, decision 11): either the current version in the store or an older version the process may still serve.
+- Once no read is in flight, the owner's index and tiers agree and no claim or RPC waits. Every client's shared-memory region spans are free, and the owner maintains one session per connected client.
+- For a file written once, the cache fetches each block once, plus at most once per step that can drop it or cancel its fetch. Those steps are a process drop, kill, restart, or canceled read. The harness skips this fetch-count check when:
+  - A file is overwritten. The owner tracks one version per path, so a process trusting an older version replaces it on each read.
+  - Fetched blocks plus blocks held by canceled reads exceed the harness's effective tier bound (`disk_blocks.min(memory_blocks)` in disk-only mode).
+- Once no read is in flight, a restart after a kill would serve only valid bytes (`check_what_a_kill_keeps`). Every chunk named in the owner's on-disk log holds its block's bytes.
+- No thread remains blocked after all processes drop. Shuttle reports any deadlock.
+
+In production `t4`, disk-bound blocks stage in dedicated pages outside the memory tier until the next write batch (`doc/13-persistence.md`, decision 9). Background disk writes for canceled reads hold their chunks until completion.
+
+All processes use an in-memory disk owned by the current input run, so this target touches no host file system. Like `shared_owner`, it requires `--cfg t4_simulated` to run on Shuttle.
 
 ## `frames`
 
-Shared mode's frames from bytes a peer could send, as a client's frame and
-as an owner's: each is refused, or decodes to a frame that encodes back to
-the same bytes.
+`frames` decodes arbitrary peer bytes as both a client frame and an owner frame in the shared-mode protocol. The codec must either reject the input or decode it to a frame that encodes back to the exact same bytes.
 
 ## `log_base`
 
-The persistence log's base (`doc/13-persistence.md`), after a valid
-header: its body as the input's bytes, or encoded from versions and blocks
-the input picks, small enough that many are valid and many are off by a
-little. Each is refused, or encodes back to the same bytes and is taken
-back by a cache whose index and tiers then agree, each version's size
-known. The body is fuzzed without the log's CRC: one whose bytes were
-changed into another valid base is taken back as written, so this target
-checks the cache's consistency, not the bytes it would serve.
+`log_base` tests the persistence log's base section (`doc/13-persistence.md`) after a valid header. Inputs supply either raw body bytes or versions and blocks encoded into a small base, so many inputs are valid or slightly corrupted. The parser must either reject the input or re-encode it to the exact same bytes. Any accepted base must also load into a cache whose index and tiers agree, with every version's size known. Because this target fuzzes the body without the log CRC, a byte change that forms another valid base loads as written. This target checks structural cache consistency rather than payload content.
 
-Its cache's one file, real, gives the cache an I/O worker; no input reads or
-writes it, and the cache keeps no log. It builds without shuttle, where the
-in-memory disk doesn't exist.
+`log_base` opens one real cache file to attach an I/O worker because it runs without `--cfg t4_simulated` or the `simulation` feature enabled. No input reads or writes that file, and the cache writes no log.
 
 ## `log_records`
 
-The persistence log's appended records (`doc/13-persistence.md`), after a
-valid header and base: raw bytes or sequences of path, add and free entries
-with valid or damaged headers, lengths, CRCs, truncation at the tail, and
-out-of-order or invalid chunk and version-id transitions. Each input is
-refused, replays a valid prefix when cut short at the last record, or leaves
-a consistent replayed state whose index and disk chunks agree.
+`log_records` tests appended persistence log records (`doc/13-persistence.md`) after a valid header and base. Inputs supply raw bytes or sequences of path, add, and free entries. Entries can have valid or corrupted headers, lengths, CRCs, truncated tails, and invalid or out-of-order chunk and version-ID transitions. The log replayer must either reject the input or replay a valid prefix when truncated at the last record. Otherwise, it must leave a consistent replayed state where the index and disk chunks agree.
 
 ## `shared_owner`
 
-Shared mode's owner, serving a client whose frames the input picks, while a
-well-behaved client (a `T4Caching` built for sharing) reads beside it
-(`doc/11-shared-mode.md`). A client is another process: an older version, a
-buggy one, or one killed mid-frame. The owner and both clients run on
-shuttle, over the modeled socket, region and disk (`doc/12-seeded-concurrency-tests.md`),
-each input under PCT from a seed of its own, so it replays exactly. Its
-`T4Caching` and `ClientRegion` are the real ones; the owner holds two blocks
-in memory and three on disk.
+`shared_owner` tests a shared-mode owner serving two clients at once (`doc/11-shared-mode.md`). One is a misbehaving client whose frames come from the fuzz input, and the other is a well-behaved `T4Caching` client built for sharing. The misbehaving client models an older, buggy, or mid-frame-killed peer process.
 
-The misbehaving client's hello is a proper one, of another version, with a
-read-only descriptor, or any bytes. Then it sends well-formed frames, most
-where the protocol doesn't allow them: reads, fetches and calls it never
-started, or ended twice, other reads' numbers, `Land`, `Commit` and `Abandon`
-out of order, spans past the region, overlapping or reused, `EndRead` before
-`Finish`; frames of any body, or a length and fewer bytes than it says, the
-client killed mid-frame; writes to its own region, lent or not. `Proceed`
-steps send what a well-behaved client would next for a read, as far as the
-owner's answers say, so that the others come mid-read.
+The owner and both clients run on Shuttle over the modeled socket, shared-memory region, and in-memory disk (`doc/12-seeded-concurrency-tests.md`). Each input selects a PCT seed so every run replays deterministically. Both `T4Caching` and `ClientRegion` use the production implementations. The owner holds 2 blocks in memory and 3 on disk.
 
-It checks that:
+The misbehaving client starts with a valid hello, a hello with another protocol version, a read-only descriptor, or arbitrary bytes. It then sends malformed traffic and well-formed frames in illegal protocol states:
 
-- the owner never panics, and never hangs: once the script is done, the
-  owner answers two probes in turn, or has closed the connection, unless the
-  script cut a frame short;
-- the well-behaved client reads each file's bytes, while the other is served
-  and after;
-- once the misbehaving client is killed and all is quiet, the owner serves no
-  session, holds none of its region, reads each file right, and its index and
-  tiers agree (`T4Caching::check_at_rest`).
+- Unknown or duplicate read, fetch, or call IDs.
+- Out-of-order `Land`, `Commit`, and `Abandon` frames.
+- Out-of-bounds, overlapping, or reused region spans.
+- `EndRead` before `Finish`.
+- Arbitrary frame bodies, or truncated frames simulating mid-frame kills.
+- Writes to its own region whether lent or not.
 
-A client may commit any bytes under any name (decision 8), so the misbehaving
-client lands only a file's true bytes for the files the other client reads:
-each byte is a function of its path and offset, and it lands a fetch's bytes
-only once the owner has named the fetch. For a third file, and paths the store
-doesn't hold, it lands any bytes, anywhere. It stages the shared files' bytes
-in fresh spans at its region's start, and names spans and writes only past its
-middle.
+`Proceed` steps send valid next client messages based on the owner's responses so malformed steps arrive mid-read.
 
-The library runs on shuttle only when built with `--cfg t4_simulated`, which
-every `cargo fuzz` command of this target takes:
+The harness verifies these invariants:
+
+- The owner never panics and never hangs. After the script finishes, it either answers two probes in turn or closes the connection (unless the script ended mid-frame).
+- The well-behaved client reads the exact bytes of every file during and after the misbehaving client's session.
+- Once the misbehaving client terminates and activity drains, the owner holds no active session and retains none of the client's region. It still reads every file accurately and passes `T4Caching::check_at_rest`.
+
+The shared-mode protocol trusts a client's committed bytes (`doc/11-shared-mode.md`, decision 8). Accordingly, the misbehaving client lands valid deterministic bytes for files shared with the well-behaved client, and only after the owner assigns a fetch. For a third file and non-existent paths, it lands arbitrary bytes anywhere. It stages shared-file bytes in fresh spans at the start of its region and directs corrupt spans and writes past the region's midpoint.
+
+This target requires `--cfg t4_simulated` to run on Shuttle:
 
 ```bash
 RUSTFLAGS="--cfg t4_simulated" cargo fuzz run shared_owner -- -timeout=10 -rss_limit_mb=8192
 ```
 
-Without it the target builds, and panics on its first input.
+Without `--cfg t4_simulated`, the target builds but panics on its first input.
 
-## Run it
+## Run a target
 
-From the repository root, in the dev shell, which has `cargo-fuzz` and a
-nightly toolchain:
+Run targets from the repository root inside the Nix dev shell, which provides `cargo-fuzz` and a nightly toolchain:
 
 ```bash
 TMPDIR=/dev/shm cargo fuzz run cache_equivalence -- -timeout=10
 ```
 
-`TMPDIR=/dev/shm` puts each run's cache file on tmpfs, which the target can
-use as it turns direct I/O off. There io_uring completes writes later, in
-its worker threads, as a drive completes direct I/O, not inline as on ext4:
-more I/O is in flight at once. A scenario takes milliseconds, so
-`-timeout=10` reports a hang in seconds, not libFuzzer's default 20 minutes.
+`TMPDIR=/dev/shm` places each run's cache files on `tmpfs`, which `cache_equivalence` can use because it disables direct I/O. On `tmpfs`, `io_uring` completes writes asynchronously in worker threads rather than inline as on `ext4`, so more I/O stays in flight at once. Because each scenario takes milliseconds, `-timeout=10` detects hangs in seconds instead of libFuzzer's default 20 minutes.
 
 ```bash
 cargo fuzz run frames -- -timeout=10 -max_total_time=600
@@ -224,62 +135,36 @@ cargo fuzz run frames -- -timeout=10 -max_total_time=600
 RUSTFLAGS="--cfg t4_simulated" cargo fuzz run shared_mode -- -timeout=10 -len_control=0 -max_len=1024
 ```
 
-`-len_control=0` lets libFuzzer try long scripts from the start; it would
-otherwise begin under 20 bytes, a seed and little more.
+`-len_control=0` lets libFuzzer explore long scripts from the start rather than beginning under 20 bytes.
 
-On macOS, AddressSanitizer's own memory grows with every scenario, past
-libFuzzer's 2 GB limit within half a minute for `snapshot` and in about half
-an hour for `cache_equivalence`; without it (`-s none`) memory levels off
-below 100 MB. For a long run there, pass `-s none`. On Linux it grows far
-slower: in an hour, `snapshot` reached 1.2 GB and `cache_equivalence` 500 MB,
-while `frames` levelled off at 690 MB; the Monday run allows each 8 GB.
+On macOS, AddressSanitizer's memory grows across scenarios and exceeds libFuzzer's 2 GiB limit within 30 seconds for `log_base` and 30 minutes for `cache_equivalence`. Passing `-s none` disables ASan and keeps memory below 100 MiB for long macOS runs. On Linux, growth is much slower: over one hour, `log_base` reached 1.2 GiB, `cache_equivalence` reached 500 MiB, and `frames` leveled off at 690 MiB. The Monday CI workflow sets `-rss_limit_mb=8192`.
 
 ```bash
 TMPDIR=/dev/shm cargo fuzz run cache_equivalence -- -timeout=10 -jobs=8 -workers=8
 ```
 
-## A failure
+## Replay a failure
 
-A failure prints the input. On a Monday run, the job's artifact
-`fuzz-<target>` holds it:
+A failing run prints the reproducer input. On a Monday CI run, download the failing artifact from `fuzz-<target>`:
 
 ```bash
 gh run download <run id> -n fuzz-<target> -D fuzz/artifacts/<target>
-```
-
-```bash
 cargo fuzz fmt <target> fuzz/artifacts/<target>/<file>
-```
-
-```bash
 cargo fuzz run <target> fuzz/artifacts/<target>/<file>
 ```
 
-The second prints the input; the third runs it again. For `shared_owner`
-and `shared_mode`, prefix both with `RUSTFLAGS="--cfg t4_simulated"`: the
-input's seed picks the same schedule again.
+The second command prints the decoded input, and the third replays it. For `shared_owner` and `shared_mode`, prefix both commands with `RUSTFLAGS="--cfg t4_simulated"` so the input's seed replays the exact same Shuttle schedule.
 
-The weekly shuttle job prints each seed before it runs the suite on it, and
-the failing one in its error. The same seed and budget run it again:
+The weekly Shuttle job prints each seed before running the suite and repeats the failing seed in its error message. Replay a failure with the same seed and budget:
 
 ```bash
 T4_SHUTTLE_SEED=<seed> T4_SHUTTLE_BUDGET=8 cargo test --locked --features shuttle --lib <test>
 ```
 
-## What it leaves to others
+## What these targets leave to others
 
-- Threads racing: the shuttle tests (`cargo test --features shuttle
-  shuttle`). `cache_equivalence`'s concurrent reads share one thread;
-  `shared_owner`'s and `shared_mode`'s threads run one PCT schedule an input.
-- Writes given up on: its store applies a write in the call's first poll,
-  so there's no point to give one up at. The unit test
-  `a_write_given_up_on_after_it_lands_is_read_back` covers them.
-- Direct I/O on a drive, and I/O or a store that fails. The shared targets'
-  simulated disk checks direct I/O's alignment only, and is where a disk
-  failure would be injected (`doc/12-seeded-concurrency-tests.md`).
-- Shared mode across real processes, killed by `SIGKILL`, and over real
-  sockets and shared memory: the process and adapter tests
-  (`doc/12-seeded-concurrency-tests.md`, Real-OS coverage retained).
-- Too much at once from a client that follows the protocol: many reads in
-  flight, each a few MiB of the owner's memory, or claims it never lands.
-  `shared_owner` caps a script at 40 steps.
+- **Thread interleavings**: The Shuttle suite (`cargo test --locked --features shuttle`) covers thread interleavings. `cache_equivalence` runs concurrent reads on a single thread. `shared_owner` and `shared_mode` run one PCT schedule per fuzz input.
+- **Canceled writes**: The in-memory store in `cache_equivalence` commits writes on the first poll. The unit test `a_write_given_up_on_after_it_lands_is_read_back` covers canceled writes.
+- **Fault injection and recovery**: `tests/simulation_dst.rs` covers disk and log fault injection, torn appends, and crash or reboot recovery using `t4::sim::Simulation` over `InMemoryDisk` (`doc/14-simulation-and-verification.md`). `bench/` exercises real direct I/O on physical NVMe drives.
+- **Real OS multiprocess sharing**: The process and adapter tests cover cross-process `SIGKILL` recovery, real Unix sockets, and real shared memory (`doc/12-seeded-concurrency-tests.md`, "Real-OS coverage retained").
+- **Client resource exhaustion**: No suite covers resource exhaustion by a protocol-compliant client holding many concurrent reads or uncommitted claims. `shared_owner` caps each script at 40 steps.

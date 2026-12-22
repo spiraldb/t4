@@ -3,7 +3,7 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SpiralFetchToken(u64);
 
-/// GET-only inner [`ObjectStore`] modeling `SpiralFetchRouter` (`doc/10-spiral-integration.md`):
+/// GET-only inner [`ObjectStore`] modeling `SpiralFetchRouter` (`doc/archive/10-spiral-integration.md`):
 /// rejects `HEAD` and every non-GET metadata call with `NotSupported`, records `SpiralFetchToken`
 /// on each GET, and optionally rewrites scoped paths across two backing stores.
 #[derive(Debug)]

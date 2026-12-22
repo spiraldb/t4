@@ -1,6 +1,8 @@
 # 07 — Prefetch: blocks moved before a read asks for them
 
-Status: design (2026-10-27), nothing built.
+> **Status: Historical unbuilt design proposal (2026-10-27).** Nothing in this document is built. It is preserved for design context.
+>
+> Since this proposal was written, single-block warm memory hits bypass `LocatedRead` via `try_read_resident_block`, and `t4` added `RemoteCache` and multiprocess shared mode (`../11-shared-mode.md`). Any future prefetch implementation must reconcile with those paths.
 
 A prefetch moves a block closer before any read asks for it: from the
 remote to the cache, or from disk to memory. When the read comes, the
