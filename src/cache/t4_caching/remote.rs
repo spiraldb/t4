@@ -309,7 +309,7 @@ impl RemoteFile {
             .await?
         {
             Some(bytes) => Ok(bytes),
-            None => ReadOutput::collect_range::<Self>(self.get(range.clone()).await?, range).await,
+            None => ReadOutput::collect_range(self, self.get(range.clone()).await?, range).await,
         }
     }
 }

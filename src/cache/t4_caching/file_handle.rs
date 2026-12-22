@@ -40,6 +40,7 @@ impl FileHandle {
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
         if !self.store.can_probe_local_cache_directly()
+            && !self.file.is_live_verified()
             && !self.store.can_read_cache(&self.file.meta)
         {
             return None;
@@ -63,11 +64,11 @@ impl FileHandle {
             if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
                 return Ok(bytes);
             }
-            if !self.store.can_read_cache(&self.file.meta) {
+            if !self.file.is_live_verified() && !self.store.can_read_cache(&self.file.meta) {
                 return self.read_from_inner(range, intent).await;
             }
         } else {
-            if !self.store.can_read_cache(&self.file.meta) {
+            if !self.file.is_live_verified() && !self.store.can_read_cache(&self.file.meta) {
                 return self.read_from_inner(range, intent).await;
             }
             if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
@@ -102,7 +103,7 @@ impl FileHandle {
             file: &self.file,
             extensions: &extensions,
         };
-        match reader.read_through_slow(range.clone(), intent).await? {
+        match reader.read_through_checked(range.clone(), intent).await? {
             Some(bytes) => Ok(bytes),
             None => self.read_from_inner(range, intent).await,
         }
@@ -123,6 +124,6 @@ impl FileHandle {
             extensions: &extensions,
         };
         let body = reader.get(range.clone()).await?;
-        ReadOutput::collect_range::<ObjectRead<'_>>(body, range).await
+        ReadOutput::collect_range(&reader, body, range).await
     }
 }

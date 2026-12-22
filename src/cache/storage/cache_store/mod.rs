@@ -429,6 +429,28 @@ impl Tiers {
         Ok(version)
     }
 
+    /// Publishes a newly completed write under a fresh `FileVersionId` in place (retiring all
+    /// prior committed and provisional versions of `path`) and records `LogEntry::Path`.
+    #[cfg(feature = "object-store")]
+    pub(super) fn resolve_fresh_write(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> std::result::Result<FileVersion, UncacheableObject> {
+        let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
+        let mut changes = self
+            .disk
+            .as_ref()
+            .and_then(|disk| disk.files.log())
+            .map(|log| log.changes());
+        let version = self.paths.replace_for_write(path, e_tag, size);
+        if let Some(log) = &mut changes {
+            log.record_path(path, e_tag, version, &self.paths);
+        }
+        Ok(version)
+    }
+
     /// Commits a provisional version into `PathTable` and logs `LogEntry::Path` under the log lock
     /// before its first settled block can enter `BlockTable` or `PendingDisk`.
     fn commit_provisional(&self, path: &[u8], e_tag: &str, version: FileVersion) {

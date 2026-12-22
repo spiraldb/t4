@@ -8,15 +8,17 @@ use super::ObjectCache;
 use super::fill::FetchedBlocks;
 
 impl ObjectCache {
-    /// Resolves and publishes `path` in `PathTable` (queueing `LogEntry::Path` in memory with no
-    /// disk I/O) before block admission begins.
+    /// Resolves and publishes `path` under a fresh `FileVersionId` in `PathTable` (retiring any
+    /// prior committed or provisional version in place and queueing `LogEntry::Path` in memory
+    /// with no disk I/O) before write-through block admission begins.
+    #[cfg(feature = "object-store")]
     pub(in crate::cache) fn begin_admit_written(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
     ) -> Option<FileVersion> {
-        self.tiers.resolve(path, Some(e_tag), size).ok()
+        self.tiers.resolve_fresh_write(path, e_tag, size).ok()
     }
 
     fn pieces_match_size(pieces: &[Bytes], size: u64) -> bool {
@@ -44,7 +46,7 @@ impl ObjectCache {
         if !Self::pieces_match_size(pieces, size) {
             return;
         }
-        let Some(version) = self.begin_admit_written(path, e_tag, size) else {
+        let Ok(version) = self.tiers.resolve(path, Some(e_tag), size) else {
             return;
         };
         self.admit_written_version(path, version, pieces).await;

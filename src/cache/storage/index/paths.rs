@@ -230,6 +230,36 @@ impl PathTable {
         (version, created)
     }
 
+    /// Allocates a fresh `FileVersionId` for a newly completed write, replacing any existing
+    /// `paths` entry in place (preserving its FIFO slot without `remove` + re-insert) and retiring
+    /// all in-flight provisional entries for `path`.
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn replace_for_write(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> FileVersion {
+        assert!(
+            size <= FileVersion::MAX_SIZE,
+            "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
+        );
+        let mut provisional = self.lock_provisional();
+        provisional.forget(path, PathRetirement::All);
+        let id = self.take_fresh_id();
+        let previous = self.paths.insert(
+            path,
+            FileEntry {
+                id,
+                e_tag: e_tag.into(),
+                size,
+            },
+        );
+        drop(provisional);
+        drop(previous);
+        FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE")
+    }
+
     /// Resolves a read without replacing an existing committed version in `paths`: if `(e_tag,
     /// size)` is not yet committed, stages a shared provisional `FileVersionId` (returning
     /// `(version, true)`) so concurrent cold misses on the same version coalesce in `InFlight`
