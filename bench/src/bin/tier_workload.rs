@@ -139,6 +139,7 @@ struct WorkloadConfig {
     net_coalesce_reads_per_reader: usize,
     net_coalesce_first_byte: Duration,
     net_straggler_measured_reads: u64,
+    net_straggler_warmup_in_flight: usize,
     net_straggler_in_flight: usize,
     net_straggler_first_byte: Duration,
     net_straggler_extra_delay: Duration,
@@ -192,9 +193,10 @@ impl WorkloadConfig {
                 net_coalesce_reads_per_reader: 4,
                 net_coalesce_first_byte: Duration::from_millis(4),
                 net_straggler_measured_reads: 48,
+                net_straggler_warmup_in_flight: 4,
                 net_straggler_in_flight: 4,
-                net_straggler_first_byte: Duration::from_millis(1),
-                net_straggler_extra_delay: Duration::from_millis(15),
+                net_straggler_first_byte: Duration::from_millis(8),
+                net_straggler_extra_delay: Duration::from_millis(120),
                 net_straggler_every: straggler_every,
                 compaction_memory_mib: 4,
                 compaction_disk_blocks: 16,
@@ -241,6 +243,7 @@ impl WorkloadConfig {
                 net_coalesce_reads_per_reader: 4,
                 net_coalesce_first_byte: Duration::from_millis(4),
                 net_straggler_measured_reads: 128,
+                net_straggler_warmup_in_flight: 32,
                 net_straggler_in_flight: 8,
                 net_straggler_first_byte: Duration::from_millis(2),
                 net_straggler_extra_delay: Duration::from_millis(40),
@@ -2719,19 +2722,23 @@ impl<'a> WorkloadRunner<'a> {
             let warmup_total = usize::try_from(warmup_blocks)?;
             let warm_handle = Arc::clone(&handle);
             let warm_objects = Arc::clone(objects);
-            Self::run_indexed_batch(0..warmup_total, 32, move |block| {
-                let handle = Arc::clone(&warm_handle);
-                let objects = Arc::clone(&warm_objects);
-                async move {
-                    let start = block as u64 * BLOCK_BYTES;
-                    let range = start..start + BLOCK_BYTES;
-                    let bytes = handle
-                        .read(range.clone(), Some(ReadIntent::Latency))
-                        .await?;
-                    Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
-                    Ok(0)
-                }
-            })
+            Self::run_indexed_batch(
+                0..warmup_total,
+                self.config.net_straggler_warmup_in_flight,
+                move |block| {
+                    let handle = Arc::clone(&warm_handle);
+                    let objects = Arc::clone(&warm_objects);
+                    async move {
+                        let start = block as u64 * BLOCK_BYTES;
+                        let range = start..start + BLOCK_BYTES;
+                        let bytes = handle
+                            .read(range.clone(), Some(ReadIntent::Latency))
+                            .await?;
+                        Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                        Ok(0)
+                    }
+                },
+            )
             .await?;
 
             let probe = HostProbe::new(&[])?;
