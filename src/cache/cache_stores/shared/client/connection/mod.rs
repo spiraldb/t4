@@ -221,12 +221,21 @@ impl OwnerConnection {
     /// Soft client-side admission check matching the owner's hard per-session cap so excess
     /// concurrent reads fall back to remote storage without disconnecting healthy sibling reads.
     pub(super) fn try_take_read_number(&self) -> Option<u64> {
-        self.open_reads
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |open| {
-                (open < MAX_OPEN_READS).then_some(open + 1)
-            })
-            .ok()?;
-        Some(self.next_read.fetch_add(1, Ordering::Relaxed))
+        let mut open = self.open_reads.load(Ordering::Acquire);
+        loop {
+            if open >= MAX_OPEN_READS {
+                return None;
+            }
+            match self.open_reads.compare_exchange_weak(
+                open,
+                open + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(self.next_read.fetch_add(1, Ordering::Relaxed)),
+                Err(actual) => open = actual,
+            }
+        }
     }
 
     pub(super) fn release_read(&self) {

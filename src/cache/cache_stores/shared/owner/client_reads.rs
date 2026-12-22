@@ -229,15 +229,19 @@ struct HeapOutputGuard {
 
 impl HeapOutputGuard {
     fn reserve(used: &std::sync::Arc<AtomicU64>, bytes: u64, limit: u64) -> Option<Self> {
-        used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            let next = current.checked_add(bytes)?;
-            (next <= limit).then_some(next)
-        })
-        .ok()?;
-        Some(Self {
-            used: std::sync::Arc::clone(used),
-            bytes,
-        })
+        let mut current = used.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(bytes).filter(|&next| next <= limit)?;
+            match used.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        used: std::sync::Arc::clone(used),
+                        bytes,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
 
