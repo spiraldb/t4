@@ -187,7 +187,7 @@ decision 9).
        the tiers is done and its GETs are committed or abandoned:
        `Retry`, the next step for the blocks it waited for that no fetch
        cached, or `Served`, the read's bytes.
-     - `EndRead` (no answer) ends the read, served or not, once the
+     - `EndRead` (answered `Ended`) ends the read, served or not, once the
        client is done with it: the owner keeps the read's number until
        then, and drops the frames sent to a read it ended first, served
        or failed, as the client may send them before it knows.
@@ -277,9 +277,14 @@ decision 9).
    - **A read's spans come back at its end.** Every read ends with
      `EndRead`, which the owner answers `Ended` once the read's task is
      dropped and every buffer over its spans with it: no I/O is left
-     writing them. Then, or once the owner is gone, the client frees the
-     read's spans: its staging, and its output unless its caller holds
-     it.
+     writing them. Then the client frees the read's spans: its staging,
+     and its output unless its caller took it: served, the owner is done
+     with it already. Nothing but `Ended` frees the rest.
+     A closed connection says nothing of the owner, which may still be
+     landing staged bytes: a span it never ended is neither reused nor
+     punched, and its memory goes with the region's mappings (fixed 21
+     Dec 2026, `a_lent_span_keeps_its_bytes_for_the_owner_past_the_connection`:
+     punched under a landing, it was cached as zeros, and logged).
    - **Freed space is given back on Linux:** the client punches a hole
      over a large freed span (`fallocate`, `PUNCH_HOLE`, which the seals
      allow), so the region's memory follows what is held. macOS has no
@@ -341,9 +346,11 @@ decision 9).
      (`a_cache_whose_owner_speaks_another_version_is_busy_at_once`;
      `the_hello_and_the_welcome_are_every_versions` pins their bytes). A
      version that needs more of a handshake says it after the welcome.
-     Protocol version 4. The owner's settings rule: its tiers,
-     its placement policy, its direct I/O. A client's own tier settings
-     matter only if it comes to own the cache.
+     Protocol version 5: a client of version 4 frees the spans it lent
+     as its connection closes (decision 5), so no owner of 5 admits it.
+     The owner's settings rule: its tiers, its placement policy, its
+     direct I/O. A client's own tier settings matter only if it comes to
+     own the cache.
 
 7. **Every failure becomes a read from the remote.** A cache may lose
    anything, so nothing a client's caller sees depends on the owner:
@@ -731,10 +738,10 @@ spins.
       (`the_owner_serves_a_read_into_its_clients_span`); a client's
       reads, cold and hot, served in its region, aligned, every span free
       once they drop (`a_clients_reads_are_served_in_its_region`); the
-      spans back once the owner goes
-      (`a_clients_spans_come_back_once_its_owner_goes`); spans lent kept
-      until the read's end or the owner gone
-      (`spans_lent_come_back_once_the_owner_ends_their_read_or_goes`); an
+      spans lent still taken once the owner goes
+      (`a_clients_lent_spans_stay_taken_once_its_owner_goes`); spans lent
+      kept until the read's end
+      (`spans_lent_come_back_only_once_the_owner_ends_their_read`); an
       output's keeper outliving every buffer it lent
       (`an_output_over_kept_memory_drops_its_keeper_last`);
    3. a fetch's bytes staged in a span. Built 29 Oct 2026: a fetch's
