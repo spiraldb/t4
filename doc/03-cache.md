@@ -196,21 +196,22 @@ chunk table the frame table.
     write forgets it, so listing a large bucket through the cache keeps each
     object's. A remote read fetches with `If-Match` on that e_tag, so a file
     changed since is caught there: the cache forgets the path, the read goes
-    to the inner store, and the next read asks again. Until a remote read, a
-    file changed behind the cache reads as it was: right for files that don't
+    to the inner store, and its answer is kept. Until a remote read, a file
+    changed behind the cache reads as it was: right for files that don't
     change in place, as a data lake's Parquet files don't.
+    Any other GET or HEAD the store answers of the file as it is, not of a
+    version named, is kept too, in place of the very answer kept when it was
+    sent. Any other may be newer, and an e_tag can't say, as S3 can give the
+    same content the same e_tag. So metadata and attributes are always of
+    one answer. A listing takes no answer's place: it may be the older.
     An object's attributes (its content type and user metadata) are kept in
     memory only, from the first HEAD or GET that tells them; a listing
     doesn't. So a `head` of a listed file, or a `get_opts` that finds its
     bytes cached but no attributes, as after a restart, sends one HEAD rather
-    than answer that the object has none; reads at once may each send it. Its
-    answer takes the place of the listing it was asked for and of no other:
-    one kept since may be newer, and an e_tag can't say, as S3 gives the same
-    content the same e_tag. Metadata and attributes are always of one answer,
-    for the same reason. A file opened by `open_listed`, and not named by a
-    list through the cache, is the exception: its caller asked that the store
-    be asked nothing, so its `If-Match` reads answer with none if no GET or
-    HEAD told them.
+    than answer that the object has none; reads at once may each send it. A
+    file opened by `open_listed`, and not named by a list through the cache,
+    is the exception: its caller asked that the store be asked nothing, so
+    its `If-Match` reads answer with none if no GET or HEAD told them.
     A `FileHandle`'s reads and `get_ranges` answer with bytes alone and
     never ask.
 

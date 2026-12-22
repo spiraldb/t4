@@ -278,21 +278,17 @@ impl T4Caching {
         if let Some(file) = known.get(location) {
             return Ok(file);
         }
-        let told = self.ask_store(location, None).await?;
+        let told = self.ask_store(location).await?;
         Ok(known.get(location).unwrap_or(told))
     }
 
-    /// The store's own answer, whether or not it takes the place of `known`.
-    async fn ask_store(
-        &self,
-        location: &Path,
-        known: Option<&Arc<KnownFile>>,
-    ) -> object_store::Result<Arc<KnownFile>> {
-        let since = self.inner.backend.known.write_epoch();
+    /// The store's own answer, whether or not it is kept.
+    async fn ask_store(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
+        let before = self.inner.backend.known.before(location);
         let options = GetOptions::new().with_head(true);
         let head = self.inner.backend.inner.get_opts(location, options).await?;
         let told = Arc::new(KnownFile::told_by(location, &head));
-        self.inner.backend.known.remember(&told, since, known);
+        self.inner.backend.known.remember(&told, &before);
         Ok(told)
     }
 
@@ -305,13 +301,11 @@ impl T4Caching {
             return Ok(file);
         }
         let location = &file.meta.location;
-        self.ask_store(location, Some(&file))
-            .await
-            .inspect_err(|error| {
-                if matches!(error, object_store::Error::NotFound { .. }) {
-                    known.forget_if(location, |entry| Arc::ptr_eq(entry.file(), &file));
-                }
-            })
+        self.ask_store(location).await.inspect_err(|error| {
+            if matches!(error, object_store::Error::NotFound { .. }) {
+                known.forget_if(location, |entry| Arc::ptr_eq(entry.file(), &file));
+            }
+        })
     }
 
     /// As `get_range` reads, but without the attributes its answer tells, which can cost a HEAD.
@@ -331,7 +325,6 @@ impl T4Caching {
         options.if_none_match.is_none()
             && options.if_modified_since.is_none()
             && options.if_unmodified_since.is_none()
-            && options.version.is_none()
             && !(options.head && (options.if_match.is_some() || options.range.is_some()))
     }
 
@@ -346,30 +339,22 @@ impl T4Caching {
         }
     }
 
-    async fn forward_if_match_get(
+    /// The store's answer to a read the cache can't serve: it may find the file changed, so it is
+    /// kept.
+    async fn forward(
         &self,
         location: &Path,
-        expected_e_tag: &str,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        let since = self.inner.backend.known.write_epoch();
-        let result = self
-            .inner
-            .backend
-            .inner
-            .get_opts(location, options)
-            .await
-            .inspect_err(|error| {
-                self.inner
-                    .backend
-                    .known
-                    .forget_on_error(location, Some(expected_e_tag), error);
-            })?;
-        if result.meta.e_tag.as_deref() == Some(expected_e_tag) {
-            let told = Arc::new(KnownFile::told_by(location, &result));
-            self.inner.backend.known.remember(&told, since, None);
-        }
-        Ok(result)
+        let known = &self.inner.backend.known;
+        let before = known.before(location);
+        let expected_e_tag = options.if_match.clone();
+        let answer = self.inner.backend.inner.get_opts(location, options).await;
+        let answer = answer.inspect_err(|error| {
+            known.forget_on_error(location, expected_e_tag.as_deref(), error);
+        })?;
+        known.remember(&Arc::new(KnownFile::told_by(location, &answer)), &before);
+        Ok(answer)
     }
 }
 
@@ -446,8 +431,12 @@ impl ObjectStore for T4Caching {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        if !Self::serves(&options) {
+        if options.version.is_some() {
+            // Of a version named, not of the file as it is: nothing to keep.
             return self.inner.backend.inner.get_opts(location, options).await;
+        }
+        if !Self::serves(&options) {
+            return self.forward(location, options).await;
         }
         if !options.head
             && let Some(expected) = options.if_match.clone()
@@ -457,9 +446,7 @@ impl ObjectStore for T4Caching {
                 Some(KnownEntry::Verified(file)) => (file, false),
                 Some(KnownEntry::Listed(file)) if file.meta.size > 0 => (file, true),
                 Some(KnownEntry::Listed(_)) | None => {
-                    return self
-                        .forward_if_match_get(location, &expected, options)
-                        .await;
+                    return self.forward(location, options).await;
                 }
             };
             let range = match &options.range {
@@ -483,9 +470,7 @@ impl ObjectStore for T4Caching {
                     }
                 }
             }
-            return self
-                .forward_if_match_get(location, &expected, options)
-                .await;
+            return self.forward(location, options).await;
         }
         let file = self.known_file(location).await?;
         if options.head {
@@ -497,7 +482,7 @@ impl ObjectStore for T4Caching {
             meta.e_tag.as_deref(),
             options.if_match.is_none() || options.if_match == meta.e_tag,
         ) else {
-            return self.inner.backend.inner.get_opts(location, options).await;
+            return self.forward(location, options).await;
         };
         let range = match &options.range {
             Some(range) => Self::bytes_of(range, meta.size)?,
@@ -513,7 +498,7 @@ impl ObjectStore for T4Caching {
                 return Ok(Self::answer(&told, range, bytes));
             }
         }
-        self.inner.backend.inner.get_opts(location, options).await
+        self.forward(location, options).await
     }
 
     /// Merges ranges as the trait's default does, but fails on an empty range or one past the
@@ -569,11 +554,11 @@ impl ObjectStore for T4Caching {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let since = self.inner.backend.known.write_epoch();
+        let before = self.inner.backend.known.before_listing();
         self.inner
             .backend
             .known
-            .remembering(since, self.inner.backend.inner.list(prefix))
+            .remembering(before, self.inner.backend.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -581,19 +566,19 @@ impl ObjectStore for T4Caching {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let since = self.inner.backend.known.write_epoch();
+        let before = self.inner.backend.known.before_listing();
         self.inner.backend.known.remembering(
-            since,
+            before,
             self.inner.backend.inner.list_with_offset(prefix, offset),
         )
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        let since = self.inner.backend.known.write_epoch();
+        let before = self.inner.backend.known.before_listing();
         let listed = self.inner.backend.inner.list_with_delimiter(prefix).await?;
         for meta in &listed.objects {
             let told = Arc::new(KnownFile::from(meta.clone()));
-            self.inner.backend.known.remember(&told, since, None);
+            self.inner.backend.known.remember(&told, &before);
         }
         Ok(listed)
     }
@@ -761,6 +746,10 @@ impl KnownFile {
         }
     }
 
+    fn tells_as_much(&self, told: &Self) -> bool {
+        self.meta == told.meta && self.attributes == told.attributes
+    }
+
     /// False without an e_tag: nothing tells then.
     fn has_bytes_of(&self, meta: &ObjectMeta) -> bool {
         meta.e_tag.is_some() && self.meta.e_tag == meta.e_tag && self.meta.size == meta.size
@@ -838,6 +827,12 @@ impl WriteState {
     }
 }
 
+/// What was known when a request was sent: its answer is newer.
+struct KnownBefore {
+    kept: Option<Arc<KnownFile>>,
+    epoch: u64,
+}
+
 /// Lock order invariant: whenever both `writes` and `metas` are touched, `writes` is always
 /// acquired first (`writes` -> `BoundedPathMap::eviction` -> `BBTreeMap` leaf latch).
 struct KnownFiles {
@@ -887,20 +882,37 @@ impl KnownFiles {
         }
     }
 
-    fn write_epoch(&self) -> u64 {
-        self.lock_writes().epoch
+    /// To take before a request about `location` is sent.
+    fn before(&self, location: &Path) -> KnownBefore {
+        let writes = self.lock_writes();
+        KnownBefore {
+            kept: self.get(location),
+            epoch: writes.epoch,
+        }
     }
 
-    /// Keeps the store's first answer, `told` or one before it. `told` takes the place only of
-    /// `known`, the answer kept when `told` was asked for, to add the attributes it lacks: of any
-    /// other, `told` may be the older.
-    fn remember(&self, told: &Arc<KnownFile>, since: u64, known: Option<&Arc<KnownFile>>) {
+    /// To take before a listing is sent: it may answer from before anything kept.
+    fn before_listing(&self) -> KnownBefore {
+        KnownBefore {
+            kept: None,
+            epoch: self.lock_writes().epoch,
+        }
+    }
+
+    /// Keeps `told` where it is surely the newest answer: in place of the very entry kept `before`
+    /// its request, or of none, if nothing was kept then nor written since. Any other entry may
+    /// be newer, and one gone since may have been. Unseen: where nothing was kept before, a newer
+    /// answer both kept and evicted meanwhile.
+    fn remember(&self, told: &Arc<KnownFile>, before: &KnownBefore) {
         let location = &told.meta.location;
         let writes = self.lock_writes();
-        let replaces = |kept: &Arc<KnownFile>| {
-            kept.attributes.is_none() && known.is_some_and(|known| Arc::ptr_eq(known, kept))
+        let keeps_told = match (&before.kept, self.get(location)) {
+            // Its path wasn't written since: a write forgets the entry.
+            (Some(before), Some(kept)) => Arc::ptr_eq(before, &kept) && !kept.tells_as_much(told),
+            (None, None) => writes.epoch == before.epoch,
+            _ => false,
         };
-        if writes.epoch != since || self.get(location).is_some_and(|kept| !replaces(&kept)) {
+        if !keeps_told {
             return;
         }
         let previous = self
@@ -975,14 +987,14 @@ impl KnownFiles {
 
     fn remembering(
         self: &Arc<Self>,
-        since: u64,
+        before: KnownBefore,
         listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let known = Arc::clone(self);
         listed
             .inspect(move |listed| {
                 if let Ok(meta) = listed {
-                    known.remember(&Arc::new(KnownFile::from(meta.clone())), since, None);
+                    known.remember(&Arc::new(KnownFile::from(meta.clone())), &before);
                 }
             })
             .boxed()
@@ -1033,7 +1045,8 @@ impl RangeReader for ObjectRead<'_> {
     }
 
     async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body> {
-        let since = self.cache.inner.backend.known.write_epoch();
+        let known = &self.cache.inner.backend.known;
+        let before = known.before(&self.file.meta.location);
         let options = GetOptions {
             range: Some(GetRange::Bounded(range)),
             if_match: self.file.meta.e_tag.clone(),
@@ -1049,8 +1062,7 @@ impl RangeReader for ObjectRead<'_> {
             .await?;
         let told = Arc::new(KnownFile::told_by(&self.file.meta.location, &answer));
         if told.has_bytes_of(&self.file.meta) {
-            let known = &self.cache.inner.backend.known;
-            known.remember(&told, since, Some(self.file));
+            known.remember(&told, &before);
             if self.file.attributes.is_none() {
                 // Its own readers take them from here, whatever becomes of the entry remembered.
                 let _ = self.file.later.set(told);
