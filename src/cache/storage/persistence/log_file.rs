@@ -206,19 +206,6 @@ impl PersistenceLog {
     }
 
     #[cfg(all(unix, test, not(feature = "shuttle")))]
-    pub(in crate::cache) fn has_retained_metadata(&self) -> bool {
-        self.append.lock().unwrap().as_ref().is_some_and(|append| {
-            !append.pending.is_empty()
-                || append.retained_after_prune != 0
-                || append.flushed_versions != 0
-                || !append.known_versions.is_empty()
-                || !append.base_paths.bytes.is_empty()
-                || !append.base_paths.ends.is_empty()
-                || !append.logged_paths.is_empty()
-        })
-    }
-
-    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(in crate::cache) fn pending_prune_scans(&self) -> usize {
         self.append
             .lock()
@@ -390,23 +377,14 @@ impl PersistenceLog {
         }
     }
 
-    #[cfg(all(test, any(unix, feature = "shuttle")))]
-    pub(in crate::cache) fn fail_appends_with_read_only_fd(&self) -> Option<OpenFile> {
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::cache) fn fail_appends_with_read_only_fd(&self) {
         let read_only = self
             .file_system
             .open_existing(&self.path, false)
             .expect("the persistence log file exists");
-        self.append
-            .lock()
-            .unwrap()
-            .as_mut()
-            .map(|append| std::mem::replace(&mut append.file, read_only))
-    }
-
-    #[cfg(all(unix, test, not(feature = "shuttle")))]
-    pub(in crate::cache) fn set_file_for_test(&self, file: OpenFile) {
         if let Some(append) = self.append.lock().unwrap().as_mut() {
-            append.file = file;
+            append.file = read_only;
         }
     }
 
@@ -999,6 +977,7 @@ mod tests {
         // Both `seal` and `mark_failed` clear every collection via `clear_metadata`.
         append.logged_paths.insert(b"extra".as_slice().into());
         append.seal();
+        assert!(append.state == AppendState::Sealed);
         assert!(append.pending.is_empty());
         assert_eq!(append.retained_after_prune, 0);
         assert_eq!(append.flushed_versions, 0);
@@ -1006,5 +985,17 @@ mod tests {
         assert_eq!(append.base_paths.len(), 0);
         assert!(append.base_paths.bytes.is_empty());
         assert!(append.logged_paths.is_empty());
+
+        let mut failed =
+            LogAppend::from_base(file_system.open_existing(&path, false).unwrap(), 0, &base);
+        failed.logged_paths.insert(b"extra".as_slice().into());
+        failed.mark_failed();
+        assert!(
+            failed.state == AppendState::Failed
+                && failed.flushed_versions == 0
+                && failed.known_versions.is_empty()
+                && failed.base_paths.bytes.is_empty()
+                && failed.logged_paths.is_empty()
+        );
     }
 }

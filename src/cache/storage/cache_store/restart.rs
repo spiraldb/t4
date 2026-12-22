@@ -36,16 +36,9 @@ impl ObjectCache {
             .replay()
     }
 
-    #[cfg(all(unix, test, not(feature = "shuttle")))]
-    pub(in crate::cache) fn persistence_log(
-        &self,
-    ) -> Option<&super::super::persistence::PersistenceLog> {
-        self.tiers.disk.as_ref().and_then(|disk| disk.files.log())
-    }
-
     #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
     pub(in crate::cache) fn flush_persistence_log(&self) {
-        if let Some(log) = self.persistence_log() {
+        if let Some(log) = self.tiers.disk.as_ref().and_then(|disk| disk.files.log()) {
             log.changes().flush().unwrap();
         }
     }
