@@ -3,19 +3,23 @@
 #![cfg(unix)]
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use ephyra::{Arbitrary, Gen, GenExt, Source, any, gens};
 use futures_util::TryStreamExt;
+use futures_util::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     Attribute, Attributes, CopyMode, CopyOptions, Error, GetOptions, GetRange, GetResult,
-    ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions,
-    RenameOptions, RenameTargetMode, UpdateVersion,
+    ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, RenameTargetMode,
+    UpdateVersion,
 };
 use pollster::block_on;
 use t4::T4Caching;
@@ -223,7 +227,7 @@ struct CacheShape {
 }
 
 impl CacheShape {
-    fn build(&self, store: &Arc<InMemory>, dir: &std::path::Path) -> T4Caching {
+    fn build(&self, store: &Arc<RecordedStore>, dir: &std::path::Path) -> T4Caching {
         let mut builder = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(self.memory_blocks * BLOCK_SIZE)
             .with_direct_io(false);
@@ -242,29 +246,86 @@ impl CacheShape {
     }
 }
 
+/// Records each object that a get or a HEAD asks for.
+#[derive(Debug, Default)]
+struct RecordedStore {
+    memory: InMemory,
+    gets: Mutex<Vec<Path>>,
+}
+
+impl fmt::Display for RecordedStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.memory.fmt(f)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for RecordedStore {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        content: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.memory.put_opts(path, content, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.memory.put_multipart_opts(path, options).await
+    }
+
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        self.gets.lock().unwrap().push(path.clone());
+        self.memory.get_opts(path, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.memory.delete_stream(paths)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.memory.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.memory.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.memory.copy_opts(from, to, options).await
+    }
+}
+
 /// A cache over a store that nothing else writes.
 struct CachedStore {
     shape: CacheShape,
     dir: tempfile::TempDir,
-    store: Arc<InMemory>,
+    store: Arc<RecordedStore>,
     /// `None` only while it is built again: its files are locked until it drops.
     cache: Option<T4Caching>,
     /// The version each object had before its last write.
     superseded: HashMap<ObjectName, ObjectMeta>,
     /// Those whose current version was opened by `open_listed` since the cache was built.
     opened: HashSet<ObjectName>,
-    /// Those whose current version a listing or a read through the cache told it since it was
-    /// built. None where it tracks few paths, and may forget them.
-    told: HashSet<ObjectName>,
-    /// Those whose current version's bytes the cache may hold.
-    cached: HashSet<ObjectName>,
     contents_written: u64,
 }
 
 impl CachedStore {
     fn new(shape: CacheShape) -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let store = Arc::new(InMemory::new());
+        let store = Arc::new(RecordedStore::default());
         for name in ObjectName::ALL {
             let content = Bytes::from_static(b"stored before");
             let options = Self::attributes(0).into();
@@ -278,8 +339,6 @@ impl CachedStore {
             cache,
             superseded: HashMap::new(),
             opened: HashSet::new(),
-            told: HashSet::new(),
-            cached: HashSet::new(),
             contents_written: 0,
         }
     }
@@ -289,7 +348,7 @@ impl CachedStore {
     }
 
     async fn stored(&self, name: ObjectName) -> Option<ObjectMeta> {
-        self.store.head(&name.path()).await.ok()
+        self.store.memory.head(&name.path()).await.ok()
     }
 
     fn next_content(&mut self, size: ByteCount) -> Bytes {
@@ -313,7 +372,6 @@ impl CachedStore {
                 // built (`doc/03-cache.md`, decision 11): one from before is not the store's answer.
                 self.superseded.clear();
                 self.opened.clear();
-                self.told.clear();
                 self.cache = None;
                 self.cache = Some(self.shape.build(&self.store, self.dir.path()));
             }
@@ -333,22 +391,13 @@ impl CachedStore {
                     head,
                     ..self.conditional(name, condition).await
                 };
-                let if_match_current =
-                    matches!(condition, Some(ReadCondition::Match(ETags::Current)));
-                let may_lack_attributes =
-                    !head && if_match_current && self.may_lack_attributes(name);
-                let has_attributes = self.compare_get(name, options, may_lack_attributes).await;
-                if !head {
-                    self.cached.insert(name);
-                    if has_attributes && (condition.is_none() || if_match_current) {
-                        self.tell(name);
-                    }
-                }
+                // Its caller asked that the store be asked nothing (`doc/03-cache.md`, decision 11).
+                let may_lack_attributes = !head
+                    && self.opened.contains(&name)
+                    && matches!(condition, Some(ReadCondition::Match(ETags::Current)));
+                self.compare_get(name, options, may_lack_attributes).await;
             }
-            Read::GetRanges { name, ref spans } => {
-                self.compare_get_ranges(name, spans).await;
-                self.cached.insert(name);
-            }
+            Read::GetRanges { name, ref spans } => self.compare_get_ranges(name, spans).await,
             Read::List {
                 listing,
                 only_table,
@@ -365,18 +414,6 @@ impl CachedStore {
                 }
             }
         }
-    }
-
-    fn tell(&mut self, name: ObjectName) {
-        if self.shape.max_tracked_paths.is_none() {
-            self.told.insert(name);
-        }
-    }
-
-    /// Whether an `If-Match` read may answer without them: only of a file whose caller asked that
-    /// the store be asked nothing, when nothing told them (`doc/03-cache.md`, decision 11).
-    fn may_lack_attributes(&self, name: ObjectName) -> bool {
-        self.opened.contains(&name) && self.cached.contains(&name) && !self.told.contains(&name)
     }
 
     /// Whether a write succeeds is the store's answer, passed on: only its effect on later reads
@@ -465,11 +502,6 @@ impl CachedStore {
                 self.superseded.insert(name, meta);
             }
             self.opened.remove(&name);
-            self.told.remove(&name);
-            self.cached.remove(&name);
-            if self.shape.write_through_limit.is_some() {
-                self.cached.insert(name);
-            }
         }
     }
 
@@ -525,37 +557,33 @@ impl CachedStore {
         options
     }
 
-    /// Whether the cache answered, and with attributes.
-    async fn compare_get(
-        &self,
-        name: ObjectName,
-        options: GetOptions,
-        may_lack_attributes: bool,
-    ) -> bool {
+    /// Attributes may be lacking only where the cache asked the store nothing: an answer it got
+    /// tells them.
+    async fn compare_get(&self, name: ObjectName, options: GetOptions, may_lack_attributes: bool) {
         let path = name.path();
         let head = options.head;
-        let expected = self.store.get_opts(&path, options.clone()).await;
+        let expected = self.store.memory.get_opts(&path, options.clone()).await;
+        self.store.gets.lock().unwrap().clear();
         let answered = self.cache().get_opts(&path, options).await;
+        let asked = self.store.gets.lock().unwrap().contains(&path);
         let Some((expected, answered)) = Self::both_succeed(expected, answered) else {
-            return false;
+            return;
         };
         assert_eq!(answered.meta, expected.meta, "metadata");
         assert_eq!(answered.range, expected.range, "range");
-        let has_attributes = !answered.attributes.is_empty();
-        if has_attributes || !may_lack_attributes {
+        if !(may_lack_attributes && !asked && answered.attributes.is_empty()) {
             assert_eq!(answered.attributes, expected.attributes, "attributes");
         }
         // `InMemory` sends a HEAD's body all the same.
         if !head {
             Self::assert_same_bytes(&Self::body(answered).await, &Self::body(expected).await);
         }
-        has_attributes
     }
 
     async fn compare_get_ranges(&self, name: ObjectName, spans: &[ByteSpan]) {
         let path = name.path();
         let ranges: Vec<Range<u64>> = spans.iter().map(|&span| span.into()).collect();
-        let expected = self.store.get_ranges(&path, &ranges).await;
+        let expected = self.store.memory.get_ranges(&path, &ranges).await;
         let answered = self.cache().get_ranges(&path, &ranges).await;
         let Some((expected, answered)) = Self::both_succeed(expected, answered) else {
             return;
@@ -566,17 +594,13 @@ impl CachedStore {
         }
     }
 
-    async fn compare_listing(&mut self, listing: Listing, only_table: bool) {
+    async fn compare_listing(&self, listing: Listing, only_table: bool) {
         let table = Path::from("table");
         let prefix = only_table.then_some(&table);
-        let answered = Self::list(self.cache(), listing, prefix).await;
-        let expected = Self::list(&*self.store, listing, prefix).await;
-        assert_eq!(answered, expected);
-        for name in ObjectName::ALL {
-            if answered.0.iter().any(|meta| meta.location == name.path()) {
-                self.tell(name);
-            }
-        }
+        assert_eq!(
+            Self::list(self.cache(), listing, prefix).await,
+            Self::list(&self.store.memory, listing, prefix).await,
+        );
     }
 
     /// The objects and the common prefixes listed, each sorted: a store may list in any order.

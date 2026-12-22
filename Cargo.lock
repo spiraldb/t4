@@ -4972,6 +4972,7 @@ dependencies = [
 name = "t4-ephyra"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "ephyra",
  "futures-util",

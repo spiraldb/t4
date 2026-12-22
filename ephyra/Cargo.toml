@@ -10,6 +10,7 @@ description = "Generated tests of t4 on ephyra, a property-testing library."
 name = "store_transparency"
 
 [dev-dependencies]
+async-trait = "0.1"
 bytes = "1"
 ephyra = { version = "0.0.1", features = ["coverage"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
