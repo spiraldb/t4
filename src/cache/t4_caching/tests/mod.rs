@@ -826,6 +826,45 @@ fn ranges_read_through_the_cache() {
     });
 }
 
+/// Each is near a range that reads, so that the two are merged.
+#[cfg(feature = "shuttle")]
+#[test]
+fn an_invalid_range_among_others_fails() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("a");
+        put(inner.as_ref(), &path, &file_bytes(1000, 0));
+
+        #[allow(clippy::reversed_empty_ranges)]
+        for invalid in [1000..1010, 1001..1010, 5..5, 1001..1001, 20..10, 8..2] {
+            let read = block_on(store.get_ranges(&path, &[0..10, invalid.clone()]));
+            assert!(
+                matches!(read, Err(object_store::Error::Generic { .. })),
+                "{invalid:?}: {read:?}"
+            );
+        }
+        let clamped = block_on(store.get_ranges(&path, &[0..10, 990..1010])).unwrap();
+        assert_eq!(clamped[1], file_bytes(1000, 0).slice(990..));
+    });
+}
+
+/// The cache knows the longer file's size until a remote read catches the change.
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_range_past_the_end_of_a_file_cut_short_behind_the_cache_fails() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("a");
+        put(inner.as_ref(), &path, &file_bytes(1000, 0));
+        block_on(store.head(&path)).unwrap();
+        put(inner.as_ref(), &path, &file_bytes(500, 1));
+
+        let error = block_on(store.get_ranges(&path, &[0..10, 600..610])).unwrap_err();
+        let past_the_end = "starting at 600, but object was only 500 bytes long";
+        assert!(error.to_string().contains(past_the_end), "{error}");
+    });
+}
+
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_write_through_the_cache_is_read_back() {
@@ -1247,8 +1286,15 @@ fn conditional_and_ranged_head_goes_to_the_store() {
             assert_eq!(inner.take_asked(), [Asked::Head]);
         }
 
-        let plain = block_on(store.head(&path)).unwrap();
-        assert_eq!(plain, meta);
+        let head = GetOptions {
+            head: true,
+            ..GetOptions::default()
+        };
+        let plain = block_on(store.get_opts(&path, head)).unwrap();
+        assert_eq!(plain.meta, meta);
+        assert_eq!(plain.range, 0..meta.size);
+        let body = block_on(plain.into_stream().try_collect::<Vec<_>>()).unwrap();
+        assert!(body.iter().all(Bytes::is_empty), "a HEAD has no body");
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
     });
 }

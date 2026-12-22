@@ -12,8 +12,9 @@ use futures_util::stream::{self, BoxStream, StreamExt};
 use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, Extensions, GetOptions, GetRange, GetResult, GetResultPayload,
-    ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions,
-    PutOptions, PutPayload, PutResult, RenameOptions, UploadPart,
+    ListResult, MultipartUpload, OBJECT_STORE_COALESCE_DEFAULT, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    UploadPart, coalesce_ranges,
 };
 
 use super::write_staging::{MultipartStaging, WriteStagingBudget};
@@ -431,7 +432,7 @@ impl ObjectStore for T4Caching {
         let file = self.open(location).await?;
         let meta = file.meta();
         if options.head {
-            return Ok(Self::answer(meta, 0..0, Bytes::new()));
+            return Ok(Self::answer(meta, 0..meta.size, Bytes::new()));
         }
         let (Some(_), true) = (
             meta.e_tag.as_deref(),
@@ -448,6 +449,31 @@ impl ObjectStore for T4Caching {
             Some(bytes) => Ok(Self::answer(meta, range, bytes)),
             None => self.inner.backend.inner.get_opts(location, options).await,
         }
+    }
+
+    /// Merges ranges as the trait's default does, but fails on an empty range or one past the
+    /// file's end, which `coalesce_ranges` would slice out of the merged bytes, or panic on.
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        let empty = ranges.iter().find(|range| range.is_empty());
+        let fetch = |merged: Range<u64>| async move {
+            let bytes = self.get_range(location, merged.clone()).await?;
+            if let Some(empty) = empty {
+                Self::bytes_of(&GetRange::Bounded(empty.clone()), merged.end)?;
+            }
+            // Short only where the file ends. Its known size won't do: the file may have changed.
+            let end = merged.start + bytes.len() as u64;
+            if end < merged.end {
+                for range in ranges.iter().filter(|range| merged.contains(&range.start)) {
+                    Self::bytes_of(&GetRange::Bounded(range.clone()), end)?;
+                }
+            }
+            Ok(bytes)
+        };
+        coalesce_ranges(ranges, fetch, OBJECT_STORE_COALESCE_DEFAULT).await
     }
 
     fn delete_stream(
