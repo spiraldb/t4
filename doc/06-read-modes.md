@@ -250,20 +250,36 @@ High-Performance Analytics", PVLDB 16(11), 2023):
     `doc/09-vortex-integration.md`'s step 4 had found it off: its run with
     Vortex's merging off merged nothing anywhere.
 
-    With `with_in_flight_wait_timeout`, `GetQueue` distinguishes ordinary
-    congestion from a stalled owner holding the cap: landing bytes or
-    completing an active permit advances a queue-wide progress epoch,
-    resetting waiting timers so sustained traffic never bypasses
-    `bytes_in_flight`. Only after a full timeout with zero queue-wide
-    progress does `GetQueue` mark non-progressing active GETs stalled so
-    normal FIFO admission can admit up to `bytes_in_flight` of replacement
-    work (advancing the epoch once so sibling waiters arm a fresh window
-    rather than stampeding); any stalled GET that resumes landing bytes
-    immediately restores its byte cost against `bytes_in_flight`. A merged
-    peer's wait uses the same progress rule over its merged GET's landed
-    bytes; if the merged sender stalls for a full timeout with no progress,
-    the peer re-enters `GetQueue` with merging disabled so its retry still
-    respects the cap.
+    With `with_in_flight_wait_timeout`, `GetQueue` tracks progress for
+    each `ActiveGet`. `note_progress` raises a GET's progress counter as
+    each chunk of its body lands, after its time to first byte (TTFB). A
+    waiting turn that arms its timer snapshots the unfrozen active GETs
+    and each one's counter. When `timeout` elapses, `GetQueue` freezes
+    only the snapshotted GETs whose own counter did not move in that
+    window, so a sibling GET that trickles never hides a stalled one. A
+    frozen GET keeps its HTTP stream, but admission no longer counts its
+    bytes. So the byte cap is a soft limit on admission: a frozen GET
+    that lands bytes again counts its cost against `bytes_in_flight` at
+    once. If frozen waves resume while another wave is active, `K` waves
+    stream together and `K * most` bytes can be in flight. `GetQueue`
+    then admits no new GET until the unfrozen bytes in flight drain
+    below `most`. A merged peer watches
+    the progress counter of the GET that sends for it. If that GET makes
+    no progress for a full `timeout`, the peer joins `GetQueue` again
+    with merging off, so its retry still respects the cap.
+
+    `InFlight` applies the same `timeout` to block waits. Its `WaitBatch`
+    awaits a read's in-flight blocks under one timer, which each
+    completed block resets. So a healthy GET that streams many blocks
+    gets a full `timeout` for each block, not for its whole body. Only
+    when a full `timeout` passes with no awaited block complete does it
+    abandon the claims still stalled and retry them. A read takes its
+    `InFlight` claims before `GetQueue` admits its GET, and
+    `note_progress` fires only once body chunks land, after the remote's
+    TTFB. So `timeout` bounds how long a dead owner stalls its waiters,
+    and it should be several seconds: more than a normal wait in
+    `GetQueue`, plus the remote's TTFB, plus a 1 MiB transfer. For tail
+    latency under a second, use `RaceStragglers`.
 
     On an i7i.48xlarge (100 Gbit/s, so 400 MB), ClickBench's queries 20 to
     34 with the cap, merging and racing at the p90: Vortex's raw reads,

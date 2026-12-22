@@ -8,6 +8,8 @@ use std::task::Waker;
 use std::time::Duration;
 
 use super::*;
+#[cfg(not(feature = "shuttle"))]
+use crate::cache::cache_stores::shared::protocol::OwnerRegion;
 use crate::cache::policy::{FetchRuns, IoPhase, LocatedRead, ReadPlan};
 
 struct PanickingReadPolicy;
@@ -40,7 +42,7 @@ fn an_answer_to_a_call_given_up_is_dropped() {
 }
 
 #[test]
-fn spans_lent_come_back_once_the_owner_ends_their_read_or_goes() {
+fn spans_lent_come_back_only_once_the_owner_ends_their_read() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let region = ClientRegion::make().unwrap();
         let all = region.free_pages();
@@ -52,39 +54,36 @@ fn spans_lent_come_back_once_the_owner_ends_their_read_or_goes() {
 
         lent.ended(1);
         assert_eq!(region.free_pages(), all - 2);
-        lent.owner_gone();
-        assert_eq!(region.free_pages(), all);
-        lent.keep_until_ended(3, vec![span()]);
-        assert_eq!(region.free_pages(), all, "the owner gone, freed at once");
+        drop(lent);
+        assert_eq!(region.free_pages(), all - 2, "never ended, never free");
     });
 }
 
 #[test]
-fn concurrent_span_allocation_during_eof_never_reuses_lent_page() {
+fn concurrent_span_allocation_during_teardown_never_reuses_lent_page() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let region = ClientRegion::make().unwrap();
         let lent_span = region.span(1).unwrap();
         let lent_offset = lent_span.name().offset();
         let calls = std::sync::Arc::new(CallTable::default());
-        let lent = std::sync::Arc::new(LentSpans::default());
+        let lent = LentSpans::default();
         lent.keep_until_ended(1, vec![lent_span]);
 
         let calls_for_eof = std::sync::Arc::clone(&calls);
-        let lent_for_eof = std::sync::Arc::clone(&lent);
         let eof = thread::spawn(move || {
             calls_for_eof.fail_all();
-            lent_for_eof.owner_gone();
+            drop(lent);
         });
 
-        let allocated = calls
-            .when_owner_live(|| region.span(1))
+        let allocated = (!calls.owner_gone())
+            .then(|| region.span(1))
             .flatten()
             .map(|span| span.name().offset());
         eof.join().unwrap();
         assert_ne!(
             allocated,
             Some(lent_offset),
-            "a racing span allocation must never reuse a page released by EOF cleanup"
+            "a racing span allocation must never reuse an unended lent page"
         );
     });
 }
@@ -140,8 +139,8 @@ fn owner_frames_unwind_fails_waiting_calls_keeps_live_lent_spans_and_shuts_socke
         drop(lent);
         assert_eq!(
             region.free_pages(),
-            all,
-            "lent spans release once OwnerConnection drops"
+            all - 1,
+            "dropping LentSpans leaves unended spans to the owner rather than freeing them"
         );
 
         let waker = Waker::noop();
@@ -211,4 +210,43 @@ fn waiting_call_spins_only_on_first_pending_poll() {
             other => panic!("expected Committed answer, got {other:?}"),
         }
     });
+}
+
+/// The owner still lands a fetch from a span it was lent, whichever side closed the connection:
+/// on Linux a freed span this large is punched, and would land as zeros.
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn a_lent_span_keeps_its_bytes_for_the_owner_past_the_connection() {
+    for owner_closes_first in [true, false] {
+        let (owner_end, client_end) = UnixStream::pair().unwrap();
+        let socket = FrameSocket::new(client_end).unwrap();
+        // As once admitted: macOS can lose the wakeup of a shutdown.
+        socket.set_read_timeout(Some(FrameSocket::RECHECK)).unwrap();
+        let frames = FrameReceiver::new(socket.try_clone().unwrap());
+        let region = ClientRegion::make().unwrap();
+        let descriptor = region.descriptor().try_clone_to_owned().unwrap();
+        let owner_region = OwnerRegion::accept(descriptor).unwrap();
+        let reads = Arc::new(FetchRuns::default());
+        let connection = OwnerConnection::start(socket, frames, Some(region), reads, 1).unwrap();
+
+        let staged_bytes = vec![7; 4 << 20];
+        let mut staged = connection.span(staged_bytes.len() as u64).unwrap();
+        staged.copy_in(0, &staged_bytes);
+        let staged_name = staged.name();
+        connection.keep_until_ended(1, vec![staged]);
+        if owner_closes_first {
+            owner_end.shutdown(std::net::Shutdown::Both).unwrap();
+            while !connection.owner_gone() {
+                thread::yield_now();
+            }
+            assert!(connection.span(1).is_none(), "no span is lent to no owner");
+        }
+        drop(connection);
+
+        let landed = owner_region.copy_staged(staged_name).unwrap();
+        assert!(
+            landed == staged_bytes,
+            "owner closes first: {owner_closes_first}"
+        );
+    }
 }
