@@ -921,7 +921,7 @@ impl KnownFiles {
     fn remember(&self, told: &Arc<KnownFile>, before: &KnownBefore) {
         use KnownEntry::Verified;
         let key = Self::key(&told.meta.location);
-        // As most answers do. Seen without the lock, as in `before`.
+        // Most answers tell nothing new. Checked without the lock, for the reason `before` gives.
         let tells_nothing_new =
             |kept: &KnownEntry| matches!(kept, Verified(kept) if kept.tells_as_much(told));
         if self.metas.read(key, tells_nothing_new) == Some(true) {
