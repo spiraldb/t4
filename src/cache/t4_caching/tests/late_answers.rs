@@ -407,7 +407,9 @@ fn a_condition_that_rules_out_the_version_kept_forgets_it() {
     TestSchedule::once(|| {
         let if_none_match = |e_tags| GetOptions::new().with_if_none_match(Some(e_tags));
         let if_match = |e_tags| GetOptions::new().with_if_match(Some(e_tags));
+        let both = if_match("new").with_if_none_match(Some("old, new"));
         for (options, changed) in [
+            (both, true),
             (if_none_match("new"), true),
             (if_match("old, other"), true),
             (if_none_match("old"), false),
@@ -428,6 +430,34 @@ fn a_condition_that_rules_out_the_version_kept_forgets_it() {
             store.take_asked();
             assert_eq!(read(&cache, false), answer_of(held, false), "{case}");
             assert_eq!(store.take_asked().is_empty(), !changed, "{case}");
+        }
+    });
+}
+
+#[test]
+fn a_read_opened_by_listing_tells_its_own_answer_after_one_kept_through_a_write() {
+    TestSchedule::once(|| {
+        let (dir, _, store) = cached();
+        let builder = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(4 * MIB)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Bypass));
+        let cache = dir.holding(builder).build().unwrap();
+        let old = Version::new("1", Some("same"), "gzip", 1);
+        let new = Version::new("2", Some("same"), "zstd", 1);
+        store.hold(Some(&old));
+        cache.open_listed(old.meta.clone());
+        let meanwhile = cache.clone();
+        store.once_answered(move || {
+            let other = Path::from("b");
+            let write = meanwhile.put(&other, PutPayload::new()).now_or_never();
+            write.expect("written at once").unwrap();
+        });
+        for version in [&old, &new] {
+            store.hold(Some(version));
+            let options = GetOptions::new().with_if_match(Some("same"));
+            let answer = block_on(cache.get_opts(&OneFileStore::path(), options)).unwrap();
+            assert_eq!(answer.meta, version.meta);
+            assert_eq!(answer.attributes, answer_of(version, true).1);
         }
     });
 }
