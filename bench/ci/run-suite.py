@@ -58,6 +58,8 @@ DEFAULT_MIN_ABS_DELTA_MS = 0.25
 # / `CacheFiles` (> 1 cache file) is always benchmarked alongside single-file `t4`.
 SINGLE_MOUNT_STRIPE_COUNT = 3
 
+VALID_SUITES = ("micro", "workloads", "nvme")
+
 # Cap microbenchmark process affinity to a fixed contiguous CPU subset so divan's
 # multi-threaded benches (`t=16` in cache_paths, `t=4` in shared_reads) map onto the
 # exact same cores on every run instead of scattering across 90+ host cores.
@@ -531,6 +533,34 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
             }
         )
     return records
+
+
+def _require_finite_float(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite number, got {val!r}")
+    val_f = float(val)
+    if not math.isfinite(val_f):
+        raise ValueError(f"{label} must be a finite number, got {val!r}")
+    return val_f
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(text)
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
@@ -1247,8 +1277,10 @@ def resolve_comparable_values(
     head_metric = (
         head_metric_raw if isinstance(head_metric_raw, str) and head_metric_raw else None
     )
+    base_val = _require_finite_float(base_rec.get("value"), f"base {rec_id}")
+    head_val = _require_finite_float(head_rec.get("value"), f"head {rec_id}")
     if base_metric is None or head_metric is None or base_metric == head_metric:
-        return float(base_rec["value"]), float(head_rec["value"])
+        return base_val, head_val
 
     def detail_float(rec: dict[str, Any], key: str) -> float | None:
         details = rec.get("details")
@@ -1263,10 +1295,10 @@ def resolve_comparable_values(
     if {base_metric, head_metric} == {"median_ns", "mean_ns"}:
         aligned_base = detail_float(base_rec, head_metric)
         if aligned_base is not None:
-            return aligned_base, float(head_rec["value"])
+            return aligned_base, head_val
         aligned_head = detail_float(head_rec, base_metric)
         if aligned_head is not None:
-            return float(base_rec["value"]), aligned_head
+            return base_val, aligned_head
 
     raise ValueError(
         f"cannot compare incompatible metrics for {rec_id}: "
@@ -1274,9 +1306,191 @@ def resolve_comparable_values(
     )
 
 
-def cmd_compare(args: argparse.Namespace) -> int:
-    base_data = json.loads(Path(args.base).read_text(encoding="utf-8"))
-    head_data = json.loads(Path(args.head).read_text(encoding="utf-8"))
+def _require_nonneg_int(obj: dict[str, Any], key: str, default: int | None = None) -> int:
+    val = obj.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"comparison.{key} must be a non-negative integer, got {val!r}")
+    return val
+
+
+def extract_regressed_suites(comparison: dict[str, Any]) -> list[str]:
+    """Return distinct regressed suites in canonical order, or [] if ineligible for retry.
+
+    Never retries when any benchmark is missing (`missing > 0`) or when `regressions == 0`.
+    """
+    if not isinstance(comparison, dict):
+        raise ValueError("comparison payload must be a JSON object")
+    missing = _require_nonneg_int(comparison, "missing", 0)
+    regressions = _require_nonneg_int(comparison, "regressions")
+    comparisons = comparison.get("comparisons")
+    if not isinstance(comparisons, list):
+        raise ValueError("comparison.comparisons must be a list")
+    if missing > 0 or regressions == 0:
+        return []
+
+    regressed: set[str] = set()
+    regression_count = 0
+    for entry in comparisons:
+        if not isinstance(entry, dict):
+            raise ValueError("comparison.comparisons entries must be JSON objects")
+        if entry.get("status") == "regression":
+            regression_count += 1
+            suite = entry.get("suite")
+            if not isinstance(suite, str) or suite not in VALID_SUITES:
+                raise ValueError(f"invalid regressed suite in comparison: {suite!r}")
+            regressed.add(suite)
+    if regression_count != regressions or not regressed:
+        raise ValueError(
+            f"comparison reports regressions={regressions} but contains "
+            f"{regression_count} regression entry/entries"
+        )
+    return [suite for suite in VALID_SUITES if suite in regressed]
+
+
+def parse_suite_path_arg(spec: str) -> tuple[str, Path]:
+    """Parse a `SUITE=PATH` CLI argument and validate the suite name."""
+    suite, sep, raw_path = spec.partition("=")
+    if sep != "=" or suite not in VALID_SUITES or not raw_path.strip():
+        raise ValueError(f"expected SUITE=PATH with suite in {VALID_SUITES}, got {spec!r}")
+    return suite, Path(raw_path)
+
+
+def _validate_results_payload(
+    payload: Any, label: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} payload must be a JSON object")
+    system = payload.get("system")
+    results = payload.get("results")
+    if not isinstance(system, dict):
+        raise ValueError(f"{label} payload missing 'system' object")
+    if not isinstance(results, list):
+        raise ValueError(f"{label} payload missing 'results' list")
+    seen_ids: set[str] = set()
+    for rec in results:
+        if not isinstance(rec, dict):
+            raise ValueError(f"{label} results entries must be JSON objects")
+        rec_id = rec.get("id")
+        suite = rec.get("suite")
+        if not isinstance(rec_id, str) or not rec_id:
+            raise ValueError(f"{label} result record missing non-empty 'id'")
+        if not isinstance(suite, str) or suite not in VALID_SUITES:
+            raise ValueError(f"{label} result record {rec_id!r} has invalid suite {suite!r}")
+        if rec_id in seen_ids:
+            raise ValueError(f"{label} payload has duplicate record id {rec_id!r}")
+        seen_ids.add(rec_id)
+    return system, results
+
+
+def merge_suite_results(
+    initial_data: dict[str, Any],
+    retry_by_suite: dict[str, dict[str, Any]],
+    retried_suites: list[str],
+) -> dict[str, Any]:
+    """Replace only `retried_suites` records in `initial_data` with validated retry results."""
+    if not retried_suites:
+        raise ValueError("retried_suites must be non-empty")
+    for suite in retried_suites:
+        if suite not in VALID_SUITES:
+            raise ValueError(f"invalid retried suite {suite!r}")
+    if len(set(retried_suites)) != len(retried_suites):
+        raise ValueError(f"duplicate suites in retried_suites: {retried_suites}")
+    if set(retry_by_suite.keys()) != set(retried_suites):
+        raise ValueError(
+            f"retry payloads {sorted(retry_by_suite)} do not match "
+            f"retried suites {sorted(retried_suites)}"
+        )
+
+    initial_system, initial_results = _validate_results_payload(initial_data, "initial")
+    initial_retained = initial_system.get("temp_dirs_retained")
+    initial_commit = initial_system.get("commit")
+    initial_ids_by_suite: dict[str, set[str]] = {}
+    for rec in initial_results:
+        initial_ids_by_suite.setdefault(rec["suite"], set()).add(rec["id"])
+
+    validated_retries: dict[str, list[dict[str, Any]]] = {}
+    for suite in retried_suites:
+        if suite not in initial_ids_by_suite:
+            raise ValueError(f"retried suite {suite!r} not present in initial results")
+        retry_system, retry_results = _validate_results_payload(
+            retry_by_suite[suite], f"retry[{suite}]"
+        )
+        if not retry_results:
+            raise ValueError(f"retry[{suite}] payload contains no results")
+        retry_retained = retry_system.get("temp_dirs_retained")
+        if (initial_retained is None) != (retry_retained is None) or (
+            initial_retained is not None and bool(initial_retained) != bool(retry_retained)
+        ):
+            raise ValueError(
+                f"cannot merge retry[{suite}] with unequal temp-dir retention "
+                f"(initial={initial_retained}, retry={retry_retained})"
+            )
+        retry_commit = retry_system.get("commit")
+        if (
+            isinstance(initial_commit, str)
+            and initial_commit
+            and initial_commit != "unknown"
+            and isinstance(retry_commit, str)
+            and retry_commit
+            and retry_commit != "unknown"
+            and initial_commit != retry_commit
+        ):
+            raise ValueError(
+                f"cannot merge retry[{suite}] with mismatched commit "
+                f"(initial={initial_commit}, retry={retry_commit})"
+            )
+        for rec in retry_results:
+            if rec["suite"] != suite:
+                raise ValueError(
+                    f"retry[{suite}] contains record {rec['id']!r} from suite {rec['suite']!r}"
+                )
+        retry_ids = {rec["id"] for rec in retry_results}
+        expected_ids = initial_ids_by_suite[suite]
+        if retry_ids != expected_ids:
+            missing_ids = sorted(expected_ids - retry_ids)
+            extra_ids = sorted(retry_ids - expected_ids)
+            raise ValueError(
+                f"retry[{suite}] record IDs do not match initial results "
+                f"(missing={missing_ids}, extra={extra_ids})"
+            )
+        validated_retries[suite] = retry_results
+
+    retried_set = set(retried_suites)
+    merged_results: list[dict[str, Any]] = []
+    emitted_suites: set[str] = set()
+    for rec in initial_results:
+        suite = rec["suite"]
+        if suite in retried_set:
+            if suite not in emitted_suites:
+                merged_results.extend(validated_retries[suite])
+                emitted_suites.add(suite)
+        else:
+            merged_results.append(rec)
+
+    unmatched = retried_set - emitted_suites
+    if unmatched:
+        raise ValueError(
+            f"retried suite(s) {sorted(unmatched)} not present in initial results"
+        )
+
+    merged = dict(initial_data)
+    merged["system"] = dict(initial_system)
+    merged["results"] = merged_results
+    return merged
+
+
+def compare_payloads(
+    base_data: dict[str, Any],
+    head_data: dict[str, Any],
+    *,
+    threshold: float = 10.0,
+    min_abs_delta_ns: float = DEFAULT_MIN_ABS_DELTA_NS,
+    min_abs_delta_ms: float = DEFAULT_MIN_ABS_DELTA_MS,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
+    run_url: str | None = None,
+    retry_info: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
     base_retained = base_data.get("system", {}).get("temp_dirs_retained")
     head_retained = head_data.get("system", {}).get("temp_dirs_retained")
     if (
@@ -1288,18 +1502,14 @@ def cmd_compare(args: argparse.Namespace) -> int:
             "cannot compare runs with unequal temp-dir retention "
             f"(base={base_retained}, head={head_retained})"
         )
-    base_map = {rec["id"]: rec for rec in base_data["results"]}
-    threshold = float(args.regression_threshold)
-    min_abs_delta_ns = float(getattr(args, "min_abs_delta_ns", DEFAULT_MIN_ABS_DELTA_NS))
-    min_abs_delta_ms = float(getattr(args, "min_abs_delta_ms", DEFAULT_MIN_ABS_DELTA_MS))
     if not math.isfinite(threshold) or threshold < 0.0:
         raise ValueError(f"--regression-threshold must be finite and >= 0, got {threshold}")
     if not math.isfinite(min_abs_delta_ns) or min_abs_delta_ns < 0.0:
         raise ValueError(f"--min-abs-delta-ns must be finite and >= 0, got {min_abs_delta_ns}")
     if not math.isfinite(min_abs_delta_ms) or min_abs_delta_ms < 0.0:
         raise ValueError(f"--min-abs-delta-ms must be finite and >= 0, got {min_abs_delta_ms}")
-    fail_on_regression = bool(getattr(args, "fail_on_regression", False))
 
+    base_map = {rec["id"]: rec for rec in base_data["results"]}
     comparisons: list[dict[str, Any]] = []
     seen_head_ids: set[str] = set()
     regressions = 0
@@ -1314,6 +1524,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         seen_head_ids.add(rec_id)
         base_rec = base_map.get(rec_id)
         if base_rec is None:
+            head_val = _require_finite_float(head_rec.get("value"), f"head {rec_id}")
             informational = is_informational_record(head_rec)
             new_benches += 1
             comparisons.append(
@@ -1325,7 +1536,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     "higher_is_better": head_rec["higher_is_better"],
                     "gated": not informational,
                     "base": None,
-                    "head": head_rec["value"],
+                    "head": head_val,
                     "delta_pct": None,
                     "status": "new",
                 }
@@ -1387,6 +1598,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         rec_id = base_rec["id"]
         if rec_id in seen_head_ids:
             continue
+        base_val = _require_finite_float(base_rec.get("value"), f"base {rec_id}")
         informational = is_informational_record(base_rec)
         missing_benches += 1
         comparisons.append(
@@ -1397,7 +1609,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 "unit": base_rec["unit"],
                 "higher_is_better": bool(base_rec["higher_is_better"]),
                 "gated": not informational,
-                "base": float(base_rec["value"]),
+                "base": base_val,
                 "head": None,
                 "delta_pct": None,
                 "status": "missing",
@@ -1405,8 +1617,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
         )
 
     system = head_data["system"]
-    base_sha = (args.base_sha or base_data["system"].get("commit", "base"))[:10]
-    head_sha = (args.head_sha or system.get("commit", "head"))[:10]
+    resolved_base_sha = (base_sha or base_data["system"].get("commit", "base"))[:10]
+    resolved_head_sha = (head_sha or system.get("commit", "head"))[:10]
     compared = len(comparisons) - new_benches - missing_benches
     if regressions > 0 and missing_benches > 0:
         status_badge = (
@@ -1431,7 +1643,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     else:
         status_badge = f"✅ No regressions >= {threshold:.0f}% ({compared} compared)"
     lines = [
-        f"## t4 Benchmark Comparison: `{base_sha}` → `{head_sha}`",
+        f"## t4 Benchmark Comparison: `{resolved_base_sha}` → `{resolved_head_sha}`",
         "",
         (
             f"**{status_badge}** · {improvements} improvement(s) · "
@@ -1443,13 +1655,50 @@ def cmd_compare(args: argparse.Namespace) -> int:
             f"(`{system['cpu_model']}`) · `nvme_backed={system['nvme_backed']}`"
         ),
     ]
-    if args.run_url:
-        lines.append(f"- **Workflow run:** {args.run_url}")
+    if run_url:
+        lines.append(f"- **Workflow run:** {run_url}")
     if informational_compared > 0:
         lines.append(
             "- **Gating:** `p99` and `drop` metrics (`ℹ️`) are informational for "
             "regressions/improvements (missing metrics still fail CI)."
         )
+
+    confirmation_retry_json: dict[str, Any] | None = None
+    if retry_info is not None:
+        retried_suites = list(retry_info["retried_suites"])
+        initial_regs = list(retry_info["initial_regressions"])
+        cleared = regressions == 0 and missing_benches == 0
+        confirmation_retry_json = {
+            "retried_suites": retried_suites,
+            "cleared": cleared,
+            "initial_regressions": initial_regs,
+        }
+        suites_label = ", ".join(f"`{suite}`" for suite in retried_suites)
+        if cleared:
+            preview_parts: list[str] = []
+            for reg in initial_regs[:3]:
+                delta = reg.get("delta_pct")
+                sign = "+" if isinstance(delta, (int, float)) and delta >= 0 else ""
+                delta_txt = f" {sign}{delta:.1f}%" if isinstance(delta, (int, float)) else ""
+                preview_parts.append(f"`{reg['name']}`{delta_txt}")
+            if len(initial_regs) > 3:
+                preview_parts.append(f"+{len(initial_regs) - 3} more")
+            preview = f" ({', '.join(preview_parts)})" if preview_parts else ""
+            lines.append(
+                f"- **Same-host confirmation retry:** Re-ran {suites_label} symmetrically "
+                f"(`base` + `head`) on the same host after initial run flagged "
+                f"{len(initial_regs)} regression(s){preview}. The retry did not reproduce the "
+                "regression (`0` regressions; initial comparison saved in "
+                "`comparison-initial.md`)."
+            )
+        else:
+            lines.append(
+                f"- **Same-host confirmation retry:** Re-ran {suites_label} symmetrically "
+                f"(`base` + `head`) on the same host after initial run flagged "
+                f"{len(initial_regs)} regression(s); confirmation **failed** "
+                f"(`{regressions}` regression(s), `{missing_benches}` missing; "
+                "initial comparison saved in `comparison-initial.md`)."
+            )
     lines.append("")
 
     for suite_key, title in [
@@ -1488,10 +1737,9 @@ def cmd_compare(args: argparse.Namespace) -> int:
         lines.append("")
 
     markdown = "\n".join(lines) + "\n"
-    Path(args.out_md).write_text(markdown, encoding="utf-8")
-    summary_json = {
-        "base_sha": base_sha,
-        "head_sha": head_sha,
+    summary_json: dict[str, Any] = {
+        "base_sha": resolved_base_sha,
+        "head_sha": resolved_head_sha,
         "threshold_pct": threshold,
         "min_abs_delta_ns": min_abs_delta_ns,
         "min_abs_delta_ms": min_abs_delta_ms,
@@ -1504,11 +1752,137 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "missing": missing_benches,
         "comparisons": comparisons,
     }
-    Path(args.out_json).write_text(json.dumps(summary_json, indent=2) + "\n", encoding="utf-8")
+    if confirmation_retry_json is not None:
+        summary_json["confirmation_retry"] = confirmation_retry_json
+    return summary_json, markdown
+
+
+def _compare_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "threshold": float(args.regression_threshold),
+        "min_abs_delta_ns": float(getattr(args, "min_abs_delta_ns", DEFAULT_MIN_ABS_DELTA_NS)),
+        "min_abs_delta_ms": float(getattr(args, "min_abs_delta_ms", DEFAULT_MIN_ABS_DELTA_MS)),
+        "base_sha": args.base_sha,
+        "head_sha": args.head_sha,
+        "run_url": args.run_url,
+    }
+
+
+def _finalize_compare_outputs(
+    args: argparse.Namespace,
+    summary_json: dict[str, Any],
+    markdown: str,
+    *,
+    extra_json_outputs: tuple[tuple[str | None, dict[str, Any]], ...] = (),
+) -> int:
+    # Write auxiliary outputs and Markdown before writing `out_json` last via atomic replace so
+    # callers can treat a freshly created `out_json` as proof that all outputs completed cleanly.
+    for out_path, payload in extra_json_outputs:
+        if out_path:
+            _atomic_write_text(Path(out_path), json.dumps(payload, indent=2) + "\n")
+    _atomic_write_text(Path(args.out_md), markdown)
+    _atomic_write_text(Path(args.out_json), json.dumps(summary_json, indent=2) + "\n")
     print(markdown)
-    if fail_on_regression and (regressions > 0 or missing_benches > 0):
+    if bool(getattr(args, "fail_on_regression", False)) and (
+        summary_json["regressions"] > 0 or summary_json["missing"] > 0
+    ):
         return 1
     return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    base_data = json.loads(Path(args.base).read_text(encoding="utf-8"))
+    head_data = json.loads(Path(args.head).read_text(encoding="utf-8"))
+    summary_json, markdown = compare_payloads(
+        base_data, head_data, **_compare_kwargs_from_args(args)
+    )
+    return _finalize_compare_outputs(args, summary_json, markdown)
+
+
+def cmd_regressed_suites(args: argparse.Namespace) -> int:
+    comparison = json.loads(Path(args.comparison).read_text(encoding="utf-8"))
+    suites = extract_regressed_suites(comparison)
+    if suites:
+        print(" ".join(suites))
+    return 0
+
+
+def cmd_confirm_retry(args: argparse.Namespace) -> int:
+    initial_comparison = json.loads(Path(args.initial_comparison).read_text(encoding="utf-8"))
+    expected_suites = extract_regressed_suites(initial_comparison)
+    if not expected_suites:
+        raise ValueError(
+            "initial comparison is not eligible for confirmation retry "
+            "(requires regressions > 0 and missing == 0)"
+        )
+
+    def load_suite_map(specs: list[str], flag_name: str) -> dict[str, dict[str, Any]]:
+        loaded: dict[str, dict[str, Any]] = {}
+        for spec in specs:
+            suite, path = parse_suite_path_arg(spec)
+            if suite in loaded:
+                raise ValueError(f"duplicate suite {suite!r} in {flag_name}")
+            loaded[suite] = json.loads(path.read_text(encoding="utf-8"))
+        return loaded
+
+    retry_base_by_suite = load_suite_map(args.retry_base or [], "--retry-base")
+    retry_head_by_suite = load_suite_map(args.retry_head or [], "--retry-head")
+    if set(retry_base_by_suite) != set(expected_suites):
+        raise ValueError(
+            f"--retry-base suites {sorted(retry_base_by_suite)} do not match "
+            f"initial regressed suites {expected_suites}"
+        )
+    if set(retry_head_by_suite) != set(expected_suites):
+        raise ValueError(
+            f"--retry-head suites {sorted(retry_head_by_suite)} do not match "
+            f"initial regressed suites {expected_suites}"
+        )
+
+    initial_base = json.loads(Path(args.initial_base).read_text(encoding="utf-8"))
+    initial_head = json.loads(Path(args.initial_head).read_text(encoding="utf-8"))
+    confirmed_base = merge_suite_results(initial_base, retry_base_by_suite, expected_suites)
+    confirmed_head = merge_suite_results(initial_head, retry_head_by_suite, expected_suites)
+
+    initial_regs = [
+        {
+            "id": entry["id"],
+            "suite": entry["suite"],
+            "name": entry["name"],
+            "unit": entry.get("unit"),
+            "base": entry.get("base"),
+            "head": entry.get("head"),
+            "delta_pct": entry.get("delta_pct"),
+        }
+        for entry in initial_comparison["comparisons"]
+        if entry.get("status") == "regression"
+    ]
+    summary_json, markdown = compare_payloads(
+        confirmed_base,
+        confirmed_head,
+        **_compare_kwargs_from_args(args),
+        retry_info={
+            "retried_suites": expected_suites,
+            "initial_regressions": initial_regs,
+        },
+    )
+    return _finalize_compare_outputs(
+        args,
+        summary_json,
+        markdown,
+        extra_json_outputs=((args.out_base, confirmed_base), (args.out_head, confirmed_head)),
+    )
+
+
+def _add_compare_arguments(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--out-md", required=True)
+    subparser.add_argument("--out-json", required=True)
+    subparser.add_argument("--regression-threshold", type=float, default=10.0)
+    subparser.add_argument("--min-abs-delta-ns", type=float, default=DEFAULT_MIN_ABS_DELTA_NS)
+    subparser.add_argument("--min-abs-delta-ms", type=float, default=DEFAULT_MIN_ABS_DELTA_MS)
+    subparser.add_argument("--fail-on-regression", action="store_true")
+    subparser.add_argument("--base-sha", default=None)
+    subparser.add_argument("--head-sha", default=None)
+    subparser.add_argument("--run-url", default=None)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1584,16 +1958,39 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p = sub.add_parser("compare", help="compare base and head results.json files")
     cmp_p.add_argument("--base", required=True)
     cmp_p.add_argument("--head", required=True)
-    cmp_p.add_argument("--out-md", required=True)
-    cmp_p.add_argument("--out-json", required=True)
-    cmp_p.add_argument("--regression-threshold", type=float, default=10.0)
-    cmp_p.add_argument("--min-abs-delta-ns", type=float, default=DEFAULT_MIN_ABS_DELTA_NS)
-    cmp_p.add_argument("--min-abs-delta-ms", type=float, default=DEFAULT_MIN_ABS_DELTA_MS)
-    cmp_p.add_argument("--fail-on-regression", action="store_true")
-    cmp_p.add_argument("--base-sha", default=None)
-    cmp_p.add_argument("--head-sha", default=None)
-    cmp_p.add_argument("--run-url", default=None)
+    _add_compare_arguments(cmp_p)
     cmp_p.set_defaults(func=cmd_compare)
+
+    reg_p = sub.add_parser(
+        "regressed-suites",
+        help="print space-separated regressed suites eligible for same-host confirmation retry",
+    )
+    reg_p.add_argument("--comparison", required=True)
+    reg_p.set_defaults(func=cmd_regressed_suites)
+
+    conf_p = sub.add_parser(
+        "confirm-retry",
+        help="merge symmetric paired retry results for regressed suites and re-run comparison",
+    )
+    conf_p.add_argument("--initial-base", required=True)
+    conf_p.add_argument("--initial-head", required=True)
+    conf_p.add_argument("--initial-comparison", required=True)
+    conf_p.add_argument(
+        "--retry-base",
+        action="append",
+        required=True,
+        help="repeatable SUITE=PATH for symmetric base confirmation results",
+    )
+    conf_p.add_argument(
+        "--retry-head",
+        action="append",
+        required=True,
+        help="repeatable SUITE=PATH for symmetric head confirmation results",
+    )
+    conf_p.add_argument("--out-base", default=None)
+    conf_p.add_argument("--out-head", default=None)
+    _add_compare_arguments(conf_p)
+    conf_p.set_defaults(func=cmd_confirm_retry)
 
     return parser
 
