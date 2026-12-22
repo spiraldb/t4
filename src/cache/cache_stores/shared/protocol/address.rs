@@ -101,10 +101,6 @@ impl OwnerAddress {
         Ok(stream)
     }
 
-    pub(in crate::cache::cache_stores::shared) fn wake(&self) {
-        let _ = self.stream();
-    }
-
     fn stream(&self) -> io::Result<UnixStream> {
         #[cfg(target_os = "linux")]
         {

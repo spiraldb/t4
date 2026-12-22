@@ -375,13 +375,8 @@ impl OwnerRegion {
 
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     pub(in crate::cache::cache_stores::shared) fn accept(memory: OwnedFd) -> Result<Self> {
-        let bytes = u64::try_from(rustix::fs::fstat(&memory).map_err(io::Error::from)?.st_size)
-            .map_err(|_| Self::refused("of a negative size"))?;
-        if bytes == 0 || !bytes.is_multiple_of(PAGE_SIZE_U64) || bytes > Self::MOST_BYTES {
-            return Err(Self::refused("of a size no region has"));
-        }
-        Self::cannot_shrink(&memory, bytes)?;
-        let mapping = SharedMapping::map(memory.as_fd(), bytes as usize)?;
+        let bytes = Self::verified_size(&memory)?;
+        let mapping = SharedMapping::map(memory.as_fd(), bytes)?;
         Ok(Self {
             mapping: Arc::new(mapping),
             active: Mutex::default(),
@@ -398,18 +393,35 @@ impl OwnerRegion {
         })
     }
 
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    fn checked_size(memory: &OwnedFd) -> Result<usize> {
+        let bytes = u64::try_from(rustix::fs::fstat(memory).map_err(io::Error::from)?.st_size)
+            .map_err(|_| Self::refused("of a negative size"))?;
+        if bytes == 0 || !bytes.is_multiple_of(PAGE_SIZE_U64) || bytes > Self::MOST_BYTES {
+            return Err(Self::refused("of a size no region has"));
+        }
+        usize::try_from(bytes).map_err(|_| Self::refused("of a size no region has"))
+    }
+
+    /// Confirms `F_SEAL_SHRINK` and tmpfs backing (rejecting `MFD_HUGETLB` hugetlbfs, whose
+    /// unreserved hugepage faults raise `SIGBUS`) *before* reading `st_size` so a peer cannot
+    /// shrink and seal between `fstat` and `fcntl_get_seals`.
     #[cfg(all(
         target_os = "linux",
         not(all(feature = "shuttle", any(test, t4_simulated)))
     ))]
-    fn cannot_shrink(memory: &OwnedFd, _bytes: u64) -> Result<()> {
+    fn verified_size(memory: &OwnedFd) -> Result<usize> {
         use rustix::fs::SealFlags;
         let seals = rustix::fs::fcntl_get_seals(memory)
             .map_err(|_| Self::refused("that takes no seals: not a memfd"))?;
         if !seals.contains(SealFlags::SHRINK) {
             return Err(Self::refused("not sealed against shrinking"));
         }
-        Ok(())
+        let fs = rustix::fs::fstatfs(memory).map_err(io::Error::from)?;
+        if i128::from(fs.f_type) != i128::from(libc::TMPFS_MAGIC) {
+            return Err(Self::refused("not backed by regular tmpfs"));
+        }
+        Self::checked_size(memory)
     }
 
     /// A sized POSIX shared memory object refuses any `ftruncate`, even to its own size,
@@ -418,9 +430,10 @@ impl OwnerRegion {
         not(target_os = "linux"),
         not(all(feature = "shuttle", any(test, t4_simulated)))
     ))]
-    fn cannot_shrink(memory: &OwnedFd, bytes: u64) -> Result<()> {
-        match rustix::fs::ftruncate(memory, bytes) {
-            Err(rustix::io::Errno::INVAL) => Ok(()),
+    fn verified_size(memory: &OwnedFd) -> Result<usize> {
+        let bytes = Self::checked_size(memory)?;
+        match rustix::fs::ftruncate(memory, bytes as u64) {
+            Err(rustix::io::Errno::INVAL) => Ok(bytes),
             Ok(()) => Err(Self::refused("that takes an ftruncate: it could shrink")),
             Err(error) => Err(io::Error::from(error).into()),
         }

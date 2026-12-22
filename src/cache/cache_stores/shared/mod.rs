@@ -67,6 +67,7 @@ struct HandOff {
 enum Server<'s> {
     Owned(&'s InProcessCacheStore),
     Owner(std::sync::Arc<OwnerConnection>),
+    NoOwner,
 }
 
 impl SharedCacheStore {
@@ -108,7 +109,12 @@ impl SharedCacheStore {
 
     fn server(&self) -> Server<'_> {
         match self.current() {
-            Server::Owner(owner) if owner.owner_gone() => self.hand_off_from(owner),
+            Server::Owner(owner) if owner.owner_gone() => {
+                self.clear_gone(&owner);
+                drop(owner);
+                self.hand_off_now()
+            }
+            Server::NoOwner => self.hand_off_now(),
             server => server,
         }
     }
@@ -122,31 +128,51 @@ impl SharedCacheStore {
         if let Some(owned) = self.owned.get() {
             return Server::Owned(&owned.store);
         }
-        let owner = client
-            .as_ref()
-            .expect("a connection until this process owns the cache");
-        Server::Owner(std::sync::Arc::clone(owner))
+        match client.as_ref() {
+            Some(owner) => Server::Owner(std::sync::Arc::clone(owner)),
+            None => Server::NoOwner,
+        }
     }
 
-    /// A read waits for no owner: the dead connection's calls fail at once, sending it remote.
-    fn hand_off_from(&self, gone: std::sync::Arc<OwnerConnection>) -> Server<'_> {
+    /// Drops the dead connection (and its 1 GiB region and threads) outside the `RwLock`.
+    fn clear_gone(&self, gone: &std::sync::Arc<OwnerConnection>) {
+        let stale = {
+            let mut client = self.client.write().unwrap_or_else(PoisonError::into_inner);
+            if client
+                .as_ref()
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, gone))
+            {
+                client.take()
+            } else {
+                None
+            }
+        };
+        drop(stale);
+    }
+
+    /// A read waits for no owner: when none is reachable yet, callers read from the remote.
+    fn hand_off_now(&self) -> Server<'_> {
         let mut hand_off = match self.hand_off.try_lock() {
             Ok(hand_off) => hand_off,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return Server::Owner(gone),
+            Err(TryLockError::WouldBlock) => return Server::NoOwner,
         };
         // Another read may have handed off since.
         match self.current() {
-            Server::Owner(owner) if std::sync::Arc::ptr_eq(&owner, &gone) => {}
+            Server::NoOwner => {}
+            Server::Owner(owner) if owner.owner_gone() => {
+                self.clear_gone(&owner);
+                drop(owner);
+            }
             server => return server,
         }
         let now = self.clock.now();
         if now < hand_off.next_try {
-            return Server::Owner(gone);
+            return Server::NoOwner;
         }
         hand_off.next_try = now + Self::RETRY;
         if let Err(_) | Ok(false) = self.try_once(&mut hand_off) {
-            return Server::Owner(gone);
+            return Server::NoOwner;
         }
         self.current()
     }
@@ -174,8 +200,12 @@ impl SharedCacheStore {
         else {
             return Ok(false);
         };
-        *self.client.write().unwrap_or_else(PoisonError::into_inner) =
-            Some(std::sync::Arc::new(owner));
+        let previous = self
+            .client
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(std::sync::Arc::new(owner));
+        drop(previous);
         Ok(true)
     }
 
@@ -199,7 +229,12 @@ impl SharedCacheStore {
         if self.owned.set(owned).is_err() {
             unreachable!("a process takes the lock once, and owns the cache for good");
         }
-        *self.client.write().unwrap_or_else(PoisonError::into_inner) = None;
+        let previous = self
+            .client
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(previous);
     }
 
     fn hand_off(&self) -> crate::io::sync::MutexGuard<'_, HandOff> {
@@ -240,6 +275,7 @@ impl CacheStore for SharedCacheStore {
                     .await?
                     .map(|round| Box::new(round) as Box<dyn ReadRound<'s> + 's>))
             }),
+            Server::NoOwner => Box::pin(std::future::ready(Ok(None))),
         }
     }
 
@@ -272,6 +308,7 @@ impl CacheStore for SharedCacheStore {
         match self.server() {
             Server::Owned(store) => store.known_size(path),
             Server::Owner(owner) => Box::pin(async move { owner.known_size(path).await.ok()? }),
+            Server::NoOwner => Box::pin(std::future::ready(None)),
         }
     }
 

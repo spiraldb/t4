@@ -159,6 +159,32 @@ fn the_owner_refuses_an_unsealed_memfd() {
     assert!(OwnerRegion::accept(memfd).is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_owner_accepts_shrink_sealed_tmpfs_memfd_and_refuses_hugetlb() {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
+
+    let regular = memfd_create("t4-test", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).unwrap();
+    ftruncate(&regular, PAGE).unwrap();
+    fcntl_add_seals(&regular, SealFlags::SHRINK).unwrap();
+    assert!(OwnerRegion::accept(regular).is_ok());
+
+    let huge_flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::HUGETLB;
+    let Ok(huge) = memfd_create("t4-huge", huge_flags) else {
+        // Host kernel has no hugetlb pool configured; skip only when creation itself is unsupported.
+        return;
+    };
+    let huge_size = 2 << 20;
+    if ftruncate(&huge, huge_size).is_err() {
+        return;
+    }
+    fcntl_add_seals(&huge, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL).unwrap();
+    assert!(
+        OwnerRegion::accept(huge).is_err(),
+        "hugetlbfs memfd must be rejected to prevent fault-time SIGBUS"
+    );
+}
+
 #[test]
 #[should_panic(expected = "lie within the span")]
 fn copy_in_rejects_wrapping_offset() {

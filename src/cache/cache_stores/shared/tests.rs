@@ -1882,3 +1882,113 @@ fn overlapping_active_spans_across_reads_close_the_connection() {
         assert!(client.closed());
     });
 }
+
+#[test]
+fn shared_cache_store_drops_dead_client_connection_when_owner_is_gone() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("gone");
+        let (data, meta) = put_file(&inner, &path, MIB);
+
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        assert!(client.cache_store().owner_connection().is_some());
+
+        drop(owner);
+        wait_until(|| owner_gone(&client));
+
+        // Hold the cache files with an unshared cache so failover cannot reconnect or take over.
+        let holder = T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(4 * MIB)
+            .with_disk_file(dir.path().join("cache"), 8 * MIB)
+            .with_log_file(dir.path().join("cache.log"));
+        #[cfg(feature = "shuttle")]
+        let holder = holder.with_test_file_system(dir.file_system.clone());
+        let _holder = holder.build().unwrap();
+
+        assert_eq!(read_listed(&client, &meta, 0..MIB).unwrap(), data);
+        assert!(
+            client.cache_store().owner_connection().is_none(),
+            "dead OwnerConnection (and its 1 GiB region) must be dropped instead of retained"
+        );
+    });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn concurrent_reads_past_owner_cap_fall_back_without_disconnecting() {
+    let dir = TestDirectory::new();
+    let inner = Arc::new(InMemory::new());
+    let _owner = shared(&inner, &dir).build().unwrap();
+    let client = shared(&inner, &dir).build().unwrap();
+    let store = client.cache_store();
+    let policy = FetchRuns::default();
+    let connection = store.owner_connection().unwrap();
+
+    let mut rounds = Vec::new();
+    for _ in 0..super::protocol::MAX_OPEN_READS {
+        let round = block_on(store.start_read(b"a", "v1", MIB, 0..4096, None, &policy)).unwrap();
+        assert!(round.is_some(), "reads within cap use the shared owner");
+        rounds.push(round.unwrap());
+    }
+    let overflow = block_on(store.start_read(b"a", "v1", MIB, 0..4096, None, &policy)).unwrap();
+    assert!(
+        overflow.is_none(),
+        "257th concurrent read must bypass to remote storage"
+    );
+    assert!(
+        !connection.owner_gone(),
+        "excess concurrent read must not disconnect 256 healthy sibling reads"
+    );
+
+    // Dropping one open read frees its slot for a new shared read after EndRead is queued.
+    rounds.pop();
+    let reused = block_on(store.start_read(b"a", "v1", MIB, 0..4096, None, &policy)).unwrap();
+    assert!(
+        reused.is_some(),
+        "releasing an open read restores shared-cache admission"
+    );
+    assert!(!connection.owner_gone());
+    drop(reused);
+    drop(rounds);
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn slow_shared_fetch_survives_recheck_without_disconnecting() {
+    for streaming in [false, true] {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        let store = client.cache_store();
+        let policy = FetchRuns::default();
+        let round = block_on(store.start_read(b"a", "v1", MIB, 0..MIB, None, &policy))
+            .unwrap()
+            .unwrap();
+        let mut planned = block_on(round.plan_gets()).unwrap();
+        assert_eq!(planned.fetches.len(), 1);
+        let mut get = planned.fetches.pop().unwrap();
+        let connection = store.owner_connection().unwrap();
+        let owner_store = owner.cache_store();
+        let owned = owner_store.owned().unwrap();
+        assert!(!owned.in_flight_is_empty());
+
+        // Cross `FrameSocket::RECHECK` (1 s) while holding an open fetch quietly or streaming.
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(300));
+            if streaming {
+                block_on(get.land(Bytes::from(vec![1; 262_144]))).unwrap();
+            }
+        }
+        assert!(!connection.owner_gone());
+        assert!(!owned.in_flight_is_empty());
+
+        if !streaming {
+            block_on(get.land(Bytes::from(vec![1; MIB as usize]))).unwrap();
+        }
+        block_on(get.finish()).unwrap();
+        assert!(block_on(planned.ended).is_ok());
+    }
+}

@@ -342,13 +342,13 @@ pub(crate) trait IoDriver {
     fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>);
 }
 
-#[cfg(all(unix, test, not(feature = "shuttle")))]
+#[cfg(all(unix, test))]
 pub(crate) struct ReadPause {
     started: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
 }
 
-#[cfg(all(unix, test, not(feature = "shuttle")))]
+#[cfg(all(unix, test))]
 impl ReadPause {
     pub(crate) fn wait_until_started(&self) {
         self.started.recv().unwrap();
@@ -359,19 +359,22 @@ impl ReadPause {
     }
 }
 
-#[cfg(all(unix, test, not(feature = "shuttle")))]
+#[cfg(all(unix, test))]
 struct PausedRead {
     started: mpsc::Sender<()>,
     release: mpsc::Receiver<()>,
 }
 
-#[cfg(all(unix, test, not(feature = "shuttle")))]
+#[cfg(all(unix, test))]
 #[derive(Default)]
 pub(crate) struct ReadGate {
+    #[cfg(feature = "shuttle")]
+    paused: crate::io::sync::Mutex<Option<PausedRead>>,
+    #[cfg(not(feature = "shuttle"))]
     paused: std::sync::Mutex<Option<PausedRead>>,
 }
 
-#[cfg(all(unix, test, not(feature = "shuttle")))]
+#[cfg(all(unix, test))]
 impl ReadGate {
     pub(crate) fn pause_next(&self) -> ReadPause {
         let (started_tx, started_rx) = mpsc::channel();
@@ -411,7 +414,7 @@ pub(crate) struct BackendLoop<D: IoDriver> {
     pending_resubmits: VecDeque<(RequestId, usize)>,
     inflight_requests: HashMap<RequestId, InflightRequest>,
     next_request_id: RequestId,
-    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    #[cfg(all(unix, test))]
     read_gate: Option<crate::io::sync::Arc<ReadGate>>,
 }
 
@@ -426,12 +429,12 @@ impl<D: IoDriver> BackendLoop<D> {
             pending_resubmits: VecDeque::new(),
             inflight_requests: HashMap::new(),
             next_request_id: 0,
-            #[cfg(all(unix, test, not(feature = "shuttle")))]
+            #[cfg(all(unix, test))]
             read_gate: None,
         }
     }
 
-    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    #[cfg(all(unix, test))]
     pub(crate) fn set_read_gate(&mut self, gate: crate::io::sync::Arc<ReadGate>) {
         self.read_gate = Some(gate);
     }
@@ -805,7 +808,7 @@ impl<D: IoDriver> BackendLoop<D> {
                 .inflight_requests
                 .remove(&request_id)
                 .expect("inflight request missing at op completion");
-            #[cfg(all(unix, test, not(feature = "shuttle")))]
+            #[cfg(all(unix, test))]
             if matches!(request.kind, InflightRequestKind::Read { .. })
                 && let Some(gate) = &self.read_gate
             {

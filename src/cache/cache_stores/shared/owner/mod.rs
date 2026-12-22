@@ -4,7 +4,7 @@ use crate::io::sync::Mutex;
 use crate::io::sync::atomic::{AtomicBool, Ordering};
 use crate::io::sync::thread::{self, JoinHandle};
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::PoisonError;
 use std::task::{Context, Waker};
 
@@ -27,10 +27,72 @@ mod session_waker;
 use client_reads::ClientReads;
 use session_waker::SessionWaker;
 
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+struct AcceptWake {
+    notify: Option<UnixStream>,
+}
+
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+struct AcceptBell {
+    wait: UnixStream,
+}
+
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+impl AcceptWake {
+    fn pair() -> std::io::Result<(Self, AcceptBell)> {
+        let (notify, wait) = UnixStream::pair()?;
+        #[cfg(target_vendor = "apple")]
+        rustix::net::sockopt::set_socket_nosigpipe(&notify, true)?;
+        notify.set_nonblocking(true)?;
+        wait.set_nonblocking(true)?;
+        Ok((
+            Self {
+                notify: Some(notify),
+            },
+            AcceptBell { wait },
+        ))
+    }
+
+    fn wake(&mut self) {
+        if let Some(notify) = self.notify.take() {
+            let _ = rustix::net::send(&notify, &[1], FrameSocket::SEND_FLAGS);
+            drop(notify);
+        }
+    }
+}
+
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+impl AcceptBell {
+    fn wait_ready(&self, listener: &UnixListener) -> std::io::Result<bool> {
+        let mut ready = [
+            rustix::event::PollFd::new(listener, rustix::event::PollFlags::IN),
+            rustix::event::PollFd::new(&self.wait, rustix::event::PollFlags::IN),
+        ];
+        loop {
+            match rustix::event::poll(&mut ready, None) {
+                Err(rustix::io::Errno::INTR) => {}
+                Ok(_) => return Ok(ready[1].revents().is_empty()),
+                Err(error) => return Err(std::io::Error::from(error)),
+            }
+        }
+    }
+
+    fn wait_backoff(&self, duration: std::time::Duration) {
+        let mut ready = [rustix::event::PollFd::new(
+            &self.wait,
+            rustix::event::PollFlags::IN,
+        )];
+        let timeout = FrameSocket::timespec(duration);
+        let _ = rustix::event::poll(&mut ready, Some(&timeout));
+    }
+}
+
 /// Dropped, it waits for its sessions, which hold the cache, so the lock goes with the owner's
 /// last handle on it.
 pub(super) struct OwnerListener {
     address: OwnerAddress,
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    wake: AcceptWake,
     stopping: std::sync::Arc<AtomicBool>,
     sessions: std::sync::Arc<Mutex<Vec<Session>>>,
     accepting: Option<JoinHandle<()>>,
@@ -47,8 +109,15 @@ impl OwnerListener {
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             transport,
         )?;
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let (wake, bell) = AcceptWake::pair()?;
+        let listener = address.listen()?;
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        listener.set_nonblocking(true)?;
         let acceptor = Acceptor {
-            listener: address.listen()?,
+            listener,
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            bell,
             user: rustix::process::geteuid(),
             max_live_sessions: Acceptor::MAX_LIVE_SESSIONS,
             stopping: std::sync::Arc::default(),
@@ -65,6 +134,8 @@ impl OwnerListener {
             .spawn(move || acceptor.run())?;
         Ok(Self {
             address,
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            wake,
             stopping,
             sessions,
             accepting: Some(accepting),
@@ -85,7 +156,10 @@ impl OwnerListener {
 impl Drop for OwnerListener {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
-        // Wakes the accept thread, which finds itself stopping.
+        // Wakes the accept thread, which finds itself stopping, without allocating any new FD.
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        self.wake.wake();
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         self.address.wake();
         if let Some(accepting) = self.accepting.take() {
             let _ = accepting.join();
@@ -111,6 +185,8 @@ struct Session {
 
 struct Acceptor {
     listener: UnixListener,
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    bell: AcceptBell,
     user: rustix::fs::Uid,
     max_live_sessions: usize,
     stopping: std::sync::Arc<AtomicBool>,
@@ -120,7 +196,7 @@ struct Acceptor {
 }
 
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-type AcceptedStream = std::os::unix::net::UnixStream;
+type AcceptedStream = UnixStream;
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 type AcceptedStream = FrameSocket;
 
@@ -130,8 +206,42 @@ impl Acceptor {
     const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
 
     fn run(self) {
-        let mut incoming = self.listener.incoming();
-        self.accept_loop(&mut incoming, Self::back_off_on_accept_error);
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        {
+            let mut incoming = std::iter::from_fn(|| self.accept_next());
+            self.accept_loop(&mut incoming, || {
+                self.bell.wait_backoff(Self::ACCEPT_ERROR_BACKOFF);
+            });
+        }
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        {
+            let mut incoming = self.listener.incoming();
+            self.accept_loop(&mut incoming, thread::yield_now);
+        }
+    }
+
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    fn accept_next(&self) -> Option<std::io::Result<AcceptedStream>> {
+        loop {
+            if self.stopping.load(Ordering::Acquire) {
+                return None;
+            }
+            match self.listener.accept() {
+                Ok((stream, _)) => match stream.set_nonblocking(false) {
+                    Ok(()) => return Some(Ok(stream)),
+                    Err(_) => continue,
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    match self.bell.wait_ready(&self.listener) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(error) => return Some(Err(error)),
+                    }
+                }
+                Err(error) => return Some(Err(error)),
+            }
+        }
     }
 
     fn accept_loop(
@@ -202,13 +312,6 @@ impl Acceptor {
             live < self.max_live_sessions
         }
     }
-
-    fn back_off_on_accept_error() {
-        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        std::thread::sleep(Self::ACCEPT_ERROR_BACKOFF);
-        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-        thread::yield_now();
-    }
 }
 
 struct ClientSession {
@@ -262,7 +365,14 @@ impl ClientSession {
         let task_waker = Waker::from(std::sync::Arc::clone(&waker));
         let mut context = Context::from_waker(&task_waker);
         loop {
-            if waker.wait_for(&self.socket, reads.next_wait_timeout())? {
+            let wait_timeout = match (
+                reads.next_wait_timeout(),
+                frames.incomplete_frame_remaining(),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if waker.wait_for(&self.socket, wait_timeout)? {
                 // A frame half come waits for its rest, not the session.
                 if !frames.fill()? {
                     return Ok(());
@@ -270,6 +380,8 @@ impl ClientSession {
                 while let Some(body) = frames.next_frame(FrameSocket::MOST_BYTES)? {
                     reads.take(ClientFrame::decode(body)?)?;
                 }
+            } else {
+                frames.check_incomplete_frame()?;
             }
             reads.run(&mut context);
             // Answered, a going owner's clients would fetch blocks it can't take, then refetch;
@@ -282,7 +394,9 @@ impl ClientSession {
                 .iter()
                 .map(OwnerFrame::encode)
                 .collect();
-            self.socket.send_all(&outgoing)?;
+            if !outgoing.is_empty() {
+                self.socket.send_all(&outgoing)?;
+            }
         }
     }
 }

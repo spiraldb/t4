@@ -34,7 +34,9 @@ pub(in crate::cache) type PlacementMaker =
 enum PlacementSource {
     Clock,
     Given(PlacementMaker),
-    /// Made already for a cache that failed to open: no other policy takes its place.
+    /// Built for a failed open attempt; reused if a later takeover retry succeeds.
+    Ready(Arc<dyn PlacementPolicy>),
+    /// Handed to an opened cache.
     Spent,
 }
 
@@ -122,7 +124,10 @@ impl TierSettings {
         self.disk_files[0].path()
     }
 
-    fn placement(&mut self, disk_chunks: Option<NonZeroU32>) -> Result<Arc<dyn PlacementPolicy>> {
+    fn take_placement(
+        &mut self,
+        disk_chunks: Option<NonZeroU32>,
+    ) -> Result<Arc<dyn PlacementPolicy>> {
         let sizes = TierSizes::new(self.memory_chunks, disk_chunks);
         match std::mem::replace(&mut self.placement, PlacementSource::Spent) {
             PlacementSource::Clock => {
@@ -130,9 +135,16 @@ impl TierSettings {
                 Ok(Arc::new(ClockPolicy::new(self.memory_chunks, disk_chunks)))
             }
             PlacementSource::Given(make) => Ok(make(sizes)),
+            PlacementSource::Ready(policy) => Ok(policy),
             PlacementSource::Spent => Err(Error::InvalidArgument(
                 "the placement policy was spent on a cache that failed to open",
             )),
+        }
+    }
+
+    fn restore_placement(&mut self, policy: Arc<dyn PlacementPolicy>) {
+        if matches!(self.placement, PlacementSource::Spent) {
+            self.placement = PlacementSource::Ready(policy);
         }
     }
 }
@@ -167,18 +179,23 @@ impl InProcessCacheStore {
             NonZeroU32::new(files.chunks().chunk_count())
                 .expect("a disk file holds at least one chunk")
         });
-        let placement = tiers.placement(disk_chunks)?;
+        let placement = tiers.take_placement(disk_chunks)?;
         let clock = tiers.clock.clone().unwrap_or_default();
-        let cache = ObjectCache::open(
+        let cache = match ObjectCache::open(
             tiers.memory_chunks,
             disk,
-            placement,
+            Arc::clone(&placement),
             tiers.max_tracked_paths,
             clock,
             #[cfg(feature = "simulation")]
             open_epoch,
-        )?
-        .with_in_flight_wait_timeout(tiers.in_flight_wait_timeout);
+        ) {
+            Ok(cache) => cache.with_in_flight_wait_timeout(tiers.in_flight_wait_timeout),
+            Err(error) => {
+                tiers.restore_placement(placement);
+                return Err(error);
+            }
+        };
         Ok(Self {
             cache: Arc::new(cache),
             sleep: tiers.sleep.clone(),
@@ -444,5 +461,54 @@ impl<'s> CacheStoreFetch<'s> for FetchedBlocks<'s> {
 
     fn finish(self: Box<Self>) -> BoxFuture<'s, Result<()>> {
         Box::pin(FetchedBlocks::finish(*self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::{InProcessCacheStore, TierSettings};
+    use crate::cache::policy::ClockPolicy;
+    use crate::io::file_system::FileSystem;
+    use crate::io::sync::Arc;
+    use crate::io::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn placement_maker_survives_failed_open_and_is_reused_on_retry() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let made = Arc::clone(&calls);
+            let mut tiers = TierSettings::new(
+                FileSystem::default(),
+                NonZeroU32::MAX,
+                Vec::new(),
+                None,
+                NonZeroU32::MIN,
+                false,
+                Some(Box::new(move |sizes| {
+                    made.fetch_add(1, Ordering::Relaxed);
+                    Arc::new(ClockPolicy::new(NonZeroU32::MIN, sizes.disk_chunks()))
+                })),
+            );
+
+            assert!(
+                InProcessCacheStore::open(&mut tiers).is_err(),
+                "unmappable memory pool fails ObjectCache::open"
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+            tiers.memory_chunks = NonZeroU32::MIN;
+            let opened = InProcessCacheStore::open(&mut tiers);
+            assert!(
+                opened.is_ok(),
+                "retry after failed open must reuse placement instead of bricking with Spent"
+            );
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                1,
+                "FnOnce placement maker runs at most once"
+            );
+        });
     }
 }

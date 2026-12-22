@@ -473,6 +473,16 @@ impl ReadOutput {
         Ok(Self::over_memory(layout, memory))
     }
 
+    #[cfg(any(unix, test))]
+    pub(super) fn new_with_guard(
+        asked: Range<u64>,
+        guard: Box<dyn Any + Send + Sync>,
+    ) -> Result<Self> {
+        let layout = OutputLayout::for_asked(asked.start, asked.end)?;
+        let memory = OutputMemory::new_with_guard(layout.alloc_len(), guard)?;
+        Ok(Self::over_memory(layout, memory))
+    }
+
     /// Allocates page-rounded output and zeroes its head and tail padding, for direct writes
     /// that flush whole pages to disk (`LandedBlock`).
     pub(super) fn new_zeroed_padding(asked: Range<u64>) -> Result<Self> {
@@ -609,7 +619,7 @@ impl ReadOutput {
     }
 
     pub(super) fn into_bytes(self) -> Option<Bytes> {
-        let (memory, at, len) = self.take_filled()?;
+        let (memory, at, len) = self.take_allocated_filled()?;
         if len == 0 {
             return Some(Bytes::new());
         }
@@ -623,8 +633,16 @@ impl ReadOutput {
             self.padding_zeroed,
             "into_padded_bytes requires zeroed padding"
         );
-        let (memory, _, _) = self.take_filled()?;
+        let (memory, _, _) = self.take_allocated_filled()?;
         Some(Bytes::from_owner(PaddedFilledOutput(memory)))
+    }
+
+    fn take_allocated_filled(self) -> Option<(OutputMemory, usize, usize)> {
+        assert!(
+            self.memory.place.is_allocated(),
+            "ReadOutput::over memory cannot become Bytes"
+        );
+        self.take_filled()
     }
 
     fn take_filled(self) -> Option<(OutputMemory, usize, usize)> {
@@ -748,17 +766,29 @@ struct OutputMemory {
 }
 
 enum OutputPlace {
-    Allocated(Layout),
-    #[cfg(any(unix, test))]
-    Kept {
-        _keeper: Box<dyn Any + Send + Sync>,
+    Allocated {
+        layout: Layout,
+        #[cfg(any(unix, test))]
+        _guard: Option<Box<dyn Any + Send + Sync>>,
     },
+    #[cfg(any(unix, test))]
+    Kept { _keeper: Box<dyn Any + Send + Sync> },
+}
+
+impl OutputPlace {
+    fn is_allocated(&self) -> bool {
+        match self {
+            Self::Allocated { .. } => true,
+            #[cfg(any(unix, test))]
+            Self::Kept { .. } => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for OutputPlace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Allocated(layout) => f.debug_tuple("Allocated").field(layout).finish(),
+            Self::Allocated { layout, .. } => f.debug_tuple("Allocated").field(layout).finish(),
             #[cfg(any(unix, test))]
             Self::Kept { .. } => f.debug_struct("Kept").finish_non_exhaustive(),
         }
@@ -771,6 +801,22 @@ unsafe impl Sync for OutputMemory {}
 
 impl OutputMemory {
     fn new(len: usize) -> Result<Self> {
+        Self::allocate(
+            len,
+            #[cfg(any(unix, test))]
+            None,
+        )
+    }
+
+    #[cfg(any(unix, test))]
+    fn new_with_guard(len: usize, guard: Box<dyn Any + Send + Sync>) -> Result<Self> {
+        Self::allocate(len, Some(guard))
+    }
+
+    fn allocate(
+        len: usize,
+        #[cfg(any(unix, test))] guard: Option<Box<dyn Any + Send + Sync>>,
+    ) -> Result<Self> {
         let layout = Layout::from_size_align(len, PAGE_SIZE)
             .map_err(|_| Error::InvalidArgument("an output too large to allocate"))?;
         // SAFETY: the layout is a page or more, never empty.
@@ -783,7 +829,11 @@ impl OutputMemory {
         Ok(Self {
             ptr,
             len,
-            place: OutputPlace::Allocated(layout),
+            place: OutputPlace::Allocated {
+                layout,
+                #[cfg(any(unix, test))]
+                _guard: guard,
+            },
             incomplete: AtomicBool::new(false),
         })
     }
@@ -821,7 +871,7 @@ impl Drop for OutputMemory {
     fn drop(&mut self) {
         match self.place {
             // SAFETY: allocated with this layout, and freed once, here.
-            OutputPlace::Allocated(layout) => unsafe { dealloc(self.ptr.as_ptr(), layout) },
+            OutputPlace::Allocated { layout, .. } => unsafe { dealloc(self.ptr.as_ptr(), layout) },
             #[cfg(any(unix, test))]
             OutputPlace::Kept { .. } => {}
         }
@@ -970,6 +1020,55 @@ mod tests {
         // SAFETY: as above, a page.
         let refused = unsafe { ReadOutput::over(0..2 * PAGE, ptr, PAGE as usize, Box::new(short)) };
         assert!(refused.is_err(), "a page holds no two");
+    }
+
+    #[test]
+    fn guarded_allocated_output_holds_guard_until_last_memory_reference_drops() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        // Lent buffer outlives ReadOutput: guard drops only after the lent buffer drops.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut output =
+            ReadOutput::new_with_guard(0..PAGE, Box::new(DropFlag(Arc::clone(&dropped)))).unwrap();
+        let (lent, fill) = output.lend(0..PAGE).unwrap();
+        drop((output, fill));
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "guard must remain held while a lent AlignedBuf retains OutputMemory"
+        );
+        drop(lent);
+        assert!(dropped.load(Ordering::Acquire));
+
+        // Filled Bytes owns OutputMemory: guard drops only once the returned Bytes drops.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut output =
+            ReadOutput::new_with_guard(0..100, Box::new(DropFlag(Arc::clone(&dropped)))).unwrap();
+        output.copy_in(0, &[0x3C; 100]);
+        let bytes = output.into_bytes().unwrap();
+        assert_eq!(bytes.as_ref(), &[0x3C; 100]);
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "guard must remain held while FilledOutput backs Bytes"
+        );
+        drop(bytes);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    #[should_panic(expected = "ReadOutput::over memory cannot become Bytes")]
+    fn into_bytes_rejects_kept_memory() {
+        let memory = OutputMemory::new(PAGE as usize).unwrap();
+        let ptr = memory.ptr;
+        // SAFETY: `memory` owns one page-aligned page for the lifetime of `output`.
+        let mut output =
+            unsafe { ReadOutput::over(0..PAGE, ptr, PAGE as usize, Box::new(memory)) }.unwrap();
+        output.copy_in(0, &[5; PAGE as usize]);
+        let _ = output.into_bytes();
     }
 
     #[test]

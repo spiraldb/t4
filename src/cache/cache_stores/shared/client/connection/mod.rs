@@ -1,5 +1,5 @@
 use crate::io::sync::Mutex;
-use crate::io::sync::atomic::{AtomicU64, Ordering};
+use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::io::sync::thread::{self, JoinHandle};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -16,7 +16,7 @@ use bytes::Bytes;
 use crate::cache::cache_stores::VersionIdSource;
 use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, ClientRegion, FrameReader, FrameReceiver, FrameSender, FrameSocket, Hello,
-    OwnerAddress, OwnerFrame, PROTOCOL_VERSION, RegionSpan,
+    MAX_OPEN_READS, OwnerAddress, OwnerFrame, PROTOCOL_VERSION, RegionSpan,
 };
 use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 use crate::cache::policy::{Io, IoEvent, ReadPolicy};
@@ -33,6 +33,7 @@ pub(in crate::cache) struct OwnerConnection {
     traffic: std::sync::Arc<Traffic>,
     calls: std::sync::Arc<CallTable>,
     next_read: AtomicU64,
+    open_reads: AtomicUsize,
     number: u64,
     outgoing: FrameSender,
     reader: Option<JoinHandle<()>>,
@@ -160,6 +161,7 @@ impl OwnerConnection {
             traffic,
             calls,
             next_read: AtomicU64::new(0),
+            open_reads: AtomicUsize::new(0),
             number,
             outgoing,
             reader: Some(reader),
@@ -216,8 +218,29 @@ impl OwnerConnection {
         }
     }
 
-    pub(super) fn take_read_number(&self) -> u64 {
-        self.next_read.fetch_add(1, Ordering::Relaxed)
+    /// Soft client-side admission check matching the owner's hard per-session cap so excess
+    /// concurrent reads fall back to remote storage without disconnecting healthy sibling reads.
+    pub(super) fn try_take_read_number(&self) -> Option<u64> {
+        let mut open = self.open_reads.load(Ordering::Acquire);
+        loop {
+            if open >= MAX_OPEN_READS {
+                return None;
+            }
+            match self.open_reads.compare_exchange_weak(
+                open,
+                open + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(self.next_read.fetch_add(1, Ordering::Relaxed)),
+                Err(actual) => open = actual,
+            }
+        }
+    }
+
+    pub(super) fn release_read(&self) {
+        let prev = self.open_reads.fetch_sub(1, Ordering::Release);
+        debug_assert!(prev > 0, "open_reads underflow");
     }
 
     /// None once the owner is gone: it would never come back.
@@ -298,7 +321,9 @@ impl Drop for OwnerConnection {
     fn drop(&mut self) {
         // The sender, a field, stops its writer as it drops after.
         self.socket.shut_down();
-        if let Some(reader) = self.reader.take() {
+        if let Some(reader) = self.reader.take()
+            && thread::current().id() != reader.thread().id()
+        {
             let _ = reader.join();
         }
     }
@@ -330,7 +355,7 @@ impl CallTable {
             table: std::sync::Arc::clone(self),
             number,
             answer,
-            spun: false,
+            allow_spin: true,
         })
     }
 
@@ -388,18 +413,23 @@ pub(super) struct WaitingCall {
     table: std::sync::Arc<CallTable>,
     number: u64,
     answer: Arc<TaskCompletion<OwnerFrame>>,
-    spun: bool,
+    allow_spin: bool,
 }
 
 impl WaitingCall {
+    /// Disables the short pre-sleep spin for calls waiting on remote fetches or in-flight work.
+    pub(super) fn disable_spin(&mut self) {
+        self.allow_spin = false;
+    }
+
     fn poll_once(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         spin: impl FnOnce(&TaskCompletion<OwnerFrame>),
     ) -> Poll<Result<OwnerFrame>> {
         let this = self.get_mut();
-        if !this.spun {
-            this.spun = true;
+        if this.allow_spin {
+            this.allow_spin = false;
             spin(&this.answer);
         }
         this.answer.poll_result(cx)

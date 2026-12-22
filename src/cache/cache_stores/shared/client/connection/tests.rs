@@ -159,7 +159,123 @@ fn waiting_call_spins_only_on_first_pending_poll() {
             Poll::Ready(OwnerFrame::Committed { call: tracked_num })
         );
         assert_eq!(spins.get(), 1);
+
+        // `disable_spin()` suppresses spinning completely on cold-miss / remote-fetch calls.
+        let mut no_spin = table.wait().unwrap();
+        no_spin.disable_spin();
+        let cold_spins = Cell::new(0_usize);
+        for _ in 0..3 {
+            let poll = Pin::new(&mut no_spin).poll_once(&mut cx, |_| {
+                cold_spins.set(cold_spins.get() + 1);
+            });
+            assert!(poll.is_pending());
+        }
+        assert_eq!(cold_spins.get(), 0, "disable_spin must skip spinning");
     });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn owner_frames_keeps_unanswered_calls_alive_past_io_timeout() {
+    use std::time::Duration;
+
+    let (mut owner_end, client_end) = UnixStream::pair().unwrap();
+    let client_socket = FrameSocket::new(client_end)
+        .unwrap()
+        .with_io_timeout(Duration::from_millis(50))
+        .unwrap();
+    client_socket
+        .set_read_timeout(Some(Duration::from_millis(15)))
+        .unwrap();
+
+    let calls = std::sync::Arc::new(CallTable::default());
+    let lent = std::sync::Arc::new(LentSpans::default());
+    let mut waiting = calls.wait().unwrap();
+    let call_number = waiting.number;
+    let reader = OwnerFrames {
+        frames: FrameReceiver::new(client_socket),
+        calls: std::sync::Arc::clone(&calls),
+        lent,
+        reads: Arc::new(FetchRuns::default()),
+        traffic: std::sync::Arc::new(Traffic::default()),
+    };
+    let reader_thread = thread::spawn(move || reader.run());
+
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !calls.owner_gone(),
+        "slow unanswered owner calls must not be killed by an inactivity deadline"
+    );
+    owner_end
+        .write_all(&OwnerFrame::Committed { call: call_number }.encode())
+        .unwrap();
+    drop(owner_end);
+    reader_thread.join().unwrap();
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert_eq!(
+        Pin::new(&mut waiting).poll(&mut cx).map(Result::unwrap),
+        Poll::Ready(OwnerFrame::Committed { call: call_number })
+    );
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn owner_frames_times_out_incomplete_frame_and_preserves_lent_spans() {
+    use std::time::Duration;
+
+    let (mut owner_end, client_end) = UnixStream::pair().unwrap();
+    let client_socket = FrameSocket::new(client_end)
+        .unwrap()
+        .with_io_timeout(Duration::from_millis(50))
+        .unwrap();
+    client_socket
+        .set_read_timeout(Some(Duration::from_millis(15)))
+        .unwrap();
+
+    let region = ClientRegion::make().unwrap();
+    let all = region.free_pages();
+    let calls = std::sync::Arc::new(CallTable::default());
+    let lent = std::sync::Arc::new(LentSpans::default());
+    lent.keep_until_ended(1, vec![region.span(1).unwrap()]);
+    assert_eq!(region.free_pages(), all - 1);
+
+    let mut waiting = calls.wait().unwrap();
+    // Send half of an 8-byte frame length header and stall mid-frame.
+    owner_end.write_all(&100u64.to_le_bytes()[..4]).unwrap();
+    let reader = OwnerFrames {
+        frames: FrameReceiver::new(client_socket),
+        calls: std::sync::Arc::clone(&calls),
+        lent: std::sync::Arc::clone(&lent),
+        reads: Arc::new(FetchRuns::default()),
+        traffic: std::sync::Arc::new(Traffic::default()),
+    };
+    let reader_thread = thread::spawn(move || reader.run());
+    reader_thread.join().unwrap();
+
+    assert!(calls.owner_gone());
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    match Pin::new(&mut waiting).poll(&mut cx) {
+        Poll::Ready(Err(Error::Io(err))) => assert_eq!(err.kind(), io::ErrorKind::BrokenPipe),
+        other => panic!("expected BrokenPipe after mid-frame stall timeout, got {other:?}"),
+    }
+
+    let mut probe = [0_u8; 1];
+    assert_eq!(
+        owner_end.read(&mut probe).unwrap(),
+        0,
+        "timed-out reader shuts down the socket"
+    );
+
+    // Unacknowledged spans must stay left to the owner when LentSpans drops.
+    drop(lent);
+    assert_eq!(
+        region.free_pages(),
+        all - 1,
+        "mid-frame timeout must preserve LentSpans::leave_to_owner safety"
+    );
 }
 
 /// The owner still lands a fetch from a span it was lent, whichever side closed the connection:
@@ -199,4 +315,104 @@ fn a_lent_span_keeps_its_bytes_for_the_owner_past_the_connection() {
             "owner closes first: {owner_closes_first}"
         );
     }
+}
+
+#[test]
+fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
+    use std::task::Wake;
+
+    struct DropConnectionOnWake {
+        connection: Mutex<Option<std::sync::Arc<OwnerConnection>>>,
+        done: crate::io::sync::mpsc::Sender<(thread::ThreadId, bool)>,
+    }
+
+    impl Wake for DropConnectionOnWake {
+        fn wake(self: std::sync::Arc<Self>) {
+            let connection = self
+                .connection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            drop(connection);
+            let _ = self
+                .done
+                .send((thread::current().id(), std::thread::panicking()));
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        #[cfg(not(feature = "shuttle"))]
+        let (owner_end, client_socket) = {
+            let (owner_end, client_end) = UnixStream::pair().unwrap();
+            (owner_end, FrameSocket::new(client_end).unwrap())
+        };
+        #[cfg(feature = "shuttle")]
+        let (owner_end, client_socket) = FrameSocket::pair().unwrap();
+
+        client_socket
+            .set_read_timeout(Some(FrameSocket::RECHECK))
+            .unwrap();
+        let frames = FrameReceiver::new(client_socket.try_clone().unwrap());
+        let connection = std::sync::Arc::new(
+            OwnerConnection::start(
+                client_socket,
+                frames,
+                None,
+                Arc::new(FetchRuns::default()),
+                1,
+            )
+            .unwrap(),
+        );
+        let reader_id = connection
+            .reader
+            .as_ref()
+            .expect("reader thread spawned")
+            .thread()
+            .id();
+        let weak_connection = std::sync::Arc::downgrade(&connection);
+
+        let (done_tx, done_rx) = crate::io::sync::mpsc::channel();
+        let waker = Waker::from(std::sync::Arc::new(DropConnectionOnWake {
+            connection: Mutex::new(Some(std::sync::Arc::clone(&connection))),
+            done: done_tx,
+        }));
+        let mut waiting = connection.calls.wait().unwrap();
+        waiting.disable_spin();
+        assert!(
+            Pin::new(&mut waiting)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        // Leave the waiting call's registered waker as the sole remaining `Arc<OwnerConnection>`.
+        drop((waker, connection));
+        assert_eq!(weak_connection.strong_count(), 1);
+
+        // Closing the owner peer wakes the waiting call inline on `t4-client-reader`.
+        #[cfg(not(feature = "shuttle"))]
+        drop(owner_end);
+        #[cfg(feature = "shuttle")]
+        {
+            owner_end.shut_down();
+            drop(owner_end);
+        }
+
+        #[cfg(not(feature = "shuttle"))]
+        let (woke_on, panicking) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("OwnerConnection::drop on t4-client-reader must not self-join or panic");
+        #[cfg(feature = "shuttle")]
+        let (woke_on, panicking) = done_rx
+            .recv()
+            .expect("OwnerConnection::drop on t4-client-reader must not self-join or panic");
+
+        assert_eq!(woke_on, reader_id);
+        assert!(!panicking);
+        assert!(weak_connection.upgrade().is_none());
+
+        match Pin::new(&mut waiting).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(Err(Error::Io(err))) => assert_eq!(err.kind(), io::ErrorKind::BrokenPipe),
+            other => panic!("expected BrokenPipe error after disconnect, got {other:?}"),
+        }
+    });
 }
