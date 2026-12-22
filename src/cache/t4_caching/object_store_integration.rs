@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
+use std::mem::discriminant;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{OnceLock, PoisonError, Weak};
@@ -349,15 +350,10 @@ impl T4Caching {
     ) -> object_store::Result<GetResult> {
         let known = &self.inner.backend.known;
         let before = known.before(location);
-        let (if_match, if_none_match) = (options.if_match.clone(), options.if_none_match.clone());
+        let conditions = options.clone();
         let answer = self.inner.backend.inner.get_opts(location, options).await;
-        let answer = answer.inspect_err(|error| match (error, &if_none_match) {
-            // Unmodified since a version other than the one kept.
-            (object_store::Error::NotModified { .. }, Some(e_tags)) => {
-                known.forget_if(location, |entry| !entry.is_among(e_tags));
-            }
-            _ => known.forget_on_error(location, if_match.as_deref(), error),
-        })?;
+        let answer =
+            answer.inspect_err(|error| known.forget_on_error(location, &conditions, error))?;
         known.remember(&Arc::new(KnownFile::told_by(location, &answer)), &before);
         Ok(answer)
     }
@@ -791,12 +787,6 @@ impl KnownEntry {
     fn e_tag(&self) -> Option<&str> {
         self.file().meta.e_tag.as_deref()
     }
-
-    /// Whether `e_tags`, as a condition lists them, name its version.
-    fn is_among(&self, e_tags: &str) -> bool {
-        let mut e_tags = e_tags.split(',').map(str::trim);
-        e_tags.any(|e_tag| e_tag == "*" || Some(e_tag) == self.e_tag())
-    }
 }
 
 /// One epoch for every path, plus bounded tracking of paths written through this [`T4Caching`]
@@ -840,7 +830,7 @@ impl WriteState {
 
 /// What was known when a request was sent: its answer is newer.
 struct KnownBefore {
-    kept: Option<Arc<KnownFile>>,
+    kept: Option<KnownEntry>,
     epoch: u64,
 }
 
@@ -897,7 +887,7 @@ impl KnownFiles {
     fn before(&self, location: &Path) -> KnownBefore {
         let writes = self.lock_writes();
         KnownBefore {
-            kept: self.get(location),
+            kept: self.metas.read(Self::key(location), Clone::clone),
             epoch: writes.epoch,
         }
     }
@@ -911,17 +901,21 @@ impl KnownFiles {
     }
 
     /// Keeps `told` where it is surely the newest answer: in place of the very entry kept `before`
-    /// its request, or of none, if nothing was kept then nor written since. Any other entry may
-    /// be newer, and one gone since may have been. Unseen: where nothing was kept before, a newer
-    /// answer both kept and evicted meanwhile.
+    /// its request, or where the store has told nothing, then or since, and nothing was written
+    /// since. Any other answer may be newer, and one gone since may have been. Unseen: where
+    /// nothing was kept before, a newer answer both kept and evicted meanwhile.
     fn remember(&self, told: &Arc<KnownFile>, before: &KnownBefore) {
+        use KnownEntry::Verified;
         let location = &told.meta.location;
         let writes = self.lock_writes();
-        let keeps_told = match (&before.kept, self.get(location)) {
+        let kept = self.metas.read(Self::key(location), Clone::clone);
+        let keeps_told = match (&before.kept, &kept) {
             // Its path wasn't written since: a write forgets the entry.
-            (Some(before), Some(kept)) => Arc::ptr_eq(before, &kept) && !kept.tells_as_much(told),
-            (None, None) => writes.epoch == before.epoch,
-            _ => false,
+            (Some(before), Some(kept)) if Arc::ptr_eq(before.file(), kept.file()) => {
+                !kept.file().tells_as_much(told)
+            }
+            (Some(Verified(_)), _) | (_, Some(Verified(_))) => false,
+            _ => writes.epoch == before.epoch,
         };
         if !keeps_told {
             return;
@@ -981,18 +975,23 @@ impl KnownFiles {
         drop(removed);
     }
 
+    /// Forgets an entry that shows to be of another version than the store's: of it, a read under
+    /// `conditions` wouldn't have failed with `error`.
     fn forget_on_error(
         &self,
         location: &Path,
-        if_match: Option<&str>,
+        conditions: &GetOptions,
         error: &object_store::Error,
     ) {
-        match error {
-            object_store::Error::NotFound { .. } => self.forget_if(location, |_| true),
-            object_store::Error::Precondition { .. } => self.forget_if(location, |entry| {
-                if_match.is_none_or(|e_tags| entry.is_among(e_tags))
-            }),
-            _ => {}
+        use object_store::Error::{NotFound, NotModified, Precondition};
+        if matches!(
+            error,
+            NotFound { .. } | NotModified { .. } | Precondition { .. }
+        ) {
+            self.forget_if(location, |entry| {
+                let failed = conditions.check_preconditions(&entry.file().meta).err();
+                failed.map(|failed| discriminant(&failed)) != Some(discriminant(error))
+            });
         }
     }
 
@@ -1095,11 +1094,9 @@ impl RangeReader for ObjectRead<'_> {
     }
 
     fn failed(&self, error: &object_store::Error) {
-        self.cache.inner.backend.known.forget_on_error(
-            &self.file.meta.location,
-            self.file.meta.e_tag.as_deref(),
-            error,
-        );
+        let known = &self.cache.inner.backend.known;
+        let conditions = GetOptions::new().with_if_match(self.file.meta.e_tag.clone());
+        known.forget_on_error(&self.file.meta.location, &conditions, error);
     }
 }
 
