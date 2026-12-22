@@ -372,6 +372,7 @@ struct TrackedEntry {
     fifo_gen: u64,
     observed_gen: u64,
     provenance: ObjectProvenance,
+    has_attributes: bool,
 }
 
 /// Exact per-path metadata provenance tracker mirroring `KnownFiles` + `BoundedPathMap`
@@ -442,11 +443,23 @@ impl MetadataProvenance {
     /// advancing `observed_gen`; inserting an absent key evicts the oldest live entry when at
     /// capacity (updating `max_evicted_generation` from `observed_gen`) and assigns the new
     /// `current_generation` as both `fifo_gen` and `observed_gen`.
-    fn insert(&mut self, path: Path, provenance: ObjectProvenance) {
+    fn insert_with_attrs(
+        &mut self,
+        path: Path,
+        provenance: ObjectProvenance,
+        has_attributes: bool,
+    ) {
+        if let Some(existing) = self.entries.get(&path)
+            && existing.provenance == provenance
+            && (existing.has_attributes || !has_attributes)
+        {
+            return;
+        }
         if let Some(existing) = self.entries.get_mut(&path) {
             self.current_generation = self.current_generation.wrapping_add(1);
             existing.observed_gen = self.current_generation;
             existing.provenance = provenance;
+            existing.has_attributes = has_attributes;
             return;
         }
         if let Some(cap) = self.max_tracked_paths {
@@ -471,30 +484,31 @@ impl MetadataProvenance {
                 fifo_gen: observed_gen,
                 observed_gen,
                 provenance,
+                has_attributes,
             },
         );
         self.fifo.push_back((observed_gen, path));
     }
 
     /// Mirrors `KnownFiles::remember_listed`: preserves any existing `Verified` entry (returning
-    /// that verified handle instead of replacing it) and installs `Listed(e_tag)` only when the
-    /// path is currently `Absent` or `Listed(_)`.
-    fn open_listed_path(&mut self, path: Path, e_tag: String) {
-        if matches!(
-            self.entries.get(&path).map(|entry| &entry.provenance),
-            Some(ObjectProvenance::Verified(_))
-        ) {
-            return;
+    /// whether that verified handle already carries attributes) and installs `Listed(e_tag)` only
+    /// when the path is currently `Absent` or `Listed(_)`.
+    fn open_listed_path(&mut self, path: Path, e_tag: String) -> bool {
+        if let Some(entry) = self.entries.get(&path)
+            && matches!(entry.provenance, ObjectProvenance::Verified(_))
+        {
+            return entry.has_attributes;
         }
-        self.insert(path, ObjectProvenance::Listed(e_tag));
+        self.insert_with_attrs(path, ObjectProvenance::Listed(e_tag), false);
+        false
     }
 
-    fn open_listed(&mut self, name: ObjectName, e_tag: String) {
-        self.open_listed_path(name.path(), e_tag);
+    fn open_listed(&mut self, name: ObjectName, e_tag: String) -> bool {
+        self.open_listed_path(name.path(), e_tag)
     }
 
     fn observe_verified(&mut self, name: ObjectName, e_tag: String) {
-        self.insert(name.path(), ObjectProvenance::Verified(e_tag));
+        self.insert_with_attrs(name.path(), ObjectProvenance::Verified(e_tag), true);
     }
 
     /// Replays `KnownFiles::remember` with `before_listing` across each listed object in stream
@@ -517,7 +531,11 @@ impl MetadataProvenance {
             if self.max_evicted_generation > before_generation {
                 continue;
             }
-            self.insert(meta.location.clone(), ObjectProvenance::Verified(e_tag));
+            self.insert_with_attrs(
+                meta.location.clone(),
+                ObjectProvenance::Verified(e_tag),
+                false,
+            );
         }
     }
 
@@ -529,6 +547,7 @@ impl MetadataProvenance {
 struct RetainedHandle {
     name: ObjectName,
     e_tag: String,
+    has_attributes: bool,
     handle: FileHandle,
 }
 
@@ -638,12 +657,19 @@ impl CachedStore {
     }
 
     async fn apply_recorded_gets(&mut self) {
+        self.apply_recorded_gets_skipping(None).await;
+    }
+
+    async fn apply_recorded_gets_skipping(&mut self, skip_attributed: Option<(ObjectName, &str)>) {
         let events: Vec<RecordedGet> = std::mem::take(&mut *self.store.gets.lock().unwrap());
         for event in events {
             let Some(name) = ObjectName::from_path(&event.path) else {
                 continue;
             };
             if let Some(e_tag) = event.observed_etag {
+                if skip_attributed == Some((name, e_tag.as_str())) {
+                    continue;
+                }
                 self.provenance.observe_verified(name, e_tag);
             } else if let Some(kind) = event.error_kind {
                 match kind {
@@ -707,7 +733,7 @@ impl CachedStore {
                         self.versions.contains_key(&(name, handle_etag.clone())),
                         "open_listed returned unknown version ({name:?}, {handle_etag})"
                     );
-                    self.provenance.open_listed(name, listed_etag);
+                    let has_attributes = self.provenance.open_listed(name, listed_etag);
                     self.check_handle_memory_probe(&handle, name, &handle_etag, 0..PAGE_SIZE);
                     if self.retained_handles.len() >= 4 {
                         self.retained_handles.remove(0);
@@ -715,6 +741,7 @@ impl CachedStore {
                     self.retained_handles.push(RetainedHandle {
                         name,
                         e_tag: handle_etag,
+                        has_attributes,
                         handle,
                     });
                 }
@@ -954,9 +981,11 @@ impl CachedStore {
             .clone();
         let resolved = GetRange::Bounded(range.clone()).as_range(expected_all.len() as u64);
         let retired = self.retired_since_rebuild.contains(&(name, e_tag.clone()));
+        let has_attributes = self.retained_handles[index].has_attributes;
         self.store.gets.lock().unwrap().clear();
         let result = self.retained_handles[index].handle.read(range, None).await;
-        self.apply_recorded_gets().await;
+        self.apply_recorded_gets_skipping(has_attributes.then_some((name, e_tag.as_str())))
+            .await;
         let still_current = self
             .stored(name)
             .await
