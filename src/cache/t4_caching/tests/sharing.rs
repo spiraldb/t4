@@ -1111,7 +1111,9 @@ fn late_client_provisional_commit_does_not_regress_newer_published_version() {
 
         let v1_gate = Arc::new(ManualGate::default());
         let gate_for_v1 = Arc::clone(&v1_gate);
+        let (v1_entered_tx, v1_entered_rx) = mpsc::channel();
         inner.next_body(move |bytes| {
+            let _ = v1_entered_tx.send(());
             Box::pin(stream::unfold(Some(bytes), move |pending| {
                 let gate = Arc::clone(&gate_for_v1);
                 async move {
@@ -1125,10 +1127,7 @@ fn late_client_provisional_commit_does_not_regress_newer_published_version() {
         let meta_v1_for_a = meta_v1.clone();
         let handle_a =
             crate::io::sync::thread::spawn(move || read_listed(&client_a, &meta_v1_for_a, 0..4096));
-        wait_until(
-            || inner.gets_out_now() == 1,
-            "client_a started remote V1 GET after staging provisional V1",
-        );
+        v1_entered_rx.recv().unwrap();
 
         put(inner.as_ref(), &path, &v2);
         let meta_v2 = listed(&inner, &path);
