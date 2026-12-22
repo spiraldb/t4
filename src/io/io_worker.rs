@@ -580,7 +580,7 @@ mod test {
                 None
             }
 
-            fn wait_for_progress(&mut self, _request_rx: &mpsc::Receiver<WorkerRequest>) {}
+            fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {}
         }
 
         crate::io::test_schedule::TestSchedule::once(|| {
