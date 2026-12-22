@@ -461,3 +461,27 @@ fn a_read_opened_by_listing_tells_its_own_answer_after_one_kept_through_a_write(
         }
     });
 }
+
+#[test]
+fn a_handle_kept_through_many_changes_does_not_hold_every_answer_since() {
+    TestSchedule::once(|| {
+        let (dir, _, store) = cached();
+        let builder = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(4 * MIB)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Bypass));
+        let cache = dir.holding(builder).build().unwrap();
+        store.hold(Some(&Version::new("0", Some("same"), "gzip", 1)));
+        let handle = block_on(cache.open(&OneFileStore::path())).unwrap();
+        for id in 1..=4_096 {
+            store.hold(Some(&Version::new(
+                &id.to_string(),
+                Some("same"),
+                "gzip",
+                1,
+            )));
+            block_on(cache.get_range(&OneFileStore::path(), 0..100)).unwrap();
+        }
+        // Were each answer held by the one before, this would overflow the stack.
+        drop(handle);
+    });
+}
