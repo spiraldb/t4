@@ -3697,6 +3697,8 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
 #[cfg(feature = "shuttle")]
 mod attributes;
 mod bounded_paths;
+#[cfg(feature = "shuttle")]
+mod repeated_e_tags;
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn replaced_log_snapshot_detected_during_compaction_forces_cold_restart() {

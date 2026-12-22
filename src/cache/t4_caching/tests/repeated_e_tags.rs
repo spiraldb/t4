@@ -1,0 +1,301 @@
+//! Which of a store's answers the cache keeps when e_tags don't tell a file's versions apart: S3
+//! gives the same content the same e_tag, and some stores give none.
+
+use object_store::{Attribute, Attributes};
+
+use super::*;
+use crate::io::test_schedule::TestSchedule;
+
+#[derive(Clone, Debug)]
+struct Version {
+    meta: ObjectMeta,
+    encoding: &'static str,
+    data: Bytes,
+}
+
+impl Version {
+    fn new(id: &str, e_tag: Option<&str>, encoding: &'static str, fill: u8) -> Self {
+        Self {
+            meta: ObjectMeta {
+                location: OneFileStore::path(),
+                last_modified: std::time::UNIX_EPOCH.into(),
+                size: 100,
+                e_tag: e_tag.map(str::to_owned),
+                version: Some(id.to_owned()),
+            },
+            encoding,
+            data: file_bytes(100, fill),
+        }
+    }
+}
+
+type AnswerHook = Box<dyn FnOnce() + Send>;
+
+/// Holds one version of one file, `a`.
+#[derive(Default)]
+struct OneFileStore {
+    current: Mutex<Option<Version>>,
+    asked: Mutex<Vec<Asked>>,
+    /// Runs once the next get or HEAD is answered, before the cache has the answer.
+    answered: Mutex<Option<AnswerHook>>,
+}
+
+impl OneFileStore {
+    fn path() -> Path {
+        Path::from("a")
+    }
+
+    fn hold(&self, version: Option<&Version>) {
+        *self.current.lock().unwrap() = version.cloned();
+    }
+
+    fn take_asked(&self) -> Vec<Asked> {
+        std::mem::take(&mut self.asked.lock().unwrap())
+    }
+
+    fn once_answered(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.answered.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn answer(&self, options: &GetOptions) -> object_store::Result<GetResult> {
+        let current = self.current.lock().unwrap().clone();
+        let path = Self::path().to_string();
+        let Some(Version {
+            meta,
+            encoding,
+            data,
+        }) = current
+        else {
+            let source = "deleted".into();
+            return Err(object_store::Error::NotFound { path, source });
+        };
+        if options.if_match.is_some() && options.if_match != meta.e_tag {
+            let source = "changed".into();
+            return Err(object_store::Error::Precondition { path, source });
+        }
+        let range = match &options.range {
+            Some(range) => range.as_range(meta.size).unwrap(),
+            None => 0..meta.size,
+        };
+        let body = data.slice(range.start as usize..range.end as usize);
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(stream::once(async { Ok(body) }).boxed()),
+            meta,
+            range,
+            attributes: Attributes::from_iter([(Attribute::ContentEncoding, encoding)]),
+            extensions: Extensions::new(),
+        })
+    }
+
+    fn listed(&self) -> Vec<ObjectMeta> {
+        let current = self.current.lock().unwrap();
+        current.iter().map(|version| version.meta.clone()).collect()
+    }
+}
+
+impl fmt::Debug for OneFileStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OneFileStore").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for OneFileStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("one file")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for OneFileStore {
+    /// Written by `hold`: the cache only needs to see a write pass.
+    async fn put_opts(
+        &self,
+        _: &Path,
+        _: PutPayload,
+        _: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        Ok(PutResult {
+            e_tag: None,
+            version: None,
+            extensions: Extensions::new(),
+        })
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _: &Path,
+        _: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        unimplemented!()
+    }
+
+    async fn get_opts(&self, _: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        self.asked.lock().unwrap().push(if options.head {
+            Asked::Head
+        } else {
+            Asked::Get(options.range.clone())
+        });
+        let answer = self.answer(&options);
+        let hook = self.answered.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        answer
+    }
+
+    fn delete_stream(
+        &self,
+        _: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        unimplemented!()
+    }
+
+    fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        stream::iter(self.listed().into_iter().map(Ok)).boxed()
+    }
+
+    async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+        Ok(ListResult {
+            objects: self.listed(),
+            common_prefixes: Vec::new(),
+            extensions: Extensions::new(),
+        })
+    }
+
+    async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+        unimplemented!()
+    }
+}
+
+/// A cache that tracks one path, so that opening another forgets `a`'s metadata.
+fn cached() -> (CacheDirectory, T4Caching, Arc<OneFileStore>) {
+    let dir = CacheDirectory::new();
+    let store = Arc::new(OneFileStore::default());
+    let builder = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+        .with_memory_capacity(4 * MIB)
+        .with_max_tracked_paths(1);
+    let cache = dir.holding(builder).build().unwrap();
+    (dir, cache, store)
+}
+
+fn list(cache: &T4Caching) {
+    let listed = cache.list(None).try_collect::<Vec<_>>().now_or_never();
+    listed.expect("listed at once").unwrap();
+}
+
+fn forget(cache: &T4Caching) {
+    let mut other = Version::new("other", Some("other"), "gzip", 0).meta;
+    other.location = Path::from("b");
+    cache.open_listed(other);
+}
+
+/// The version and encoding answered, and the body: a HEAD has none.
+fn read(cache: &T4Caching, head: bool) -> (Option<String>, Attributes, Bytes) {
+    let options = GetOptions::new().with_head(head);
+    let answer = block_on(cache.get_opts(&OneFileStore::path(), options)).unwrap();
+    let (version, attributes) = (answer.meta.version.clone(), answer.attributes.clone());
+    let body = block_on(answer.into_stream().try_collect::<Vec<_>>()).unwrap();
+    (version, attributes, body.into_iter().flatten().collect())
+}
+
+fn answer_of(version: &Version, head: bool) -> (Option<String>, Attributes, Bytes) {
+    let body = if head {
+        Bytes::new()
+    } else {
+        version.data.clone()
+    };
+    let attributes = Attributes::from_iter([(Attribute::ContentEncoding, version.encoding)]);
+    (version.meta.version.clone(), attributes, body)
+}
+
+#[test]
+fn a_late_head_does_not_replace_a_listing_made_since_it_was_sent() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let old = Version::new("1", Some("old"), "gzip", 1);
+        let new = Version::new("2", Some("new"), "zstd", 2);
+        let new_again = Version::new("3", Some("new"), "zstd", 2);
+
+        store.hold(Some(&old));
+        read(&cache, false);
+        forget(&cache);
+        store.hold(Some(&new));
+        list(&cache);
+
+        store.hold(Some(&old));
+        let (meanwhile, behind, listed) = (cache.clone(), Arc::clone(&store), new_again.clone());
+        store.once_answered(move || {
+            forget(&meanwhile);
+            behind.hold(Some(&listed));
+            list(&meanwhile);
+        });
+        assert_eq!(read(&cache, true), answer_of(&old, true), "its own answer");
+        assert_eq!(read(&cache, false), answer_of(&new_again, false));
+    });
+}
+
+#[test]
+fn a_late_first_head_does_not_replace_a_listing_of_the_same_e_tag_or_none() {
+    TestSchedule::once(|| {
+        for e_tag in [None, Some("same")] {
+            let (_dir, cache, store) = cached();
+            let old = Version::new("1", e_tag, "gzip", 1);
+            let new = Version::new("2", e_tag, "zstd", 1);
+            store.hold(Some(&old));
+            let (meanwhile, behind, listed) = (cache.clone(), Arc::clone(&store), new.clone());
+            store.once_answered(move || {
+                behind.hold(Some(&listed));
+                list(&meanwhile);
+            });
+            read(&cache, true);
+            assert_eq!(read(&cache, true), answer_of(&new, true), "{e_tag:?}");
+        }
+    });
+}
+
+#[test]
+fn metadata_and_attributes_are_of_one_answer_when_the_same_bytes_are_written_again() {
+    TestSchedule::once(|| {
+        for forgotten in [false, true] {
+            let (_dir, cache, store) = cached();
+            let old = Version::new("1", Some("same"), "gzip", 1);
+            let new = Version::new("2", Some("same"), "zstd", 1);
+            store.hold(Some(&old));
+            list(&cache);
+            store.hold(Some(&new));
+            if forgotten {
+                let meanwhile = cache.clone();
+                store.once_answered(move || forget(&meanwhile));
+            }
+            for _ in 0..2 {
+                let answer = read(&cache, false);
+                assert_eq!(answer, answer_of(&new, false), "forgotten={forgotten}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_late_head_that_finds_no_file_does_not_forget_one_written_since() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let written = Version::new("2", Some("new"), "zstd", 2);
+        store.hold(Some(&Version::new("1", Some("old"), "gzip", 1)));
+        list(&cache);
+        store.hold(None);
+        let (meanwhile, behind, holds) = (cache.clone(), Arc::clone(&store), written.clone());
+        store.once_answered(move || {
+            let path = OneFileStore::path();
+            let write = meanwhile.put(&path, PutPayload::new()).now_or_never();
+            write.expect("written at once").unwrap();
+            behind.hold(Some(&holds));
+            let head = meanwhile.head(&path).now_or_never();
+            head.expect("answered at once").unwrap();
+        });
+        let late = block_on(cache.head(&OneFileStore::path())).unwrap_err();
+        assert!(matches!(late, object_store::Error::NotFound { .. }));
+        store.take_asked();
+        assert_eq!(read(&cache, true), answer_of(&written, true));
+        assert_eq!(store.take_asked(), []);
+    });
+}
