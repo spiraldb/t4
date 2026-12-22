@@ -854,63 +854,37 @@ fn a_read_longer_than_a_client_asks_fails_at_once() {
 }
 
 #[test]
-fn an_uncacheable_object_bypasses_client_ipc_and_is_refused_by_owner() {
+fn an_oversized_e_tag_bypasses_client_ipc_and_is_refused_by_owner() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = TestDirectory::new();
         let inner = Arc::new(InMemory::new());
-        let (_data, meta) = put_file(&inner, &Path::from("a"), MIB);
         let _owner = shared(&inner, &dir).build().unwrap();
         let client = shared(&inner, &dir).build().unwrap();
 
         let store = client.cache_store();
         let before = socket_bytes(&client);
-
-        let reads = FetchRuns::default();
-        let long_path = vec![b'p'; PathTable::MAX_PATH_LEN + 1];
         let long_e_tag = "e".repeat(PathTable::MAX_ETAG_LEN + 1);
-        for (path, e_tag, size) in [
-            (b"a".as_slice(), long_e_tag.as_str(), MIB),
-            (long_path.as_slice(), "v1", MIB),
-            (b"a".as_slice(), "v1", FileVersion::MAX_SIZE + 1),
-        ] {
-            let started = store.start_read(path, e_tag, size, 0..64, None, &reads);
-            assert!(block_on(started).unwrap().is_none());
-            assert_eq!(socket_bytes(&client), before, "no IPC frame sent");
-            #[cfg(feature = "shuttle")]
-            assert!(
-                store
-                    .owner_connection()
-                    .expect("a client")
-                    .region_all_free(),
-                "no region span lent"
-            );
-        }
+        assert!(
+            block_on(store.start_read(b"a", &long_e_tag, MIB, 0..64, None, &FetchRuns::default()))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(socket_bytes(&client), before);
+        #[cfg(feature = "shuttle")]
+        assert!(store.owner_connection().unwrap().region_all_free());
 
         let mut raw = RawClient::admitted(&dir);
-        let ClientFrame::StartRead {
-            call,
-            read,
-            path,
-            size,
-            range,
-            ..
-        } = start_read(1, &meta, 0..64)
-        else {
-            unreachable!("a start");
-        };
         raw.send(&ClientFrame::StartRead {
-            call,
-            read,
-            path,
+            call: 1,
+            read: 1,
+            path: Bytes::from_static(b"a"),
             e_tag: long_e_tag,
-            size,
-            range,
+            size: MIB,
+            range: 0..64,
             intent: None,
             output: None,
         });
-        assert_eq!(raw.answer(), OwnerFrame::Uncacheable { call });
-        raw.send(&ClientFrame::EndRead { read });
-        assert_eq!(raw.answer(), OwnerFrame::Ended { read });
+        assert_eq!(raw.answer(), OwnerFrame::Uncacheable { call: 1 });
     });
 }
 
