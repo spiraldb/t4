@@ -18,7 +18,6 @@ use url::Url;
 
 use crate::Error;
 use crate::io_latency::{IoLatencies, TimedReads};
-use crate::ktls_transport::KtlsConnector;
 
 /// A directory's URL ends in `/`, as DataFusion reads a table's URL.
 #[derive(Clone, Debug)]
@@ -103,9 +102,6 @@ impl TableLocation {
 /// How a cloud store moves its HTTP.
 #[derive(clap::Args, Debug)]
 pub struct HttpOptions {
-    /// The transport.
-    #[arg(long = "http", value_enum, default_value_t)]
-    transport: HttpTransport,
     /// Run a cloud store's HTTP on a runtime of this many threads of its own.
     #[arg(long = "io-threads")]
     io_threads: Option<NonZeroUsize>,
@@ -117,7 +113,6 @@ pub struct HttpOptions {
 impl HttpOptions {
     pub fn start(&self) -> std::io::Result<StoreHttp> {
         Ok(StoreHttp {
-            transport: self.transport,
             io_threads: self.io_threads.map(IoThreads::start).transpose()?,
             requests_in_flight: self.requests_in_flight,
         })
@@ -125,7 +120,6 @@ impl HttpOptions {
 }
 
 pub struct StoreHttp {
-    transport: HttpTransport,
     io_threads: Option<IoThreads>,
     requests_in_flight: Option<NonZeroUsize>,
 }
@@ -133,7 +127,6 @@ pub struct StoreHttp {
 impl StoreHttp {
     fn connector(&self) -> StoreConnector {
         StoreConnector {
-            transport: self.transport,
             io: self.io_threads.as_ref().map(IoThreads::handle),
         }
     }
@@ -180,29 +173,16 @@ impl Drop for IoThreads {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, ValueEnum)]
-enum HttpTransport {
-    /// object_store's own: reqwest over hyper and rustls.
-    #[default]
-    Reqwest,
-    /// The kernel decrypts, into the body's own buffer (Linux only).
-    Ktls,
-}
-
 #[derive(Debug)]
 struct StoreConnector {
-    transport: HttpTransport,
     io: Option<Handle>,
 }
 
 impl HttpConnector for StoreConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        match (self.transport, &self.io) {
-            (HttpTransport::Reqwest, None) => ReqwestConnector::default().connect(options),
-            (HttpTransport::Reqwest, Some(io)) => {
-                SpawnedReqwestConnector::new(io.clone()).connect(options)
-            }
-            (HttpTransport::Ktls, io) => KtlsConnector::new(io.clone()).connect(options),
+        match &self.io {
+            None => ReqwestConnector::default().connect(options),
+            Some(io) => SpawnedReqwestConnector::new(io.clone()).connect(options),
         }
     }
 }
@@ -357,7 +337,6 @@ mod tests {
 
     fn http(io_threads: Option<usize>, requests_in_flight: Option<usize>) -> StoreHttp {
         HttpOptions {
-            transport: HttpTransport::Reqwest,
             io_threads: io_threads.and_then(NonZeroUsize::new),
             requests_in_flight: requests_in_flight.and_then(NonZeroUsize::new),
         }

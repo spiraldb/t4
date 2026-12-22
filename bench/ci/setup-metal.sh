@@ -2,39 +2,324 @@
 # Tunes a Linux bare-metal benchmark host (e.g. RunsOn c8gd.metal-24xl) for low-variance
 # measurements and mounts/discovers local NVMe instance-store drives for t4's disk tier.
 #
+# Requires verified EC2 NVMe instance-store drives by default (failing closed so CI disk
+# gates never silently benchmark /tmp). Pass --allow-tmp-fallback (or set
+# T4_BENCH_ALLOW_TMP_FALLBACK=true) only for local non-NVMe testing.
+#
 # Writes /tmp/t4-benchmark.env with:
-#   HOUSEKEEPING_CPUS, BENCH_CPUS, T4_BENCH_NVME_DIRS, T4_BENCH_NVME_BACKED
+#   HOUSEKEEPING_CPUS, BENCH_CPUS, IRQ_CPUS, T4_BENCH_NVME_DIRS, T4_BENCH_NVME_BACKED
 set -Eeuo pipefail
 
-if [ "$EUID" -ne 0 ]; then
-    echo "setup-metal.sh must run as root" >&2
-    exit 1
-fi
+SYSFS_ROOT="${T4_SETUP_SYSFS_ROOT:-/sys}"
+PROC_ROOT="${T4_SETUP_PROC_ROOT:-/proc}"
+MICRO_BENCH_MIN_CPUS=16
+MAX_DEDICATED_IRQ_CPUS=16
 
 sysfs_write() {
     [[ -n "${2:-}" && -w "$1" ]] && echo "$2" > "$1" || true
 }
 
 expand_cpulist() {
-    [[ -n "${1:-}" ]] || return 0
-    local parts part
-    IFS=, read -ra parts <<< "$1"
+    local raw="${1:-}"
+    raw="${raw//$'\r'/}"
+    raw="${raw//$'\n'/}"
+    raw="${raw//[[:space:]]/}"
+    [[ -n "$raw" ]] || return 0
+    local parts part start end
+    IFS=, read -ra parts <<< "$raw"
     for part in "${parts[@]}"; do
         if [[ "$part" == *-* ]]; then
-            seq "${part%-*}" "${part#*-}"
+            start="${part%-*}"
+            end="${part#*-}"
+            [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ && "$start" -le "$end" ]] || return 1
+            seq "$start" "$end"
         else
+            [[ "$part" =~ ^[0-9]+$ ]] || return 1
             echo "$part"
         fi
     done
 }
 
-# 1. Stabilize CPU clocks and kernel VM/scheduler behavior.
+# Partition CPUs between housekeeping, benchmarks, and NIC/NVMe MSI IRQs.
+# Guarantees disjoint, non-empty BENCH_CPUS and IRQ_CPUS (never overlapping on hosts with >2 CPUs,
+# and failing closed whenever disjoint sets cannot be formed).
+partition_cpus() {
+    local sys_cpu="${SYSFS_ROOT}/devices/system/cpu"
+    local sys_node="${SYSFS_ROOT}/devices/system/node"
+    local online_raw=""
+    online_raw="$(cat "${sys_cpu}/online" 2>/dev/null || true)"
+    local online_expanded=""
+    if ! online_expanded="$(expand_cpulist "$online_raw")" || [[ -z "$online_expanded" ]]; then
+        echo "setup-metal.sh: error: unreadable or invalid online CPU list '${online_raw}'" >&2
+        return 1
+    fi
+
+    local online_cpu_arr=()
+    local cpu
+    while IFS= read -r cpu; do
+        [[ -n "$cpu" ]] && online_cpu_arr+=("$cpu")
+    done < <(printf '%s\n' "$online_expanded" | sort -un)
+
+    if [[ ${#online_cpu_arr[@]} -lt 2 ]]; then
+        echo "setup-metal.sh: error: need at least 2 online CPUs to form disjoint BENCH_CPUS and IRQ_CPUS (online='${online_raw}')" >&2
+        return 1
+    fi
+
+    local node_dirs=("${sys_node}"/node[0-9]*)
+    HOUSEKEEPING_CPUS=""
+    BENCH_CPUS=""
+    if [[ ${#node_dirs[@]} -gt 1 && -r "${node_dirs[1]:-}/cpulist" ]]; then
+        BENCH_CPUS="$(cat "${sys_node}/node0/cpulist")"
+        HOUSEKEEPING_CPUS="$(cat "${sys_node}"/node[1-9]*/cpulist | paste -sd, -)"
+    else
+        local candidates=()
+        local sib01="" sib0="" expanded=""
+        sib01="$(cat "${sys_cpu}"/cpu{0,1}/topology/thread_siblings_list 2>/dev/null | paste -sd, - || true)"
+        sib0="$(cat "${sys_cpu}/cpu0/topology/thread_siblings_list" 2>/dev/null || true)"
+        if [[ -n "$sib01" ]] && expanded="$(expand_cpulist "$sib01" 2>/dev/null)" && [[ -n "$expanded" ]]; then
+            candidates+=("$(printf '%s\n' "$expanded" | sort -un | paste -sd, -)")
+        fi
+        if [[ -n "$sib0" ]] && expanded="$(expand_cpulist "$sib0" 2>/dev/null)" && [[ -n "$expanded" ]]; then
+            candidates+=("$(printf '%s\n' "$expanded" | sort -un | paste -sd, -)")
+        fi
+        if [[ ${#online_cpu_arr[@]} -gt 2 ]]; then
+            # On hosts with > 2 CPUs (e.g. wide SMT cores or missing topology files), fall back to
+            # dedicating the first online CPU to housekeeping/IRQs so bench and IRQ sets stay disjoint.
+            candidates+=("${online_cpu_arr[0]}")
+        fi
+
+        local cand
+        local bench=()
+        for cand in "${candidates[@]+"${candidates[@]}"}"; do
+            [[ -n "$cand" ]] || continue
+            bench=()
+            for cpu in "${online_cpu_arr[@]}"; do
+                [[ ",$cand," == *",$cpu,"* ]] || bench+=("$cpu")
+            done
+            if [[ ${#bench[@]} -gt 0 ]]; then
+                HOUSEKEEPING_CPUS="$cand"
+                BENCH_CPUS="$(IFS=,; echo "${bench[*]}")"
+                break
+            fi
+        done
+    fi
+
+    local hk_expanded="" bench_expanded=""
+    if ! hk_expanded="$(expand_cpulist "$HOUSEKEEPING_CPUS")" || [[ -z "$hk_expanded" ]] \
+        || ! bench_expanded="$(expand_cpulist "$BENCH_CPUS")" || [[ -z "$bench_expanded" ]]; then
+        echo "setup-metal.sh: error: cannot form disjoint non-empty BENCH_CPUS ('${BENCH_CPUS}') and HOUSEKEEPING_CPUS ('${HOUSEKEEPING_CPUS}') from online='${online_raw}'" >&2
+        return 1
+    fi
+
+    housekeeping_cpu_arr=()
+    while IFS= read -r cpu; do
+        [[ -n "$cpu" ]] && housekeeping_cpu_arr+=("$cpu")
+    done < <(printf '%s\n' "$hk_expanded" | sort -un)
+
+    bench_cpu_arr=()
+    while IFS= read -r cpu; do
+        [[ -n "$cpu" ]] && bench_cpu_arr+=("$cpu")
+    done < <(printf '%s\n' "$bench_expanded" | sort -un)
+
+    irq_cpu_arr=()
+    if [[ ${#housekeeping_cpu_arr[@]} -ge 8 ]]; then
+        # Multi-NUMA (or wide housekeeping pool): keep all IRQs on HOUSEKEEPING_CPUS.
+        irq_cpu_arr=("${housekeeping_cpu_arr[@]}")
+    elif [[ ${#bench_cpu_arr[@]} -gt $MICRO_BENCH_MIN_CPUS ]]; then
+        # Single-NUMA host with spare higher cores beyond the 16 microbench cores:
+        # carve up to MAX_DEDICATED_IRQ_CPUS from the top of the bench pool so NIC/NVMe
+        # completions get dedicated cores while staying strictly off BENCH_CPUS.
+        local spare=$(( ${#bench_cpu_arr[@]} - MICRO_BENCH_MIN_CPUS ))
+        local irq_count=$(( spare < MAX_DEDICATED_IRQ_CPUS ? spare : MAX_DEDICATED_IRQ_CPUS ))
+        local keep_bench=$(( ${#bench_cpu_arr[@]} - irq_count ))
+        irq_cpu_arr=("${bench_cpu_arr[@]:keep_bench:irq_count}")
+        bench_cpu_arr=("${bench_cpu_arr[@]:0:keep_bench}")
+    else
+        # Small single-NUMA host: keep NIC/NVMe IRQs on HOUSEKEEPING_CPUS, off BENCH_CPUS.
+        irq_cpu_arr=("${housekeeping_cpu_arr[@]}")
+    fi
+
+    if [[ ${#bench_cpu_arr[@]} -eq 0 || ${#irq_cpu_arr[@]} -eq 0 ]]; then
+        echo "setup-metal.sh: error: cannot form disjoint non-empty BENCH_CPUS and IRQ_CPUS (online='${online_raw}')" >&2
+        return 1
+    fi
+
+    HOUSEKEEPING_CPUS="$(IFS=,; echo "${housekeeping_cpu_arr[*]}")"
+    BENCH_CPUS="$(IFS=,; echo "${bench_cpu_arr[*]}")"
+    IRQ_CPUS="$(IFS=,; echo "${irq_cpu_arr[*]}")"
+
+    local bench_csv=",$BENCH_CPUS,"
+    for cpu in "${irq_cpu_arr[@]}"; do
+        if [[ "$bench_csv" == *",$cpu,"* ]]; then
+            echo "setup-metal.sh: error: CPU ${cpu} overlaps BENCH_CPUS ('${BENCH_CPUS}') and IRQ_CPUS ('${IRQ_CPUS}')" >&2
+            return 1
+        fi
+    done
+}
+
+# Write a single CPU target to an IRQ's smp_affinity_list without creating missing files.
+# Exit codes: 0 = written, 2 = EIO/EPERM (kernel-managed IRQD_AFFINITY_MANAGED vector), 1 = error.
+write_irq_affinity() {
+    local affinity_file="$1"
+    local target_cpu="$2"
+    python3 - "$affinity_file" "$target_cpu" <<'PY'
+import errno, os, sys
+
+path, cpu = sys.argv[1], sys.argv[2]
+payload = f"{cpu}\n".encode()
+try:
+    fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
+    try:
+        written = os.write(fd, payload)
+        if written != len(payload):
+            raise OSError(f"short write ({written}/{len(payload)} bytes)")
+    finally:
+        os.close(fd)
+except OSError as exc:
+    # Linux 7.0 returns EPERM (older kernels EIO) on kernel-managed blk-mq NVMe vectors;
+    # setup-metal.sh runs strictly as EUID 0, whereas read-only file mode errors return EACCES.
+    if exc.errno in (errno.EIO, errno.EPERM):
+        sys.exit(2)
+    sys.stderr.write(f"{exc}\n")
+    sys.exit(1)
+PY
+}
+
+# Spread active NIC and NVMe completion IRQs across IRQ_CPUS (off BENCH_CPUS), skipping
+# kernel-managed IRQD_AFFINITY_MANAGED vectors (EIO/EPERM on write), fail closed on any other
+# affinity write failure or smp_affinity_list readback overlap with BENCH_CPUS, and move
+# remaining IRQs to HOUSEKEEPING_CPUS.
+assign_and_verify_dedicated_irqs() {
+    local proc_irq="${PROC_ROOT}/irq"
+    local bench_csv=",$BENCH_CPUS,"
+    local dedicated_irqs_csv=","
+    local irq_idx=0
+    local enumerated_irqs=0
+    local verified_irqs=0
+    local managed_irqs=0
+    local failures=0
+    local msi irq target_cpu affinity_file aff_raw aff_cpus cpu irq_failed
+    local write_rc write_err
+
+    for msi in "${SYSFS_ROOT}"/class/net/*/device/msi_irqs/* "${SYSFS_ROOT}"/class/nvme/*/device/msi_irqs/*; do
+        [[ -e "$msi" ]] || continue
+        irq="${msi##*/}"
+        [[ "$dedicated_irqs_csv" == *",$irq,"* ]] && continue
+        dedicated_irqs_csv+="${irq},"
+        enumerated_irqs=$((enumerated_irqs + 1))
+
+        if [[ ! "$irq" =~ ^[0-9]+$ ]]; then
+            echo "setup-metal.sh: error: invalid NIC/NVMe MSI IRQ name '${irq}' from ${msi}" >&2
+            failures=$((failures + 1))
+            continue
+        fi
+
+        affinity_file="${proc_irq}/${irq}/smp_affinity_list"
+        if [[ ! -e "$affinity_file" || ! -r "$affinity_file" ]]; then
+            echo "setup-metal.sh: error: active NIC/NVMe IRQ ${irq} lacks readable ${affinity_file}" >&2
+            failures=$((failures + 1))
+            continue
+        fi
+
+        target_cpu="${irq_cpu_arr[irq_idx % ${#irq_cpu_arr[@]}]}"
+
+        write_rc=0
+        write_err="$(write_irq_affinity "$affinity_file" "$target_cpu" 2>&1)" || write_rc=$?
+        if [[ "$write_rc" -eq 2 ]]; then
+            managed_irqs=$((managed_irqs + 1))
+            continue
+        elif [[ "$write_rc" -ne 0 ]]; then
+            echo "setup-metal.sh: error: failed to write CPU '${target_cpu}' to ${affinity_file}${write_err:+: ${write_err}}" >&2
+            failures=$((failures + 1))
+            continue
+        fi
+        irq_idx=$((irq_idx + 1))
+
+        # Linux 7.0 returns EPERM (older kernels EIO) on kernel-managed vectors; on x86_64 APIC
+        # with CONFIG_GENERIC_PENDING_IRQ, smp_affinity_list updates synchronously while
+        # effective_affinity_list updates lazily on the next interrupt, so verify smp_affinity_list.
+        irq_failed=0
+        if [[ ! -r "$affinity_file" ]]; then
+            echo "setup-metal.sh: error: ${affinity_file} is not readable for verification" >&2
+            failures=$((failures + 1))
+            irq_failed=1
+        else
+            aff_raw="$(cat "$affinity_file")"
+            if ! aff_cpus="$(expand_cpulist "$aff_raw")" || [[ -z "$aff_cpus" ]]; then
+                echo "setup-metal.sh: error: IRQ ${irq} (${affinity_file}) returned invalid affinity list '${aff_raw}'" >&2
+                failures=$((failures + 1))
+                irq_failed=1
+            else
+                while IFS= read -r cpu; do
+                    [[ -n "$cpu" ]] || continue
+                    if [[ "$bench_csv" == *",$cpu,"* ]]; then
+                        echo "setup-metal.sh: error: active NIC/NVMe IRQ ${irq} (${affinity_file}='${aff_raw}') overlaps BENCH_CPUS ('${BENCH_CPUS}') on CPU ${cpu}" >&2
+                        failures=$((failures + 1))
+                        irq_failed=1
+                        break
+                    fi
+                done <<< "$aff_cpus"
+            fi
+        fi
+
+        if [[ "$irq_failed" -eq 0 ]]; then
+            verified_irqs=$((verified_irqs + 1))
+        fi
+    done
+
+    if [[ "$failures" -gt 0 ]]; then
+        echo "setup-metal.sh: error: ${failures} NIC/NVMe IRQ affinity assignment/verification failure(s) (${verified_irqs}/${enumerated_irqs} verified, ${managed_irqs} kernel-managed)" >&2
+        return 1
+    fi
+
+    local f
+    for f in "${proc_irq}"/[0-9]*/smp_affinity_list; do
+        [[ -e "$f" ]] || continue
+        irq="${f#${proc_irq}/}"
+        irq="${irq%%/*}"
+        [[ "$dedicated_irqs_csv" == *",$irq,"* ]] && continue
+        echo "$HOUSEKEEPING_CPUS" > "$f" 2>/dev/null || true
+    done
+}
+
+main() {
+ALLOW_TMP_FALLBACK="${T4_BENCH_ALLOW_TMP_FALLBACK:-false}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --allow-tmp-fallback)
+            ALLOW_TMP_FALLBACK="true"
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: setup-metal.sh [--allow-tmp-fallback]" >&2
+            exit 0
+            ;;
+        *)
+            echo "setup-metal.sh: unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ "$EUID" -ne 0 ]; then
+    echo "setup-metal.sh must run as root" >&2
+    exit 1
+fi
+
+# 1. Stabilize CPU clocks, disable deep C-states, and tune kernel VM/scheduler behavior.
 sysfs_write /sys/devices/system/cpu/intel_pstate/no_turbo 1
 sysfs_write /sys/devices/system/cpu/cpufreq/boost 0
 for policy in /sys/devices/system/cpu/cpufreq/policy*; do
     [[ -d "$policy" ]] || continue
     sysfs_write "$policy/scaling_governor" performance
+    sysfs_write "$policy/energy_performance_preference" performance
     sysfs_write "$policy/scaling_min_freq" "$(cat "$policy/scaling_max_freq" 2>/dev/null || true)"
+done
+
+# Disable deeper cpuidle C-states (state1+) so core wake latency does not pollute QD=1 / tail runs.
+for state_disable in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
+    [[ -w "$state_disable" ]] || continue
+    sysfs_write "$state_disable" 1
 done
 
 sysctl -w vm.swappiness=0 >/dev/null || true
@@ -71,46 +356,11 @@ root soft memlock unlimited
 root hard memlock unlimited
 EOF
 
-# 2. Split CPUs between housekeeping and benchmarks.
-node_dirs=(/sys/devices/system/node/node[0-9]*)
-if [[ ${#node_dirs[@]} -gt 1 && -r "${node_dirs[1]:-}/cpulist" ]]; then
-    BENCH_CPUS="$(cat /sys/devices/system/node/node0/cpulist)"
-    HOUSEKEEPING_CPUS="$(cat /sys/devices/system/node/node[1-9]*/cpulist | paste -sd, -)"
-else
-    HOUSEKEEPING_CPUS="$(expand_cpulist "$(cat /sys/devices/system/cpu/cpu{0,1}/topology/thread_siblings_list 2>/dev/null | paste -sd, -)" | sort -un | paste -sd, -)"
-    if [[ -z "$HOUSEKEEPING_CPUS" ]]; then
-        HOUSEKEEPING_CPUS="0"
-    fi
-    bench=()
-    for cpu in $(expand_cpulist "$(cat /sys/devices/system/cpu/online)"); do
-        [[ ",$HOUSEKEEPING_CPUS," == *",$cpu,"* ]] || bench+=("$cpu")
-    done
-    BENCH_CPUS="$(IFS=,; echo "${bench[*]}")"
-fi
-
-# Spread NIC and NVMe completion IRQs across BENCH_CPUS; move all other IRQs to HOUSEKEEPING_CPUS.
-declare -A BENCH_IRQS=()
-bench_cpu_arr=()
-while IFS= read -r cpu; do
-    [[ -n "$cpu" ]] && bench_cpu_arr+=("$cpu")
-done < <(expand_cpulist "$BENCH_CPUS")
-
-irq_idx=0
-for msi in /sys/class/net/*/device/msi_irqs/* /sys/class/nvme/*/device/msi_irqs/*; do
-    [[ -e "$msi" && ${#bench_cpu_arr[@]} -gt 0 ]] || continue
-    irq="${msi##*/}"
-    BENCH_IRQS["$irq"]=1
-    echo "${bench_cpu_arr[irq_idx % ${#bench_cpu_arr[@]}]}" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
-    irq_idx=$((irq_idx + 1))
-done
-
-for f in /proc/irq/[0-9]*/smp_affinity_list; do
-    [[ -e "$f" ]] || continue
-    irq="${f#/proc/irq/}"
-    irq="${irq%%/*}"
-    [[ -n "${BENCH_IRQS[$irq]:-}" ]] && continue
-    echo "$HOUSEKEEPING_CPUS" > "$f" 2>/dev/null || true
-done
+# 2. Split CPUs between housekeeping, benchmarks, and NIC/NVMe MSI IRQs, then assign and
+# verify smp_affinity_list for every active NIC/NVMe IRQ (failing closed on any failure
+# or overlap with BENCH_CPUS).
+partition_cpus
+assign_and_verify_dedicated_irqs
 
 if command -v python3 >/dev/null 2>&1; then
     wq_mask="$(expand_cpulist "$HOUSEKEEPING_CPUS" \
@@ -264,17 +514,23 @@ if [[ ${#raw_nvmes[@]} -gt 0 ]]; then
 fi
 
 if [[ ${#nvme_dirs[@]} -eq 0 ]]; then
-    echo "setup-metal.sh: no EC2 NVMe instance-store drives found; falling back to /tmp/t4-bench-disk/0" >&2
-    mkdir -p /tmp/t4-bench-disk/0
-    chmod 1777 /tmp/t4-bench-disk/0
-    nvme_dirs=(/tmp/t4-bench-disk/0)
-    nvme_backed="false"
+    if [[ "$ALLOW_TMP_FALLBACK" == "true" || "$ALLOW_TMP_FALLBACK" == "1" ]]; then
+        echo "setup-metal.sh: no EC2 NVMe instance-store drives found; falling back to /tmp/t4-bench-disk/0 (--allow-tmp-fallback)" >&2
+        mkdir -p /tmp/t4-bench-disk/0
+        chmod 1777 /tmp/t4-bench-disk/0
+        nvme_dirs=(/tmp/t4-bench-disk/0)
+        nvme_backed="false"
+    else
+        echo "setup-metal.sh: error: no verified Amazon EC2 NVMe instance-store drives found (pass --allow-tmp-fallback or set T4_BENCH_ALLOW_TMP_FALLBACK=true for local non-NVMe testing)" >&2
+        exit 1
+    fi
 fi
 
 T4_BENCH_NVME_DIRS="$(IFS=:; echo "${nvme_dirs[*]}")"
 cat > /tmp/t4-benchmark.env <<EOF
 HOUSEKEEPING_CPUS=$HOUSEKEEPING_CPUS
 BENCH_CPUS=$BENCH_CPUS
+IRQ_CPUS=$IRQ_CPUS
 T4_BENCH_NVME_DIRS=$T4_BENCH_NVME_DIRS
 T4_BENCH_NVME_BACKED=$nvme_backed
 EOF
@@ -282,3 +538,8 @@ chmod 0644 /tmp/t4-benchmark.env
 
 echo "Benchmark machine configured:"
 cat /tmp/t4-benchmark.env
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

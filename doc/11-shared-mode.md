@@ -317,14 +317,14 @@ IPC overhead for its own reads.
 | Linux `c7i.8xlarge`, sleep on block (17 Nov 2026) | 1.18–1.26 µs | 42.2–44.6 µs | 21.5–21.9 µs | 363–462 µs |
 | Linux `c7i.8xlarge`, `SpinWait` 100 µs (17 Nov 2026) | 1.18–1.26 µs | 42.2–44.6 µs | 8.6–8.8 µs | 53.3–54.7 µs |
 
-*Current bare-metal baseline (`bench/baselines/README.md`, `c8gd.metal-24xl`
-Graviton4, Dec 2026).* In the paired same-host comparison (`c781563` to
-`07d4248`), zero-copy `CallerPins` cut `owner_reads_hot/1048576` from
-29.43 µs to 291.7 ns (-99.0%). Over the same pair, `owner_reads_hot/4096`
-dropped from 1.21 µs to 285.5 ns (-76.5%), matching unshared reads. On the
-`623f907` baseline (21 Dec 2026), owner hot reads measure 234.4 ns at 4 KiB
-and 235.7 ns at 1 MiB. Client hot reads measure 9.25 µs at 4 KiB and
-31.86 µs at 1 MiB.
+*Bare-metal release reference (`bench/baselines/README.md`, `c8gd.metal-24xl`
+Graviton4).* In the retained `v0.3.2` snapshot
+(`bench/baselines/c781563-v0.3.2.json`, before zero-copy `CallerPins`), hot
+owner reads took 1.21 µs at 4 KiB and 29.43 µs at 1 MiB; hot client reads
+took 8.90 µs at 4 KiB and 31.99 µs at 1 MiB. Zero-copy `CallerPins` cut hot
+owner reads to ~235–290 ns at both 4 KiB and 1 MiB, matching unshared reads.
+Paired same-host runs on `c8gd.metal-24xl` track regressions against this
+baseline.
 
 ## Rejected
 

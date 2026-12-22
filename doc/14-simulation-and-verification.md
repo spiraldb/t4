@@ -160,9 +160,9 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
   - `required` is the single branch-ruleset gate aggregating all jobs above.
 - `.github/workflows/fuzz.yml` runs Mondays at 10:00 UTC (and on `workflow_dispatch`) for the 6 libFuzzer targets, `shuttle-fresh-seeds`, and `ephyra-fresh-seed`.
 - `.github/workflows/benchmarks.yml` and `.github/workflows/benchmarks-trigger.yml` manage paired bare-metal benchmarks:
-  - The workflows run on RunsOn `c8gd.metal-24xl` (ARM64 Graviton4 with local NVMe RAID0) for `benchmark`-labeled internal PRs, benchmark-relevant `merge_group` batches, and daily `main` triggers (`benchmarks-trigger.yml`).
-  - The runner compares base and head on the same host against a default 10% regression threshold. If any suite exceeds the threshold, the workflow re-runs only the regressed suites symmetrically on the same host (`confirm-retry`) before failing the gate.
-  - The runner records informational drift against the latest snapshot in `bench/baselines/` (`bench/baselines/README.md`).
+  - The workflows run on RunsOn `c8gd.metal-24xl` (ARM64 Graviton4 with local NVMe RAID0) for `benchmark`-labeled internal PRs, benchmark-relevant `merge_group` batches, and daily `main` runs (`benchmarks-trigger.yml`).
+  - Each run compares base and head symmetrically on the same host in a single pass. It fails closed on regressions beyond the 10% threshold (subject to 5.0 ns and 0.25 ms noise floors), on missing benchmarks, or when no gated metric is compared. Gated metrics include `net_straggler_raced` (`p99_ns`) and `compaction_path_churn` (`durable_gb_per_s`).
+  - The retained `v0.3.2` snapshot (`bench/baselines/c781563-v0.3.2.json`, `bench/baselines/README.md`) records the release reference; checked-in `main` snapshots track informational drift.
 
 ## Code map
 

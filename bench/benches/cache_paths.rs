@@ -42,7 +42,7 @@ const REMOTE_TRY_READ_SIZES: [u64; 3] = [64, 4 << 10, 1 << 20];
 const SINGLE_BLOCK_READ_SIZES: [u64; 2] = [4 << 10, 1 << 20];
 const POOLED_FIXTURES: usize = 5;
 const POOLED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
-const SINGLE_BLOCK_SAMPLE_SIZE: u32 = 16;
+const SINGLE_BLOCK_SAMPLE_SIZE: u32 = 64;
 const MULTI_BLOCK_COPY_SAMPLE_SIZE: u32 = 1;
 const TRY_READ_MISS_SAMPLE_SIZE: u32 = 128;
 const PINS_EXHAUSTED_FIXTURES: usize = 32;
@@ -390,11 +390,11 @@ impl ColdFixture {
 
 // Pool 5 live WarmFixture instances so the 2 MiB multi-block copy fallback (and zero-copy
 // sizes) rotate across distinct physical-page layouts instead of locking onto a single fixture's
-// L2/THP placement. Pin sample_size=16 across the sub-microsecond single-block zero-copy sizes so
-// an occasional first-sample page fault or scheduler tick (> ~3 µs on ARM CNTVCT_EL0) cannot
-// freeze Divan's auto-tuner at sample_size=1, while keeping sample_size=1 on the 2 MiB
-// multi-block copy fallback so every sample rotates to the next pooled fixture (`--smoke` CLI
-// flags still override both).
+// L2/THP placement. Pin sample_size=SINGLE_BLOCK_SAMPLE_SIZE (64) across the single-block sizes
+// so sub-microsecond ops run >10 µs per sample (>300× ARM CNTVCT_EL0 precision) and an occasional
+// first-sample page fault or scheduler tick cannot freeze Divan's auto-tuner at sample_size=1,
+// while keeping sample_size=1 on the 2 MiB multi-block copy fallback so every sample rotates to
+// the next pooled fixture (`--smoke` CLI flags still override both).
 mod warm_ram_read {
     use super::*;
 
@@ -611,9 +611,9 @@ impl<T> Drop for FixtureLease<'_, T> {
 // Pool 32 live memory-only PinsExhaustedFixture instances across 128 rounds (4 rounds per fixture)
 // instead of 5 so the 1 MiB -> 1 MiB copy fallback averages across 32 independent physical-page
 // pairings on Graviton4's 2 MiB 8-way L2 cache boundary (shrinking median page-coloring jitter
-// below the 10% gate without shifting the baseline regime). Pin sample_size=16 so an occasional
-// first-sample allocation fault cannot freeze Divan's auto-tuner at sample_size=1 on the 4 KiB
-// case (CLI `--sample-count` / `--sample-size` still override in `--smoke`).
+// below the 10% gate without shifting the baseline regime). Pin sample_size=SINGLE_BLOCK_SAMPLE_SIZE
+// (64) so an occasional first-sample allocation fault cannot freeze Divan's auto-tuner at
+// sample_size=1 on the 4 KiB case (CLI `--sample-count` / `--sample-size` still override in `--smoke`).
 #[divan::bench(
     args = SINGLE_BLOCK_READ_SIZES,
     sample_count = PINS_EXHAUSTED_SAMPLE_COUNT,
@@ -778,8 +778,8 @@ impl Drop for T4WriteThroughFixture {
 
 // Pool 5 live write-through fixtures (5 × 16 MiB) so the 1 MiB copy path rotates across distinct
 // source payloads and physical-page / L2-cache layouts instead of locking onto one 1 MiB buffer's
-// THP or L2-set placement. Pin sample_size=16 so Divan's auto-tuner cannot freeze at sample_size=1
-// on 4 KiB writes (overridden by `--smoke`).
+// THP or L2-set placement. Pin sample_size=SINGLE_BLOCK_SAMPLE_SIZE (64) so Divan's auto-tuner
+// cannot freeze at sample_size=1 on 4 KiB writes (overridden by `--smoke`).
 #[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn remote_admit_committed_try_read(bencher: Bencher, len: u64) {
     let pool = FixturePool::new(POOLED_FIXTURES, || RemoteWriteThroughFixture::new(len));

@@ -1,4 +1,10 @@
 name: Benchmarks
+run-name: >-
+  Benchmarks [suite=${{ inputs.suite || 'all' }}] [${{
+    (github.event_name != 'workflow_dispatch' || inputs.compare_base != '') && 'paired' || 'unpaired'
+  }}]${{
+    github.event_name == 'workflow_dispatch' && inputs.fail_on_regression == false && ' [advisory]' || ''
+  }}
 
 # Main-branch runs are scheduled daily by `.github/workflows/benchmarks-trigger.yml` (at most once
 # per 24 hours when code or benchmark paths change). PRs opt in via the `benchmark`
@@ -360,12 +366,8 @@ jobs:
             exit 1
           fi
           keep_temp_dirs="$(python3 "$RUNNER_TEMP/bench-ci/run-suite.py" check-paired-retention \
-            --base-target-dir "$RUNNER_TEMP/bins-base" \
-            --head-target-dir "$RUNNER_TEMP/bins-head" \
-            --nvme-dirs "$(IFS=':'; echo "${resolved_dirs[*]}")" \
-            --suite "$SUITE")"
+            --nvme-dirs "$(IFS=':'; echo "${resolved_dirs[*]}")")"
           {
-            echo "T4_BENCH_RESOLVED_NVME_DIRS=$(IFS=':'; echo "${resolved_dirs[*]}")"
             echo "T4_BENCH_BASE_DIRS=$(IFS=':'; echo "${base_dirs[*]}")"
             echo "T4_BENCH_HEAD_DIRS=$(IFS=':'; echo "${head_dirs[*]}")"
             echo "T4_BENCH_PRECONDITION_DIRS=$(IFS=':'; echo "${precondition_dirs[*]+"${precondition_dirs[*]}"}")"
@@ -480,164 +482,8 @@ jobs:
             "${extra[@]}" || rc=$?
           if [[ "$rc" -eq 1 && -f "$RUNNER_TEMP/results/comparison.json" ]]; then
             echo "regression_failed=true" >> "$GITHUB_OUTPUT"
-            if [[ "$FAIL_ON_REGRESSION" == "true" ]]; then
-              regressed_suites="$(python3 "$RUNNER_TEMP/bench-ci/run-suite.py" regressed-suites \
-                --comparison "$RUNNER_TEMP/results/comparison.json")"
-              echo "regressed_suites=${regressed_suites}" >> "$GITHUB_OUTPUT"
-            else
-              echo "regressed_suites=" >> "$GITHUB_OUTPUT"
-            fi
           elif [[ "$rc" -ne 0 ]]; then
             exit "$rc"
-          else
-            echo "regression_failed=false" >> "$GITHUB_OUTPUT"
-            echo "regressed_suites=" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Confirm regressed suites on same host (paired mode)
-        id: confirm
-        if: >-
-          needs.plan.outputs.paired == 'true' &&
-          needs.plan.outputs.fail_on_regression == 'true' &&
-          steps.compare.outputs.regression_failed == 'true' &&
-          steps.compare.outputs.regressed_suites != ''
-        env:
-          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
-          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
-          REGRESSED_SUITES: ${{ steps.compare.outputs.regressed_suites }}
-          INCLUDE_COMPETITORS: ${{ inputs.include_competitors && 'true' || 'false' }}
-          THRESHOLD: ${{ inputs.regression_threshold || '10' }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -Eeuo pipefail
-          IFS=':' read -r -a resolved_dirs <<< "${T4_BENCH_RESOLVED_NVME_DIRS:-}"
-          if [[ "${#resolved_dirs[@]}" -eq 0 ]]; then
-            echo "No resolved NVMe directories available in T4_BENCH_RESOLVED_NVME_DIRS" >&2
-            exit 1
-          fi
-          for resolved in "${resolved_dirs[@]}"; do
-            if [[ -z "$resolved" || "$resolved" == "/" || ! -d "$resolved" ]]; then
-              echo "Refusing unsafe or missing NVMe directory: '$resolved'" >&2
-              exit 1
-            fi
-          done
-
-          confirmed_dir="$RUNNER_TEMP/results/confirmed"
-          retry_cleanup_dirs=()
-          cleanup_retry_dirs() {
-            for c in "${retry_cleanup_dirs[@]+"${retry_cleanup_dirs[@]}"}"; do
-              if [[ -n "$c" && "$c" != "/" && "$(basename -- "$c")" == t4-bench-paired-* ]]; then
-                sudo rm -rf -- "$c" || true
-              fi
-            done
-            retry_cleanup_dirs=()
-            rm -rf "$confirmed_dir" || true
-            for rdir in "$RUNNER_TEMP/results/retry-base" "$RUNNER_TEMP/results/retry-head"; do
-              if [[ -d "$rdir" ]]; then
-                sudo chown -R "$(id -u):$(id -g)" "$rdir" || true
-              fi
-            done
-          }
-          trap cleanup_retry_dirs EXIT
-
-          cp "$RUNNER_TEMP/results/comparison.json" "$RUNNER_TEMP/results/comparison-initial.json"
-          cp "$RUNNER_TEMP/results/comparison.md" "$RUNNER_TEMP/results/comparison-initial.md"
-          cp "$RUNNER_TEMP/results/base/results.json" "$RUNNER_TEMP/results/base/results-initial.json"
-          cp "$RUNNER_TEMP/results/head/results.json" "$RUNNER_TEMP/results/head/results-initial.json"
-
-          common_extra=()
-          if [[ "${T4_BENCH_KEEP_TEMP_DIRS:-false}" == "true" ]]; then
-            common_extra+=(--keep-temp-dirs)
-          fi
-          if [[ "$INCLUDE_COMPETITORS" == "true" ]]; then
-            common_extra+=(--include-competitors)
-          fi
-          if [[ "${T4_BENCH_NVME_BACKED:-false}" == "true" ]]; then
-            common_extra+=(--nvme-backed)
-          fi
-
-          run_retry_side() {
-            local target_dir="$1" nvme_dirs="$2" out_dir="$3" suite="$4" commit="$5" allow_missing="$6"
-            local side_extra=()
-            [[ "$allow_missing" == "true" ]] && side_extra+=(--allow-missing)
-            mkdir -p "$out_dir"
-            sudo -E python3 "$RUNNER_TEMP/bench-ci/run-suite.py" run \
-              --target-dir "$target_dir" \
-              --nvme-dirs "$nvme_dirs" \
-              --out-dir "$out_dir" \
-              --suite "$suite" \
-              --bench-cpus "$BENCH_CPUS" \
-              --commit "$commit" \
-              "${side_extra[@]+"${side_extra[@]}"}" \
-              "${common_extra[@]+"${common_extra[@]}"}"
-            sudo chown -R "$(id -u):$(id -g)" "$out_dir"
-          }
-
-          read -r -a suites <<< "$REGRESSED_SUITES"
-          if [[ "${#suites[@]}" -eq 0 ]]; then
-            echo "No regressed suites parsed from REGRESSED_SUITES='$REGRESSED_SUITES'" >&2
-            exit 1
-          fi
-
-          retry_base_args=()
-          retry_head_args=()
-          for suite in "${suites[@]}"; do
-            retry_base_dirs=()
-            retry_head_dirs=()
-            for resolved in "${resolved_dirs[@]}"; do
-              bdir="$(sudo mktemp -d "${resolved}/t4-bench-paired-${GITHUB_RUN_ID}-retry-base-XXXXXX")"
-              retry_cleanup_dirs+=("$bdir")
-              hdir="$(sudo mktemp -d "${resolved}/t4-bench-paired-${GITHUB_RUN_ID}-retry-head-XXXXXX")"
-              retry_cleanup_dirs+=("$hdir")
-              retry_base_dirs+=("$bdir")
-              retry_head_dirs+=("$hdir")
-            done
-            base_out="$RUNNER_TEMP/results/retry-base/${suite}"
-            head_out="$RUNNER_TEMP/results/retry-head/${suite}"
-
-            echo "::notice::Re-running regressed suite '${suite}' symmetrically on the same host (base + head) for confirmation."
-            run_retry_side "$RUNNER_TEMP/bins-base" "$(IFS=':'; echo "${retry_base_dirs[*]}")" "$base_out" "$suite" "$BASE_SHA" "true"
-            run_retry_side "$RUNNER_TEMP/bins-head" "$(IFS=':'; echo "${retry_head_dirs[*]}")" "$head_out" "$suite" "$HEAD_SHA" "false"
-
-            cleanup_retry_dirs
-            retry_base_args+=(--retry-base "${suite}=${base_out}/results.json")
-            retry_head_args+=(--retry-head "${suite}=${head_out}/results.json")
-          done
-
-          # Write confirmation outputs into a fresh staging directory so an unhandled exception
-          # cannot collide with the initial comparison files or leave contradictory reports.
-          rm -rf "$confirmed_dir"
-          mkdir -p "$confirmed_dir"
-          rc=0
-          python3 "$RUNNER_TEMP/bench-ci/run-suite.py" confirm-retry \
-            --initial-base "$RUNNER_TEMP/results/base/results-initial.json" \
-            --initial-head "$RUNNER_TEMP/results/head/results-initial.json" \
-            --initial-comparison "$RUNNER_TEMP/results/comparison-initial.json" \
-            "${retry_base_args[@]}" \
-            "${retry_head_args[@]}" \
-            --out-base "$confirmed_dir/base.json" \
-            --out-head "$confirmed_dir/head.json" \
-            --out-md "$confirmed_dir/comparison.md" \
-            --out-json "$confirmed_dir/comparison.json" \
-            --regression-threshold "$THRESHOLD" \
-            --base-sha "$BASE_SHA" \
-            --head-sha "$HEAD_SHA" \
-            --run-url "$RUN_URL" \
-            --fail-on-regression || rc=$?
-          if [[ "$rc" -ne 0 && ! ( "$rc" -eq 1 && -f "$confirmed_dir/comparison.json" ) ]]; then
-            exit "$rc"
-          fi
-          mv -f "$confirmed_dir/base.json" "$RUNNER_TEMP/results/base/results.json"
-          mv -f "$confirmed_dir/head.json" "$RUNNER_TEMP/results/head/results.json"
-          for side in base head; do
-            if [[ -f "$RUNNER_TEMP/results/${side}/summary.md" ]]; then
-              mv -f "$RUNNER_TEMP/results/${side}/summary.md" "$RUNNER_TEMP/results/${side}/summary-initial.md"
-            fi
-          done
-          mv -f "$confirmed_dir/comparison.md" "$RUNNER_TEMP/results/comparison.md"
-          mv -f "$confirmed_dir/comparison.json" "$RUNNER_TEMP/results/comparison.json"
-          if [[ "$rc" -eq 1 ]]; then
-            echo "regression_failed=true" >> "$GITHUB_OUTPUT"
           else
             echo "regression_failed=false" >> "$GITHUB_OUTPUT"
           fi
@@ -734,15 +580,14 @@ jobs:
           if-no-files-found: ignore
 
       - name: Enforce regression threshold
-        if: >-
-          (steps.confirm.outcome == 'success' && steps.confirm.outputs.regression_failed == 'true') ||
-          (steps.confirm.outcome != 'success' && steps.compare.outputs.regression_failed == 'true')
+        if: steps.compare.outputs.regression_failed == 'true'
         run: |
           set -Eeuo pipefail
           regressions="$(jq -r '.regressions' "$RUNNER_TEMP/results/comparison.json")"
           missing="$(jq -r '.missing // 0' "$RUNNER_TEMP/results/comparison.json")"
+          gated="$(jq -r '.gated_compared // 0' "$RUNNER_TEMP/results/comparison.json")"
           threshold="$(jq -r '.threshold_pct' "$RUNNER_TEMP/results/comparison.json")"
-          echo "::error::Paired benchmark comparison failed: ${regressions} regression(s) exceeding ${threshold}% threshold and ${missing} missing benchmark(s)."
+          echo "::error::Paired benchmark comparison failed: ${regressions} regression(s) exceeding ${threshold}% threshold, ${missing} missing benchmark(s), ${gated} gated benchmark(s) compared."
           exit 1
 
   # Stable required check target for branch rulesets / GitHub Merge Queue so bare-metal runner
@@ -759,18 +604,22 @@ jobs:
       - name: Verify plan and benchmark results
         env:
           PLAN_RESULT: ${{ needs.plan.result }}
+          SHOULD_RUN: ${{ needs.plan.outputs.should_run }}
           BENCHMARK_RESULT: ${{ needs.benchmark.result }}
         run: |
           set -Eeuo pipefail
-          echo "plan=${PLAN_RESULT}, benchmark=${BENCHMARK_RESULT}"
+          echo "plan=${PLAN_RESULT}, should_run=${SHOULD_RUN}, benchmark=${BENCHMARK_RESULT}"
           if [[ "${PLAN_RESULT}" != "success" ]]; then
             echo "::error::Benchmark plan job did not succeed (result=${PLAN_RESULT})."
             exit 1
           fi
-          if [[ "${BENCHMARK_RESULT}" != "success" && "${BENCHMARK_RESULT}" != "skipped" ]]; then
-            echo "::error::Benchmark job did not pass or skip cleanly (result=${BENCHMARK_RESULT})."
-            exit 1
-          fi
+          case "${SHOULD_RUN}:${BENCHMARK_RESULT}" in
+            false:skipped|true:success) ;;
+            *)
+              echo "::error::Unexpected benchmark outcome for should_run='${SHOULD_RUN}' (benchmark=${BENCHMARK_RESULT})."
+              exit 1
+              ;;
+          esac
 
   comment:
     name: Comment benchmark comparison on PR

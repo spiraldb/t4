@@ -372,6 +372,7 @@ impl LatencySamples {
     }
 }
 
+#[derive(Debug)]
 struct CaseResult {
     name: &'static str,
     ops: u64,
@@ -383,10 +384,14 @@ struct CaseResult {
     p99_ns: u64,
     max_ns: u64,
     cpu_seconds: Option<f64>,
+    shutdown_ms: Option<f64>,
+    durable_gb_per_s: Option<f64>,
+    durable_cpu_seconds: Option<f64>,
+    resident_paths: Option<u64>,
 }
 
 impl CaseResult {
-    const CSV_HEADER: &str = "case,ops,asked_bytes,fetched_bytes,source_gets,elapsed_ms,gb_per_s,ops_per_s,p50_ns,p99_ns,max_ns,cpu_seconds";
+    const CSV_HEADER: &str = "case,ops,asked_bytes,fetched_bytes,source_gets,elapsed_ms,gb_per_s,ops_per_s,p50_ns,p99_ns,max_ns,cpu_seconds,shutdown_ms,durable_gb_per_s,durable_cpu_seconds,resident_paths";
 
     #[allow(clippy::too_many_arguments)]
     fn from_latencies(
@@ -411,7 +416,26 @@ impl CaseResult {
             p99_ns: samples.percentile(0.99),
             max_ns: samples.percentile(1.00),
             cpu_seconds,
+            shutdown_ms: None,
+            durable_gb_per_s: None,
+            durable_cpu_seconds: None,
+            resident_paths: None,
         }
+    }
+
+    fn with_compaction_durability(
+        mut self,
+        durable_elapsed: Duration,
+        shutdown: Duration,
+        durable_cpu_seconds: Option<f64>,
+        resident_paths: u64,
+    ) -> Self {
+        let durable_secs = durable_elapsed.as_secs_f64().max(f64::MIN_POSITIVE);
+        self.shutdown_ms = Some(shutdown.as_secs_f64() * 1e3);
+        self.durable_gb_per_s = Some(self.asked_bytes as f64 / 1e9 / durable_secs);
+        self.durable_cpu_seconds = durable_cpu_seconds;
+        self.resident_paths = Some(resident_paths);
+        self
     }
 
     fn gb_per_s(&self) -> f64 {
@@ -430,8 +454,20 @@ impl CaseResult {
         let cpu = self
             .cpu_seconds
             .map_or(String::new(), |seconds| format!("{seconds:.3}"));
+        let shutdown = self
+            .shutdown_ms
+            .map_or(String::new(), |ms| format!("{ms:.6}"));
+        let durable_gb_per_s = self
+            .durable_gb_per_s
+            .map_or(String::new(), |gb_s| format!("{gb_s:.3}"));
+        let durable_cpu = self
+            .durable_cpu_seconds
+            .map_or(String::new(), |seconds| format!("{seconds:.3}"));
+        let resident = self
+            .resident_paths
+            .map_or(String::new(), |count| count.to_string());
         format!(
-            "{},{},{},{},{},{:.3},{:.3},{:.1},{},{},{},{cpu}",
+            "{},{},{},{},{},{:.3},{:.3},{:.1},{},{},{},{cpu},{shutdown},{durable_gb_per_s},{durable_cpu},{resident}",
             self.name,
             self.ops,
             self.asked_bytes,
@@ -450,8 +486,22 @@ impl CaseResult {
         let cpu = self
             .cpu_seconds
             .map_or_else(|| "null".to_owned(), |seconds| format!("{seconds:.6}"));
+        let extra_shutdown = self
+            .shutdown_ms
+            .map_or_else(String::new, |ms| format!(",\"shutdown_ms\":{ms:.6}"));
+        let extra_durable_gb = self.durable_gb_per_s.map_or_else(String::new, |gb_s| {
+            format!(",\"durable_gb_per_s\":{gb_s:.4}")
+        });
+        let extra_durable_cpu = self
+            .durable_cpu_seconds
+            .map_or_else(String::new, |seconds| {
+                format!(",\"durable_cpu_seconds\":{seconds:.6}")
+            });
+        let extra_resident = self
+            .resident_paths
+            .map_or_else(String::new, |count| format!(",\"resident_paths\":{count}"));
         format!(
-            "  {{\"case\":\"{}\",\"ops\":{},\"asked_bytes\":{},\"fetched_bytes\":{},\"source_gets\":{},\"elapsed_ms\":{:.3},\"gb_per_s\":{:.4},\"ops_per_s\":{:.2},\"p50_ns\":{},\"p99_ns\":{},\"max_ns\":{},\"cpu_seconds\":{cpu}}}",
+            "  {{\"case\":\"{}\",\"ops\":{},\"asked_bytes\":{},\"fetched_bytes\":{},\"source_gets\":{},\"elapsed_ms\":{:.3},\"gb_per_s\":{:.4},\"ops_per_s\":{:.2},\"p50_ns\":{},\"p99_ns\":{},\"max_ns\":{},\"cpu_seconds\":{cpu}{extra_shutdown}{extra_durable_gb}{extra_durable_cpu}{extra_resident}}}",
             self.name,
             self.ops,
             self.asked_bytes,
@@ -467,8 +517,18 @@ impl CaseResult {
     }
 
     fn summary_line(&self) -> String {
+        let mut durability = String::new();
+        if let Some(gb_s) = self.durable_gb_per_s {
+            durability.push_str(&format!(" | durable {gb_s:.2} GB/s"));
+        }
+        if let Some(ms) = self.shutdown_ms {
+            durability.push_str(&format!(", shutdown {ms:.2} ms"));
+        }
+        if let Some(resident) = self.resident_paths {
+            durability.push_str(&format!(", resident {resident}"));
+        }
         format!(
-            "{:<34} {:>7.2} GB/s ({:>9.0} ops/s) in {:>7.1} ms | p50 {:>8} ns, p99 {:>8} ns | GETs {:>5}, fetched {:.2} MiB / asked {:.2} MiB",
+            "{:<34} {:>7.2} GB/s ({:>9.0} ops/s) in {:>7.1} ms | p50 {:>8} ns, p99 {:>8} ns | GETs {:>5}, fetched {:.2} MiB / asked {:.2} MiB{durability}",
             self.name,
             self.gb_per_s(),
             self.ops_per_s(),
@@ -1022,6 +1082,18 @@ impl SingleFileFixture {
     }
 }
 
+struct CompactionChurnBatchSample {
+    measured_total: u64,
+    expected_bytes: u64,
+    counts_before: RequestCounts,
+    started: Instant,
+    batch_elapsed: Duration,
+    batch_moved: Option<HostCounters>,
+    latencies: Vec<u64>,
+    probe: HostProbe,
+    counters_before: Option<HostCounters>,
+}
+
 struct CompactionChurnFixture {
     cache_files: Vec<PathBuf>,
     log_file: PathBuf,
@@ -1157,71 +1229,140 @@ impl CompactionChurnFixture {
         &self.counter
     }
 
-    /// Cleanly shuts down the cache (propagating any persistence or online-compaction error that
-    /// `Drop` would ignore), verifies atomic log compaction and warm disk replay of a
-    /// disk-resident path from `warm_probe_paths` with zero remote requests, and cleans up
+    fn min_resident_paths(config: &WorkloadConfig) -> usize {
+        let capacity = usize::try_from(config.compaction_disk_blocks)
+            .unwrap_or(usize::MAX)
+            .min(config.compaction_max_tracked_paths);
+        (capacity / 2).max(1)
+    }
+
+    /// Cleanly shuts down the cache (timing the durable drain and propagating any persistence or
+    /// online-compaction error that `Drop` would ignore), verifies atomic log compaction and
+    /// bounded admission residency + warm disk replay with zero remote requests, and cleans up
     /// cache/log files unless `--keep-files` is active.
-    async fn finish_and_verify_log<T>(
+    async fn finish_and_verify_log(
         self,
         config: &WorkloadConfig,
         objects: &Arc<SyntheticObjects>,
         warm_probe_paths: &[Path],
         uncompacted_floor_bytes: u64,
-        result: Result<T, Error>,
-    ) -> Result<T, Error> {
-        let cache_files = self.cache_files;
-        let log_file = self.log_file;
-        let initial_log_file = self.initial_log_file;
-        #[cfg(unix)]
-        let initial_log_ino = self.initial_log_ino;
+        result: Result<CompactionChurnBatchSample, Error>,
+    ) -> Result<Vec<CaseResult>, Error> {
+        let Self {
+            cache_files,
+            log_file,
+            initial_log_file,
+            #[cfg(unix)]
+            initial_log_ino,
+            counter,
+            cache,
+        } = self;
         let log_tmp = Self::log_tmp_path(&log_file);
         let cleanup_files = Self::cleanup_paths(&cache_files, &log_file);
-        let shutdown_result = self.cache.shutdown().await;
-        drop(self.cache);
-
-        let verify_result: Result<T, Error> = match result {
-            Ok(value) => match shutdown_result {
-                Ok(()) => {
-                    let compacted = Self::verify_compacted_log(
-                        &log_file,
-                        &log_tmp,
-                        uncompacted_floor_bytes,
-                        #[cfg(unix)]
-                        initial_log_ino,
-                    );
-                    drop(initial_log_file);
-                    match compacted {
-                        Ok(()) => Self::verify_warm_disk_replay(
-                            config,
-                            objects,
-                            &cache_files,
-                            &log_file,
-                            warm_probe_paths,
-                        )
-                        .await
-                        .map(|()| value),
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(error) => {
-                    drop(initial_log_file);
-                    Err(format!(
-                        "compaction_path_churn cache shutdown reported persistence failure: {error}"
-                    )
-                    .into())
-                }
-            },
-            Err(error) => {
-                drop(initial_log_file);
-                Err(error)
-            }
+        let shutdown_started = Instant::now();
+        let shutdown_result = cache.shutdown().await;
+        let shutdown_elapsed = shutdown_started.elapsed();
+        let (durable_elapsed, durable_moved) = match &result {
+            Ok(sample) => (
+                Some(sample.started.elapsed()),
+                sample
+                    .probe
+                    .sample()
+                    .zip(sample.counters_before.as_ref())
+                    .map(|(after, before)| after.since(before)),
+            ),
+            Err(_) => (None, None),
         };
-        let close_result = config.finish_files(&cleanup_files);
-        match (verify_result, close_result) {
-            (Ok(value), Ok(())) => Ok(value),
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
+        let oldest_known_size = match warm_probe_paths.first() {
+            Some(oldest) if result.is_ok() && shutdown_result.is_ok() => {
+                cache.known_size(oldest).await
+            }
+            _ => None,
+        };
+        let counts_after = counter.counts();
+        drop(cache);
+
+        let verify_result: Result<Vec<CaseResult>, Error> = async {
+            let sample = result?;
+            let durable_elapsed = durable_elapsed.expect("durable_elapsed recorded for Ok sample");
+            shutdown_result.map_err(|error| -> Error {
+                format!(
+                    "compaction_path_churn cache shutdown reported persistence failure: {error}"
+                )
+                .into()
+            })?;
+            let counts = counts_after.since(&sample.counts_before);
+            if counts.heads() != config.compaction_measured_files
+                || counts.gets() != config.compaction_measured_files
+            {
+                return Err(format!(
+                    "compaction_path_churn expected {} HEADs and {} GETs, got {} HEADs and {} GETs",
+                    config.compaction_measured_files,
+                    config.compaction_measured_files,
+                    counts.heads(),
+                    counts.gets()
+                )
+                .into());
+            }
+            if counts.get_bytes() != sample.expected_bytes {
+                return Err(format!(
+                    "compaction_path_churn expected {} fetched bytes, got {}",
+                    sample.expected_bytes,
+                    counts.get_bytes()
+                )
+                .into());
+            }
+            // Verify the oldest path (`paths[0]`) was already evicted from live `PathTable` during
+            // steady-state churn; post-shutdown replay separately verifies it stays evicted and
+            // requires 1 HEAD + 1 GET to re-enter without adding an extra pre-shutdown admission.
+            if let (Some(oldest), Some(stale_size)) =
+                (warm_probe_paths.first(), oldest_known_size)
+            {
+                return Err(format!(
+                    "compaction_path_churn expected oldest path {oldest} to be evicted from PathTable, got known_size={stale_size}"
+                )
+                .into());
+            }
+            Self::verify_compacted_log(
+                &log_file,
+                &log_tmp,
+                uncompacted_floor_bytes,
+                #[cfg(unix)]
+                initial_log_ino,
+            )?;
+            drop(initial_log_file);
+            let resident_paths = Self::verify_warm_disk_replay(
+                config,
+                objects,
+                &cache_files,
+                &log_file,
+                warm_probe_paths,
+                Self::min_resident_paths(config),
+                true,
+            )
+            .await?;
+            Ok(vec![
+                CaseResult::from_latencies(
+                    "compaction_path_churn",
+                    sample.measured_total,
+                    sample.expected_bytes,
+                    counts.get_bytes(),
+                    counts.gets(),
+                    sample.batch_elapsed,
+                    sample.latencies,
+                    WorkloadRunner::cpu_seconds(sample.batch_moved.as_ref()),
+                )
+                .with_compaction_durability(
+                    durable_elapsed,
+                    shutdown_elapsed,
+                    WorkloadRunner::cpu_seconds(durable_moved.as_ref()),
+                    resident_paths as u64,
+                ),
+            ])
         }
+        .await;
+        let close_result = config.finish_files(&cleanup_files);
+        verify_result.and_then(|value| close_result.map(|()| value))
     }
 
     fn verify_compacted_log(
@@ -1272,51 +1413,80 @@ impl CompactionChurnFixture {
         cache_files: &[PathBuf],
         log_file: &FsPath,
         paths: &[Path],
-    ) -> Result<(), Error> {
+        min_resident_paths: usize,
+        verify_oldest_evicted: bool,
+    ) -> Result<usize, Error> {
         let (reopened, counter) =
             Self::build_cache(config, objects, cache_files, log_file, Admit::Disk)?;
-        let check_result: Result<(), Error> = async {
-            let mut resident_path: Option<&Path> = None;
-            for path in paths.iter().rev() {
+        let check_result: Result<usize, Error> = async {
+            let mut resident_paths: Vec<&Path> = Vec::new();
+            for path in paths {
                 let known = reopened.known_size(path).await;
                 if known == Some(BLOCK_BYTES) {
-                    resident_path = Some(path);
-                    break;
-                }
-                if let Some(unexpected) = known {
+                    resident_paths.push(path);
+                } else if let Some(unexpected) = known {
                     return Err(format!(
                         "compaction_path_churn warm replay expected known_size({path}) == Some({BLOCK_BYTES}), got Some({unexpected})"
                     )
                     .into());
                 }
             }
-            let Some(probe_path) = resident_path else {
+            if resident_paths.len() < min_resident_paths {
                 return Err(format!(
-                    "compaction_path_churn warm replay found 0 disk-resident paths out of {} candidate paths",
-                    paths.len()
+                    "compaction_path_churn warm replay expected at least {min_resident_paths} disk-resident paths out of {} candidate paths, found {}",
+                    paths.len(),
+                    resident_paths.len()
                 )
                 .into());
+            }
+            let probe_targets: Vec<&Path> = match resident_paths.as_slice() {
+                [only] => vec![*only],
+                [first, .., last] => vec![*first, *last],
+                [] => unreachable!("checked resident_paths.len() >= min_resident_paths >= 1"),
             };
             let range = 0..POINT_BYTES;
-            let bytes = reopened.get_range(probe_path, range.clone()).await?;
-            WorkloadRunner::verify_block(objects, probe_path, range, &bytes)?;
+            for probe_path in probe_targets {
+                let bytes = reopened.get_range(probe_path, range.clone()).await?;
+                WorkloadRunner::verify_block(objects, probe_path, range.clone(), &bytes)?;
+            }
             let counts = counter.counts();
             if counts.gets() != 0 {
                 return Err(format!(
-                    "compaction_path_churn warm replay expected 0 source GETs for disk-resident {probe_path}, got {}",
+                    "compaction_path_churn warm replay expected 0 source GETs for disk-resident paths, got {}",
                     counts.gets()
                 )
                 .into());
             }
-            Ok(())
+            if verify_oldest_evicted && let Some(oldest) = paths.first() {
+                if let Some(stale_size) = reopened.known_size(oldest).await {
+                    return Err(format!(
+                        "compaction_path_churn warm replay expected oldest path {oldest} to stay evicted, got known_size={stale_size}"
+                    )
+                    .into());
+                }
+                let oldest_before = counter.counts();
+                let oldest_bytes = reopened.get_range(oldest, range.clone()).await?;
+                WorkloadRunner::verify_block(objects, oldest, range, &oldest_bytes)?;
+                let oldest_counts = counter.counts().since(&oldest_before);
+                if oldest_counts.heads() != 1 || oldest_counts.gets() != 1 {
+                    return Err(format!(
+                        "compaction_path_churn warm replay expected oldest path eviction probe to issue 1 HEAD and 1 GET, got {} HEADs and {} GETs",
+                        oldest_counts.heads(),
+                        oldest_counts.gets()
+                    )
+                    .into());
+                }
+            }
+            Ok(resident_paths.len())
         }
         .await;
         let shutdown_result = reopened.shutdown().await;
         drop(reopened);
-        check_result?;
-        shutdown_result.map_err(|error| {
+        let resident_count = check_result?;
+        shutdown_result.map_err(|error| -> Error {
             format!("compaction_path_churn warm-reopened cache shutdown failed: {error}").into()
-        })
+        })?;
+        Ok(resident_count)
     }
 }
 
@@ -1327,6 +1497,103 @@ struct WorkloadRunner<'a> {
 
 impl<'a> WorkloadRunner<'a> {
     const TAIL_FILE_SIZE: u64 = 4 * BLOCK_BYTES;
+    const NET_STRAGGLER_MAX_AMPLIFICATION_PCT: u64 = 35;
+
+    async fn drain_workers<T>(
+        workers: Vec<tokio::task::JoinHandle<Result<T, Error>>>,
+    ) -> Result<Vec<T>, Error> {
+        let mut outputs = Vec::with_capacity(workers.len());
+        let mut first_error: Option<Error> = None;
+        // Drain every spawned worker task before returning so no sibling still holds a cache or
+        // file handle while fixture teardown shuts down and cleans up cache/log files.
+        for worker in workers {
+            match worker.await {
+                Ok(Ok(value)) => {
+                    if first_error.is_none() {
+                        outputs.push(value);
+                    }
+                }
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(join_error) => {
+                    if first_error.is_none() {
+                        first_error = Some(join_error.into());
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(outputs),
+        }
+    }
+
+    async fn run_indexed_batch<F, Fut>(
+        range: Range<usize>,
+        in_flight: usize,
+        op: F,
+    ) -> Result<Vec<u64>, Error>
+    where
+        F: Fn(usize) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<u64, Error>> + Send + 'static,
+    {
+        let next = Arc::new(AtomicUsize::new(range.start));
+        let end = range.end;
+        let op = Arc::new(op);
+        let workers: Vec<_> = (0..in_flight)
+            .map(|_| {
+                let (next, op) = (Arc::clone(&next), Arc::clone(&op));
+                tokio::spawn(async move {
+                    let mut latencies = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= end {
+                            return Ok::<_, Error>(latencies);
+                        }
+                        latencies.push(op(index).await?);
+                    }
+                })
+            })
+            .collect();
+        let chunks = Self::drain_workers(workers).await?;
+        let mut latencies = Vec::with_capacity(end.saturating_sub(range.start));
+        for chunk in chunks {
+            latencies.extend(chunk);
+        }
+        Ok(latencies)
+    }
+
+    fn verify_straggler_amplification(
+        measured_reads: u64,
+        counts: RequestCounts,
+    ) -> Result<(), Error> {
+        let max_extra_gets =
+            measured_reads.saturating_mul(Self::NET_STRAGGLER_MAX_AMPLIFICATION_PCT) / 100;
+        let max_allowed_gets = measured_reads + max_extra_gets;
+        if counts.gets() <= measured_reads || counts.gets() > max_allowed_gets {
+            return Err(format!(
+                "net_straggler_raced expected source GETs in {}..={max_allowed_gets} \
+                 (measured_reads={measured_reads}, max duplicate amplification {}%), got {}",
+                measured_reads + 1,
+                Self::NET_STRAGGLER_MAX_AMPLIFICATION_PCT,
+                counts.gets()
+            )
+            .into());
+        }
+        let expected_bytes = counts.gets() * BLOCK_BYTES;
+        if counts.get_bytes() != expected_bytes {
+            return Err(format!(
+                "net_straggler_raced expected {expected_bytes} fetched bytes for {} GETs, got {}",
+                counts.gets(),
+                counts.get_bytes()
+            )
+            .into());
+        }
+        Ok(())
+    }
 
     fn new(config: &'a WorkloadConfig, scenario: ScenarioFilter) -> Self {
         let objects = Arc::new(Self::build_objects(config, scenario));
@@ -1499,83 +1766,80 @@ impl<'a> WorkloadRunner<'a> {
         }
         let handles = Arc::new(handles);
         let probe = HostProbe::new(&self.config.dirs)?;
-        let mut results = Vec::with_capacity(2);
-
-        for (pass_index, name) in [
-            (0usize, "spillover_scan_pass1_cold"),
-            (1, "spillover_scan_pass2_warm"),
-        ] {
-            if pass_index == 1 && !self.config.keep_page_cache {
-                PageCache::drop_all()?;
-            }
-            let counts_before = counter.counts();
-            let counters_before = probe.sample();
-            let started = Instant::now();
-            let next = Arc::new(AtomicUsize::new(0));
+        let measured: Result<Vec<CaseResult>, Error> = async {
+            let mut results = Vec::with_capacity(2);
             let total = usize::try_from(self.config.spillover_blocks)?;
             let file_blocks = usize::try_from(self.config.spillover_file_blocks)?;
-            let workers: Vec<_> = (0..self.config.spillover_in_flight)
-                .map(|_| {
-                    let (handles, objects, next) = (
-                        Arc::clone(&handles),
-                        Arc::clone(&objects),
-                        Arc::clone(&next),
-                    );
-                    tokio::spawn(async move {
-                        let mut latencies = Vec::new();
-                        loop {
-                            let block = next.fetch_add(1, Ordering::Relaxed);
-                            if block >= total {
-                                return Ok::<_, Error>(latencies);
-                            }
+            for (pass_index, name) in [
+                (0usize, "spillover_scan_pass1_cold"),
+                (1, "spillover_scan_pass2_warm"),
+            ] {
+                if pass_index == 1 && !self.config.keep_page_cache {
+                    PageCache::drop_all()?;
+                }
+                let counts_before = counter.counts();
+                let counters_before = probe.sample();
+                let started = Instant::now();
+                let batch_handles = Arc::clone(&handles);
+                let batch_objects = Arc::clone(&objects);
+                let latencies = Self::run_indexed_batch(
+                    0..total,
+                    self.config.spillover_in_flight,
+                    move |block| {
+                        let handles = Arc::clone(&batch_handles);
+                        let objects = Arc::clone(&batch_objects);
+                        async move {
                             let handle = &handles[block / file_blocks];
                             let start = (block % file_blocks) as u64 * BLOCK_BYTES;
                             let range = start..start + BLOCK_BYTES;
                             let op_start = Instant::now();
                             let bytes = handle.read(range.clone(), None).await?;
-                            latencies.push(
-                                u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            );
+                            let latency_ns =
+                                u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                             Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                            Ok(latency_ns)
                         }
-                    })
-                })
-                .collect();
-            let mut latencies = Vec::with_capacity(total);
-            for worker in workers {
-                latencies.extend(worker.await??);
-            }
-            let elapsed = started.elapsed();
-            let counts = counter.counts().since(&counts_before);
-            let moved = probe
-                .sample()
-                .zip(counters_before)
-                .map(|(after, before)| after.since(&before));
-
-            if pass_index == 1 && counts.gets() != 0 {
-                return Err(format!(
-                    "spillover_scan pass 2 issued {} unexpected source GETs (blocks were dropped)",
-                    counts.gets()
+                    },
                 )
-                .into());
-            }
+                .await?;
+                let elapsed = started.elapsed();
+                let counts = counter.counts().since(&counts_before);
+                let moved = probe
+                    .sample()
+                    .zip(counters_before)
+                    .map(|(after, before)| after.since(&before));
 
-            results.push(CaseResult::from_latencies(
-                name,
-                self.config.spillover_blocks,
-                self.config.spillover_blocks * BLOCK_BYTES,
-                counts.get_bytes(),
-                counts.gets(),
-                elapsed,
-                latencies,
-                Self::cpu_seconds(moved.as_ref()),
-            ));
+                if pass_index == 1 && counts.gets() != 0 {
+                    return Err(format!(
+                        "spillover_scan pass 2 issued {} unexpected source GETs (blocks were dropped)",
+                        counts.gets()
+                    )
+                    .into());
+                }
+
+                results.push(CaseResult::from_latencies(
+                    name,
+                    self.config.spillover_blocks,
+                    self.config.spillover_blocks * BLOCK_BYTES,
+                    counts.get_bytes(),
+                    counts.gets(),
+                    elapsed,
+                    latencies,
+                    Self::cpu_seconds(moved.as_ref()),
+                ));
+            }
+            Ok(results)
         }
+        .await;
 
         drop(handles);
         drop(cache);
-        self.config.finish_files(&cache_files)?;
-        Ok(results)
+        let close_result = self.config.finish_files(&cache_files);
+        match (measured, close_result) {
+            (Ok(results), Ok(())) => Ok(results),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
     }
 
     async fn run_point_batch(
@@ -1584,35 +1848,22 @@ impl<'a> WorkloadRunner<'a> {
         block_indices: Range<usize>,
         in_flight: usize,
     ) -> Result<Vec<u64>, Error> {
-        let next = Arc::new(AtomicUsize::new(block_indices.start));
-        let end = block_indices.end;
-        let workers: Vec<_> = (0..in_flight)
-            .map(|_| {
-                let (handle, objects, next) =
-                    (Arc::clone(handle), Arc::clone(objects), Arc::clone(&next));
-                tokio::spawn(async move {
-                    let mut latencies = Vec::new();
-                    loop {
-                        let block = next.fetch_add(1, Ordering::Relaxed);
-                        if block >= end {
-                            return Ok::<_, Error>(latencies);
-                        }
-                        let start = block as u64 * BLOCK_BYTES + UNALIGNED_OFFSET;
-                        let range = start..start + POINT_BYTES;
-                        let op_start = Instant::now();
-                        let bytes = handle.read(range.clone(), None).await?;
-                        latencies
-                            .push(u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                        Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
-                    }
-                })
-            })
-            .collect();
-        let mut latencies = Vec::with_capacity(end - block_indices.start);
-        for worker in workers {
-            latencies.extend(worker.await??);
-        }
-        Ok(latencies)
+        let handle = Arc::clone(handle);
+        let objects = Arc::clone(objects);
+        Self::run_indexed_batch(block_indices, in_flight, move |block| {
+            let handle = Arc::clone(&handle);
+            let objects = Arc::clone(&objects);
+            async move {
+                let start = block as u64 * BLOCK_BYTES + UNALIGNED_OFFSET;
+                let range = start..start + POINT_BYTES;
+                let op_start = Instant::now();
+                let bytes = handle.read(range.clone(), None).await?;
+                let latency_ns = u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                Ok(latency_ns)
+            }
+        })
+        .await
     }
 
     async fn run_cold_bypass(&self) -> Result<Vec<CaseResult>, Error> {
@@ -1904,43 +2155,22 @@ impl<'a> WorkloadRunner<'a> {
         in_flight: usize,
         tail_range: Range<u64>,
     ) -> Result<Vec<u64>, Error> {
-        let next = Arc::new(AtomicUsize::new(range_indices.start));
-        let end = range_indices.end;
-        let workers: Vec<_> = (0..in_flight)
-            .map(|_| {
-                let (handles, objects, next, tail_range) = (
-                    Arc::clone(handles),
-                    Arc::clone(objects),
-                    Arc::clone(&next),
-                    tail_range.clone(),
-                );
-                tokio::spawn(async move {
-                    let mut latencies = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= end {
-                            return Ok::<_, Error>(latencies);
-                        }
-                        let handle = &handles[index];
-                        let op_start = Instant::now();
-                        let bytes = handle.read(tail_range.clone(), None).await?;
-                        latencies
-                            .push(u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                        Self::verify_block(
-                            &objects,
-                            &handle.meta().location,
-                            tail_range.clone(),
-                            &bytes,
-                        )?;
-                    }
-                })
-            })
-            .collect();
-        let mut latencies = Vec::with_capacity(end - range_indices.start);
-        for worker in workers {
-            latencies.extend(worker.await??);
-        }
-        Ok(latencies)
+        let handles = Arc::clone(handles);
+        let objects = Arc::clone(objects);
+        Self::run_indexed_batch(range_indices, in_flight, move |index| {
+            let handles = Arc::clone(&handles);
+            let objects = Arc::clone(&objects);
+            let tail_range = tail_range.clone();
+            async move {
+                let handle = &handles[index];
+                let op_start = Instant::now();
+                let bytes = handle.read(tail_range.clone(), None).await?;
+                let latency_ns = u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                Self::verify_block(&objects, &handle.meta().location, tail_range, &bytes)?;
+                Ok(latency_ns)
+            }
+        })
+        .await
     }
 
     async fn run_cold_tail_reads(&self) -> Result<Vec<CaseResult>, Error> {
@@ -1972,72 +2202,79 @@ impl<'a> WorkloadRunner<'a> {
         let total = handles.len();
         let tail_range = file_size - POINT_BYTES..file_size;
 
-        // Warm past the empty RAM + disk fill phase so measured p50 reflects steady-state
-        // cold footer reads instead of straddling the fill-to-eviction transition cliff.
-        if warmup_total > 0 {
-            let warmup_before = counter.counts();
-            Self::run_tail_batch(
+        let measured: Result<Vec<CaseResult>, Error> = async {
+            // Warm past the empty RAM + disk fill phase so measured p50 reflects steady-state
+            // cold footer reads instead of straddling the fill-to-eviction transition cliff.
+            if warmup_total > 0 {
+                let warmup_before = counter.counts();
+                Self::run_tail_batch(
+                    &handles,
+                    &objects,
+                    0..warmup_total,
+                    self.config.tail_in_flight,
+                    tail_range.clone(),
+                )
+                .await?;
+                let warmup_counts = counter.counts().since(&warmup_before);
+                if warmup_counts.gets() != self.config.tail_warmup_files {
+                    return Err(format!(
+                        "cold_tail_reads warmup expected strictly 1 GET/file ({}), got {}",
+                        self.config.tail_warmup_files,
+                        warmup_counts.gets()
+                    )
+                    .into());
+                }
+            }
+
+            let probe = HostProbe::new(&[])?;
+            let counts_before = counter.counts();
+            let counters_before = probe.sample();
+            let started = Instant::now();
+            let latencies = Self::run_tail_batch(
                 &handles,
                 &objects,
-                0..warmup_total,
+                warmup_total..total,
                 self.config.tail_in_flight,
-                tail_range.clone(),
+                tail_range,
             )
             .await?;
-            let warmup_counts = counter.counts().since(&warmup_before);
-            if warmup_counts.gets() != self.config.tail_warmup_files {
+            let elapsed = started.elapsed();
+            let counts = counter.counts().since(&counts_before);
+            let moved = probe
+                .sample()
+                .zip(counters_before)
+                .map(|(after, before)| after.since(&before));
+
+            if counts.gets() != self.config.tail_files {
                 return Err(format!(
-                    "cold_tail_reads warmup expected strictly 1 GET/file ({}), got {}",
-                    self.config.tail_warmup_files,
-                    warmup_counts.gets()
+                    "cold_tail_reads expected strictly 1 GET/file ({}), got {}",
+                    self.config.tail_files,
+                    counts.gets()
                 )
                 .into());
             }
-        }
 
-        let probe = HostProbe::new(&[])?;
-        let counts_before = counter.counts();
-        let counters_before = probe.sample();
-        let started = Instant::now();
-        let latencies = Self::run_tail_batch(
-            &handles,
-            &objects,
-            warmup_total..total,
-            self.config.tail_in_flight,
-            tail_range,
-        )
-        .await?;
-        let elapsed = started.elapsed();
-        let counts = counter.counts().since(&counts_before);
-        let moved = probe
-            .sample()
-            .zip(counters_before)
-            .map(|(after, before)| after.since(&before));
-
-        if counts.gets() != self.config.tail_files {
-            return Err(format!(
-                "cold_tail_reads expected strictly 1 GET/file ({}), got {}",
+            Ok(vec![CaseResult::from_latencies(
+                "cold_tail_default_4k",
                 self.config.tail_files,
-                counts.gets()
-            )
-            .into());
+                self.config.tail_files * POINT_BYTES,
+                counts.get_bytes(),
+                counts.gets(),
+                elapsed,
+                latencies,
+                Self::cpu_seconds(moved.as_ref()),
+            )])
         }
-
-        let result = CaseResult::from_latencies(
-            "cold_tail_default_4k",
-            self.config.tail_files,
-            self.config.tail_files * POINT_BYTES,
-            counts.get_bytes(),
-            counts.gets(),
-            elapsed,
-            latencies,
-            Self::cpu_seconds(moved.as_ref()),
-        );
+        .await;
 
         drop(handles);
         drop(cache);
-        self.config.finish_files(&cache_files)?;
-        Ok(vec![result])
+        let close_result = self.config.finish_files(&cache_files);
+        match (measured, close_result) {
+            (Ok(results), Ok(())) => Ok(results),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
     }
 
     async fn run_warm_ram_reads(&self) -> Result<Vec<CaseResult>, Error> {
@@ -2387,47 +2624,56 @@ impl<'a> WorkloadRunner<'a> {
         let started = Instant::now();
         start_barrier.wait().await;
         let total_ops = (readers * reads_per_reader) as u64;
-        let mut latencies = Vec::with_capacity(usize::try_from(total_ops)?);
-        for worker in workers {
-            latencies.extend(worker.await??);
-        }
-        let elapsed = started.elapsed();
-        let counts = counter.counts().since(&counts_before);
-        let moved = probe
-            .sample()
-            .zip(counters_before)
-            .map(|(after, before)| after.since(&before));
+        let measured: Result<CaseResult, Error> = async {
+            let chunks = Self::drain_workers(workers).await?;
+            let mut latencies = Vec::with_capacity(usize::try_from(total_ops)?);
+            for chunk in chunks {
+                latencies.extend(chunk);
+            }
+            let elapsed = started.elapsed();
+            let counts = counter.counts().since(&counts_before);
+            let moved = probe
+                .sample()
+                .zip(counters_before)
+                .map(|(after, before)| after.since(&before));
 
-        if counts.gets() == 0 || counts.gets() >= distinct_blocks {
-            return Err(format!(
-                "net_coalesce_and_merge expected InFlight coalescing + GetQueue merging to keep source GETs in 1..{distinct_blocks} (for {total_ops} reader requests), got {}",
-                counts.gets()
-            )
-            .into());
+            if counts.gets() == 0 || counts.gets() >= distinct_blocks {
+                return Err(format!(
+                    "net_coalesce_and_merge expected InFlight coalescing + GetQueue merging to keep source GETs in 1..{distinct_blocks} (for {total_ops} reader requests), got {}",
+                    counts.gets()
+                )
+                .into());
+            }
+            let expected_fetched = distinct_blocks * BLOCK_BYTES;
+            if counts.get_bytes() != expected_fetched {
+                return Err(format!(
+                    "net_coalesce_and_merge expected {expected_fetched} fetched bytes, got {}",
+                    counts.get_bytes()
+                )
+                .into());
+            }
+
+            Ok(CaseResult::from_latencies(
+                "net_coalesce_and_merge",
+                total_ops,
+                total_ops * BLOCK_BYTES,
+                counts.get_bytes(),
+                counts.gets(),
+                elapsed,
+                latencies,
+                Self::cpu_seconds(moved.as_ref()),
+            ))
         }
-        let expected_fetched = distinct_blocks * BLOCK_BYTES;
-        if counts.get_bytes() != expected_fetched {
-            return Err(format!(
-                "net_coalesce_and_merge expected {expected_fetched} fetched bytes, got {}",
-                counts.get_bytes()
-            )
-            .into());
-        }
+        .await;
 
         drop(handle);
         drop(cache);
-        self.config.finish_files(&cache_files)?;
-
-        Ok(CaseResult::from_latencies(
-            "net_coalesce_and_merge",
-            total_ops,
-            total_ops * BLOCK_BYTES,
-            counts.get_bytes(),
-            counts.gets(),
-            elapsed,
-            latencies,
-            Self::cpu_seconds(moved.as_ref()),
-        ))
+        let close_result = self.config.finish_files(&cache_files);
+        match (measured, close_result) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
     }
 
     async fn run_net_straggler_raced(
@@ -2468,56 +2714,40 @@ impl<'a> WorkloadRunner<'a> {
         let meta = objects.head(path).await?;
         let handle = Arc::new(cache.open_listed(meta));
 
-        // Warm RaceStragglers with HEARD=64 GETs so it learns the p90 trigger before measuring.
-        let warmup_next = Arc::new(AtomicUsize::new(0));
-        let warmup_total = usize::try_from(warmup_blocks)?;
-        let warmup_workers: Vec<_> = (0..32)
-            .map(|_| {
-                let (handle, objects, next) = (
-                    Arc::clone(&handle),
-                    Arc::clone(objects),
-                    Arc::clone(&warmup_next),
-                );
-                tokio::spawn(async move {
-                    loop {
-                        let block = next.fetch_add(1, Ordering::Relaxed);
-                        if block >= warmup_total {
-                            return Ok::<_, Error>(());
-                        }
-                        let start = block as u64 * BLOCK_BYTES;
-                        let range = start..start + BLOCK_BYTES;
-                        let bytes = handle
-                            .read(range.clone(), Some(ReadIntent::Latency))
-                            .await?;
-                        Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
-                    }
-                })
+        let measured: Result<CaseResult, Error> = async {
+            // Warm RaceStragglers with HEARD=64 GETs so it learns the p90 trigger before measuring.
+            let warmup_total = usize::try_from(warmup_blocks)?;
+            let warm_handle = Arc::clone(&handle);
+            let warm_objects = Arc::clone(objects);
+            Self::run_indexed_batch(0..warmup_total, 32, move |block| {
+                let handle = Arc::clone(&warm_handle);
+                let objects = Arc::clone(&warm_objects);
+                async move {
+                    let start = block as u64 * BLOCK_BYTES;
+                    let range = start..start + BLOCK_BYTES;
+                    let bytes = handle
+                        .read(range.clone(), Some(ReadIntent::Latency))
+                        .await?;
+                    Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                    Ok(0)
+                }
             })
-            .collect();
-        for worker in warmup_workers {
-            worker.await??;
-        }
+            .await?;
 
-        let probe = HostProbe::new(&[])?;
-        let counts_before = counter.counts();
-        let counters_before = probe.sample();
-        let started = Instant::now();
-        let measured_next = Arc::new(AtomicUsize::new(0));
-        let measured_total = usize::try_from(self.config.net_straggler_measured_reads)?;
-        let workers: Vec<_> = (0..self.config.net_straggler_in_flight)
-            .map(|_| {
-                let (handle, objects, next) = (
-                    Arc::clone(&handle),
-                    Arc::clone(objects),
-                    Arc::clone(&measured_next),
-                );
-                tokio::spawn(async move {
-                    let mut latencies = Vec::new();
-                    loop {
-                        let offset = next.fetch_add(1, Ordering::Relaxed);
-                        if offset >= measured_total {
-                            return Ok::<_, Error>(latencies);
-                        }
+            let probe = HostProbe::new(&[])?;
+            let counts_before = counter.counts();
+            let counters_before = probe.sample();
+            let started = Instant::now();
+            let measured_total = usize::try_from(self.config.net_straggler_measured_reads)?;
+            let batch_handle = Arc::clone(&handle);
+            let batch_objects = Arc::clone(objects);
+            let latencies = Self::run_indexed_batch(
+                0..measured_total,
+                self.config.net_straggler_in_flight,
+                move |offset| {
+                    let handle = Arc::clone(&batch_handle);
+                    let objects = Arc::clone(&batch_objects);
+                    async move {
                         let block = warmup_blocks + offset as u64;
                         let start = block * BLOCK_BYTES;
                         let range = start..start + BLOCK_BYTES;
@@ -2525,47 +2755,44 @@ impl<'a> WorkloadRunner<'a> {
                         let bytes = handle
                             .read(range.clone(), Some(ReadIntent::Latency))
                             .await?;
-                        latencies
-                            .push(u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                        let latency_ns =
+                            u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         Self::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                        Ok(latency_ns)
                     }
-                })
-            })
-            .collect();
-        let mut latencies = Vec::with_capacity(measured_total);
-        for worker in workers {
-            latencies.extend(worker.await??);
-        }
-        let elapsed = started.elapsed();
-        let counts = counter.counts().since(&counts_before);
-        let moved = probe
-            .sample()
-            .zip(counters_before)
-            .map(|(after, before)| after.since(&before));
-
-        if counts.gets() <= self.config.net_straggler_measured_reads {
-            return Err(format!(
-                "net_straggler_raced expected RaceStragglers to issue late racers (> {} GETs), got {}",
-                self.config.net_straggler_measured_reads,
-                counts.gets()
+                },
             )
-            .into());
+            .await?;
+            let elapsed = started.elapsed();
+            let counts = counter.counts().since(&counts_before);
+            let moved = probe
+                .sample()
+                .zip(counters_before)
+                .map(|(after, before)| after.since(&before));
+
+            Self::verify_straggler_amplification(self.config.net_straggler_measured_reads, counts)?;
+
+            Ok(CaseResult::from_latencies(
+                "net_straggler_raced",
+                self.config.net_straggler_measured_reads,
+                self.config.net_straggler_measured_reads * BLOCK_BYTES,
+                counts.get_bytes(),
+                counts.gets(),
+                elapsed,
+                latencies,
+                Self::cpu_seconds(moved.as_ref()),
+            ))
         }
+        .await;
 
         drop(handle);
         drop(cache);
-        self.config.finish_files(&cache_files)?;
-
-        Ok(CaseResult::from_latencies(
-            "net_straggler_raced",
-            self.config.net_straggler_measured_reads,
-            self.config.net_straggler_measured_reads * BLOCK_BYTES,
-            counts.get_bytes(),
-            counts.gets(),
-            elapsed,
-            latencies,
-            Self::cpu_seconds(moved.as_ref()),
-        ))
+        let close_result = self.config.finish_files(&cache_files);
+        match (measured, close_result) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
     }
 
     async fn run_compaction_churn_batch(
@@ -2575,61 +2802,24 @@ impl<'a> WorkloadRunner<'a> {
         range_indices: Range<usize>,
         in_flight: usize,
     ) -> Result<Vec<u64>, Error> {
-        let next = Arc::new(AtomicUsize::new(range_indices.start));
-        let end = range_indices.end;
-        let workers: Vec<_> = (0..in_flight)
-            .map(|_| {
-                let (cache, paths, objects, next) = (
-                    cache.clone(),
-                    Arc::clone(paths),
-                    Arc::clone(objects),
-                    Arc::clone(&next),
-                );
-                tokio::spawn(async move {
-                    let mut latencies = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= end {
-                            return Ok::<_, Error>(latencies);
-                        }
-                        let path = &paths[index];
-                        let range = 0..BLOCK_BYTES;
-                        let op_start = Instant::now();
-                        let bytes = cache.get_range(path, range.clone()).await?;
-                        latencies
-                            .push(u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                        Self::verify_block(&objects, path, range, &bytes)?;
-                    }
-                })
-            })
-            .collect();
-        let mut latencies = Vec::with_capacity(end - range_indices.start);
-        let mut first_error: Option<Error> = None;
-        // Drain every worker task before returning so no sibling holds a `T4Caching` clone
-        // while `finish_and_verify_log` shuts down and removes cache/log files.
-        for worker in workers {
-            match worker.await {
-                Ok(Ok(worker_latencies)) => {
-                    if first_error.is_none() {
-                        latencies.extend(worker_latencies);
-                    }
-                }
-                Ok(Err(error)) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-                Err(join_error) => {
-                    if first_error.is_none() {
-                        first_error = Some(join_error.into());
-                    }
-                }
+        let cache = cache.clone();
+        let paths = Arc::clone(paths);
+        let objects = Arc::clone(objects);
+        Self::run_indexed_batch(range_indices, in_flight, move |index| {
+            let cache = cache.clone();
+            let paths = Arc::clone(&paths);
+            let objects = Arc::clone(&objects);
+            async move {
+                let path = &paths[index];
+                let range = 0..BLOCK_BYTES;
+                let op_start = Instant::now();
+                let bytes = cache.get_range(path, range.clone()).await?;
+                let latency_ns = u64::try_from(op_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                Self::verify_block(&objects, path, range, &bytes)?;
+                Ok(latency_ns)
             }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(latencies),
-        }
+        })
+        .await
     }
 
     async fn run_compaction_path_churn(&self) -> Result<Vec<CaseResult>, Error> {
@@ -2655,7 +2845,7 @@ impl<'a> WorkloadRunner<'a> {
         &self,
         fixture: &CompactionChurnFixture,
         paths: &Arc<Vec<Path>>,
-    ) -> Result<Vec<CaseResult>, Error> {
+    ) -> Result<CompactionChurnBatchSample, Error> {
         let warmup_total = usize::try_from(self.config.compaction_warmup_files)?;
         let measured_total = usize::try_from(self.config.compaction_measured_files)?;
         let total = paths.len();
@@ -2699,73 +2889,24 @@ impl<'a> WorkloadRunner<'a> {
             self.config.compaction_in_flight,
         )
         .await?;
-        let elapsed = started.elapsed();
-        let counts = fixture.counter().counts().since(&counts_before);
-        let moved = probe
+        let batch_elapsed = started.elapsed();
+        let batch_moved = probe
             .sample()
-            .zip(counters_before)
-            .map(|(after, before)| after.since(&before));
-
-        if counts.heads() != self.config.compaction_measured_files
-            || counts.gets() != self.config.compaction_measured_files
-        {
-            return Err(format!(
-                "compaction_path_churn expected {} HEADs and {} GETs, got {} HEADs and {} GETs",
-                self.config.compaction_measured_files,
-                self.config.compaction_measured_files,
-                counts.heads(),
-                counts.gets()
-            )
-            .into());
-        }
+            .zip(counters_before.as_ref())
+            .map(|(after, before)| after.since(before));
         let expected_bytes = self.config.compaction_measured_files * BLOCK_BYTES;
-        if counts.get_bytes() != expected_bytes {
-            return Err(format!(
-                "compaction_path_churn expected {expected_bytes} fetched bytes, got {}",
-                counts.get_bytes()
-            )
-            .into());
-        }
 
-        // Re-read the oldest path (`paths[0]`): with total_files >> max_tracked_paths and
-        // >> disk_blocks, it must have been evicted from PathTable (`known_size == None`),
-        // KnownFiles (requiring 1 HEAD), and disk (requiring 1 GET), and cleanly re-enter
-        // `PathTable`. (`Admit::Disk` admission is asynchronous and may drop under `PendingDisk`
-        // backpressure, so `verify_warm_disk_replay` scans `paths` for a disk-resident block.)
-        let oldest = &paths[0];
-        if let Some(stale_size) = fixture.cache().known_size(oldest).await {
-            return Err(format!(
-                "compaction_path_churn expected oldest path {oldest} to be evicted from PathTable, got known_size={stale_size}"
-            )
-            .into());
-        }
-        let probe_before = fixture.counter().counts();
-        let oldest_range = 0..POINT_BYTES;
-        let oldest_bytes = fixture
-            .cache()
-            .get_range(oldest, oldest_range.clone())
-            .await?;
-        Self::verify_block(&self.objects, oldest, oldest_range, &oldest_bytes)?;
-        let probe_counts = fixture.counter().counts().since(&probe_before);
-        if probe_counts.heads() != 1 || probe_counts.gets() != 1 {
-            return Err(format!(
-                "compaction_path_churn expected oldest path eviction probe to issue 1 HEAD and 1 GET, got {} HEADs and {} GETs",
-                probe_counts.heads(),
-                probe_counts.gets()
-            )
-            .into());
-        }
-
-        Ok(vec![CaseResult::from_latencies(
-            "compaction_path_churn",
-            u64::try_from(measured_total)?,
+        Ok(CompactionChurnBatchSample {
+            measured_total: u64::try_from(measured_total)?,
             expected_bytes,
-            counts.get_bytes(),
-            counts.gets(),
-            elapsed,
+            counts_before,
+            started,
+            batch_elapsed,
+            batch_moved,
             latencies,
-            Self::cpu_seconds(moved.as_ref()),
-        )])
+            probe,
+            counters_before,
+        })
     }
 }
 
@@ -3176,6 +3317,47 @@ mod tests {
         );
         assert!(results[0].p50_ns > 0);
         assert!(results[0].p99_ns >= results[0].p50_ns);
+        assert!(
+            results[0].shutdown_ms.is_some_and(|ms| ms > 0.0),
+            "compaction_path_churn must record positive durable shutdown drain time"
+        );
+        assert!(
+            results[0]
+                .durable_gb_per_s
+                .is_some_and(|gb_s| gb_s > 0.0 && gb_s <= results[0].gb_per_s()),
+            "compaction_path_churn must record positive durable_gb_per_s <= batch gb_per_s"
+        );
+        assert!(
+            results[0]
+                .resident_paths
+                .is_some_and(|n| n >= CompactionChurnFixture::min_resident_paths(&config) as u64),
+            "compaction_path_churn must record verified disk admission residency"
+        );
+        let json_row = results[0].json_object();
+        assert!(json_row.contains("\"shutdown_ms\":"));
+        assert!(json_row.contains("\"durable_gb_per_s\":"));
+        assert!(json_row.contains("\"resident_paths\":"));
+        // Verify `with_compaction_durability` computes `durable_gb_per_s` from the single
+        // continuous wall-clock elapsed duration rather than `batch + shutdown`.
+        let continuous = CaseResult::from_latencies(
+            "compaction_path_churn",
+            1,
+            1_000_000_000,
+            1_000_000_000,
+            1,
+            Duration::from_millis(100),
+            vec![100_000_000],
+            Some(0.1),
+        )
+        .with_compaction_durability(
+            Duration::from_millis(250),
+            Duration::from_millis(50),
+            Some(0.25),
+            4,
+        );
+        assert!((continuous.durable_gb_per_s.unwrap() - 4.0).abs() < 1e-9);
+        assert!((continuous.shutdown_ms.unwrap() - 50.0).abs() < 1e-9);
+        assert_eq!(continuous.durable_cpu_seconds, Some(0.25));
         // Without --keep-files, both cache and persistence log files are cleaned up.
         assert!(!root.path().join("t4-compaction-churn.cache").exists());
         assert!(!root.path().join("t4-compaction-churn.cache.log").exists());
@@ -3225,7 +3407,7 @@ mod tests {
                 .join("t4-compaction-churn.cache.log")
                 .exists()
         );
-        let err: Result<(), Error> = fixture
+        let err = fixture
             .finish_and_verify_log(
                 &err_config,
                 &objects,
@@ -3288,7 +3470,7 @@ mod tests {
         assert_eq!(fixture.counter().counts().gets(), 32);
 
         let teardown = fixture
-            .finish_and_verify_log(&config, &objects, &[], 1024, batch_result)
+            .finish_and_verify_log(&config, &objects, &[], 1024, Err(batch_result.unwrap_err()))
             .await;
         assert!(teardown.is_err());
         assert!(!root.path().join("t4-compaction-churn.cache").exists());
@@ -3335,8 +3517,7 @@ mod tests {
                 measured,
             )
             .await
-            .err()
-            .expect("compaction failure must fail finish_and_verify_log");
+            .expect_err("compaction failure must fail finish_and_verify_log");
         assert!(
             err.to_string()
                 .contains("cache shutdown reported persistence failure"),
@@ -3347,7 +3528,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn verify_warm_disk_replay_accepts_non_first_resident_and_rejects_empty_disk() {
+    async fn verify_warm_disk_replay_enforces_residency_floor_and_rejects_empty_disk() {
         let root = tempfile::tempdir().unwrap();
         let args = Args::parse_from([
             "tier_workload",
@@ -3391,27 +3572,78 @@ mod tests {
             &cache_files,
             &log_file,
             &paths[..1],
+            1,
+            false,
         )
         .await
         .expect_err("paths[0] should not be disk-resident");
         assert!(
-            missing_first
-                .to_string()
-                .contains("found 0 disk-resident paths"),
+            missing_first.to_string().contains("found 0"),
             "unexpected error: {missing_first}"
         );
 
-        // Scanning the full `paths` slice finds a compacted disk-resident path and replays warm
-        // with 0 remote GETs.
-        CompactionChurnFixture::verify_warm_disk_replay(
+        // Scanning the full `paths` slice finds >= min_resident_paths compacted disk-resident
+        // paths, replays warm with 0 remote GETs, and verifies `paths[0]` remains evicted.
+        let min_resident = CompactionChurnFixture::min_resident_paths(&config);
+        let resident_count = CompactionChurnFixture::verify_warm_disk_replay(
             &config,
             &objects,
             &cache_files,
             &log_file,
             &paths,
+            min_resident,
+            true,
         )
         .await
         .unwrap();
+        assert!(resident_count >= min_resident);
+
+        // Under-populated disk (only 2 admitted blocks when min_resident_paths=8) must fail.
+        let sparse_root = tempfile::tempdir().unwrap();
+        let sparse_args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            sparse_root.path().to_str().unwrap(),
+            "--scenario",
+            "compaction-churn",
+            "--smoke",
+            "--no-direct-io",
+        ]);
+        let sparse_config = WorkloadConfig::from_args(&sparse_args);
+        let sparse_cache_files = sparse_config.cache_files("t4-sparse-replay.cache");
+        let sparse_log_file = CompactionChurnFixture::log_path_for(&sparse_cache_files[0]);
+        let (sparse_cache, _) = CompactionChurnFixture::build_cache(
+            &sparse_config,
+            &objects,
+            &sparse_cache_files,
+            &sparse_log_file,
+            Admit::Disk,
+        )
+        .unwrap();
+        for path in &paths[1..3] {
+            let bytes = sparse_cache.get_range(path, 0..BLOCK_BYTES).await.unwrap();
+            WorkloadRunner::verify_block(&objects, path, 0..BLOCK_BYTES, &bytes).unwrap();
+        }
+        sparse_cache.shutdown().await.unwrap();
+        drop(sparse_cache);
+
+        let sparse_err = CompactionChurnFixture::verify_warm_disk_replay(
+            &sparse_config,
+            &objects,
+            &sparse_cache_files,
+            &sparse_log_file,
+            &paths,
+            min_resident,
+            false,
+        )
+        .await
+        .expect_err("under-populated disk must fail residency check");
+        assert!(
+            sparse_err.to_string().contains(&format!(
+                "expected at least {min_resident} disk-resident paths"
+            )),
+            "unexpected error: {sparse_err}"
+        );
 
         // With `Admit::Discard`, zero paths land on disk, so `verify_warm_disk_replay` must fail.
         let discard_root = tempfile::tempdir().unwrap();
@@ -3448,14 +3680,98 @@ mod tests {
             &discard_cache_files,
             &discard_log_file,
             &paths,
+            min_resident,
+            false,
         )
         .await
         .expect_err("Admit::Discard must leave 0 disk-resident paths");
         assert!(
-            discard_err
-                .to_string()
-                .contains("found 0 disk-resident paths"),
+            discard_err.to_string().contains("found 0"),
             "unexpected error: {discard_err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn net_straggler_raced_enforces_bounded_duplicate_amplification() {
+        let root = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "tier_workload",
+            "--dir",
+            root.path().to_str().unwrap(),
+            "--scenario",
+            "simulated-network",
+            "--smoke",
+            "--no-direct-io",
+        ]);
+        let config = WorkloadConfig::from_args(&args);
+        let runner = WorkloadRunner::new(&config, ScenarioFilter::SimulatedNetwork);
+        let results = runner.run_simulated_network().await.unwrap();
+        let straggler = results
+            .iter()
+            .find(|r| r.name == "net_straggler_raced")
+            .expect("net_straggler_raced result");
+        assert!(straggler.p99_ns > 0);
+        assert!(straggler.source_gets > straggler.ops);
+        assert!(!root.path().join("t4-net-straggler.cache").exists());
+
+        // Unit-test amplification bounds directly using CountedStore counters, including exact
+        // floor-division boundary on 48 reads (floor(48 * 35 / 100) = 16 -> 64 passes, 65 fails).
+        let inner = Arc::new(SyntheticObjects::new([(Path::from("b"), BLOCK_BYTES)]));
+        let run_gets = |n: usize| {
+            let inner = Arc::clone(&inner);
+            async move {
+                let counter = Arc::new(RequestCounter::default());
+                let counted =
+                    CountedStore::new(inner as Arc<dyn ObjectStore>, Arc::clone(&counter));
+                for _ in 0..n {
+                    let _ = counted
+                        .get_range(&Path::from("b"), 0..BLOCK_BYTES)
+                        .await
+                        .unwrap();
+                }
+                counter.counts()
+            }
+        };
+        assert!(
+            WorkloadRunner::verify_straggler_amplification(10, run_gets(10).await).is_err(),
+            "zero racers must fail"
+        );
+        WorkloadRunner::verify_straggler_amplification(10, run_gets(12).await)
+            .expect("20% duplicate amplification is within 35% bound");
+        assert!(
+            WorkloadRunner::verify_straggler_amplification(10, run_gets(20).await).is_err(),
+            "100% duplicate amplification must fail"
+        );
+        WorkloadRunner::verify_straggler_amplification(48, run_gets(64).await)
+            .expect("33.33% (16 extra on 48) is within 35% floor bound");
+        assert!(
+            WorkloadRunner::verify_straggler_amplification(48, run_gets(65).await).is_err(),
+            "35.42% (17 extra on 48) must fail strict <= 35% amplification bound"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_indexed_batch_drains_all_workers_when_one_errors() {
+        let completed = Arc::new(AtomicUsize::new(0));
+        let completed_ref = Arc::clone(&completed);
+        let err = WorkloadRunner::run_indexed_batch(0..16, 4, move |index| {
+            let completed = Arc::clone(&completed_ref);
+            async move {
+                if index == 0 {
+                    return Err("index 0 failed immediately".into());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                completed.fetch_add(1, Ordering::Relaxed);
+                Ok(index as u64)
+            }
+        })
+        .await
+        .expect_err("batch must propagate index 0 error");
+        assert!(err.to_string().contains("index 0 failed immediately"));
+        assert_eq!(
+            completed.load(Ordering::Acquire),
+            15,
+            "all remaining sibling worker tasks must drain before returning the error"
         );
     }
 }
