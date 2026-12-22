@@ -466,7 +466,10 @@ impl BaseWriteError {
 
 impl LogChanges<'_> {
     /// Before any chunk the pending frees name is written again.
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(
+        all(unix, any(test, feature = "__fuzz")),
+        all(test, feature = "shuttle")
+    ))]
     pub(in crate::cache) fn flush(&mut self) -> io::Result<()> {
         let append = self
             .append
