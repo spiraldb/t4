@@ -5,7 +5,7 @@
 [![CI](https://github.com/spiraldb/t4/actions/workflows/rust-ci.yml/badge.svg)](https://github.com/spiraldb/t4/actions/workflows/rust-ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-`t4` is an object-store downloader and block cache.
+`t4` is a fast object store downloader and cache.
 
 - Exclusive memory and optional disk cache tiers with 1 MiB blocks. On Linux, the disk tier stripes blocks round-robin across multiple devices over `O_DIRECT` and `io_uring`. On macOS and other Unix platforms, the disk tier uses a blocking thread pool (with `F_NOCACHE` on macOS). Windows runs in memory-only mode.
 - Automatic request coalescing, splitting, and merging, with opt-in straggler racing and opt-in footer racing.
