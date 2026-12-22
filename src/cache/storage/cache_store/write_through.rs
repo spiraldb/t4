@@ -18,6 +18,10 @@ impl ObjectCache {
         size: u64,
         pieces: &[Bytes],
     ) {
+        if pieces.is_empty() {
+            let _ = self.tiers.resolve(path, Some(e_tag), size);
+            return;
+        }
         let total = pieces
             .iter()
             .try_fold(0u64, |acc, piece| acc.checked_add(piece.len() as u64));
@@ -32,9 +36,6 @@ impl ObjectCache {
         let Ok(version) = self.tiers.resolve(path, Some(e_tag), size) else {
             return;
         };
-        if size == 0 {
-            return;
-        }
         let block_count =
             u32::try_from(size.div_ceil(BLOCK_SIZE_U64)).expect("cacheable file blocks fit a u32");
         let mut scheduled = Vec::with_capacity(block_count as usize);

@@ -109,7 +109,7 @@ synchronously, with no async I/O.
 
 ```rust,no_run
 let file = cache
-    .admit_committed("data/part-1.vortex", Some("v1".into()), payload)
+    .admit_committed("data/part-1.vortex", Some("v1".into()), [payload])
     .await;
 if let Some(footer) = file.try_read_memory(0..8192) {
     // served from memory
