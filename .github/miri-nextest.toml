@@ -10,7 +10,10 @@
 default-filter = """
 package(t4) & (
     test(/^cache::bounded_path_map::tests::/)
+  | test(/^cache::page_align::tests::/)
   | test(/^cache::read_output::tests::/)
+  | test(/^cache::storage::cache_store::disk_writer::landed_block::tests::/)
+  | test(/^cache::storage::cache_store::fill::tests::/)
   | test(/^cache::storage::chunks::free_chunks::tests::/)
   | test(/^cache::storage::chunks::chunk_table::tests::/)
   | test(/^cache::storage::memory::caller_pins::tests::/)

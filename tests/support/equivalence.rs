@@ -15,7 +15,7 @@ use futures_util::future::join_all;
 use futures_util::stream::TryStreamExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{GetOptions, GetRange, GetResult, ObjectStore, ObjectStoreExt, PutPayload};
 use t4::policy::{
     Admit, BlockKey, BlockRead, BlockWrite, ChunkId, DiskHit, IoEvent, LocatedRead, MemoryVictim,
     PlacementPolicy, PlannedGet, ReadPlan, ReadPolicy, Tier, TierSizes, VictimAction,
@@ -25,6 +25,14 @@ use t4_models::{
     BLOCK_SIZE, ByteRange, ByteScript, FileName, ObjectContent, Op, PAGE_SIZE, PolicyChoice,
     ReadOutcome, ReadRequest, ReadsChoice, ReferenceStore, Scenario, TierConfig,
 };
+
+#[cfg(unix)]
+#[path = "io_uring.rs"]
+mod io_uring;
+
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use io_uring::IoUringPolicy;
 
 /// Lookup callback for expected bytes of a committed `(path, e_tag, size, range)` block.
 pub type ExpectedVersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes> + 'a;
@@ -87,6 +95,12 @@ impl EquivalenceOptions {
     }
 }
 
+struct PathReadResult {
+    outcome: ReadOutcome<Bytes>,
+    observed_etag: Option<String>,
+    not_found: bool,
+}
+
 struct StoreAdapter;
 
 impl StoreAdapter {
@@ -107,44 +121,58 @@ impl StoreAdapter {
         }
     }
 
-    /// Executes `request` through `get`, `get_range`, or `get_opts`, retaining zero-copy
-    /// `Bytes` directly inside [`ReadOutcome`] so caller pins stay live across verification.
-    async fn read(request: &ReadRequest, store: &T4Caching) -> ReadOutcome<Bytes> {
-        let path = Self::path(request.file());
-        match request.range() {
-            ByteRange::Full => {
-                let Ok(got) = store.get(&path).await else {
-                    return ReadOutcome::Failed;
-                };
+    fn failed_read(error: &object_store::Error) -> PathReadResult {
+        PathReadResult {
+            outcome: ReadOutcome::Failed,
+            observed_etag: None,
+            not_found: matches!(error, object_store::Error::NotFound { .. }),
+        }
+    }
+
+    async fn collect_get_result(result: object_store::Result<GetResult>) -> PathReadResult {
+        match result {
+            Ok(got) => {
+                let observed_etag = got.meta.e_tag.clone();
                 let range = got.range.clone();
                 match got.bytes().await {
-                    Ok(bytes) => ReadOutcome::Bytes { range, bytes },
-                    Err(_) => ReadOutcome::Failed,
+                    Ok(bytes) => PathReadResult {
+                        outcome: ReadOutcome::Bytes { range, bytes },
+                        observed_etag,
+                        not_found: false,
+                    },
+                    Err(error) => Self::failed_read(&error),
                 }
             }
+            Err(error) => Self::failed_read(&error),
+        }
+    }
+
+    /// Executes `request` through `get`, `get_range`, or `get_opts`, retaining zero-copy
+    /// `Bytes` directly inside [`ReadOutcome`] so caller pins stay live across verification.
+    async fn read(request: &ReadRequest, store: &T4Caching) -> PathReadResult {
+        let path = Self::path(request.file());
+        match request.range() {
+            ByteRange::Full => Self::collect_get_result(store.get(&path).await).await,
             ByteRange::Bounded(bounds) => match store.get_range(&path, bounds.clone()).await {
                 Ok(bytes) => {
                     let resolved = bounds.start..bounds.start + bytes.len() as u64;
-                    ReadOutcome::Bytes {
-                        range: resolved,
-                        bytes,
+                    PathReadResult {
+                        outcome: ReadOutcome::Bytes {
+                            range: resolved,
+                            bytes,
+                        },
+                        observed_etag: None,
+                        not_found: false,
                     }
                 }
-                Err(_) => ReadOutcome::Failed,
+                Err(error) => Self::failed_read(&error),
             },
             other => {
                 let options = GetOptions {
                     range: Self::get_range(other),
                     ..GetOptions::default()
                 };
-                let Ok(got) = store.get_opts(&path, options).await else {
-                    return ReadOutcome::Failed;
-                };
-                let range = got.range.clone();
-                match got.bytes().await {
-                    Ok(bytes) => ReadOutcome::Bytes { range, bytes },
-                    Err(_) => ReadOutcome::Failed,
-                }
+                Self::collect_get_result(store.get_opts(&path, options).await).await
             }
         }
     }
@@ -194,27 +222,20 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         match harness.build() {
             Ok(()) => Some(harness),
             #[cfg(unix)]
-            Err(error) if Self::is_io_uring_disallowed(&error) => match options.io_uring_fallback {
-                IoUringFallback::Skip => None,
-                IoUringFallback::MemoryOnly => {
-                    harness.dir = None;
-                    harness
-                        .build()
-                        .expect("memory-only T4Caching fallback must build");
-                    Some(harness)
+            Err(error) if IoUringPolicy::allow_fallback(&error) => {
+                match options.io_uring_fallback {
+                    IoUringFallback::Skip => None,
+                    IoUringFallback::MemoryOnly => {
+                        harness.dir = None;
+                        harness
+                            .build()
+                            .expect("memory-only T4Caching fallback must build");
+                        Some(harness)
+                    }
                 }
-            },
+            }
             Err(error) => panic!("building the cache failed: {error}"),
         }
-    }
-
-    #[cfg(unix)]
-    fn is_io_uring_disallowed(error: &t4::Error) -> bool {
-        matches!(
-            error,
-            t4::Error::Io(io_err)
-                if matches!(io_err.raw_os_error(), Some(libc::EPERM | libc::ENOSYS))
-        )
     }
 
     /// A build refused for want of threads or io_uring rings, which the kernel retires a while
@@ -443,30 +464,61 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 );
             }
             Op::Head { file } => {
-                let size = self
-                    .cache()
-                    .head(&StoreAdapter::path(file))
-                    .await
-                    .ok()
-                    .map(|meta| meta.size);
-                assert!(
-                    self.model.allows_head_size(file, size),
-                    "{file:?}: head says {size:?}, the model {:?}",
-                    self.model.file(file)
-                );
+                let head = self.cache().head(&StoreAdapter::path(file)).await;
+                match head {
+                    Ok(meta) => {
+                        let e_tag = meta.e_tag.expect("the store gives each version an e-tag");
+                        assert!(
+                            self.model.allows_opened_etag(file, &e_tag),
+                            "{file:?}: head returned disallowed ETag {e_tag}, the model {:?}",
+                            self.model.file(file)
+                        );
+                        let version = self
+                            .model
+                            .version(&file.path_str(), &e_tag)
+                            .expect("allowed ETag must have a recorded version");
+                        assert_eq!(
+                            meta.size,
+                            version.size(),
+                            "{file:?}: head size {} disagrees with ETag {e_tag} size {}",
+                            meta.size,
+                            version.size(),
+                        );
+                        self.model.observe_refresh(file, &e_tag);
+                    }
+                    Err(error) => {
+                        assert!(
+                            self.model.allows_head_size(file, None),
+                            "{file:?}: head failed ({error:?}), the model {:?}",
+                            self.model.file(file)
+                        );
+                        if matches!(error, object_store::Error::NotFound { .. }) {
+                            self.model.observe_not_found(file);
+                        }
+                    }
+                }
             }
             Op::Get(ref read) => {
-                let answer = StoreAdapter::read(read, self.cache()).await;
-                self.check_answer(read, &answer);
+                let result = StoreAdapter::read(read, self.cache()).await;
+                self.check_answer(read, &result);
+                self.retire_after_read(read, &result);
             }
             Op::GiveUp { ref read, polls } => {
-                let mut answer = pin!(StoreAdapter::read(read, self.cache()));
-                let mut cx = Context::from_waker(Waker::noop());
-                for _ in 0..polls {
-                    if let Poll::Ready(answer) = answer.as_mut().poll(&mut cx) {
-                        self.check_answer(read, &answer);
-                        break;
+                let completed = {
+                    let mut answer = pin!(StoreAdapter::read(read, self.cache()));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let mut ready = None;
+                    for _ in 0..polls {
+                        if let Poll::Ready(result) = answer.as_mut().poll(&mut cx) {
+                            ready = Some(result);
+                            break;
+                        }
                     }
+                    ready
+                };
+                if let Some(result) = completed {
+                    self.check_answer(read, &result);
+                    self.retire_after_read(read, &result);
                 }
             }
             Op::Restart { ref on } | Op::Kill { ref on } => {
@@ -483,31 +535,58 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 self.model.restart();
             }
             Op::GetAtOnce(ref reads) => {
-                let answers = join_all(
+                let results = join_all(
                     reads
                         .iter()
                         .map(|read| StoreAdapter::read(read, self.cache())),
                 )
                 .await;
-                for (read, answer) in reads.iter().zip(&answers) {
-                    self.check_answer(read, answer);
+                for (read, result) in reads.iter().zip(&results) {
+                    self.check_answer(read, result);
+                }
+                for (read, result) in reads.iter().zip(&results) {
+                    self.retire_after_read(read, result);
                 }
             }
         }
     }
 
-    fn check_answer(&self, read: &ReadRequest, answer: &ReadOutcome<Bytes>) {
+    fn check_answer(&self, read: &ReadRequest, result: &PathReadResult) {
         assert!(
-            self.model.allows_path_read(read, answer),
-            "{read:?} answered {answer:?}; the model: {:?}",
+            self.model.allows_path_read(read, &result.outcome),
+            "{read:?} answered {:?}; the model: {:?}",
+            result.outcome,
             self.model.file(read.file())
         );
+        if let Some(e_tag) = result.observed_etag.as_deref() {
+            assert!(
+                self.model.allows_opened_etag(read.file(), e_tag),
+                "{read:?} returned disallowed ETag {e_tag}; the model: {:?}",
+                self.model.file(read.file())
+            );
+            let version = self.model.version(&read.file().path_str(), e_tag);
+            assert!(
+                result.outcome.matches(version, read.range()),
+                "{read:?} bytes disagree with returned ETag {e_tag}"
+            );
+        }
         // When no external write left a stale ETag in KnownFiles, `T4Caching::get*` never
         // falls back to `InMemory::get_opts`, so returned bytes must be 4 KiB offset-aligned.
         if self.model.file(read.file()).stale().is_empty()
-            && let ReadOutcome::Bytes { range, bytes } = answer
+            && let ReadOutcome::Bytes { range, bytes } = &result.outcome
         {
             Self::assert_page_offset(bytes, range.start, "T4Caching path read");
+        }
+    }
+
+    fn retire_after_read(&mut self, read: &ReadRequest, result: &PathReadResult) {
+        if let Some(e_tag) = result.observed_etag.as_deref() {
+            self.model.observe_refresh(read.file(), e_tag);
+        } else if result.not_found {
+            self.model.observe_not_found(read.file());
+        } else {
+            self.model
+                .observe_unambiguous_path_read(read, &result.outcome);
         }
     }
 
@@ -549,13 +628,17 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                             "open returned disallowed ETag {e_tag} for {file:?}; model={:?}",
                             self.model.file(file)
                         );
+                        self.model.observe_refresh(file, &e_tag);
                     }
-                    Err(_) => {
+                    Err(error) => {
                         assert!(
                             self.model.file(file).current().is_none(),
                             "open failed for existing {file:?}; model={:?}",
                             self.model.file(file)
                         );
+                        if matches!(error, object_store::Error::NotFound { .. }) {
+                            self.model.observe_not_found(file);
+                        }
                     }
                 }
             }
@@ -569,6 +652,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                         self.model.allows_opened_etag(file, &e_tag),
                         "open_listed returned unexpected ETag {e_tag} for {file:?}"
                     );
+                    self.model.observe_refresh(file, &e_tag);
                     if self.pinned.len() >= 4 {
                         self.pinned.remove(0);
                     }

@@ -31,6 +31,16 @@ use t4_models::{
 #[path = "support/equivalence.rs"]
 mod equivalence;
 
+#[cfg(all(unix, feature = "object-store"))]
+use equivalence::IoUringPolicy;
+
+#[cfg(all(unix, not(feature = "object-store")))]
+#[path = "support/io_uring.rs"]
+mod io_uring;
+
+#[cfg(all(unix, not(feature = "object-store")))]
+use io_uring::IoUringPolicy;
+
 struct AlignmentCheck;
 
 impl AlignmentCheck {
@@ -47,15 +57,6 @@ impl AlignmentCheck {
             bytes.as_ptr() as u64 % PAGE_SIZE_U64,
             file_offset % PAGE_SIZE_U64,
         );
-    }
-
-    #[cfg(unix)]
-    fn is_io_uring_disallowed(error: &t4::Error) -> bool {
-        matches!(
-            error,
-            t4::Error::Io(io_err)
-                if matches!(io_err.raw_os_error(), Some(libc::EPERM | libc::ENOSYS))
-        )
     }
 }
 
@@ -599,7 +600,7 @@ mod read_plan_properties {
                             next_case_id: 0,
                         };
                     }
-                    Err(error) if AlignmentCheck::is_io_uring_disallowed(&error) => {}
+                    Err(error) if IoUringPolicy::allow_fallback(&error) => {}
                     Err(error) => panic!("building read-plan harness cache failed: {error}"),
                 }
             }
@@ -1220,7 +1221,7 @@ mod remote_cache_properties {
                     .build()
                 {
                     Ok(cache) => return (Some(dir), cache),
-                    Err(error) if AlignmentCheck::is_io_uring_disallowed(&error) => {}
+                    Err(error) if IoUringPolicy::allow_fallback(&error) => {}
                     Err(error) => panic!("building RemoteCache failed: {error}"),
                 }
             }
@@ -1589,7 +1590,7 @@ mod regressions {
                     .build();
                 match disk_res {
                     Ok(cache) => caches.push((Some(dir), cache)),
-                    Err(error) if AlignmentCheck::is_io_uring_disallowed(&error) => {}
+                    Err(error) if IoUringPolicy::allow_fallback(&error) => {}
                     Err(error) => panic!("disk-backed RemoteCache failed: {error}"),
                 }
             }
@@ -1629,7 +1630,7 @@ mod regressions {
                     .build();
                 match disk_res {
                     Ok(cache) => caches.push((Some(dir), disk_store, cache)),
-                    Err(error) if AlignmentCheck::is_io_uring_disallowed(&error) => {}
+                    Err(error) if IoUringPolicy::allow_fallback(&error) => {}
                     Err(error) => panic!("disk-backed T4Caching failed: {error}"),
                 }
             }
@@ -1889,13 +1890,39 @@ mod regressions {
                     &h1_outcome
                 ));
 
-                // Uncached block 1 on handle_v1 must fail with Precondition rather than mix v2.
+                // Uncached block 1 on handle_v1 must fail with Precondition or NotFound rather
+                // than mix v2.
                 let block1_range = BLOCK_SIZE..(BLOCK_SIZE + 256);
                 let h1_uncached = handle_v1.read(block1_range.clone(), None).await;
                 assert!(
-                    h1_uncached.is_err(),
-                    "uncached block on stale pinned handle must fail, not return v2"
+                    matches!(
+                        h1_uncached,
+                        Err(object_store::Error::Precondition { .. }
+                            | object_store::Error::NotFound { .. })
+                    ),
+                    "uncached block on stale pinned handle must fail with Precondition or NotFound, got {h1_uncached:?}"
                 );
+
+                // The Precondition above forgets stale v1 from KnownFiles; a path-based get now
+                // witnesses v2, retiring v1 for path reads while handle_v1 stays pinned to v1.
+                let refreshed_v2 = cache.get(&path).await.unwrap();
+                let refreshed_etag = refreshed_v2.meta.e_tag.clone().unwrap();
+                assert_eq!(refreshed_etag, etag_v2);
+                assert_eq!(
+                    refreshed_v2.bytes().await.unwrap().as_ref(),
+                    &v2.whole_bytes()[..]
+                );
+                model.observe_refresh(f0, &refreshed_etag);
+                assert!(!model.allows_path_read(
+                    &ReadRequest::new(f0, ByteRange::Bounded(range.clone())),
+                    &ReadOutcome::of(Some(v1), &ByteRange::Bounded(range.clone())),
+                ));
+                assert!(model.allows_pinned_read(
+                    f0,
+                    &etag_v1,
+                    &ByteRange::Bounded(range.clone()),
+                    &ReadOutcome::of(Some(v1), &ByteRange::Bounded(range.clone())),
+                ));
 
                 // 3. Adapter write v3 invalidates KnownFiles immediately: path reads must see v3.
                 let v3 = model.next_content(FileSize::new(BLOCK_SIZE + 2048));
@@ -1923,8 +1950,14 @@ mod regressions {
                 // 4. Adapter delete invalidates KnownFiles immediately: path reads must fail.
                 cache.delete(&path).await.unwrap();
                 model.write_through(f0, None);
-                assert!(cache.get(&path).await.is_err());
-                assert!(cache.head(&path).await.is_err());
+                assert!(matches!(
+                    cache.get(&path).await,
+                    Err(object_store::Error::NotFound { .. })
+                ));
+                assert!(matches!(
+                    cache.head(&path).await,
+                    Err(object_store::Error::NotFound { .. })
+                ));
 
                 // handle_v3 may still serve cached block 0 or fail, never corrupt bytes.
                 let h3_outcome = match handle_v3.read(range.clone(), None).await {
@@ -2013,8 +2046,12 @@ mod regressions {
                 // model permits only because `etag_b1` is no longer current.
                 let b1_stale = handle_b1.read(block1.clone(), None).await;
                 assert!(
-                    b1_stale.is_err(),
-                    "uncached read on handle pinned to invalidated copy ETag must fail"
+                    matches!(
+                        b1_stale,
+                        Err(object_store::Error::Precondition { .. }
+                            | object_store::Error::NotFound { .. })
+                    ),
+                    "uncached read on handle pinned to invalidated copy ETag must fail with Precondition or NotFound, got {b1_stale:?}"
                 );
                 assert!(model.allows_pinned_read(
                     dst,
