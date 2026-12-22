@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::mem::discriminant;
@@ -539,23 +539,23 @@ impl ObjectStore for T4Caching {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        // Forget each as its delete is done; the drop forgets those given up on.
-        let forget = Arc::new(ForgetOnDrop::new(&self.inner.backend.known, []));
-        let taken = Arc::clone(&forget);
+        let in_flight = Arc::new(InFlightDeletes::new(&self.inner.backend.known));
+        let taken = Arc::clone(&in_flight);
         let locations = locations
-            .inspect(move |location| {
-                if let Ok(location) = location {
-                    taken.add(location);
-                }
+            .inspect(move |location| match location {
+                Ok(path) => taken.started(path),
+                Err(_) => taken.failed(),
             })
             .boxed();
+        let output = DeleteOutputGuard(in_flight);
         self.inner
             .backend
             .inner
             .delete_stream(locations)
             .map(move |deleted| {
-                if let Ok(location) = &deleted {
-                    forget.known.forget_write(location);
+                match &deleted {
+                    Ok(path) => output.0.completed(path),
+                    Err(_) => output.0.failed(),
                 }
                 deleted
             })
@@ -618,34 +618,120 @@ impl ObjectStore for T4Caching {
 }
 
 /// Forgets on drop, not on success: a write given up on may have landed all the same.
-struct ForgetOnDrop {
-    known: Arc<KnownFiles>,
-    paths: Mutex<Vec<Path>>,
+struct ForgetOnDrop<'a, const N: usize> {
+    known: &'a KnownFiles,
+    paths: [&'a Path; N],
 }
 
-impl ForgetOnDrop {
-    fn new<'p>(known: &Arc<KnownFiles>, paths: impl IntoIterator<Item = &'p Path>) -> Self {
-        Self {
-            known: Arc::clone(known),
-            paths: Mutex::new(paths.into_iter().cloned().collect()),
-        }
-    }
-
-    fn add(&self, path: &Path) {
-        self.paths().push(path.clone());
-    }
-
-    fn paths(&self) -> MutexGuard<'_, Vec<Path>> {
-        // A push can't leave the list half made: a panic leaves it whole.
-        self.paths.lock().unwrap_or_else(PoisonError::into_inner)
+impl<'a, const N: usize> ForgetOnDrop<'a, N> {
+    fn new(known: &'a KnownFiles, paths: [&'a Path; N]) -> Self {
+        Self { known, paths }
     }
 }
 
-impl Drop for ForgetOnDrop {
+impl<const N: usize> Drop for ForgetOnDrop<'_, N> {
     fn drop(&mut self) {
-        for path in self.paths().iter() {
+        for path in self.paths {
             self.known.forget_write(path);
         }
+    }
+}
+
+/// Bounds in-flight `delete_stream` path tracking while forgetting paths on start, completion,
+/// mid-stream error, or early stream drop.
+///
+/// Lock order: `state` -> `KnownFiles::writes` -> `BoundedPathMap::eviction`.
+struct InFlightDeletes {
+    known: Arc<KnownFiles>,
+    state: Mutex<InFlightDeleteState>,
+}
+
+#[derive(Default)]
+struct InFlightDeleteState {
+    paths: HashMap<Path, usize>,
+    pending: usize,
+    overflowed: bool,
+    swept_inserts: Option<u64>,
+}
+
+impl InFlightDeletes {
+    const MAX_IN_FLIGHT: usize = 4_096;
+
+    fn new(known: &Arc<KnownFiles>) -> Self {
+        Self {
+            known: Arc::clone(known),
+            state: Mutex::new(InFlightDeleteState::default()),
+        }
+    }
+
+    fn started(&self, path: &Path) {
+        let mut state = self.lock_state();
+        state.pending += 1;
+        if !state.overflowed {
+            if let Some(count) = state.paths.get_mut(path) {
+                *count += 1;
+            } else if state.paths.len() < Self::MAX_IN_FLIGHT {
+                state.paths.insert(path.clone(), 1);
+            } else {
+                state.paths.clear();
+                state.paths.shrink_to_fit();
+                state.overflowed = true;
+                state.swept_inserts = None;
+            }
+        }
+        self.known.forget_write(path);
+    }
+
+    fn completed(&self, path: &Path) {
+        let mut state = self.lock_state();
+        state.pending = state.pending.saturating_sub(1);
+        if let Some(count) = state.paths.get_mut(path) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                state.paths.remove(path);
+            }
+        }
+        if state.paths.is_empty() && state.paths.capacity() > 64 {
+            state.paths.shrink_to_fit();
+        }
+        if state.pending == 0 {
+            state.overflowed = false;
+            state.swept_inserts = None;
+        }
+        self.known.forget_write(path);
+    }
+
+    fn failed(&self) {
+        let mut state = self.lock_state();
+        if state.pending == 0 {
+            return;
+        }
+        state.swept_inserts = Some(self.known.forget_in_flight(
+            state.overflowed,
+            state.paths.keys(),
+            state.swept_inserts,
+        ));
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, InFlightDeleteState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for InFlightDeletes {
+    fn drop(&mut self) {
+        self.failed();
+    }
+}
+
+/// Invalidates outstanding in-flight deletes as soon as the caller drops the output stream, even
+/// if the inner store retains the input stream on a background task.
+struct DeleteOutputGuard(Arc<InFlightDeletes>);
+
+impl Drop for DeleteOutputGuard {
+    fn drop(&mut self) {
+        self.0.failed();
     }
 }
 
@@ -807,6 +893,7 @@ struct WriteState {
     capacity: usize,
     overflowed: bool,
     written_paths: HashSet<Box<[u8]>>,
+    inserts: u64,
 }
 
 impl WriteState {
@@ -815,6 +902,7 @@ impl WriteState {
             capacity: capacity.get(),
             overflowed: false,
             written_paths: HashSet::new(),
+            inserts: 0,
         }
     }
 
@@ -927,7 +1015,7 @@ impl KnownFiles {
         if self.metas.read(key, tells_nothing_new) == Some(true) {
             return;
         }
-        let writes = self.lock_writes();
+        let mut writes = self.lock_writes();
         let kept = self.metas.read(key, Clone::clone);
         let keeps_told = match (&before.kept, &kept) {
             // Its path wasn't written since: a write forgets the entry.
@@ -938,13 +1026,14 @@ impl KnownFiles {
         if !keeps_told {
             return;
         }
+        writes.inserts += 1;
         let previous = self.metas.insert(key, Verified(Arc::clone(told)));
         drop(writes);
         drop(previous);
     }
 
     fn remember_listed(&self, file: Arc<KnownFile>) -> (Arc<KnownFile>, bool) {
-        let writes = self.lock_writes();
+        let mut writes = self.lock_writes();
         let key = Self::key(&file.meta.location);
         let bypass_cache = writes.is_written(key);
         let kept = self.metas.read(key, |entry| match entry {
@@ -960,6 +1049,7 @@ impl KnownFiles {
             drop(file);
             return kept;
         }
+        writes.inserts += 1;
         let previous = self
             .metas
             .insert(key, KnownEntry::Listed(Arc::clone(&file)));
@@ -976,6 +1066,34 @@ impl KnownFiles {
         let removed = self.metas.remove(key);
         drop(writes);
         drop(removed);
+    }
+
+    fn forget_in_flight<'p>(
+        &self,
+        clear_all: bool,
+        paths: impl IntoIterator<Item = &'p Path>,
+        swept_inserts: Option<u64>,
+    ) -> u64 {
+        let writes = self.lock_writes();
+        let inserts = writes.inserts;
+        self.epoch.fetch_add(1, Ordering::Release);
+        if swept_inserts == Some(inserts) {
+            return inserts;
+        }
+        if clear_all {
+            self.metas.retain(|_, _| false);
+            drop(writes);
+        } else {
+            let mut removed = Vec::new();
+            for path in paths {
+                if let Some(entry) = self.metas.remove(Self::key(path)) {
+                    removed.push(entry);
+                }
+            }
+            drop(writes);
+            drop(removed);
+        }
+        inserts
     }
 
     /// Forgets the path's entry if `stale`. With no entry, answers under way are not kept either.
@@ -1154,6 +1272,57 @@ impl RangeReader for ObjectRead<'_> {
         let known = &self.cache.inner.backend.known;
         let conditions = GetOptions::new().with_if_match(self.file.meta.e_tag.clone());
         known.forget_on_error(&self.file.meta.location, &conditions, error);
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn verified(path: &str) -> Arc<KnownFile> {
+        Arc::new(KnownFile::from(ObjectMeta {
+            location: Path::from(path),
+            size: 16,
+            e_tag: Some("v1".to_owned()),
+            last_modified: std::time::UNIX_EPOCH.into(),
+            version: None,
+        }))
+    }
+
+    #[test]
+    fn in_flight_deletes_bound_memory_and_clear_only_on_overflowed_error_or_drop() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(8).unwrap()));
+            let deletes = InFlightDeletes::new(&known);
+
+            // An input error while an earlier valid delete is pending must not poison later clean
+            // overflows once that pending delete completes.
+            let pre = Path::from("pre");
+            deletes.started(&pre);
+            deletes.failed();
+            deletes.completed(&pre);
+            deletes.failed();
+
+            let keep = Path::from("keep");
+            known.remember(&verified("keep"), &known.before(&keep));
+            let burst = InFlightDeletes::MAX_IN_FLIGHT + 8;
+            for i in 0..burst {
+                deletes.started(&Path::from(format!("ok/{i}")));
+            }
+            assert!(deletes.lock_state().paths.is_empty(), "bounded on overflow");
+            for i in 0..burst {
+                deletes.completed(&Path::from(format!("ok/{i}")));
+            }
+            drop(deletes);
+            assert!(known.get(&keep).is_some(), "clean overflow keeps unrelated");
+
+            let failing = InFlightDeletes::new(&known);
+            for i in 0..burst {
+                failing.started(&Path::from(format!("err/{i}")));
+            }
+            failing.failed();
+            assert!(known.get(&keep).is_none(), "overflowed error clears metas");
+        });
     }
 }
 

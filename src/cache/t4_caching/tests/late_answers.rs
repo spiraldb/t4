@@ -31,10 +31,15 @@ impl Version {
 
 type AnswerHook = Box<dyn FnOnce() + Send>;
 
+type DeleteInputs = BoxStream<'static, object_store::Result<Path>>;
+
 /// Holds one version of one file, `a`.
 #[derive(Default)]
 struct OneFileStore {
-    current: Mutex<Option<Version>>,
+    current: Arc<Mutex<Option<Version>>>,
+    fail_deletes: Arc<AtomicBool>,
+    pause_deletes: Arc<AtomicBool>,
+    retained_deletes: Arc<Mutex<Option<DeleteInputs>>>,
     asked: Mutex<Vec<Asked>>,
     /// Runs once the next get or HEAD is answered, before the cache has the answer.
     answered: Mutex<Option<AnswerHook>>,
@@ -47,6 +52,18 @@ impl OneFileStore {
 
     fn hold(&self, version: Option<&Version>) {
         *self.current.lock().unwrap() = version.cloned();
+    }
+
+    fn set_fail_deletes(&self, fail: bool) {
+        self.fail_deletes.store(fail, Ordering::Relaxed);
+    }
+
+    fn pause_next_delete(&self) {
+        self.pause_deletes.store(true, Ordering::Relaxed);
+    }
+
+    fn release_retained_deletes(&self) {
+        *self.retained_deletes.lock().unwrap() = None;
     }
 
     fn take_asked(&self) -> Vec<Asked> {
@@ -143,9 +160,54 @@ impl ObjectStore for OneFileStore {
 
     fn delete_stream(
         &self,
-        _: BoxStream<'static, object_store::Result<Path>>,
+        locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        unimplemented!()
+        *self.retained_deletes.lock().unwrap() = Some(locations);
+        let retained = Arc::clone(&self.retained_deletes);
+        let current = Arc::clone(&self.current);
+        let fail = Arc::clone(&self.fail_deletes);
+        let pause = Arc::clone(&self.pause_deletes);
+        stream::unfold((), move |()| {
+            let retained = Arc::clone(&retained);
+            let current = Arc::clone(&current);
+            let fail = Arc::clone(&fail);
+            let pause = Arc::clone(&pause);
+            async move {
+                let next = {
+                    let mut guard = retained.lock().unwrap();
+                    guard.as_mut()?.next().now_or_never().flatten()?
+                };
+                let path = match next {
+                    Ok(path) => path,
+                    Err(err) => return Some((Err(err), ())),
+                };
+                if pause.swap(false, Ordering::Relaxed) {
+                    let mut yielded = false;
+                    std::future::poll_fn(|_| {
+                        if yielded {
+                            std::task::Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+                if path == Self::path() {
+                    *current.lock().unwrap() = None;
+                }
+                let result = if fail.load(Ordering::Relaxed) {
+                    Err(object_store::Error::Generic {
+                        store: "one file",
+                        source: "delete failed after removing".into(),
+                    })
+                } else {
+                    Ok(path)
+                };
+                Some((result, ()))
+            }
+        })
+        .boxed()
     }
 
     fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -483,5 +545,43 @@ fn a_handle_kept_through_many_changes_does_not_hold_every_answer_since() {
         }
         // Were each answer held by the one before, this would overflow the stack.
         drop(handle);
+    });
+}
+
+#[test]
+fn delete_stream_output_error_and_cancellation_forget_repopulated_entries() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let old = Version::new("1", Some("old"), "gzip", 1);
+        let path = OneFileStore::path();
+        store.hold(Some(&old));
+        store.set_fail_deletes(true);
+        store.pause_next_delete();
+
+        let inputs = stream::iter([Ok(path.clone()), Ok(path.clone())]).boxed();
+        let mut deleting = cache.delete_stream(inputs);
+
+        // 1. Input `a` is consumed, then a read repopulates `KnownFiles` before the output `Err`.
+        assert!(deleting.next().now_or_never().is_none());
+        read(&cache, false);
+        assert!(deleting.next().now_or_never().unwrap().unwrap().is_err());
+        assert!(matches!(
+            block_on(cache.head(&path)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        // 2. Second `a` is consumed, repopulated, and deleted, then the caller drops `deleting`
+        // while `OneFileStore` still retains the input stream.
+        store.hold(Some(&old));
+        store.pause_next_delete();
+        assert!(deleting.next().now_or_never().is_none());
+        read(&cache, false);
+        store.hold(None);
+        drop(deleting);
+        assert!(matches!(
+            block_on(cache.head(&path)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+        store.release_retained_deletes();
     });
 }
