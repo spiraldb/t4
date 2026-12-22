@@ -25,6 +25,7 @@ use crate::cache::cache_stores::CacheStore;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 use crate::cache::storage::PathTable;
+use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Debug)]
@@ -311,10 +312,15 @@ impl T4Caching {
 
     /// As `get_range` reads, but without the attributes its answer tells, which can cost a HEAD.
     async fn read_bytes(&self, location: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
-        let file = self.open(location).await?;
-        if file.meta().e_tag.is_some() {
-            let known = Self::bytes_of(&GetRange::Bounded(range.clone()), file.meta().size)?;
-            if let Some(bytes) = file.read_cached(known, &Extensions::new()).await? {
+        let file = self.known_file(location).await?;
+        if file.meta.e_tag.is_some() {
+            let known = Self::bytes_of(&GetRange::Bounded(range.clone()), file.meta.size)?;
+            let reader = ObjectRead {
+                cache: self,
+                file: &file,
+                extensions: &Extensions::new(),
+            };
+            if let Some(bytes) = reader.read_cached(known).await? {
                 return Ok(bytes);
             }
         }
@@ -455,11 +461,12 @@ impl ObjectStore for T4Caching {
                 None => 0..file.meta.size,
             };
             if !is_listed || !range.is_empty() {
-                let handle = FileHandle::new(self.clone(), Arc::clone(&file), false);
-                if let Some(bytes) = handle
-                    .read_cached(range.clone(), &options.extensions)
-                    .await?
-                {
+                let reader = ObjectRead {
+                    cache: self,
+                    file: &file,
+                    extensions: &options.extensions,
+                };
+                if let Some(bytes) = reader.read_cached(range.clone()).await? {
                     let told = if is_listed {
                         // Its caller opened it to ask the store nothing (`open_listed`).
                         self.inner.backend.known.refreshed(&file)
@@ -489,11 +496,12 @@ impl ObjectStore for T4Caching {
             Some(range) => Self::bytes_of(range, meta.size)?,
             None => 0..meta.size,
         };
-        let handle = FileHandle::new(self.clone(), Arc::clone(&file), false);
-        if let Some(bytes) = handle
-            .read_cached(range.clone(), &options.extensions)
-            .await?
-        {
+        let reader = ObjectRead {
+            cache: self,
+            file: &file,
+            extensions: &options.extensions,
+        };
+        if let Some(bytes) = reader.read_cached(range.clone()).await? {
             let told = self.with_attributes(&file).await?;
             if told.has_bytes_of(meta) {
                 return Ok(Self::answer(&told, range, bytes));
@@ -790,14 +798,12 @@ impl KnownEntry {
     }
 }
 
-/// One epoch for every path, plus bounded tracking of paths written through this [`T4Caching`]
-/// instance.
+/// Bounded tracking of paths written through this [`T4Caching`] instance.
 ///
 /// Once more than `capacity` distinct paths are locally written on this instance, `overflowed`
 /// latches `true` and caller-supplied `Listed` metadata conservatively bypasses cached blocks
 /// until a store read, `HEAD`, or listing re-establishes `Verified` metadata for that path.
 struct WriteState {
-    epoch: u64,
     capacity: usize,
     overflowed: bool,
     written_paths: HashSet<Box<[u8]>>,
@@ -806,7 +812,6 @@ struct WriteState {
 impl WriteState {
     fn new(capacity: NonZeroUsize) -> Self {
         Self {
-            epoch: 0,
             capacity: capacity.get(),
             overflowed: false,
             written_paths: HashSet::new(),
@@ -840,6 +845,8 @@ struct KnownBefore {
 struct KnownFiles {
     metas: BoundedPathMap<KnownEntry>,
     writes: Mutex<WriteState>,
+    /// One for every path. Moves on only under `writes`, with each write or entry forgotten.
+    epoch: AtomicU64,
 }
 
 impl KnownFiles {
@@ -847,6 +854,7 @@ impl KnownFiles {
         Self {
             metas: BoundedPathMap::new(capacity),
             writes: Mutex::new(WriteState::new(capacity)),
+            epoch: AtomicU64::new(0),
         }
     }
 
@@ -888,12 +896,13 @@ impl KnownFiles {
         }
     }
 
-    /// To take before a request about `location` is sent.
+    /// To take before a request about `location` is sent. Without the lock, which all readers of a
+    /// file would wait for: an epoch read too early only keeps less.
     fn before(&self, location: &Path) -> KnownBefore {
-        let writes = self.lock_writes();
+        let epoch = self.epoch.load(Ordering::Acquire);
         KnownBefore {
             kept: self.metas.read(Self::key(location), Clone::clone),
-            epoch: writes.epoch,
+            epoch,
         }
     }
 
@@ -901,7 +910,7 @@ impl KnownFiles {
     fn before_listing(&self) -> KnownBefore {
         KnownBefore {
             kept: None,
-            epoch: self.lock_writes().epoch,
+            epoch: self.epoch.load(Ordering::Acquire),
         }
     }
 
@@ -911,23 +920,25 @@ impl KnownFiles {
     /// nothing was kept before, a newer answer both kept and evicted meanwhile.
     fn remember(&self, told: &Arc<KnownFile>, before: &KnownBefore) {
         use KnownEntry::Verified;
-        let location = &told.meta.location;
+        let key = Self::key(&told.meta.location);
+        // As most answers do. Seen without the lock, as in `before`.
+        let tells_nothing_new =
+            |kept: &KnownEntry| matches!(kept, Verified(kept) if kept.tells_as_much(told));
+        if self.metas.read(key, tells_nothing_new) == Some(true) {
+            return;
+        }
         let writes = self.lock_writes();
-        let kept = self.metas.read(Self::key(location), Clone::clone);
+        let kept = self.metas.read(key, Clone::clone);
         let keeps_told = match (&before.kept, &kept) {
             // Its path wasn't written since: a write forgets the entry.
-            (Some(before), Some(kept)) if Arc::ptr_eq(before.file(), kept.file()) => {
-                !kept.file().tells_as_much(told)
-            }
+            (Some(before), Some(kept)) if Arc::ptr_eq(before.file(), kept.file()) => true,
             (Some(Verified(_)), _) | (_, Some(Verified(_))) => false,
-            _ => writes.epoch == before.epoch,
+            _ => self.epoch.load(Ordering::Acquire) == before.epoch,
         };
         if !keeps_told {
             return;
         }
-        let previous = self
-            .metas
-            .insert(Self::key(location), KnownEntry::Verified(Arc::clone(told)));
+        let previous = self.metas.insert(key, Verified(Arc::clone(told)));
         drop(writes);
         drop(previous);
     }
@@ -961,7 +972,7 @@ impl KnownFiles {
         let key = Self::key(location);
         let mut writes = self.lock_writes();
         writes.record_write(key);
-        writes.epoch = writes.epoch.wrapping_add(1);
+        self.epoch.fetch_add(1, Ordering::Release);
         let removed = self.metas.remove(key);
         drop(writes);
         drop(removed);
@@ -970,11 +981,11 @@ impl KnownFiles {
     /// Forgets the path's entry if `stale`. With no entry, answers under way are not kept either.
     fn forget_if(&self, location: &Path, stale: impl FnOnce(&KnownEntry) -> bool) {
         let key = Self::key(location);
-        let mut writes = self.lock_writes();
+        let writes = self.lock_writes();
         if self.metas.read(key, stale) == Some(false) {
             return;
         }
-        writes.epoch = writes.epoch.wrapping_add(1);
+        self.epoch.fetch_add(1, Ordering::Release);
         let removed = self.metas.remove(key);
         drop(writes);
         drop(removed);
@@ -1049,6 +1060,46 @@ pub(super) struct ObjectRead<'a> {
     pub(super) cache: &'a T4Caching,
     pub(super) file: &'a Arc<KnownFile>,
     pub(super) extensions: &'a Extensions,
+}
+
+impl ObjectRead<'_> {
+    /// `range` through the cache, or `None` if it can't serve the file: without an e_tag, or once
+    /// it has changed.
+    async fn read_cached(&self, range: Range<u64>) -> object_store::Result<Option<Bytes>> {
+        let meta = &self.file.meta;
+        let Some(e_tag) = meta.e_tag.as_deref() else {
+            return Ok(None);
+        };
+        let path = meta.location.as_ref().as_bytes();
+        let intent = self.extensions.get::<ReadIntent>().copied();
+        let resident =
+            self.cache
+                .try_read_resident_block(path, e_tag, meta.size, range.clone(), intent);
+        if resident.is_some() {
+            return Ok(resident);
+        }
+        self.read_through_slow(range, intent).await
+    }
+
+    /// As `read_cached`, after its look for a resident block.
+    pub(super) async fn read_through_slow(
+        &self,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> object_store::Result<Option<Bytes>> {
+        let meta = &self.file.meta;
+        let Some(e_tag) = meta.e_tag.as_deref() else {
+            return Ok(None);
+        };
+        let path = meta.location.as_ref().as_bytes();
+        let read = self
+            .cache
+            .read_through_slow(self, path, e_tag, meta.size, range, intent);
+        match read.await {
+            Err(object_store::Error::Precondition { .. }) => Ok(None),
+            result => result,
+        }
+    }
 }
 
 impl RangeReader for ObjectRead<'_> {
