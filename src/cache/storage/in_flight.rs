@@ -1403,7 +1403,7 @@ mod tests {
             let claim = in_flight.claim(key(10), Admit::Memory).unwrap();
             let fetch = in_flight.get(key(10)).unwrap();
             let (state, waker) = ReentrantWaker::new(Some(Box::new(move || drop(claim))), None);
-            let mut wait = Box::pin(fetch.ended());
+            let mut wait = std::pin::pin!(fetch.ended());
             let poll = wait.as_mut().poll(&mut Context::from_waker(&waker));
             assert!(state.was_cloned());
             assert_eq!(poll, Poll::Ready(FetchEnd::Abandoned));
@@ -1417,7 +1417,7 @@ mod tests {
                 Some(Box::new(move || claim.ended(Some(memory(1))))),
                 Some(Box::new(move || drop(sibling))),
             );
-            let mut wait = Box::pin(fetch.ended());
+            let mut wait = std::pin::pin!(fetch.ended());
             let poll = wait.as_mut().poll(&mut Context::from_waker(&waker));
             assert!(state.was_cloned());
             assert!(state.was_dropped());
@@ -1437,7 +1437,7 @@ mod tests {
 
             for _ in 0..64 {
                 let (_, waker) = FlagWaker::new();
-                let mut wait = Box::pin(fetch.ended());
+                let mut wait = std::pin::pin!(fetch.ended());
                 assert!(
                     wait.as_mut()
                         .poll(&mut Context::from_waker(&waker))

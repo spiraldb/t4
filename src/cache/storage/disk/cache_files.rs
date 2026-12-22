@@ -27,6 +27,7 @@ impl DiskFile {
         Self { path, capacity }
     }
 
+    #[cfg(unix)]
     pub(in crate::cache) fn path(&self) -> &Path {
         &self.path
     }
