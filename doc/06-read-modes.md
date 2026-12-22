@@ -1,336 +1,369 @@
 # 06 — Read modes: policy over mechanism
 
-Status: the mechanism built with default policies (2026-10-23): the two
-traits, plans carried out (split, merged, widened, raced), the intent,
-the events, a read's GETs overlapping its work on the drives, a block in
-flight fetched once. The plan's disk choices, which come with mirroring,
-are not built yet. The default read policy splits a normal or `ReadIntent::Latency` read's runs
-into GETs of 4 MiB at most, sends each GET once (opt in to racing a Parquet
-or Vortex file's last 2 MiB with `FetchRuns::racing_footers`), and, given a
-timer, races a straggler late at the p90 (decision 10); t4 caps its GETs'
-bytes in flight at 200 MB unless told the network, and merges adjacent
-waiting GETs up to 4 MiB unless told (decision 11).
+Status: built with default policies and bounded GET admission. Per-block drive
+mirroring and drive-level racing remain future work (see [Later](#later)).
 
-A read wants one of three things (`99-brainstorm.md`):
+A read optimizes for one of three goals (`archive/99-brainstorm.md`):
 
-- **cost:** the fewest requests, as when warming the cache. In a region,
-  an object store charges a request, not its bytes;
-- **throughput:** the most bytes a second, as a scan does;
-- **latency:** the soonest answer, as metadata does: a Parquet footer, its
-  equivalent in Vortex, a HEAD.
+- **Cost:** A cost-focused read minimizes the number of requests, such as when
+  warming the cache. Within a region, cloud object stores charge per request
+  rather than per byte.
+- **Throughput:** A throughput-focused read maximizes bytes per second during
+  bulk scans.
+- **Latency:** A latency-focused read minimizes time to answer for metadata
+  such as a Parquet footer, a Vortex footer, or a HEAD request.
 
-Each wants its bytes fetched, read and placed differently. t4 separates
-what it can do (mechanism, which it guarantees) from what it decides to do
-(policy, which a user can replace), as the cache already does for
-eviction (`03-cache.md`, decision 7).
+Each goal requires different fetching, reading, and placement choices. `t4`
+separates mechanism (what the cache guarantees) from policy (what a user can
+replace). Eviction uses the same boundary (`03-cache.md`, decision 7).
 
-## What shapes it
+## What shapes the design
 
-Measured on `i7i.48xlarge` against S3 (`05-network.md`), and by Durner,
-Leis and Neumann on S3 from EC2 ("Exploiting Cloud Object Storage for
-High-Performance Analytics", PVLDB 16(11), 2023):
+Measurements on `i7i.48xlarge` against S3 (`05-network.md`) and Durner, Leis,
+and Neumann ("Exploiting Cloud Object Storage for High-Performance Analytics",
+PVLDB 16(11), 2023) establish five constraints:
 
-- **A request is slow, many are fast.** One S3 request reads about 50
-  MiB/s (ours: 47 at load; the paper: a median of 55–60, never above about
-  95). Its time is a base latency and a part a byte: about 30 ms and 20 ms
-  a MiB at the median (the paper's model). So a rate needs many in flight:
-  in flight = rate × time of one / its size. 256 GETs of 8 MiB in flight
-  read 10.3 GiB/s, 89% of a 100 Gbit/s NIC; 512 and 1,024 read less, their
-  tails seconds long (the paper: 200–250 for the same NIC). On a 300
-  Gbit/s NIC, 768 read 26.8 GiB/s, a GET as quick as at 256.
-- **Requests cost, bytes don't.** $0.0004 a 1,000 GETs, S3 and GCS alike,
-  traffic in the region free: $0.42 a TiB in 1 MiB GETs, $0.05 in 8 MiB,
-  $0.007 in 64 MiB. 8 to 16 MiB is where cost and rate both flatten (the
-  paper's finding 3).
-- **Tails are long, and some requests never answer.** Ours: an 8 MiB GET
-  at load, p50 170 ms, p99 400–550 ms, max 1–2 s. The paper: under 5% of
-  16 MiB GETs past 600 ms; some get no answer at all.
-- **Drives:** a block on one drive; drives striped, three at 98% of their
-  cap and twelve at 94%; one I/O worker submits about 48 GiB/s
-  (`04-multi-device.md`).
-- **Racing needs independent copies.** Two reads of one drive wait in one
-  queue, behind the same garbage collection: their delays go together. A
-  memory copy never races a disk copy, as tiers are exclusive. The object
-  store holds every cached block, so it is a copy too, but a slow one.
+- **One request is slow, and many concurrent requests are fast.** A single S3
+  GET reads about 50 MiB/s. `t4` measured 47 MiB/s under load, while the
+  paper reports a 55–60 MiB/s median and a 95 MiB/s ceiling. Request latency
+  adds a ~30 ms base to ~20 ms per MiB at the median.
 
-| Mode | The object store | Drives | Memory |
+  High aggregate throughput needs enough concurrency
+  (`in_flight = rate * single_get_time / get_size`). On a 100 Gbit/s NIC, 256
+  concurrent 8 MiB GETs reach 10.3 GiB/s (89% of link capacity). Running 512
+  or 1,024 GETs hurts throughput and pushes tail latency into seconds. On a
+  300 Gbit/s NIC, 768 concurrent GETs reach 26.8 GiB/s without slowing
+  individual GET latency.
+- **Requests cost money. In-region bytes do not.** Both S3 and GCS charge
+  $0.0004 per 1,000 GETs with free in-region transfer. That rate equals $0.42
+  per TiB with 1 MiB GETs, $0.05 per TiB with 8 MiB GETs, and $0.007 per TiB
+  with 64 MiB GETs. Both request cost and throughput flatten between 8 MiB and
+  16 MiB (finding 3 of the paper).
+- **Tail latency is long, and some requests stall.** Under load, `t4` measured
+  8 MiB GETs at 170 ms p50, 400–550 ms p99, and 1–2 s max. The paper reports
+  up to 5% of 16 MiB GETs exceeding 600 ms, with occasional requests never
+  answering.
+- **Drives stripe well.** Each block lives on one drive. Striping scales to
+  98% of aggregate capacity on three drives and 94% on twelve drives. One I/O
+  worker submits about 48 GiB/s (`04-multi-device.md`).
+- **Racing requires independent copies.** Two reads to the same drive share
+  one queue and one garbage-collection pause, so their delays correlate. A
+  memory copy never races a drive copy because tiers are exclusive. The remote
+  store holds an independent copy of every cached block, but at much higher
+  latency.
+
+| Mode | Remote store | Drives | Memory |
 |---|---|---|---|
-| cost | few large GETs, widened past what was asked | — | — |
-| throughput | runs split into GETs of 8 MiB or more while the NIC has room; merged once it hasn't | striped | a read waits for its slowest part |
-| latency | several GETs at once, the first answer taken | copies on several drives, all read at once | kept there |
+| Cost | Few large GETs, widened past the requested range | — | — |
+| Throughput | Runs split into GETs of 8 MiB or larger while the NIC has headroom, then merge once saturated | Striped | Read waits for its slowest block |
+| Latency | Multiple concurrent GETs, taking the first response | Copies on separate drives read concurrently (future) | Kept resident |
 
 ## Decisions
 
-1. **Two policies, beside the mechanism.** `PlacementPolicy` says where
-   blocks live: a fetched block's tier and copies, promotion, eviction; it
-   is today's `CachePolicy`, grown. `ReadPolicy` says how a read is served:
-   which GETs fetch its remote blocks, which copy of a block on disk it
-   reads, how many it races. One replaced, the other stays.
+1. **Separate `PlacementPolicy` and `ReadPolicy`.** `PlacementPolicy`
+   controls where blocks live: admission tier on remote reads and writes,
+   memory spillover to disk, drive promotion, and eviction. `ReadPolicy`
+   controls how a read fetches missing blocks: GET splitting, merging,
+   widening, initial racing, and late straggler racing. Replacing one policy
+   leaves the other unchanged.
 
-2. **The mechanism guarantees, and decides none of it:** blocks of a size,
-   from a block's start; exclusive tiers; chunk lifetimes; `If-Match` on
-   every fetch; a plan carried out as given, or refused if it doesn't cover
-   the read's remote blocks; every GET and disk read reported to the
-   policy. And a read's GETs sent before its work on the drives is waited
-   on: its page reads, its promotions and the evictions they make overlap
-   its time on the network, not add to it (`ObjectCache::start_read`
-   returns the read and its `TierWork`, which the front end awaits beside
-   the GETs).
+2. **Mechanism enforces invariants, and policy makes all decisions.** The
+   cache enforces six invariants:
+   - Cached blocks align to fixed 1 MiB boundaries, except under
+     `Admit::Bypass`.
+   - Memory and disk tiers stay exclusive.
+   - Chunk pins protect every active read until its bytes settle.
+   - Every remote fetch checks `If-Match`.
+   - `ReadPlan` validation rejects any plan that omits a remote block and
+     falls back to `FetchRuns::default()`.
+   - Every GET and drive read reports `IoEvent` notifications.
 
-   And a block in flight is fetched once (`src/cache/storage/in_flight.rs`). A
-   read claims each remote block it will fetch before its GETs go out; a
-   read that finds one claimed waits for that fetch, beside its own GETs,
-   and takes the block from where it lands. A racing read may add requests
-   for it instead, while fewer are in flight than its GET races; the first
-   to land caches it, and the others' copies go back. A fetch that ends
-   without caching the block, failed, given up on, or finding no room,
-   leaves its waiters to fetch it themselves. A block the placement policy
-   discards is claimed too: its fetch collects its bytes, which no tier
-   keeps, and its waiters take theirs from them once it has them all. It
-   matters when a reader sends its ranges as they are: Vortex, its own
-   merging off, read ClickBench's 43 queries in one cold session through
-   42.8 GB of GETs from t4, for 12.2 GB of distinct blocks, as reads of one
-   block at once each fetched it; with its merging on, 1.09 times the
-   distinct blocks, and Parquet's 1.00. Keeping no block, t4 fetched 144.8
-   GiB for 56.6 GiB of distinct blocks (24 Oct 2026, a c6in.8xlarge), before
-   reads of a discarded block shared its fetch.
+   The front end starts network GETs before awaiting drive I/O. Page reads,
+   promotions, and evictions therefore overlap network latency.
+   `ObjectCache::start_read` returns a `PartialRead` and `TierWork`, and the
+   front end awaits `TierWork` alongside GETs.
 
-3. **A plan per read.** `ReadPolicy::plan` sees the whole read: every block,
-   where each is (memory, disk with the drives holding a copy, remote, or
-   in flight with the requests out for it), the bytes asked, the file, the
-   intent. It answers with the GETs, which must cover every remote block
-   and may cover more (widened), split a run (several GETs) or span runs
-   (merged, fetching the hits between, as bytes are free); a block in
-   flight they cover only racing it (decision 2). And, for each block on
-   disk with copies on several drives, the copy to read or a race.
+   `InFlight` (`src/cache/storage/in_flight.rs`) ensures each absent block is
+   fetched once:
+   - **Single-flight claiming:** A read claims every remote block it will
+     fetch before sending GETs. Concurrent readers that find a block already
+     claimed wait on that fetch alongside their own GETs and consume the
+     block once it lands.
+   - **Racing in-flight blocks:** A racing read may join an existing claim
+     when its planned `race` count exceeds the requests already in flight.
+     The first completed fetch caches the block and discards the other copies.
+   - **Failure recovery:** If a fetch fails, cancels, or cannot allocate a
+     chunk, waiting readers receive `FetchEnd::Abandoned` and retry those
+     blocks themselves.
+   - **`Admit::Discard`:** Discarded blocks still claim an `InFlight` slot so
+     concurrent readers share one remote GET. Rather than allocate a temporary
+     1 MiB heap buffer upfront, `Landing::Passing` retains zero-copy `Bytes`
+     slices (up to 256 pieces). It coalesces into a contiguous `Vec<u8>` only
+     if a stream fragments past 256 pieces. Waiters copy their requested bytes
+     from those slices when the block settles, and no tier stores the block.
+   - **`Admit::Bypass`:** On a cold miss, `Admit::Bypass` fetches only the
+     exact requested byte range. It skips block widening, `InFlight` claims,
+     and caching. It still serves hits already resident in memory or on disk
+     and coalesces with existing `InFlight` fetches. For blocks widened into
+     another GET by `ReadPolicy`, `Admit::Bypass` drops their bytes without
+     claiming a slot or caching them.
+   - **Bounded waits:** `CacheBuilder::with_in_flight_wait_timeout` bounds
+     how long a reader waits on stalled `InFlight` claims. `WaitBatch` awaits
+     all of a read's in-flight blocks under a single timer and resets that
+     timer whenever any awaited block completes.
 
-4. **A race is every copy at once.** `race: n` sends n identical requests
-   together, and takes the first answer: waiting to see one is slow makes
-   it late. On the network the first response to arrive takes the read's
-   buffers, the others dropped before their bodies. On drives no winner is
-   known before its bytes land, so each copy reads into a buffer of its
-   own, and the first back is the one used. A race costs n times the
-   requests, or the drive reads: for small, latency-critical reads. A GET
-   may also be raced late, once (decision 8).
+   Deduplicating in-flight blocks avoids large read amplification when a
+   reader issues unmerged ranges. In an October 2026 ClickBench cold pass (43
+   queries on a `c6in.8xlarge`), unmerged Vortex reads issued 42.8 GB of GETs
+   for 12.2 GB of distinct blocks before deduplication. With Vortex's own range
+   merging on, amplification fell to 1.09× (Parquet was 1.00×). With all blocks
+   discarded, `t4` fetched 144.8 GiB for 56.6 GiB of distinct blocks before
+   discarded blocks shared in-flight fetches.
 
-5. **Racing on drives comes with mirroring, which is placement.**
-   `PlacementPolicy` gives a fetched block its tier and its copies: one,
-   striped as now, or k on k drives. Which drives, past distinct ones, is
-   the allocator's; striping a single copy over the drives stays mechanism
-   (chunk c on file c mod n). A mirrored block's index entry names k
-   chunks, its writes go to k drives, and it leaves all of them at once.
+3. **One `ReadPlan` covers each read round.** `ReadPolicy::plan` receives a
+   `LocatedRead` containing the file path, file size, requested byte range,
+   `ReadIntent`, and each block's `BlockSource` (`Memory`, `Disk`, `Remote`,
+   or `InFlight { requests }`). The returned `ReadPlan` contains non-empty,
+   disjoint `PlannedGet` ranges within the file that cover every `Remote`
+   block once. A plan may widen past the read, split a contiguous run into
+   multiple GETs, or merge runs across resident hits. It may cover an
+   `InFlight` block only when `race` exceeds `requests`.
 
-6. **The caller says what a read is for; else the policy guesses.** A
-   `ReadIntent` (`Latency`, `Throughput`, `Warm`) in `GetOptions::
-   extensions`, which reach t4, is passed to both policies. Without one,
-   the default policy infers: a suffix read, a file's first read, a small
-   read near its end, a HEAD or a list; a Vortex-aware or MP4-aware policy
-   replaces the guess.
+4. **Immediate racing sends all requests together.** `PlannedGet::new(blocks,
+   race)` sends `race` identical requests concurrently and takes the first
+   response. Waiting to detect slowness before sending a second copy adds
+   latency. On the network, the first response to return headers owns the
+   landing buffers and the other racers drop before reading their bodies.
+   Immediate racing multiplies request count by `race`, so it suits small,
+   latency-sensitive reads. A GET can also specify a single late race
+   (decision 8).
 
-7. **No executor assumed.** A read awaits its whole plan: widening delays
-   it by the extra bytes, which the policy weighs when it widens. A race
-   needs none: the read's future polls every racer and drops the losers.
-   A late race waits on a timer, which the user gives, as
-   `T4CachingBuilder::with_sleep`; without one, no GET is raced late.
-   `warm` is a future its caller awaits. Answering a read before the rest
-   of a widened fetch is in would need work to go on after the read
-   returns; if it ever earns its place, t4 takes a spawn function from the
-   user, never a runtime of its own.
+5. **Drive racing requires mirroring in `PlacementPolicy` (future).** Drive
+   mirroring will let `PlacementPolicy` store `k` copies of a block on `k`
+   distinct drives. Single-copy striping (`chunk c` on file `c mod n`)
+   remains mechanism. A mirrored block's index entry will record all `k`
+   chunks. The cache will write the block to all `k` drives and evict all `k`
+   copies together. This mechanism is not yet built.
 
-8. **A straggler is raced late, once.** A request that never answers is
-   retried, not raced: sending it again once it has been silent too long
-   is liveness, as the paper's hedging is, and object_store's timeouts and
-   retries do it, below t4. A GET that answers but is slow is raced:
-   `PlannedGet::with_late_race(after)` sends one more request if its body
-   isn't all in `after` since it went, for the bytes not in yet; the first
-   to have them all is taken, the other dropped, and the late request's
-   bytes land past the first's. `RaceStragglers` plans as `FetchRuns` does
-   and races each normal read's GETs at a quantile (p90, p99) of the latest
-   GET times it heard, from a GET's first request to its body all in, the
-   latest 64, and at 500 ms until it has heard that many; at the p90 it is
-   the default read policy (decision 10). It learned from 4,096 and raced
-   nothing until it had heard 256 at first, which left a fresh cache's
-   footers and first GETs unraced: on 27 Oct 2026's footer race runs, a
-   1.1 s footer GET and a 6.3 s stalled body among them. On
-   24 Oct 2026's ClickBench GETs a model gave racing at p90, uncapped, 10%
-   more GETs and 8 to 10% more bytes for a p99 of 495 ms, not 633, and a
-   max of 1.0 s, not 3.3; the slow GETs came in bursts, when bytes in
-   flight were most, which racing adds to, and the model can't say what
-   that costs.
+6. **Callers declare intent, and the default policy does not guess.** Callers
+   attach a `ReadIntent` (`Latency`, `Throughput`, or `Warm`) through
+   `GetOptions::extensions` or `RemoteFile` read methods. Both
+   `PlacementPolicy` and `ReadPolicy` receive `Option<ReadIntent>`.
+   `FetchRuns::default()` performs no inference and no speculative footer
+   racing. It splits `None` and `ReadIntent::Latency` runs into GETs of at
+   most 4 MiB (`FetchRuns::NORMAL_GET_MOST`) and sends each GET once. Bulk
+   intents (`ReadIntent::Throughput` and `ReadIntent::Warm`) disable splitting
+   and racing and fetch each contiguous remote run in one GET.
 
-9. **The policies learn from events.** Every GET and disk read reports
-   its start, first byte and end, its bytes, and its drive or host; a GET
-   also reports when its blocks are cached, with how its time went: its
-   first byte, its body in, the part of that spent landing the pieces
-   rather than waiting for them, and the blocks cached. Policies keep what
-   they want (latency percentiles, what is in flight, each drive's queue),
-   as `CachePolicy` keeps its own state now.
+   Callers that want speculative footer racing opt in with
+   `FetchRuns::racing_footers(race)`, typically using
+   `FetchRuns::FOOTER_RACE` (2 requests). It races only `.parquet` and
+   `.vortex` paths for blocks in the last 2 MiB (`FetchRuns::FOOTER_BYTES`)
+   when intent is `None` or `ReadIntent::Latency`. Application-specific
+   heuristics belong in custom `ReadPolicy` implementations.
 
-10. **The defaults race what the measurements say to.** The default read
-    policy fetches each run of remote blocks in GETs of 4 MiB at most for
-    a normal or `ReadIntent::Latency` read, so that no one GET holds the
-    read up for long; a bulk read (`ReadIntent::Throughput` or
-    `ReadIntent::Warm`) fetches each run in one GET. `FetchRuns::default()`
-    sends every GET once without splitting at a footer boundary, so readers
-    that already cache footers or read small files do not pay duplicate GETs
-    and egress by default; callers that want speculative footer racing opt
-    in with `FetchRuns::racing_footers(FetchRuns::FOOTER_RACE)` (two
-    requests racing for the blocks holding a Parquet or Vortex file's last
-    2 MiB, `FetchRuns::FOOTER_BYTES`, on reads with no intent or
-    `ReadIntent::Latency`; three blocks when those 2 MiB start mid-block).
-    And, since 27 Oct 2026, the user's call, the default policy is
-    `RaceStragglers` at the p90 (decision 8): a normal or
-    `ReadIntent::Latency` read's GET is raced late once it runs past the
-    p90 of the GET times heard, given a timer (`with_sleep`), which t4,
-    running on no runtime of its own (decision 7), can't take for itself.
-    One copy striped. Each mode then comes as a policy, measured.
+7. **`t4` has no built-in async runtime.** A read awaits its entire plan.
+   Widening delays completion by the extra bytes, which the policy must weigh.
+   Immediate racing requires no timer because the read future polls all
+   racers and drops losers.
 
-    Footer-race measurement on 27 Oct 2026
-    (`bench/end_to_end/footer_race.sh`): ClickBench's query 24, each run a
-    session of its own that reads the 100 footers afresh, ten runs of each
-    race interleaved, on a c6in.8xlarge in us-east-1, t4 keeping blocks in
-    memory. From S3, two cut the slowest footer GET from 538 ms to 273 ms
-    on Parquet and from 273 ms to 89 ms on Vortex, and the footer GETs over
-    100 ms from 18 to 4 and 8 to 0 of about 1,000: it took away the first
-    byte's stragglers and left the bodies as they were. From GCS, read
-    across clouds, it cut the slowest first byte too, but the copies slowed
-    the bodies two to three times at the median, and Parquet's footer GETs
-    over 100 ms rose from 53 to 211. The slowest run fell for Vortex from
-    both (945 to 731 ms; 1,232 to 843 ms), and not for Parquet, whose
-    slowest runs waited on the query's own GETs, which the footer race
-    doesn't cover. Four did no better than two.
+   Timer-driven features — late straggler racing and
+   `CacheBuilder::with_in_flight_wait_timeout` — use a caller-supplied sleep
+   closure via `CacheBuilder::with_sleep` (`T4CachingBuilder` or
+   `RemoteCacheBuilder`). Without `with_sleep`, late races never fire and
+   `with_in_flight_wait_timeout` fails at build time. If asynchronous
+   background widening is added later, `t4` will accept a caller-supplied
+   spawner rather than own an executor.
 
-11. **Bytes in flight are capped, and waiting GETs merge.** The user
-    gives the network t4's GETs share, `T4CachingBuilder::
-    with_network_rate(rate, unloaded_get_time)`: the NIC's rate, and what
-    a GET of a block takes with little else in flight; else, since 27 Oct
-    2026, the user's call, t4 takes 50 Gbit/s and 32 ms, though a NIC
-    faster than that wants its own and Parquet's big GETs may wait for
-    room as they did on the i7i (below; Later). t4 caps its GETs'
-    bytes in flight, a racer's each counted, at what fills the NIC, the
-    two multiplied (`src/cache/network/get_queue/`): 200 MB for 50 Gbit/s and
-    32 ms. Past it a GET waits its turn, first come, first served, until
-    another's body is in; its time then includes the wait, which it
-    reports as `waited`. A GET bigger than the cap goes once nothing else
-    is in flight. The cap is bytes, not GETs, as a NIC fills with bytes:
-    a merged GET of 4 MiB takes four GETs' room, and a box of 100 Gbit/s
-    twice the room at the same GET time.
+8. **Stragglers are raced late, once.** Transport timeouts and retries below
+   `t4` handle requests that never answer. A GET that answers or streams
+   slowly can trigger one late race. `PlannedGet::with_late_race(after)`
+   issues one additional request for the remaining unlanded bytes if the full
+   body has not arrived within `after`. Whichever request finishes the
+   remaining bytes first wins, and the other drops.
 
-    A GET's tail follows how much is in flight more than its size: on 26
-    Oct 2026's ClickBench (Vortex, 2 MiB dictionaries, read raw through t4
-    keeping no block, a c6in.8xlarge, 50 Gbit/s), t4 letting 192 GETs of
-    a block be in flight, about 200 MB, cut the GET p99, its wait
-    included, from 448 ms to 281 ms, the slowest from 3.4 s to 0.93 s, and
-    the queries' time by 4%; 96 left the NIC short (8% slower, AWS holding
-    back almost no packets), and 384 matched 192's time with a worse tail
-    (1.65 s). The HTTP on 8 threads of its own didn't help (p99 598 ms).
-    Those caps counted GETs; with GETs of a block, that is the cap in
-    bytes.
+   `RaceStragglers` wraps `FetchRuns` and attaches a late race to every GET
+   on `None` and `ReadIntent::Latency` reads. It skips bulk `Throughput` and
+   `Warm` reads because their GETs can be large. It computes a quantile over
+   the last 64 finished GET durations (`RaceStragglers::HEARD`). Until 64
+   samples arrive, it falls back to 500 ms (`RaceStragglers::START`).
+   `RaceStragglers::default()` races at the p90 (`RaceStragglers::at(0.9)`).
 
-    A late racer goes at once, beside the cap, as waiting would make it
-    later still. With `with_waiting_gets_merged(up_to)`, the waiting GETs
-    of a request each for a file's adjacent bytes go as one GET, of `up_to`
-    bytes and the cap at most, once the first is due and there is room for
-    them all; the one with the last bytes sends it, landing its own as they
-    come, and the others are handed theirs once they are all in. If that
-    GET fails or is given up on, they wait again. Merged up to 4 MiB under the
-    192-GET cap, they cut the GETs by 28% and the queries' time by 6.5%,
-    with a p99 of 322 ms: under a cap that counted GETs, a merged GET held
-    more bytes than one GET's room. Raced late at the p90 as well, they
-    cut the GETs by 22% and the time by 7%. Capping bytes instead, 200 MB
-    (run 6), cut the p99 by 32% and the time by 3%; merged as well, with a
-    GET joining the first only if there was room past the first's, which a
-    backlog seldom has, it cut the GETs by 6% alone. A merge now waits for
-    room for all its bytes instead, about half a millisecond at 50 Gbit/s
-    for 3 MiB more. The rate and the GET time are the user's for now
-    (Later). Since 27 Oct 2026, the user's call, waiting GETs merge by
-    default, up to 4 MiB (`T4CachingBuilder::DEFAULT_MERGED_UP_TO`), the
-    default read policy's GET of a normal read, so that merging never
-    undoes its split; `with_waiting_gets_merged(0)` sends each apart.
-    `doc/09-vortex-integration.md`'s step 4 had found it off: its run with
-    Vortex's merging off merged nothing anywhere.
+   A cold cache still needs protection against multi-second stalls on early
+   footers and queries. The 64-sample window checks each GET against the
+   500 ms startup threshold until 64 GETs finish, then switches to the recent
+   quantile. Earlier tests used a 4,096-sample window with a 256-sample
+   warmup. That setup left early 1.1 s footer GETs and a 6.3 s stalled body
+   unraced. Offline modeling on October 2026 ClickBench traces estimated that
+   uncapped p90 late racing adds ~10% more GETs and 8–10% more bytes. In
+   return, it cuts p99 from 633 ms to 495 ms and max from 3.3 s to 1.0 s.
 
-    With `with_in_flight_wait_timeout`, `GetQueue` tracks progress for
-    each `ActiveGet`. `note_progress` raises a GET's progress counter as
-    each chunk of its body lands, after its time to first byte (TTFB). A
-    waiting turn that arms its timer snapshots the unfrozen active GETs
-    and each one's counter. When `timeout` elapses, `GetQueue` freezes
-    only the snapshotted GETs whose own counter did not move in that
-    window, so a sibling GET that trickles never hides a stalled one. A
-    frozen GET keeps its HTTP stream, but admission no longer counts its
-    bytes. So the byte cap is a soft limit on admission: a frozen GET
-    that lands bytes again counts its cost against `bytes_in_flight` at
-    once. If frozen waves resume while another wave is active, `K` waves
-    stream together and `K * most` bytes can be in flight. `GetQueue`
-    then admits no new GET until the unfrozen bytes in flight drain
-    below `most`. A merged peer watches
-    the progress counter of the GET that sends for it. If that GET makes
-    no progress for a full `timeout`, the peer joins `GetQueue` again
-    with merging off, so its retry still respects the cap.
+9. **Policies learn from `IoEvent`.** Every network GET and drive read reports
+   lifecycle phases (`Started`, `Answered`, `Finished`, `Landed`, `Failed`,
+   and `Cancelled`) to `ReadPolicy::on_io`. `Io::Get` reports
+   `{ path, bytes, racer }`, and `Io::DiskRead` reports `{ drive, bytes }`.
+   `IoPhase::Landed` breaks down time to first byte (`answered`), body
+   transfer (`received`), chunk landing time (`landing`), total elapsed time
+   (`after`), and queue wait time (`waited`). Policies maintain their own
+   internal state over these events.
 
-    `InFlight` applies the same `timeout` to block waits. Its `WaitBatch`
-    awaits a read's in-flight blocks under one timer, which each
-    completed block resets. So a healthy GET that streams many blocks
-    gets a full `timeout` for each block, not for its whole body. Only
-    when a full `timeout` passes with no awaited block complete does it
-    abandon the claims still stalled and retry them. A read takes its
-    `InFlight` claims before `GetQueue` admits its GET, and
-    `note_progress` fires only once body chunks land, after the remote's
-    TTFB. So `timeout` bounds how long a dead owner stalls its waiters,
-    and it should be several seconds: more than a normal wait in
-    `GetQueue`, plus the remote's TTFB, plus a 1 MiB transfer. For tail
-    latency under a second, use `RaceStragglers`.
+10. **Default read policy balances tail latency and request cost.** The
+    default read policy is `RaceStragglers::default()` over
+    `FetchRuns::default()`:
+    - Normal and `ReadIntent::Latency` reads split runs at 4 MiB, send each
+      GET once initially, and race stragglers late at p90 when `with_sleep`
+      is configured.
+    - `ReadIntent::Throughput` and `ReadIntent::Warm` reads fetch each run in
+      one GET with no splitting and no racing.
+    - Footer racing stays opt-in (`FetchRuns::racing_footers`) so workloads
+      that already cache footers or read small files avoid duplicate GETs and
+      extra request cost.
 
-    On an i7i.48xlarge (100 Gbit/s, so 400 MB), ClickBench's queries 20 to
-    34 with the cap, merging and racing at the p90: Vortex's raw reads,
-    filled into memory, had a slowest GET of 0.82 s and none over 1 s,
-    against 3.3 s and 166 without the queue (24 Oct); Vortex's own merged
-    reads 1.13 s and 23. Parquet's got worse, 3.9 s and 12,963: its GETs
-    are mostly of 4 MiB, which hold a connection longer than the 32 ms the
-    cap is sized for, so 400 MB holds about 100 of them, too few to fill the
-    NIC, and they waited up to 3.9 s for room while S3 answered each in 671
-    ms at most. A cap that holds a GET's room for how long it holds its
-    connection is open (Later). The bench has read Vortex with its own
-    merged reads since, the user's call.
+    *Historical footer-race measurement (27 Oct 2026,
+    `bench/end_to_end/footer_race.sh`).* Ten interleaved runs of ClickBench
+    query 24 on a `c6in.8xlarge` in `us-east-1` each read 100 cold footers
+    (memory tier only). Against S3, 2-way racing cut the slowest footer GET
+    from 538 ms to 273 ms on Parquet, and from 273 ms to 89 ms on Vortex.
+    Footer GETs over 100 ms dropped from 18 to 4 (Parquet) and 8 to 0 (Vortex)
+    out of ~1,000.
+
+    Against cross-cloud GCS, 2-way racing reduced first-byte stragglers but
+    slowed body transfers 2–3× at the median. Parquet footer GETs over 100 ms
+    rose from 53 to 211. Four-way racing gave no gain over two-way racing.
+
+11. **A byte-in-flight cap bounds concurrency, merges queued GETs, and
+    freezes stalls.**
+    `CacheBuilder::with_network_rate(bytes_per_second, unloaded_get_time)`
+    sets the in-flight byte budget to their product
+    (`src/cache/network/get_queue/`). By default, `t4` assumes 50 Gbit/s
+    (`CacheBuilder::DEFAULT_NETWORK_RATE`) and 32 ms
+    (`CacheBuilder::DEFAULT_UNLOADED_GET_TIME`). That product sets a cap of
+    200,000,000 bytes (~191 MiB). Faster NICs should configure their actual
+    link rate.
+
+    `GetQueue` counts each racer's bytes against the cap. Requests beyond the
+    cap wait in FIFO order until in-flight GETs finish and report queue delay
+    in `IoPhase::Landed::waited`. A single GET larger than the cap starts
+    once no other GET is in flight. Late racers bypass the cap so queuing
+    does not delay straggler recovery.
+
+    `CacheBuilder::with_waiting_gets_merged(up_to)` defaults to 4 MiB
+    (`CacheBuilder::DEFAULT_MERGED_UP_TO`), matching
+    `FetchRuns::NORMAL_GET_MOST`. Queued single-racer GETs for adjacent byte
+    ranges of the same file version merge into one GET up to
+    `min(up_to, cap)`. The queue waits until room exists for the merged span.
+    The waiter owning the last range sends the combined GET and passes
+    received slices to its peers. If the sender fails or cancels, peers
+    re-enter the queue. Setting `with_waiting_gets_merged(0)` disables
+    merging.
+
+    **Stall recovery (`CacheBuilder::with_in_flight_wait_timeout`):**
+    - `GetQueue` tracks per-`ActiveGet` progress counters. `note_progress`
+      increments a GET's counter whenever body bytes land after time to first
+      byte (TTFB).
+    - A waiting turn that arms its timeout snapshots all unfrozen active GETs
+      and their progress counters. When `timeout` elapses, `GetQueue` freezes
+      only snapshotted GETs whose counters did not advance during that
+      window. A slow sibling GET therefore never hides a stalled GET.
+    - A frozen GET keeps its HTTP stream open, but admission stops counting
+      its bytes. When a frozen GET resumes streaming, it re-adds its byte
+      cost to the active total. The cap therefore acts as a soft admission
+      limit: if frozen waves resume while another wave is active, `K` total
+      waves can stream together for up to `K * cap` bytes in flight.
+      `GetQueue` admits no further GETs until unfrozen in-flight bytes drain
+      below the cap.
+    - A merged peer watches the progress counter of its sending GET. If that
+      sender makes no progress for a full `timeout`, the peer re-enters
+      `GetQueue` with merging disabled so its retry still obeys the cap.
+    - `InFlight` applies the same `timeout` through `WaitBatch`. One shared
+      timer governs all in-flight blocks awaited by a read, and every
+      completed block resets that timer. A healthy multi-block GET therefore
+      receives a full `timeout` per block rather than for its entire body.
+      `WaitBatch` abandons stalled claims and triggers retries only when a
+      full `timeout` elapses with zero awaited blocks completing.
+    - **Sizing `timeout`:** A reader claims `InFlight` blocks before
+      `GetQueue` admits its GET, and `note_progress` fires only after TTFB.
+      Set `timeout` to several seconds—longer than normal queue wait plus
+      remote TTFB plus a 1 MiB transfer—to bound dead-owner stalls. Use
+      `RaceStragglers` for sub-second tail latency.
+
+    *Historical queue and merging measurements (26 Oct 2026):*
+    - A `c6in.8xlarge` run (50 Gbit/s, Vortex ClickBench with 2 MiB
+      dictionaries, no caching) capped concurrency near 192 1 MiB GETs
+      (~192 MiB). That cap cut GET p99 from 448 ms to 281 ms, max GET from
+      3.4 s to 0.93 s, and query time by 4%. Capping at 96 underused the NIC
+      (8% slower). Capping at 384 raised max latency to 1.65 s.
+
+      Merging waiting GETs up to 4 MiB cut GET count by 28% and query time by
+      6.5%. With p90 late racing, it cut GETs by 22% and query time by 7%.
+      Byte-based capping at 200 MB cut p99 by 32% and query time by 3%.
+    - An `i7i.48xlarge` run (100 Gbit/s, 400 MB cap, ClickBench queries
+      20–34, memory tier) combined the cap, merging, and p90 late racing.
+      Vortex raw reads dropped max GET latency from 3.3 s (166 GETs > 1 s) to
+      0.82 s (0 GETs > 1 s). Vortex merged reads peaked at 1.13 s (23 GETs >
+      1 s). Parquet degraded to 3.9 s max (12,963 GETs > 1 s). Its 4 MiB GETs
+      hold connections longer than the 32 ms unloaded block time, which
+      limits concurrency to ~100 GETs. Connection-time admission sizing
+      remains open work (see [Later](#later)).
 
 ## The interfaces
 
+Shipped policy and plan interfaces (`src/cache/policy/mod.rs` and
+`src/cache/policy/read.rs`):
+
 ```rust
-/// Where blocks live: today's `CachePolicy`, grown (decisions 1, 5).
 pub trait PlacementPolicy: Send + Sync {
-    // as now: on_memory_hit, on_disk_hit (stay or promote), on_admit,
-    // pick_memory_victims, pick_disk_victims.
-    /// Where a fetched block goes: its tier, and its copies on distinct
-    /// drives (1, striped as now; k, mirrored).
+    fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>);
+    fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit;
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit;
+    fn on_write(&self, write: &BlockWrite<'_>) -> Admit {
+        let _ = write;
+        Admit::Memory
+    }
+    fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey);
+    fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim>;
+    fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId>;
+    fn spill_to_disk_when_memory_full(&self) -> bool {
+        false
+    }
 }
 
-/// How a read is served, from the drives and the object store (decision 3).
+pub enum Admit {
+    Memory,
+    Disk,
+    Discard,
+    Bypass,
+}
+
 pub trait ReadPolicy: Send + Sync {
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan;
-    fn on_io(&self, event: &IoEvent);
+    fn on_io(&self, event: &IoEvent<'_>);
 }
 
 pub struct LocatedRead<'r> {
-    file: FileInfo<'r>,             // path, size, version
+    path: &'r [u8],
+    file_size: u64,
     asked: Range<u64>,
-    intent: Option<ReadIntent>,     // decision 6
-    blocks: &'r [BlockSource],      // Memory, Disk(drives with a copy), Remote
+    intent: Option<ReadIntent>,
+    first: u32,
+    sources: &'r [BlockSource],
+}
+
+pub enum BlockSource {
+    Memory,
+    Disk,
+    Remote,
+    InFlight { requests: u32 },
 }
 
 pub struct ReadPlan {
-    gets: Vec<PlannedGet>,          // cover every remote block; may widen, split, merge
-    disk: Vec<(u32, DiskRead)>,     // for blocks with copies on several drives
+    gets: Vec<PlannedGet>,
 }
 
 pub struct PlannedGet {
     blocks: Range<u32>,
-    race: NonZeroU8,                // decision 4
-}
-
-pub enum DiskRead {
-    One(DriveId),                   // e.g. the least loaded
-    Race,                           // every copy at once
+    race: NonZeroU8,
+    late: Option<Duration>,
 }
 
 pub enum ReadIntent {
@@ -340,87 +373,51 @@ pub enum ReadIntent {
 }
 ```
 
-`BlockRead`, which `PlacementPolicy`'s hooks get, gains the intent, and
-whether the read asked for the block or a widened GET brought it.
-
-## The plan
-
-1. **The mechanism, the defaults doing what t4 does now:** the two traits,
-   `LocatedRead` built from the read's plan, the GETs carried out as
-   planned, the events, a block in flight fetched once.
-2. **Throughput:** split a run into GETs of 8 MiB or more while what is in
-   flight can't fill the NIC; merge once it can. Measured with the replay
-   of ClickBench's cold pass against S3: its time, a call's p50, p99 and
-   max, and its GETs (so its cost).
-3. **Latency:** races for reads whose intent is `Latency`, or guessed so;
-   such blocks kept in memory. Measured on the footer reads: p50, p99, max.
-4. **Cost:** `warm`, a range of a file fetched in a few large GETs.
-5. **Mirroring:** k copies on k drives, the index naming each; disk races;
-   the least loaded copy for throughput.
-
-Settled since: a block is mirrored or not, chosen as it is fetched
-(decision 5), not a file's region; which copy a throughput read takes is
-a heuristic of the read policy over the events, each drive's queue among
-them (decision 9).
+`BlockRead` exposes `intent()`, `asked()` (`false` for blocks fetched by a
+widened GET), `block()`, `file_size()`, `read()`, and `path()`. `LocatedRead`
+exposes `path()`, `file_size()`, `asked()`, `intent()`, `blocks()`,
+`source(block)`, `file_blocks()`, `block_bytes(block)`, and `remote_runs()`.
 
 ## Open questions
 
-- **Promotion** reads a block from disk, yet stays `PlacementPolicy`'s
-  (`on_disk_hit`). Right there, or the read policy's?
-- **What the policy knows of the machine,** the NIC's rate and what a
-  request costs, given by the user or learned from the events: decided
-  later, with the throughput policy. The cap on bytes in flight (decision
-  11) takes both from the user for now, or 50 Gbit/s and 32 ms (Later).
+- **Promotion ownership:** Disk-to-memory promotion lives in
+  `PlacementPolicy::on_disk_hit`. Should it stay there, or should `ReadPolicy`
+  expose drive-load hints?
 
 ## Later
 
-- **A cap that weighs a GET by how long it holds a connection** (TODO):
-  decision 11's cap counts a GET's bytes against the NIC's rate times a
-  GET's unloaded time, the time of a GET of a block. A GET of 4 MiB holds
-  its connection for its first byte and then its bytes at S3's rate a
-  connection, longer than four GETs of a block do between them, so the cap
-  in bytes lets too few big GETs out to fill the NIC; Parquet's first
-  passes waited for room for seconds on 26 Oct.
-- **Learning the network rather than being told it** (TODO): the cap on
-  bytes in flight (decision 11) is the NIC's rate times a GET's unloaded
-  time, both given by the user or defaulted. t4 hears every GET's bytes and times, so
-  it could learn both, as TCP's BBR does: the rate the GETs delivered at
-  most lately, the shortest GET times lately, the cap a little over
-  their product, raised now and then to see whether the rate rises. A
-  query fetches in bursts between its computing, so the rate is seen
-  only in them, and the probing mustn't make the bursts it is to avoid.
-  The bench's ENA counters (`bench/src/host_counters.rs`) tell how close
-  a cap is: packets held back for passing the bandwidth near none, the
-  queries no slower.
-
-- **A transport that lands a fetched block in its chunk,** one copy of a
-  byte, not two (`05-network.md`); AnyBlob, the paper's library, receives
-  straight into its buffer manager's pages, leaving room for the HTTP
-  header.
-- **Choosing S3's endpoints:** the paper finds some take jumbo frames,
-  which cuts the kernel's work a byte, and replaces endpoints slower than
-  the rest. In us-east-1 most now do (`05-network.md`, "On a 300 Gbps
-  box"): 0.13 CPU-s a GiB less than a 1,500-byte host, 0.01 to 0.05 on the
-  mix a run gets. The transport's to do, not t4's.
-- **Plain HTTP inside the VPC,** which the paper measures at less than
-  half the CPU of HTTPS, with encryption at rest instead: the operator's
-  call.
-- **Measuring a small GET against a block's:** the paper's model says 31
-  ms for 64 KiB and 50 ms for 1 MiB at the median; whether a latency read
-  should fetch less than a block depends on it, on our setup.
+- **Connection-time-weighted admission cap:** `GetQueue` sizes its byte cap
+  from `link_rate * unloaded_block_time`. Large GETs (such as 4 MiB Parquet
+  requests) hold connections longer than 1 MiB GETs. A pure byte cap can
+  therefore under-fill the NIC and queue large GETs unnecessarily.
+- **Online network estimation:** `GetQueue` currently takes link rate and
+  unloaded GET latency from `CacheBuilder::with_network_rate` (defaulting to
+  50 Gbit/s and 32 ms). An adaptive estimator could learn both from `IoEvent`
+  observations (similar to BBR) without burst amplification during
+  compute-bound gaps. Host ENA bandwidth-allowance counters
+  (`bench/src/host_counters.rs`) can validate cap tuning.
+- **Drive mirroring and drive racing:** `PlacementPolicy` could choose a
+  mirror count `k` per block and store `k` chunk locations in the index.
+  `ReadPlan` would then carry per-block drive choices for least-loaded reads
+  or concurrent multi-drive races.
+- **Small-GET vs. full-block latency tradeoff:** Benchmarks should compare
+  64 KiB and 1 MiB median and tail GET latency on target hardware. Those
+  measurements will show whether latency reads should fetch sub-block ranges
+  beyond `Admit::Bypass`.
+- **Transport-layer optimizations:** `05-network.md` tracks zero-copy receive
+  into chunks, S3 jumbo-frame endpoint selection, and plain HTTP inside VPCs.
 
 ## Code map
 
-| Path | What | Built |
+| Path | Responsibility | Built |
 |---|---|---|
-| `src/cache/policy/mod.rs` | `PlacementPolicy`, which was `CachePolicy`; `BlockRead`'s intent, and whether a block was asked for | yes |
-| `src/cache/policy/read.rs` | `ReadPolicy`, `LocatedRead`, `ReadPlan`, `ReadIntent`, `IoEvent`; the default `FetchRuns`; whether a plan can be carried out | yes |
-| `src/cache/storage/cache_store/` | `LocatedRead` built from a read's blocks; each fetched block's fate (asked, widened, dropped); fetched bytes landed | yes |
-| `src/cache/t4_caching/` | the intent from `GetOptions::extensions`; racing GETs, the first answer taken | yes |
-| `src/cache/io_report.rs` | `IoReport`: an I/O told to the read policy, started to finished, failed or given up on | yes |
-| `src/cache/t4_caching/` | a GET raced late: the rest of its body asked for once it has been out too long, on the user's timer | yes |
-| `src/cache/policy/stragglers.rs` | `RaceStragglers`: GETs raced late at a quantile of the GET times heard | yes |
-| `src/cache/storage/cache_store/` | `start_read` and `TierWork`: the drives' work and the waits for blocks in flight awaited beside the GETs; `retry`, for blocks whose fetch cached nothing | yes |
-| `src/cache/storage/in_flight.rs` | `InFlight`: the blocks being fetched, each fetch's requests, claimed, joined by racers, ended where the block landed or abandoned | yes |
-| `src/cache/network/get_queue/` | `GetQueue`: the cap on bytes in flight, from the network's rate; waiting GETs first come, first served, a file's adjacent ones merged; a late racer beside it | yes |
-| `src/cache/storage/index/` | an entry naming several chunks, for mirrors | with mirroring |
+| `src/cache/policy/mod.rs` | `PlacementPolicy`, `BlockRead`, `BlockWrite`, `Admit`, `TierSizes` | yes |
+| `src/cache/policy/read.rs` | `ReadPolicy`, `LocatedRead`, `ValidatedReadPlan`, `ReadPlan`, `PlannedGet`, `ReadIntent`, `IoEvent`, `FetchRuns` | yes |
+| `src/cache/policy/stragglers.rs` | `RaceStragglers` adaptive quantile late-race policy | yes |
+| `src/cache/io_report.rs` | `IoReport` lifecycle reporting to `ReadPolicy::on_io` | yes |
+| `src/cache/network/get.rs` | GET execution, immediate racing (`first_answer`), and late straggler racing (`late_answer`) | yes |
+| `src/cache/network/get_queue/` | `GetQueue` byte-in-flight cap, FIFO admission, adjacent GET merging, and per-`ActiveGet` stall freezing | yes |
+| `src/cache/t4_caching/` | `CacheBuilder`, `T4Caching` (`GetOptions::extensions` intent), `RemoteCache`, read orchestration | yes |
+| `src/cache/storage/cache_store/` | `LocatedRead` construction, `TierWork` overlap, `Admit::Bypass` exact-range runs, `Admit::Discard` zero-copy passing, `retry` | yes |
+| `src/cache/storage/in_flight.rs` | `InFlight`, `FetchClaim`, and `WaitBatch` timeout recovery | yes |
+| `src/cache/storage/index/` | Multi-chunk index entries for mirrored disk blocks | future |

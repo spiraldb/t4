@@ -1,3 +1,7 @@
+# 99 — Early Brainstorm Notes
+
+> **Status: Historical scratchpad (Oct 2026).** Preserved for early design history. Most unchecked items below are now implemented (zero-copy/direct-output reads, ClickBench and TPC-H benchmarks, read intents, multi-device striping, p90 straggler racing, and in-flight network caps). See `../00-meta.md` for current documentation.
+
 - [x] we need to cap the disk size, and memory size, and never exceed it.
   (`03-cache.md`, decision 2)
 

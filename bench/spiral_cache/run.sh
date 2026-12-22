@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs on the dev box: Spiral's local I/O cache, Kismet against t4, as a
-# desktop host runs it (doc/10-spiral-integration.md, plan step 2). ClickBench's
+# desktop host runs it (doc/archive/10-spiral-integration.md, plan step 2). ClickBench's
 # 100 Vortex files with 2 MiB dictionaries, read from S3 through spiral-io's
 # managed stores by Spiral's engine (spiraldb's engine-bench, `--data-uri`),
 # each cache in its own directory on the same RAID0 of all the box's

@@ -1,307 +1,414 @@
 # 03 — Object store cache
 
-Status: built (2026-10-21), as `t4::T4Caching`: every decision below
-but those under "Later". Where each part is: "Code map". The decisions
-behind the pivot in `00-meta.md`, worked out from the notes in
-`99-brainstorm.md`.
+Status: built as `t4::T4Caching` (default `object-store` feature) and
+`t4::RemoteCache` (also available with `default-features = false`). Every
+decision below exists in code except the items under "Later". See "Code map"
+for module locations, `00-meta.md` for the project overview, and
+`archive/99-brainstorm.md` for early notes.
 
-t4 caches the bytes of files from an object store in two tiers, memory and
-disk, each of a fixed size it never exceeds. The object store holds the true
-data, so the cache may lose anything, but never returns wrong bytes. A
-restart, clean or killed, keeps the disk tier; a machine crash loses it
-(decision 9).
+`t4` caches object bytes in a fixed-size memory tier and an optional fixed-size
+disk tier. The remote store holds the authoritative data. The cache may drop
+any cached block, but it never returns wrong bytes. Within one OS boot, a
+restarted process can keep the disk tier across a clean shutdown or a kill. A
+machine crash or reboot starts the cache cold (decision 9, `13-persistence.md`).
 
 ```text
- T4Caching::get_range(path, range)                 an object_store::ObjectStore
-      |
-      v
- paths:   path -> (file_version_id, e_tag, size)                 bbtree
- blocks:  (file_version_id, block) -> Memory(chunk) | Disk(chunk)  bbtree
-      |                    |                   |
-      v                    v                   v
- memory pool           cache file          inner object store
- 1 MiB chunks          1 MiB chunks        GET with If-Match, then cache
+ T4Caching (ObjectStore, FileHandle)    RemoteCache (RemoteStorage, RemoteFile)
+                \                                     /
+                 v                                   v
+ paths:   path -> (file_version_id, e_tag, size)                 BoundedPathMap (BBTreeMap)
+ blocks:  (file_version_id, block) -> Memory(chunk) | Disk(chunk)  BBTreeMap
+                |                    |                    |
+                v                    v                    v
+          memory pool         optional cache files   remote store
+          1 MiB chunks        1 MiB chunks (Unix)    GET (If-Match), then cache
 ```
 
 ## Terms
 
-Two terms say where bytes are in a file, two where they are stored.
-
-| Term | What it is | Size | Named by | In code |
+| Term | Meaning | Size | Key | In code |
 |---|---|---|---|---|
-| **File** | what the object store holds at a path: an object | any | path | — |
-| **File version** | a file at one e_tag | any | file version id | `FileVersionId`, `PathTable` |
-| **Block** | a piece of a file version: block `k` is bytes `[k MiB, (k+1) MiB)` | 1 MiB, a file's last shorter | file version id, block number | `BlockKey`, `BlockTable` |
-| **Chunk** | a slot of storage that holds one block | 1 MiB | tier, number | `ChunkId`, `Location` |
-| **Page** | the unit `O_DIRECT` reads and writes | 4 KiB | offset | `PAGE_SIZE`, `BlockWindow` |
-| **Tier** | memory or disk, each an array of chunks | its budget | — | `MemoryPool`, `DiskChunks` |
-| **Cache file** | t4's file on disk, which holds the disk chunks | the disk budget | its path | `DiskChunks` |
+| **File** | An object stored at a remote path | Any | Path | — |
+| **File version** | A file at one `e_tag` (or immutable path) and size | Any up to 16 TiB minus 1 MiB | `FileVersionId` | `FileVersion`, `PathTable` |
+| **Block** | Aligned slice of a file version: block `k` is `[k MiB, (k+1) MiB)` | 1 MiB (last block may be shorter) | `(FileVersionId, block_index)` | `BlockKey`, `BlockTable` |
+| **Chunk** | Storage slot that holds one block | 1 MiB | `(Tier, ChunkId)` | `ChunkId`, `Location` |
+| **Page** | Alignment unit for `O_DIRECT` reads and writes | 4 KiB | Offset | `PAGE_SIZE`, `PageWindow`, `BlockWindow` |
+| **Tier** | Fixed-size array of chunks in memory or on disk | Configured budget | — | `MemoryPool`, `DiskChunks` |
+| **Cache file** | Optional Unix file that stores disk chunks | Disk budget | File path | `CacheFiles`, `DiskChunks` |
 
-A block is what is cached, a chunk where: a block moves between chunks,
-and a chunk holds one block after another. As in virtual memory, a block is
-a virtual page, a chunk a physical frame, `blocks` the page table and the
-chunk table the frame table.
+A block is the cached data unit, and a chunk is the physical slot that holds
+it. A block moves between chunks, and a chunk holds different blocks over time.
+In virtual-memory terms, a block is a virtual page and a chunk is a physical
+frame. `BlockTable` acts as the page table, and `ChunkTable` acts as the frame
+table.
 
 ## Decisions
 
 ### Blocks and chunks
 
-1. **The cache unit is an aligned 1 MB block of an object:** block `k` is
-   bytes `[k MB, (k+1) MB)`. A cached remote read fetches whole blocks, so a
-   100 KB read admitted to a tier fetches 1 MB: on an object store the time to
-   first byte dominates, and a 1 MB GET costs about what a small one does. For
-   sparse cold point reads where widening hurts, a placement policy may return
-   `Admit::Bypass` to fetch only the exact requested bytes without caching
-   them. Blocks never overlap, so no ranges merge. 512 KB is the smallest
-   block considered; the size is to be confirmed against the I/O size where
-   the drive's bandwidth saturates, measured at a few sizes on the target
-   drive.
-2. **Memory and disk are both arrays of 1 MB chunks,** a block in one chunk.
-   A 1 MB I/O already reaches the drive's bandwidth, so contiguity past a
-   chunk buys nothing. Free chunks are a bitmap: any free chunk serves any
-   block, so nothing fragments and nothing merges. The memory pool is taken
-   once, at startup, and never given back; the cache files are sized to
-   the disk budget at startup and allocated on demand, as blocks are
-   written (`10-spiral-integration.md`, decision 9), the chunks striped
-   over them (`04-multi-device.md`). The block is the smallest unit: an
-   object's last block, and an object smaller than a block, still take a
-   whole chunk, and a block moves to disk as its whole chunk.
-3. **Reads can be partial.** A read inside a block takes only the 4 KB
-   pages it needs: a copy from a memory chunk, an `O_DIRECT` read from a
-   disk chunk.
+1. **The cache unit is a fixed, aligned 1 MiB block (`BLOCK_SIZE`).** Block `k`
+   covers bytes `[k MiB, (k+1) MiB)` of an object. Both runtime code and Verus
+   proofs fix `BLOCK_SIZE` at 1 MiB. A cached remote read fetches whole blocks,
+   so a 100 KiB read admitted to a tier fetches 1 MiB. Time to first byte
+   dominates cloud object-store latency, so a 1 MiB `GET` costs nearly the same
+   as a small `GET`.
+
+   For sparse cold point reads where widening hurts latency or bandwidth, a
+   `PlacementPolicy` can return `Admit::Bypass`. That option fetches only the
+   requested bytes without caching them. Blocks never overlap, so the cache
+   never merges cached byte ranges.
+
+2. **Memory and disk are both fixed arrays of 1 MiB chunks.** Each block fills
+   one chunk. A 1 MiB I/O already saturates local NVMe bandwidth, so contiguity
+   beyond one chunk adds no benefit. A bitmap tracks free chunks. Any free
+   chunk can hold any block, which avoids fragmentation and extent coalescing.
+   A file shorter than 1 MiB, or a file's short trailing block, still occupies
+   one chunk.
+
+   `t4` maps the memory pool once at startup and keeps it until drop. For the
+   optional Unix disk tier, `t4` sizes each cache file to the disk budget at
+   startup and stripes chunks across drives (`04-multi-device.md`). The OS
+   allocates disk blocks on demand as `t4` writes chunks
+   (`archive/10-spiral-integration.md`, decision 9).
+
+3. **Reads can be partial, and single-block memory hits are zero-copy.** A read
+   within a block touches only the required bytes or `4 KiB` pages.
+   - **In-process memory hits:** A single-block hit returns a zero-copy
+     `Bytes::from_owner(PinnedMemorySlice)` slice into `MemoryPool`, aligned to
+     the file offset modulo `4 KiB`. `CallerPins` caps distinct caller-pinned
+     chunks at `chunk_count - max(1, chunk_count / 8)` so at least one chunk
+     (and one-eighth of larger pools) stays evictable. When the pin budget is
+     full, or when a read spans multiple blocks, `t4` copies the needed bytes
+     into a page-aligned `ReadOutput`.
+   - **Synchronous memory probe:** `FileHandle::try_read_memory` and
+     `RemoteFile::try_read_memory` check local memory synchronously with zero
+     disk or network I/O. They return zero-copy `Bytes` for single-block memory
+     hits (subject to `CallerPins`) and assembled `Bytes` for multi-block
+     memory hits. They return `None` on any cache miss, disk-only block,
+     invalid or empty range, or shared-mode client without local memory.
+   - **Disk hits:** A disk hit reads only the aligned `4 KiB` pages covering
+     the requested range into `ReadOutput` via `O_DIRECT`.
 
 ### Index
 
-4. **bbtree is the page table:** two stock `BBTreeMap`s, not bbtree-store.
-   - `paths`: path → `file_version_id`, e_tag, size.
-   - `blocks`: (`file_version_id`, block) → a memory chunk or a disk
-     chunk. A block being fetched has no entry until it is cached: the
-     fetches in flight are a table of their own, which a read of a block
-     being fetched waits on (decision 10).
+4. **Two `BBTreeMap` tables form the index, not `bbtree-store`.**
+   - `PathTable` (`paths`) maps `path -> (FileVersionId, e_tag, size)` inside a
+     `BoundedPathMap` backed by `BBTreeMap`.
+   - `BlockTable` (`blocks`) maps `(FileVersionId, block_index) ->
+     Location::Memory(ChunkId) | Location::Disk(ChunkId)` in a `BBTreeMap`. A
+     block under fetch has no `BlockTable` entry until its bytes finish
+     landing. `InFlight` tracks active fetches separately (`06-read-modes.md`,
+     decision 2).
 
-   A read looks up its path, then scans its blocks in order. Keys and
-   values are fixed size, inline in the leaves: a sparse file and a fully
-   cached one cost the same per cached block, and no file has a size cap.
-   btrfs keys file data the same way, by (inode, offset).
+   A read resolves the path in `PathTable`, then scans `BlockTable` across the
+   target block range in order. `BlockTable` stores fixed-size keys and values
+   inline in leaves, so sparse and dense files cost the same per cached block.
 
-   A block's key is one `u64`: 40 bits of file version id, then 24 of
-   block number. So `blocks` keys are plain `u64`s, a chunk's owner one
-   atomic word, and a file is at most 16 TiB less a block; a larger one
-   isn't cached.
+   A `BlockKey` packs into one `u64`: 40 bits of `FileVersionId` followed by 24
+   bits of block index. `BlockTable` therefore stores plain `u64` keys, and a
+   chunk's owner fits in one atomic word. The largest cacheable file is
+   `16 TiB` minus `1 MiB` (`FileVersion::MAX_SIZE`). Larger objects bypass the
+   cache (`UncacheableObject::TooLarge`).
 
-   A path is up to 1,024 bytes, object stores' limit. Only `paths` holds
-   paths, once a file version. Its keys are `Box<[u8]>`, whose bytes
-   bbtree keeps outside its nodes, so long keys change no node size.
-5. **A new e_tag is a new file version.** The old version's blocks are
-   never read again, and leave through eviction. File version ids are
-   never reused: an id reused while a reader still holds it from an old
-   lookup would pass that reader's owner check with another file's bytes
-   (decision 8). So ids count every version the cache ever meets, not the
-   versions it holds: 2^40 of them last three years at 10,000 new versions
-   a second. A file with no e_tag isn't cached: nothing would tell a new
-   version of it from the cached one.
-6. **The index is outside the cache budget.** Its nodes come from the
-   global allocator, a cost of having a cache at all. It is bounded: at
-   most one block entry per chunk, memory and disk together.
+   `PathTable` enforces `PathTable::MAX_PATH_LEN = 1024` bytes
+   (`UncacheableObject::PathTooLong`) and `PathTable::MAX_ETAG_LEN = 1024`
+   bytes (`UncacheableObject::ETagTooLong`). For `RemoteCache` handles opened
+   with `version: None`, `t4` reserves 1 leading byte (`0xff`) for the
+   immutable key prefix, giving a 1,023-byte path limit. Only `PathTable`
+   stores path bytes, placing `Box<[u8]>` keys outside tree nodes so long paths
+   do not inflate leaf nodes. Both `PathTable` and `T4Caching`'s `KnownFiles`
+   use `BoundedPathMap` with FIFO (first-in, first-out) eviction.
+   `CacheBuilder::with_max_tracked_paths` sets their limits (defaults:
+   `max(65_536, 4 * total_chunks)` for `PathTable` and `65_536` for
+   `KnownFiles`).
+
+5. **A new `e_tag` or size creates a new `FileVersionId`.** Old version blocks
+   become unreachable and leave through normal eviction. `FileVersionId` values
+   are monotonic and never reused. Reusing an ID could let an earlier reader
+   pass a chunk's owner check and read another file's bytes (decision 8). A
+   40-bit counter lasts over three years at 10,000 new versions per second.
+
+   In `T4Caching`, an object without an `e_tag` bypasses the cache
+   (`UncacheableObject::NoETag`) because the remote store cannot distinguish
+   mutations in place. In `RemoteCache`, `RemoteCache::open(path, None, size)`
+   caches immutable unversioned objects under a `0xff`-prefixed key because the
+   caller promises the path always maps to identical bytes.
+
+6. **Index memory sits outside the chunk budget.** Index nodes come from the
+   global allocator. Their size stays bounded. `BlockTable` holds at most one
+   entry per chunk across both tiers, and `BoundedPathMap` caps tracked paths
+   in `PathTable` and `KnownFiles`.
 
 ### Eviction
 
-7. **The policy is a trait the user can supply** (`src/cache/policy/`),
-   one for both tiers, every hook `&self`: the cache keeps no access state
-   of its own, so a policy keeps what it wants, with what concurrency it
-   wants. Its hooks:
-   - `on_memory_hit(chunk, read)`;
-   - `on_disk_hit(chunk, read)`, which says whether the block stays on disk
-     or moves to memory: asked before the read, so a move reads the block's
-     pages straight into a memory chunk, one I/O for both;
-   - `on_remote_read(read)`, which says where a block neither memory nor
-     disk holds goes once fetched: memory, disk, or nowhere. Asked as the
-     read plans its fetches, so a policy hears of every remote read, those
-     it doesn't cache too, and the read carries the answer to the fill;
-   - `on_admit(tier, chunk, block)`: a chunk took a block;
-   - `pick_memory_victims(count)`, each moved to disk or dropped, and
-     `pick_disk_victims(count)`, dropped;
-   - `spill_to_disk_when_memory_full()`, which says whether a block admitted
-     to memory lands on disk when memory is still full after eviction
-     (defaults to `false`; `ClockPolicy` returns `true`, so scans larger
-     than memory land on disk while victims drain instead of being dropped).
+7. **A user-supplied `PlacementPolicy` controls both tiers**
+   (`src/cache/policy/`). Every hook takes `&self` and keeps whatever
+   concurrency-safe state the policy needs. `TierSizes` reports
+   `memory_chunks() -> NonZeroU32` and `disk_chunks() -> Option<NonZeroU32>`.
+   The trait hooks are:
+   - `on_memory_hit(chunk, read)` records a memory hit.
+   - `on_disk_hit(chunk, read) -> DiskHit` chooses `Stay` or `Promote`. The
+     cache asks before issuing the disk read so a promotion reads the block
+     into a memory chunk in one I/O.
+   - `on_remote_read(read) -> Admit` chooses `Memory`, `Disk`, `Discard`, or
+     `Bypass` while planning fetches. The policy observes every remote block
+     read, including widened blocks (`BlockRead::asked() == false`).
+   - `on_write(write: &BlockWrite<'_>) -> Admit` chooses where a newly written
+     write-through block lands. It defaults to `Admit::Memory`.
+   - `on_admit(tier, chunk, block)` notifies the policy that a chunk now holds
+     a block.
+   - `pick_memory_victims(count) -> Vec<MemoryVictim>` selects memory chunks
+     with `VictimAction::ToDisk` or `VictimAction::Drop`.
+   - `pick_disk_victims(count) -> Vec<ChunkId>` selects disk chunks to drop.
+   - `spill_to_disk_when_memory_full() -> bool` controls whether a
+     memory-admitted fill falls back to disk when memory stays full after
+     eviction. It defaults to `false`. `ClockPolicy` returns `true` when a disk
+     tier exists so scans larger than memory land on disk instead of dropping.
 
-   Every hook on the read path gets the block, the file's size and path, and
-   the range the read asked for. A victim the cache gives back, for want of
-   room on disk or a failed write, goes back through `on_admit`; so a policy
-   that forgets a chunk as it picks it never loses one. The default is a
-   lock-free CLOCK for each tier: remote blocks go to memory, memory victims
-   to disk, and a disk hit moves to memory on its second hit since the hand
-   passed.
-8. **Tiers are exclusive, and eviction runs at insertion.** A block is in
-   one tier, which the index names. A fill, a move or a promotion that
-   finds its tier full evicts a batch of the policy's victims first (up to
-   eight, never more than a sixteenth of the tier, so a small tier isn't
-   emptied for one block; up to four rounds, as a victim's chunk goes free
-   only once its readers leave); a block that still finds no room isn't
-   cached, except a memory-admitted fill whose policy opts into
-   `spill_to_disk_when_memory_full()`, which lands on disk when disk can
-   take a block. A block bound for disk lands in pages of its own, not a
-   memory chunk (`13-persistence.md`, decision 9).
-   Memory's moves to disk write at once, and may make the disk evict; disk
-   victims are dropped, so it ends there. A chunk table, indexed by chunk
-   number, holds each chunk's owner (its block's key) and a count of its
-   holders: readers copying from a memory chunk or reading a disk chunk,
-   a writer, an I/O in flight. A chunk goes free only once nothing holds
-   it. Evicting a chunk changes its block's entry only if the entry still
-   names that chunk (`update`, `remove_if`).
+   Every read hook receives the `BlockKey`, file size, path, requested range,
+   optional `ReadIntent`, and `asked` flag.
+
+   Some victims cannot move to disk because of a full queue, low drive
+   headroom, or a failed write. `t4` returns those victims to the policy via
+   `on_admit`, so policies that clear tracking state on selection never leak
+   chunks.
+
+   In memory-only mode (`disk_chunks() == None`), `Admit::Disk` degrades to
+   `Admit::Discard` and `VictimAction::ToDisk` degrades to `VictimAction::Drop`.
+   A memory-admitted fill that finds memory full falls back to
+   `Landing::Passing`, delivering bytes to waiting reads without caching.
+
+   The default policy is `ClockPolicy`, a lock-free CLOCK per tier. Remote
+   blocks go to memory, and memory victims move to disk (or drop in memory-only
+   mode). A disk block promotes to memory on its second hit since the hand
+   passed. Calling `ClockPolicy::with_bypass_below(bytes)` returns
+   `Admit::Bypass` for asked cold misses below `bytes`, excluding
+   `ReadIntent::Warm`.
+
+8. **Tiers are exclusive, eviction runs at insertion, and disk writes run
+   asynchronously.** A block resides in at most one tier, recorded in
+   `BlockTable`. When a fill, move, or promotion finds its target tier full, it
+   evicts a batch of victims first. Each batch evicts up to 8 chunks, never
+   more than one-sixteenth of the tier. Eviction retries for up to 4 rounds
+   because a victim chunk frees only after active holders release it. If memory
+   still has no room, the block stays uncached unless
+   `spill_to_disk_when_memory_full()` is `true` and disk can accept it.
+
+   Blocks bound for disk (`Admit::Disk` fills or memory spillover) land in
+   page-aligned `ReadOutput` buffers rather than memory chunks. Memory victims
+   marked `VictimAction::ToDisk` enqueue in `PendingDisk` and stay readable in
+   memory until the background `t4-disk-writer` thread flushes them in batches.
+   Disk victims drop without waiting for a flush. See `13-persistence.md`
+   (decisions 3 and 9) for batch sizing, `PendingDisk` queuing, and the
+   `t4-disk-waker` helper thread.
+
+   Each tier has a `ChunkTable` indexed by `ChunkId` that stores each chunk's
+   owner (`BlockKey`) and active holder count. Holders include zero-copy
+   `PinnedMemorySlice` references, readers, writers, and in-flight I/O. A chunk
+   returns to the free bitmap only when its holder count reaches zero. Eviction
+   and promotion update `BlockTable` conditionally (`BlockTable::replace_if`,
+   `BlockTable::remove_if`) so stale operations never overwrite newer entries.
 
 ### Persistence
 
-9. **A restart keeps the disk tier, dropped or killed, within one boot.**
-   The index lives in memory. A log, if `with_log_file` names one, keeps its
-   disk half: a base, then the blocks added and the chunks freed as
-   batches go to disk, appended with no sync. The next cache on those
-   files replays it if it was written in this boot (`13-persistence.md`,
-   built 16 Nov 2026; before it, a snapshot at a clean exit,
-   `10-spiral-integration.md`, decision 7). After any reboot the cache
-   starts cold, every chunk free, and refills from the
-   object store, which costs time and egress, never correctness. A block
-   reaches disk only when memory evicts it, the policy admits it there, or a
-   memory-admitted fill spills there under `spill_to_disk_when_memory_full()`,
-   in a batch of plain writes; no `O_DSYNC`.
+9. **The disk tier survives process restarts within one OS boot.** The index
+   lives in memory. When `CacheBuilder::with_log_file` is set, a persistence
+   log records the disk tier's base snapshot. It then appends version, add, and
+   free records per disk-writer batch without `fsync` or `O_DSYNC`. The next
+   process opening the same files replays the log if it belongs to the same OS
+   boot (`13-persistence.md`). After a machine crash or reboot, the cache
+   starts cold and refills from the remote store.
+
+   Callers can invoke `T4Caching::shutdown().await` or
+   `RemoteCache::shutdown().await` to drain pending `DiskWriter` batches, close
+   disk allocation, and seal the log within the boot. While running,
+   `DiskWriter` compacts the log online between batches once appended records
+   reach `with_max_log_bytes` (64 MiB default) or metadata bounds trigger
+   (`13-persistence.md`, decision 8). `CacheFiles` also checks a trailing
+   `4 KiB` guard page on each cache file (`DriveHeadroom`) and quarantines the
+   disk tier on external truncation (`13-persistence.md`, decision 13).
 
 ### Front end
 
-10. **t4 fetches from the object store itself.** `T4Caching`
-    (`src/cache/t4_caching/`) is an `object_store::ObjectStore` (0.14, as
-    DataFusion 56 uses) over another, made by a builder: the memory capacity
-    and a cache file or more, each a path and a size, are required; the
-    queue depth, direct I/O and the policy, built for the tiers' chunk
-    counts, are not. A read names a path and a range, and t4 turns the
-    blocks only the remote holds into GETs, all in flight at once. So t4
-    decides how they are split and merged into requests, and can keep the
-    NIC busy (`00-meta.md`). A cached or discarded block is fetched once: a
-    read that needs one another read is fetching waits for that fetch, unless
-    it races (`06-read-modes.md`, decision 2). A cold block whose placement
-    policy returns `Admit::Bypass` still hits resident tiers and coalesces
-    with any fetch already in flight, and otherwise fetches only its exact
-    requested bytes without claiming an in-flight block slot. Writes, copies,
-    renames,
-    deletes and lists go to the inner store, and the cache forgets the
-    paths they change. A file with no e_tag is read from the store each
-    time, never cached (decision 5). For a GET with `If-Match`, the cache
-    sends no HEAD first, and it can serve the read itself when its cached
-    e_tag matches, with a HEAD only for attributes it lacks (decision 11).
-    Every other `If-Match` read goes to the inner store. So do
-    reads with `If-None-Match`, `If-Modified-Since` or
-    `If-Unmodified-Since`, conditional or ranged HEADs, and reads of a
-    named version.
-11. **The cache trusts the store's first answer for a path.** A list
-    through the cache answers for each file it names, its e_tag and size;
-    a path's first read that no list named asks the inner store (a HEAD).
-    The cache keeps the first answer: a hit asks the store nothing for
-    bytes, and a reader that lists a table's files first, as DataFusion
-    does, reads them without a HEAD. Every answer kept costs memory until a
-    write forgets it, so listing a large bucket through the cache keeps each
-    object's. A remote read fetches with `If-Match` on that e_tag, so a file
-    changed since is caught there: the cache forgets the path, the read goes
-    to the inner store, and its answer is kept. Until a remote read, a file
-    changed behind the cache reads as it was: right for files that don't
-    change in place, as a data lake's Parquet files don't.
-    Any other GET or HEAD the store answers of the file as it is, not of a
-    version named, is kept too, in place of the very answer kept when it was
-    sent. Any other may be newer, and an e_tag can't say, as S3 can give the
-    same content the same e_tag. So metadata and attributes are always of
-    one answer. A listing takes no answer's place: it may be the older.
-    A conditional read that fails tells of the version too: where that rules
-    out the one kept, the cache forgets it.
-    An object's attributes (its content type and user metadata) are kept in
-    memory only, from the first HEAD or GET that tells them; a listing
-    doesn't. So a `head` of a listed file, or a `get_opts` that finds its
-    bytes cached but no attributes, as after a restart, sends one HEAD rather
-    than answer that the object has none; reads at once may each send it. A
-    file opened by `open_listed`, and not named by a list through the cache,
-    is the exception: its caller asked that the store be asked nothing, so
-    its `If-Match` reads answer with none if no GET or HEAD told them.
-    A `FileHandle`'s reads and `get_ranges` answer with bytes alone and
-    never ask.
+10. **Two front ends fetch from the remote store.**
+    - **`T4Caching`** (`src/cache/t4_caching/object_store_integration.rs`,
+      behind the default `object-store` feature) wraps an
+      `object_store::ObjectStore` (0.14, matching DataFusion 56) and exposes
+      `FileHandle` via `open` and `open_listed`.
+    - **`RemoteCache`** (`src/cache/t4_caching/remote.rs`, also available with
+      `default-features = false`) wraps a user-supplied `RemoteStorage` trait
+      and returns `RemoteFile` handles via `open(path, version, size)` with no
+      `HEAD` requests.
+
+    Only `CacheBuilder::with_memory_capacity` is required. Adding one or more
+    `with_disk_file(path, capacity)` calls enables the Unix disk tier. Omitting
+    them runs a memory-only cache on Linux, macOS, and Windows. Queue depth,
+    direct I/O, log file, tracked-path limit, `PlacementPolicy`, and
+    `ReadPolicy` are all optional.
+
+    `t4` plans and issues remote `GET` requests itself. Doing so lets `t4`
+    split, merge, coalesce, and race requests to saturate the NIC (network
+    interface card) (`06-read-modes.md`). `InFlight` deduplicates cached and
+    discarded blocks: concurrent readers of an active fetch wait on it unless
+    `ReadPolicy` adds a racer. Cold misses returning `Admit::Bypass` still hit
+    resident tiers and join any active fetch. Otherwise they issue an
+    exact-range `GET` without claiming an in-flight block slot.
+
+    **Writes and mutations.** Copies, renames, deletes, and listings forward to
+    the inner store. Mutating operations invalidate cached `KnownFiles`
+    metadata for affected paths. By default, writes only invalidate metadata.
+
+    Opt-in write-through (`T4CachingBuilder::with_write_through` for the 64 MiB
+    default budget, or `with_write_through_limit(bytes)`) stages `put`,
+    `put_opts`, `put_multipart`, and `put_multipart_opts` payloads. Clones
+    share both the byte staging budget and a 16,384-piece staging cap.
+    `T4Caching` admits committed blocks best-effort into the cache and never
+    fails a committed remote write. Because `PutResult` carries no
+    `last_modified`, writes still invalidate `KnownFiles`. The first subsequent
+    read sends at most one `HEAD` and zero body `GET`s while blocks stay
+    resident.
+
+    On `RemoteCache`, `RemoteCache::admit_committed(path, version, pieces)`
+    admits caller-committed vectored `Bytes` pieces, capped at 16,384 non-empty
+    pieces. It returns a `RemoteFile` with zero remote requests.
+
+    **`ObjectStore` edge semantics.** Objects without an `e_tag` bypass caching
+    in `T4Caching` (decision 5). For a non-`HEAD` `GET` with `If-Match`,
+    `T4Caching` skips the initial `HEAD` and serves cached bytes when the
+    cached `e_tag` matches. It sends a `HEAD` only if attributes are missing
+    (decision 11). Reads with mismatched `If-Match`, `If-None-Match`,
+    `If-Modified-Since`, `If-Unmodified-Since`, conditional or ranged `HEAD`s,
+    or a named `version` forward to the inner store.
+
+    Plain `HEAD` requests report `range = 0..size`. `get_ranges` checks empty
+    and out-of-bounds ranges rather than silently slicing or panicking.
+    `delete_stream` caps in-flight path tracking at
+    `InFlightDeletes::MAX_IN_FLIGHT = 4_096`. On mid-stream errors or early
+    stream drop, it invalidates in-flight paths or clears all cached metadata
+    if tracking overflowed.
+
+11. **`T4Caching` caches object metadata in `KnownFiles` and guards against
+    stale updates.** `KnownFiles` caches `ObjectMeta` and `Attributes` per path
+    inside a `BoundedPathMap` with FIFO eviction. `with_max_tracked_paths`
+    configures its size (default `65_536`). Entries have two states: `Verified`
+    (from store `LIST`, `HEAD`, or `GET` responses) and `Listed`
+    (caller-supplied metadata from `open_listed`).
+
+    A `list`, `list_with_offset`, or `list_with_delimiter` call caches each
+    object's `e_tag` and `size` as a `Verified` entry without attributes. A
+    path's first read without a prior listing sends a `HEAD`. Cache hits do not
+    contact the remote store for bytes. Engines such as DataFusion that list
+    files before reading therefore avoid `HEAD` requests.
+
+    Remote block reads send `If-Match` with the cached `e_tag`. If the object
+    changed remotely, the precondition fails and `KnownFiles` forgets the path.
+    `T4Caching` then forwards the read to the inner store and caches the fresh
+    response. Local mutations and invalidations advance a write epoch in
+    `KnownFiles` and drop the path entry. In-flight responses or listings
+    started before the mutation cannot re-insert stale metadata. Until a remote
+    read or local mutation occurs, an externally overwritten object serves
+    cached bytes, matching immutable data-lake files.
+
+    A non-versioned `GET` or `HEAD` response from the inner store updates
+    `KnownFiles` in two cases:
+    - The map still holds the exact entry observed when the request started.
+    - No `Verified` entry existed and the write epoch did not advance. Stale concurrent responses
+    therefore never overwrite newer metadata or attributes, even when S3 reuses
+    an `e_tag` for identical content. A listing never replaces a `Verified`
+    entry because a listing may reflect older state. A conditional read that
+    fails with `NotFound`, `NotModified`, or `Precondition` invalidates the
+    cached entry whenever that error rules out the cached metadata. A
+    `NotFound` during attribute refresh invalidates the entry as well.
+
+    `Attributes` (content type and user metadata) live in memory only. They
+    come from the first `HEAD` or `GET` response that carries them, because
+    listings do not return attributes. Calling `head` on a listed path sends a
+    `HEAD` instead of returning empty attributes. Calling `get_opts` when bytes
+    are cached but attributes are absent, such as after a restart, also sends a
+    `HEAD`. Concurrent reads in that state may each send a `HEAD`. Subsequent
+    verified `GET` or `HEAD` responses update cached attributes and attach them
+    to the shared `KnownFile` for concurrent readers.
+
+    `open_listed` installs a `Listed` entry because the caller opted out of
+    `HEAD` traffic. For `Listed` entries not verified by a store listing,
+    matching `If-Match` `get_opts` calls never send a `HEAD`. They return
+    attributes if a prior `GET` or `HEAD` observed them and empty attributes
+    otherwise. If a local mutation touches the path, `Listed` metadata bypasses
+    cached blocks until a store `HEAD`, `GET`, or listing re-verifies it.
+    `FileHandle::read`, `FileHandle::try_read_memory`, and `get_ranges` return
+    bytes only and never issue a `HEAD` for attributes.
 
 ## Rejected
 
-- **bbtree-store for the bytes.** After splits a heap page holds other
-  leaves' records, so it can't be evicted alone; a long value lives in a
-  chain of overflow pages, one dependent read each, whose 8-byte links
-  leave the bytes unaligned for `O_DIRECT`; and a get copies the whole
-  value.
-- **Variable-size extents with a free-space allocator:** free extents
-  indexed by address and by size, merged on free (XFS), or a bitmap with
-  group summaries (ext4). It works, but a cache is always full, the worst
-  case for fragmentation, and eviction must then choose between the
-  coldest data and the data next to free space. Fixed chunks remove both.
-- **One key per path, its value a list of ranges.** Ranges of any size
-  overlap and must merge.
-- **A per-file header: a bitmap of cached blocks and an array of their
-  chunks.** Every block cached or evicted shifts the array, and lookups
-  count bits across the whole bitmap. Kept in the file's first data chunk,
-  it also costs a chunk per file, adds a disk read to every lookup, and
-  caps the file size.
-- **32-bit file ids, so that a block key is a `u32` pair.** 4.3 billion
-  ids, never reused, run out in 50 days at 1,000 new versions a second;
-  24 bits of block number are enough.
-- **Recording each chunk's block length, so that a move to disk writes only
-  the pages a short block uses.** Only a file's last block is short: for
-  files of 100 MB and more it saves a fraction of a percent of the writes.
-  It would save more on many objects under a block.
-- **An access bit in each chunk's state word, the cache's own.** It fits
-  one policy, CLOCK; a policy that counts, or keeps queues, needs its own
-  state anyway. So the policy hears every hit and keeps what it wants.
-- **Inclusive tiers: a block in memory and on disk at once.** Moving a
-  memory victim to disk would cost nothing when a disk copy exists, and a
-  promotion would leave the disk copy; but the index would name two chunks
-  a block, and every eviction change half an entry. Naming only the fast
-  copy, the slow one remembered elsewhere, lets the two disagree.
-- **A WAL, so that the disk tier survives a crash.** Every eviction batch
-  logs its blocks, with `O_DSYNC`. A freed disk chunk can't be reused until
-  a tombstone naming its old block is durable, else replay maps the old
-  block to the new bytes: a pending list, and tombstones carried by the
-  next batch's WAL write. And in a fixed-size file, the log needs a region
-  of its own and compaction. All of it to save one refill after a crash.
-  `13-persistence.md` keeps the order and drops the sync.
+- **`bbtree-store` for cached bytes.** After page splits, a heap page holds
+  records from unrelated leaves and cannot be evicted alone. Long values span
+  overflow chains with dependent reads and unaligned 8-byte links incompatible
+  with `O_DIRECT`. Reads also copy the whole value.
+- **Variable-size extents with a free-space allocator.** Extent trees (XFS) or
+  grouped bitmaps (ext4) handle variable sizes, but a cache stays full—the
+  worst case for fragmentation. Eviction would then have to trade coldness
+  against contiguity. Fixed 1 MiB chunks avoid both problems.
+- **One key per path holding a list of cached ranges.** Arbitrary ranges
+  overlap and require range merging on every insert.
+- **Per-file header holding a block bitmap and chunk array.** Every admission
+  or eviction shifts the array, and lookups scan bitmaps. Storing the header in
+  a file's first chunk wastes a chunk per file, adds a disk read per lookup,
+  and caps file size.
+- **32-bit file IDs (`(u32, u32)` block keys).** Never-reused 32-bit IDs
+  exhaust in 50 days at 1,000 new versions per second. Packing 40 bits of
+  version ID and 24 bits of block index fits in one `u64`.
+- **Per-chunk block lengths to trim short writes to disk.** Only a file's final
+  block is short. For files of 100 MiB or more, trimming saves a fraction of a
+  percent of disk write volume.
+- **Access bits owned by `ChunkTable`.** A single access bit fits CLOCK, but
+  frequency-based or queue-based policies need their own state anyway.
+  Forwarding every hit to `PlacementPolicy` keeps the cache policy-agnostic.
+- **Inclusive tiers (a block stored in memory and on disk simultaneously).**
+  Inclusive tiers complicate index entries, partial updates, and coherence
+  between tiers. Exclusive tiers keep one authoritative `Location` per block.
+- **A durable write-ahead log (WAL) with `O_DSYNC`.** Synchronous WAL logging
+  adds sync latency to every eviction batch and requires tombstone tracking
+  before chunk reuse. That cost buys only one fewer refill after a machine
+  crash. `13-persistence.md` keeps the write ordering and drops the sync.
 
 ## Later
 
-- **A long remote read split into parallel GETs,** to keep the NIC busy on
-  one large read (request splits, `00-meta.md`).
-- **Fewer copies on the I/O path:** a disk hit reads straight into the
-  caller's buffer (`04-multi-device.md`), and a remote block's bytes are
-  copied as they come, into the output and the cache (`05-network.md`).
-  Left: a transport that lands a fetched block in its chunk, one copy fewer;
-  registering the memory pool with io_uring once (`99-brainstorm.md`).
-- **Eviction off the insertion path:** a background thread keeping free
-  chunks between two watermarks, if evicting at insertion costs too much.
-  `13-persistence.md`'s batches already take disk writes off the read path
-  (its decision 9).
-- **The drive's own garbage collection:** a file kept full leaves the SSD
-  no spare room. Leave part of the drive unwritten, or discard freed
-  chunks.
+- **Zero-copy network landing:** A custom transport that decrypts a fetched
+  block into its cache chunk would save one more copy (`05-network.md`).
+  Registering the memory pool with `io_uring` would avoid per-I/O page pinning
+  (`archive/99-brainstorm.md`).
+- **Watermark-driven background eviction:** A background task could maintain
+  free chunks between watermarks if insertion-time eviction ever becomes a
+  bottleneck. The batched `DiskWriter` already moves disk writes off the read
+  path (`13-persistence.md`).
+- **SSD garbage-collection headroom:** Keeping cache files permanently full
+  leaves SSD firmware less spare over-provisioning. Leaving part of the drive
+  unwritten or discarding freed chunks could reduce write amplification.
 
 ## Code map
 
-| Module | What it is | Decisions |
+| Module | Responsibility | Decisions |
 |---|---|---|
-| `src/cache/t4_caching/` | `T4Caching` and its builder: the `ObjectStore` front end | 10, 11 |
-| `src/cache/storage/cache_store/` | reads, fills, promotions and evictions over the index and the tiers; batches to disk (`disk_writer/`); the disk tier restored as the next cache builds (`restart.rs`) | 3, 7, 8, 9 |
-| `src/cache/storage/persistence/` | the disk tier's log: its base, records and replay, and its file beside the cache files | 9 |
-| `src/cache/policy/` | the `PlacementPolicy` trait, and `ClockPolicy`, the default | 7 |
-| `src/cache/storage/index/` | `paths` and `blocks` on bbtree, and planning a read's blocks and the whole pages around the bytes it needs | 1, 4, 5, 6 |
-| `src/cache/storage/{chunks,memory,disk}/` | each tier's chunks: the free bitmap, the chunk table, the memory pool, the disk chunks | 2, 8 |
-| `src/cache/storage/disk/cache_files.rs` | the cache files and the I/O worker that reads and writes them | 2, 9 |
-| `src/io/` | the I/O worker: io_uring on Linux, a thread pool elsewhere, and a simulated drive for shuttle tests; the page-aligned buffers direct I/O reads into and writes from | 2 |
+| `src/cache/t4_caching/` | `T4Caching`, `FileHandle`, `CacheBuilder`, `remote.rs` (`RemoteCache`, `RemoteStorage`, `RemoteFile`), `object_store_integration.rs` (`KnownFiles`), `write_staging.rs` | 10, 11 |
+| `src/cache/cache_stores/` | `CacheStore` trait, `InProcessCacheStore`, and multiprocess `SharedCacheStore` (`11-shared-mode.md`) | 3, 10 |
+| `src/cache/network/` | `Network`, `RangeReader`, racing and streaming `GET` execution (`get.rs`), and `GetQueue` (`get_queue/`) | 10 |
+| `src/cache/storage/cache_store/` | `ObjectCache` reads, fills (`FetchedBlocks`), promotions, evictions, `write_through.rs`, `disk_writer/` (`DiskWriter`, `PendingDisk`), and `restart.rs` | 3, 7, 8, 9 |
+| `src/cache/storage/in_flight.rs` | `InFlight` fetch deduplication and wait timeouts | 4, 10 |
+| `src/cache/storage/persistence/` | Disk-tier persistence log, strict replay, and online compaction | 9 |
+| `src/cache/policy/` | `PlacementPolicy`, `ClockPolicy`, `ReadPolicy`, `FetchRuns`, and `RaceStragglers` | 7 |
+| `src/cache/storage/index/` | `PathTable`, `BlockTable`, `FileVersion`, `PageWindow`, and `ReadPlan` | 1, 4, 5, 6 |
+| `src/cache/bounded_path_map.rs` | Lock-free-read, FIFO-bounded path map shared by `PathTable` and `KnownFiles` | 4, 11 |
+| `src/cache/read_output.rs`, `src/cache/page_align.rs` | Page-aligned output buffers and Verus-verified alignment/layout arithmetic | 3 |
+| `src/cache/storage/{chunks,memory,disk}/` | Free-chunk bitmap, `ChunkTable`, `MemoryPool` + `caller_pins.rs`, `DiskChunks`, `CacheFiles`, `DriveHeadroom`, `CacheFileOwner` | 2, 3, 8, 9 |
+| `src/io/` | `IoWorker`, Linux `io_uring`, fallback thread pool, simulated driver, and `AlignedBuf` | 2 |
+| `src/sim/` | Deterministic simulation engine (`Simulation`), virtual clock, and fault-injecting in-memory disk (`simulation` feature) | 9 |
 
-Tests sit beside each module. Shuttle tests (`cargo test --features
-shuttle shuttle`) drive the chunk table, the CLOCK, and the cache on a
-simulated disk whose I/O completes in any order. A fuzz target
-(`fuzz/README.md`) checks `T4Caching` against the store under it, with
-writes behind its back too. The unit, shuttle and fuzz tests share one
-check of the cache at rest, `ObjectCache::check_at_rest`: the index and
-both tiers agree, and no chunk leaks.
-
-t4 began as a single-file key-value store, with a WAL, its own index and
-a shared mode for several processes. The cache replaced it, and it was
-removed on 2026-10-21; the history before that holds it.
+Unit tests sit beside each module. Seeded concurrency tests
+(`cargo test --locked --features shuttle`) exercise `ChunkTable`, `ClockPolicy`,
+`ObjectCache`, `KnownFiles`, and shared mode under arbitrary thread and I/O
+interleavings (`12-seeded-concurrency-tests.md`). Deterministic simulation
+tests, Verus proofs, and fuzz targets (`fuzz/README.md`) check invariants
+across crash, fault, and concurrent-mutation scenarios
+(`14-simulation-and-verification.md`). Unit, Shuttle, and fuzz suites share
+`ObjectCache::check_at_rest`, which asserts that `BlockTable` and both tiers
+agree and no chunk leaks.

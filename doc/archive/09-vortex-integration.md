@@ -1,6 +1,8 @@
 # 09 — Vortex integration: t4's own API, and Vortex's reader over it
 
-Status: design (2026-10-27). Built: plan step 1, t4's `open`,
+> **Status: Historical ADR and benchmark record (Oct 2026).** Preserved for decision history and initial Vortex PoC measurements. Several open questions recorded here have since shipped in `t4` (zero-copy single-block memory hits via `CallerPins`, `FileHandle::try_read_memory`, optional `verus` and `object-store` features, `RemoteCache`, and persistence logs). See `../00-meta.md` and `../03-cache.md` for current state.
+
+Original status (2026-10-27): design. Built: plan step 1, t4's `open`,
 `open_listed` and `FileHandle::read`, with the `ObjectStore` integration
 rebuilt on them. Rewritten the same day: the first version kept t4 behind
 Vortex's object store reader (Rejected). Revised the same day: the thin

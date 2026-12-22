@@ -1,6 +1,8 @@
 # 10 — Spiral integration: t4 in Kismet's place, then in spiral-io's read path
 
-Status: design (2026-10-28). Built: plan step 1, the adapter, on
+> **Status: Historical ADR and integration record (Oct–Nov 2026).** Preserved for decision history and initial Kismet comparisons. Several behaviors described here have changed (including `RemoteCache`/`RemoteStorage`, memory-only mode on Windows/macOS/Linux, bounded path tracking, `Admit::Bypass`, default-off footer racing, and async `shutdown().await`). See `../00-meta.md`, `../03-cache.md`, `../11-shared-mode.md`, and `../13-persistence.md` for current state.
+
+Original status (2026-10-28): design. Built: plan step 1, the adapter, on
 spiraldb's branch `xiangpeng/t4-cache`, not pushed. Revised the same day:
 the first version gave t4 a new core API, files opened under the caller's
 key and version (Later); t4's existing API does the job, with Spiral

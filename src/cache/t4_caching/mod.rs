@@ -182,17 +182,17 @@ impl<T> CacheBuilder<T> {
     /// versions reach the flushed-version threshold, or logged unique paths exceed the
     /// tracked-path limit.
     ///
-    /// If [`Self::with_max_tracked_paths`] is small next to a base that holds many blocks, the
-    /// tracked-path limit wins over `base_bytes` amortization, so the bound on path memory holds.
-    /// A batch record or the final flush may exceed `max_bytes` before the next compaction or
-    /// build.
+    /// If [`Self::with_max_tracked_paths`] is small compared to a base that holds many blocks, the
+    /// tracked-path limit takes precedence over `base_bytes` amortization, so the bound on path
+    /// memory holds. A batch record or the final flush may exceed `max_bytes` before the next
+    /// compaction or build.
     pub fn with_max_log_bytes(mut self, max_bytes: u64) -> Self {
         self.max_log_bytes = max_bytes;
         self
     }
 
     /// Bounds the live path-to-version entries held in the cache's path index and (with
-    /// `object-store`) the cached `ObjectMeta` entries in `T4Caching`.
+    /// `object-store`) the cached `ObjectMeta` and `Attributes` entries in `T4Caching`.
     ///
     /// Evicting a path drops only its metadata mapping, leaving its cached data blocks to normal
     /// tier eviction; a later read of that path (including through an existing handle) resolves a

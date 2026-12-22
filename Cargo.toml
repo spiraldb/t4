@@ -2,16 +2,18 @@
 name = "t4"
 version = "0.3.2"
 edition = "2024"
-description = "A cache for object stores, in memory and on a local NVMe drive, over io_uring."
+description = "A cache for object stores, in memory and optionally on local NVMe drives, over io_uring on Linux."
 license = "Apache-2.0"
 repository = "https://github.com/spiraldb/t4"
 exclude = [
     "/.envrc",
     "/.github",
     "/AGENTS.md",
-    "/doc/08-spiral-presentation",
+    "/doc/archive/08-spiral-presentation",
+    "/doc/archive/08-spiral-presentation.md",
     "/flake.lock",
     "/flake.nix",
+    "/renovate.json",
 ]
 
 [workspace]
@@ -71,7 +73,6 @@ loom = "0.7"
 
 [package.metadata.docs.rs]
 features = ["io-uring", "object-store", "simulation"]
-rustdoc-args = ["--cfg", "docsrs"]
 
 [package.metadata.verus]
 verify = true

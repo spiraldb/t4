@@ -1,30 +1,24 @@
 # t4 on ephyra
 
-Property tests on [ephyra](https://github.com/datadog-labs/ephyra), which generates inputs, shrinks
-a failing one and prints the line that replays it. CI runs them on a fixed seed for each PR that
-changes code (`rust-ci.yml`), and on a fresh one for 50 minutes a week (`fuzz.yml`).
+`t4-ephyra` runs Unix-only store-transparency property tests (`tests/store_transparency.rs`, `#![cfg(unix)]`, so 0 tests run on Windows) using [ephyra](https://github.com/datadog-labs/ephyra). Ephyra generates inputs, shrinks failing cases, and prints the command line that replays them. CI runs these tests on a fixed seed for each PR that changes code (`rust-ci.yml`). It also runs them on a fresh seed for 50 minutes every week (`fuzz.yml`).
 
-`tests/store_transparency.rs` checks that `T4Caching` answers each `ObjectStore` read as the store
-under it does, errors included: conditional reads, HEADs, `get_ranges` and listings, between writes
-of every mode, restarts and `open_listed` calls. An `If-Match` read of a file so opened may lack its
-attributes, if the cache asked the store nothing to answer it. All writes go through the cache. `fuzz/`'s `cache_equivalence` covers writes behind it, given-up reads, kills and scripted
-policies.
+The suite verifies that `T4Caching` returns the same responses and errors as the underlying `ObjectStore`. Scenarios interleave conditional reads, `HEAD` requests, `get_ranges`, and listings with writes, restarts, and `open_listed` calls. Write coverage includes `put_opts`, `put_multipart_opts`, `copy_opts`, `rename_opts`, and `delete` (unit tests cover `delete_stream`). An `If-Match` read on a file opened with `open_listed` may return empty attributes if the cache answered without querying the underlying store.
+
+All writes in this suite go through the cache. The `cache_equivalence` target in `fuzz/` covers direct store writes that bypass the cache, canceled reads, process kills, and scripted policies.
 
 ```bash
-cargo test -p t4-ephyra
+cargo test --locked -p t4-ephyra
 ```
 
-A longer search on a seed of its own, going on past the first failure:
+Run a longer search with an explicit seed that continues past the first failure:
 
 ```bash
-EPHYRA_SEED=7 EPHYRA_TESTS=1000000 EPHYRA_BUDGET_MS=60000 EPHYRA_FAILURES=10 cargo test -p t4-ephyra
+EPHYRA_SEED=7 EPHYRA_TESTS=1000000 EPHYRA_BUDGET_MS=60000 EPHYRA_FAILURES=10 cargo test --locked -p t4-ephyra
 ```
 
-Each process writes about 250 MB/s of cache files to `TMPDIR`: for a run of an hour, point it at a
-RAM disk (`/dev/shm` on Linux).
+Each process writes roughly 250 MB/s of cache files to `TMPDIR`. For an hour-long run, point `TMPDIR` at a RAM disk (such as `/dev/shm` on Linux).
 
-With coverage of t4, then a page to browse it (`cargo install ephyra-cli`). `LLVM_PROFILE_FILE` keeps
-build scripts from leaving profiles in the repository:
+To collect coverage for `t4` and generate an HTML report (requires `cargo install ephyra-cli`), set `LLVM_PROFILE_FILE` so build scripts do not leave profile files in the repository:
 
 ```bash
 export LLVM_PROFILE_FILE=$PWD/target/profraw/%m_%p.profraw EPHYRA_COVERAGE_FILTER=t4
@@ -32,5 +26,4 @@ ephyra test --dir target/ephyra -p t4-ephyra
 ephyra visualize --dir target/ephyra
 ```
 
-A failure is kept in `ephyra/.ephyra/regressions/`, which git ignores, and is tried first on the next
-run. Copy one worth keeping into a plain test.
+ephyra saves failing cases in `ephyra/.ephyra/regressions/` (ignored by git) and replays them first on the next run. Copy regressions worth keeping permanently into a standard unit or integration test.
