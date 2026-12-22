@@ -362,7 +362,12 @@
                       let
                         rel = pkgs.lib.removePrefix "${toString ./.}/" (toString path);
                       in
-                      pkgs.lib.hasPrefix "bench/ci" rel || (craneLib.filterCargoSources path type);
+                      rel == ".github"
+                      || rel == ".github/workflows"
+                      || rel == ".github/workflows/benchmarks.yml"
+                      || rel == ".github/workflows/benchmarks-trigger.yml"
+                      || pkgs.lib.hasPrefix "bench/ci" rel
+                      || (craneLib.filterCargoSources path type);
                   };
                   cargoArtifacts = benchSmokeArtifacts;
                   nativeBuildInputs = (benchSmokeArgs.nativeBuildInputs or [ ]) ++ [
