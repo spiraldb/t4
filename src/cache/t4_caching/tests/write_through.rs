@@ -553,6 +553,31 @@ fn rejected_conditional_put_does_not_overwrite_or_poison_cached_bytes() {
         let got = block_on(async { store.get(&path).await?.bytes().await }).unwrap();
         assert_eq!(got, v1);
         assert_eq!(inner.take_asked(), [Asked::Head]);
+
+        // If an external writer replaces v1 with v2 and a `PutMode::Update(v1)` fails with
+        // `Precondition`, the contradicted v1 ETag is retired from `PathTable` while any warm v2
+        // blocks stay intact.
+        let meta_v1 = block_on(inner.head(&path)).unwrap();
+        put(inner.as_ref(), &path, &file_bytes(128 * 1024, 7));
+        let err = block_on(store.put_opts(
+            &path,
+            file_bytes(128 * 1024, 8).into(),
+            PutOptions {
+                mode: PutMode::Update(object_store::UpdateVersion {
+                    e_tag: meta_v1.e_tag.clone(),
+                    version: None,
+                }),
+                ..Default::default()
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(err, object_store::Error::Precondition { .. }));
+        let stale_handle = store.open_listed(meta_v1);
+        assert_eq!(stale_handle.try_read_memory(0..64), None);
+        assert!(matches!(
+            block_on(stale_handle.read(0..64, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
     });
 }
 

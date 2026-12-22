@@ -15,7 +15,7 @@ use futures_util::stream::{self, BoxStream, Stream, StreamExt};
 use object_store::path::Path;
 use object_store::{
     Attributes, CopyOptions, Extensions, GetOptions, GetRange, GetResult, GetResultPayload,
-    ListResult, MultipartUpload, OBJECT_STORE_COALESCE_DEFAULT, ObjectMeta, ObjectStore,
+    ListResult, MultipartUpload, OBJECT_STORE_COALESCE_DEFAULT, ObjectMeta, ObjectStore, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, UploadPart,
     coalesce_ranges,
 };
@@ -528,6 +528,12 @@ impl ObjectStore for T4Caching {
         let mut admission = staged
             .is_some()
             .then(|| self.inner.backend.known.begin_write_admission(location));
+        let update_etag = match &opts.mode {
+            PutMode::Update(v) if v.version.is_none() => {
+                KnownFiles::single_etag(v.e_tag.as_deref()).map(str::to_owned)
+            }
+            _ => None,
+        };
         let mut forget = ForgetOnDrop::new(
             &self.inner.backend.known,
             [location],
@@ -539,14 +545,15 @@ impl ObjectStore for T4Caching {
             .inner
             .put_opts(location, payload, opts)
             .await;
-        if result.is_ok() {
-            forget.mark_created(location);
-        } else if matches!(
-            &result,
-            Err(object_store::Error::AlreadyExists { .. }
-                | object_store::Error::Precondition { .. })
-        ) {
-            forget.keep_path_table();
+        match &result {
+            Ok(_) => forget.mark_created(location),
+            Err(object_store::Error::AlreadyExists { .. }) => forget.keep_path_table(),
+            Err(object_store::Error::Precondition { .. }) => {
+                if let Some(ref tag) = update_etag {
+                    forget.retire_only_etag(tag);
+                }
+            }
+            Err(_) => {}
         }
         // Invalidate KnownFiles (and PathTable unless a conditional put was rejected) before
         // checking `result?` or awaiting `admit_written`: cancellation during `admit_written`
@@ -909,7 +916,7 @@ impl ObjectStore for T4Caching {
 struct ForgetOnDrop<'a, const N: usize> {
     known: &'a KnownFiles,
     paths: [&'a Path; N],
-    retire_cache: bool,
+    retirement: Option<PathRetirement<'a>>,
     admission_ticket: Option<u64>,
     created_path: Option<&'a Path>,
 }
@@ -919,14 +926,18 @@ impl<'a, const N: usize> ForgetOnDrop<'a, N> {
         Self {
             known,
             paths,
-            retire_cache: true,
+            retirement: Some(PathRetirement::All),
             admission_ticket,
             created_path: None,
         }
     }
 
     fn keep_path_table(&mut self) {
-        self.retire_cache = false;
+        self.retirement = None;
+    }
+
+    fn retire_only_etag(&mut self, e_tag: &'a str) {
+        self.retirement = Some(PathRetirement::OnlyETag(e_tag));
     }
 
     fn mark_created(&mut self, path: &'a Path) {
@@ -940,7 +951,7 @@ impl<const N: usize> Drop for ForgetOnDrop<'_, N> {
             let created = self.created_path == Some(path);
             self.known.forget_write_with_ticket(
                 path,
-                self.retire_cache,
+                self.retirement,
                 self.admission_ticket,
                 created,
             );
@@ -1153,11 +1164,7 @@ impl MultipartUpload for ForgettingUpload {
         let result = self.upload.complete().await;
         if result.is_ok() {
             forget.mark_created(&self.location);
-        } else if matches!(
-            &result,
-            Err(object_store::Error::AlreadyExists { .. }
-                | object_store::Error::Precondition { .. })
-        ) {
+        } else if matches!(&result, Err(object_store::Error::AlreadyExists { .. })) {
             forget.keep_path_table();
         }
         // Invalidate KnownFiles before checking `result?` or awaiting `admit_written`.
@@ -1605,13 +1612,14 @@ impl KnownFiles {
     }
 
     fn forget_write(&self, location: &Path, retire_cache: bool) {
-        self.forget_write_with_ticket(location, retire_cache, None, false);
+        let retirement = retire_cache.then_some(PathRetirement::All);
+        self.forget_write_with_ticket(location, retirement, None, false);
     }
 
     fn forget_write_with_ticket(
         &self,
         location: &Path,
-        retire_cache: bool,
+        retirement: Option<PathRetirement<'_>>,
         source_ticket: Option<u64>,
         created: bool,
     ) {
@@ -1627,8 +1635,8 @@ impl KnownFiles {
             writes.local_writes.remove_through(key, None);
         }
         let removed = self.metas.remove(key);
-        if retire_cache {
-            self.retire_cache_path(&mut writes, key, PathRetirement::All);
+        if let Some(scope) = retirement {
+            self.retire_cache_path(&mut writes, key, scope);
         }
         self.epoch.fetch_add(1, Ordering::Release);
         drop(writes);
