@@ -43,6 +43,8 @@ struct OneFileStore {
     asked: Mutex<Vec<Asked>>,
     /// Runs once the next get or HEAD is answered, before the cache has the answer.
     answered: Mutex<Option<AnswerHook>>,
+    /// Runs before the next get or HEAD reads `current`.
+    before_answer: Mutex<Option<AnswerHook>>,
 }
 
 impl OneFileStore {
@@ -72,6 +74,10 @@ impl OneFileStore {
 
     fn once_answered(&self, hook: impl FnOnce() + Send + 'static) {
         *self.answered.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn before_answer(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_answer.lock().unwrap() = Some(Box::new(hook));
     }
 
     fn answer(&self, options: &GetOptions) -> object_store::Result<GetResult> {
@@ -150,6 +156,10 @@ impl ObjectStore for OneFileStore {
         } else {
             Asked::Get(options.range.clone())
         });
+        let before = self.before_answer.lock().unwrap().take();
+        if let Some(hook) = before {
+            hook();
+        }
         let answer = self.answer(&options);
         let hook = self.answered.lock().unwrap().take();
         if let Some(hook) = hook {
@@ -583,5 +593,42 @@ fn delete_stream_output_error_and_cancellation_forget_repopulated_entries() {
             Err(object_store::Error::NotFound { .. })
         ));
         store.release_retained_deletes();
+    });
+}
+
+#[test]
+fn a_late_not_found_evicts_a_verified_entry_without_an_intervening_local_write() {
+    TestSchedule::once(|| {
+        for write_other_path in [false, true] {
+            let (_dir, cache, store) = cached();
+            let old = Version::new("old", Some("old"), "gzip", 1);
+            store.hold(Some(&old));
+            list(&cache);
+            let meanwhile = cache.clone();
+            let behind = Arc::clone(&store);
+            store.before_answer(move || {
+                forget(&meanwhile);
+                if write_other_path {
+                    let other = Path::from("b");
+                    meanwhile
+                        .put(&other, PutPayload::new())
+                        .now_or_never()
+                        .expect("written at once")
+                        .unwrap();
+                }
+                assert_eq!(read(&meanwhile, false), answer_of(&old, false));
+                behind.hold(None);
+            });
+            let late = block_on(cache.head(&OneFileStore::path())).unwrap_err();
+            assert!(matches!(late, object_store::Error::NotFound { .. }));
+            assert!(matches!(
+                block_on(cache.head(&OneFileStore::path())),
+                Err(object_store::Error::NotFound { .. })
+            ));
+            assert!(matches!(
+                block_on(cache.get_opts(&OneFileStore::path(), GetOptions::new())),
+                Err(object_store::Error::NotFound { .. })
+            ));
+        }
     });
 }

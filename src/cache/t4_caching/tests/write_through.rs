@@ -1006,3 +1006,109 @@ fn retained_multipart_upload_does_not_hold_disk_cache_lock() {
         }
     });
 }
+
+#[test]
+fn delayed_write_admission_fenced_by_not_found_failed_condition_and_newer_metadata() {
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+
+    TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir.builder(&inner).with_write_through().build().unwrap();
+
+        // 1. External delete observed via 404 NotFound revokes the delayed PUT's admission ticket.
+        {
+            let path = Path::from("mc23-delete");
+            let old = file_bytes(4096, 23);
+            inner.ack_writes_late(true);
+            let mut write = pin!(store.put(&path, old.into()));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            let old_meta = block_on(inner.head(&path)).unwrap();
+
+            block_on(inner.delete(&path)).unwrap();
+            assert!(matches!(
+                block_on(store.head(&path)),
+                Err(object_store::Error::NotFound { .. })
+            ));
+
+            inner.ack_writes_late(false);
+            block_on(write).unwrap();
+
+            let handle = store.open_listed(old_meta);
+            assert_eq!(handle.try_read_memory(0..64), None);
+            assert!(matches!(
+                block_on(handle.read(0..64, None)),
+                Err(object_store::Error::NotFound { .. })
+            ));
+        }
+
+        // 2. External overwrite observed via 412 Precondition revokes the delayed PUT's ticket.
+        {
+            let path = Path::from("mc23-condition");
+            let old = file_bytes(4096, 24);
+            let new = file_bytes(4096, 25);
+            inner.ack_writes_late(true);
+            let mut write = pin!(store.put(&path, old.into()));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            let old_meta = block_on(inner.head(&path)).unwrap();
+
+            put(inner.as_ref(), &path, &new);
+            let rejected = block_on(store.get_opts(
+                &path,
+                GetOptions {
+                    if_match: old_meta.e_tag.clone(),
+                    range: Some(GetRange::Bounded(0..64)),
+                    ..Default::default()
+                },
+            ));
+            assert!(matches!(
+                rejected,
+                Err(object_store::Error::Precondition { .. })
+            ));
+
+            inner.ack_writes_late(false);
+            block_on(write).unwrap();
+
+            let handle = store.open_listed(old_meta);
+            assert_eq!(handle.try_read_memory(0..64), None);
+            assert!(matches!(
+                block_on(handle.read(0..64, None)),
+                Err(object_store::Error::Precondition { .. })
+            ));
+        }
+
+        // 3. External overwrite observed via newer HEAD metadata revokes the delayed PUT's ticket
+        //    so neither the new version is clobbered nor the old version resurrected in PathTable.
+        {
+            let path = Path::from("mc23-remember");
+            let old = file_bytes(4096, 26);
+            let new = file_bytes(4096, 27);
+            inner.ack_writes_late(true);
+            let mut write = pin!(store.put(&path, old.into()));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            let old_meta = block_on(inner.head(&path)).unwrap();
+
+            put(inner.as_ref(), &path, &new);
+            let new_meta = block_on(store.head(&path)).unwrap();
+            assert_ne!(old_meta.e_tag, new_meta.e_tag);
+
+            inner.ack_writes_late(false);
+            block_on(write).unwrap();
+
+            let stale_handle = store.open_listed(old_meta);
+            assert_eq!(stale_handle.try_read_memory(0..64), None);
+            assert!(matches!(
+                block_on(stale_handle.read(0..64, None)),
+                Err(object_store::Error::Precondition { .. })
+            ));
+            assert_eq!(
+                block_on(store.open_listed(new_meta).read(0..64, None)).unwrap(),
+                new.slice(0..64)
+            );
+        }
+    });
+}

@@ -1220,7 +1220,8 @@ fn not_found_retires_pre_request_version_across_unrelated_write_and_keeps_newer_
         );
 
         // Part 3: `HEAD(A) start -> external PUT(A, V3) + metadata-only HEAD(A, V3) -> delayed 404(A)`
-        // preserves `Verified(A/V3)` while still retiring pre-delete `A/V2` from `PathTable`.
+        // conservatively re-verifies `A/V3` on next `HEAD` while still retiring pre-delete `A/V2`
+        // from `PathTable`.
         head(&store, &pevict);
         block_on(inner.delete(&pa)).unwrap();
         let (erx, rtx) = inner.pause_next_not_found();

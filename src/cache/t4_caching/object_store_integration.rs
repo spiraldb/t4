@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::mem::discriminant;
@@ -28,7 +28,7 @@ use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::{PathRetirement, PathTable};
-use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::io::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Debug)]
@@ -539,7 +539,9 @@ impl ObjectStore for T4Caching {
             .inner
             .put_opts(location, payload, opts)
             .await;
-        if matches!(
+        if result.is_ok() {
+            forget.mark_created(location);
+        } else if matches!(
             &result,
             Err(object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. })
@@ -873,7 +875,9 @@ impl ObjectStore for T4Caching {
     ) -> object_store::Result<()> {
         let mut forget = ForgetOnDrop::new(&self.inner.backend.known, [to], None);
         let result = self.inner.backend.inner.copy_opts(from, to, options).await;
-        if matches!(&result, Err(object_store::Error::AlreadyExists { .. })) {
+        if result.is_ok() {
+            forget.mark_created(to);
+        } else if matches!(&result, Err(object_store::Error::AlreadyExists { .. })) {
             forget.keep_path_table();
         }
         result
@@ -892,7 +896,9 @@ impl ObjectStore for T4Caching {
             .inner
             .rename_opts(from, to, options)
             .await;
-        if matches!(&result, Err(object_store::Error::AlreadyExists { .. })) {
+        if result.is_ok() {
+            forget.mark_created(to);
+        } else if matches!(&result, Err(object_store::Error::AlreadyExists { .. })) {
             forget.keep_path_table();
         }
         result
@@ -905,6 +911,7 @@ struct ForgetOnDrop<'a, const N: usize> {
     paths: [&'a Path; N],
     retire_cache: bool,
     admission_ticket: Option<u64>,
+    created_path: Option<&'a Path>,
 }
 
 impl<'a, const N: usize> ForgetOnDrop<'a, N> {
@@ -914,19 +921,29 @@ impl<'a, const N: usize> ForgetOnDrop<'a, N> {
             paths,
             retire_cache: true,
             admission_ticket,
+            created_path: None,
         }
     }
 
     fn keep_path_table(&mut self) {
         self.retire_cache = false;
     }
+
+    fn mark_created(&mut self, path: &'a Path) {
+        self.created_path = Some(path);
+    }
 }
 
 impl<const N: usize> Drop for ForgetOnDrop<'_, N> {
     fn drop(&mut self) {
         for path in self.paths {
-            self.known
-                .forget_write_with_ticket(path, self.retire_cache, self.admission_ticket);
+            let created = self.created_path == Some(path);
+            self.known.forget_write_with_ticket(
+                path,
+                self.retire_cache,
+                self.admission_ticket,
+                created,
+            );
         }
     }
 }
@@ -970,6 +987,7 @@ impl WriteAdmissionGuard<'_> {
 
 impl Drop for WriteAdmissionGuard<'_> {
     fn drop(&mut self) {
+        self.known.active_admissions.fetch_sub(1, Ordering::AcqRel);
         let mut writes = self.known.lock_writes();
         if let Some(track) = writes.in_flight_admissions.get_mut(&self.key) {
             track.active -= 1;
@@ -1133,7 +1151,9 @@ impl MultipartUpload for ForgettingUpload {
             admission.as_ref().map(WriteAdmissionGuard::ticket),
         );
         let result = self.upload.complete().await;
-        if matches!(
+        if result.is_ok() {
+            forget.mark_created(&self.location);
+        } else if matches!(
             &result,
             Err(object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. })
@@ -1212,8 +1232,8 @@ impl From<ObjectMeta> for KnownFile {
 
 #[derive(Clone)]
 enum KnownEntry {
-    /// Store-verified metadata (`HEAD`, `LIST`, or `GET` response) with the monotonic request
-    /// sequence at which its observation began.
+    /// Store-verified metadata (`HEAD`, `LIST`, or `GET` response) with the most recent
+    /// local-write sequence recorded for this path when it was verified (`0` if none).
     Verified(Arc<KnownFile>, u64),
     /// Caller-supplied metadata from `open_listed`: satisfies HEAD-free `If-Match` reads on
     /// unwritten paths while requiring `HEAD` for ordinary `open`, `head`, and unconditional
@@ -1239,10 +1259,55 @@ struct AdmissionTrack {
 }
 
 #[derive(Default)]
+struct LocalWriteHistory {
+    by_path: HashMap<Box<[u8]>, u64>,
+    order: VecDeque<(Box<[u8]>, u64)>,
+}
+
+impl LocalWriteHistory {
+    fn get(&self, key: &[u8]) -> u64 {
+        self.by_path.get(key).copied().unwrap_or(0)
+    }
+
+    fn record(&mut self, key: &[u8], seq: u64, capacity: usize) {
+        let key_box: Box<[u8]> = Box::from(key);
+        self.by_path.insert(key_box.clone(), seq);
+        self.order.push_back((key_box, seq));
+        let max_order = capacity.saturating_mul(2);
+        while self.by_path.len() > capacity || self.order.len() > max_order {
+            let Some((old_key, old_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self.by_path.len() > capacity && self.by_path.get(&old_key) == Some(&old_seq) {
+                self.by_path.remove(&old_key);
+            }
+        }
+    }
+
+    fn remove_through(&mut self, key: &[u8], max_seq: Option<u64>) {
+        if max_seq.is_none_or(|max_seq| self.get(key) <= max_seq) {
+            self.by_path.remove(key);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_path.clear();
+        self.order.clear();
+        if self.by_path.capacity() > 64 {
+            self.by_path.shrink_to_fit();
+        }
+        if self.order.capacity() > 64 {
+            self.order.shrink_to_fit();
+        }
+    }
+}
+
+#[derive(Default)]
 struct WriteState {
     next_ticket: u64,
     last_clear_all: u64,
     in_flight_admissions: HashMap<Box<[u8]>, AdmissionTrack>,
+    local_writes: LocalWriteHistory,
     /// Shared-mode client only (`!is_local_owner()`): paths whose `Listed` metadata must verify
     /// against the store before consulting the owner's `CacheStore`. Bounded by `metas.capacity()`,
     /// latching `client_overflowed = true` atomically under this mutex on overflow.
@@ -1280,7 +1345,7 @@ struct KnownBefore {
     epoch: u64,
     observation: u64,
     next_version_id: Option<u64>,
-    seq: u64,
+    write_seq: u64,
 }
 
 /// Lock order invariant: whenever `writes` is held alongside `PersistenceLog`, `PathTable`, or
@@ -1293,11 +1358,14 @@ struct KnownFiles {
     /// Fast-path flag avoiding `writes` lock on pure owners and on shared clients with no
     /// unverified local writes.
     has_client_unverified: AtomicBool,
+    /// Number of active `WriteAdmissionGuard`s in flight; `0` lets attributed reads and duplicate
+    /// metadata answers take lock-free fast paths without missing ticket revocations.
+    active_admissions: AtomicUsize,
     /// One for every path. Moves on only under `writes`, with each write or entry forgotten.
     epoch: AtomicU64,
-    /// Monotonic request start counter distinguishing delayed older LIST/HEAD observations from
-    /// newer verified observations when a `NotFound` completes out of order.
-    request_seq: AtomicU64,
+    /// Monotonic local-write counter proving a `Verified` entry was observed after a local write
+    /// that completed after an in-flight `NotFound` request began.
+    write_seq: AtomicU64,
 }
 
 impl KnownFiles {
@@ -1307,8 +1375,9 @@ impl KnownFiles {
             cache_store,
             writes: Mutex::new(WriteState::default()),
             has_client_unverified: AtomicBool::new(false),
+            active_admissions: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
-            request_seq: AtomicU64::new(0),
+            write_seq: AtomicU64::new(0),
         }
     }
 
@@ -1398,7 +1467,7 @@ impl KnownFiles {
     /// To take before a request about `location` is sent. Without the lock, which all readers of a
     /// file would wait for: an epoch or observation read too early only keeps less.
     fn before(&self, location: &Path, next_version_id: Option<u64>) -> KnownBefore {
-        let seq = self.request_seq.fetch_add(1, Ordering::Release) + 1;
+        let write_seq = self.write_seq.load(Ordering::Acquire);
         let epoch = self.epoch.load(Ordering::Acquire);
         let observation = self.metas.current_observation();
         KnownBefore {
@@ -1406,35 +1475,21 @@ impl KnownFiles {
             epoch,
             observation,
             next_version_id,
-            seq,
+            write_seq,
         }
     }
 
-    /// To take before a listing is sent: it may answer from before anything kept.
+    /// To take before a listing (or an attributed range `GET` that already holds `self.file`) is
+    /// sent: avoids cloning `metas` on the read path while capturing `epoch`, `observation`, and
+    /// `write_seq`.
     fn before_listing(&self, next_version_id: Option<u64>) -> KnownBefore {
-        let seq = self.request_seq.fetch_add(1, Ordering::Release) + 1;
+        let write_seq = self.write_seq.load(Ordering::Acquire);
         KnownBefore {
             kept: None,
             epoch: self.epoch.load(Ordering::Acquire),
             observation: self.metas.current_observation(),
             next_version_id,
-            seq,
-        }
-    }
-
-    /// Read-only snapshot for a range `GET` whose `KnownFile` already carries `Attributes`:
-    /// avoids `request_seq` RMW and `metas` refcount contention while preserving
-    /// `forget_not_found`'s `*observed_at > before.seq` ordering.
-    fn before_attributed_read(&self, next_version_id: Option<u64>) -> KnownBefore {
-        let seq = self.request_seq.load(Ordering::Acquire);
-        let epoch = self.epoch.load(Ordering::Acquire);
-        let observation = self.metas.current_observation();
-        KnownBefore {
-            kept: None,
-            epoch,
-            observation,
-            next_version_id,
-            seq,
+            write_seq,
         }
     }
 
@@ -1455,13 +1510,17 @@ impl KnownFiles {
     ) {
         use KnownEntry::{Listed, Verified};
         let key = Self::key(&told.meta.location);
-        // Most answers tell nothing new. Checked without the lock, for the reason `before` gives.
+        // Most answers tell nothing new. Checked without the lock when no write-through admission
+        // is in flight.
         let tells_nothing_new =
             |kept: &KnownEntry| matches!(kept, Verified(kept, _) if kept.tells_as_much(told));
-        if self.metas.read(key, tells_nothing_new) == Some(true) {
+        if self.active_admissions.load(Ordering::Acquire) == 0
+            && self.metas.read(key, tells_nothing_new) == Some(true)
+        {
             return;
         }
-        let writes = self.lock_writes();
+        let mut writes = self.lock_writes();
+        writes.note_mutation(key, None);
         let kept = self.metas.read(key, Clone::clone);
         let keeps_told = match (&before.kept, replacing, &kept) {
             // Its path wasn't written since: a write forgets the entry.
@@ -1493,9 +1552,10 @@ impl KnownFiles {
         // Do not clear `writes.client_unverified` here: a client HEAD/GET does not retire the
         // owner's `PathTable`, so evicting this `Verified` entry later must still guard
         // `open_listed` against stale owner versions.
+        let local_write_seq = writes.local_writes.get(key);
         let previous = self
             .metas
-            .insert(key, Verified(Arc::clone(told), before.seq));
+            .insert(key, Verified(Arc::clone(told), local_write_seq));
         drop(writes);
         drop(previous);
     }
@@ -1535,6 +1595,7 @@ impl KnownFiles {
             });
         entry.active += 1;
         entry.latest_ticket = ticket;
+        self.active_admissions.fetch_add(1, Ordering::AcqRel);
         drop(writes);
         WriteAdmissionGuard {
             known: self,
@@ -1544,7 +1605,7 @@ impl KnownFiles {
     }
 
     fn forget_write(&self, location: &Path, retire_cache: bool) {
-        self.forget_write_with_ticket(location, retire_cache, None);
+        self.forget_write_with_ticket(location, retire_cache, None, false);
     }
 
     fn forget_write_with_ticket(
@@ -1552,10 +1613,19 @@ impl KnownFiles {
         location: &Path,
         retire_cache: bool,
         source_ticket: Option<u64>,
+        created: bool,
     ) {
         let key = Self::key(location);
         let mut writes = self.lock_writes();
         writes.note_mutation(key, source_ticket);
+        if created {
+            let seq = self.write_seq.fetch_add(1, Ordering::Release) + 1;
+            writes
+                .local_writes
+                .record(key, seq, self.metas.capacity().get());
+        } else {
+            writes.local_writes.remove_through(key, None);
+        }
         let removed = self.metas.remove(key);
         if retire_cache {
             self.retire_cache_path(&mut writes, key, PathRetirement::All);
@@ -1570,6 +1640,7 @@ impl KnownFiles {
         if clear_all {
             let ticket = writes.next_ticket();
             writes.last_clear_all = ticket;
+            writes.local_writes.clear();
             self.metas.retain(|_, _| false);
             self.retire_all_cache_paths(&mut writes);
             self.epoch.fetch_add(1, Ordering::Release);
@@ -1579,6 +1650,7 @@ impl KnownFiles {
             for path in paths {
                 let key = Self::key(path);
                 writes.note_mutation(key, None);
+                writes.local_writes.remove_through(key, None);
                 if let Some(entry) = self.metas.remove(key) {
                     removed.push(entry);
                 }
@@ -1590,25 +1662,32 @@ impl KnownFiles {
         }
     }
 
-    /// Invalidates a path after `NotFound`, preserving a `Verified` entry only when its request
-    /// began *after* `before` (so a late `404` does not evict a file written and observed since,
-    /// while an older delayed `LIST` that began before the `404` request is evicted), and always
-    /// retiring any `PathTable` versions allocated before `before`.
+    /// Invalidates a path after `NotFound`, revoking any active `WriteAdmissionGuard` ticket on
+    /// `location`, retiring `PathTable` versions allocated before `before`, and evicting any
+    /// `Verified` entry unless a local write to `location` completed after `before` and before
+    /// that entry was verified.
     fn forget_not_found(&self, location: &Path, before: Option<&KnownBefore>) {
         let key = Self::key(location);
         let mut writes = self.lock_writes();
+        writes.note_mutation(key, None);
         let scope = before
             .and_then(|b| b.next_version_id)
             .map_or(PathRetirement::All, PathRetirement::BeforeVersionId);
-        let newer_verified = before.is_some_and(|before| {
+        let newer_local_write = before.is_some_and(|before| {
             self.metas.read(key, |entry| {
-                matches!(entry, KnownEntry::Verified(_, observed_at) if *observed_at > before.seq)
+                matches!(
+                    entry,
+                    KnownEntry::Verified(_, written_at) if *written_at > before.write_seq
+                )
             }) == Some(true)
         });
-        if newer_verified {
+        if newer_local_write {
             self.retire_cache_path(&mut writes, key, scope);
             return;
         }
+        writes
+            .local_writes
+            .remove_through(key, before.map(|b| b.write_seq));
         let removed = self.metas.remove(key);
         self.retire_cache_path(&mut writes, key, scope);
         self.epoch.fetch_add(1, Ordering::Release);
@@ -1668,6 +1747,7 @@ impl KnownFiles {
         };
         let key = Self::key(location);
         let mut writes = self.lock_writes();
+        writes.note_mutation(key, None);
         let kept_state = self.metas.read(key, |entry| {
             let failed = conditions.check_preconditions(&entry.file().meta).err();
             let stale = failed.map(|failed| discriminant(&failed)) != Some(discriminant(error));
@@ -1875,7 +1955,7 @@ impl RangeReader for ObjectRead<'_> {
         let next_version_id = self.cache.inner.cache_store.next_version_id();
         let attributed_tagged = self.file.meta.e_tag.is_some() && self.file.attributes.is_some();
         let before = if attributed_tagged {
-            known.before_attributed_read(next_version_id)
+            known.before_listing(next_version_id)
         } else {
             known.before(&self.file.meta.location, next_version_id)
         };
@@ -1901,9 +1981,10 @@ impl RangeReader for ObjectRead<'_> {
             }
         };
         let told = Arc::new(KnownFile::told_by(&self.file.meta.location, &answer));
-        if !(attributed_tagged
-            && told.has_bytes_of(&self.file.meta)
-            && self.file.tells_as_much(&told))
+        if known.active_admissions.load(Ordering::Acquire) > 0
+            || !(attributed_tagged
+                && told.has_bytes_of(&self.file.meta)
+                && self.file.tells_as_much(&told))
         {
             known.remember_replacing(&told, &before, attributed_tagged.then_some(self.file));
         }
