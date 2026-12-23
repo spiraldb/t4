@@ -180,6 +180,7 @@ impl T4Caching {
         self.inner.shutdown().await
     }
 
+    #[inline]
     pub(super) fn can_probe_local_cache_directly(&self) -> bool {
         self.inner.cache_store.is_local_owner() && !self.inner.backend.known.has_client_unverified()
     }
@@ -188,6 +189,7 @@ impl T4Caching {
         self.inner.backend.known.can_read_cache(meta)
     }
 
+    #[inline]
     pub(super) fn try_read_memory_cached(
         &self,
         path: &[u8],
@@ -200,6 +202,7 @@ impl T4Caching {
             .try_read_memory(path, e_tag, size, range)
     }
 
+    #[inline]
     pub(super) fn try_read_resident_block(
         &self,
         path: &[u8],
@@ -306,6 +309,25 @@ impl T4Caching {
                 store: "t4",
                 source: Box::new(source),
             })
+    }
+
+    #[inline]
+    pub(super) fn bounded_bytes_of(
+        range: Range<u64>,
+        file_size: u64,
+    ) -> object_store::Result<Range<u64>> {
+        if range.start < range.end && range.start < file_size {
+            return Ok(range.start..range.end.min(file_size));
+        }
+        Self::invalid_bounded_range(range, file_size)
+    }
+
+    #[cold]
+    fn invalid_bounded_range(
+        range: Range<u64>,
+        file_size: u64,
+    ) -> object_store::Result<Range<u64>> {
+        Self::bytes_of(&GetRange::Bounded(range), file_size)
     }
 
     fn range_crosses_eof(range: &GetRange, size: u64) -> bool {
@@ -1243,6 +1265,7 @@ impl KnownFile {
         }
     }
 
+    #[inline]
     pub(super) fn is_live_verified(&self) -> bool {
         self.verified_obs.load(Ordering::Acquire) != 0 && self.meta.e_tag.is_some()
     }

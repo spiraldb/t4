@@ -3,6 +3,7 @@ use std::ops::Range;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 
 use super::{Cache, CacheBuilder};
 use crate::cache::network::{RangeReader, RemoteByteStream, RemoteError, RemoteResult};
@@ -252,6 +253,7 @@ impl RemoteFile {
         self.size
     }
 
+    #[inline]
     fn key(&self) -> (&[u8], &str) {
         (
             self.immutable_key
@@ -261,6 +263,7 @@ impl RemoteFile {
         )
     }
 
+    #[inline]
     fn bounded(&self, range: Range<u64>) -> crate::Result<Range<u64>> {
         let end = range.end.min(self.size);
         if range.start >= end {
@@ -293,7 +296,16 @@ impl RemoteFile {
         {
             return Ok(bytes);
         }
-        self.read_slow(range, intent).await
+        self.read_miss(range, intent).await
+    }
+
+    #[cold]
+    fn read_miss(
+        &self,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> BoxFuture<'_, RemoteResult<Bytes>> {
+        Box::pin(self.read_slow(range, intent))
     }
 
     async fn read_slow(
