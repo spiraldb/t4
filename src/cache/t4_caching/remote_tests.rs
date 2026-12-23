@@ -326,6 +326,36 @@ fn immutable_and_versioned_reads_use_distinct_keys() {
     );
 }
 
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn failed_stale_read_preserves_warm_newer_version() {
+    let v2 = Bytes::from(vec![0x22u8; 200]);
+    let v2_for_source = v2.clone();
+    let source = TestStorage::new(move |_, version, range| {
+        if version != Some("v2") {
+            return Err("version mismatch".into());
+        }
+        let slice = v2_for_source.slice(range.start as usize..range.end as usize);
+        Ok(Box::pin(stream::iter([Ok(slice)])))
+    });
+    let cache = RemoteCache::builder(Arc::clone(&source) as Arc<dyn RemoteStorage>)
+        .with_memory_capacity(2 << 20)
+        .build()
+        .unwrap();
+
+    let rf_v2 = cache.open("obj", Some("v2".into()), 200);
+    assert_eq!(block_on(rf_v2.read(0..200, None)).unwrap(), v2);
+    assert_eq!(source.get_count(), 1);
+
+    let rf_v1 = cache.open("obj", Some("v1".into()), 100);
+    assert!(block_on(rf_v1.read(0..50, None)).is_err());
+    assert_eq!(source.get_count(), 2);
+
+    assert_eq!(rf_v2.try_read_memory(0..200), Some(v2.clone()));
+    assert_eq!(block_on(rf_v2.read(0..200, None)).unwrap(), v2);
+    assert_eq!(source.get_count(), 2);
+}
+
 #[cfg(all(unix, not(feature = "shuttle")))]
 #[test]
 fn shared_cache_preserves_immutable_keys_across_restart() {

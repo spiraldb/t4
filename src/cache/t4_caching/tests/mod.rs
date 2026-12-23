@@ -48,12 +48,26 @@ struct CountingStore {
     gate: Mutex<Option<GetGate>>,
     meta_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     next_get_errors: Mutex<VecDeque<Option<object_store::Error>>>,
+    on_get: GetHooks,
 }
 
 #[derive(Debug)]
 struct GetGate {
     entered: Option<mpsc::Sender<()>>,
     release: mpsc::Receiver<()>,
+}
+
+type GetHook = dyn for<'a> Fn(&'a InMemory, &'a Path, GetOptions) -> BoxFuture<'a, object_store::Result<GetResult>>
+    + Send
+    + Sync;
+
+#[derive(Default)]
+struct GetHooks(Mutex<Option<Arc<GetHook>>>);
+
+impl fmt::Debug for GetHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GetHooks").finish_non_exhaustive()
+    }
 }
 
 type BodyHook = Box<dyn FnOnce(Bytes) -> BoxStream<'static, object_store::Result<Bytes>> + Send>;
@@ -177,6 +191,24 @@ impl CountingStore {
     fn script_get_errors(&self, errors: impl IntoIterator<Item = Option<object_store::Error>>) {
         *self.next_get_errors.lock().unwrap() = errors.into_iter().collect();
     }
+
+    fn on_get(
+        &self,
+        hook: impl for<'a> Fn(
+            &'a InMemory,
+            &'a Path,
+            GetOptions,
+        ) -> BoxFuture<'a, object_store::Result<GetResult>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *self.on_get.0.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    fn clear_on_get(&self) {
+        *self.on_get.0.lock().unwrap() = None;
+    }
     fn stall_next_body(&self, after: usize) {
         let stalled = Arc::clone(&self.stalled);
         self.next_body(move |body| {
@@ -292,7 +324,12 @@ impl ObjectStore for CountingStore {
             }
         }
         self.answers.arrive().await;
-        let answer = self.store.get_opts(location, options).await?;
+        let hook = self.on_get.0.lock().unwrap().clone();
+        let answer = if let Some(hook) = hook {
+            hook(&self.store, location, options).await?
+        } else {
+            self.store.get_opts(location, options).await?
+        };
         if head {
             self.pause_meta();
             return Ok(answer);
@@ -3712,4 +3749,5 @@ mod sharing;
 
 #[cfg(feature = "shuttle")]
 mod timing;
+mod version_coherence;
 mod write_through;

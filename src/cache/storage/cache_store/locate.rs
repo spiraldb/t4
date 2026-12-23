@@ -18,6 +18,7 @@ use super::{CacheableFile, ObjectCache};
 impl ObjectCache {
     /// Fast path for a read already resident in a single memory chunk (or empty):
     /// skips round planning, future boxing, and output allocation/copying.
+    #[inline]
     pub(in crate::cache) fn try_read_resident_block(
         &self,
         path: &[u8],
@@ -44,6 +45,7 @@ impl ObjectCache {
     /// Single-block hits return zero-copy bytes when the caller-pin budget allows; multi-block
     /// hits assemble into a page-aligned `ReadOutput`. Starts no disk or network I/O and mutates
     /// neither the path table nor the log.
+    #[inline]
     pub(in crate::cache) fn try_read_memory(
         &self,
         path: &[u8],
@@ -69,6 +71,16 @@ impl ObjectCache {
                 None,
             );
         }
+        self.try_read_multi_memory_blocks(version, path, range)
+    }
+
+    #[cold]
+    fn try_read_multi_memory_blocks(
+        &self,
+        version: FileVersion,
+        path: &[u8],
+        range: Range<u64>,
+    ) -> Option<Bytes> {
         let plan = self.tiers.blocks.plan_read(version, range.clone());
         let bytes = plan.bytes();
         let blocks = plan.into_blocks();
@@ -94,6 +106,7 @@ impl ObjectCache {
         output.into_bytes()
     }
 
+    #[inline]
     fn try_read_single_memory_block(
         &self,
         version: FileVersion,
@@ -111,15 +124,23 @@ impl ObjectCache {
         let block_start = u64::from(block_index) * BLOCK_SIZE_U64;
         let offset = (clamped.start - block_start) as usize;
         let len = (clamped.end - clamped.start) as usize;
-        match reader.try_into_bytes(&self.tiers.memory, offset..offset + len) {
+        let slice = offset..offset + len;
+        match reader.try_into_bytes(&self.tiers.memory, slice.clone()) {
             Ok(bytes) => Some(bytes),
-            Err(reader) => {
-                let start = clamped.start;
-                let mut output = ReadOutput::new(clamped).ok()?;
-                output.copy_in(start, &reader.bytes()[offset..offset + len]);
-                output.into_bytes()
-            }
+            Err(reader) => Self::copy_pinned_memory_block(reader, clamped, slice),
         }
+    }
+
+    #[cold]
+    fn copy_pinned_memory_block(
+        reader: MemoryChunkReader<'_>,
+        clamped: Range<u64>,
+        slice: Range<usize>,
+    ) -> Option<Bytes> {
+        let start = clamped.start;
+        let mut output = ReadOutput::new(clamped).ok()?;
+        output.copy_in(start, &reader.bytes()[slice]);
+        output.into_bytes()
     }
 
     pub(super) fn locate(&self, block: &PlannedBlock, context: &BlockRead<'_>) -> Located<'_> {

@@ -333,8 +333,8 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
         assert_eq!(store.known_files_len(), 1);
         inner.take_asked();
 
-        // Calling `open_listed(meta_a1)` after local write + eviction records only `Listed(A1)`
-        // with `bypass_cache = true`:
+        // Calling `open_listed(meta_a1)` after local write + eviction records only `Listed(A1)`;
+        // `store.put` retired A1 from `PathTable` directly:
         // 1) `FileHandle` from stale `open_listed(meta_a1)` must NOT serve overwritten A1 from RAM.
         let stale_handle = store.open_listed(meta_a1.clone());
         assert_eq!(stale_handle.try_read_memory(0..64), None);
@@ -343,7 +343,7 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
             Err(object_store::Error::Precondition { .. })
         ));
 
-        // 2) Conditional `get_opts(A, if_match: e_tag_a1)` must bypass unverified `Listed` and fail
+        // 2) Conditional `get_opts(A, if_match: e_tag_a1)` misses retired `PathTable` and fails
         // with `Precondition` on the inner store with zero HEADs.
         inner.take_asked();
         let stale_if_match = GetOptions {
@@ -360,10 +360,10 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
             "If-Match passthrough must issue zero HEADs"
         );
 
-        // 3) Unraced store-confirmed GET on fresh `open_listed(meta_a2)` after local write
-        // reverifies `Verified(A2)` so subsequent handles hit warm with 0 GETs and 0 HEADs. So
-        // does one that a write to another path races with: A2's entry, still there, shows that
-        // A wasn't written.
+        // 3) Unraced store-confirmed GET on fresh `open_listed(meta_a2)` after local write caches
+        // A2 on the first read and promotes `Verified(A2)` so the same handle and subsequent
+        // handles hit warm with 0 GETs and 0 HEADs. So does one that a write to another path races
+        // with: A2's entry, still there, shows that A wasn't written.
         inner.take_asked();
         let verify_a2 = store.open_listed(meta_a2.clone());
         assert_eq!(verify_a2.try_read_memory(0..64), None);
@@ -371,22 +371,27 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
             block_on(verify_a2.read(0..64, None)).unwrap(),
             a2_bytes.slice(0..64)
         );
-        assert_eq!(inner.take_asked(), [bounded(0..64)]);
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
+        assert_eq!(
+            verify_a2.try_read_memory(0..64),
+            Some(a2_bytes.slice(0..64))
+        );
         let warm_a2 = store.open_listed(meta_a2.clone());
         assert_eq!(
             block_on(warm_a2.read(0..64, None)).unwrap(),
             a2_bytes.slice(0..64)
         );
-        inner.take_asked();
         assert_eq!(warm_a2.try_read_memory(0..64), Some(a2_bytes.slice(0..64)));
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
 
-        block_on(store.head(&path_b)).unwrap(); // evict A2
+        // Evict A2 from both `KnownFiles` and capacity-1 `PathTable` so the racing read goes to
+        // the store.
+        assert_eq!(get_range(&store, &path_b, 0..64), b_bytes.slice(0..64));
         let (entered_rx, release_tx) = inner.gate_next_get_signaled();
         let racing = store.open_listed(meta_a2.clone());
         let reader = thread::spawn(move || block_on(racing.read(0..64, None)).unwrap());
         entered_rx.recv().unwrap();
-        block_on(store.put(&path_b, b_bytes.clone().into())).unwrap(); // bumps epoch + overflows WriteState
+        block_on(store.put(&path_b, b_bytes.clone().into())).unwrap(); // bumps epoch on unrelated path
         drop(release_tx);
         assert_eq!(reader.join().unwrap(), a2_bytes.slice(0..64));
         inner.take_asked();
@@ -415,9 +420,10 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
         let got_a3 = block_on(async { store.get(&path_a).await?.bytes().await }).unwrap();
         assert_eq!(got_a3, a3_bytes);
 
-        // 5) Writing more than `capacity` (1) distinct paths triggers conservative overflow:
-        // stale `open_listed(meta_c1)` fails `Precondition` without promoting, while fresh
-        // `open_listed(meta_c2)` reverifies `Verified` via store-confirmed GET.
+        // 5) Writing more than `capacity` (1) distinct paths keeps local invalidation accurate
+        // without latching permanent cache bypass: stale `open_listed(meta_c1)` fails
+        // `Precondition` without promoting, while fresh `open_listed(meta_c2)` caches on the very
+        // first read and serves `try_read_memory` on the same handle.
         let path_c = Path::from("c");
         let c2_bytes = file_bytes(4096, 9);
         put(inner.as_ref(), &path_c, &file_bytes(4096, 8));
@@ -426,25 +432,22 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
             get_range(&store, &path_c, 0..64),
             file_bytes(4096, 8).slice(0..64)
         );
-        put(inner.as_ref(), &path_c, &c2_bytes);
+        block_on(store.put(&path_c, c2_bytes.clone().into())).unwrap();
         let meta_c2 = block_on(inner.head(&path_c)).unwrap();
-        block_on(store.put(&path_b, file_bytes(4096, 10).into())).unwrap(); // 2nd distinct local write -> overflowed
+        block_on(store.put(&path_b, file_bytes(4096, 10).into())).unwrap();
         block_on(store.head(&path_b)).unwrap(); // evict `c` from `KnownFiles`
-        let c1_after_overflow = store.open_listed(meta_c1);
-        assert_eq!(c1_after_overflow.try_read_memory(0..64), None);
+        let c1_after_many_writes = store.open_listed(meta_c1);
+        assert_eq!(c1_after_many_writes.try_read_memory(0..64), None);
         assert!(matches!(
-            block_on(c1_after_overflow.read(0..64, None)),
+            block_on(c1_after_many_writes.read(0..64, None)),
             Err(object_store::Error::Precondition { .. })
         ));
-        assert_eq!(
-            block_on(store.open_listed(meta_c2.clone()).read(0..64, None)).unwrap(),
-            c2_bytes.slice(0..64)
-        );
         let warm_c2 = store.open_listed(meta_c2);
         assert_eq!(
             block_on(warm_c2.read(0..64, None)).unwrap(),
             c2_bytes.slice(0..64)
         );
+        assert_eq!(warm_c2.try_read_memory(0..64), Some(c2_bytes.slice(0..64)));
         store.cache_store().owned().unwrap().wait_for_disk_writes();
         inner.take_asked();
         assert_eq!(
@@ -1346,11 +1349,13 @@ fn shuttle_put_racing_unverified_hit_never_promotes_overwritten_version() {
             assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"old"));
             block_on(store.head(&b)).unwrap();
             let file = store.open_listed(old);
-            let worker = thread::spawn(move || {
-                let _ = block_on(file.read(0..3, None));
-            });
+            let worker = thread::spawn(move || block_on(file.read(0..3, None)));
             block_on(store.put(&a, Bytes::from_static(b"new").into())).unwrap();
-            worker.join().unwrap();
+            match worker.join().unwrap() {
+                Ok(bytes) => assert_eq!(bytes, Bytes::from_static(b"old")),
+                Err(object_store::Error::Precondition { .. }) => {}
+                Err(other) => panic!("unexpected racing handle outcome: {other:?}"),
+            }
             assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"new"));
         },
         4661820167612157615,
@@ -1411,9 +1416,9 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
         assert_eq!(get_range(&store, &path_a, 0..4096), a1);
 
         // (a) Local overwrite of `path_a`: stale `open_listed(meta_a1)` + `get_opts(If-Match)`
-        // fails `Precondition` without promoting, while fresh `open_listed(meta_a2)` promotes on
-        // the 1st conditional GET, fills `CacheStore` on the 2nd, and serves the 3rd, 4th, and
-        // subsequent `head()` from cache with 0 HEADs.
+        // fails `Precondition` in a single GET without promoting, while fresh `open_listed(meta_a2)`
+        // fills `CacheStore` and promotes `Verified(a2)` on the 1st conditional GET so the 2nd,
+        // 3rd, 4th, and subsequent `head()` hit warm with 0 HEADs.
         block_on(store.put(&path_a, a2.clone().into())).unwrap();
         let meta_a2 = block_on(inner.head(&path_a)).unwrap();
         let tag_a2 = meta_a2.e_tag.clone().unwrap();
@@ -1425,7 +1430,7 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
             if_match_range(&store, &path_a, &tag_a1, 0..64),
             Err(object_store::Error::Precondition { .. })
         ));
-        assert_eq!(inner.take_asked(), [bounded(0..64)]);
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
 
         let _ = store.open_listed(meta_a2.clone());
         for range in [0..64, 64..128, 128..192, 192..256] {
@@ -1434,7 +1439,7 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
                 a2.slice(range.start as usize..range.end as usize)
             );
         }
-        assert_eq!(inner.take_asked(), [bounded(0..64), bounded(0..4096)]);
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
         assert_eq!(block_on(store.head(&path_a)).unwrap(), meta_a2);
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
 
@@ -1448,13 +1453,14 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
         assert_eq!(block_on(store.head(&path_a)).unwrap(), meta_a2);
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
 
-        // (b) Unwritten `open_listed` path after `WriteState::overflowed` (capacity 2 -> 3rd
-        // distinct written path latches overflow): promotes and hits cache with 0 HEADs.
+        // (b) Unwritten `open_listed` path after >`capacity` distinct local writes (`a`, `b`, `c`):
+        // caches on the very 1st conditional GET and serves subsequent reads + `head()` with 0
+        // HEADs (no permanent cache bypass latch).
         put(inner.as_ref(), &path_d, &d1);
         let meta_d1 = block_on(inner.head(&path_d)).unwrap();
         let tag_d1 = meta_d1.e_tag.clone().unwrap();
-        block_on(store.put(&path_b, b1.into())).unwrap();
-        block_on(store.put(&path_c, c1.into())).unwrap();
+        block_on(store.put(&path_b, b1.clone().into())).unwrap();
+        block_on(store.put(&path_c, c1.clone().into())).unwrap();
         inner.take_asked();
 
         let _ = store.open_listed(meta_d1.clone());
@@ -1464,15 +1470,15 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
                 d1.slice(range.start as usize..range.end as usize)
             );
         }
-        assert_eq!(inner.take_asked(), [bounded(0..64), bounded(0..4096)]);
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
         assert_eq!(block_on(store.head(&path_d)).unwrap(), meta_d1);
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
 
         // (c) Concurrent `put` arriving while `get_opts(If-Match)` is in flight (after the store
         // already read pre-write `meta_a2`): epoch advances past `since`, rejecting promotion so
         // subsequent `head()` and `get()` see `a3`, never pre-write `a2`.
-        block_on(store.head(&path_b)).unwrap();
-        block_on(store.head(&path_c)).unwrap();
+        assert_eq!(get_range(&store, &path_b, 0..64), b1.slice(0..64));
+        assert_eq!(get_range(&store, &path_c, 0..64), c1.slice(0..64));
         let _ = store.open_listed(meta_a2);
         let (captured_tx, captured_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();

@@ -16,10 +16,12 @@ pub(in crate::cache) use disk::{CacheFiles, DiskFile};
 #[cfg(unix)]
 pub(in crate::cache) use cache_store::LocatedRun;
 pub(in crate::cache) use cache_store::{
-    CacheableFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead, TierWork,
+    CacheableFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead, ProvisionalRead, TierWork,
 };
 #[cfg(unix)]
 pub(in crate::cache) use in_flight::WaitDeadline;
 pub(in crate::cache) use in_flight::WaitTimer;
+#[cfg(feature = "object-store")]
+pub(in crate::cache) use index::PathRetirement;
 pub(in crate::cache) use index::{FileVersion, PathTable};
 pub(in crate::cache) use persistence::PersistenceLog;

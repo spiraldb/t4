@@ -12,6 +12,7 @@ use crate::cache::storage::memory::{MemoryChunkReader, MemoryPool};
 use crate::io::error::Result;
 use crate::io::sync::Arc;
 
+use super::ProvisionalRead;
 use super::fill::FetchedOutput;
 
 #[derive(Debug)]
@@ -28,6 +29,7 @@ enum ReadDestination {
 #[derive(Debug)]
 pub(in crate::cache) struct PartialRead {
     pub(super) version: FileVersion,
+    pub(super) provisional: Option<Arc<ProvisionalRead>>,
     destination: ReadDestination,
     pub(super) fetches: Vec<PlannedFetch>,
     /// Sorted block indices fetched via `Admit::Bypass` across all rounds of this read.
@@ -46,6 +48,7 @@ impl PartialRead {
         };
         Self {
             version,
+            provisional: None,
             destination,
             fetches: Vec::new(),
             bypassed: Vec::new(),
@@ -56,10 +59,19 @@ impl PartialRead {
     pub(super) fn into_output(version: FileVersion, output: ReadOutput) -> Self {
         Self {
             version,
+            provisional: None,
             destination: ReadDestination::Output(output),
             fetches: Vec::new(),
             bypassed: Vec::new(),
         }
+    }
+
+    pub(in crate::cache) fn with_provisional(
+        mut self,
+        provisional: Option<Arc<ProvisionalRead>>,
+    ) -> Self {
+        self.provisional = provisional;
+        self
     }
 
     pub(super) fn note_bypassed(&mut self, index: u32) {

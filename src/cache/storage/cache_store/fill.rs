@@ -13,10 +13,11 @@ use crate::cache::storage::memory::LentMemoryChunk;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, FileVersionId};
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
+use crate::io::sync::Arc;
 
-use super::ObjectCache;
 use super::disk_writer::LandedBlock;
 use super::partial_read::{BlockFate, FetchBlockPlan, PartialRead, PlannedFetch};
+use super::{ObjectCache, ProvisionalRead};
 
 impl ObjectCache {
     pub(in crate::cache) fn receive(
@@ -59,6 +60,7 @@ impl ObjectCache {
         Ok(FetchedBlocks {
             cache: self,
             version: read.version,
+            provisional: read.provisional.clone(),
             range: fetch,
             race,
             late,
@@ -162,6 +164,7 @@ impl ObjectCache {
 pub(in crate::cache) struct FetchedBlocks<'c> {
     cache: &'c ObjectCache,
     version: FileVersion,
+    provisional: Option<Arc<ProvisionalRead>>,
     /// Whole blocks from a block's start, or exact requested bytes for a bypass fetch.
     range: Range<u64>,
     race: NonZeroU8,
@@ -236,6 +239,11 @@ impl FetchedBlocks<'_> {
 
     /// Caches a block whose bytes are all in, so that it may go to disk while the fetch goes on.
     async fn settle(&mut self, index: usize) {
+        // Commit any provisional PathTable entry right before publishing the first settled block
+        // (after piece-length validation and full block receipt).
+        if let Some(provisional) = self.provisional.take() {
+            provisional.commit();
+        }
         let key = self.key(index);
         let block = &mut self.blocks[index];
         // Released before caching: the read may take its bytes already.
@@ -310,6 +318,7 @@ impl<'c> FetchedBlocks<'c> {
         Self {
             cache,
             version,
+            provisional: None,
             range: 0..version.size(),
             race: NonZeroU8::MIN,
             late: None,

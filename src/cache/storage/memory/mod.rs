@@ -174,10 +174,12 @@ pub(in crate::cache) struct MemoryChunkReader<'pool> {
 }
 
 impl MemoryChunkReader<'_> {
+    #[inline]
     pub(in crate::cache) fn chunk(&self) -> ChunkId {
         self.pin.chunk()
     }
 
+    #[inline]
     pub(in crate::cache) fn block(&self) -> BlockKey {
         self.pin.block()
     }
@@ -194,6 +196,7 @@ impl MemoryChunkReader<'_> {
     }
 
     /// All `BLOCK_SIZE` bytes: only the block's length of them are `block`'s.
+    #[inline]
     pub(in crate::cache) fn bytes(&self) -> &[u8] {
         let start = self.memory.chunk_start(self.pin.chunk());
         // SAFETY: the pin keeps writers out, and saw the publish that followed their writes.
@@ -202,6 +205,7 @@ impl MemoryChunkReader<'_> {
 
     /// Returns a zero-copy `Bytes` slice over `range` within this chunk when the pool's
     /// caller-pin budget allows; otherwise gives `self` back so the caller can copy.
+    #[inline]
     pub(in crate::cache) fn try_into_bytes(
         self,
         pool: &Arc<MemoryPool>,

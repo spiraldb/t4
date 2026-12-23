@@ -7,6 +7,8 @@ use futures_util::future::BoxFuture;
 
 use super::FileVersionId;
 use super::policy::{ReadIntent, ReadPolicy};
+#[cfg(feature = "object-store")]
+use super::storage::FileVersion;
 #[cfg(any(
     all(test, not(feature = "shuttle")),
     all(unix, test, feature = "object-store"),
@@ -90,8 +92,50 @@ pub(super) trait CacheStore: Send + Sync {
         Box::pin(std::future::ready(()))
     }
 
+    /// Resolves and publishes `path` in the local `PathTable` (queueing `LogEntry::Path` in memory
+    /// with zero disk I/O) before block admission begins. Returns `None` if uncacheable or not a
+    /// local owner.
+    #[cfg(feature = "object-store")]
+    fn begin_admit_written(&self, _path: &[u8], _e_tag: &str, _size: u64) -> Option<FileVersion> {
+        None
+    }
+
+    /// Admits committed bytes directly under a pre-resolved `version` without touching
+    /// `PathTable` again.
+    #[cfg(feature = "object-store")]
+    fn admit_written_version<'s>(
+        &'s self,
+        _path: &'s [u8],
+        _version: FileVersion,
+        _pieces: &'s [Bytes],
+    ) -> BoxFuture<'s, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>>;
+
+    /// Whether this store owns the local `PathTable` and accepts write-through admissions and
+    /// local path retirement (true in-process and on the shared-mode owner; false on shared-mode
+    /// clients).
+    #[cfg(feature = "object-store")]
+    fn is_local_owner(&self) -> bool {
+        true
+    }
+
+    /// Next version id to be allocated by the local `PathTable`, or `None` on shared-mode clients.
+    #[cfg(feature = "object-store")]
+    fn next_version_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// Retires matching entries for `path` from the local `PathTable`.
+    #[cfg(feature = "object-store")]
+    fn forget_path(&self, _path: &[u8], _scope: crate::cache::storage::PathRetirement<'_>) {}
+
+    /// Retires every entry in the local `PathTable`.
+    #[cfg(feature = "object-store")]
+    fn forget_all_paths(&self) {}
 
     fn shutdown(&self) -> BoxFuture<'_, Result<()>>;
 

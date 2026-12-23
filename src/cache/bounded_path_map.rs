@@ -6,14 +6,77 @@ use std::sync::PoisonError;
 use bbtree::BBTreeMap;
 
 use crate::cache::InsertOrAbort;
+use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Mutex, MutexGuard};
 
-struct Slot<V> {
-    generation: u64,
+#[derive(Default)]
+pub(in crate::cache) struct ObservationCounters {
+    current: AtomicU64,
+    max_evicted: AtomicU64,
+}
+
+pub(in crate::cache) trait SlotObservation: Copy {
+    type Counters: Default;
+
+    fn from_gen(observed_gen: u64) -> Self;
+    fn into_gen(self) -> u64;
+    fn record_current(counters: &Self::Counters, observed_gen: u64);
+    fn record_evicted(counters: &Self::Counters, evicted_obs: u64);
+}
+
+impl SlotObservation for () {
+    type Counters = ();
+
+    #[inline]
+    fn from_gen(_observed_gen: u64) -> Self {}
+
+    #[inline]
+    fn into_gen(self) -> u64 {
+        0
+    }
+
+    #[inline]
+    fn record_current(_counters: &Self::Counters, _observed_gen: u64) {}
+
+    #[inline]
+    fn record_evicted(_counters: &Self::Counters, _evicted_obs: u64) {}
+}
+
+impl SlotObservation for u64 {
+    type Counters = ObservationCounters;
+
+    #[inline]
+    fn from_gen(observed_gen: u64) -> Self {
+        observed_gen
+    }
+
+    #[inline]
+    fn into_gen(self) -> u64 {
+        self
+    }
+
+    #[inline]
+    fn record_current(counters: &Self::Counters, observed_gen: u64) {
+        counters.current.store(observed_gen, Ordering::Release);
+    }
+
+    #[inline]
+    fn record_evicted(counters: &Self::Counters, evicted_obs: u64) {
+        counters
+            .max_evicted
+            .fetch_max(evicted_obs, Ordering::Release);
+    }
+}
+
+struct Slot<V, G = ()> {
+    fifo_gen: u64,
+    observed_gen: G,
     value: V,
 }
 
-/// Compact FIFO queue storing `(generation, start, len)` slices into a contiguous byte buffer.
+const _: () = assert!(std::mem::size_of::<Slot<[u64; 4], ()>>() == 40);
+
+/// Compact FIFO queue storing `(fifo_gen, start, len)` slices into a contiguous byte buffer.
 ///
 /// Keeping `entries` keyed by `Box<[u8]>` preserves `BBTreeMap`'s `Auto` inline-key acceleration
 /// for borrowed `&[u8]` lookups on the hot read path, while this buffer avoids a second per-key
@@ -52,15 +115,15 @@ impl EvictionQueue {
         self.entries.reserve(additional);
     }
 
-    fn push_back(&mut self, generation: u64, key: &[u8]) {
+    fn push_back(&mut self, fifo_gen: u64, key: &[u8]) {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(key);
-        self.entries.push_back((generation, start, key.len()));
+        self.entries.push_back((fifo_gen, start, key.len()));
     }
 
     fn pop_front_with<R>(&mut self, visit: impl FnOnce(u64, &[u8]) -> R) -> Option<R> {
-        let (generation, start, len) = self.entries.pop_front()?;
-        let out = visit(generation, &self.bytes[start..start + len]);
+        let (fifo_gen, start, len) = self.entries.pop_front()?;
+        let out = visit(fifo_gen, &self.bytes[start..start + len]);
         if self.entries.is_empty() {
             self.bytes.clear();
         }
@@ -90,12 +153,12 @@ impl EvictionQueue {
         }
         let mut next_entries = VecDeque::with_capacity(self.entries.len().min(entry_limit));
         let mut next_bytes = Vec::with_capacity(self.bytes.len().saturating_sub(dead_prefix));
-        for (generation, start, len) in self.entries.drain(..) {
+        for (fifo_gen, start, len) in self.entries.drain(..) {
             let key = &self.bytes[start..start + len];
-            if is_live(generation, key) {
+            if is_live(fifo_gen, key) {
                 let next_start = next_bytes.len();
                 next_bytes.extend_from_slice(key);
-                next_entries.push_back((generation, next_start, len));
+                next_entries.push_back((fifo_gen, next_start, len));
             }
         }
         self.entries = next_entries;
@@ -109,28 +172,92 @@ impl EvictionQueue {
 /// Cold mutations hold the eviction mutex, construct values outside `BBTreeMap` leaf latches, and
 /// drop replaced, removed, or evicted values strictly after releasing both leaf latches and the
 /// eviction mutex.
-pub(in crate::cache) struct BoundedPathMap<V> {
-    entries: BBTreeMap<Box<[u8]>, Slot<V>>,
+pub(in crate::cache) struct BoundedPathMap<V, G: SlotObservation = ()> {
+    entries: BBTreeMap<Box<[u8]>, Slot<V, G>>,
     capacity: NonZeroUsize,
     eviction: Mutex<EvictionState>,
+    observations: G::Counters,
 }
+
+#[cfg(any(test, feature = "object-store"))]
+pub(in crate::cache) type ObservedPathMap<V> = BoundedPathMap<V, u64>;
 
 struct EvictionState {
     queue: EvictionQueue,
     live: usize,
-    next_generation: u64,
+    next_observed_gen: u64,
 }
 
-impl<V> BoundedPathMap<V> {
+impl<V> BoundedPathMap<V, ()> {
     pub(in crate::cache) fn new(capacity: NonZeroUsize) -> Self {
+        Self::with_observation(capacity)
+    }
+}
+
+#[cfg(any(test, feature = "object-store"))]
+impl<V> ObservedPathMap<V> {
+    pub(in crate::cache) fn new_observed(capacity: NonZeroUsize) -> Self {
+        Self::with_observation(capacity)
+    }
+
+    /// Highest observation generation assigned so far (advanced on both new insertions and
+    /// in-place replacements).
+    #[inline]
+    pub(in crate::cache) fn current_observation(&self) -> u64 {
+        self.observations.current.load(Ordering::Acquire)
+    }
+
+    /// Highest observation generation dropped by capacity eviction so far.
+    #[inline]
+    pub(in crate::cache) fn max_evicted_observation(&self) -> u64 {
+        self.observations.max_evicted.load(Ordering::Acquire)
+    }
+
+    /// Lock-free lookup of `key`'s unique monotonic observation generation.
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn observation_of(&self, key: &[u8]) -> Option<u64> {
+        self.entries.read(key, |_, slot| slot.observed_gen)
+    }
+
+    /// Lock-free read path passing both the slot's observation generation and its value.
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn read_with_observation<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(u64, &V) -> R,
+    ) -> Option<R> {
+        self.entries
+            .read(key, |_, slot| f(slot.observed_gen, &slot.value))
+    }
+
+    /// As [`Self::insert`], passing the newly assigned monotonic observation generation to `make`
+    /// under the eviction mutex right before inserting into `entries`.
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn insert_observed(
+        &self,
+        key: &[u8],
+        make: impl FnOnce(u64) -> V,
+    ) -> Option<V> {
+        let mut state = self.lock_state();
+        let existing_fifo_gen = self.entries.read(key, |_, slot| slot.fifo_gen);
+        let (previous, evicted) = self.store_locked_with(&mut state, key, existing_fifo_gen, make);
+        drop(state);
+        drop(evicted);
+        previous
+    }
+}
+
+impl<V, G: SlotObservation> BoundedPathMap<V, G> {
+    fn with_observation(capacity: NonZeroUsize) -> Self {
         Self {
             entries: BBTreeMap::new(),
             capacity,
             eviction: Mutex::new(EvictionState {
                 queue: EvictionQueue::new(),
                 live: 0,
-                next_generation: 0,
+                next_observed_gen: 0,
             }),
+            observations: G::Counters::default(),
         }
     }
 
@@ -139,6 +266,7 @@ impl<V> BoundedPathMap<V> {
     }
 
     /// Lock-free read path using `BBTreeMap::read`'s shared leaf latch.
+    #[inline]
     pub(in crate::cache) fn read<R>(&self, key: &[u8], f: impl FnOnce(&V) -> R) -> Option<R> {
         self.entries.read(key, |_, slot| f(&slot.value))
     }
@@ -180,30 +308,40 @@ impl<V> BoundedPathMap<V> {
                 drop(value);
                 panic!("a base names a path once");
             }
-            state.next_generation = state.next_generation.wrapping_add(1);
-            let generation = state.next_generation;
+            state.next_observed_gen = state.next_observed_gen.wrapping_add(1);
+            let observed_gen = state.next_observed_gen;
+            let fifo_gen = observed_gen;
             let previous = self
                 .entries
-                .insert(Box::from(key), Slot { generation, value })
+                .insert(
+                    Box::from(key),
+                    Slot {
+                        fifo_gen,
+                        observed_gen: G::from_gen(observed_gen),
+                        value,
+                    },
+                )
                 .or_abort();
             if previous.is_some() {
                 drop(state);
                 drop(previous);
                 panic!("a base names a path once");
             }
+            G::record_current(&self.observations, observed_gen);
             state.live += 1;
-            state.queue.push_back(generation, key);
+            state.queue.push_back(fifo_gen, key);
         }
     }
 
     /// Inserts or updates `key` in place, evicting the oldest FIFO entries if `key` is absent and
     /// the map is at capacity. Updating an existing key preserves its FIFO slot without pushing a
-    /// duplicate queue entry.
+    /// duplicate queue entry, while advancing its observation generation.
     #[cfg(any(test, feature = "object-store"))]
     pub(in crate::cache) fn insert(&self, key: &[u8], value: V) -> Option<V> {
         let mut state = self.lock_state();
-        let existing_gen = self.entries.read(key, |_, slot| slot.generation);
-        let (previous, evicted) = self.store_locked(&mut state, key, existing_gen, value);
+        let existing_fifo_gen = self.entries.read(key, |_, slot| slot.fifo_gen);
+        let (previous, evicted) =
+            self.store_locked_with(&mut state, key, existing_fifo_gen, |_| value);
         drop(state);
         drop(evicted);
         previous
@@ -219,15 +357,16 @@ impl<V> BoundedPathMap<V> {
         make_value: impl FnOnce() -> (V, R),
     ) -> R {
         let mut state = self.lock_state();
-        let mut existing_gen = None;
+        let mut existing_fifo_gen = None;
         if let Some(Some(reused)) = self.entries.read(key, |_, slot| {
-            existing_gen = Some(slot.generation);
+            existing_fifo_gen = Some(slot.fifo_gen);
             reuse(&slot.value)
         }) {
             return reused;
         }
         let (value, output) = make_value();
-        let (previous, evicted) = self.store_locked(&mut state, key, existing_gen, value);
+        let (previous, evicted) =
+            self.store_locked_with(&mut state, key, existing_fifo_gen, |_| value);
         drop(state);
         drop(previous);
         drop(evicted);
@@ -247,6 +386,26 @@ impl<V> BoundedPathMap<V> {
         removed
     }
 
+    /// Removes `key` if present and `matches` returns true, dropping any removed value outside
+    /// leaf latches and the eviction mutex.
+    #[cfg(any(test, feature = "object-store"))]
+    pub(in crate::cache) fn remove_if(
+        &self,
+        key: &[u8],
+        mut matches: impl FnMut(&V) -> bool,
+    ) -> Option<V> {
+        let mut state = self.lock_state();
+        let removed = self
+            .entries
+            .remove_if(key, |_, slot| matches(&slot.value))
+            .map(|(_, slot)| {
+                state.live -= 1;
+                slot.value
+            });
+        drop(state);
+        removed
+    }
+
     /// Retains only entries satisfying `keep`, compacting stale FIFO queue entries if needed and
     /// dropping removed values outside the eviction mutex.
     pub(in crate::cache) fn retain(&self, mut keep: impl FnMut(&[u8], &V) -> bool) {
@@ -255,14 +414,14 @@ impl<V> BoundedPathMap<V> {
         let mut to_remove = Vec::new();
         self.entries.scan::<Box<[u8]>, ()>(.., |key, slot| {
             if !keep(key.as_ref(), &slot.value) {
-                to_remove.push((key.clone(), slot.generation));
+                to_remove.push((key.clone(), slot.fifo_gen));
             }
             ControlFlow::Continue(())
         });
-        for (key, generation) in to_remove {
+        for (key, fifo_gen) in to_remove {
             if let Some((_, slot)) = self
                 .entries
-                .remove_if(key.as_ref(), |_, slot| slot.generation == generation)
+                .remove_if(key.as_ref(), |_, slot| slot.fifo_gen == fifo_gen)
             {
                 state.live -= 1;
                 removed.push(slot.value);
@@ -292,55 +451,82 @@ impl<V> BoundedPathMap<V> {
         self.lock_state().queue.bytes_len()
     }
 
-    fn store_locked(
+    fn store_locked_with(
         &self,
         state: &mut EvictionState,
         key: &[u8],
-        existing_gen: Option<u64>,
-        value: V,
+        existing_fifo_gen: Option<u64>,
+        make: impl FnOnce(u64) -> V,
     ) -> (Option<V>, Vec<V>) {
-        if let Some(generation) = existing_gen {
+        if let Some(fifo_gen) = existing_fifo_gen {
+            state.next_observed_gen = state.next_observed_gen.wrapping_add(1);
+            let observed_gen = state.next_observed_gen;
+            let value = make(observed_gen);
             let previous = self
                 .entries
-                .insert(Box::from(key), Slot { generation, value })
+                .insert(
+                    Box::from(key),
+                    Slot {
+                        fifo_gen,
+                        observed_gen: G::from_gen(observed_gen),
+                        value,
+                    },
+                )
                 .or_abort()
                 .map(|slot| slot.value);
             debug_assert!(previous.is_some());
+            // Publish `current` after inserting into `entries` so any reader that sees
+            // `current_observation >= observed_gen` via Acquire is guaranteed to observe the
+            // replacement in `entries`.
+            G::record_current(&self.observations, observed_gen);
             return (previous, Vec::new());
         }
         let mut evicted = Vec::new();
         while state.live >= self.capacity.get() {
-            let Some(removed) = state.queue.pop_front_with(|generation, oldest| {
+            let Some(removed) = state.queue.pop_front_with(|fifo_gen, oldest| {
                 self.entries
-                    .remove_if(oldest, |_, slot| slot.generation == generation)
+                    .remove_if(oldest, |_, slot| slot.fifo_gen == fifo_gen)
+                    .map(|(_, slot)| (slot.observed_gen.into_gen(), slot.value))
             }) else {
                 break;
             };
-            if let Some((_, removed)) = removed {
+            if let Some((evicted_obs, value)) = removed {
                 state.live -= 1;
-                evicted.push(removed.value);
+                G::record_evicted(&self.observations, evicted_obs);
+                evicted.push(value);
             }
         }
-        state.next_generation = state.next_generation.wrapping_add(1);
-        let generation = state.next_generation;
+        state.next_observed_gen = state.next_observed_gen.wrapping_add(1);
+        let observed_gen = state.next_observed_gen;
+        let fifo_gen = observed_gen;
+        let value = make(observed_gen);
         let previous = self
             .entries
-            .insert(Box::from(key), Slot { generation, value })
+            .insert(
+                Box::from(key),
+                Slot {
+                    fifo_gen,
+                    observed_gen: G::from_gen(observed_gen),
+                    value,
+                },
+            )
             .or_abort()
             .map(|slot| slot.value);
         debug_assert!(previous.is_none());
+        // Publish `current` after inserting into `entries` so any reader that sees
+        // `current_observation >= observed_gen` via Acquire is guaranteed to see `key` in
+        // `entries`.
+        G::record_current(&self.observations, observed_gen);
         state.live += 1;
-        state.queue.push_back(generation, key);
+        state.queue.push_back(fifo_gen, key);
         self.compact_queue_if_needed(state);
         (previous, evicted)
     }
 
     fn compact_queue_if_needed(&self, state: &mut EvictionState) {
         let limit = self.capacity.get().saturating_mul(2).max(16);
-        state.queue.compact_if_needed(limit, |generation, key| {
-            self.entries
-                .read(key, |_, slot| slot.generation == generation)
-                == Some(true)
+        state.queue.compact_if_needed(limit, |fifo_gen, key| {
+            self.entries.read(key, |_, slot| slot.fifo_gen == fifo_gen) == Some(true)
         });
     }
 
@@ -357,7 +543,7 @@ mod tests {
     #[test]
     fn fifo_eviction_and_in_place_updates_bound_entries_and_queue() {
         crate::io::test_schedule::TestSchedule::once(|| {
-            let map = BoundedPathMap::new(NonZeroUsize::new(3).unwrap());
+            let map = ObservedPathMap::new_observed(NonZeroUsize::new(3).unwrap());
             assert_eq!(map.insert(b"a", 1), None);
             assert_eq!(map.insert(b"b", 2), None);
             assert_eq!(map.insert(b"c", 3), None);
@@ -371,13 +557,26 @@ mod tests {
             assert_eq!(map.len(), 3);
             assert_eq!(map.queue_len(), 3);
 
-            // Inserting a 4th distinct key evicts `a` (oldest FIFO insertion).
+            // Inserting a 4th distinct key evicts `a` (oldest FIFO slot, observation 43).
+            assert_eq!(map.current_observation(), 43);
+            assert_eq!(map.max_evicted_observation(), 0);
             assert_eq!(map.insert(b"d", 4), None);
+            assert_eq!(map.current_observation(), 44);
+            assert_eq!(map.max_evicted_observation(), 43);
             assert_eq!(map.len(), 3);
             assert_eq!(map.read(b"a", |v| *v), None);
             assert_eq!(map.read(b"b", |v| *v), Some(2));
             assert_eq!(map.read(b"c", |v| *v), Some(3));
             assert_eq!(map.read(b"d", |v| *v), Some(4));
+
+            // `remove_if` removes only when the predicate matches and does not advance
+            // `max_evicted_observation`.
+            assert_eq!(map.remove_if(b"b", |v| *v == 99), None);
+            assert_eq!(map.read(b"b", |v| *v), Some(2));
+            assert_eq!(map.remove_if(b"b", |v| *v == 2), Some(2));
+            assert_eq!(map.read(b"b", |v| *v), None);
+            assert_eq!(map.len(), 2);
+            assert_eq!(map.max_evicted_observation(), 43);
         });
     }
 

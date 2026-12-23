@@ -8,6 +8,8 @@ use futures_util::future::BoxFuture;
 
 use super::{CacheStore, InProcessCacheStore, ReadRound, TierSettings};
 use crate::cache::policy::{ReadIntent, ReadPolicy};
+#[cfg(feature = "object-store")]
+use crate::cache::storage::FileVersion;
 #[cfg(any(
     all(test, not(feature = "shuttle")),
     all(feature = "object-store", any(test, feature = "__fuzz"))
@@ -304,11 +306,58 @@ impl CacheStore for SharedCacheStore {
     }
 
     #[cfg(feature = "object-store")]
+    fn begin_admit_written(&self, path: &[u8], e_tag: &str, size: u64) -> Option<FileVersion> {
+        self.owned
+            .get()?
+            .store
+            .begin_admit_written(path, e_tag, size)
+    }
+
+    #[cfg(feature = "object-store")]
+    fn admit_written_version<'s>(
+        &'s self,
+        path: &'s [u8],
+        version: FileVersion,
+        pieces: &'s [Bytes],
+    ) -> BoxFuture<'s, ()> {
+        match self.owned.get() {
+            Some(owned) => owned.store.admit_written_version(path, version, pieces),
+            None => Box::pin(std::future::ready(())),
+        }
+    }
+
+    #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         match self.server() {
             Server::Owned(store) => store.known_size(path),
             Server::Owner(owner) => Box::pin(async move { owner.known_size(path).await.ok()? }),
             Server::NoOwner => Box::pin(std::future::ready(None)),
+        }
+    }
+
+    #[cfg(feature = "object-store")]
+    fn is_local_owner(&self) -> bool {
+        self.owned.get().is_some()
+    }
+
+    #[cfg(feature = "object-store")]
+    fn next_version_id(&self) -> Option<u64> {
+        self.owned
+            .get()
+            .and_then(|owned| owned.store.next_version_id())
+    }
+
+    #[cfg(feature = "object-store")]
+    fn forget_path(&self, path: &[u8], scope: crate::cache::storage::PathRetirement<'_>) {
+        if let Some(owned) = self.owned.get() {
+            owned.store.forget_path(path, scope);
+        }
+    }
+
+    #[cfg(feature = "object-store")]
+    fn forget_all_paths(&self) {
+        if let Some(owned) = self.owned.get() {
+            owned.store.forget_all_paths();
         }
     }
 
