@@ -9,31 +9,62 @@ use crate::cache::InsertOrAbort;
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Mutex, MutexGuard};
 
+#[derive(Default)]
+pub(in crate::cache) struct ObservationCounters {
+    current: AtomicU64,
+    max_evicted: AtomicU64,
+}
+
 pub(in crate::cache) trait SlotObservation: Copy {
-    const TRACKS_OBSERVATIONS: bool;
+    type Counters: Default;
+
     fn from_gen(observed_gen: u64) -> Self;
     fn into_gen(self) -> u64;
+    fn record_current(counters: &Self::Counters, observed_gen: u64);
+    fn record_evicted(counters: &Self::Counters, evicted_obs: u64);
 }
 
 impl SlotObservation for () {
-    const TRACKS_OBSERVATIONS: bool = false;
+    type Counters = ();
 
+    #[inline]
     fn from_gen(_observed_gen: u64) -> Self {}
 
+    #[inline]
     fn into_gen(self) -> u64 {
         0
     }
+
+    #[inline]
+    fn record_current(_counters: &Self::Counters, _observed_gen: u64) {}
+
+    #[inline]
+    fn record_evicted(_counters: &Self::Counters, _evicted_obs: u64) {}
 }
 
 impl SlotObservation for u64 {
-    const TRACKS_OBSERVATIONS: bool = true;
+    type Counters = ObservationCounters;
 
+    #[inline]
     fn from_gen(observed_gen: u64) -> Self {
         observed_gen
     }
 
+    #[inline]
     fn into_gen(self) -> u64 {
         self
+    }
+
+    #[inline]
+    fn record_current(counters: &Self::Counters, observed_gen: u64) {
+        counters.current.store(observed_gen, Ordering::Release);
+    }
+
+    #[inline]
+    fn record_evicted(counters: &Self::Counters, evicted_obs: u64) {
+        counters
+            .max_evicted
+            .fetch_max(evicted_obs, Ordering::Release);
     }
 }
 
@@ -145,8 +176,7 @@ pub(in crate::cache) struct BoundedPathMap<V, G: SlotObservation = ()> {
     entries: BBTreeMap<Box<[u8]>, Slot<V, G>>,
     capacity: NonZeroUsize,
     eviction: Mutex<EvictionState>,
-    current_observation: AtomicU64,
-    max_evicted_observation: AtomicU64,
+    observations: G::Counters,
 }
 
 #[cfg(any(test, feature = "object-store"))]
@@ -172,13 +202,15 @@ impl<V> ObservedPathMap<V> {
 
     /// Highest observation generation assigned so far (advanced on both new insertions and
     /// in-place replacements).
+    #[inline]
     pub(in crate::cache) fn current_observation(&self) -> u64 {
-        self.current_observation.load(Ordering::Acquire)
+        self.observations.current.load(Ordering::Acquire)
     }
 
     /// Highest observation generation dropped by capacity eviction so far.
+    #[inline]
     pub(in crate::cache) fn max_evicted_observation(&self) -> u64 {
-        self.max_evicted_observation.load(Ordering::Acquire)
+        self.observations.max_evicted.load(Ordering::Acquire)
     }
 
     /// Lock-free lookup of `key`'s unique monotonic observation generation.
@@ -225,8 +257,7 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
                 live: 0,
                 next_observed_gen: 0,
             }),
-            current_observation: AtomicU64::new(0),
-            max_evicted_observation: AtomicU64::new(0),
+            observations: G::Counters::default(),
         }
     }
 
@@ -235,6 +266,7 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
     }
 
     /// Lock-free read path using `BBTreeMap::read`'s shared leaf latch.
+    #[inline]
     pub(in crate::cache) fn read<R>(&self, key: &[u8], f: impl FnOnce(&V) -> R) -> Option<R> {
         self.entries.read(key, |_, slot| f(&slot.value))
     }
@@ -295,10 +327,7 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
                 drop(previous);
                 panic!("a base names a path once");
             }
-            if G::TRACKS_OBSERVATIONS {
-                self.current_observation
-                    .store(observed_gen, Ordering::Release);
-            }
+            G::record_current(&self.observations, observed_gen);
             state.live += 1;
             state.queue.push_back(fifo_gen, key);
         }
@@ -446,13 +475,10 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
                 .or_abort()
                 .map(|slot| slot.value);
             debug_assert!(previous.is_some());
-            if G::TRACKS_OBSERVATIONS {
-                // Publish `current_observation` after inserting into `entries` so any reader that
-                // sees `current_observation >= observed_gen` via Acquire is guaranteed to observe
-                // the replacement in `entries`.
-                self.current_observation
-                    .store(observed_gen, Ordering::Release);
-            }
+            // Publish `current` after inserting into `entries` so any reader that sees
+            // `current_observation >= observed_gen` via Acquire is guaranteed to observe the
+            // replacement in `entries`.
+            G::record_current(&self.observations, observed_gen);
             return (previous, Vec::new());
         }
         let mut evicted = Vec::new();
@@ -466,10 +492,7 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
             };
             if let Some((evicted_obs, value)) = removed {
                 state.live -= 1;
-                if G::TRACKS_OBSERVATIONS {
-                    self.max_evicted_observation
-                        .fetch_max(evicted_obs, Ordering::Release);
-                }
+                G::record_evicted(&self.observations, evicted_obs);
                 evicted.push(value);
             }
         }
@@ -490,13 +513,10 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
             .or_abort()
             .map(|slot| slot.value);
         debug_assert!(previous.is_none());
-        if G::TRACKS_OBSERVATIONS {
-            // Publish `current_observation` after inserting into `entries` so any reader that sees
-            // `current_observation >= observed_gen` via Acquire is guaranteed to see `key` in
-            // `entries`.
-            self.current_observation
-                .store(observed_gen, Ordering::Release);
-        }
+        // Publish `current` after inserting into `entries` so any reader that sees
+        // `current_observation >= observed_gen` via Acquire is guaranteed to see `key` in
+        // `entries`.
+        G::record_current(&self.observations, observed_gen);
         state.live += 1;
         state.queue.push_back(fifo_gen, key);
         self.compact_queue_if_needed(state);
