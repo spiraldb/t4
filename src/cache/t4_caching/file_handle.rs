@@ -18,11 +18,20 @@ use crate::io::sync::Arc;
 pub struct FileHandle {
     store: T4Caching,
     file: Arc<KnownFile>,
+    /// Monotonic fast-path witness (`store.can_probe_local_cache_directly()` at open time): once a
+    /// cache is a local owner with no pre-takeover unverified client writes, it stays so for its
+    /// entire lifetime, avoiding per-hit dyn vtable dispatch and cross-line atomic loads.
+    direct_local_owner: bool,
 }
 
 impl FileHandle {
     pub(super) fn new(store: T4Caching, file: Arc<KnownFile>) -> Self {
-        Self { store, file }
+        let direct_local_owner = store.can_probe_local_cache_directly();
+        Self {
+            store,
+            file,
+            direct_local_owner,
+        }
     }
 
     pub fn meta(&self) -> &ObjectMeta {
@@ -39,7 +48,8 @@ impl FileHandle {
     ///
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
-        if !self.store.can_probe_local_cache_directly()
+        if !self.direct_local_owner
+            && !self.store.can_probe_local_cache_directly()
             && !self.file.is_live_verified()
             && !self.store.can_read_cache(&self.file.meta)
         {
@@ -60,7 +70,7 @@ impl FileHandle {
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
         let range = T4Caching::bytes_of(&GetRange::Bounded(range), self.file.meta.size)?;
-        if self.store.can_probe_local_cache_directly() {
+        if self.direct_local_owner || self.store.can_probe_local_cache_directly() {
             if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
                 return Ok(bytes);
             }
