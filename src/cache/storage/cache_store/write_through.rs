@@ -49,21 +49,36 @@ impl ObjectCache {
         let Ok(version) = self.tiers.resolve(path, Some(e_tag), size) else {
             return;
         };
-        self.admit_written_version(path, version, pieces).await;
+        if pieces.is_empty() {
+            return;
+        }
+        self.admit_written_version_checked(path, version, pieces)
+            .await;
     }
 
     /// Admits committed bytes directly under a pre-resolved `version` without touching `PathTable`
     /// again.
+    #[cfg(feature = "object-store")]
     pub(in crate::cache) async fn admit_written_version(
         &self,
         path: &[u8],
         version: FileVersion,
         pieces: &[Bytes],
     ) {
-        let size = version.size();
-        if pieces.is_empty() || !Self::pieces_match_size(pieces, size) {
+        if pieces.is_empty() || !Self::pieces_match_size(pieces, version.size()) {
             return;
         }
+        self.admit_written_version_checked(path, version, pieces)
+            .await;
+    }
+
+    async fn admit_written_version_checked(
+        &self,
+        path: &[u8],
+        version: FileVersion,
+        pieces: &[Bytes],
+    ) {
+        let size = version.size();
         let block_count =
             u32::try_from(size.div_ceil(BLOCK_SIZE_U64)).expect("cacheable file blocks fit a u32");
         let mut scheduled = Vec::with_capacity(block_count as usize);

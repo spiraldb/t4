@@ -90,6 +90,9 @@ impl ProvisionalVersions {
     }
 
     fn take(&mut self, path: &[u8], matches: impl Fn(&FileEntry) -> bool) -> Option<FileEntry> {
+        if self.0.is_empty() {
+            return None;
+        }
         let entries = self.0.get_mut(path)?;
         let idx = entries.iter().position(|e| matches(&e.entry))?;
         let entry = entries.swap_remove(idx).entry;
@@ -100,6 +103,9 @@ impl ProvisionalVersions {
     }
 
     fn release(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
+        if self.0.is_empty() {
+            return;
+        }
         let Some(entries) = self.0.get_mut(path) else {
             return;
         };
@@ -118,6 +124,9 @@ impl ProvisionalVersions {
     }
 
     fn retain_from(&mut self, minimum_new_id: u64) {
+        if self.0.is_empty() {
+            return;
+        }
         self.0.retain(|_, entries| {
             entries.retain(|staged| staged.entry.id.get() >= minimum_new_id);
             !entries.is_empty()
@@ -125,6 +134,9 @@ impl ProvisionalVersions {
     }
 
     fn retire_before(&mut self, path: &[u8], newer_id: FileVersionId) {
+        if self.0.is_empty() {
+            return;
+        }
         if let Some(entries) = self.0.get_mut(path) {
             entries.retain(|staged| staged.entry.id >= newer_id);
             if entries.is_empty() {
@@ -135,6 +147,9 @@ impl ProvisionalVersions {
 
     #[cfg(any(test, feature = "object-store"))]
     fn forget(&mut self, path: &[u8], scope: PathRetirement<'_>) {
+        if self.0.is_empty() {
+            return;
+        }
         if matches!(scope, PathRetirement::All) {
             self.0.remove(path);
             return;
