@@ -243,6 +243,19 @@ impl ByteRange {
         }
     }
 
+    /// Returns whether an unconditional read of this range crosses or starts at/past `file_size`,
+    /// forcing `T4Caching` to refresh from the backing store instead of answering from a stale
+    /// cached version of length `file_size`.
+    pub fn crosses_eof(&self, file_size: u64) -> bool {
+        match self {
+            Self::Full | Self::Suffix(_) => false,
+            Self::Bounded(range) => {
+                range.start < range.end && (range.start >= file_size || range.end > file_size)
+            }
+            Self::Offset(start) => *start >= file_size,
+        }
+    }
+
     /// Generates an edge-biased range within `max_block` blocks.
     pub fn arbitrary_within(u: &mut Unstructured<'_>, max_block: u64) -> arbitrary::Result<Self> {
         Ok(match u.int_in_range(0..=3)? {
@@ -715,16 +728,32 @@ impl<'a> Arbitrary<'a> for Scenario {
     }
 }
 
+/// A superseded object version (and its optional ETag) overwritten behind the cache's back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleVersion {
+    content: ObjectContent,
+    e_tag: Option<String>,
+}
+
+impl StaleVersion {
+    pub fn content(&self) -> ObjectContent {
+        self.content
+    }
+
+    pub fn e_tag(&self) -> Option<&str> {
+        self.e_tag.as_deref()
+    }
+}
+
 /// Version history for a single logical file inside [`ReferenceStore`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileState {
     current: Option<ObjectContent>,
     current_etag: Option<String>,
-    /// Versions overwritten behind the cache's back since it last forgot this path: an
-    /// un-invalidated `KnownFiles` entry may still serve them.
-    stale: Vec<ObjectContent>,
-    /// ETags overwritten behind the cache's back since the cache last forgot this path.
-    stale_etags: Vec<String>,
+    /// Versions (with their optional ETags) overwritten behind the cache's back since the cache
+    /// last forgot this path or witnessed a newer version: an un-invalidated `KnownFiles` entry
+    /// may still serve them.
+    stale: Vec<StaleVersion>,
 }
 
 impl FileState {
@@ -736,18 +765,36 @@ impl FileState {
         self.current_etag.as_deref()
     }
 
-    pub fn stale(&self) -> &[ObjectContent] {
+    pub fn stale(&self) -> &[StaleVersion] {
         &self.stale
     }
 
-    pub fn stale_etags(&self) -> &[String] {
-        &self.stale_etags
+    pub fn stale_etags(&self) -> impl Iterator<Item = &str> + '_ {
+        self.stale.iter().filter_map(StaleVersion::e_tag)
     }
 
     /// All versions (including `None` if currently deleted) that a path-based read through
     /// `T4Caching` is permitted to observe.
     pub fn readable(&self) -> impl Iterator<Item = Option<ObjectContent>> + '_ {
-        std::iter::once(self.current).chain(self.stale.iter().copied().map(Some))
+        std::iter::once(self.current).chain(self.stale.iter().map(|v| Some(v.content)))
+    }
+
+    /// All versions (including `None` if currently deleted) that an unconditional path-based read
+    /// of `range` through `T4Caching` is permitted to observe.
+    ///
+    /// Stale versions whose length is crossed or exceeded by `range` are excluded because
+    /// unconditional reads refresh from the backing store instead of returning a stale clamped
+    /// prefix or stale out-of-bounds error.
+    pub fn readable_for<'a>(
+        &'a self,
+        range: &'a ByteRange,
+    ) -> impl Iterator<Item = Option<ObjectContent>> + 'a {
+        std::iter::once(self.current).chain(
+            self.stale
+                .iter()
+                .filter(|v| !range.crosses_eof(v.content.size()))
+                .map(|v| Some(v.content)),
+        )
     }
 
     /// All ETags that a newly opened handle on this file is permitted to carry.
@@ -755,7 +802,7 @@ impl FileState {
         self.current_etag
             .as_deref()
             .into_iter()
-            .chain(self.stale_etags.iter().map(String::as_str))
+            .chain(self.stale_etags())
     }
 }
 
@@ -798,24 +845,77 @@ impl ReferenceStore {
         state.current = content;
         state.current_etag = None;
         state.stale.clear();
-        state.stale_etags.clear();
     }
 
     /// Records a write performed directly against the backing store behind `T4Caching`'s back:
-    /// the overwritten version and ETag remain readable until the cache forgets the path or
-    /// restarts.
+    /// the overwritten version and ETag remain readable until the cache forgets the path,
+    /// witnesses a newer version, or restarts.
     pub fn write_behind(&mut self, file: FileName, content: Option<ObjectContent>) {
         let state = &mut self.files[file.index()];
         let overwritten = std::mem::replace(&mut state.current, content);
         let overwritten_etag = state.current_etag.take();
-        state.stale.extend(overwritten);
-        state.stale_etags.extend(overwritten_etag);
+        if let Some(content) = overwritten {
+            state.stale.push(StaleVersion {
+                content,
+                e_tag: overwritten_etag,
+            });
+        }
+    }
+
+    /// Records that a path-based operation (`get`, `head`, `open`, or `open_listed`) witnessed
+    /// `observed_etag` for `file` with no concurrent outside write in flight.
+    ///
+    /// Retires stale versions strictly older than `observed_etag` for subsequent path-based reads
+    /// and newly opened handles while keeping committed `(path, e_tag)` bindings intact so
+    /// previously opened pinned handles remain valid under [`Self::allows_pinned_read`].
+    pub fn observe_refresh(&mut self, file: FileName, observed_etag: &str) {
+        let state = &mut self.files[file.index()];
+        if state.current_etag.as_deref() == Some(observed_etag) {
+            state.stale.clear();
+        } else if let Some(pos) = state
+            .stale
+            .iter()
+            .rposition(|version| version.e_tag() == Some(observed_etag))
+        {
+            state.stale.drain(..pos);
+        }
+    }
+
+    /// Records that a path-based operation witnessed `NotFound` when `file` is absent from the
+    /// backing store, retiring superseded stale versions for subsequent path-based reads while
+    /// keeping previously opened pinned handles checkable.
+    pub fn observe_not_found(&mut self, file: FileName) {
+        let state = &mut self.files[file.index()];
+        if state.current.is_none() {
+            state.stale.clear();
+        }
+    }
+
+    /// Retires stale versions when a path-based read without returned metadata (such as
+    /// `get_range`) returns bytes that unambiguously witness `current` and could not have been
+    /// answered by any stale version.
+    pub fn observe_unambiguous_path_read<B: AsRef<[u8]>>(
+        &mut self,
+        request: &ReadRequest,
+        outcome: &ReadOutcome<B>,
+    ) {
+        if !matches!(outcome, ReadOutcome::Bytes { .. }) {
+            return;
+        }
+        let state = &mut self.files[request.file().index()];
+        if let Some(current) = state.current
+            && outcome.matches(Some(current), request.range())
+            && !state.stale.iter().any(|stale| {
+                !request.range().crosses_eof(stale.content.size())
+                    && outcome.matches(Some(stale.content), request.range())
+            })
+        {
+            state.stale.clear();
+        }
     }
 
     fn forget_stale(&mut self, file: FileName) {
-        let state = &mut self.files[file.index()];
-        state.stale.clear();
-        state.stale_etags.clear();
+        self.files[file.index()].stale.clear();
     }
 
     /// Applies an adapter `copy(from, to)` and reports whether `succeeded` matches the model.
@@ -854,7 +954,6 @@ impl ReferenceStore {
     pub fn restart(&mut self) {
         for state in &mut self.files {
             state.stale.clear();
-            state.stale_etags.clear();
         }
     }
 
@@ -915,7 +1014,7 @@ impl ReferenceStore {
         outcome: &ReadOutcome<B>,
     ) -> bool {
         self.file(request.file())
-            .readable()
+            .readable_for(request.range())
             .any(|content| outcome.matches(content, request.range()))
     }
 
@@ -1527,6 +1626,205 @@ mod tests {
         store.restart();
         assert!(!store.allows_opened_etag(dst, "dst-e2"));
         assert!(store.allows_opened_etag(dst, "dst-e3"));
+    }
+
+    #[test]
+    fn reference_store_retires_superseded_versions_after_witnessed_refresh() {
+        let mut store = ReferenceStore::new();
+        let f0 = FileName::new(0);
+        let full = ReadRequest::new(f0, ByteRange::Full);
+        let range = ByteRange::Bounded(4..20);
+
+        // Adapter write V1 -> external writes V2 and V3.
+        let v1 = store.next_content(FileSize::new(64));
+        store.write_through(f0, Some(v1));
+        store.bind_current_etag(f0, "e1");
+
+        let v2 = store.next_content(FileSize::new(96));
+        store.write_behind(f0, Some(v2));
+        store.bind_current_etag(f0, "e2");
+
+        let v3 = store.next_content(FileSize::new(128));
+        store.write_behind(f0, Some(v3));
+        store.bind_current_etag(f0, "e3");
+
+        let out_v1 = ReadOutcome::of(Some(v1), &ByteRange::Full);
+        let out_v2 = ReadOutcome::of(Some(v2), &ByteRange::Full);
+        let out_v3 = ReadOutcome::of(Some(v3), &ByteRange::Full);
+
+        // Before any refresh, all three versions are permitted for path reads.
+        assert!(store.allows_path_read(&full, &out_v1));
+        assert!(store.allows_path_read(&full, &out_v2));
+        assert!(store.allows_path_read(&full, &out_v3));
+
+        // Witnessing intermediate e2 retires strictly older e1 while preserving e2 and e3.
+        store.observe_refresh(f0, "e2");
+        assert!(!store.allows_path_read(&full, &out_v1));
+        assert!(!store.allows_head_size(f0, Some(64)));
+        assert!(!store.allows_opened_etag(f0, "e1"));
+        assert!(store.allows_path_read(&full, &out_v2));
+        assert!(store.allows_path_read(&full, &out_v3));
+        assert!(store.allows_opened_etag(f0, "e2"));
+        assert!(store.allows_opened_etag(f0, "e3"));
+
+        // Witnessing current e3 retires e2 as well; only e3 remains readable on path reads.
+        store.observe_refresh(f0, "e3");
+        assert!(store.file(f0).stale().is_empty());
+        assert!(!store.allows_path_read(&full, &out_v1));
+        assert!(!store.allows_path_read(&full, &out_v2));
+        assert!(!store.allows_head_size(f0, Some(96)));
+        assert!(!store.allows_opened_etag(f0, "e2"));
+        assert!(store.allows_path_read(&full, &out_v3));
+        assert!(store.allows_head_size(f0, Some(128)));
+        assert!(store.allows_opened_etag(f0, "e3"));
+
+        // Previously opened pinned V1 handle remains valid for cached V1 bytes or failure, never V3.
+        let pin_v1 = ReadOutcome::of(Some(v1), &range);
+        let pin_v3 = ReadOutcome::of(Some(v3), &range);
+        assert!(store.allows_pinned_read(f0, "e1", &range, &pin_v1));
+        assert!(store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::failed()));
+        assert!(!store.allows_pinned_read(f0, "e1", &range, &pin_v3));
+        assert!(store.allows_pinned_memory_hit(f0, "e1", 4..20, Some(&v1.bytes(4..20))));
+        assert_eq!(
+            store.expected_version_bytes(b"file-0", "e1", 64, 4..20),
+            Some(v1.bytes(4..20))
+        );
+
+        // External overwrite with identical content is NOT retired by ambiguous read bytes,
+        // whereas distinct bytes retire stale versions unambiguously.
+        store.write_behind(f0, Some(v3));
+        store.bind_current_etag(f0, "e4");
+        assert!(!store.file(f0).stale().is_empty());
+        store.observe_unambiguous_path_read(&full, &out_v3);
+        assert!(!store.file(f0).stale().is_empty());
+
+        let v5 = store.next_content(FileSize::new(160));
+        store.write_behind(f0, Some(v5));
+        store.bind_current_etag(f0, "e5");
+        let out_v5 = ReadOutcome::of(Some(v5), &ByteRange::Full);
+        store.observe_unambiguous_path_read(&full, &out_v5);
+        assert!(store.file(f0).stale().is_empty());
+        assert!(!store.allows_path_read(&full, &out_v3));
+        assert!(store.allows_path_read(&full, &out_v5));
+
+        // External delete followed by NotFound retires V5 for path reads while keeping pinned V5.
+        store.write_behind(f0, None);
+        assert!(store.allows_path_read(&full, &out_v5));
+        store.observe_not_found(f0);
+        assert!(store.file(f0).stale().is_empty());
+        assert!(!store.allows_path_read(&full, &out_v5));
+        assert!(!store.allows_head_size(f0, Some(160)));
+        assert!(!store.allows_opened_etag(f0, "e5"));
+        assert!(store.allows_path_read(&full, &ReadOutcome::failed()));
+        assert!(store.allows_pinned_read(f0, "e5", &range, &ReadOutcome::of(Some(v5), &range)));
+        assert!(store.allows_pinned_read(f0, "e5", &range, &ReadOutcome::failed()));
+    }
+
+    #[test]
+    fn reference_store_forbids_stale_clamping_or_oob_after_external_growth() {
+        let mut store = ReferenceStore::new();
+        let f0 = FileName::new(0);
+
+        // Adapter writes v1 (100 bytes), then external writer grows the object to v2 (500 bytes).
+        let v1 = store.next_content(FileSize::new(100));
+        store.write_through(f0, Some(v1));
+        store.bind_current_etag(f0, "e1");
+
+        let v2 = store.next_content(FileSize::new(500));
+        store.write_behind(f0, Some(v2));
+        store.bind_current_etag(f0, "e2");
+
+        // Crossing v1's EOF (10..200): must refresh, so stale clamped v1[10..100] is forbidden.
+        let crossing = ByteRange::Bounded(10..200);
+        let req_crossing = ReadRequest::new(f0, crossing.clone());
+        let stale_clamped = ReadOutcome::of(Some(v1), &crossing);
+        let fresh_crossing = ReadOutcome::of(Some(v2), &crossing);
+        assert!(!store.allows_path_read(&req_crossing, &stale_clamped));
+        assert!(!store.allows_path_read(&req_crossing, &ReadOutcome::failed()));
+        assert!(store.allows_path_read(&req_crossing, &fresh_crossing));
+
+        // Exceeding both v1 and v2 (10..600): clamps to current v2[10..500], never stale v1[10..100].
+        let past_both = ByteRange::Bounded(10..600);
+        let req_past_both = ReadRequest::new(f0, past_both.clone());
+        assert!(!store.allows_path_read(&req_past_both, &ReadOutcome::of(Some(v1), &past_both)));
+        assert!(store.allows_path_read(&req_past_both, &ReadOutcome::of(Some(v2), &past_both)));
+
+        // Starting at/past v1's EOF (100..200, Offset(100)): stale out-of-bounds Failed is forbidden.
+        for range in [ByteRange::Bounded(100..200), ByteRange::Offset(100)] {
+            let req = ReadRequest::new(f0, range.clone());
+            assert!(!store.allows_path_read(&req, &ReadOutcome::failed()));
+            assert!(store.allows_path_read(&req, &ReadOutcome::of(Some(v2), &range)));
+        }
+
+        // In-bounds reads against v1 (Bounded(10..80), Bounded(0..100), Offset(50), Full, Suffix)
+        // do not cross v1's EOF and may still serve either v1 or v2.
+        for range in [
+            ByteRange::Bounded(10..80),
+            ByteRange::Bounded(0..100),
+            ByteRange::Offset(50),
+            ByteRange::Full,
+            ByteRange::Suffix(50),
+            ByteRange::Suffix(500),
+        ] {
+            let req = ReadRequest::new(f0, range.clone());
+            assert!(store.allows_path_read(&req, &ReadOutcome::of(Some(v1), &range)));
+            assert!(store.allows_path_read(&req, &ReadOutcome::of(Some(v2), &range)));
+        }
+
+        // Empty/inverted ranges still fail against current.
+        for range in [
+            ByteRange::Bounded(50..50),
+            ByteRange::Bounded(Range {
+                start: 200,
+                end: 150,
+            }),
+        ] {
+            let req = ReadRequest::new(f0, range);
+            assert!(store.allows_path_read(&req, &ReadOutcome::failed()));
+        }
+
+        // Pinned FileHandle / If-Match("e1") reads still clamp to v1's 100-byte length (or fail)
+        // and never observe v2.
+        assert!(store.allows_pinned_read(f0, "e1", &crossing, &stale_clamped));
+        assert!(store.allows_pinned_read(f0, "e1", &crossing, &ReadOutcome::failed()));
+        assert!(!store.allows_pinned_read(f0, "e1", &crossing, &fresh_crossing));
+        assert!(store.allows_pinned_memory_hit(f0, "e1", 10..200, Some(&v1.bytes(10..100))));
+        assert!(!store.allows_pinned_memory_hit(f0, "e1", 10..200, Some(&v2.bytes(10..200))));
+        assert!(store.allows_pinned_read(
+            f0,
+            "e1",
+            &ByteRange::Bounded(100..200),
+            &ReadOutcome::failed()
+        ));
+        assert!(!store.allows_pinned_read(
+            f0,
+            "e1",
+            &ByteRange::Bounded(100..200),
+            &ReadOutcome::of(Some(v2), &ByteRange::Bounded(100..200))
+        ));
+
+        // After external delete (100 -> 500 -> None), crossing 100 forbids stale v1[10..100] while
+        // still allowing stale v2[10..200] and Failed; crossing 500 allows only Failed.
+        store.write_behind(f0, None);
+        assert!(!store.allows_path_read(&req_crossing, &stale_clamped));
+        assert!(store.allows_path_read(&req_crossing, &fresh_crossing));
+        assert!(store.allows_path_read(&req_crossing, &ReadOutcome::failed()));
+        assert!(!store.allows_path_read(&req_past_both, &ReadOutcome::of(Some(v1), &past_both)));
+        assert!(!store.allows_path_read(&req_past_both, &ReadOutcome::of(Some(v2), &past_both)));
+        assert!(store.allows_path_read(&req_past_both, &ReadOutcome::failed()));
+
+        // Crossing-EOF read on a same-content external overwrite still forces a refresh and
+        // therefore unambiguously retires the stale version.
+        let mut same = ReferenceStore::new();
+        let c1 = same.next_content(FileSize::new(100));
+        same.write_through(f0, Some(c1));
+        same.bind_current_etag(f0, "s1");
+        same.write_behind(f0, Some(c1));
+        same.bind_current_etag(f0, "s2");
+        assert!(!same.file(f0).stale().is_empty());
+        let crossing_same = ReadRequest::new(f0, ByteRange::Bounded(10..200));
+        same.observe_unambiguous_path_read(&crossing_same, &ReadOutcome::of(Some(c1), &crossing));
+        assert!(same.file(f0).stale().is_empty());
     }
 
     #[test]

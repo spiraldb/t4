@@ -278,7 +278,24 @@
                   doInstallCargoArtifacts = false;
                   buildPhaseCargoCommand = ''
                     cargoWithProfile clippy ${loomArgs.cargoExtraArgs} --lib --tests -- -D warnings
-                    cargoWithProfile test ${loomArgs.cargoExtraArgs} --lib loom
+                    log="$(mktemp)"
+                    trap 'rm -f "$log"' EXIT
+                    set -o pipefail
+                    cargoWithProfile test ${loomArgs.cargoExtraArgs} --lib loom 2>&1 | tee "$log"
+                    awk '
+                      /test result: ok\. [0-9]+ passed;/ {
+                        found = 1
+                        line = $0
+                        sub(/.*test result: ok\. /, "", line)
+                        passed += line + 0
+                      }
+                      END {
+                        if (!found || passed < 1) {
+                          printf "loom check: expected at least 1 passed test, saw %d\n", passed > "/dev/stderr"
+                          exit 1
+                        }
+                      }
+                    ' "$log"
                   '';
                 }
               );
@@ -356,7 +373,7 @@
                   doInstallCargoArtifacts = false;
                   buildPhaseCargoCommand = ''
                     python3 -B -m unittest discover -s bench/ci -p 'test_*.py'
-                    cargoWithProfile test --locked --offline --package t4-bench --lib --bin cold_reads --bin disk_restart --benches
+                    cargoWithProfile test --locked --offline --package t4-bench --all-targets
                     cargoWithProfile build --locked --offline --package t4-bench --bin tier_workload --bin cold_reads --bin disk_restart
                     bin_dir="''${CARGO_TARGET_DIR:-target}/debug"
                     tmp="$(mktemp -d)"
