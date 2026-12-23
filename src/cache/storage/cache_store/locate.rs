@@ -106,6 +106,7 @@ impl ObjectCache {
         output.into_bytes()
     }
 
+    #[inline]
     fn try_read_single_memory_block(
         &self,
         version: FileVersion,
