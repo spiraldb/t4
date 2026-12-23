@@ -476,6 +476,7 @@ impl<B> Cache<B> {
         self.cache_store.shutdown().await
     }
 
+    #[inline]
     fn try_read_resident_block(
         &self,
         path: &[u8],

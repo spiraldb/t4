@@ -49,6 +49,7 @@ struct FileEntry {
 
 impl FileEntry {
     /// Size too: a store that kept an e_tag across a size change would serve wrong bytes.
+    #[inline]
     fn is_version(&self, e_tag: &str, size: u64) -> bool {
         &*self.e_tag == e_tag && self.size == size
     }
@@ -452,6 +453,7 @@ impl PathTable {
     }
 
     /// Checked where a path comes in, before `find` and `name`.
+    #[inline]
     pub(in crate::cache) fn cacheable<'e>(
         path: &[u8],
         e_tag: Option<&'e str>,
