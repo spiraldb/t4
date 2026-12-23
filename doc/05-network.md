@@ -38,14 +38,13 @@ NIC --DMA--> kernel buffers                        (no CPU)
 `FetchedBlocks`. Each piece copies into `ReadOutput` and the target cache chunk
 while still hot in CPU cache ("`t4`'s remote reads").
 
-For comparison, `KtlsConnector` (`bench/src/ktls_transport.rs`, over
-`bench/src/http1_connection.rs`, `--features query-bench`) runs the TLS
-handshake in `rustls` and installs the session keys in the Linux kernel. It
-then reads each HTTP body into one buffer sized from `Content-Length`. The
-kernel decrypts directly into that buffer, collapsing steps 1 through 5 into
-kernel decryption and leaving `t4`'s two copies. `KtlsConnector` plugs into
-`object_store`'s builder via `with_http_connector`, preserving signing and
-retries.
+For comparison, a prototype `KtlsConnector` (subsequently removed after the
+study showed no net gain through `t4`) ran the TLS handshake in `rustls` and
+installed the session keys in the Linux kernel. It then read each HTTP body
+into one buffer sized from `Content-Length`. The kernel decrypted directly into
+that buffer, collapsing steps 1 through 5 into kernel decryption and leaving
+`t4`'s two copies. `KtlsConnector` plugged into `object_store`'s builder via
+`with_http_connector`, preserving signing and retries.
 
 The cloud hardware baseline (`i7i.48xlarge`, us-east-1) has a 100 Gbit/s
 Elastic Network Adapter (ENA) NIC with 16 receive queues and MTU (maximum
@@ -56,12 +55,12 @@ placement group at 5 Gbit/s.
 
 ## Measurements (23 Oct 2026)
 
-Benchmarks ran `fetch_ranges` (`bench/src/bin/fetch_ranges.rs`, `--features
-query-bench`) on an `i7i.48xlarge` Spot instance in us-east-1. Each run fetched
-64 GiB of unique 8 MiB ranges in a fixed shuffled order. The ranges spanned
-eight copies of ClickBench's `hits.parquet` in S3 (118 GB total). CPU time counts busy time
-across all cores from `/proc/stat`, including kernel packet processing on an
-otherwise idle host.
+Benchmarks ran a concurrent range-fetch harness (`fetch_ranges`, since removed
+after the kTLS experiment was retired) on an `i7i.48xlarge` Spot instance in
+us-east-1. Each run fetched 64 GiB of unique 8 MiB ranges in a fixed shuffled
+order. The ranges spanned eight copies of ClickBench's `hits.parquet` in S3
+(118 GB total). CPU time counts busy time across all cores from `/proc/stat`,
+including kernel packet processing on an otherwise idle host.
 
 | Transport | In flight | GiB/s | Fetch p50 / p99 / max | CPU-s per GiB |
 |---|---|---|---|---|
@@ -274,8 +273,5 @@ learning and cross-links the transport-level items below:
 | `src/cache/network/get_queue/mod.rs` | `GetQueue`: bytes-in-flight cap, waiting `GET` merging, and stall recovery (`06-read-modes.md`) |
 | `src/cache/storage/cache_store/fill.rs` | `FetchedBlocks`: streams response pieces into `ReadOutput` and cache chunks as they arrive |
 | `src/cache/storage/memory/mod.rs` | `MemoryPool` aligned to `2 MiB` with `MADV_HUGEPAGE` on Linux |
-| `bench/src/bin/fetch_ranges.rs` | Concurrent range-fetch benchmark measuring throughput, latency, and CPU per GiB (`--features query-bench`) |
-| `bench/src/ktls_transport.rs` | `KtlsConnector`: `object_store` HTTP connector over pooled kTLS connections (`--features query-bench`) |
-| `bench/src/http1_connection.rs` | Single HTTP/1.1 connection framing reading bodies into one buffer (`--features query-bench`) |
-| `bench/src/table_store.rs` | `s3://` benchmark store wiring `--http reqwest\|ktls`, `--io-threads`, and `--requests-in-flight` (`--features query-bench`) |
+| `bench/src/table_store.rs` | `s3://` benchmark store wiring `--io-threads` and `--requests-in-flight` (`--features query-bench`) |
 | `bench/src/host_counters.rs` | Process/host CPU counters, byte accounting, and ENA `ethtool -S` queue and allowance counters |

@@ -56,10 +56,9 @@
 # GCS's from GOOGLE_*, or, on a box outside Google Cloud, GCS_ACCESS_TOKEN,
 # the hour's token `gcloud auth print-access-token` prints.
 # Run it in the dev shell (`nix develop -c`), for cargo. Arguments go to
-# every run_queries, such as how S3's HTTP runs: `--http ktls`, the kernel
-# decrypting; `--io-threads N`, on N threads of its own, apart from the
-# query's; `--requests-in-flight N`, at most N requests at once, sized from
-# the NIC as run_queries --help says.
+# every run_queries, such as how S3's HTTP runs: `--io-threads N`, on N
+# threads of its own, apart from the query's; `--requests-in-flight N`, at
+# most N requests at once, sized from the NIC as run_queries --help says.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."

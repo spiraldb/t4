@@ -41,10 +41,15 @@ TIME_UNIT_TO_NS = {
     "s": 1_000_000_000.0,
 }
 
-# Tail-latency (p99) and one-shot teardown (drop_ms) metrics have high intrinsic
-# single-run variance on bare metal; report them in comparison tables without
+# Tail-latency (p99) and one-shot teardown (drop_ms, shutdown_ms) metrics have high
+# intrinsic single-run variance on bare metal; report them in comparison tables without
 # letting them trip the hard regression gate.
-INFORMATIONAL_METRICS = frozenset({"p99_ns", "p99_us", "drop_ms"})
+INFORMATIONAL_METRICS = frozenset({"p99_ns", "p99_us", "drop_ms", "shutdown_ms"})
+
+# Workloads whose tail latency IS the primary behavior under test: `net_straggler_raced`
+# injects a delayed straggler on every 16th request (6.25%), so p50 measures unaffected
+# reads while p99 directly gates raced straggler latency.
+GATED_TAIL_IDS = frozenset({"workloads/net_straggler_raced/p99_ns"})
 
 # Minimum absolute regression/improvement deltas required to trip the gate on ns and ms
 # metrics so sub-floor clock/fsync jitter (including ~0.16 ms paired A/A log-replay
@@ -53,12 +58,179 @@ INFORMATIONAL_METRICS = frozenset({"p99_ns", "p99_us", "drop_ms"})
 DEFAULT_MIN_ABS_DELTA_NS = 5.0
 DEFAULT_MIN_ABS_DELTA_MS = 0.25
 
+# `net_straggler_raced` runs over `SimulatedStore` + `tokio::time::sleep`, whose 1 ms timer-wheel
+# ticks quantize the two cascaded sleeps (hedge trigger + racer first-byte arrival) into ~1.1 ms
+# steps (e.g. 7.46 ms vs 8.58 ms), whereas degraded or broken straggler racing adds >= 3-34 ms.
+TOKIO_TIMER_MIN_ABS_DELTA_NS: dict[str, float] = {
+    "workloads/net_straggler_raced/p50_ns": 1_500_000.0,
+    "workloads/net_straggler_raced/p99_ns": 1_500_000.0,
+}
+
 # On single-mount NVMe runners (e.g. RunsOn's `/mnt/ephemeral` RAID0), create 3 dedicated
 # stripe subdirectories inside the `t4-striped` phase directory so multi-file `DiskStriping`
 # / `CacheFiles` (> 1 cache file) is always benchmarked alongside single-file `t4`.
 SINGLE_MOUNT_STRIPE_COUNT = 3
 
 VALID_SUITES = ("micro", "workloads", "nvme")
+
+EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
+    "cache_paths": frozenset(
+        {
+            "micro/cache_paths/cold_point_read_bypass/4096",
+            "micro/cache_paths/cold_point_read_bypass/65536",
+            "micro/cache_paths/cold_point_read_discard/4096",
+            "micro/cache_paths/cold_point_read_discard/65536",
+            "micro/cache_paths/contended_try_read_memory_hit/4096/t=1",
+            "micro/cache_paths/contended_try_read_memory_hit/4096/t=16",
+            "micro/cache_paths/contended_try_read_memory_hit/1048576/t=1",
+            "micro/cache_paths/contended_try_read_memory_hit/1048576/t=16",
+            "micro/cache_paths/contended_warm_ram_read/4096/t=1",
+            "micro/cache_paths/contended_warm_ram_read/4096/t=16",
+            "micro/cache_paths/contended_warm_ram_read/1048576/t=1",
+            "micro/cache_paths/contended_warm_ram_read/1048576/t=16",
+            "micro/cache_paths/object_store_get_range_warm/4096",
+            "micro/cache_paths/object_store_get_range_warm/1048576",
+            "micro/cache_paths/remote_admit_committed_try_read/4096",
+            "micro/cache_paths/remote_admit_committed_try_read/1048576",
+            "micro/cache_paths/remote_immutable_try_read_memory_hit/64",
+            "micro/cache_paths/remote_immutable_try_read_memory_hit/4096",
+            "micro/cache_paths/remote_immutable_try_read_memory_hit/1048576",
+            "micro/cache_paths/remote_immutable_warm_ram_read/4096",
+            "micro/cache_paths/remote_immutable_warm_ram_read/1048576",
+            "micro/cache_paths/remote_try_read_memory_hit/64",
+            "micro/cache_paths/remote_try_read_memory_hit/4096",
+            "micro/cache_paths/remote_try_read_memory_hit/1048576",
+            "micro/cache_paths/remote_warm_ram_read/4096",
+            "micro/cache_paths/remote_warm_ram_read/1048576",
+            "micro/cache_paths/t4_caching_write_through_put_read/4096",
+            "micro/cache_paths/t4_caching_write_through_put_read/1048576",
+            "micro/cache_paths/try_read_memory_miss",
+            "micro/cache_paths/warm_ram_read_pins_exhausted/4096",
+            "micro/cache_paths/warm_ram_read_pins_exhausted/1048576",
+            "micro/cache_paths/try_read_memory_hit/64",
+            "micro/cache_paths/try_read_memory_hit/4096",
+            "micro/cache_paths/try_read_memory_hit/1048576",
+            "micro/cache_paths/try_read_memory_hit/2097152",
+            "micro/cache_paths/warm_ram_read/4096",
+            "micro/cache_paths/warm_ram_read/65536",
+            "micro/cache_paths/warm_ram_read/1048576",
+            "micro/cache_paths/warm_ram_read/2097152",
+        }
+    ),
+    "shared_reads": frozenset(
+        {
+            "micro/shared_reads/client_reads_hot/4096",
+            "micro/shared_reads/client_reads_hot/1048576",
+            "micro/shared_reads/client_reads_hot_contended/4096",
+            "micro/shared_reads/client_reads_hot_contended/1048576",
+            "micro/shared_reads/owner_reads_hot/4096",
+            "micro/shared_reads/owner_reads_hot/1048576",
+            "micro/shared_reads/unshared_reads_hot/4096",
+            "micro/shared_reads/unshared_reads_hot/1048576",
+        }
+    ),
+}
+
+EXPECTED_WORKLOAD_IDS: frozenset[str] = frozenset(
+    {
+        "workloads/spillover_scan_pass1_cold/gb_per_s",
+        "workloads/spillover_scan_pass2_warm/gb_per_s",
+        "workloads/cold_point_4k_bypass/p50_ns",
+        "workloads/cold_point_4k_widen/p50_ns",
+        "workloads/cold_tail_default_4k/p50_ns",
+        "workloads/warm_try_read_memory_4k/p50_ns",
+        "workloads/warm_try_read_memory_1m/p50_ns",
+        "workloads/warm_file_read_4k/p50_ns",
+        "workloads/warm_file_read_1m/p50_ns",
+        "workloads/warm_try_read_memory_contended_4k/p50_ns",
+        "workloads/warm_file_read_contended_1m/p50_ns",
+        "workloads/net_coalesce_and_merge/gb_per_s",
+        "workloads/net_straggler_raced/p50_ns",
+        "workloads/net_straggler_raced/p99_ns",
+        "workloads/compaction_path_churn/gb_per_s",
+        "workloads/compaction_path_churn/durable_gb_per_s",
+    }
+)
+
+
+def expected_nvme_ids(*, smoke: bool, include_competitors: bool) -> frozenset[str]:
+    caches = ["t4", "t4-striped"]
+    if include_competitors:
+        caches += ["foyer-tuned", "kismet"]
+    ids: set[str] = set()
+    for cache_tag in caches:
+        ids.add(f"nvme/cold_reads/{cache_tag}/throughput")
+        ids.add(f"nvme/cold_reads/{cache_tag}/p99_us")
+    restart_cases = (
+        ("smoke-4m", "smoke-churn") if smoke else ("64m-files", "1m-files", "64m-churn")
+    )
+    for case_name in restart_cases:
+        ids.add(f"nvme/disk_restart/{case_name}/build_ms")
+        ids.add(f"nvme/disk_restart/{case_name}/log_replay_ms")
+    return frozenset(ids)
+
+
+def validate_suite_completeness(
+    system: dict[str, Any],
+    records: list[dict[str, Any]],
+    label: str,
+    *,
+    suite_override: str | None = None,
+    ignore_allow_missing: bool = False,
+) -> None:
+    """Enforce expected benchmark record completeness for a declared suite."""
+    suite = suite_override if suite_override is not None else system.get("suite")
+    if suite is None:
+        return
+    if not isinstance(suite, str) or suite not in ("all", *VALID_SUITES):
+        raise ValueError(f"{label} payload has invalid suite {suite!r}")
+
+    for flag_name in ("smoke", "include_competitors", "allow_missing"):
+        flag_val = system.get(flag_name)
+        if flag_val is not None and not isinstance(flag_val, bool):
+            raise ValueError(
+                f"{label} payload system.{flag_name} must be boolean, got {flag_val!r}"
+            )
+
+    smoke = bool(system.get("smoke", False))
+    include_competitors = bool(system.get("include_competitors", False))
+    allow_missing = False if ignore_allow_missing else bool(system.get("allow_missing", False))
+    if allow_missing:
+        return
+
+    expected_suites = set(VALID_SUITES) if suite == "all" else {suite}
+    present_ids = {rec["id"] for rec in records}
+    present_suites = {rec["suite"] for rec in records}
+
+    missing_suites = sorted(expected_suites - present_suites)
+    if missing_suites:
+        raise ValueError(
+            f"{label} payload for suite {suite!r} is missing required suite(s): {missing_suites}"
+        )
+
+    missing_ids: set[str] = set()
+    if "micro" in expected_suites:
+        for bench_name, bench_ids in EXPECTED_MICRO_IDS_BY_BENCH.items():
+            prefix = f"micro/{bench_name}/"
+            if smoke:
+                if not any(rec_id.startswith(prefix) for rec_id in present_ids):
+                    missing_ids.add(f"{prefix}*")
+            else:
+                missing_ids.update(bench_ids - present_ids)
+
+    if "workloads" in expected_suites:
+        missing_ids.update(EXPECTED_WORKLOAD_IDS - present_ids)
+
+    if "nvme" in expected_suites:
+        missing_ids.update(
+            expected_nvme_ids(smoke=smoke, include_competitors=include_competitors) - present_ids
+        )
+
+    if missing_ids:
+        raise ValueError(
+            f"{label} payload for suite {suite!r} is missing expected benchmark record(s): "
+            f"{sorted(missing_ids)}"
+        )
 
 # Cap microbenchmark process affinity to a fixed contiguous CPU subset so divan's
 # multi-threaded benches (`t=16` in cache_paths, `t=4` in shared_reads) map onto the
@@ -116,10 +288,13 @@ def slice_cpu_list(cpu_spec: str, max_cpus: int) -> str:
 
 
 def is_informational_record(rec: dict[str, Any]) -> bool:
+    rec_id = rec.get("id")
+    if isinstance(rec_id, str) and rec_id in GATED_TAIL_IDS:
+        return False
     metric = rec.get("metric")
     if isinstance(metric, str) and metric:
         return metric in INFORMATIONAL_METRICS
-    return str(rec.get("id", "")).rsplit("/", 1)[-1] in INFORMATIONAL_METRICS
+    return str(rec_id or "").rsplit("/", 1)[-1] in INFORMATIONAL_METRICS
 
 
 def parse_time_to_ns(token: str) -> float | None:
@@ -141,9 +316,10 @@ def divan_uses_mean(full_name: str, leaf_name: str) -> bool:
 def parse_divan_output(suite_name: str, text: str) -> list[dict[str, Any]]:
     """Parse `--color never` divan output into normalized latency records (median_ns or mean_ns)."""
     records: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     group_stack: list[str] = []
 
-    for raw_line in text.splitlines():
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
         match = DIVAN_BRANCH_RE.match(raw_line)
         if not match:
             continue
@@ -155,38 +331,82 @@ def parse_divan_output(suite_name: str, text: str) -> list[dict[str, Any]]:
 
         # Group header lines have no timing columns (all remaining columns are blank).
         if len(cols) >= 4 and all(col == "" for col in cols[1:]):
+            if not head:
+                raise ValueError(
+                    f"malformed divan group header in {suite_name} line {line_no}: {raw_line!r}"
+                )
             del group_stack[depth:]
             group_stack.append(head)
             continue
 
         if len(cols) < 6:
-            continue
+            raise ValueError(
+                f"malformed divan row in {suite_name} line {line_no}: "
+                f"expected 6 columns, got {len(cols)}: {raw_line!r}"
+            )
 
         head_parts = head.split()
         if len(head_parts) < 3:
-            continue
+            raise ValueError(
+                f"malformed divan timing row in {suite_name} line {line_no}: {raw_line!r}"
+            )
         # Last two tokens of col 0 are `<number> <unit>` for `fastest`.
         fastest_ns = parse_time_to_ns(f"{head_parts[-2]} {head_parts[-1]}")
         slowest_ns = parse_time_to_ns(cols[1])
         median_ns = parse_time_to_ns(cols[2])
         mean_ns = parse_time_to_ns(cols[3])
         if fastest_ns is None or median_ns is None or mean_ns is None or slowest_ns is None:
-            continue
+            raise ValueError(
+                f"malformed divan timing values in {suite_name} line {line_no}: {raw_line!r}"
+            )
+        for col_name, timing_ns in (
+            ("fastest", fastest_ns),
+            ("slowest", slowest_ns),
+            ("median", median_ns),
+            ("mean", mean_ns),
+        ):
+            if not math.isfinite(timing_ns) or timing_ns < 0.0:
+                raise ValueError(
+                    f"invalid divan {col_name} timing in {suite_name} line {line_no}: {raw_line!r}"
+                )
 
         leaf_name = " ".join(head_parts[:-2])
+        if not leaf_name:
+            raise ValueError(
+                f"malformed divan leaf name in {suite_name} line {line_no}: {raw_line!r}"
+            )
         del group_stack[depth:]
         full_name = "/".join([*group_stack, leaf_name])
 
-        samples = int(cols[4]) if cols[4].isdigit() else None
-        iters = int(cols[5]) if cols[5].isdigit() else None
+        if cols[4] and not cols[4].isdigit():
+            raise ValueError(
+                f"malformed divan samples count in {suite_name} line {line_no}: {raw_line!r}"
+            )
+        if cols[5] and not cols[5].isdigit():
+            raise ValueError(
+                f"malformed divan iters count in {suite_name} line {line_no}: {raw_line!r}"
+            )
+        samples = int(cols[4]) if cols[4] else None
+        iters = int(cols[5]) if cols[5] else None
         use_mean = divan_uses_mean(full_name, leaf_name)
+        primary_ns = mean_ns if use_mean else median_ns
+        if primary_ns <= 0.0:
+            raise ValueError(
+                f"non-positive divan timing in {suite_name} line {line_no}: {raw_line!r}"
+            )
+        rec_id = f"micro/{suite_name}/{full_name}"
+        if rec_id in seen_ids:
+            raise ValueError(
+                f"duplicate divan benchmark id {rec_id!r} in {suite_name} line {line_no}"
+            )
+        seen_ids.add(rec_id)
         records.append(
             {
-                "id": f"micro/{suite_name}/{full_name}",
+                "id": rec_id,
                 "suite": "micro",
                 "name": f"{suite_name}::{full_name}",
                 "metric": "mean_ns" if use_mean else "median_ns",
-                "value": round(mean_ns if use_mean else median_ns, 3),
+                "value": round(primary_ns, 3),
                 "unit": "ns",
                 "higher_is_better": False,
                 "details": {
@@ -295,16 +515,8 @@ def prepare_host_memory(proc_vm_dir: Path = Path("/proc/sys/vm")) -> list[str]:
     for name, payload in (("drop_caches", b"3\n"), ("compact_memory", b"1\n")):
         ctl = proc_vm_dir / name
         try:
-            fd = os.open(ctl, os.O_WRONLY)
-            try:
-                view = memoryview(payload)
-                while view:
-                    written = os.write(fd, view)
-                    if written <= 0:
-                        raise OSError(f"short write to {ctl}")
-                    view = view[written:]
-            finally:
-                os.close(fd)
+            with os.fdopen(os.open(ctl, os.O_WRONLY), "wb") as f:
+                f.write(payload)
             applied.append(name)
         except OSError as exc:
             sys.stderr.write(f"warning: failed to write {ctl}: {exc}\n")
@@ -426,10 +638,13 @@ def parse_cold_reads_csv(csv_path: Path, suite_tag: str) -> list[dict[str, Any]]
             )
     # Use the final cold pass (after warmup/settle).
     last = rows[-1]
-    gb_per_s = float(last["gb_per_s"])
-    p50_us = float(last["p50_us"])
-    p99_us = float(last["p99_us"])
-    max_us = float(last["max_us"])
+    gb_per_s = _require_positive_float(
+        float(last["gb_per_s"]), f"cold_reads {suite_tag} gb_per_s"
+    )
+    p50_us = _require_finite_float(float(last["p50_us"]), f"cold_reads {suite_tag} p50_us")
+    p99_us = _require_positive_float(float(last["p99_us"]), f"cold_reads {suite_tag} p99_us")
+    max_us = _require_finite_float(float(last["max_us"]), f"cold_reads {suite_tag} max_us")
+    seconds = _require_finite_float(float(last["seconds"]), f"cold_reads {suite_tag} seconds")
     return [
         {
             "id": f"nvme/cold_reads/{suite_tag}/throughput",
@@ -442,7 +657,7 @@ def parse_cold_reads_csv(csv_path: Path, suite_tag: str) -> list[dict[str, Any]]
             "details": {
                 "blocks": int(last["blocks"]),
                 "in_flight": int(last["in_flight"]),
-                "seconds": float(last["seconds"]),
+                "seconds": seconds,
                 "p50_us": p50_us,
                 "p99_us": p99_us,
                 "max_us": max_us,
@@ -478,8 +693,14 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
                 f"disk_restart {case_name} restart {row['restart']} issued {gets} unexpected refetches"
             )
     last = restart_rows[-1]
-    build_ms = float(last["build_ms"])
-    last_drop_ms = float(last["drop_ms"]) if last["drop_ms"] else 0.0
+    build_ms = _require_positive_float(
+        float(last["build_ms"]), f"disk_restart {case_name} build_ms"
+    )
+    last_drop_ms = (
+        _require_finite_float(float(last["drop_ms"]), f"disk_restart {case_name} drop_ms")
+        if last["drop_ms"]
+        else 0.0
+    )
     records: list[dict[str, Any]] = [
         {
             "id": f"nvme/disk_restart/{case_name}/build_ms",
@@ -500,6 +721,9 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
     ]
 
     first = restart_rows[0]
+    first_build_ms = _require_positive_float(
+        float(first["build_ms"]), f"disk_restart {case_name} log_replay_ms"
+    )
     first_details = {
         "blocks": int(first["blocks"]),
         "file_blocks": int(first["file_blocks"]),
@@ -512,7 +736,7 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
             "suite": "nvme",
             "name": f"disk_restart::{case_name} (log replay)",
             "metric": "log_replay_ms",
-            "value": round(float(first["build_ms"]), 3),
+            "value": round(first_build_ms, 3),
             "unit": "ms",
             "higher_is_better": False,
             "details": dict(first_details),
@@ -520,13 +744,16 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
     )
     first_drop_raw = (first.get("drop_ms") or "").strip()
     if first_drop_raw:
+        first_drop_ms = _require_positive_float(
+            float(first_drop_raw), f"disk_restart {case_name} drop_ms"
+        )
         records.append(
             {
                 "id": f"nvme/disk_restart/{case_name}/drop_ms",
                 "suite": "nvme",
                 "name": f"disk_restart::{case_name} (drop)",
                 "metric": "drop_ms",
-                "value": round(float(first_drop_raw), 3),
+                "value": round(first_drop_ms, 3),
                 "unit": "ms",
                 "higher_is_better": False,
                 "details": dict(first_details),
@@ -542,6 +769,27 @@ def _require_finite_float(val: Any, label: str) -> float:
     if not math.isfinite(val_f):
         raise ValueError(f"{label} must be a finite number, got {val!r}")
     return val_f
+
+
+def _require_positive_float(val: Any, label: str) -> float:
+    val_f = _require_finite_float(val, label)
+    if val_f <= 0.0:
+        raise ValueError(f"{label} must be > 0, got {val!r}")
+    return val_f
+
+
+def _require_non_negative_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{label} must be a finite non-negative integer, got {val!r}")
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"{label} must be a finite non-negative integer, got {val!r}")
+        int_val = int(val)
+    else:
+        int_val = val
+    if int_val < 0:
+        raise ValueError(f"{label} must be >= 0, got {val!r}")
+    return int_val
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -571,72 +819,196 @@ def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
     for item in data:
         case = item["case"]
         cpu_seconds = item.get("cpu_seconds")
+        cpu_val = (
+            _require_finite_float(cpu_seconds, f"tier_workload {case} cpu_seconds")
+            if cpu_seconds is not None
+            else None
+        )
+        shutdown_ms = item.get("shutdown_ms")
+        shutdown_val = (
+            _require_positive_float(shutdown_ms, f"tier_workload {case} shutdown_ms")
+            if shutdown_ms is not None
+            else None
+        )
+        durable_gb_per_s = item.get("durable_gb_per_s")
+        durable_gb_val = (
+            _require_positive_float(durable_gb_per_s, f"tier_workload {case} durable_gb_per_s")
+            if durable_gb_per_s is not None
+            else None
+        )
+        durable_cpu_seconds = item.get("durable_cpu_seconds")
+        durable_cpu_val = (
+            _require_finite_float(
+                durable_cpu_seconds, f"tier_workload {case} durable_cpu_seconds"
+            )
+            if durable_cpu_seconds is not None
+            else None
+        )
+        resident_paths_raw = item.get("resident_paths")
+        resident_paths = (
+            _require_non_negative_int(resident_paths_raw, f"tier_workload {case} resident_paths")
+            if resident_paths_raw is not None
+            else None
+        )
+        ops_raw = item.get("ops")
+        if ops_raw is not None:
+            _require_non_negative_int(ops_raw, f"tier_workload {case} ops")
+        source_gets = _require_non_negative_int(
+            item.get("source_gets"), f"tier_workload {case} source_gets"
+        )
+        fetched_bytes = _require_non_negative_int(
+            item.get("fetched_bytes"), f"tier_workload {case} fetched_bytes"
+        )
+        asked_bytes = _require_non_negative_int(
+            item.get("asked_bytes"), f"tier_workload {case} asked_bytes"
+        )
+        p50_ns_raw = item.get("p50_ns")
+        p99_ns_raw = item.get("p99_ns")
+        max_ns_raw = item.get("max_ns")
+        gb_per_s_raw = item.get("gb_per_s")
+        elapsed_ms_raw = item.get("elapsed_ms")
+        ops_per_s_raw = item.get("ops_per_s")
+        if max_ns_raw is not None:
+            _require_finite_float(max_ns_raw, f"tier_workload {case} max_ns")
+        if elapsed_ms_raw is not None:
+            _require_finite_float(elapsed_ms_raw, f"tier_workload {case} elapsed_ms")
+        if ops_per_s_raw is not None:
+            _require_finite_float(ops_per_s_raw, f"tier_workload {case} ops_per_s")
+        if p99_ns_raw is not None:
+            p99_checked = _require_finite_float(p99_ns_raw, f"tier_workload {case} p99_ns")
+            if p99_checked < 0.0:
+                raise ValueError(f"tier_workload {case} p99_ns must be >= 0, got {p99_ns_raw!r}")
+        else:
+            p99_checked = None
+
         is_latency_primary = case.startswith(
             ("warm_", "cold_point_", "cold_tail_", "net_straggler_")
         )
         if is_latency_primary:
+            p50_val = _require_positive_float(p50_ns_raw, f"tier_workload {case} p50_ns")
+            if gb_per_s_raw is not None:
+                _require_finite_float(gb_per_s_raw, f"tier_workload {case} gb_per_s")
             details: dict[str, Any] = {
-                "p99_ns": item["p99_ns"],
-                "max_ns": item["max_ns"],
-                "gb_per_s": item["gb_per_s"],
-                "ops_per_s": item["ops_per_s"],
-                "source_gets": item["source_gets"],
-                "fetched_bytes": item["fetched_bytes"],
-                "asked_bytes": item["asked_bytes"],
+                "p99_ns": p99_ns_raw,
+                "max_ns": max_ns_raw,
+                "gb_per_s": gb_per_s_raw,
+                "ops_per_s": ops_per_s_raw,
+                "source_gets": source_gets,
+                "fetched_bytes": fetched_bytes,
+                "asked_bytes": asked_bytes,
             }
-            if cpu_seconds is not None:
-                details["cpu_seconds"] = round(float(cpu_seconds), 4)
+            if cpu_val is not None:
+                details["cpu_seconds"] = round(cpu_val, 4)
             records.append(
                 {
                     "id": f"workloads/{case}/p50_ns",
                     "suite": "workloads",
                     "name": f"tier_workload::{case} (p50)",
                     "metric": "p50_ns",
-                    "value": round(float(item["p50_ns"]), 1),
+                    "value": round(p50_val, 1),
                     "unit": "ns",
                     "higher_is_better": False,
                     "details": details,
                 }
             )
         else:
+            gb_val = _require_positive_float(gb_per_s_raw, f"tier_workload {case} gb_per_s")
+            if p50_ns_raw is not None:
+                _require_finite_float(p50_ns_raw, f"tier_workload {case} p50_ns")
             details = {
-                "elapsed_ms": item["elapsed_ms"],
-                "p50_ns": item["p50_ns"],
-                "p99_ns": item["p99_ns"],
-                "source_gets": item["source_gets"],
-                "fetched_bytes": item["fetched_bytes"],
-                "asked_bytes": item["asked_bytes"],
+                "elapsed_ms": elapsed_ms_raw,
+                "p50_ns": p50_ns_raw,
+                "p99_ns": p99_ns_raw,
+                "source_gets": source_gets,
+                "fetched_bytes": fetched_bytes,
+                "asked_bytes": asked_bytes,
             }
-            if cpu_seconds is not None:
-                details["cpu_seconds"] = round(float(cpu_seconds), 4)
+            if cpu_val is not None:
+                details["cpu_seconds"] = round(cpu_val, 4)
+            if shutdown_val is not None:
+                details["shutdown_ms"] = round(shutdown_val, 6)
+            if resident_paths is not None:
+                details["resident_paths"] = resident_paths
             records.append(
                 {
                     "id": f"workloads/{case}/gb_per_s",
                     "suite": "workloads",
                     "name": f"tier_workload::{case} (throughput)",
                     "metric": "gb_per_s",
-                    "value": round(float(item["gb_per_s"]), 3),
+                    "value": round(gb_val, 3),
                     "unit": "GB/s",
                     "higher_is_better": True,
                     "details": details,
                 }
             )
 
-        p99_ns = item.get("p99_ns")
-        if p99_ns is not None and float(p99_ns) > 0:
+        if durable_gb_val is not None:
+            durable_details: dict[str, Any] = {
+                "source_gets": source_gets,
+                "fetched_bytes": fetched_bytes,
+                "asked_bytes": asked_bytes,
+            }
+            if shutdown_val is not None:
+                durable_details["shutdown_ms"] = round(shutdown_val, 6)
+            if durable_cpu_val is not None:
+                durable_details["cpu_seconds"] = round(durable_cpu_val, 4)
+            if resident_paths is not None:
+                durable_details["resident_paths"] = resident_paths
+            records.append(
+                {
+                    "id": f"workloads/{case}/durable_gb_per_s",
+                    "suite": "workloads",
+                    "name": f"tier_workload::{case} (durable throughput)",
+                    "metric": "durable_gb_per_s",
+                    "value": round(durable_gb_val, 3),
+                    "unit": "GB/s",
+                    "higher_is_better": True,
+                    "details": durable_details,
+                }
+            )
+
+        if case == "net_straggler_raced":
+            p99_val = _require_positive_float(p99_ns_raw, f"tier_workload {case} p99_ns")
+        else:
+            p99_val = p99_checked if (p99_checked is not None and p99_checked > 0.0) else None
+        if p99_val is not None:
+            p99_details: dict[str, Any] = {
+                "p50_ns": p50_ns_raw,
+                "max_ns": max_ns_raw,
+            }
+            if case == "net_straggler_raced":
+                p99_details["source_gets"] = source_gets
+                p99_details["fetched_bytes"] = fetched_bytes
+                p99_details["asked_bytes"] = asked_bytes
+                if cpu_val is not None:
+                    p99_details["cpu_seconds"] = round(cpu_val, 4)
             records.append(
                 {
                     "id": f"workloads/{case}/p99_ns",
                     "suite": "workloads",
                     "name": f"tier_workload::{case} (p99)",
                     "metric": "p99_ns",
-                    "value": round(float(p99_ns), 1),
+                    "value": round(p99_val, 1),
                     "unit": "ns",
                     "higher_is_better": False,
-                    "details": {
-                        "p50_ns": item.get("p50_ns"),
-                        "max_ns": item.get("max_ns"),
-                    },
+                    "details": p99_details,
+                }
+            )
+
+        if shutdown_val is not None:
+            shutdown_details: dict[str, Any] = {}
+            if resident_paths is not None:
+                shutdown_details["resident_paths"] = resident_paths
+            records.append(
+                {
+                    "id": f"workloads/{case}/shutdown_ms",
+                    "suite": "workloads",
+                    "name": f"tier_workload::{case} (shutdown drain)",
+                    "metric": "shutdown_ms",
+                    "value": round(shutdown_val, 6),
+                    "unit": "ms",
+                    "higher_is_better": False,
+                    "details": shutdown_details,
                 }
             )
     return records
@@ -706,6 +1078,10 @@ def render_summary_markdown(
                 notes.append(f"GETs {details['source_gets']}")
             if "drop_ms" in details:
                 notes.append(f"drop {details['drop_ms']:.1f} ms")
+            if details.get("shutdown_ms") is not None and rec["metric"] != "shutdown_ms":
+                notes.append(f"shutdown {float(details['shutdown_ms']):.2f} ms")
+            if details.get("resident_paths") is not None:
+                notes.append(f"resident {details['resident_paths']}")
             lines.append(
                 f"| `{rec['name']}` | **{format_value(rec['value'], rec['unit'])}** "
                 f"| `{rec['metric']}` | {', '.join(notes)} |"
@@ -774,7 +1150,9 @@ def cmd_build(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    wanted_bins = ["cold_reads", "disk_restart", "tier_workload"]
+    wanted_bins = ["cold_reads", "disk_restart"]
+    if (repo_root / "bench/src/bin/tier_workload.rs").is_file():
+        wanted_bins.append("tier_workload")
 
     bin_args: list[str] = []
     if getattr(args, "include_competitors", False) and bench_has_feature(repo_root, "query-bench"):
@@ -1235,7 +1613,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                     records.extend(parse_disk_restart_csv(restart_csv, case_name))
 
         total_seconds = time.monotonic() - started_all
+        system["suite"] = args.suite
+        system["smoke"] = bool(args.smoke)
+        system["include_competitors"] = bool(args.include_competitors)
+        system["allow_missing"] = bool(args.allow_missing)
         system["temp_dirs_retained"] = keep_temp_dirs
+        validate_suite_completeness(system, records, label="run")
         (out_dir / "system.json").write_text(json.dumps(system, indent=2) + "\n", encoding="utf-8")
         payload = {
             "system": system,
@@ -1277,12 +1660,12 @@ def resolve_comparable_values(
     head_metric = (
         head_metric_raw if isinstance(head_metric_raw, str) and head_metric_raw else None
     )
-    base_val = _require_finite_float(base_rec.get("value"), f"base {rec_id}")
-    head_val = _require_finite_float(head_rec.get("value"), f"head {rec_id}")
+    base_val = _require_positive_float(base_rec.get("value"), f"base {rec_id}")
+    head_val = _require_positive_float(head_rec.get("value"), f"head {rec_id}")
     if base_metric is None or head_metric is None or base_metric == head_metric:
         return base_val, head_val
 
-    def detail_float(rec: dict[str, Any], key: str) -> float | None:
+    def detail_positive_float(rec: dict[str, Any], key: str) -> float | None:
         details = rec.get("details")
         if not isinstance(details, dict):
             return None
@@ -1290,13 +1673,13 @@ def resolve_comparable_values(
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             return None
         val_f = float(val)
-        return val_f if math.isfinite(val_f) else None
+        return val_f if math.isfinite(val_f) and val_f > 0.0 else None
 
     if {base_metric, head_metric} == {"median_ns", "mean_ns"}:
-        aligned_base = detail_float(base_rec, head_metric)
+        aligned_base = detail_positive_float(base_rec, head_metric)
         if aligned_base is not None:
             return aligned_base, head_val
-        aligned_head = detail_float(head_rec, base_metric)
+        aligned_head = detail_positive_float(head_rec, base_metric)
         if aligned_head is not None:
             return base_val, aligned_head
 
@@ -1304,55 +1687,6 @@ def resolve_comparable_values(
         f"cannot compare incompatible metrics for {rec_id}: "
         f"base={base_metric}, head={head_metric}"
     )
-
-
-def _require_nonneg_int(obj: dict[str, Any], key: str, default: int | None = None) -> int:
-    val = obj.get(key, default)
-    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-        raise ValueError(f"comparison.{key} must be a non-negative integer, got {val!r}")
-    return val
-
-
-def extract_regressed_suites(comparison: dict[str, Any]) -> list[str]:
-    """Return distinct regressed suites in canonical order, or [] if ineligible for retry.
-
-    Never retries when any benchmark is missing (`missing > 0`) or when `regressions == 0`.
-    """
-    if not isinstance(comparison, dict):
-        raise ValueError("comparison payload must be a JSON object")
-    missing = _require_nonneg_int(comparison, "missing", 0)
-    regressions = _require_nonneg_int(comparison, "regressions")
-    comparisons = comparison.get("comparisons")
-    if not isinstance(comparisons, list):
-        raise ValueError("comparison.comparisons must be a list")
-    if missing > 0 or regressions == 0:
-        return []
-
-    regressed: set[str] = set()
-    regression_count = 0
-    for entry in comparisons:
-        if not isinstance(entry, dict):
-            raise ValueError("comparison.comparisons entries must be JSON objects")
-        if entry.get("status") == "regression":
-            regression_count += 1
-            suite = entry.get("suite")
-            if not isinstance(suite, str) or suite not in VALID_SUITES:
-                raise ValueError(f"invalid regressed suite in comparison: {suite!r}")
-            regressed.add(suite)
-    if regression_count != regressions or not regressed:
-        raise ValueError(
-            f"comparison reports regressions={regressions} but contains "
-            f"{regression_count} regression entry/entries"
-        )
-    return [suite for suite in VALID_SUITES if suite in regressed]
-
-
-def parse_suite_path_arg(spec: str) -> tuple[str, Path]:
-    """Parse a `SUITE=PATH` CLI argument and validate the suite name."""
-    suite, sep, raw_path = spec.partition("=")
-    if sep != "=" or suite not in VALID_SUITES or not raw_path.strip():
-        raise ValueError(f"expected SUITE=PATH with suite in {VALID_SUITES}, got {spec!r}")
-    return suite, Path(raw_path)
 
 
 def _validate_results_payload(
@@ -1366,117 +1700,51 @@ def _validate_results_payload(
         raise ValueError(f"{label} payload missing 'system' object")
     if not isinstance(results, list):
         raise ValueError(f"{label} payload missing 'results' list")
+    if not results:
+        raise ValueError(f"{label} payload contains no results")
     seen_ids: set[str] = set()
     for rec in results:
         if not isinstance(rec, dict):
             raise ValueError(f"{label} results entries must be JSON objects")
         rec_id = rec.get("id")
         suite = rec.get("suite")
+        name = rec.get("name")
+        unit = rec.get("unit")
+        higher_is_better = rec.get("higher_is_better")
         if not isinstance(rec_id, str) or not rec_id:
             raise ValueError(f"{label} result record missing non-empty 'id'")
         if not isinstance(suite, str) or suite not in VALID_SUITES:
             raise ValueError(f"{label} result record {rec_id!r} has invalid suite {suite!r}")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{label} result record {rec_id!r} missing non-empty 'name'")
+        if not isinstance(unit, str) or not unit:
+            raise ValueError(f"{label} result record {rec_id!r} missing non-empty 'unit'")
+        if not isinstance(higher_is_better, bool):
+            raise ValueError(
+                f"{label} result record {rec_id!r} must have boolean 'higher_is_better', "
+                f"got {higher_is_better!r}"
+            )
         if rec_id in seen_ids:
             raise ValueError(f"{label} payload has duplicate record id {rec_id!r}")
         seen_ids.add(rec_id)
+        _require_positive_float(rec.get("value"), f"{label} {rec_id}")
+    if (
+        "workloads/net_straggler_raced/p50_ns" in seen_ids
+        and "workloads/net_straggler_raced/p99_ns" not in seen_ids
+    ):
+        raise ValueError(
+            f"{label} payload includes 'workloads/net_straggler_raced/p50_ns' "
+            "but is missing required 'workloads/net_straggler_raced/p99_ns'"
+        )
+    if (
+        "workloads/net_straggler_raced/p99_ns" in seen_ids
+        and "workloads/net_straggler_raced/p50_ns" not in seen_ids
+    ):
+        raise ValueError(
+            f"{label} payload includes 'workloads/net_straggler_raced/p99_ns' "
+            "but is missing required 'workloads/net_straggler_raced/p50_ns'"
+        )
     return system, results
-
-
-def merge_suite_results(
-    initial_data: dict[str, Any],
-    retry_by_suite: dict[str, dict[str, Any]],
-    retried_suites: list[str],
-) -> dict[str, Any]:
-    """Replace only `retried_suites` records in `initial_data` with validated retry results."""
-    if not retried_suites:
-        raise ValueError("retried_suites must be non-empty")
-    for suite in retried_suites:
-        if suite not in VALID_SUITES:
-            raise ValueError(f"invalid retried suite {suite!r}")
-    if len(set(retried_suites)) != len(retried_suites):
-        raise ValueError(f"duplicate suites in retried_suites: {retried_suites}")
-    if set(retry_by_suite.keys()) != set(retried_suites):
-        raise ValueError(
-            f"retry payloads {sorted(retry_by_suite)} do not match "
-            f"retried suites {sorted(retried_suites)}"
-        )
-
-    initial_system, initial_results = _validate_results_payload(initial_data, "initial")
-    initial_retained = initial_system.get("temp_dirs_retained")
-    initial_commit = initial_system.get("commit")
-    initial_ids_by_suite: dict[str, set[str]] = {}
-    for rec in initial_results:
-        initial_ids_by_suite.setdefault(rec["suite"], set()).add(rec["id"])
-
-    validated_retries: dict[str, list[dict[str, Any]]] = {}
-    for suite in retried_suites:
-        if suite not in initial_ids_by_suite:
-            raise ValueError(f"retried suite {suite!r} not present in initial results")
-        retry_system, retry_results = _validate_results_payload(
-            retry_by_suite[suite], f"retry[{suite}]"
-        )
-        if not retry_results:
-            raise ValueError(f"retry[{suite}] payload contains no results")
-        retry_retained = retry_system.get("temp_dirs_retained")
-        if (initial_retained is None) != (retry_retained is None) or (
-            initial_retained is not None and bool(initial_retained) != bool(retry_retained)
-        ):
-            raise ValueError(
-                f"cannot merge retry[{suite}] with unequal temp-dir retention "
-                f"(initial={initial_retained}, retry={retry_retained})"
-            )
-        retry_commit = retry_system.get("commit")
-        if (
-            isinstance(initial_commit, str)
-            and initial_commit
-            and initial_commit != "unknown"
-            and isinstance(retry_commit, str)
-            and retry_commit
-            and retry_commit != "unknown"
-            and initial_commit != retry_commit
-        ):
-            raise ValueError(
-                f"cannot merge retry[{suite}] with mismatched commit "
-                f"(initial={initial_commit}, retry={retry_commit})"
-            )
-        for rec in retry_results:
-            if rec["suite"] != suite:
-                raise ValueError(
-                    f"retry[{suite}] contains record {rec['id']!r} from suite {rec['suite']!r}"
-                )
-        retry_ids = {rec["id"] for rec in retry_results}
-        expected_ids = initial_ids_by_suite[suite]
-        if retry_ids != expected_ids:
-            missing_ids = sorted(expected_ids - retry_ids)
-            extra_ids = sorted(retry_ids - expected_ids)
-            raise ValueError(
-                f"retry[{suite}] record IDs do not match initial results "
-                f"(missing={missing_ids}, extra={extra_ids})"
-            )
-        validated_retries[suite] = retry_results
-
-    retried_set = set(retried_suites)
-    merged_results: list[dict[str, Any]] = []
-    emitted_suites: set[str] = set()
-    for rec in initial_results:
-        suite = rec["suite"]
-        if suite in retried_set:
-            if suite not in emitted_suites:
-                merged_results.extend(validated_retries[suite])
-                emitted_suites.add(suite)
-        else:
-            merged_results.append(rec)
-
-    unmatched = retried_set - emitted_suites
-    if unmatched:
-        raise ValueError(
-            f"retried suite(s) {sorted(unmatched)} not present in initial results"
-        )
-
-    merged = dict(initial_data)
-    merged["system"] = dict(initial_system)
-    merged["results"] = merged_results
-    return merged
 
 
 def compare_payloads(
@@ -1489,10 +1757,49 @@ def compare_payloads(
     base_sha: str | None = None,
     head_sha: str | None = None,
     run_url: str | None = None,
-    retry_info: dict[str, Any] | None = None,
+    expected_suite: str | None = None,
 ) -> tuple[dict[str, Any], str]:
-    base_retained = base_data.get("system", {}).get("temp_dirs_retained")
-    head_retained = head_data.get("system", {}).get("temp_dirs_retained")
+    base_system, base_results = _validate_results_payload(base_data, "base")
+    head_system, head_results = _validate_results_payload(head_data, "head")
+
+    for key in ("suite", "smoke", "include_competitors"):
+        base_val = base_system.get(key)
+        head_val = head_system.get(key)
+        if base_val is not None and head_val is not None and base_val != head_val:
+            raise ValueError(
+                f"cannot compare runs with mismatched {key} (base={base_val!r}, head={head_val!r})"
+            )
+
+    validate_suite_completeness(
+        head_system,
+        head_results,
+        label="head",
+        suite_override=expected_suite,
+        ignore_allow_missing=True,
+    )
+    validate_suite_completeness(
+        base_system,
+        base_results,
+        label="base",
+        suite_override=expected_suite,
+        ignore_allow_missing=False,
+    )
+
+    base_nvme = base_system.get("nvme_backed")
+    head_nvme = head_system.get("nvme_backed")
+    if not isinstance(base_nvme, bool) or not isinstance(head_nvme, bool):
+        raise ValueError(
+            "base and head system payloads must declare boolean nvme_backed "
+            f"(base={base_nvme!r}, head={head_nvme!r})"
+        )
+    if base_nvme != head_nvme:
+        raise ValueError(
+            "cannot compare runs with mismatched nvme_backed topology "
+            f"(base={base_nvme}, head={head_nvme})"
+        )
+
+    base_retained = base_system.get("temp_dirs_retained")
+    head_retained = head_system.get("temp_dirs_retained")
     if (
         base_retained is not None
         and head_retained is not None
@@ -1509,7 +1816,7 @@ def compare_payloads(
     if not math.isfinite(min_abs_delta_ms) or min_abs_delta_ms < 0.0:
         raise ValueError(f"--min-abs-delta-ms must be finite and >= 0, got {min_abs_delta_ms}")
 
-    base_map = {rec["id"]: rec for rec in base_data["results"]}
+    base_map = {rec["id"]: rec for rec in base_results}
     comparisons: list[dict[str, Any]] = []
     seen_head_ids: set[str] = set()
     regressions = 0
@@ -1519,12 +1826,12 @@ def compare_payloads(
     gated_compared = 0
     informational_compared = 0
 
-    for head_rec in head_data["results"]:
+    for head_rec in head_results:
         rec_id = head_rec["id"]
         seen_head_ids.add(rec_id)
         base_rec = base_map.get(rec_id)
         if base_rec is None:
-            head_val = _require_finite_float(head_rec.get("value"), f"head {rec_id}")
+            head_val = _require_positive_float(head_rec.get("value"), f"head {rec_id}")
             informational = is_informational_record(head_rec)
             new_benches += 1
             comparisons.append(
@@ -1545,7 +1852,11 @@ def compare_payloads(
 
         informational = is_informational_record(head_rec) or is_informational_record(base_rec)
         base_val, head_val = resolve_comparable_values(base_rec, head_rec)
-        delta_pct = ((head_val - base_val) / base_val * 100.0) if base_val != 0 else 0.0
+        delta_pct = (head_val - base_val) / base_val * 100.0
+        if not math.isfinite(delta_pct):
+            raise ValueError(
+                f"non-finite delta_pct for {rec_id}: base={base_val}, head={head_val}"
+            )
         abs_delta = abs(head_val - base_val)
         higher = bool(head_rec["higher_is_better"])
         if informational:
@@ -1555,7 +1866,12 @@ def compare_payloads(
             gated_compared += 1
             unit = head_rec["unit"]
             if unit == "ns":
-                above_noise_floor = abs_delta >= min_abs_delta_ns
+                effective_min_ns = (
+                    max(min_abs_delta_ns, TOKIO_TIMER_MIN_ABS_DELTA_NS.get(rec_id, 0.0))
+                    if min_abs_delta_ns > 0.0
+                    else 0.0
+                )
+                above_noise_floor = abs_delta >= effective_min_ns
             elif unit == "ms":
                 above_noise_floor = abs_delta >= min_abs_delta_ms
             else:
@@ -1594,11 +1910,11 @@ def compare_payloads(
             }
         )
 
-    for base_rec in base_data["results"]:
+    for base_rec in base_results:
         rec_id = base_rec["id"]
         if rec_id in seen_head_ids:
             continue
-        base_val = _require_finite_float(base_rec.get("value"), f"base {rec_id}")
+        base_val = _require_positive_float(base_rec.get("value"), f"base {rec_id}")
         informational = is_informational_record(base_rec)
         missing_benches += 1
         comparisons.append(
@@ -1616,9 +1932,9 @@ def compare_payloads(
             }
         )
 
-    system = head_data["system"]
-    resolved_base_sha = (base_sha or base_data["system"].get("commit", "base"))[:10]
-    resolved_head_sha = (head_sha or system.get("commit", "head"))[:10]
+    system = head_system
+    resolved_base_sha = (base_sha or str(base_system.get("commit", "base")))[:10]
+    resolved_head_sha = (head_sha or str(system.get("commit", "head")))[:10]
     compared = len(comparisons) - new_benches - missing_benches
     if regressions > 0 and missing_benches > 0:
         status_badge = (
@@ -1630,10 +1946,10 @@ def compare_payloads(
     elif missing_benches > 0:
         status_badge = f"⚠️ {missing_benches} missing benchmark(s)"
     elif compared == 0:
-        status_badge = f"ℹ️ Insufficient baseline coverage (0 comparable, {new_benches} new)"
+        status_badge = f"⚠️ Insufficient baseline coverage (0 comparable, {new_benches} new)"
     elif gated_compared == 0:
         status_badge = (
-            f"ℹ️ No gated benchmarks compared (0 gated, {informational_compared} informational)"
+            f"⚠️ No gated benchmarks compared (0 gated, {informational_compared} informational)"
         )
     elif informational_compared > 0:
         status_badge = (
@@ -1651,54 +1967,18 @@ def compare_payloads(
         ),
         "",
         (
-            f"- **Host:** `{system['arch']}` · `{system['cpu_count']}` CPUs "
-            f"(`{system['cpu_model']}`) · `nvme_backed={system['nvme_backed']}`"
+            f"- **Host:** `{system.get('arch', 'unknown')}` · `{system.get('cpu_count', 'unknown')}` CPUs "
+            f"(`{system.get('cpu_model', 'unknown')}`) · `nvme_backed={system['nvme_backed']}`"
         ),
     ]
     if run_url:
         lines.append(f"- **Workflow run:** {run_url}")
     if informational_compared > 0:
         lines.append(
-            "- **Gating:** `p99` and `drop` metrics (`ℹ️`) are informational for "
-            "regressions/improvements (missing metrics still fail CI)."
+            "- **Gating:** Most `p99`, `drop`, and `shutdown` metrics (`ℹ️`) are informational "
+            "for regressions/improvements (`net_straggler_raced` `p99` is gated; missing metrics "
+            "and 0 gated comparisons still fail CI)."
         )
-
-    confirmation_retry_json: dict[str, Any] | None = None
-    if retry_info is not None:
-        retried_suites = list(retry_info["retried_suites"])
-        initial_regs = list(retry_info["initial_regressions"])
-        cleared = regressions == 0 and missing_benches == 0
-        confirmation_retry_json = {
-            "retried_suites": retried_suites,
-            "cleared": cleared,
-            "initial_regressions": initial_regs,
-        }
-        suites_label = ", ".join(f"`{suite}`" for suite in retried_suites)
-        if cleared:
-            preview_parts: list[str] = []
-            for reg in initial_regs[:3]:
-                delta = reg.get("delta_pct")
-                sign = "+" if isinstance(delta, (int, float)) and delta >= 0 else ""
-                delta_txt = f" {sign}{delta:.1f}%" if isinstance(delta, (int, float)) else ""
-                preview_parts.append(f"`{reg['name']}`{delta_txt}")
-            if len(initial_regs) > 3:
-                preview_parts.append(f"+{len(initial_regs) - 3} more")
-            preview = f" ({', '.join(preview_parts)})" if preview_parts else ""
-            lines.append(
-                f"- **Same-host confirmation retry:** Re-ran {suites_label} symmetrically "
-                f"(`base` + `head`) on the same host after initial run flagged "
-                f"{len(initial_regs)} regression(s){preview}. The retry did not reproduce the "
-                "regression (`0` regressions; initial comparison saved in "
-                "`comparison-initial.md`)."
-            )
-        else:
-            lines.append(
-                f"- **Same-host confirmation retry:** Re-ran {suites_label} symmetrically "
-                f"(`base` + `head`) on the same host after initial run flagged "
-                f"{len(initial_regs)} regression(s); confirmation **failed** "
-                f"(`{regressions}` regression(s), `{missing_benches}` missing; "
-                "initial comparison saved in `comparison-initial.md`)."
-            )
     lines.append("")
 
     for suite_key, title in [
@@ -1752,8 +2032,6 @@ def compare_payloads(
         "missing": missing_benches,
         "comparisons": comparisons,
     }
-    if confirmation_retry_json is not None:
-        summary_json["confirmation_retry"] = confirmation_retry_json
     return summary_json, markdown
 
 
@@ -1765,6 +2043,7 @@ def _compare_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "base_sha": args.base_sha,
         "head_sha": args.head_sha,
         "run_url": args.run_url,
+        "expected_suite": getattr(args, "expected_suite", None),
     }
 
 
@@ -1772,19 +2051,16 @@ def _finalize_compare_outputs(
     args: argparse.Namespace,
     summary_json: dict[str, Any],
     markdown: str,
-    *,
-    extra_json_outputs: tuple[tuple[str | None, dict[str, Any]], ...] = (),
 ) -> int:
-    # Write auxiliary outputs and Markdown before writing `out_json` last via atomic replace so
-    # callers can treat a freshly created `out_json` as proof that all outputs completed cleanly.
-    for out_path, payload in extra_json_outputs:
-        if out_path:
-            _atomic_write_text(Path(out_path), json.dumps(payload, indent=2) + "\n")
+    # Write Markdown before writing `out_json` last via atomic replace so callers can treat a
+    # freshly created `out_json` as proof that all outputs completed cleanly.
     _atomic_write_text(Path(args.out_md), markdown)
     _atomic_write_text(Path(args.out_json), json.dumps(summary_json, indent=2) + "\n")
     print(markdown)
     if bool(getattr(args, "fail_on_regression", False)) and (
-        summary_json["regressions"] > 0 or summary_json["missing"] > 0
+        summary_json["regressions"] > 0
+        or summary_json["missing"] > 0
+        or summary_json["gated_compared"] == 0
     ):
         return 1
     return 0
@@ -1799,80 +2075,6 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return _finalize_compare_outputs(args, summary_json, markdown)
 
 
-def cmd_regressed_suites(args: argparse.Namespace) -> int:
-    comparison = json.loads(Path(args.comparison).read_text(encoding="utf-8"))
-    suites = extract_regressed_suites(comparison)
-    if suites:
-        print(" ".join(suites))
-    return 0
-
-
-def cmd_confirm_retry(args: argparse.Namespace) -> int:
-    initial_comparison = json.loads(Path(args.initial_comparison).read_text(encoding="utf-8"))
-    expected_suites = extract_regressed_suites(initial_comparison)
-    if not expected_suites:
-        raise ValueError(
-            "initial comparison is not eligible for confirmation retry "
-            "(requires regressions > 0 and missing == 0)"
-        )
-
-    def load_suite_map(specs: list[str], flag_name: str) -> dict[str, dict[str, Any]]:
-        loaded: dict[str, dict[str, Any]] = {}
-        for spec in specs:
-            suite, path = parse_suite_path_arg(spec)
-            if suite in loaded:
-                raise ValueError(f"duplicate suite {suite!r} in {flag_name}")
-            loaded[suite] = json.loads(path.read_text(encoding="utf-8"))
-        return loaded
-
-    retry_base_by_suite = load_suite_map(args.retry_base or [], "--retry-base")
-    retry_head_by_suite = load_suite_map(args.retry_head or [], "--retry-head")
-    if set(retry_base_by_suite) != set(expected_suites):
-        raise ValueError(
-            f"--retry-base suites {sorted(retry_base_by_suite)} do not match "
-            f"initial regressed suites {expected_suites}"
-        )
-    if set(retry_head_by_suite) != set(expected_suites):
-        raise ValueError(
-            f"--retry-head suites {sorted(retry_head_by_suite)} do not match "
-            f"initial regressed suites {expected_suites}"
-        )
-
-    initial_base = json.loads(Path(args.initial_base).read_text(encoding="utf-8"))
-    initial_head = json.loads(Path(args.initial_head).read_text(encoding="utf-8"))
-    confirmed_base = merge_suite_results(initial_base, retry_base_by_suite, expected_suites)
-    confirmed_head = merge_suite_results(initial_head, retry_head_by_suite, expected_suites)
-
-    initial_regs = [
-        {
-            "id": entry["id"],
-            "suite": entry["suite"],
-            "name": entry["name"],
-            "unit": entry.get("unit"),
-            "base": entry.get("base"),
-            "head": entry.get("head"),
-            "delta_pct": entry.get("delta_pct"),
-        }
-        for entry in initial_comparison["comparisons"]
-        if entry.get("status") == "regression"
-    ]
-    summary_json, markdown = compare_payloads(
-        confirmed_base,
-        confirmed_head,
-        **_compare_kwargs_from_args(args),
-        retry_info={
-            "retried_suites": expected_suites,
-            "initial_regressions": initial_regs,
-        },
-    )
-    return _finalize_compare_outputs(
-        args,
-        summary_json,
-        markdown,
-        extra_json_outputs=((args.out_base, confirmed_base), (args.out_head, confirmed_head)),
-    )
-
-
 def _add_compare_arguments(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--out-md", required=True)
     subparser.add_argument("--out-json", required=True)
@@ -1883,6 +2085,11 @@ def _add_compare_arguments(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--base-sha", default=None)
     subparser.add_argument("--head-sha", default=None)
     subparser.add_argument("--run-url", default=None)
+    subparser.add_argument(
+        "--expected-suite",
+        choices=["all", "micro", "workloads", "nvme"],
+        default=None,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1926,14 +2133,7 @@ def build_parser() -> argparse.ArgumentParser:
         "check-paired-retention",
         help="print true when paired base/head runs can symmetrically retain NVMe temp dirs",
     )
-    pair_p.add_argument("--base-target-dir", required=True)
-    pair_p.add_argument("--head-target-dir", required=True)
     pair_p.add_argument("--nvme-dirs", required=True, help="colon-separated NVMe mount directories")
-    pair_p.add_argument(
-        "--suite",
-        choices=["all", "micro", "workloads", "nvme"],
-        default="all",
-    )
     pair_p.set_defaults(func=cmd_check_paired_retention)
 
     pre_p = sub.add_parser(
@@ -1960,37 +2160,6 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--head", required=True)
     _add_compare_arguments(cmp_p)
     cmp_p.set_defaults(func=cmd_compare)
-
-    reg_p = sub.add_parser(
-        "regressed-suites",
-        help="print space-separated regressed suites eligible for same-host confirmation retry",
-    )
-    reg_p.add_argument("--comparison", required=True)
-    reg_p.set_defaults(func=cmd_regressed_suites)
-
-    conf_p = sub.add_parser(
-        "confirm-retry",
-        help="merge symmetric paired retry results for regressed suites and re-run comparison",
-    )
-    conf_p.add_argument("--initial-base", required=True)
-    conf_p.add_argument("--initial-head", required=True)
-    conf_p.add_argument("--initial-comparison", required=True)
-    conf_p.add_argument(
-        "--retry-base",
-        action="append",
-        required=True,
-        help="repeatable SUITE=PATH for symmetric base confirmation results",
-    )
-    conf_p.add_argument(
-        "--retry-head",
-        action="append",
-        required=True,
-        help="repeatable SUITE=PATH for symmetric head confirmation results",
-    )
-    conf_p.add_argument("--out-base", default=None)
-    conf_p.add_argument("--out-head", default=None)
-    _add_compare_arguments(conf_p)
-    conf_p.set_defaults(func=cmd_confirm_retry)
 
     return parser
 

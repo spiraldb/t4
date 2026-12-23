@@ -1,6 +1,6 @@
 # Polls `main` once per day (06:17 UTC) and dispatches `benchmarks.yml` when `main` HEAD has moved
-# on benchmark-relevant paths since the last successful `main` run. Caps post-merge bare-metal
-# runs to at most once per 24 hours and keeps `benchmarks.yml` free of skipped no-op runs.
+# on benchmark-relevant paths since the last successful full-suite `main` run. Caps post-merge
+# bare-metal runs to at most once per 24 hours and keeps `benchmarks.yml` free of skipped no-op runs.
 
 name: Benchmarks Trigger
 
@@ -45,22 +45,60 @@ jobs:
           done
 
           runs_json="$(gh api "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&per_page=50")"
-          attempted_runs_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and .conclusion != "cancelled" and .conclusion != "skipped")'
-
-          already_ran="$(jq -r --arg sha "${head_sha}" \
-            "[${attempted_runs_filter} | select(.head_sha == \$sha)] | any" \
-            <<< "${runs_json}")"
-          if [[ "${already_ran}" == "true" ]]; then
-            echo "main HEAD ${head_sha} already has a Benchmarks run; skipping."
-            exit 0
-          fi
+          # Only gated paired full-suite runs (`[suite=all]` and `[paired]` without `[advisory]`)
+          # suppress today's scheduled comparison or advance the daily reference commit. An
+          # `[unpaired]` manual run must never suppress the daily scheduled paired comparison.
+          paired_full_suite_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and ((.display_title // "") | (contains("[suite=all]") and contains("[paired]") and (contains("[advisory]") | not))))'
+          bootstrap_full_suite_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and ((.display_title // "") | (contains("[suite=all]") and (contains("[advisory]") | not))))'
 
           # Query status=success directly so failed runs can never push the last successful
-          # main baseline out of the pagination window.
-          success_json="$(gh api "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&status=success&per_page=20")"
-          last_sha="$(jq -r \
-            '[.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "push")] | .[0].head_sha // ""' \
-            <<< "${success_json}")"
+          # paired full-suite main reference out of the pagination window, and confirm its
+          # benchmark job actually ran and succeeded (not skipped).
+          success_json="$(gh api "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&status=success&per_page=50")"
+          find_last_successful_sha() {
+            local filter="$1"
+            local exclude_sha="${2:-}"
+            local run_id candidate_sha bench_ok
+            while IFS=$'\t' read -r run_id candidate_sha; do
+              [[ -n "${run_id}" && -n "${candidate_sha}" ]] || continue
+              if [[ -n "${exclude_sha}" && "${candidate_sha}" == "${exclude_sha}" ]]; then
+                continue
+              fi
+              bench_ok="$(gh api "repos/${GH_REPO}/actions/runs/${run_id}/jobs" \
+                --jq '[.jobs[] | select((.name | startswith("Spot Metal Benchmarks")) and .conclusion == "success")] | length > 0' \
+                2>/dev/null || echo "false")"
+              if [[ "${bench_ok}" == "true" ]]; then
+                echo "${candidate_sha}"
+                return 0
+              fi
+            done < <(jq -r \
+              "[${filter} | select(.conclusion == \"success\")] | .[] | \"\(.id)\t\(.head_sha)\"" \
+              <<< "${success_json}")
+          }
+
+          last_sha="$(find_last_successful_sha "${paired_full_suite_filter}")"
+          if [[ -z "${last_sha}" ]]; then
+            # Bootstrap fallback when no `[paired]` run exists yet: pick the latest successful
+            # full-suite run on an older commit so the next daily run becomes `[paired]`.
+            last_sha="$(find_last_successful_sha "${bootstrap_full_suite_filter}" "${head_sha}")"
+          fi
+
+          already_ran="$(jq -r --arg sha "${head_sha}" \
+            "[${paired_full_suite_filter} | select(.conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \$sha)] | any" \
+            <<< "${runs_json}")"
+          if [[ "${already_ran}" == "true" ]]; then
+            echo "main HEAD ${head_sha} already has a paired full-suite Benchmarks run; skipping."
+            exit 0
+          fi
+          if [[ -z "${last_sha}" ]]; then
+            bootstrap_ran="$(jq -r --arg sha "${head_sha}" \
+              "[${bootstrap_full_suite_filter} | select(.conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \$sha)] | any" \
+              <<< "${runs_json}")"
+            if [[ "${bootstrap_ran}" == "true" ]]; then
+              echo "main HEAD ${head_sha} already has a bootstrap full-suite Benchmarks run with no prior reference; skipping."
+              exit 0
+            fi
+          fi
           if [[ -n "${last_sha}" ]]; then
             if compare_json="$(gh api "repos/${GH_REPO}/compare/${last_sha}...${head_sha}" 2>/dev/null)"; then
               changed_relevant="$(jq -r '
@@ -85,7 +123,7 @@ jobs:
             fi
           fi
 
-          dispatch_args=(-f ref="main")
+          dispatch_args=(-f ref="main" -f "inputs[suite]=all")
           if [[ -n "${last_sha}" ]]; then
             echo "Dispatching benchmarks.yml for main (${head_sha}, compare_base=${last_sha})..."
             dispatch_args+=(-f "inputs[compare_base]=${last_sha}")

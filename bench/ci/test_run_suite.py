@@ -148,6 +148,35 @@ shared_reads                      fastest       │ slowest       │ median    
         self.assertEqual(shared_records[0]["metric"], "median_ns")
         self.assertEqual(shared_records[0]["value"], 150.0)
 
+    def test_malformed_divan_rows_fail_closed(self) -> None:
+        header = (
+            "Timer precision: 41 ns\n"
+            "cache_paths   fastest │ slowest │ median │ mean │ samples │ iters\n"
+        )
+        malformed_rows = [
+            # Truncated column count (< 6).
+            "╰─ warm_ram_4k  100 ns │ 200 ns │ 150 ns │ 160 ns\n",
+            # Missing leaf name or fastest timing token (< 3 head parts).
+            "╰─ warm_ram_4k  │ 200 ns │ 150 ns │ 160 ns │ 10 │ 10\n",
+            # Unparseable timing token (NaN / unknown unit / text).
+            "╰─ warm_ram_4k  100 ns │ 200 ns │ nan ns │ 160 ns │ 10 │ 10\n",
+            "╰─ warm_ram_4k  100 ns │ 200 ns │ 150 ps │ 160 ns │ 10 │ 10\n",
+            "╰─ warm_ram_4k  bad ns │ 200 ns │ 150 ns │ 160 ns │ 10 │ 10\n",
+            # Non-positive primary timing.
+            "╰─ warm_ram_4k  0 ns   │ 0 ns   │ 0 ns   │ 0 ns   │ 10 │ 10\n",
+            # Malformed samples/iters counts.
+            "╰─ warm_ram_4k  100 ns │ 200 ns │ 150 ns │ 160 ns │ abc │ 10\n",
+            "╰─ warm_ram_4k  100 ns │ 200 ns │ 150 ns │ 160 ns │ 10 │ xyz\n",
+            # Duplicate benchmark leaf ID.
+            (
+                "├─ warm_ram_4k  100 ns │ 200 ns │ 150 ns │ 160 ns │ 10 │ 10\n"
+                "╰─ warm_ram_4k  100 ns │ 200 ns │ 150 ns │ 160 ns │ 10 │ 10\n"
+            ),
+        ]
+        for row in malformed_rows:
+            with self.assertRaises(ValueError, msg=f"must reject malformed row: {row!r}"):
+                run_suite.parse_divan_output("cache_paths", header + row)
+
 
 class TestParseDiskRestartCsv(unittest.TestCase):
     def test_two_row_restart_emits_compacted_build_and_live_log_replay(self) -> None:
@@ -342,6 +371,143 @@ class TestParseTierWorkloadJson(unittest.TestCase):
         self.assertTrue(
             run_suite.is_informational_record(by_id["workloads/compaction_path_churn/p99_ns"])
         )
+
+    def test_parses_compaction_durability_and_net_straggler_raced_gated_p99(self) -> None:
+        payload = [
+            {
+                "case": "compaction_path_churn",
+                "ops": 128,
+                "asked_bytes": 134217728,
+                "fetched_bytes": 134217728,
+                "source_gets": 128,
+                "elapsed_ms": 90.0,
+                "gb_per_s": 1.491,
+                "durable_gb_per_s": 1.436,
+                "durable_cpu_seconds": 0.45,
+                "ops_per_s": 1422.22,
+                "p50_ns": 3200000,
+                "p99_ns": 7800000,
+                "max_ns": 12000000,
+                "cpu_seconds": 0.42,
+                "shutdown_ms": 3.456789,
+                "resident_paths": 16,
+            },
+            {
+                "case": "net_straggler_raced",
+                "ops": 128,
+                "asked_bytes": 134217728,
+                "fetched_bytes": 142606336,
+                "source_gets": 136,
+                "elapsed_ms": 57.6,
+                "gb_per_s": 2.329,
+                "ops_per_s": 2221.15,
+                "p50_ns": 3196936,
+                "p99_ns": 8550472,
+                "max_ns": 8621114,
+                "cpu_seconds": 0.01,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path = Path(tmp) / "tier_workload.json"
+            json_path.write_text(json.dumps(payload), encoding="utf-8")
+            records = run_suite.parse_tier_workload_json(json_path)
+
+            for bad_p99 in (None, 0, -5, float("nan"), float("inf")):
+                bad_straggler = Path(tmp) / "bad_straggler.json"
+                bad_straggler.write_text(
+                    json.dumps([dict(payload[1], p99_ns=bad_p99)]), encoding="utf-8"
+                )
+                with self.assertRaises(ValueError):
+                    run_suite.parse_tier_workload_json(bad_straggler)
+
+            # Non-straggler NaN/Inf values must be rejected during parsing, never silently dropped.
+            for field in ("p99_ns", "gb_per_s", "durable_gb_per_s", "cpu_seconds", "shutdown_ms"):
+                for bad_val in (float("nan"), float("inf"), float("-inf")):
+                    bad_nonfinite = Path(tmp) / f"bad_{field}.json"
+                    bad_nonfinite.write_text(
+                        json.dumps([dict(payload[0], **{field: bad_val})]), encoding="utf-8"
+                    )
+                    with self.assertRaises(ValueError):
+                        run_suite.parse_tier_workload_json(bad_nonfinite)
+
+            # Workload counter fields must be finite non-negative integers (never NaN/Inf/bool/negative).
+            for counter_field in (
+                "source_gets",
+                "fetched_bytes",
+                "asked_bytes",
+                "ops",
+                "resident_paths",
+            ):
+                for bad_val in (float("nan"), float("inf"), float("-inf"), -1, 1.5, True, "bad"):
+                    bad_counter = Path(tmp) / f"bad_counter_{counter_field}.json"
+                    bad_counter.write_text(
+                        json.dumps([dict(payload[0], **{counter_field: bad_val})]),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(
+                        ValueError, msg=f"must reject {counter_field}={bad_val!r}"
+                    ):
+                        run_suite.parse_tier_workload_json(bad_counter)
+
+            bad_shutdown = Path(tmp) / "bad_shutdown.json"
+            bad_shutdown.write_text(
+                json.dumps([dict(payload[0], shutdown_ms=0.0)]), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "must be > 0"):
+                run_suite.parse_tier_workload_json(bad_shutdown)
+
+            bad_cold_csv = Path(tmp) / "bad_cold.csv"
+            bad_cold_csv.write_text(
+                "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,misses,wrong,source_gets\n"
+                "T4,t4,1,8,4,0.5,nan,100.0,250.0,400.0,0,0,0\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                run_suite.parse_cold_reads_csv(bad_cold_csv, "t4")
+
+            bad_restart_csv = Path(tmp) / "bad_restart.csv"
+            bad_restart_csv.write_text(
+                "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\n"
+                "64m-files,1,8192,64,1,4096,1.0,nan,0\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                run_suite.parse_disk_restart_csv(bad_restart_csv, "64m-files")
+
+        by_id = {r["id"]: r for r in records}
+        self.assertIn("workloads/compaction_path_churn/durable_gb_per_s", by_id)
+        durable = by_id["workloads/compaction_path_churn/durable_gb_per_s"]
+        self.assertEqual(durable["value"], 1.436)
+        self.assertEqual(durable["unit"], "GB/s")
+        self.assertTrue(durable["higher_is_better"])
+        self.assertFalse(run_suite.is_informational_record(durable))
+        self.assertEqual(durable["details"]["shutdown_ms"], 3.456789)
+        self.assertEqual(durable["details"]["cpu_seconds"], 0.45)
+        self.assertEqual(durable["details"]["resident_paths"], 16)
+
+        self.assertIn("workloads/compaction_path_churn/shutdown_ms", by_id)
+        self.assertEqual(by_id["workloads/compaction_path_churn/shutdown_ms"]["value"], 3.456789)
+        self.assertTrue(
+            run_suite.is_informational_record(by_id["workloads/compaction_path_churn/shutdown_ms"])
+        )
+        self.assertEqual(
+            by_id["workloads/compaction_path_churn/gb_per_s"]["details"]["shutdown_ms"], 3.456789
+        )
+        self.assertEqual(
+            by_id["workloads/compaction_path_churn/gb_per_s"]["details"]["resident_paths"], 16
+        )
+
+        # net_straggler_raced p99_ns MUST be gated (not informational).
+        straggler_p99 = by_id["workloads/net_straggler_raced/p99_ns"]
+        self.assertFalse(run_suite.is_informational_record(straggler_p99))
+        self.assertEqual(straggler_p99["details"]["source_gets"], 136)
+
+        md = run_suite.render_summary_markdown(
+            make_results_payload("abcdef1234", records)["system"], records, 5.0
+        )
+        self.assertIn("shutdown 3.46 ms", md)
+        self.assertIn("resident 16", md)
+        self.assertIn("durable throughput", md)
 
 
 class TestCmdCompare(unittest.TestCase):
@@ -636,6 +802,38 @@ class TestCmdCompare(unittest.TestCase):
         )
         self.assertEqual(by_id_reg["workloads/compaction_path_churn/p99_ns"]["status"], "info")
 
+        # durable_gb_per_s is treated as new against legacy main (preserving batch gb_per_s
+        # continuity) and gates durable regressions once present on both base and head.
+        durable_rec = {
+            "id": "workloads/compaction_path_churn/durable_gb_per_s",
+            "suite": "workloads",
+            "name": "tier_workload::compaction_path_churn (durable throughput)",
+            "metric": "durable_gb_per_s",
+            "value": 3.2,
+            "unit": "GB/s",
+            "higher_is_better": True,
+        }
+        rc_dur_new, summary_dur_new, _ = self._run_compare(
+            paired_base, paired_base + [durable_rec], fail_on_regression=True
+        )
+        self.assertEqual(rc_dur_new, 0)
+        self.assertEqual(summary_dur_new["new"], 1)
+        dur_new_by_id = {c["id"]: c for c in summary_dur_new["comparisons"]}
+        self.assertTrue(dur_new_by_id["workloads/compaction_path_churn/durable_gb_per_s"]["gated"])
+
+        rc_dur_reg, summary_dur_reg, _ = self._run_compare(
+            paired_base + [durable_rec],
+            paired_base + [dict(durable_rec, value=2.5)],  # -21.9% durable regression
+            fail_on_regression=True,
+        )
+        self.assertEqual(rc_dur_reg, 1)
+        self.assertEqual(summary_dur_reg["regressions"], 1)
+        dur_reg_by_id = {c["id"]: c for c in summary_dur_reg["comparisons"]}
+        self.assertEqual(
+            dur_reg_by_id["workloads/compaction_path_churn/durable_gb_per_s"]["status"],
+            "regression",
+        )
+
     def test_missing_benchmark_is_reported_and_fails_gate(self) -> None:
         base = [
             {
@@ -795,14 +993,20 @@ class TestCmdCompare(unittest.TestCase):
         self.assertIn("ℹ️", md)
         self.assertNotIn("🔴", md)
 
-        # Informational-only comparison does not claim gated pass.
+        # Informational-only comparison fails closed under --fail-on-regression (gated_compared == 0).
         rc_info_only, summary_info_only, md_info_only = self._run_compare(
             [base[1]], [head[1]], fail_on_regression=True
         )
-        self.assertEqual(rc_info_only, 0)
+        self.assertEqual(rc_info_only, 1)
         self.assertEqual(summary_info_only["gated_compared"], 0)
         self.assertEqual(summary_info_only["informational"], 1)
-        self.assertIn("No gated benchmarks compared", md_info_only)
+        self.assertIn("⚠️ No gated benchmarks compared", md_info_only)
+
+        # Without --fail-on-regression, informational-only comparison still writes report and returns 0.
+        rc_info_advisory, _, _ = self._run_compare(
+            [base[1]], [head[1]], fail_on_regression=False
+        )
+        self.assertEqual(rc_info_advisory, 0)
 
         # Missing informational metric still fails --fail-on-regression (catches broken parsers).
         rc_missing, summary_missing, _ = self._run_compare(
@@ -924,6 +1128,341 @@ class TestCmdCompare(unittest.TestCase):
         mismatched_head = [dict(mismatched_base[0], metric="mean_ns", value=1100.0)]
         with self.assertRaisesRegex(ValueError, "incompatible metrics"):
             self._run_compare(mismatched_base, mismatched_head, fail_on_regression=True)
+
+        # Zero value inside details.mean_ns cannot pass alignment validation.
+        zero_detail_base = [dict(legacy_base[0], details={"mean_ns": 0.0})]
+        with self.assertRaisesRegex(ValueError, "incompatible metrics"):
+            self._run_compare(zero_detail_base, head_without_median, fail_on_regression=True)
+
+    def test_compare_validates_duplicates_nonpositive_nvme_topology_and_empty_payloads(
+        self,
+    ) -> None:
+        valid_rec = {
+            "id": "micro/cache_paths/warm_ram_read/4096",
+            "suite": "micro",
+            "name": "cache_paths::warm_ram_read/4096",
+            "metric": "median_ns",
+            "value": 200.0,
+            "unit": "ns",
+            "higher_is_better": False,
+        }
+
+        # Duplicate record IDs in base or head must be rejected up front.
+        with self.assertRaisesRegex(ValueError, "base payload has duplicate record id"):
+            self._run_compare([valid_rec, dict(valid_rec, value=250.0)], [valid_rec])
+        with self.assertRaisesRegex(ValueError, "head payload has duplicate record id"):
+            self._run_compare([valid_rec], [valid_rec, dict(valid_rec, value=250.0)])
+
+        # Zero or negative latency/throughput values (e.g. 0 -> 120) must be rejected up front.
+        for bad_val in (0, 0.0, -1.0, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "base .* must be"):
+                self._run_compare([dict(valid_rec, value=bad_val)], [dict(valid_rec, value=120.0)])
+            with self.assertRaisesRegex(ValueError, "head .* must be"):
+                self._run_compare([dict(valid_rec, value=120.0)], [dict(valid_rec, value=bad_val)])
+
+        # Empty results list in base or head must be rejected up front.
+        with self.assertRaisesRegex(ValueError, "base payload contains no results"):
+            self._run_compare([], [valid_rec], fail_on_regression=True)
+        with self.assertRaisesRegex(ValueError, "head payload contains no results"):
+            self._run_compare([valid_rec], [], fail_on_regression=True)
+
+        # Mismatched or non-boolean nvme_backed topology must be rejected up front.
+        base_nvme = make_results_payload("1111111111", [valid_rec])
+        head_tmp = make_results_payload("2222222222", [valid_rec])
+        head_tmp["system"]["nvme_backed"] = False
+        with self.assertRaisesRegex(ValueError, "mismatched nvme_backed topology"):
+            run_suite.compare_payloads(base_nvme, head_tmp)
+
+        head_missing_nvme = make_results_payload("2222222222", [valid_rec])
+        del head_missing_nvme["system"]["nvme_backed"]
+        with self.assertRaisesRegex(ValueError, "boolean nvme_backed"):
+            run_suite.compare_payloads(base_nvme, head_missing_nvme)
+
+        # Disjoint base/head sets (gated_compared == 0) fail closed under --fail-on-regression.
+        other_rec = dict(
+            valid_rec,
+            id="micro/cache_paths/try_read_memory_miss",
+            name="cache_paths::try_read_memory_miss",
+        )
+        rc_disjoint, summary_disjoint, _ = self._run_compare(
+            [valid_rec], [other_rec], fail_on_regression=True
+        )
+        self.assertEqual(rc_disjoint, 1)
+        self.assertEqual(summary_disjoint["gated_compared"], 0)
+        self.assertEqual(summary_disjoint["missing"], 1)
+
+    def test_net_straggler_raced_p99_regression_fails_gate_even_with_flat_p50(self) -> None:
+        base = [
+            {
+                "id": "workloads/net_straggler_raced/p50_ns",
+                "suite": "workloads",
+                "name": "tier_workload::net_straggler_raced (p50)",
+                "metric": "p50_ns",
+                "value": 3_200_000.0,
+                "unit": "ns",
+                "higher_is_better": False,
+            },
+            {
+                "id": "workloads/net_straggler_raced/p99_ns",
+                "suite": "workloads",
+                "name": "tier_workload::net_straggler_raced (p99)",
+                "metric": "p99_ns",
+                "value": 8_550_000.0,
+                "unit": "ns",
+                "higher_is_better": False,
+            },
+        ]
+        # Broken straggler racing leaves p50 flat while p99 regresses to 42 ms.
+        head = [
+            dict(base[0], value=3_200_000.0),
+            dict(base[1], value=42_000_000.0),
+        ]
+        rc, summary, md = self._run_compare(base, head, fail_on_regression=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(summary["regressions"], 1)
+        self.assertEqual(summary["gated_compared"], 2)
+        self.assertEqual(summary["informational"], 0)
+        by_id = {c["id"]: c for c in summary["comparisons"]}
+        self.assertTrue(by_id["workloads/net_straggler_raced/p99_ns"]["gated"])
+        self.assertEqual(by_id["workloads/net_straggler_raced/p99_ns"]["status"], "regression")
+        self.assertIn("🔴", md)
+
+        # A single 1 ms Tokio timer-wheel tick (7.46 ms -> 8.58 ms, +1.12 ms = +15.0%) stays
+        # below the 1.5 ms timer-wheel quantization floor, while a +2.0 ms degradation fails.
+        tick_base = [
+            dict(base[0], value=3_180_000.0),
+            dict(base[1], value=7_460_000.0),
+        ]
+        tick_head = [
+            dict(base[0], value=3_190_000.0),
+            dict(base[1], value=8_580_000.0),
+        ]
+        rc_tick, summary_tick, _ = self._run_compare(
+            tick_base, tick_head, fail_on_regression=True
+        )
+        self.assertEqual(rc_tick, 0)
+        self.assertEqual(summary_tick["regressions"], 0)
+
+        degraded_head = [
+            dict(base[0], value=3_200_000.0),
+            dict(base[1], value=10_550_000.0),
+        ]
+        rc_deg, summary_deg, _ = self._run_compare(
+            base, degraded_head, fail_on_regression=True
+        )
+        self.assertEqual(rc_deg, 1)
+        self.assertEqual(summary_deg["regressions"], 1)
+
+    def test_net_straggler_raced_requires_p99_whenever_p50_is_present(self) -> None:
+        p50 = {
+            "id": "workloads/net_straggler_raced/p50_ns",
+            "suite": "workloads",
+            "name": "tier_workload::net_straggler_raced (p50)",
+            "metric": "p50_ns",
+            "value": 3_200_000.0,
+            "unit": "ns",
+            "higher_is_better": False,
+        }
+        p99 = {
+            "id": "workloads/net_straggler_raced/p99_ns",
+            "suite": "workloads",
+            "name": "tier_workload::net_straggler_raced (p99)",
+            "metric": "p99_ns",
+            "value": 8_550_000.0,
+            "unit": "ns",
+            "higher_is_better": False,
+        }
+        # Missing p99_ns on head, base, or both must fail payload validation.
+        with self.assertRaisesRegex(ValueError, "head payload.*missing required.*p99_ns"):
+            self._run_compare([p50, p99], [p50], fail_on_regression=True)
+        with self.assertRaisesRegex(ValueError, "base payload.*missing required.*p99_ns"):
+            self._run_compare([p50], [p50, p99], fail_on_regression=True)
+        with self.assertRaisesRegex(ValueError, "base payload.*missing required.*p99_ns"):
+            self._run_compare([p50], [p50], fail_on_regression=True)
+
+        # NaN / Inf / non-positive p99_ns must also fail payload validation.
+        for bad_val in (float("nan"), float("inf"), 0.0, -1.0):
+            with self.assertRaises(ValueError):
+                self._run_compare([p50, p99], [p50, dict(p99, value=bad_val)])
+            with self.assertRaises(ValueError):
+                self._run_compare([p50, dict(p99, value=bad_val)], [p50, p99])
+
+    def _make_full_suite_records(
+        self,
+        *,
+        suite: str = "all",
+        smoke: bool = False,
+        include_competitors: bool = False,
+    ) -> list[dict[str, Any]]:
+        selected = set(run_suite.VALID_SUITES) if suite == "all" else {suite}
+        records: list[dict[str, Any]] = []
+        if "micro" in selected:
+            for bench_ids in run_suite.EXPECTED_MICRO_IDS_BY_BENCH.values():
+                for rec_id in sorted(bench_ids):
+                    records.append(
+                        {
+                            "id": rec_id,
+                            "suite": "micro",
+                            "name": rec_id.removeprefix("micro/").replace("/", "::", 1),
+                            "metric": "median_ns",
+                            "value": 100.0,
+                            "unit": "ns",
+                            "higher_is_better": False,
+                        }
+                    )
+        if "workloads" in selected:
+            for rec_id in sorted(run_suite.EXPECTED_WORKLOAD_IDS):
+                metric = rec_id.rsplit("/", 1)[-1]
+                higher = metric.endswith("gb_per_s")
+                unit = "GB/s" if higher else "ns"
+                records.append(
+                    {
+                        "id": rec_id,
+                        "suite": "workloads",
+                        "name": rec_id,
+                        "metric": metric,
+                        "value": 5.0 if higher else 1000.0,
+                        "unit": unit,
+                        "higher_is_better": higher,
+                    }
+                )
+        if "nvme" in selected:
+            for rec_id in sorted(
+                run_suite.expected_nvme_ids(
+                    smoke=smoke, include_competitors=include_competitors
+                )
+            ):
+                metric = rec_id.rsplit("/", 1)[-1]
+                if metric == "throughput":
+                    unit, higher, metric_name = "GB/s", True, "gb_per_s"
+                elif metric == "p99_us":
+                    unit, higher, metric_name = "us", False, "p99_us"
+                else:
+                    unit, higher, metric_name = "ms", False, metric
+                records.append(
+                    {
+                        "id": rec_id,
+                        "suite": "nvme",
+                        "name": rec_id,
+                        "metric": metric_name,
+                        "value": 10.0,
+                        "unit": unit,
+                        "higher_is_better": higher,
+                    }
+                )
+        return records
+
+    def test_symmetric_omissions_fail_closed_in_suite_validation_and_comparison(self) -> None:
+        full_records = self._make_full_suite_records(suite="all")
+        base_full = make_results_payload("1111111111", full_records)
+        head_full = make_results_payload("2222222222", full_records)
+        for payload in (base_full, head_full):
+            payload["system"]["suite"] = "all"
+            payload["system"]["smoke"] = False
+            payload["system"]["include_competitors"] = False
+            payload["system"]["allow_missing"] = False
+
+        # Complete base + head pass cleanly.
+        summary, _ = run_suite.compare_payloads(base_full, head_full)
+        self.assertEqual(summary["regressions"], 0)
+        self.assertEqual(summary["missing"], 0)
+
+        # Symmetrically dropping a record (or whole case) from BOTH base and head fails closed
+        # (even if base sets allow_missing=True or head attempts to set allow_missing=True).
+        for dropped_ids in (
+            {"micro/cache_paths/try_read_memory_miss"},
+            {"micro/shared_reads/client_reads_hot/4096"},
+            {"workloads/compaction_path_churn/durable_gb_per_s"},
+            {"workloads/net_straggler_raced/p50_ns", "workloads/net_straggler_raced/p99_ns"},
+            {"nvme/cold_reads/t4-striped/throughput"},
+            {"nvme/disk_restart/64m-churn/log_replay_ms"},
+        ):
+            partial = [r for r in full_records if r["id"] not in dropped_ids]
+            base_partial = make_results_payload("1111111111", partial)
+            head_partial = make_results_payload("2222222222", partial)
+            base_partial["system"].update(
+                suite="all", smoke=False, include_competitors=False, allow_missing=True
+            )
+            head_partial["system"].update(
+                suite="all", smoke=False, include_competitors=False, allow_missing=True
+            )
+            with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
+                run_suite.compare_payloads(base_partial, head_partial)
+
+        # Symmetrically dropping an entire suite fails closed.
+        no_workloads = [r for r in full_records if r["suite"] != "workloads"]
+        base_no_wl = make_results_payload("1111111111", no_workloads)
+        head_no_wl = make_results_payload("2222222222", no_workloads)
+        base_no_wl["system"]["suite"] = "all"
+        head_no_wl["system"]["suite"] = "all"
+        with self.assertRaisesRegex(ValueError, "missing required suite"):
+            run_suite.compare_payloads(base_no_wl, head_no_wl)
+
+        # Explicit expected_suite catches symmetric omissions even when system.suite is absent.
+        wl_partial = [
+            r
+            for r in self._make_full_suite_records(suite="workloads")
+            if r["id"] != "workloads/compaction_path_churn/durable_gb_per_s"
+        ]
+        with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
+            run_suite.compare_payloads(
+                make_results_payload("1111111111", wl_partial),
+                make_results_payload("2222222222", wl_partial),
+                expected_suite="workloads",
+            )
+
+        # Legacy base (e.g. checked-in v0.3.2 baseline without system.suite) still compares
+        # cleanly against a complete head payload.
+        legacy_baseline_path = CI_DIR.parent / "baselines/c781563-v0.3.2.json"
+        if legacy_baseline_path.is_file():
+            legacy_base = json.loads(legacy_baseline_path.read_text(encoding="utf-8"))
+            head_with_competitors = make_results_payload(
+                "2222222222",
+                self._make_full_suite_records(suite="all", include_competitors=True),
+            )
+            head_with_competitors["system"].update(
+                suite="all", smoke=False, include_competitors=True, allow_missing=False
+            )
+            legacy_summary, _ = run_suite.compare_payloads(legacy_base, head_with_competitors)
+            self.assertEqual(legacy_summary["missing"], 0)
+            self.assertGreater(legacy_summary["gated_compared"], 0)
+
+        # Mismatched declared suites between base and head fail closed.
+        nvme_only = make_results_payload("1111111111", self._make_full_suite_records(suite="nvme"))
+        nvme_only["system"]["suite"] = "nvme"
+        with self.assertRaisesRegex(ValueError, "mismatched suite"):
+            run_suite.compare_payloads(nvme_only, head_full)
+
+    def test_cmd_run_fails_closed_when_workload_omits_expected_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins = tmp_path / "bins"
+            bins.mkdir()
+            nvme0 = tmp_path / "nvme0"
+            nvme0.mkdir()
+            out_dir = tmp_path / "out"
+            write_executable(
+                bins / "tier_workload",
+                TestKeepTempDirs.FAKE_TIER_WORKLOAD_KEEP,
+            )
+            args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_dir),
+                    "--suite",
+                    "workloads",
+                    "--smoke",
+                    "--keep-page-cache",
+                ]
+            )
+            with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
+                run_suite.cmd_run(args)
+            self.assertFalse((out_dir / "results.json").exists())
 
 
 class TestNvmeSuiteRun(unittest.TestCase):
@@ -1185,7 +1724,7 @@ class TestWrapCommand(unittest.TestCase):
 
 
 class TestSetupMetalSyntax(unittest.TestCase):
-    def test_bash_syntax_is_valid(self) -> None:
+    def test_bash_syntax_and_cli_flags(self) -> None:
         proc = subprocess.run(
             ["bash", "-n", str(SETUP_METAL_PATH)],
             stdout=subprocess.PIPE,
@@ -1194,6 +1733,384 @@ class TestSetupMetalSyntax(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        help_proc = subprocess.run(
+            ["bash", str(SETUP_METAL_PATH), "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
+        self.assertIn("--allow-tmp-fallback", help_proc.stderr)
+
+        bad_proc = subprocess.run(
+            ["bash", str(SETUP_METAL_PATH), "--unknown-flag"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bad_proc.returncode, 2)
+
+        script = SETUP_METAL_PATH.read_text(encoding="utf-8")
+        self.assertIn("cpuidle/state[1-9]*/disable", script)
+        self.assertIn("IRQ_CPUS", script)
+        self.assertIn("ALLOW_TMP_FALLBACK", script)
+        self.assertNotIn("BENCH_IRQS", script)
+
+        repo_root = CI_DIR.parent.parent
+        bench_wf = (repo_root / ".github/workflows/benchmarks.yml").read_text(encoding="utf-8")
+        trigger_wf = (repo_root / ".github/workflows/benchmarks-trigger.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("'paired'", bench_wf)
+        self.assertIn("'unpaired'", bench_wf)
+        self.assertNotIn("--base-target-dir", bench_wf)
+        self.assertNotIn("--head-target-dir", bench_wf)
+        self.assertNotIn("confirm-retry", bench_wf)
+        self.assertIn('contains("[paired]")', trigger_wf)
+
+    def _run_setup_helper(
+        self,
+        sysfs: Path,
+        procfs: Path,
+        bash_snippet: str,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["T4_SETUP_SYSFS_ROOT"] = str(sysfs)
+        env["T4_SETUP_PROC_ROOT"] = str(procfs)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f'source "{SETUP_METAL_PATH}"\n{bash_snippet}'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    def test_partition_cpus_prevents_overlap_on_smt_and_fails_closed_when_impossible(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. 4-CPU 2-core SMT host (cpu0+cpu2, cpu1+cpu3): cpu{0,1} siblings cover all 4 CPUs,
+            # so fallback picks cpu0 siblings (0,2) for housekeeping/IRQs and leaves (1,3) for bench.
+            sys_smt = root / "sys_smt"
+            proc_empty = root / "proc_empty"
+            (sys_smt / "devices/system/cpu/cpu0/topology").mkdir(parents=True)
+            (sys_smt / "devices/system/cpu/cpu1/topology").mkdir(parents=True)
+            (sys_smt / "devices/system/cpu/online").write_text("0-3\n", encoding="utf-8")
+            (sys_smt / "devices/system/cpu/cpu0/topology/thread_siblings_list").write_text(
+                "0,2\n", encoding="utf-8"
+            )
+            (sys_smt / "devices/system/cpu/cpu1/topology/thread_siblings_list").write_text(
+                "1,3\n", encoding="utf-8"
+            )
+            proc_empty.mkdir()
+
+            res = self._run_setup_helper(
+                sys_smt,
+                proc_empty,
+                'partition_cpus && printf "%s|%s|%s\\n" "$HOUSEKEEPING_CPUS" "$BENCH_CPUS" "$IRQ_CPUS"',
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(res.stdout.strip(), "0,2|1,3|0,2")
+
+            # 2. 4-CPU 4-way SMT host where cpu0 siblings cover all 4 CPUs: >2 CPUs still carves
+            # disjoint CPU 0 for housekeeping/IRQs and 1,2,3 for bench.
+            sys_wide_smt = root / "sys_wide_smt"
+            (sys_wide_smt / "devices/system/cpu/cpu0/topology").mkdir(parents=True)
+            (sys_wide_smt / "devices/system/cpu/online").write_text("0-3\n", encoding="utf-8")
+            (sys_wide_smt / "devices/system/cpu/cpu0/topology/thread_siblings_list").write_text(
+                "0-3\n", encoding="utf-8"
+            )
+            res_wide = self._run_setup_helper(
+                sys_wide_smt,
+                proc_empty,
+                'partition_cpus && printf "%s|%s|%s\\n" "$HOUSEKEEPING_CPUS" "$BENCH_CPUS" "$IRQ_CPUS"',
+            )
+            self.assertEqual(res_wide.returncode, 0, msg=res_wide.stderr)
+            self.assertEqual(res_wide.stdout.strip(), "0|1,2,3|0")
+
+            # 3. 1-CPU host and 2-CPU single-core SMT host fail closed (cannot form disjoint sets).
+            for name, online, sib0 in (
+                ("sys_1cpu", "0\n", "0\n"),
+                ("sys_2smt", "0-1\n", "0-1\n"),
+            ):
+                sys_bad = root / name
+                (sys_bad / "devices/system/cpu/cpu0/topology").mkdir(parents=True)
+                (sys_bad / "devices/system/cpu/online").write_text(online, encoding="utf-8")
+                (sys_bad / "devices/system/cpu/cpu0/topology/thread_siblings_list").write_text(
+                    sib0, encoding="utf-8"
+                )
+                res_bad = self._run_setup_helper(sys_bad, proc_empty, "partition_cpus")
+                self.assertNotEqual(res_bad.returncode, 0, msg=f"{name} must fail closed")
+
+    def _write_irq_python_shim(self, shim_dir: Path) -> None:
+        python_shim = f"""\
+#!{sys.executable}
+import errno, os, sys
+
+eio_path = os.environ.get("TEST_EIO_PATH", "")
+eperm_path = os.environ.get("TEST_EPERM_PATH", "")
+eacces_path = os.environ.get("TEST_EACCES_PATH", "")
+clamp_path = os.environ.get("TEST_CLAMP_PATH", "")
+fd_paths = {{}}
+real_open, real_write, real_close = os.open, os.write, os.close
+
+def patched_open(path, flags, mode=0o777):
+    if path == eacces_path:
+        raise OSError(errno.EACCES, os.strerror(errno.EACCES), path)
+    fd = real_open(path, flags, mode)
+    fd_paths[fd] = path
+    return fd
+
+def patched_write(fd, data):
+    path = fd_paths.get(fd)
+    if path == eio_path:
+        raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+    if path == eperm_path:
+        raise OSError(errno.EPERM, os.strerror(errno.EPERM), path)
+    if path == clamp_path:
+        real_write(fd, b"0-7\\n")
+        return len(data)
+    return real_write(fd, data)
+
+def patched_close(fd):
+    fd_paths.pop(fd, None)
+    return real_close(fd)
+
+os.open, os.write, os.close = patched_open, patched_write, patched_close
+code = sys.stdin.read()
+sys.argv = sys.argv[1:]
+exec(compile(code, "<write_irq_affinity>", "exec"), {{"__name__": "__main__"}})
+"""
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        write_executable(shim_dir / "python3", python_shim)
+
+    def test_irq_affinity_verification_fails_closed_on_write_error_or_bench_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sysfs = root / "sys"
+            procfs = root / "proc"
+            shim_dir = root / "bin"
+            self._write_irq_python_shim(shim_dir)
+            shim_path = f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+
+            (sysfs / "devices/system/cpu/cpu0/topology").mkdir(parents=True)
+            (sysfs / "devices/system/cpu/cpu1/topology").mkdir(parents=True)
+            (sysfs / "devices/system/cpu/online").write_text("0-23\n", encoding="utf-8")
+            (sysfs / "devices/system/cpu/cpu0/topology/thread_siblings_list").write_text(
+                "0\n", encoding="utf-8"
+            )
+            (sysfs / "devices/system/cpu/cpu1/topology/thread_siblings_list").write_text(
+                "1\n", encoding="utf-8"
+            )
+            (sysfs / "class/nvme/nvme0/device/msi_irqs").mkdir(parents=True)
+            (sysfs / "class/net/eth0/device/msi_irqs").mkdir(parents=True)
+            (sysfs / "class/nvme/nvme0/device/msi_irqs/41").write_text("", encoding="utf-8")
+            (sysfs / "class/net/eth0/device/msi_irqs/42").write_text("", encoding="utf-8")
+
+            # Clean disjoint smp_affinity_list readback succeeds (24 CPUs -> HK=0,1, BENCH=2..17,
+            # IRQ=18..23), even when effective_affinity_list still holds a stale pre-interrupt
+            # range (x86_64 APIC CONFIG_GENERIC_PENDING_IRQ updates effective_affinity_list lazily).
+            (procfs / "irq/41").mkdir(parents=True)
+            (procfs / "irq/42").mkdir(parents=True)
+            (procfs / "irq/41/smp_affinity_list").write_text("0-23\n", encoding="utf-8")
+            (procfs / "irq/42/smp_affinity_list").write_text("0-23\n", encoding="utf-8")
+            (procfs / "irq/41/effective_affinity_list").write_text("0-7\n", encoding="utf-8")
+            (procfs / "irq/42/effective_affinity_list").write_text("0-7\n", encoding="utf-8")
+
+            ok = self._run_setup_helper(
+                sysfs, procfs, "partition_cpus && assign_and_verify_dedicated_irqs"
+            )
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+            self.assertEqual((procfs / "irq/42/smp_affinity_list").read_text(encoding="utf-8").strip(), "18")
+            self.assertEqual((procfs / "irq/41/smp_affinity_list").read_text(encoding="utf-8").strip(), "19")
+
+            # A broken driver clamping smp_affinity_list back to an overlapping range (0-7) fails closed.
+            bad_overlap = self._run_setup_helper(
+                sysfs,
+                procfs,
+                "partition_cpus && assign_and_verify_dedicated_irqs",
+                extra_env={
+                    "PATH": shim_path,
+                    "TEST_CLAMP_PATH": str(procfs / "irq/41/smp_affinity_list"),
+                },
+            )
+            self.assertNotEqual(bad_overlap.returncode, 0)
+            self.assertIn("overlaps BENCH_CPUS", bad_overlap.stderr)
+
+            # Unwritable smp_affinity_list fails closed instead of silently ignoring write error
+            # (skip chmod assertion only if running as root where mode 0444 stays writable).
+            if getattr(os, "geteuid", lambda: 1000)() != 0:
+                aff_file = procfs / "irq/42/smp_affinity_list"
+                aff_file.chmod(0o444)
+                try:
+                    bad_write = self._run_setup_helper(
+                        sysfs, procfs, "partition_cpus && assign_and_verify_dedicated_irqs"
+                    )
+                    self.assertNotEqual(bad_write.returncode, 0)
+                    self.assertIn("failed to write", bad_write.stderr)
+                finally:
+                    aff_file.chmod(0o644)
+
+                # Unreadable (write-only) smp_affinity_list fails closed before writing.
+                aff_file.chmod(0o200)
+                try:
+                    unreadable = self._run_setup_helper(
+                        sysfs, procfs, "partition_cpus && assign_and_verify_dedicated_irqs"
+                    )
+                    self.assertNotEqual(unreadable.returncode, 0)
+                    self.assertIn("lacks readable", unreadable.stderr)
+                finally:
+                    aff_file.chmod(0o644)
+
+            # Missing smp_affinity_list for one enumerated IRQ fails closed rather than skipping,
+            # and does not create the missing file inside /proc/irq/<irq>/.
+            missing_aff = procfs / "irq/41/smp_affinity_list"
+            missing_aff.unlink()
+            partial_missing = self._run_setup_helper(
+                sysfs, procfs, "partition_cpus && assign_and_verify_dedicated_irqs"
+            )
+            self.assertNotEqual(partial_missing.returncode, 0)
+            self.assertIn("lacks readable", partial_missing.stderr)
+            self.assertIn("1/2 verified", partial_missing.stderr)
+            self.assertFalse(missing_aff.exists())
+
+            # All enumerated IRQs missing smp_affinity_list fails closed (0 verified).
+            (procfs / "irq/42/smp_affinity_list").unlink()
+            all_missing = self._run_setup_helper(
+                sysfs, procfs, "partition_cpus && assign_and_verify_dedicated_irqs"
+            )
+            self.assertNotEqual(all_missing.returncode, 0)
+            self.assertIn("0/2 verified", all_missing.stderr)
+
+            # Empty msi_irqs directories (zero enumerated IRQs) succeed cleanly.
+            (sysfs / "class/nvme/nvme0/device/msi_irqs/41").unlink()
+            (sysfs / "class/net/eth0/device/msi_irqs/42").unlink()
+            empty_irqs = self._run_setup_helper(
+                sysfs, procfs, "partition_cpus && assign_and_verify_dedicated_irqs"
+            )
+            self.assertEqual(empty_irqs.returncode, 0, msg=empty_irqs.stderr)
+
+            # Non-numeric MSI IRQ entry fails closed with 0 verified.
+            (sysfs / "class/nvme/nvme0/device/msi_irqs/bogus").write_text("", encoding="utf-8")
+            bad_irq_name = self._run_setup_helper(
+                sysfs, procfs, "partition_cpus && assign_and_verify_dedicated_irqs"
+            )
+            self.assertNotEqual(bad_irq_name.returncode, 0)
+            self.assertIn("invalid NIC/NVMe MSI IRQ name", bad_irq_name.stderr)
+            self.assertIn("0/1 verified", bad_irq_name.stderr)
+
+    def test_irq_affinity_skips_kernel_managed_eio_vectors_while_failing_closed_on_other_irqs(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sysfs = root / "sys"
+            procfs = root / "proc"
+            shim_dir = root / "bin"
+            self._write_irq_python_shim(shim_dir)
+
+            (sysfs / "devices/system/cpu/cpu0/topology").mkdir(parents=True)
+            (sysfs / "devices/system/cpu/cpu1/topology").mkdir(parents=True)
+            (sysfs / "devices/system/cpu/online").write_text("0-23\n", encoding="utf-8")
+            (sysfs / "devices/system/cpu/cpu0/topology/thread_siblings_list").write_text(
+                "0\n", encoding="utf-8"
+            )
+            (sysfs / "devices/system/cpu/cpu1/topology/thread_siblings_list").write_text(
+                "1\n", encoding="utf-8"
+            )
+            (sysfs / "class/nvme/nvme0/device/msi_irqs").mkdir(parents=True)
+            (sysfs / "class/net/eth0/device/msi_irqs").mkdir(parents=True)
+            (sysfs / "class/nvme/nvme0/device/msi_irqs/41").write_text("", encoding="utf-8")
+            (sysfs / "class/nvme/nvme0/device/msi_irqs/43").write_text("", encoding="utf-8")
+            (sysfs / "class/nvme/nvme0/device/msi_irqs/44").write_text("", encoding="utf-8")
+            (sysfs / "class/net/eth0/device/msi_irqs/42").write_text("", encoding="utf-8")
+
+            for irq in ("41", "42", "43", "44"):
+                (procfs / f"irq/{irq}").mkdir(parents=True)
+                (procfs / f"irq/{irq}/smp_affinity_list").write_text("0-23\n", encoding="utf-8")
+                (procfs / f"irq/{irq}/effective_affinity_list").write_text("0-7\n", encoding="utf-8")
+
+            base_env = {
+                "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "TEST_EIO_PATH": str(procfs / "irq/41/smp_affinity_list"),
+                "TEST_EPERM_PATH": str(procfs / "irq/44/smp_affinity_list"),
+            }
+
+            # Verify direct write_irq_affinity exit codes: EIO and EPERM return 2 (managed),
+            # while EACCES returns 1 (hard failure).
+            for env_key, irq, expected_rc in (
+                ("TEST_EIO_PATH", "41", 2),
+                ("TEST_EPERM_PATH", "44", 2),
+                ("TEST_EACCES_PATH", "42", 1),
+            ):
+                aff = procfs / f"irq/{irq}/smp_affinity_list"
+                res = self._run_setup_helper(
+                    sysfs,
+                    procfs,
+                    f'write_irq_affinity "{aff}" 18',
+                    extra_env={"PATH": base_env["PATH"], env_key: str(aff)},
+                )
+                self.assertEqual(res.returncode, expected_rc, msg=f"{env_key}: {res.stderr}")
+
+            # Managed NVMe IRQs 41 (EIO) and 44 (EPERM) are skipped cleanly, while non-managed
+            # NIC IRQ 42 and NVMe IRQ 43 get consecutive IRQ_CPUS (18, 19).
+            ok = self._run_setup_helper(
+                sysfs,
+                procfs,
+                "partition_cpus && assign_and_verify_dedicated_irqs",
+                extra_env=base_env,
+            )
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+            self.assertEqual(
+                (procfs / "irq/42/smp_affinity_list").read_text(encoding="utf-8").strip(), "18"
+            )
+            self.assertEqual(
+                (procfs / "irq/43/smp_affinity_list").read_text(encoding="utf-8").strip(), "19"
+            )
+
+            # Non-managed NIC IRQ 42 clamped to overlapping smp_affinity_list (0-7) still fails closed.
+            bad_overlap = self._run_setup_helper(
+                sysfs,
+                procfs,
+                "partition_cpus && assign_and_verify_dedicated_irqs",
+                extra_env={
+                    **base_env,
+                    "TEST_CLAMP_PATH": str(procfs / "irq/42/smp_affinity_list"),
+                },
+            )
+            self.assertNotEqual(bad_overlap.returncode, 0)
+            self.assertIn("overlaps BENCH_CPUS", bad_overlap.stderr)
+
+            # Non-managed NIC IRQ 42 failing with EACCES still fails closed.
+            bad_eacces = self._run_setup_helper(
+                sysfs,
+                procfs,
+                "partition_cpus && assign_and_verify_dedicated_irqs",
+                extra_env={
+                    **base_env,
+                    "TEST_EACCES_PATH": str(procfs / "irq/42/smp_affinity_list"),
+                },
+            )
+            self.assertNotEqual(bad_eacces.returncode, 0)
+            self.assertIn("failed to write", bad_eacces.stderr)
+
+            # All-managed enumeration (IRQ 41 EIO + IRQ 44 EPERM) still succeeds cleanly.
+            (sysfs / "class/net/eth0/device/msi_irqs/42").unlink()
+            (sysfs / "class/nvme/nvme0/device/msi_irqs/43").unlink()
+            all_managed = self._run_setup_helper(
+                sysfs,
+                procfs,
+                "partition_cpus && assign_and_verify_dedicated_irqs",
+                extra_env=base_env,
+            )
+            self.assertEqual(all_managed.returncode, 0, msg=all_managed.stderr)
 
 
 class TestMicroCpuSlicing(unittest.TestCase):
@@ -1475,11 +2392,7 @@ Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8"
     def test_paired_retention_requires_combined_headroom_and_accepts_workflow_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            base_bins = tmp_path / "base_bins"
-            head_bins = tmp_path / "head_bins"
             nvme0 = tmp_path / "nvme0"
-            base_bins.mkdir()
-            head_bins.mkdir()
             nvme0.mkdir()
 
             ample = mock.Mock(total=500 << 30, used=10 << 30, free=300 << 30)
@@ -1492,14 +2405,8 @@ Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8"
             cli_args = run_suite.build_parser().parse_args(
                 [
                     "check-paired-retention",
-                    "--base-target-dir",
-                    str(base_bins),
-                    "--head-target-dir",
-                    str(head_bins),
                     "--nvme-dirs",
                     str(nvme0),
-                    "--suite",
-                    "all",
                 ]
             )
             stdout_buf = io.StringIO()
@@ -1509,6 +2416,13 @@ Path(args[args.index("--out") + 1]).write_text("bad_header\\n", encoding="utf-8"
             ):
                 self.assertEqual(run_suite.cmd_check_paired_retention(cli_args), 0)
             self.assertEqual(stdout_buf.getvalue().strip(), "true")
+
+            # Removed unused flags must no longer be accepted.
+            for removed_flag in ("--base-target-dir", "--head-target-dir", "--suite"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    run_suite.build_parser().parse_args(
+                        ["check-paired-retention", "--nvme-dirs", str(nvme0), removed_flag, "x"]
+                    )
 
     def test_cmd_compare_rejects_unequal_temp_dir_retention_and_mid_run_drop_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1873,18 +2787,30 @@ class TestPreconditionNvme(unittest.TestCase):
 
 
 class TestCmdBuild(unittest.TestCase):
-    def _run_build(self, manifest_text: str, extra_cli: list[str]) -> list[list[str]]:
+    def _run_build(
+        self,
+        manifest_text: str,
+        extra_cli: list[str],
+        *,
+        include_tier_workload: bool = True,
+    ) -> list[list[str]]:
         with tempfile.TemporaryDirectory() as tmp:
             repo_root = Path(tmp) / "repo"
             out_dir = Path(tmp) / "out"
             bins_src = repo_root / "bench/src/bin"
             bins_src.mkdir(parents=True)
-            (bins_src / "tier_workload.rs").write_text("", encoding="utf-8")
+            if include_tier_workload:
+                (bins_src / "tier_workload.rs").write_text("", encoding="utf-8")
             (repo_root / "bench/Cargo.toml").write_text(manifest_text, encoding="utf-8")
 
             fake_target = Path(tmp) / "target"
             fake_target.mkdir()
             calls: list[list[str]] = []
+            built_bins = (
+                ("cold_reads", "disk_restart", "tier_workload")
+                if include_tier_workload
+                else ("cold_reads", "disk_restart")
+            )
 
             def fake_cargo_build(_repo_root: Path, extra_args: list[str]) -> list[dict[str, Any]]:
                 calls.append(list(extra_args))
@@ -1898,7 +2824,7 @@ class TestCmdBuild(unittest.TestCase):
                         }
                     ]
                 artifacts = []
-                for name in ("cold_reads", "disk_restart", "tier_workload"):
+                for name in built_bins:
                     exe = fake_target / name
                     exe.write_text("#!/bin/sh\n", encoding="utf-8")
                     artifacts.append(
@@ -1915,6 +2841,10 @@ class TestCmdBuild(unittest.TestCase):
             with mock.patch.object(run_suite, "_run_cargo_build_json", side_effect=fake_cargo_build):
                 rc = run_suite.cmd_build(args)
             self.assertEqual(rc, 0)
+            self.assertEqual(
+                {p.name for p in out_dir.iterdir()},
+                {*built_bins, "bench-cache_paths"},
+            )
             return calls
 
     def test_default_build_omits_query_bench_and_competitors_enables_it_when_present(self) -> None:
@@ -1932,394 +2862,21 @@ class TestCmdBuild(unittest.TestCase):
         legacy_calls = self._run_build(without_feature, ["--include-competitors"])
         self.assertNotIn("--features", legacy_calls[0])
 
+    def test_omits_tier_workload_bin_when_source_is_absent(self) -> None:
+        manifest = "[features]\ndefault = [\"mimalloc\"]\n"
 
-class TestConfirmationRetry(unittest.TestCase):
-    def _sample_records(
-        self,
-        *,
-        micro_val: float = 150.0,
-        workload_val: float = 9.13,
-        replay_val: float = 1.38,
-        cold_val: float = 18.8,
-    ) -> list[dict[str, Any]]:
-        return [
-            {
-                "id": "micro/cache_paths/warm_ram_read/4096",
-                "suite": "micro",
-                "name": "cache_paths::warm_ram_read/4096",
-                "metric": "median_ns",
-                "value": micro_val,
-                "unit": "ns",
-                "higher_is_better": False,
-            },
-            {
-                "id": "workloads/spillover_scan_pass1_cold/gb_per_s",
-                "suite": "workloads",
-                "name": "tier_workload::spillover_scan_pass1_cold (throughput)",
-                "metric": "gb_per_s",
-                "value": workload_val,
-                "unit": "GB/s",
-                "higher_is_better": True,
-            },
-            {
-                "id": "nvme/cold_reads/t4/throughput",
-                "suite": "nvme",
-                "name": "cold_reads::t4 (throughput)",
-                "metric": "gb_per_s",
-                "value": cold_val,
-                "unit": "GB/s",
-                "higher_is_better": True,
-            },
-            {
-                "id": "nvme/disk_restart/64m-churn/log_replay_ms",
-                "suite": "nvme",
-                "name": "disk_restart::64m-churn (log replay)",
-                "metric": "log_replay_ms",
-                "value": replay_val,
-                "unit": "ms",
-                "higher_is_better": False,
-            },
-        ]
-
-    def _make_payload(
-        self,
-        commit: str,
-        records: list[dict[str, Any]],
-        *,
-        temp_dirs_retained: bool | None = True,
-    ) -> dict[str, Any]:
-        payload = make_results_payload(commit, records)
-        if temp_dirs_retained is not None:
-            payload["system"]["temp_dirs_retained"] = temp_dirs_retained
-        return payload
-
-    def test_extract_regressed_suites_covers_clean_single_multi_missing_and_malformed(
-        self,
-    ) -> None:
-        # 0 regressions -> empty.
+        present_calls = self._run_build(manifest, [], include_tier_workload=True)
         self.assertEqual(
-            run_suite.extract_regressed_suites(
-                {"regressions": 0, "missing": 0, "comparisons": []}
-            ),
-            [],
-        )
-        # 1 regressed suite.
-        one_suite = {
-            "regressions": 1,
-            "missing": 0,
-            "comparisons": [
-                {"id": "micro/a", "suite": "micro", "status": "neutral"},
-                {"id": "nvme/a", "suite": "nvme", "status": "regression"},
-            ],
-        }
-        self.assertEqual(run_suite.extract_regressed_suites(one_suite), ["nvme"])
-
-        # Multiple regressed suites returned deduplicated in canonical order.
-        multi_suite = {
-            "regressions": 3,
-            "missing": 0,
-            "comparisons": [
-                {"id": "nvme/a", "suite": "nvme", "status": "regression"},
-                {"id": "micro/a", "suite": "micro", "status": "regression"},
-                {"id": "nvme/b", "suite": "nvme", "status": "regression"},
-                {"id": "workloads/a", "suite": "workloads", "status": "improvement"},
-            ],
-        }
-        self.assertEqual(run_suite.extract_regressed_suites(multi_suite), ["micro", "nvme"])
-
-        # missing > 0 refuses retry even when regressions > 0.
-        with_missing = {
-            "regressions": 1,
-            "missing": 1,
-            "comparisons": [
-                {"id": "nvme/a", "suite": "nvme", "status": "regression"},
-                {"id": "micro/b", "suite": "micro", "status": "missing"},
-            ],
-        }
-        self.assertEqual(run_suite.extract_regressed_suites(with_missing), [])
-
-        # CLI prints space-separated suites or empty output.
-        with tempfile.TemporaryDirectory() as tmp:
-            cmp_path = Path(tmp) / "comparison.json"
-            cmp_path.write_text(json.dumps(multi_suite), encoding="utf-8")
-            stdout_buf = io.StringIO()
-            args = run_suite.build_parser().parse_args(
-                ["regressed-suites", "--comparison", str(cmp_path)]
-            )
-            with contextlib.redirect_stdout(stdout_buf):
-                self.assertEqual(run_suite.cmd_regressed_suites(args), 0)
-            self.assertEqual(stdout_buf.getvalue().strip(), "micro nvme")
-
-            cmp_path.write_text(json.dumps(with_missing), encoding="utf-8")
-            stdout_buf = io.StringIO()
-            with contextlib.redirect_stdout(stdout_buf):
-                self.assertEqual(run_suite.cmd_regressed_suites(args), 0)
-            self.assertEqual(stdout_buf.getvalue().strip(), "")
-
-        # Malformed payloads raise ValueError.
-        for bad in (
-            [],
-            {"regressions": True, "missing": 0, "comparisons": []},
-            {"regressions": 1, "missing": -1, "comparisons": []},
-            {"regressions": 1, "missing": 0, "comparisons": "not-a-list"},
-            {"regressions": 1, "missing": 0, "comparisons": []},
-            {
-                "regressions": 1,
-                "missing": 0,
-                "comparisons": [{"id": "x", "suite": "gpu", "status": "regression"}],
-            },
-        ):
-            with self.assertRaises(ValueError):
-                run_suite.extract_regressed_suites(bad)  # type: ignore[arg-type]
-
-    def _run_confirm_cli(
-        self,
-        tmp_path: Path,
-        init_base: dict[str, Any],
-        init_head: dict[str, Any],
-        retry_base_nvme: dict[str, Any],
-        retry_head_nvme: dict[str, Any],
-        *,
-        init_cmp: dict[str, Any] | None = None,
-        retry_base_flag: str | None = None,
-        retry_head_flag: str | None = None,
-        write_merged: bool = False,
-    ) -> tuple[int, Path, Path, Path, Path]:
-        if init_cmp is None:
-            init_cmp, _ = run_suite.compare_payloads(init_base, init_head)
-        files = {
-            "init_base": (tmp_path / "base-initial.json", init_base),
-            "init_head": (tmp_path / "head-initial.json", init_head),
-            "init_cmp": (tmp_path / "comparison-initial.json", init_cmp),
-            "retry_base": (tmp_path / "retry-base-nvme.json", retry_base_nvme),
-            "retry_head": (tmp_path / "retry-head-nvme.json", retry_head_nvme),
-        }
-        for path, payload in files.values():
-            path.write_text(json.dumps(payload), encoding="utf-8")
-        out_base = tmp_path / "base-confirmed.json"
-        out_head = tmp_path / "head-confirmed.json"
-        out_md = tmp_path / "comparison.md"
-        out_json = tmp_path / "comparison.json"
-        argv = [
-            "confirm-retry",
-            "--initial-base",
-            str(files["init_base"][0]),
-            "--initial-head",
-            str(files["init_head"][0]),
-            "--initial-comparison",
-            str(files["init_cmp"][0]),
-            "--retry-base",
-            retry_base_flag or f"nvme={files['retry_base'][0]}",
-            "--retry-head",
-            retry_head_flag or f"nvme={files['retry_head'][0]}",
-            "--out-md",
-            str(out_md),
-            "--out-json",
-            str(out_json),
-            "--fail-on-regression",
-        ]
-        if write_merged:
-            argv += ["--out-base", str(out_base), "--out-head", str(out_head)]
-        args = run_suite.build_parser().parse_args(argv)
-        with contextlib.redirect_stdout(io.StringIO()):
-            rc = run_suite.cmd_confirm_retry(args)
-        return rc, out_md, out_json, out_base, out_head
-
-    def test_confirm_retry_clears_unreproduced_regression_and_preserves_new_metrics(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            extra_head_nvme = {
-                "id": "nvme/cold_reads/t4-new/throughput",
-                "suite": "nvme",
-                "name": "cold_reads::t4-new (throughput)",
-                "metric": "gb_per_s",
-                "value": 19.5,
-                "unit": "GB/s",
-                "higher_is_better": True,
-            }
-            init_base = self._make_payload("1111111111", self._sample_records())
-            init_head = self._make_payload(
-                "2222222222", self._sample_records(replay_val=1.64) + [extra_head_nvme]
-            )
-            retry_base_nvme = self._make_payload(
-                "1111111111",
-                [r for r in self._sample_records(cold_val=19.0, replay_val=1.38) if r["suite"] == "nvme"],
-            )
-            retry_head_nvme = self._make_payload(
-                "2222222222",
-                [r for r in self._sample_records(cold_val=18.9, replay_val=1.39) if r["suite"] == "nvme"]
-                + [extra_head_nvme],
-            )
-            rc, out_md_p, out_json_p, out_base_p, out_head_p = self._run_confirm_cli(
-                tmp_path, init_base, init_head, retry_base_nvme, retry_head_nvme, write_merged=True
-            )
-            self.assertEqual(rc, 0)
-
-            confirmed = json.loads(out_json_p.read_text(encoding="utf-8"))
-            self.assertEqual(confirmed["regressions"], 0)
-            self.assertEqual(confirmed["missing"], 0)
-            self.assertEqual(confirmed["new"], 1)
-            self.assertEqual(confirmed["confirmation_retry"]["retried_suites"], ["nvme"])
-            self.assertTrue(confirmed["confirmation_retry"]["cleared"])
-            self.assertEqual(
-                confirmed["confirmation_retry"]["initial_regressions"][0]["id"],
-                "nvme/disk_restart/64m-churn/log_replay_ms",
-            )
-
-            base_by_id = {
-                r["id"]: r["value"] for r in json.loads(out_base_p.read_text(encoding="utf-8"))["results"]
-            }
-            head_by_id = {
-                r["id"]: r["value"] for r in json.loads(out_head_p.read_text(encoding="utf-8"))["results"]
-            }
-            self.assertEqual(base_by_id["micro/cache_paths/warm_ram_read/4096"], 150.0)
-            self.assertEqual(base_by_id["nvme/cold_reads/t4/throughput"], 19.0)
-            self.assertEqual(head_by_id["nvme/disk_restart/64m-churn/log_replay_ms"], 1.39)
-
-            md = out_md_p.read_text(encoding="utf-8")
-            self.assertIn("The retry did not reproduce the regression", md)
-            self.assertIn("comparison-initial.md", md)
-
-            drift_summary, _ = run_suite.compare_payloads(
-                init_base, json.loads(out_head_p.read_text(encoding="utf-8"))
-            )
-            self.assertEqual(drift_summary["regressions"], 0)
-            self.assertEqual(drift_summary["missing"], 0)
-
-    def test_confirm_retry_fails_on_persisted_shifted_dropped_or_nonfinite_results(self) -> None:
-        init_base = self._make_payload("1111111111", self._sample_records())
-        init_head = self._make_payload("2222222222", self._sample_records(replay_val=1.64))
-        nvme_base_full = self._make_payload(
-            "1111111111", [r for r in self._sample_records() if r["suite"] == "nvme"]
-        )
-        nvme_head_clean = self._make_payload(
-            "2222222222", [r for r in self._sample_records(replay_val=1.39) if r["suite"] == "nvme"]
+            present_calls[0],
+            ["--bin", "cold_reads", "--bin", "disk_restart", "--bin", "tier_workload"],
         )
 
-        # Persisted and shifted regressions exit 1 with cleared=False.
-        for label, head_recs in (
-            ("persists", [r for r in self._sample_records(replay_val=1.66) if r["suite"] == "nvme"]),
-            (
-                "shifted",
-                [r for r in self._sample_records(cold_val=15.0, replay_val=1.39) if r["suite"] == "nvme"],
-            ),
-        ):
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
-                rc, out_md, out_json, _, _ = self._run_confirm_cli(
-                    Path(tmp),
-                    init_base,
-                    init_head,
-                    nvme_base_full,
-                    self._make_payload("2222222222", head_recs),
-                )
-                self.assertEqual(rc, 1)
-                summary = json.loads(out_json.read_text(encoding="utf-8"))
-                self.assertEqual(summary["regressions"], 1)
-                self.assertFalse(summary["confirmation_retry"]["cleared"])
-                self.assertIn("confirmation **failed**", out_md.read_text(encoding="utf-8"))
-
-        # Dropping a metric on base, head, or both sides must raise ValueError (never false-pass).
-        nvme_base_dropped = self._make_payload(
-            "1111111111",
-            [r for r in self._sample_records() if r["id"] == "nvme/cold_reads/t4/throughput"],
+        absent_calls = self._run_build(manifest, [], include_tier_workload=False)
+        self.assertEqual(
+            absent_calls[0],
+            ["--bin", "cold_reads", "--bin", "disk_restart"],
         )
-        nvme_head_dropped = self._make_payload(
-            "2222222222",
-            [r for r in self._sample_records(replay_val=1.39) if r["id"] == "nvme/cold_reads/t4/throughput"],
-        )
-        for label, r_base, r_head in (
-            ("base_drops_regressed", nvme_base_dropped, nvme_head_clean),
-            ("head_drops_regressed", nvme_base_full, nvme_head_dropped),
-            ("both_drop_regressed", nvme_base_dropped, nvme_head_dropped),
-        ):
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaisesRegex(ValueError, "record IDs do not match initial results"):
-                    self._run_confirm_cli(Path(tmp), init_base, init_head, r_base, r_head)
-                self.assertFalse((Path(tmp) / "comparison.json").exists())
-
-        # Nonfinite (NaN / inf) measurements cannot clear a regression.
-        for bad_val in (float("nan"), float("inf")):
-            with self.subTest(bad_val=bad_val), tempfile.TemporaryDirectory() as tmp:
-                bad_head = self._make_payload(
-                    "2222222222",
-                    [r for r in self._sample_records(replay_val=bad_val) if r["suite"] == "nvme"],
-                )
-                with self.assertRaisesRegex(ValueError, "finite number"):
-                    self._run_confirm_cli(Path(tmp), init_base, init_head, nvme_base_full, bad_head)
-                self.assertFalse((Path(tmp) / "comparison.json").exists())
-
-        # Mid-write failure on out_md leaves out_json absent (no partial verdict marker).
-        with tempfile.TemporaryDirectory() as tmp:
-            real_atomic = run_suite._atomic_write_text
-
-            def fail_md(path: Path, text: str) -> None:
-                if path.name == "comparison.md":
-                    raise OSError("simulated disk full")
-                real_atomic(path, text)
-
-            with (
-                mock.patch.object(run_suite, "_atomic_write_text", side_effect=fail_md),
-                self.assertRaisesRegex(OSError, "simulated disk full"),
-            ):
-                self._run_confirm_cli(
-                    Path(tmp), init_base, init_head, nvme_base_full, nvme_head_clean
-                )
-            self.assertFalse((Path(tmp) / "comparison.json").exists())
-
-    def test_confirm_retry_rejects_mismatched_retention_and_malformed_payloads(self) -> None:
-        init_base = self._make_payload("1111111111", self._sample_records(), temp_dirs_retained=True)
-        init_head = self._make_payload(
-            "2222222222", self._sample_records(replay_val=1.64), temp_dirs_retained=True
-        )
-        nvme_base_recs = [r for r in self._sample_records() if r["suite"] == "nvme"]
-        nvme_head_recs = [r for r in self._sample_records(replay_val=1.39) if r["suite"] == "nvme"]
-
-        for bad_retained in (False, None):
-            bad_retry = self._make_payload(
-                "2222222222", nvme_head_recs, temp_dirs_retained=bad_retained
-            )
-            with self.assertRaisesRegex(ValueError, "unequal temp-dir retention"):
-                run_suite.merge_suite_results(init_head, {"nvme": bad_retry}, ["nvme"])
-
-        wrong_commit = self._make_payload("1111111111", nvme_head_recs, temp_dirs_retained=True)
-        with self.assertRaisesRegex(ValueError, "mismatched commit"):
-            run_suite.merge_suite_results(init_head, {"nvme": wrong_commit}, ["nvme"])
-
-        wrong_suite_rec = self._make_payload(
-            "2222222222",
-            [r for r in self._sample_records() if r["suite"] == "micro"],
-            temp_dirs_retained=True,
-        )
-        with self.assertRaisesRegex(ValueError, "from suite 'micro'"):
-            run_suite.merge_suite_results(init_head, {"nvme": wrong_suite_rec}, ["nvme"])
-
-        empty_retry = self._make_payload("2222222222", [], temp_dirs_retained=True)
-        with self.assertRaisesRegex(ValueError, "contains no results"):
-            run_suite.merge_suite_results(init_head, {"nvme": empty_retry}, ["nvme"])
-
-        dup_retry = self._make_payload(
-            "2222222222", [nvme_head_recs[0], nvme_head_recs[0]], temp_dirs_retained=True
-        )
-        with self.assertRaisesRegex(ValueError, "duplicate record id"):
-            run_suite.merge_suite_results(init_head, {"nvme": dup_retry}, ["nvme"])
-
-        nvme_base = self._make_payload("1111111111", nvme_base_recs)
-        nvme_head = self._make_payload("2222222222", nvme_head_recs)
-        init_cmp, _ = run_suite.compare_payloads(init_base, init_head)
-        for label, kwargs, pattern in (
-            ("bad_spec", {"retry_base_flag": "no-equals-sign"}, "SUITE=PATH"),
-            ("wrong_suite", {"retry_head_flag": "workloads=/tmp/unused.json"}, "do not match initial regressed suites"),
-            ("missing_init", {"init_cmp": dict(init_cmp, missing=1)}, "not eligible for confirmation retry"),
-        ):
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
-                tmp_path = Path(tmp)
-                if label == "wrong_suite":
-                    dummy = tmp_path / "dummy.json"
-                    dummy.write_text(json.dumps(nvme_head), encoding="utf-8")
-                    kwargs = {"retry_head_flag": f"workloads={dummy}"}
-                with self.assertRaisesRegex(ValueError, pattern):
-                    self._run_confirm_cli(tmp_path, init_base, init_head, nvme_base, nvme_head, **kwargs)
-                self.assertFalse((tmp_path / "comparison.json").exists())
+        self.assertNotIn("tier_workload", absent_calls[0])
 
 
 if __name__ == "__main__":
