@@ -8,7 +8,7 @@ use std::sync::{OnceLock, PoisonError, Weak};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::future::ready;
+use futures_util::future::{BoxFuture, ready};
 use futures_util::stream::{self, BoxStream, StreamExt};
 use object_store::path::Path;
 use object_store::{
@@ -391,12 +391,14 @@ impl T4Caching {
     /// As `get_range` reads, without fetching attributes that `get_range` discards.
     async fn read_bytes(&self, location: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
         let (mut file, cached) = self.known_file_tracked(location).await?;
-        let bounded = GetRange::Bounded(range.clone());
-        if cached && Self::range_crosses_eof(&bounded, file.meta.size) {
+        if cached
+            && range.start < range.end
+            && (range.start >= file.meta.size || range.end > file.meta.size)
+        {
             file = self.ask_store(location).await?;
         }
         if file.meta.e_tag.is_some()
-            && let Ok(known) = Self::bytes_of(&bounded, file.meta.size)
+            && let Ok(known) = Self::bounded_bytes_of(range.clone(), file.meta.size)
         {
             let reader = ObjectRead {
                 cache: self,
@@ -1388,33 +1390,42 @@ struct AdmissionTrack {
 
 #[derive(Default)]
 struct LocalWriteHistory {
-    by_path: HashMap<Arc<[u8]>, u64>,
+    /// Maps path -> `(fifo_seq, latest_seq)`.
+    by_path: HashMap<Arc<[u8]>, (u64, u64)>,
     order: VecDeque<(Arc<[u8]>, u64)>,
 }
 
 impl LocalWriteHistory {
     fn get(&self, key: &[u8]) -> u64 {
-        self.by_path.get(key).copied().unwrap_or(0)
+        self.by_path.get(key).map_or(0, |&(_, latest)| latest)
     }
 
     fn record(&mut self, key: &[u8], seq: u64, capacity: usize) {
-        let shared = match self.by_path.get_key_value(key) {
-            Some((existing, _)) => Arc::clone(existing),
-            None => Arc::from(key),
-        };
-        self.by_path.insert(Arc::clone(&shared), seq);
+        if let Some((_, latest)) = self.by_path.get_mut(key) {
+            *latest = seq;
+            return;
+        }
+        let shared: Arc<[u8]> = Arc::from(key);
+        self.by_path.insert(Arc::clone(&shared), (seq, seq));
         self.order.push_back((shared, seq));
         while self.by_path.len() > capacity {
-            let Some((old_key, old_seq)) = self.order.pop_front() else {
+            let Some((old_key, old_fifo)) = self.order.pop_front() else {
                 break;
             };
-            if self.by_path.get(&old_key) == Some(&old_seq) {
+            if self
+                .by_path
+                .get(&old_key)
+                .is_some_and(|&(fifo, _)| fifo == old_fifo)
+            {
                 self.by_path.remove(&old_key);
             }
         }
         if self.order.len() > capacity.saturating_mul(2) {
-            self.order
-                .retain(|(k, latest)| self.by_path.get(k) == Some(latest));
+            self.order.retain(|(k, fifo)| {
+                self.by_path
+                    .get(k)
+                    .is_some_and(|&(cur_fifo, _)| cur_fifo == *fifo)
+            });
         }
     }
 
@@ -1455,15 +1466,25 @@ impl WriteState {
         self.next_ticket
     }
 
-    fn ticket_is_current(&self, key: &[u8], ticket: u64) -> bool {
-        self.last_clear_all < ticket
-            && self
-                .in_flight_admissions
-                .get(key)
-                .is_some_and(|track| track.latest_ticket == ticket)
+    fn complete_admission(&mut self, key: &[u8], ticket: u64) -> bool {
+        let mut current = false;
+        if let Some(track) = self.in_flight_admissions.get_mut(key) {
+            current = self.last_clear_all < ticket && track.latest_ticket == ticket;
+            track.active -= 1;
+            if track.active == 0 {
+                self.in_flight_admissions.remove(key);
+            } else if !current {
+                self.next_ticket += 1;
+                track.latest_ticket = self.next_ticket;
+            }
+        }
+        current
     }
 
     fn note_mutation(&mut self, key: &[u8], source_ticket: Option<u64>) {
+        if self.in_flight_admissions.is_empty() {
+            return;
+        }
         if let Some(track) = self.in_flight_admissions.get_mut(key)
             && source_ticket != Some(track.latest_ticket)
         {
@@ -1823,14 +1844,7 @@ impl KnownFiles {
         let key = Self::key(location);
         self.active_admissions.fetch_sub(1, Ordering::AcqRel);
         let mut writes = self.lock_writes();
-        let ticket_current = writes.ticket_is_current(key, ticket);
-        if let Some(track) = writes.in_flight_admissions.get_mut(key) {
-            track.active -= 1;
-            if track.active == 0 {
-                writes.in_flight_admissions.remove(key);
-            }
-        }
-        writes.note_mutation(key, Some(ticket));
+        let ticket_current = writes.complete_admission(key, ticket);
         let seq = self.write_seq.fetch_add(1, Ordering::Release) + 1;
         writes
             .local_writes
@@ -2158,7 +2172,16 @@ impl ObjectRead<'_> {
         if resident.is_some() {
             return Ok(resident);
         }
-        self.read_through_checked(range, intent).await
+        self.read_through_checked_miss(range, intent).await
+    }
+
+    #[cold]
+    fn read_through_checked_miss(
+        &self,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> BoxFuture<'_, object_store::Result<Option<Bytes>>> {
+        Box::pin(self.read_through_checked(range, intent))
     }
 
     /// As `read_cached`, after both `can_read_cache` and its look for a resident block.
