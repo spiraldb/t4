@@ -63,7 +63,10 @@ const CONTENDED_ROUNDS_PER_FIXTURE: usize = 1;
 const CONTENDED_SAMPLE_SIZE: u32 = 1024;
 const CONTENDED_SAMPLE_COUNT: u32 =
     (CONTENDED_FIXTURES * CONTENDED_ROUNDS_PER_FIXTURE * CONTENDED_MAX_THREADS) as u32;
-const DISTINCT_FIXTURES: usize = 8;
+// Match `CONTENDED_FIXTURES` (32 independent placements) so 16-thread shared `PathTable`
+// `BBTreeMap` leaf-latch contention averages across 32 CMN-700 `HN-F` home-node slices on
+// Graviton4 rather than 8 (halving placement sampling error from ~4.1% SD at 8 fixtures).
+const DISTINCT_FIXTURES: usize = CONTENDED_FIXTURES;
 const DISTINCT_BLOCKS: u64 = CONTENDED_MAX_THREADS as u64;
 const DISTINCT_SAMPLE_COUNT: u32 = (DISTINCT_FIXTURES * CONTENDED_MAX_THREADS) as u32;
 const KNOWN_FILES_POPULATION: usize = 64_536;
@@ -910,11 +913,10 @@ impl DistinctBlocksFixture {
     const TOTAL_BYTES: u64 = DISTINCT_BLOCKS * BLOCK_BYTES;
     const CAPACITY_BYTES: u64 = 2 * Self::TOTAL_BYTES;
 
-    fn new() -> Self {
+    fn with_payload(payload: &Bytes) -> Self {
         let store = Arc::new(InMemory::new());
         let hot_path = Path::from("distinct-hot");
-        let data = WarmFixture::pattern_bytes(Self::TOTAL_BYTES);
-        block_on(store.put(&hot_path, data.into())).unwrap();
+        block_on(store.put(&hot_path, payload.clone().into())).unwrap();
         let meta = block_on(store.head(&hot_path)).unwrap();
 
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
@@ -967,7 +969,10 @@ impl ThreadSlotMap {
     sample_size = CONTENDED_SAMPLE_SIZE,
 )]
 fn distinct_try_read_memory_hit(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(DISTINCT_FIXTURES, DistinctBlocksFixture::new);
+    let payload = WarmFixture::pattern_bytes(DistinctBlocksFixture::TOTAL_BYTES);
+    let pool = FixturePool::new(DISTINCT_FIXTURES, || {
+        DistinctBlocksFixture::with_payload(&payload)
+    });
     let thread_slots = ThreadSlotMap::new();
     bencher
         .counter(BytesCount::new(len))
