@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::net::{SendAncillaryBuffer, SendFlags};
+use rustix::net::{RecvFlags, SendAncillaryBuffer, SendFlags};
 
 use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 
@@ -19,9 +19,19 @@ pub(in crate::cache::cache_stores::shared) struct FrameSocket {
 
 impl FrameSocket {
     pub(super) fn read_into(&self, buffer: &mut BytesMut) -> io::Result<usize> {
-        let (read, _) = rustix::io::read(self, buffer.spare_capacity_mut())?;
+        self.receive_into(buffer, RecvFlags::empty())
+    }
+
+    /// `WouldBlock` when the socket holds nothing: both Linux and macOS take `MSG_DONTWAIT`
+    /// on a receive.
+    pub(super) fn read_queued_into(&self, buffer: &mut BytesMut) -> io::Result<usize> {
+        self.receive_into(buffer, RecvFlags::DONTWAIT)
+    }
+
+    fn receive_into(&self, buffer: &mut BytesMut, flags: RecvFlags) -> io::Result<usize> {
+        let ((read, _), _) = rustix::net::recv(self, buffer.spare_capacity_mut(), flags)?;
         let read = read.len();
-        // SAFETY: read initialized these bytes in the buffer's spare capacity.
+        // SAFETY: recv initialized these bytes in the buffer's spare capacity.
         unsafe { buffer.set_len(buffer.len() + read) };
         Ok(read)
     }

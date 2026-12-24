@@ -1312,32 +1312,130 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
     });
 }
 
+fn cache_with_two_paths() -> crate::cache::storage::ObjectCache {
+    use crate::cache::policy::{ClockPolicy, PlacementPolicy};
+    use crate::cache::storage::ObjectCache;
+    use std::num::NonZeroU32;
+
+    let policy: crate::io::sync::Arc<dyn PlacementPolicy> =
+        crate::io::sync::Arc::new(ClockPolicy::new(NonZeroU32::new(2).unwrap(), None));
+    let cache = ObjectCache::open(
+        NonZeroU32::new(2).unwrap(),
+        None,
+        policy,
+        None,
+        crate::io::time::Clock::default(),
+        #[cfg(feature = "simulation")]
+        None,
+    )
+    .unwrap();
+    let _ = cache.resolve(b"p1", Some("v1"), 4096).unwrap();
+    let _ = cache.resolve(b"p2", Some("v1"), 8192).unwrap();
+
+    cache
+}
+
+fn pending_reply() -> (UnixStream, super::ClientSession, super::FrameReceiver) {
+    let (mut client, socket) = UnixStream::pair().unwrap();
+    let session = super::ClientSession {
+        socket: std::sync::Arc::new(FrameSocket::new(socket).unwrap()),
+        stopping: std::sync::Arc::new(crate::io::sync::atomic::AtomicBool::new(false)),
+        cache: crate::io::sync::Arc::new(cache_with_two_paths()),
+        first_file: crate::io::file_system::FileIdentity::new(1, 1),
+    };
+    let mut frames = super::FrameReceiver::new(session.socket.try_clone().unwrap());
+    client
+        .write_all(
+            &ClientFrame::KnownSize {
+                call: 1,
+                path: b"p1".as_slice().into(),
+            }
+            .encode(),
+        )
+        .unwrap();
+    // Stage the request before the client sends the retirement.
+    while !frames.has_ready_frame(super::ClientSession::MOST_CLIENT_FRAME_BYTES) {
+        assert!(frames.fill().unwrap());
+    }
+    (client, session, frames)
+}
+
+#[test]
+fn failed_reply_drains_retirements_after_close() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
+        for retirement in [
+            ClientFrame::ForgetPath {
+                path: b"p1".as_slice().into(),
+                scope: OwnedPathRetirement::All,
+            },
+            ClientFrame::ForgetAllPaths,
+        ] {
+            let (mut client, session, mut frames) = pending_reply();
+            assert_eq!(session.cache.known_size(b"p1"), Some(4096));
+            client.write_all(&retirement.encode()).unwrap();
+            client.write_all(&u64::MAX.to_le_bytes()).unwrap();
+            drop(client);
+            let error = session.serve_reads(&mut frames, None).unwrap_err();
+            assert!(
+                matches!(error, crate::io::error::Error::Io(ref e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)),
+                "{error}"
+            );
+            assert_eq!(session.cache.known_size(b"p1"), None);
+            assert_eq!(
+                session.cache.known_size(b"p2"),
+                matches!(retirement, ClientFrame::ForgetPath { .. }).then_some(8192)
+            );
+        }
+    });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn failed_reply_does_not_wait_for_a_partial_tail_or_eof() {
+    use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
+    let (mut client, session, mut frames) = pending_reply();
+    let retirement = ClientFrame::ForgetPath {
+        path: b"p1".as_slice().into(),
+        scope: OwnedPathRetirement::All,
+    }
+    .encode();
+    // Split the header across the receiver and the socket.
+    client.write_all(&retirement[..4]).unwrap();
+    assert!(frames.fill().unwrap());
+    client.write_all(&retirement[4..]).unwrap();
+    client
+        .write_all(&ClientFrame::ForgetAllPaths.encode()[..4])
+        .unwrap();
+    client.shutdown(std::net::Shutdown::Read).unwrap();
+    // Darwin discards writes after peer SHUT_RD. Force EPIPE with the receive half still open.
+    #[cfg(target_vendor = "apple")]
+    rustix::net::shutdown(&*session.socket, rustix::net::Shutdown::Write).unwrap();
+    let (done, result) = std::sync::mpsc::channel();
+    let owner = std::thread::spawn(move || {
+        let error = session.serve_reads(&mut frames, None).unwrap_err();
+        done.send((error, session.cache.known_size(b"p1"))).unwrap();
+    });
+    let (error, size) = result
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    drop(client);
+    owner.join().unwrap();
+    assert!(
+        matches!(error, crate::io::error::Error::Io(ref e) if e.kind() == std::io::ErrorKind::BrokenPipe),
+        "{error}"
+    );
+    assert_eq!(size, None);
+}
+
 #[test]
 fn client_reads_executes_protocol_v7_forgets_without_object_store_feature() {
     crate::io::test_schedule::TestSchedule::once(|| {
-        use std::num::NonZeroU32;
         use std::task::{Context, Waker};
 
         use super::ClientReads;
         use crate::cache::cache_stores::shared::protocol::{OwnedPathRetirement, OwnerFrame};
-        use crate::cache::policy::{ClockPolicy, PlacementPolicy};
-        use crate::cache::storage::ObjectCache;
-
-        let policy: crate::io::sync::Arc<dyn PlacementPolicy> =
-            crate::io::sync::Arc::new(ClockPolicy::new(NonZeroU32::new(2).unwrap(), None));
-        let cache = ObjectCache::open(
-            NonZeroU32::new(2).unwrap(),
-            None,
-            policy,
-            None,
-            crate::io::time::Clock::default(),
-            #[cfg(feature = "simulation")]
-            None,
-        )
-        .unwrap();
-        let _ = cache.resolve(b"p1", Some("v1"), 4096).unwrap();
-        let _ = cache.resolve(b"p2", Some("v1"), 8192).unwrap();
-
+        let cache = cache_with_two_paths();
         let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
         let task_waker = Waker::from(std::sync::Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
