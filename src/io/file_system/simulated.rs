@@ -55,6 +55,7 @@ impl FileSystem {
         Ok(disk.open(self, inode, true, direct_io))
     }
 
+    #[cfg(any(unix, all(test, any(feature = "object-store", feature = "shuttle"))))]
     pub(crate) fn open_existing(&self, path: &Path, writable: bool) -> io::Result<OpenFile> {
         let mut disk = self.disk();
         let inode = disk.named(path)?;
@@ -102,6 +103,17 @@ impl FileSystem {
         let disk = self.disk();
         let inode = disk.named(path)?;
         Ok(FileIdentity::new(disk.inode(inode).device, inode))
+    }
+
+    pub(crate) fn followed_file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        self.file_identity(path)
+    }
+
+    pub(crate) fn path_identities(
+        &self,
+        path: &Path,
+    ) -> io::Result<(FileIdentity, Option<FileIdentity>)> {
+        Ok((self.file_identity(path)?, None))
     }
 
     #[cfg(any(feature = "__fuzz", all(test, feature = "simulation")))]

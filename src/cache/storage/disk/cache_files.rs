@@ -98,14 +98,16 @@ impl CacheFiles {
         }
         let len = Self::expected_file_len(chunks_per_file);
         let mut opened = Vec::with_capacity(files.len());
+        let mut opened_ids = Vec::with_capacity(files.len());
         let mut leading_owners = Vec::with_capacity(files.len());
         for file in files {
-            let (file, owner) = Self::open_file(file_system, &file.path, len, direct_io)?;
+            let (file, id, owner) = Self::open_file(file_system, &file.path, len, direct_io)?;
             opened.push(file);
+            opened_ids.push(id);
             leading_owners.push(owner);
         }
         if let Some(log_path) = log_file {
-            Self::verify_no_opened_log_collision(file_system, &opened, log_path)?;
+            Self::verify_no_opened_log_collision(file_system, &opened_ids, log_path)?;
         }
         let open_log = |owners: &[CacheFileOwner]| match log_file {
             Some(path) => {
@@ -139,7 +141,10 @@ impl CacheFiles {
             log.rebase(kept.as_ref())?;
         }
         #[cfg(unix)]
-        let first_file = opened[0].identity()?;
+        let first_file = match opened_ids[0] {
+            Some(id) => id,
+            None => opened[0].identity()?,
+        };
         let headroom = DriveHeadroom::of(&opened)?;
         let mut files = Self::on(IoWorker::new(queue_depth, opened)?, count, chunks_per_file)?;
         #[cfg(unix)]
@@ -305,31 +310,31 @@ impl CacheFiles {
         path: &Path,
         size: u64,
         direct_io: bool,
-    ) -> Result<(OpenFile, Option<CacheFileOwner>)> {
+    ) -> Result<(OpenFile, Option<FileIdentity>, Option<CacheFileOwner>)> {
         let file = file_system.open_cache_file(path, direct_io)?;
         file.try_lock()?;
-        Self::verify_opened_identity(file_system, path, &file)?;
+        let identity = Self::verify_opened_identity(file_system, path, &file)?;
         let owner = if file.size()? >= size {
             CacheFileOwner::of(&file)?
         } else {
             None
         };
-        Ok((file, owner))
+        Ok((file, identity, owner))
     }
 
     fn verify_opened_identity(
         file_system: &FileSystem,
         path: &Path,
         opened: &OpenFile,
-    ) -> Result<()> {
+    ) -> Result<Option<FileIdentity>> {
         let expected = match opened.identity() {
             Ok(id) => id,
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let current = match file_system.open_existing(path, false)?.identity() {
+        let current = match file_system.followed_file_identity(path) {
             Ok(id) => id,
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(Some(expected)),
             Err(err) => return Err(err.into()),
         };
         if current != expected {
@@ -339,7 +344,7 @@ impl CacheFiles {
             )
             .into());
         }
-        Ok(())
+        Ok(Some(expected))
     }
 
     fn log_temp_path(log_path: &Path) -> PathBuf {
@@ -359,16 +364,15 @@ impl CacheFiles {
         path: &Path,
         out: &mut Vec<FileIdentity>,
     ) {
-        if let Ok(id) = file_system.file_identity(path)
-            && !out.contains(&id)
-        {
-            out.push(id);
-        }
-        if let Ok(opened) = file_system.open_existing(path, false)
-            && let Ok(id) = opened.identity()
-            && !out.contains(&id)
-        {
-            out.push(id);
+        if let Ok((entry, target)) = file_system.path_identities(path) {
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+            if let Some(target) = target
+                && !out.contains(&target)
+            {
+                out.push(target);
+            }
         }
     }
 
@@ -388,6 +392,7 @@ impl CacheFiles {
         let resolved_log = Self::strip_cur_dir(&file_system.resolve_path(log_path)?);
         let resolved_tmp = Self::log_temp_path(&resolved_log);
         let reserved_ids = Self::reserved_log_identities(file_system, log_path);
+        let mut candidate_ids = Vec::new();
 
         for file in files {
             let resolved_file = Self::strip_cur_dir(&file_system.resolve_path(&file.path)?);
@@ -396,12 +401,14 @@ impl CacheFiles {
                     "cache file path must not match persistence log or temporary log path",
                 ));
             }
-            let mut candidate_ids = Vec::new();
-            Self::collect_existing_identities(file_system, &file.path, &mut candidate_ids);
-            if candidate_ids.iter().any(|id| reserved_ids.contains(id)) {
-                return Err(Error::InvalidArgument(
-                    "cache file must not alias persistence log or temporary log file",
-                ));
+            if !reserved_ids.is_empty() {
+                candidate_ids.clear();
+                Self::collect_existing_identities(file_system, &file.path, &mut candidate_ids);
+                if candidate_ids.iter().any(|id| reserved_ids.contains(id)) {
+                    return Err(Error::InvalidArgument(
+                        "cache file must not alias persistence log or temporary log file",
+                    ));
+                }
             }
         }
         Ok(())
@@ -409,17 +416,15 @@ impl CacheFiles {
 
     fn verify_no_opened_log_collision(
         file_system: &FileSystem,
-        opened: &[OpenFile],
+        opened_ids: &[Option<FileIdentity>],
         log_path: &Path,
     ) -> Result<()> {
         let reserved_ids = Self::reserved_log_identities(file_system, log_path);
         if reserved_ids.is_empty() {
             return Ok(());
         }
-        for file in opened {
-            if let Ok(id) = file.identity()
-                && reserved_ids.contains(&id)
-            {
+        for id in opened_ids.iter().flatten() {
+            if reserved_ids.contains(id) {
                 return Err(Error::InvalidArgument(
                     "cache file must not alias persistence log or temporary log file",
                 ));

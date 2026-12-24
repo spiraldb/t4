@@ -4,9 +4,10 @@ use crate::io::sync::{
     atomic::{AtomicBool, Ordering},
     thread::{self, Thread},
 };
+use crate::io::waker_relay::{InlineSafeWake, WakerRelay};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::Wake;
+use std::task::Waker;
 use std::time::Duration;
 
 pub(super) struct SessionWaker {
@@ -50,18 +51,21 @@ impl SessionWaker {
             thread::park();
         }
     }
+    pub(super) fn task_waker(self: &Arc<Self>) -> Waker {
+        WakerRelay::inline_safe_waker(Arc::clone(self))
+    }
+    pub(super) fn wake_by_ref(&self) {
+        self.rung.store(true, Ordering::Release);
+        self.session.unpark();
+    }
     pub(super) fn wake_to_send(self: &Arc<Self>) {
         if thread::current().id() != self.session.id() {
             self.wake_by_ref();
         }
     }
 }
-impl Wake for SessionWaker {
-    fn wake(self: Arc<Self>) {
+impl InlineSafeWake for SessionWaker {
+    fn wake_inline_safe(&self) {
         self.wake_by_ref();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.rung.store(true, Ordering::Release);
-        self.session.unpark();
     }
 }

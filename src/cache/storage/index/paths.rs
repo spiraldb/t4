@@ -875,7 +875,11 @@ impl PathTable {
     /// live blocks in `BlockTable` (preserving hot RAM-resident files across online compaction),
     /// and drops any staged provisional entry with `id < minimum_new_id` so a stalled
     /// pre-compaction cold read can never commit or log a `Path` entry below `minimum_new_id`.
-    pub(in crate::cache) fn retain_versions(&self, keep: &HashSet<u64>, minimum_new_id: u64) {
+    pub(in crate::cache) fn retain_versions<S: std::hash::BuildHasher>(
+        &self,
+        keep: &HashSet<u64, S>,
+        minimum_new_id: u64,
+    ) {
         self.lock_provisional().retain_from(minimum_new_id);
         let live_in_blocks: HashSet<u64> = if let Some(blocks) = self.blocks.as_deref() {
             let mut candidates = Vec::new();

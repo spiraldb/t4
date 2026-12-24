@@ -46,6 +46,7 @@ impl FileSystem {
         Ok(OpenFile { file, direct_io })
     }
 
+    #[cfg(unix)]
     pub(crate) fn open_existing(&self, path: &Path, writable: bool) -> io::Result<OpenFile> {
         let file = File::options().read(true).write(writable).open(path)?;
         Ok(OpenFile {
@@ -91,6 +92,44 @@ impl FileSystem {
 
     #[cfg(not(unix))]
     pub(crate) fn file_identity(&self, _path: &Path) -> io::Result<FileIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Follows symlinks at `path` via `stat(2)` without opening a file descriptor.
+    #[cfg(unix)]
+    pub(crate) fn followed_file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        let meta = std::fs::metadata(path)?;
+        Ok(FileIdentity::new(meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn followed_file_identity(&self, _path: &Path) -> io::Result<FileIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns `(entry_identity, followed_target_identity_if_symlink)` without opening `path`.
+    #[cfg(unix)]
+    pub(crate) fn path_identities(
+        &self,
+        path: &Path,
+    ) -> io::Result<(FileIdentity, Option<FileIdentity>)> {
+        let meta = std::fs::symlink_metadata(path)?;
+        let entry = FileIdentity::new(meta.dev(), meta.ino());
+        let target = if meta.file_type().is_symlink() {
+            self.followed_file_identity(path)
+                .ok()
+                .filter(|&id| id != entry)
+        } else {
+            None
+        };
+        Ok((entry, target))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn path_identities(
+        &self,
+        _path: &Path,
+    ) -> io::Result<(FileIdentity, Option<FileIdentity>)> {
         Err(io::ErrorKind::Unsupported.into())
     }
 

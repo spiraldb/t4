@@ -6,7 +6,7 @@ use crate::io::sync::thread::{self, JoinHandle};
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::PoisonError;
-use std::task::{Context, Waker};
+use std::task::Context;
 
 use super::protocol::{
     ClientFrame, FrameReceiver, FrameSocket, Hello, OwnerAddress, OwnerFrame, OwnerRegion,
@@ -389,7 +389,7 @@ impl ClientSession {
     ) -> Result<()> {
         let waker = std::sync::Arc::new(SessionWaker::new()?);
         let mut reads = ClientReads::new(&self.cache, region, std::sync::Arc::clone(&waker));
-        let task_waker = Waker::from(std::sync::Arc::clone(&waker));
+        let task_waker = waker.task_waker();
         let mut context = Context::from_waker(&task_waker);
         loop {
             // Drain any complete frames buffered in `FrameReceiver` before waiting on the socket,

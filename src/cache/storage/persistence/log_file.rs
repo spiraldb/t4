@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -200,8 +201,9 @@ impl PersistenceLog {
         Ok((file?, encoded.len() as u64))
     }
 
-    fn known_versions_of(base: &LogBase) -> HashSet<u64> {
-        let mut versions = HashSet::with_capacity(base.versions().len());
+    fn known_versions_of(base: &LogBase) -> VersionIdSet {
+        let mut versions =
+            VersionIdSet::with_capacity_and_hasher(base.versions().len(), Default::default());
         for version in base.versions() {
             versions.insert(version.version().id().get());
         }
@@ -753,6 +755,38 @@ impl AppendState {
     }
 }
 
+/// Fast splitmix64 mixer for internal `FileVersionId` sets (`known_versions`), avoiding
+/// per-entry `RandomState` + SipHash-1-3 overhead during `LogAppend::from_base` on startup
+/// and online compaction.
+#[derive(Default)]
+struct VersionIdHasher(u64);
+
+impl Hasher for VersionIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &byte in bytes {
+            h = (h ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        let mut x = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = x ^ (x >> 31);
+    }
+}
+
+type VersionIdSet = HashSet<u64, BuildHasherDefault<VersionIdHasher>>;
+
 struct LogAppend {
     file: OpenFile,
     pending: Vec<LogEntry>,
@@ -763,7 +797,7 @@ struct LogAppend {
     base_bytes: u64,
     appended_bytes: u64,
     flushed_versions: usize,
-    known_versions: HashSet<u64>,
+    known_versions: VersionIdSet,
     base_paths: BasePaths,
     logged_paths: HashMap<Box<[u8]>, LoggedPath>,
     state: AppendState,

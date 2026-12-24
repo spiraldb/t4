@@ -84,10 +84,13 @@ cfg_if::cfg_if! {
 
                 dispatch_methods!(FileSystemInner {
                     pub(crate) fn open_cache_file(&self, path: &Path, direct_io: bool) -> Result<OpenFile> => open_file;
+                    #[cfg(unix)]
                     pub(crate) fn open_existing(&self, path: &Path, writable: bool) -> io::Result<OpenFile> => open_file;
                     pub(crate) fn write_and_open_read_append(&self, path: &Path, bytes: &[u8]) -> io::Result<OpenFile> => open_file;
                     pub(crate) fn resolve_path(&self, path: &Path) -> io::Result<PathBuf>;
                     pub(crate) fn file_identity(&self, path: &Path) -> io::Result<FileIdentity>;
+                    pub(crate) fn followed_file_identity(&self, path: &Path) -> io::Result<FileIdentity>;
+                    pub(crate) fn path_identities(&self, path: &Path) -> io::Result<(FileIdentity, Option<FileIdentity>)>;
                     pub(crate) fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
                     pub(crate) fn remove(&self, path: &Path) -> io::Result<()>;
                     #[cfg(all(unix, any(test, feature = "__fuzz")))]
