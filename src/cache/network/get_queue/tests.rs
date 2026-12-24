@@ -16,6 +16,7 @@ fn queue(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
         NonZeroU64::new(most).unwrap(),
         merged_up_to,
         false,
+        crate::io::time::Clock::default().is_simulated(),
     ))
 }
 
@@ -24,6 +25,7 @@ fn tracked_queue(most: u64, merged_up_to: u64) -> Arc<GetQueue> {
         NonZeroU64::new(most).unwrap(),
         merged_up_to,
         true,
+        crate::io::time::Clock::default().is_simulated(),
     ))
 }
 
@@ -610,6 +612,7 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
         );
 
         drop(blocker);
+        wait_for_flag(&flag.0);
         assert!(
             flag.0.load(std::sync::atomic::Ordering::Acquire),
             "sibling waiter must still be woken after an earlier waker panics"
@@ -651,6 +654,7 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
 
         let mut all = body(3 * MIB);
         parts.take_front(&mut all);
+        wait_for_flag(&flag2.0);
         assert!(
             flag2.0.load(std::sync::atomic::Ordering::Acquire),
             "second joined part must still be woken after first joined waker panics"
@@ -662,6 +666,18 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
     });
 }
 
+fn wait_for_flag(flag: &std::sync::atomic::AtomicBool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !flag.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for waker notification"
+        );
+        crate::io::sync::thread::yield_now();
+    }
+}
+
+#[cfg(feature = "shuttle")]
 #[test]
 fn reentrant_waker_clone_and_drop_do_not_deadlock_waiting_turn() {
     use crate::cache::test_waker::ReentrantWaker;
@@ -706,6 +722,7 @@ fn reentrant_waker_clone_and_drop_do_not_deadlock_waiting_turn() {
     });
 }
 
+#[cfg(feature = "shuttle")]
 #[test]
 fn reentrant_waker_clone_and_drop_do_not_deadlock_handoff() {
     use crate::cache::test_waker::ReentrantWaker;
@@ -822,6 +839,7 @@ fn blocked_first_waker_does_not_prevent_second_admitted_turn_delivery() {
 
         release_tx.send(()).unwrap();
         releaser.join().unwrap();
+        wait_for_flag(&second_woke.0);
         assert!(
             second_woke.0.load(std::sync::atomic::Ordering::Acquire),
             "second waker runs once first waker returns"
@@ -873,11 +891,201 @@ fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
         };
         assert_eq!(turns.len(), 2);
         drop(first);
-        TurnSlot::hand_all(turns);
+        q.hand_all(turns);
+        wait_for_flag(&observer.1);
         assert!(
             observer.1.load(Ordering::SeqCst),
             "third waker ran before second turn was stored"
         );
         drop(blocker);
     });
+}
+
+#[test]
+fn repeated_cancellations_behind_blocked_front_waiter_keep_order_bounded() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let q = queue(MIB, 0);
+        let active = at_once(&q, file(1), 0..MIB);
+        let mut front = q.turn(file(2), 0..MIB, ONE, false, None).boxed();
+        assert!(polled(&mut front).is_none());
+
+        for i in 0..10_000u64 {
+            let mut doomed = q.turn(file(3 + i), 0..MIB, ONE, false, None).boxed();
+            assert!(polled(&mut doomed).is_none());
+            drop(doomed);
+            assert!(
+                q.order_len() <= 33,
+                "order_len={} grew unbounded at cancellation {i}",
+                q.order_len()
+            );
+        }
+        assert_eq!(q.waiting(), 1);
+        assert!(q.order_len() <= 32);
+
+        drop(active);
+        let front_turn = sent(polled(&mut front).expect("front waiter admitted after churn"));
+        drop(front_turn);
+        assert_eq!((q.in_flight(), q.waiting(), q.order_len()), (0, 0, 0));
+    });
+}
+
+#[cfg(not(any(feature = "shuttle", loom)))]
+#[test]
+fn permit_dropped_under_task_lock_does_not_deadlock_or_starve_second_notification() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc as StdArc, Mutex as StdMutex, mpsc};
+    use std::task::{Context, Wake, Waker};
+
+    struct TaskWaker {
+        lock: StdArc<StdMutex<()>>,
+        entered: mpsc::Sender<()>,
+        acquired: AtomicBool,
+    }
+    impl Wake for TaskWaker {
+        fn wake(self: StdArc<Self>) {
+            let _ = self.entered.send(());
+            let _guard = self.lock.lock().unwrap();
+            self.acquired.store(true, Ordering::Release);
+        }
+    }
+    struct MarkWaker(AtomicBool);
+    impl Wake for MarkWaker {
+        fn wake(self: StdArc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let q = crate::cache::network::Network::new(
+        Arc::new(crate::cache::policy::FetchRuns::default()),
+        NonZeroU64::new(2 * MIB).unwrap(),
+        0,
+        None,
+        None,
+        crate::io::time::Clock::default(),
+    )
+    .gets;
+    let active = at_once(&q, file(9), 0..2 * MIB);
+    let mut first = q.turn(file(1), 0..MIB, ONE, false, None).boxed();
+    let mut second = q.turn(file(2), 0..MIB, ONE, false, None).boxed();
+
+    let task_lock = StdArc::new(StdMutex::new(()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let first_state = StdArc::new(TaskWaker {
+        lock: StdArc::clone(&task_lock),
+        entered: entered_tx,
+        acquired: AtomicBool::new(false),
+    });
+    let first_waker = Waker::from(StdArc::clone(&first_state));
+    let second_mark = StdArc::new(MarkWaker(AtomicBool::new(false)));
+    let second_waker = Waker::from(StdArc::clone(&second_mark));
+
+    assert!(
+        first
+            .as_mut()
+            .poll(&mut Context::from_waker(&first_waker))
+            .is_pending()
+    );
+    assert!(
+        second
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_pending()
+    );
+
+    let (drop_done_tx, drop_done_rx) = mpsc::channel();
+    let (release_lock_tx, release_lock_rx) = mpsc::channel();
+    let task_lock_for_drop = StdArc::clone(&task_lock);
+    let releaser = std::thread::spawn(move || {
+        let _task_guard = task_lock_for_drop.lock().unwrap();
+        drop(active);
+        drop_done_tx.send(()).unwrap();
+        release_lock_rx.recv().unwrap();
+    });
+
+    // `GetPlace::drop` completes without deadlocking even while `_task_guard` is still held,
+    // and both turns are already stored in their slots.
+    drop_done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("permit drop must not deadlock on caller's task lock");
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("background waker thread entered first waker");
+    let second_turn = sent(polled(&mut second).expect("second turn stored synchronously"));
+
+    release_lock_tx.send(()).unwrap();
+    releaser.join().unwrap();
+
+    wait_for_flag(&first_state.acquired);
+    wait_for_flag(&second_mark.0);
+    let first_turn = sent(polled(&mut first).expect("first turn stored synchronously"));
+    drop((first_turn, second_turn));
+    assert_eq!(q.in_flight(), 0);
+}
+
+#[cfg(not(any(feature = "shuttle", loom)))]
+mod joined_wakes {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread::{self, ThreadId};
+
+    struct WakeThread(mpsc::Sender<ThreadId>);
+
+    impl std::task::Wake for WakeThread {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(thread::current().id());
+        }
+    }
+
+    fn merged_pair() -> (GetPlace, JoinedParts, JoinedGet) {
+        let q = queue(2, 2);
+        let blocker = at_once(&q, file(9), 0..2);
+        let mut low = q.turn(file(1), 0..1, ONE, true, None).boxed();
+        let mut high = q.turn(file(1), 1..2, ONE, true, None).boxed();
+        assert!(polled(&mut low).is_none());
+        assert!(polled(&mut high).is_none());
+        drop(blocker);
+        let (place, parts) = sent(polled(&mut high).unwrap());
+        (place, parts, joined(polled(&mut low).unwrap()))
+    }
+
+    #[test]
+    fn joined_wake_runs_off_the_sender_thread() {
+        for deliver in [true, false] {
+            let (_place, mut parts, get) = merged_pair();
+            let (tx, rx) = mpsc::channel();
+            let waker = Waker::from(Arc::new(WakeThread(tx)));
+            let mut wait = get.bytes().boxed();
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            if deliver {
+                parts.take_front(&mut body(1));
+            }
+            drop(parts);
+            assert_ne!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                thread::current().id()
+            );
+            assert_eq!(polled(&mut wait).unwrap().is_some(), deliver);
+        }
+    }
+
+    #[test]
+    fn cancelled_joined_wait_releases_its_waker_before_delivery() {
+        let (_place, mut parts, get) = merged_pair();
+        let (tx, rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(WakeThread(tx)));
+        let mut wait = get.wait_bytes(None).boxed();
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(wait);
+        drop(waker);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        parts.take_front(&mut body(1));
+    }
 }

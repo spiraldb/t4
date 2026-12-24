@@ -87,10 +87,10 @@ impl AcceptBell {
     }
 }
 
-/// Dropped, it waits for its sessions, which hold the cache, so the lock goes with the owner's
-/// last handle on it.
+/// The file lock must outlive the sessions and the removal of the socket address.
 pub(super) struct OwnerListener {
-    address: OwnerAddress,
+    address: Arc<OwnerAddress>,
+    cache: Arc<ObjectCache>,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     wake: AcceptWake,
     stopping: std::sync::Arc<AtomicBool>,
@@ -122,7 +122,7 @@ impl OwnerListener {
             max_live_sessions: Acceptor::MAX_LIVE_SESSIONS,
             stopping: std::sync::Arc::default(),
             sessions: std::sync::Arc::default(),
-            cache,
+            cache: Arc::clone(&cache),
             first_file,
         };
         let (stopping, sessions) = (
@@ -133,7 +133,8 @@ impl OwnerListener {
             .name("t4-owner".into())
             .spawn(move || acceptor.run())?;
         Ok(Self {
-            address,
+            address: Arc::new(address),
+            cache,
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
             wake,
             stopping,
@@ -161,9 +162,7 @@ impl Drop for OwnerListener {
         self.wake.wake();
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         self.address.wake();
-        if let Some(accepting) = self.accepting.take() {
-            let _ = accepting.join();
-        }
+        let accepting = self.accepting.take().expect("the accept thread");
         let sessions =
             std::mem::take(&mut *self.sessions.lock().unwrap_or_else(PoisonError::into_inner));
         for session in &sessions {
@@ -171,10 +170,35 @@ impl Drop for OwnerListener {
                 socket.shut_down();
             }
         }
-        for session in sessions {
-            let _ = session.thread.join();
+
+        // A callback can hold a lock that a sibling needs before it can exit.
+        let current = thread::current().id();
+        let internal = accepting.thread().id() == current
+            || sessions
+                .iter()
+                .any(|session| session.thread.thread().id() == current);
+        let address = Arc::clone(&self.address);
+        let cache = Arc::clone(&self.cache);
+        let cleanup = move || {
+            let _ = accepting.join();
+            for session in sessions {
+                let _ = session.thread.join();
+            }
+            address.remove();
+            drop(cache);
+        };
+        if internal {
+            // If no thread can start, detach the stopped sessions and unlink now.
+            if thread::Builder::new()
+                .name("t4-owner-cleanup".into())
+                .spawn(cleanup)
+                .is_err()
+            {
+                self.address.remove();
+            }
+        } else {
+            cleanup();
         }
-        self.address.remove();
     }
 }
 
@@ -268,9 +292,10 @@ impl Acceptor {
             else {
                 continue;
             };
-            if !self.has_session_slot() {
+            // Publish the handle before the new session can drain the session list.
+            let Some(mut sessions) = self.session_slot() else {
                 continue;
-            }
+            };
             let socket = std::sync::Arc::new(socket);
             let shut = std::sync::Arc::downgrade(&socket);
             let session = ClientSession {
@@ -285,32 +310,31 @@ impl Acceptor {
             else {
                 continue;
             };
-            self.sessions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(Session {
-                    socket: shut,
-                    thread,
-                });
+            sessions.push(Session {
+                socket: shut,
+                thread,
+            });
         }
     }
 
-    fn has_session_slot(&self) -> bool {
+    fn session_slot(&self) -> Option<crate::io::sync::MutexGuard<'_, Vec<Session>>> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.stopping.load(Ordering::Acquire) {
+            return None;
+        }
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        {
-            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sessions = sessions;
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let live = {
             sessions.retain(|session| !session.thread.is_finished());
-            sessions.len() < self.max_live_sessions
-        }
+            sessions.len()
+        };
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-        {
-            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            let live = sessions
-                .iter()
-                .filter(|session| session.socket.strong_count() > 0)
-                .count();
-            live < self.max_live_sessions
-        }
+        let live = sessions
+            .iter()
+            .filter(|session| session.socket.strong_count() > 0)
+            .count();
+        (live < self.max_live_sessions).then_some(sessions)
     }
 }
 
@@ -322,6 +346,9 @@ struct ClientSession {
 }
 
 impl ClientSession {
+    /// Inline `Land` frames chunk at `BLOCK_SIZE` (1 MiB), and control frames are a few KiB.
+    const MOST_CLIENT_FRAME_BYTES: u64 = 4 << 20;
+
     fn run(self) {
         // Shut it however the session ended: the listener's handle would keep it open.
         let _ = self.serve();
@@ -365,27 +392,15 @@ impl ClientSession {
         let task_waker = Waker::from(std::sync::Arc::clone(&waker));
         let mut context = Context::from_waker(&task_waker);
         loop {
-            let wait_timeout = match (
-                reads.next_wait_timeout(),
-                frames.incomplete_frame_remaining(),
-            ) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if waker.wait_for(&self.socket, wait_timeout)? {
-                // A frame half come waits for its rest, not the session.
-                if !frames.fill()? {
-                    return Ok(());
-                }
-                while let Some(body) = frames.next_frame(FrameSocket::MOST_BYTES)? {
-                    reads.take(ClientFrame::decode(body)?)?;
-                }
-            } else {
-                frames.check_incomplete_frame()?;
+            // Drain any complete frames buffered in `FrameReceiver` before waiting on the socket,
+            // pausing when `ClientReads` reaches its backpressure watermark so kernel socket
+            // buffering throttles `FrameSender::send_backpressured` without disconnecting reads.
+            while !reads.is_inbox_backpressured()
+                && let Some(body) = frames.next_frame(Self::MOST_CLIENT_FRAME_BYTES)?
+            {
+                reads.take(ClientFrame::decode(body)?)?;
             }
             reads.run(&mut context);
-            // Answered, a going owner's clients would fetch blocks it can't take, then refetch;
-            // the flag is set before any socket shuts, so a woken session sees it (decision 7).
             if self.stopping.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -396,6 +411,39 @@ impl ClientSession {
                 .collect();
             if !outgoing.is_empty() {
                 self.socket.send_all(&outgoing)?;
+            }
+            let accept_incoming = !reads.is_inbox_backpressured();
+            if accept_incoming && frames.has_ready_frame(Self::MOST_CLIENT_FRAME_BYTES) {
+                continue;
+            }
+
+            let remaining = frames.incomplete_frame_remaining(Self::MOST_CLIENT_FRAME_BYTES);
+            let poll_incoming = accept_incoming || remaining.is_some();
+            let wait_timeout = match (reads.next_wait_timeout(), remaining) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if waker.wait_for(&self.socket, poll_incoming, wait_timeout)? {
+                // A frame half come waits for its rest, not the session.
+                if !frames.fill()? {
+                    // A peer can close while a complete ForgetPath waits behind a full inbox;
+                    // apply valid retirements even if an earlier data frame overflowed a dying read.
+                    while let Some(body) = frames.next_frame(Self::MOST_CLIENT_FRAME_BYTES)? {
+                        let frame = ClientFrame::decode(body)?;
+                        if matches!(
+                            frame,
+                            ClientFrame::ForgetPath { .. } | ClientFrame::ForgetAllPaths
+                        ) {
+                            reads.take(frame)?;
+                        } else {
+                            let _ = reads.take(frame);
+                        }
+                    }
+                    reads.run(&mut context);
+                    return Ok(());
+                }
+            } else {
+                frames.check_incomplete_frame(Self::MOST_CLIENT_FRAME_BYTES)?;
             }
         }
     }

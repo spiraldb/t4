@@ -1992,3 +1992,552 @@ fn slow_shared_fetch_survives_recheck_without_disconnecting() {
         assert!(block_on(planned.ended).is_ok());
     }
 }
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn inline_land_past_sender_cap_chunks_and_backpressures_without_disconnecting_sibling_reads() {
+    use crate::cache::policy::ReadIntent;
+
+    let dir = TestDirectory::new();
+    let inner = Arc::new(InMemory::new());
+    let _owner = shared(&inner, &dir).build().unwrap();
+    let client = shared(&inner, &dir).build().unwrap();
+    let store = client.cache_store();
+    let policy = FetchRuns::default();
+    let connection = store.owner_connection().unwrap();
+
+    // Exhaust the 1 GiB shared region across a 968 MiB sibling read and a 56 MiB victim output
+    // span so `victim`'s 56 MiB fetch falls back to inline `ClientFrame::Land` (`CR-D-44`),
+    // exceeding both the 32 MiB client sender cap and `4 MiB RAM + 16 MiB PendingDisk + 32 MiB`
+    // owner `ClientReads` inbox budget so owner socket backpressure must throttle `PollFlags::IN`.
+    let size = 56 * MIB;
+    let held_size = ClientRegion::BYTES - size;
+    let held = block_on(store.start_read(
+        b"held",
+        "v1",
+        held_size,
+        0..held_size,
+        Some(ReadIntent::Throughput),
+        &policy,
+    ))
+    .unwrap()
+    .unwrap();
+    let round = block_on(store.start_read(
+        b"victim",
+        "v1",
+        size,
+        0..size,
+        Some(ReadIntent::Throughput),
+        &policy,
+    ))
+    .unwrap()
+    .unwrap();
+    let mut planned = block_on(round.plan_gets()).unwrap();
+    assert_eq!(planned.fetches.len(), 1);
+    let mut fetch = planned.fetches.pop().unwrap();
+
+    block_on(fetch.land(Bytes::from(vec![7; size as usize]))).unwrap();
+    block_on(fetch.finish()).unwrap();
+    match block_on(planned.ended).unwrap() {
+        crate::cache::cache_stores::RoundEnd::Served(output) => {
+            let served = output.into_bytes().unwrap();
+            assert_eq!(served.len(), size as usize);
+            assert!(served.iter().all(|&b| b == 7));
+        }
+        _ => panic!("expected Served after landing 56 MiB"),
+    }
+    assert!(
+        !connection.owner_gone(),
+        "56 MiB inline Land must chunk and backpressure without disconnecting the owner"
+    );
+
+    // Sibling read on the same connection remains completely healthy.
+    let sibling = block_on(held.plan_gets());
+    assert!(sibling.is_ok(), "sibling read must stay connected");
+    drop(sibling);
+}
+
+#[test]
+fn served_in_span_retains_output_span_until_both_bytes_drop_and_owner_sends_ended() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        for owner_sends_ended in [true, false] {
+            let dir = TestDirectory::new();
+            let inner = Arc::new(InMemory::new());
+            let (data, meta) = put_file(&inner, &Path::from("span-lifetime"), 2 * MIB);
+            let holder = T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
+                .with_memory_capacity(4 * MIB)
+                .with_disk_file(dir.path().join("cache"), 8 * MIB);
+            #[cfg(feature = "shuttle")]
+            let holder = holder.with_test_file_system(dir.file_system.clone());
+            let _holder = holder.build().unwrap();
+
+            let first_file = dir
+                .file_system
+                .open_existing(&dir.path().join("cache"), false)
+                .and_then(|file| file.identity())
+                .unwrap();
+            let address = OwnerAddress::of(
+                first_file,
+                #[cfg(feature = "shuttle")]
+                &dir.transport,
+            )
+            .unwrap();
+            let listener = address.listen().unwrap();
+            let (release_ended_tx, release_ended_rx) = mpsc::channel::<()>();
+            let (end_read_seen_tx, end_read_seen_rx) = mpsc::channel::<u64>();
+            let served_data = data.clone();
+
+            let stand_in = crate::io::sync::thread::spawn(move || {
+                let socket = FrameSocket::new(listener.accept().unwrap().0).unwrap();
+                let hello = Hello::receive(&socket).unwrap();
+                hello.admit(first_file).unwrap();
+                let region_fd = hello.into_region().expect("client sent region");
+                let owner_region =
+                    std::sync::Arc::new(super::protocol::OwnerRegion::accept(region_fd).unwrap());
+                socket
+                    .send(
+                        &OwnerFrame::Welcome {
+                            version: PROTOCOL_VERSION,
+                            region: true,
+                        }
+                        .encode(),
+                    )
+                    .unwrap();
+                let mut frames = FrameReceiver::new(socket.try_clone().unwrap());
+                let mut next_frame = || {
+                    ClientFrame::decode(frames.receive(FrameSocket::MOST_BYTES).unwrap().unwrap())
+                        .unwrap()
+                };
+                let ClientFrame::StartRead {
+                    call: start_call,
+                    read,
+                    size,
+                    range,
+                    output: Some(span),
+                    ..
+                } = next_frame()
+                else {
+                    panic!("expected StartRead with output span");
+                };
+                let ClientFrame::Finish {
+                    call: finish_call, ..
+                } = next_frame()
+                else {
+                    panic!("expected pipelined Finish");
+                };
+
+                let mut out = owner_region.output(span, range.clone(), ()).unwrap();
+                out.copy_in(0, &served_data);
+                drop(out);
+
+                let version = FileVersion::named(FileVersionId::new(0), size).unwrap();
+                socket
+                    .send(
+                        &OwnerFrame::Started {
+                            call: start_call,
+                            version,
+                            next: NextStep::Fetch(Vec::new()),
+                        }
+                        .encode(),
+                    )
+                    .unwrap();
+                socket
+                    .send(
+                        &OwnerFrame::ServedInSpan {
+                            call: finish_call,
+                            asked: range,
+                        }
+                        .encode(),
+                    )
+                    .unwrap();
+
+                let ClientFrame::EndRead { read: ended_read } = next_frame() else {
+                    panic!("expected EndRead");
+                };
+                assert_eq!(ended_read, read);
+                end_read_seen_tx.send(read).unwrap();
+
+                release_ended_rx.recv().unwrap();
+                if owner_sends_ended {
+                    socket.send(&OwnerFrame::Ended { read }.encode()).unwrap();
+                } else {
+                    socket.shut_down();
+                }
+            });
+
+            let client = shared(&inner, &dir).build().unwrap();
+            let store = client.cache_store();
+            let connection = store.owner_connection().unwrap();
+            let all_pages = ClientRegion::BYTES / crate::PAGE_SIZE_U64;
+
+            let returned = read_listed(&client, &meta, 0..2 * MIB).unwrap();
+            assert_eq!(returned, data);
+            let _read_id = end_read_seen_rx.recv().unwrap();
+
+            // Drop caller `Bytes` BEFORE the owner sends `OwnerFrame::Ended` (`A5.2`).
+            drop(returned);
+            let pages_while_unended = connection.region().unwrap().free_pages();
+            assert!(
+                pages_while_unended < all_pages,
+                "dropping Bytes before OwnerFrame::Ended must NOT return output span to FreeSpans"
+            );
+
+            release_ended_tx.send(()).unwrap();
+            stand_in.join().unwrap();
+            address.remove();
+
+            if owner_sends_ended {
+                wait_until(|| connection.region().unwrap().free_pages() == all_pages);
+            } else {
+                wait_until(|| connection.owner_gone());
+                let region = std::sync::Arc::clone(connection.region().unwrap());
+                drop((connection, store, client));
+                assert_eq!(
+                    region.free_pages(),
+                    pages_while_unended,
+                    "disconnect before OwnerFrame::Ended must leave output span unfreed"
+                );
+            }
+        }
+    });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn stalled_silent_owner_times_out_waiting_call_and_marks_owner_gone() {
+    let (_stalled_owner, client_end) = UnixStream::pair().unwrap();
+    let socket = FrameSocket::new(client_end).unwrap();
+    let call_timeout = Duration::from_millis(60);
+    socket
+        .set_read_timeout(Some(Duration::from_millis(15)))
+        .unwrap();
+    let frames = FrameReceiver::new(socket.try_clone().unwrap());
+    let connection = super::OwnerConnection::start_with_call_timeout(
+        socket,
+        frames,
+        None,
+        Arc::new(FetchRuns::default()),
+        1,
+        call_timeout,
+    )
+    .unwrap();
+
+    let result = block_on(connection.known_size(b"stalled-key"));
+    assert!(
+        result.is_err(),
+        "stalled owner must fail known_size after call_timeout"
+    );
+    assert!(connection.owner_gone());
+}
+
+#[test]
+fn forget_path_and_forget_all_paths_retire_owner_paths_in_wire_order_and_validate_bounds() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        use super::protocol::OwnedPathRetirement;
+
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (_a_bytes, a_meta) = put_file(&inner, &Path::from("a"), MIB);
+        let (_b_bytes, b_meta) = put_file(&inner, &Path::from("b"), 2 * MIB);
+        let owner = shared(&inner, &dir).build().unwrap();
+        assert_eq!(read_listed(&owner, &a_meta, 0..64).unwrap().len(), 64);
+        assert_eq!(read_listed(&owner, &b_meta, 0..64).unwrap().len(), 64);
+
+        let mut client = RawClient::admitted(&dir);
+        let a_tag = a_meta.e_tag.clone().unwrap();
+
+        // Non-matching scopes preserve `"a"`.
+        for non_matching in [
+            OwnedPathRetirement::OnlyETag("other".into()),
+            OwnedPathRetirement::ExceptETag(a_tag.clone().into()),
+            OwnedPathRetirement::ExceptVersion {
+                e_tag: a_tag.clone().into(),
+                size: MIB,
+            },
+        ] {
+            client.send(&ClientFrame::ForgetPath {
+                path: Box::from(&b"a"[..]),
+                scope: non_matching,
+            });
+            client.send(&ClientFrame::KnownSize {
+                call: 1,
+                path: Bytes::from_static(b"a"),
+            });
+            assert_eq!(
+                client.answer(),
+                OwnerFrame::KnownSize {
+                    call: 1,
+                    size: Some(MIB),
+                }
+            );
+        }
+
+        // Matching `OnlyETag` retires `"a"` ahead of a pipelined `KnownSize` in wire order.
+        client.send(&ClientFrame::ForgetPath {
+            path: Box::from(&b"a"[..]),
+            scope: OwnedPathRetirement::OnlyETag(a_tag.into()),
+        });
+        client.send(&ClientFrame::KnownSize {
+            call: 2,
+            path: Bytes::from_static(b"a"),
+        });
+        assert_eq!(
+            client.answer(),
+            OwnerFrame::KnownSize {
+                call: 2,
+                size: None,
+            }
+        );
+
+        // `[StartRead(provisional c), ForgetPath(c, All), KnownSize(c)]` in one batch retires
+        // the provisional read staged by the preceding StartRead so its commit cannot publish `c`.
+        let (c_bytes, c_meta) = put_file(&inner, &Path::from("c"), 4096);
+        let batch = [
+            start_read(9, &c_meta, 0..4096).encode(),
+            ClientFrame::ForgetPath {
+                path: Box::from(&b"c"[..]),
+                scope: OwnedPathRetirement::All,
+            }
+            .encode(),
+            ClientFrame::KnownSize {
+                call: 3,
+                path: Bytes::from_static(b"c"),
+            }
+            .encode(),
+        ]
+        .concat();
+        client.socket.send(&batch).unwrap();
+        let first = client.answer();
+        let second = client.answer();
+        assert!(
+            matches!(first, OwnerFrame::Started { call: 900, .. })
+                || matches!(second, OwnerFrame::Started { call: 900, .. })
+        );
+        assert!([first, second].contains(&OwnerFrame::KnownSize {
+            call: 3,
+            size: None
+        }));
+        client.send(&ClientFrame::TakeGets {
+            call: 901,
+            read: 9,
+            plan: ReadPlan::new(vec![PlannedGet::once(0..1)]),
+        });
+        assert!(matches!(
+            client.answer(),
+            OwnerFrame::Next { call: 901, .. }
+        ));
+        client.send(&ClientFrame::Land {
+            read: 9,
+            fetch: 0,
+            bytes: c_bytes,
+        });
+        client.send(&ClientFrame::Commit {
+            call: 902,
+            read: 9,
+            fetch: 0,
+        });
+        client.send(&ClientFrame::Finish { call: 903, read: 9 });
+        let _ = client.answer();
+        let _ = client.answer();
+        client.send(&ClientFrame::EndRead { read: 9 });
+        assert_eq!(client.answer(), OwnerFrame::Ended { read: 9 });
+        client.send(&ClientFrame::KnownSize {
+            call: 4,
+            path: Bytes::from_static(b"c"),
+        });
+        assert_eq!(
+            client.answer(),
+            OwnerFrame::KnownSize {
+                call: 4,
+                size: None,
+            },
+            "ForgetPath after StartRead must prevent provisional commit from publishing c"
+        );
+
+        // `ForgetAllPaths` clears `"b"` as well.
+        client.send(&ClientFrame::ForgetAllPaths);
+        client.send(&ClientFrame::KnownSize {
+            call: 5,
+            path: Bytes::from_static(b"b"),
+        });
+        assert_eq!(
+            client.answer(),
+            OwnerFrame::KnownSize {
+                call: 5,
+                size: None,
+            }
+        );
+
+        // Raw `ForgetPath` exceeding `PathTable::MAX_PATH_LEN` or `MAX_ETAG_LEN` closes session.
+        client.send(&ClientFrame::ForgetPath {
+            path: vec![b'x'; PathTable::MAX_PATH_LEN + 1].into_boxed_slice(),
+            scope: OwnedPathRetirement::All,
+        });
+        assert!(client.closed());
+
+        let mut bad_etag = RawClient::admitted(&dir);
+        bad_etag.send(&ClientFrame::ForgetPath {
+            path: Box::from(&b"a"[..]),
+            scope: OwnedPathRetirement::OnlyETag("e".repeat(PathTable::MAX_ETAG_LEN + 1).into()),
+        });
+        assert!(bad_etag.closed());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
+    use crate::cache::cache_stores::{ReadRound, RoundEnd};
+    use crate::cache::policy::TierSizes;
+    use crate::cache::storage::{CacheFiles, ObjectCache};
+    use crate::io::io_worker::IoWorker;
+    use std::num::NonZeroU32;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = TestDirectory::new();
+        let path = dir.path().join("cache");
+        let file = dir.file_system.open_cache_file(&path, false).unwrap();
+        let identity = file.identity().unwrap();
+        let pause = file.pausing_next_write();
+        let worker = IoWorker::new(NonZeroU32::MIN, vec![file]).unwrap();
+        let disk = CacheFiles::on(worker, NonZeroU32::MIN, 8).unwrap();
+        let sizes = TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(8));
+        let placement = Arc::new(FixedPlacementPolicy::new(sizes, Admit::Disk));
+        let cache = ObjectCache::new(NonZeroU32::MIN, disk, placement).unwrap();
+        let _owner =
+            super::OwnerListener::listen(Arc::new(cache), identity, &dir.transport).unwrap();
+        let policy = FetchRuns::default();
+        let connection = std::sync::Arc::new(
+            super::OwnerConnection::connect(
+                &dir.file_system,
+                &path,
+                Arc::new(FetchRuns::default()),
+                1,
+                &dir.transport,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        let start = |path, size| {
+            Box::new(
+                block_on(super::ClientRead::start(
+                    connection.clone(),
+                    path,
+                    "v1",
+                    size,
+                    0..size,
+                    None,
+                    &policy,
+                ))
+                .unwrap()
+                .unwrap(),
+            )
+        };
+
+        let sibling = start(b"sibling", 1);
+        let size = 3 * MIB + 8192;
+        let mut round = block_on(start(b"slow", size).plan_gets()).unwrap();
+        let mut fetch = round.fetches.pop().unwrap();
+        assert_eq!(fetch.range(), 0..size);
+        // One block waits on disk, one fills the queue, and the third stalls the read.
+        block_on(fetch.land(Bytes::from(vec![7; 3 * MIB as usize]))).unwrap();
+        pause.wait_until_started();
+        let before = connection.socket_bytes().0;
+        for _ in 0..8192 {
+            block_on(fetch.land(Bytes::from_static(&[9]))).unwrap();
+        }
+        let sent = connection.socket_bytes().0 - before;
+        // The sibling round trip fences all pieces before the disk resumes.
+        let mut other = block_on(sibling.plan_gets()).unwrap();
+        pause.resume();
+        assert!(
+            sent > 0 && sent < 64,
+            "one staged tail frame, got {sent} bytes"
+        );
+        block_on(fetch.finish()).unwrap();
+        let RoundEnd::Served(output) = block_on(round.ended).unwrap() else {
+            panic!("slow read retried")
+        };
+        let bytes = output.into_bytes().unwrap();
+        assert_eq!(bytes.len(), size as usize);
+        let (prefix, tail) = bytes.split_at(3 * MIB as usize);
+        assert!(prefix.iter().all(|&b| b == 7));
+        assert!(tail.iter().all(|&b| b == 9));
+        let mut fetch = other.fetches.pop().unwrap();
+        block_on(fetch.land(Bytes::from_static(b"x"))).unwrap();
+        block_on(fetch.finish()).unwrap();
+        let RoundEnd::Served(output) = block_on(other.ended).unwrap() else {
+            panic!("sibling retried")
+        };
+        assert_eq!(output.into_bytes().unwrap(), "x");
+        assert!(!connection.owner_gone());
+    });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
+    use crate::cache::cache_stores::{ReadRound, RoundEnd};
+
+    let dir = TestDirectory::new();
+    let inner = Arc::new(InMemory::new());
+    let owner = shared(&inner, &dir).build().unwrap();
+    let holder = shared(&inner, &dir).build().unwrap();
+    let store = holder.cache_store();
+    let policy = FetchRuns::default();
+    let round = block_on(store.start_read(b"a", "v1", 1, 0..1, None, &policy))
+        .unwrap()
+        .unwrap();
+    let mut first = block_on(round.plan_gets()).unwrap();
+    let mut fetch = first.fetches.pop().unwrap();
+
+    let client = RawClient::admitted(&dir);
+    client
+        .socket
+        .set_read_timeout(Some(Duration::from_millis(15)))
+        .unwrap();
+    let timeout = Duration::from_millis(100);
+    let waiting = std::sync::Arc::new(
+        super::OwnerConnection::start_with_call_timeout(
+            client.socket,
+            client.frames,
+            None,
+            Arc::new(FetchRuns::default()),
+            2,
+            timeout,
+        )
+        .unwrap(),
+    );
+    let read = block_on(super::ClientRead::start(
+        waiting.clone(),
+        b"a",
+        "v1",
+        1,
+        0..1,
+        None,
+        &policy,
+    ))
+    .unwrap()
+    .unwrap();
+    let second = block_on(Box::new(read).plan_gets()).unwrap();
+    assert!(second.fetches.is_empty());
+    assert_eq!(owner.cache_store().owned().unwrap().waiting_reads(), 1);
+    let before = waiting.socket_bytes().1;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while waiting.socket_bytes().1 == before {
+        assert!(
+            !waiting.owner_gone() && std::time::Instant::now() < deadline,
+            "no heartbeat reply"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    block_on(fetch.land(Bytes::from_static(b"x"))).unwrap();
+    block_on(fetch.finish()).unwrap();
+    for result in [first.ended, second.ended] {
+        let RoundEnd::Served(output) = block_on(result).unwrap() else {
+            panic!("claim retried")
+        };
+        assert_eq!(output.into_bytes().unwrap(), "x");
+    }
+    assert_eq!(block_on(waiting.known_size(b"a")).unwrap(), Some(1));
+}

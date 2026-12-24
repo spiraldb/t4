@@ -21,6 +21,7 @@ pub(in crate::cache::cache_stores::shared) type RegionDescriptor = OwnedFd;
 use crate::PAGE_SIZE_U64;
 use crate::cache::read_output::ReadOutput;
 use crate::io::error::{Error, Result};
+use crate::io::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache::cache_stores::shared) struct SpanName {
@@ -47,9 +48,16 @@ impl SpanName {
     }
 }
 
+enum MappingBacking {
+    Mmap,
+    #[cfg(all(test, not(feature = "shuttle")))]
+    Heap(std::alloc::Layout),
+}
+
 pub(in crate::cache::cache_stores::shared) struct SharedMapping {
     ptr: NonNull<u8>,
     len: usize,
+    backing: MappingBacking,
 }
 
 // SAFETY: plain memory, valid until dropped; its holders order who writes which bytes when.
@@ -71,7 +79,11 @@ impl SharedMapping {
             )?
         };
         let ptr = NonNull::new(ptr.cast()).ok_or(io::ErrorKind::OutOfMemory)?;
-        Ok(Self { ptr, len })
+        Ok(Self {
+            ptr,
+            len,
+            backing: MappingBacking::Mmap,
+        })
     }
 
     #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
@@ -88,6 +100,27 @@ impl SharedMapping {
         Ok(Self {
             ptr: NonNull::new(ptr.cast()).ok_or(io::ErrorKind::OutOfMemory)?,
             len,
+            backing: MappingBacking::Mmap,
+        })
+    }
+
+    #[cfg(all(test, not(feature = "shuttle")))]
+    fn heap_zeroed(len: usize) -> io::Result<Self> {
+        if len == 0 || !len.is_multiple_of(crate::PAGE_SIZE) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "heap mapping size must be non-zero and page-aligned",
+            ));
+        }
+        let layout = std::alloc::Layout::from_size_align(len, crate::PAGE_SIZE)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: `layout` has non-zero page-aligned size.
+        let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
+            .ok_or(io::ErrorKind::OutOfMemory)?;
+        Ok(Self {
+            ptr,
+            len,
+            backing: MappingBacking::Heap(layout),
         })
     }
 
@@ -103,16 +136,34 @@ impl SharedMapping {
 
 impl Drop for SharedMapping {
     fn drop(&mut self) {
-        // SAFETY: mapped by `map` with this length; every pointer into it holds the mapping.
-        unsafe {
-            let _ = rustix::mm::munmap(self.ptr.as_ptr().cast(), self.len);
+        match self.backing {
+            MappingBacking::Mmap => {
+                // SAFETY: mapped by `map` or `allocate` with this length; every pointer into it holds the mapping.
+                unsafe {
+                    let _ = rustix::mm::munmap(self.ptr.as_ptr().cast(), self.len);
+                }
+            }
+            #[cfg(all(test, not(feature = "shuttle")))]
+            MappingBacking::Heap(layout) => {
+                // SAFETY: allocated by `alloc_zeroed` with `layout`; all borrows ended before final drop.
+                unsafe {
+                    std::alloc::dealloc(self.ptr.as_ptr(), layout);
+                }
+            }
         }
     }
 }
 
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+enum RegionBacking {
+    SharedMemory(OwnedFd),
+    #[cfg(all(test, not(feature = "shuttle")))]
+    Heap,
+}
+
 pub(in crate::cache::cache_stores::shared) struct ClientRegion {
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-    memory: OwnedFd,
+    backing: RegionBacking,
     mapping: Arc<SharedMapping>,
     free: Mutex<FreeSpans>,
 }
@@ -135,16 +186,52 @@ impl ClientRegion {
 
     pub(in crate::cache::cache_stores::shared) fn make() -> io::Result<Arc<Self>> {
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        let memory = Self::shared_memory()?;
-        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        let mapping = SharedMapping::map(memory.as_fd(), Self::BYTES as usize)?;
+        {
+            let memory = Self::shared_memory()?;
+            let mapping = SharedMapping::map(memory.as_fd(), Self::BYTES as usize)?;
+            Ok(Arc::new(Self {
+                backing: RegionBacking::SharedMemory(memory),
+                mapping: Arc::new(mapping),
+                free: Mutex::new(FreeSpans::new(Self::BYTES / PAGE_SIZE_U64)),
+            }))
+        }
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-        let mapping = SharedMapping::allocate(Self::BYTES as usize)?;
+        {
+            Self::with_bytes(Self::BYTES)
+        }
+    }
+
+    #[cfg(all(test, not(feature = "shuttle")))]
+    fn heap_pair(pages: u64) -> io::Result<(Arc<Self>, Arc<OwnerRegion>)> {
+        let len = usize::try_from(pages.saturating_mul(PAGE_SIZE_U64))
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mapping = Arc::new(SharedMapping::heap_zeroed(len)?);
+        let client = Arc::new(Self {
+            backing: RegionBacking::Heap,
+            mapping: Arc::clone(&mapping),
+            free: Mutex::new(FreeSpans::new(pages)),
+        });
+        let owner = Arc::new(OwnerRegion {
+            mapping,
+            active: Mutex::default(),
+        });
+        Ok((client, owner))
+    }
+
+    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    pub(in crate::cache::cache_stores::shared) fn with_bytes(bytes: u64) -> io::Result<Arc<Self>> {
+        if bytes == 0 || !bytes.is_multiple_of(PAGE_SIZE_U64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "simulated region size must be non-zero and page-aligned",
+            ));
+        }
+        let len =
+            usize::try_from(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mapping = SharedMapping::allocate(len)?;
         Ok(Arc::new(Self {
-            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-            memory,
             mapping: Arc::new(mapping),
-            free: Mutex::new(FreeSpans::new(Self::BYTES / PAGE_SIZE_U64)),
+            free: Mutex::new(FreeSpans::new(bytes / PAGE_SIZE_U64)),
         }))
     }
 
@@ -193,7 +280,11 @@ impl ClientRegion {
 
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     pub(in crate::cache::cache_stores::shared) fn descriptor(&self) -> BorrowedFd<'_> {
-        self.memory.as_fd()
+        match &self.backing {
+            RegionBacking::SharedMemory(memory) => memory.as_fd(),
+            #[cfg(all(test, not(feature = "shuttle")))]
+            RegionBacking::Heap => unreachable!("heap-backed test regions have no OS fd"),
+        }
     }
 
     #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
@@ -211,7 +302,7 @@ impl ClientRegion {
             region: Arc::clone(self),
             first_page,
             pages,
-            left_to_owner: false,
+            left_to_owner: AtomicBool::new(false),
         })
     }
 
@@ -221,11 +312,13 @@ impl ClientRegion {
             target_os = "linux",
             not(all(feature = "shuttle", any(test, t4_simulated)))
         ))]
-        if pages * PAGE_SIZE_U64 >= Self::PUNCHED_FROM {
+        if let RegionBacking::SharedMemory(memory) = &self.backing
+            && pages * PAGE_SIZE_U64 >= Self::PUNCHED_FROM
+        {
             use rustix::fs::FallocateFlags;
             // Unpunched, the memory stays taken; the next span overwrites the bytes.
             let _ = rustix::fs::fallocate(
-                &self.memory,
+                memory,
                 FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
                 first_page * PAGE_SIZE_U64,
                 pages * PAGE_SIZE_U64,
@@ -235,7 +328,11 @@ impl ClientRegion {
     }
 
     /// Writes the bytes `span` names, as a client may at any time, lent or not.
-    #[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+    #[cfg(all(
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, all(feature = "__fuzz", t4_simulated))
+    ))]
     pub(in crate::cache::cache_stores::shared) fn scribble(&self, span: SpanName, byte: u8) {
         if let Some(start) = self.mapping.at(span) {
             // SAFETY: within the mapping, which the owner reads as another process's bytes.
@@ -244,7 +341,11 @@ impl ClientRegion {
     }
 
     /// The owner keeps its mapping until every I/O into the region completes.
-    #[cfg(all(feature = "__fuzz", feature = "shuttle", t4_simulated))]
+    #[cfg(all(
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, all(feature = "__fuzz", t4_simulated))
+    ))]
     pub(in crate::cache::cache_stores::shared) fn lent_to_owner(&self) -> bool {
         Arc::strong_count(&self.mapping) > 1
     }
@@ -271,7 +372,7 @@ pub(in crate::cache::cache_stores::shared) struct RegionSpan {
     region: Arc<ClientRegion>,
     first_page: u64,
     pages: u64,
-    left_to_owner: bool,
+    left_to_owner: AtomicBool,
 }
 
 impl RegionSpan {
@@ -303,30 +404,38 @@ impl RegionSpan {
 }
 
 impl RegionSpan {
+    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
     pub(in crate::cache::cache_stores::shared) fn into_bytes(self, within: Range<usize>) -> Bytes {
+        Arc::new(self).into_shared_bytes(within)
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn into_shared_bytes(
+        self: &Arc<Self>,
+        within: Range<usize>,
+    ) -> Bytes {
         assert!(
             within.end <= self.name().len() as usize,
             "{within:?} lie within the span"
         );
-        Bytes::from_owner(ServedSpan(self)).slice(within)
+        Bytes::from_owner(ServedSpan(Arc::clone(self))).slice(within)
     }
 
-    /// Drops the span without freeing its pages: the owner may still touch them. Their memory
-    /// goes once both processes have unmapped the region.
-    pub(in crate::cache::cache_stores::shared) fn leave_to_owner(mut self) {
-        self.left_to_owner = true;
+    /// Marks the span so dropping its final handle skips freeing or hole-punching its pages: the
+    /// owner may still touch them. Their memory goes once both processes have unmapped the region.
+    pub(in crate::cache::cache_stores::shared) fn leave_to_owner(&self) {
+        self.left_to_owner.store(true, Ordering::Release);
     }
 }
 
 impl Drop for RegionSpan {
     fn drop(&mut self) {
-        if !self.left_to_owner {
+        if !self.left_to_owner.load(Ordering::Acquire) {
             self.region.give_back(self.first_page, self.pages);
         }
     }
 }
 
-struct ServedSpan(RegionSpan);
+struct ServedSpan(Arc<RegionSpan>);
 
 impl AsRef<[u8]> for ServedSpan {
     fn as_ref(&self) -> &[u8] {
@@ -370,7 +479,6 @@ impl Drop for BorrowedOwnerSpan<'_> {
 }
 
 impl OwnerRegion {
-    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     const MOST_BYTES: u64 = 16 << 30;
 
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
@@ -387,6 +495,10 @@ impl OwnerRegion {
     pub(in crate::cache::cache_stores::shared) fn accept(
         mapping: RegionDescriptor,
     ) -> Result<Self> {
+        let bytes = mapping.len as u64;
+        if bytes == 0 || !bytes.is_multiple_of(PAGE_SIZE_U64) || bytes > Self::MOST_BYTES {
+            return Err(Self::refused("of a size no region has"));
+        }
         Ok(Self {
             mapping,
             active: Mutex::default(),

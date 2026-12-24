@@ -128,11 +128,14 @@ table.
    pass a chunk's owner check and read another file's bytes (decision 8). A
    40-bit counter lasts over three years at 10,000 new versions per second.
 
-   In `T4Caching`, an object without an `e_tag` bypasses the cache
+   In `T4Caching`, an object without an `e_tag` never caches data blocks
    (`UncacheableObject::NoETag`) because the remote store cannot distinguish
-   mutations in place. In `RemoteCache`, `RemoteCache::open(path, None, size)`
-   caches immutable unversioned objects under a `0xff`-prefixed key because the
-   caller promises the path always maps to identical bytes.
+   in-place byte mutations (`KnownFiles` still retains store-verified `HEAD`,
+   `LIST`, and `GET` metadata and attributes for `HEAD` lookups, retiring any
+   prior `PathTable` entry while forwarding non-`HEAD` byte reads to the inner
+   store). In `RemoteCache`, `RemoteCache::open(path, None, size)` caches
+   immutable unversioned objects under a `0xff`-prefixed key because the caller
+   promises the path always maps to identical bytes.
 
 6. **Index memory sits outside the chunk budget.** Index nodes come from the
    global allocator. Their size stays bounded. `BlockTable` holds at most one
@@ -261,11 +264,18 @@ table.
     exact-range `GET` without claiming an in-flight block slot.
 
     **Writes and mutations.** Copies, renames, deletes, and listings forward to
-    the inner store. By default, mutating operations retire both cached
-    `KnownFiles` metadata and local `PathTable` mappings for affected paths
-    (preserving `PathTable` mappings when a conditional write, copy, or rename
-    fails with `AlreadyExists` or `Precondition`), without caching newly
-    written bytes.
+    the inner store. By default, mutating operations retire cached `KnownFiles`
+    metadata and `PathTable` mappings for affected paths without caching newly
+    written bytes:
+    - Failed conditional writes, copies, or renames returning `AlreadyExists`
+      still drop `KnownFiles` metadata while preserving `PathTable` mappings.
+    - In-process or on the shared-mode owner, a single-ETag `PutMode::Update`
+      (without a named `version`) that fails with `Precondition` retires only
+      that rejected ETag from `PathTable` (`PathRetirement::OnlyETag`); shared
+      clients retire all `PathTable` mappings for the path.
+    - All other `Precondition` or write errors retire all `PathTable` mappings
+      for the affected path(s) (`PathRetirement::All`) alongside `KnownFiles`
+      metadata.
 
     Opt-in write-through (`T4CachingBuilder::with_write_through` for the 64 MiB
     default budget, or `with_write_through_limit(bytes)`) stages `put`,
@@ -281,8 +291,9 @@ table.
     admits caller-committed vectored `Bytes` pieces, capped at 16,384 non-empty
     pieces. It returns a `RemoteFile` with zero remote requests.
 
-    **`ObjectStore` edge semantics.** Objects without an `e_tag` bypass caching
-    in `T4Caching` (decision 5). For a non-`HEAD` `GET` with `If-Match`,
+    **`ObjectStore` edge semantics.** Objects without an `e_tag` bypass block
+    caching in `T4Caching` while `KnownFiles` still retains their verified
+    `HEAD` metadata and attributes (decision 5). For a non-`HEAD` `GET` with `If-Match`,
     `T4Caching` skips the initial `HEAD` and serves cached bytes when the
     cached `e_tag` matches. It sends a `HEAD` only if attributes are missing
     (decision 11). Reads with mismatched `If-Match`, `If-None-Match`,
@@ -292,7 +303,7 @@ table.
     Plain `HEAD` requests report `range = 0..size`. `get_ranges` checks empty
     and out-of-bounds ranges rather than silently slicing or panicking.
     `delete_stream` caps in-flight path tracking at
-    `InFlightDeletes::MAX_IN_FLIGHT = 4_096`. On mid-stream errors or early
+    `InFlightDeletes::MAX_IN_FLIGHT = 32_768`. On mid-stream errors or early
     stream drop, it invalidates in-flight paths or clears all cached metadata
     if tracking overflowed.
 
@@ -334,13 +345,14 @@ table.
     replaces a `Verified` entry because a listing may reflect older state. A
     conditional read that fails with `NotFound`, `NotModified`, or
     `Precondition` invalidates cached `KnownFiles` metadata whenever that error
-    rules out the cached entry and marks shared clients unverified for that
-    path. On a local owner, it also retires contradicted in-memory `PathTable`
-    mappings: `NotFound` retires versions created before the request started,
-    `Precondition` retires the rejected ETag, and `NotModified` preserves
-    matching single-ETag and `If-Modified-Since` mappings while retiring
-    mismatched ones. A `NotFound` during attribute refresh invalidates the
-    entry as well.
+    rules out the cached entry. It also retires contradicted `PathTable`
+    mappings (locally or on the shared-mode owner via `ForgetPath`, replayed
+    automatically by `SharedCacheStore` across reconnects and takeovers):
+    `NotFound` retires all versions for the path, `Precondition` retires the
+    rejected single ETag (or all versions when not a single `If-Match` ETag),
+    and `NotModified` preserves matching single-ETag and `If-Modified-Since`
+    mappings while retiring mismatched ones. A `NotFound` during attribute
+    refresh invalidates the entry as well.
 
     `Attributes` (content type and user metadata) live in memory only. They
     come from the first `HEAD` or `GET` response that carries them, because
@@ -355,8 +367,8 @@ table.
     `HEAD` traffic. For `Listed` entries not verified by a store listing,
     matching `If-Match` `get_opts` calls never send a `HEAD`. They return
     attributes if a prior `GET` or `HEAD` observed them and empty attributes
-    otherwise. If a local mutation touches the path, `Listed` metadata bypasses
-    cached blocks until a store `HEAD`, `GET`, or listing re-verifies it.
+    otherwise. If a local mutation touches the path, `KnownFiles` drops any
+    `Listed` entry and `CacheStore` retires cached versions for that path.
     `FileHandle::read`, `FileHandle::try_read_memory`, and `get_ranges` return
     bytes only and never issue a `HEAD` for attributes.
 

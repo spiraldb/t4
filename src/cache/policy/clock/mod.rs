@@ -103,19 +103,33 @@ impl PlacementPolicy for ClockPolicy {
     fn spill_to_disk_when_memory_full(&self) -> bool {
         self.disk.is_some()
     }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    fn occupied_chunks_at_rest(&self, tier: Tier) -> Option<Vec<ChunkId>> {
+        match tier {
+            Tier::Memory => Some(self.memory.occupied_chunks_at_rest()),
+            Tier::Disk => Some(
+                self.disk
+                    .as_ref()
+                    .map_or_else(Vec::new, Clock::occupied_chunks_at_rest),
+            ),
+        }
+    }
 }
 
-/// Every atomic is relaxed: the cache checks each victim against its chunk table, so these
-/// words hand no memory over, and per-word RMW order keeps their bits whole.
+/// `admit` publishes `occupied` with `Release` and `sweep` claims it with `Acquire`, ordering a
+/// chunk's publication before its victim check on weak memory; `hand` and `referenced` stay `Relaxed`.
 struct Clock {
     words: Box<[ClockWord]>,
-    /// Concurrent picks take different words, unless they sweep more than a rotation between them.
+    /// Bit/chunk index in `0..chunk_count`, advanced by the exact number of chunks inspected so
+    /// picking `count` victims clears second-chance bits only on chunks the hand actually visits.
     hand: AtomicUsize,
     chunk_count: u32,
 }
 
 impl Clock {
     const WORD_BITS: u32 = u64::BITS;
+    const MAX_HAND_CAS_RETRIES: usize = 8;
 
     fn new(chunk_count: NonZeroU32) -> Self {
         let word_count = chunk_count.get().div_ceil(Self::WORD_BITS);
@@ -141,37 +155,155 @@ impl Clock {
         let (word, bit) = self.bit_of(chunk);
         // A hit on the chunk's last block gives the new one no second chance.
         word.referenced.fetch_and(!bit, Ordering::Relaxed);
-        word.occupied.fetch_or(bit, Ordering::Relaxed);
+        word.occupied.fetch_or(bit, Ordering::Release);
     }
 
-    /// Two rotations: the first clears second chances, the second takes chunks not hit again.
+    /// Two rotations (`2 * chunk_count` bits): the first clears second chances on visited chunks,
+    /// the second takes chunks not hit again.
     fn pick(&self, count: usize) -> Vec<ChunkId> {
         let mut victims = Vec::new();
-        for _ in 0..2 * self.words.len() {
-            if victims.len() == count {
+        if count == 0 {
+            return victims;
+        }
+        let tier_chunks = self.chunk_count as usize;
+        let mut remaining_budget = 2 * tier_chunks;
+
+        while victims.len() < count && remaining_budget > 0 {
+            let needed = count - victims.len();
+            let claimed = self.claim_slice(remaining_budget, needed);
+            let attempted = (claimed.attempt_end - claimed.start_bit) as usize;
+            let inspected = self.sweep(
+                claimed.word_index,
+                claimed.start_bit,
+                claimed.attempt_end,
+                count,
+                &mut victims,
+            );
+            remaining_budget = remaining_budget.saturating_sub(inspected.max(1));
+
+            let final_pos = (claimed.pos + inspected) % tier_chunks;
+            if !claimed.cas_claimed {
+                self.hand.store(final_pos, Ordering::Relaxed);
+            } else if inspected < attempted {
+                let _ = self.hand.compare_exchange(
+                    claimed.next_pos,
+                    final_pos,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
                 break;
             }
-            let word_index = self.hand.fetch_add(1, Ordering::Relaxed) % self.words.len();
-            self.sweep(word_index, count, &mut victims);
         }
         victims
     }
 
-    fn sweep(&self, word_index: usize, count: usize, victims: &mut Vec<ChunkId>) {
-        let word = &self.words[word_index];
-        let referenced = word.referenced.swap(0, Ordering::Relaxed);
-        let mut candidates = word.occupied.load(Ordering::Relaxed) & !referenced;
-        while candidates != 0 && victims.len() < count {
-            let offset = candidates.trailing_zeros();
-            candidates &= candidates - 1;
-            let bit = 1 << offset;
-            // Another pick may have claimed it: it's ours only if this call cleared the bit.
-            if word.occupied.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
-                // The bits past `chunk_count` are never set, so this fits a `u32`.
-                let first_chunk = word_index as u32 * Self::WORD_BITS;
-                victims.push(ChunkId::new(first_chunk + offset));
+    fn claim_slice(&self, remaining_budget: usize, needed: usize) -> ClaimedSlice {
+        let tier_chunks = self.chunk_count as usize;
+        let mut pos = self.hand.load(Ordering::Relaxed) % tier_chunks;
+
+        for attempt in 0..=Self::MAX_HAND_CAS_RETRIES {
+            let chunk_pos = pos as u32;
+            let word_index = (chunk_pos / Self::WORD_BITS) as usize;
+            let start_bit = chunk_pos % Self::WORD_BITS;
+            let word_limit =
+                (self.chunk_count - word_index as u32 * Self::WORD_BITS).min(Self::WORD_BITS);
+            let budget_in_word =
+                (word_limit - start_bit).min(remaining_budget.min(Self::WORD_BITS as usize) as u32);
+            let max_end = start_bit + budget_in_word;
+            let slice_mask = Self::range_mask(start_bit, max_end);
+
+            let word = &self.words[word_index];
+            let occupied = word.occupied.load(Ordering::Relaxed) & slice_mask;
+            let referenced = word.referenced.load(Ordering::Relaxed) & slice_mask;
+            let unreferenced = occupied & !referenced;
+            let attempt_end = if (unreferenced.count_ones() as usize) >= needed {
+                Self::nth_set_bit(unreferenced, needed) + 1
+            } else {
+                max_end
+            };
+
+            let attempt_bits = (attempt_end - start_bit) as usize;
+            let next_pos = (pos + attempt_bits) % tier_chunks;
+            if attempt == Self::MAX_HAND_CAS_RETRIES {
+                return ClaimedSlice {
+                    pos,
+                    next_pos,
+                    word_index,
+                    start_bit,
+                    attempt_end,
+                    cas_claimed: false,
+                };
+            }
+            match self
+                .hand
+                .compare_exchange(pos, next_pos, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    return ClaimedSlice {
+                        pos,
+                        next_pos,
+                        word_index,
+                        start_bit,
+                        attempt_end,
+                        cas_claimed: true,
+                    };
+                }
+                Err(actual) => pos = actual % tier_chunks,
             }
         }
+        unreachable!("loop returns at MAX_HAND_CAS_RETRIES")
+    }
+
+    fn sweep(
+        &self,
+        word_index: usize,
+        start_bit: u32,
+        attempt_end: u32,
+        count: usize,
+        victims: &mut Vec<ChunkId>,
+    ) -> usize {
+        let word = &self.words[word_index];
+        let attempt_mask = Self::range_mask(start_bit, attempt_end);
+        let occupied = word.occupied.load(Ordering::Acquire) & attempt_mask;
+        let first_chunk = word_index as u32 * Self::WORD_BITS;
+
+        for offset in start_bit..attempt_end {
+            let bit = 1u64 << offset;
+            if occupied & bit == 0 {
+                continue;
+            }
+            if word.referenced.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
+                continue;
+            }
+            // Another pick may have claimed it: it's ours only if this call cleared the bit.
+            if word.occupied.fetch_and(!bit, Ordering::Acquire) & bit != 0 {
+                // The bits past `chunk_count` are never set, so this fits a `u32`.
+                victims.push(ChunkId::new(first_chunk + offset));
+                if victims.len() == count {
+                    return (offset + 1 - start_bit) as usize;
+                }
+            }
+        }
+        (attempt_end - start_bit) as usize
+    }
+
+    const fn range_mask(start_bit: u32, end_bit: u32) -> u64 {
+        debug_assert!(start_bit < end_bit && end_bit <= Self::WORD_BITS);
+        let width = end_bit - start_bit;
+        let low_mask = if width == Self::WORD_BITS {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        low_mask << start_bit
+    }
+
+    fn nth_set_bit(mut mask: u64, n: usize) -> u32 {
+        debug_assert!(n >= 1 && (mask.count_ones() as usize) >= n);
+        for _ in 1..n {
+            mask &= mask - 1;
+        }
+        mask.trailing_zeros()
     }
 
     fn bit_of(&self, chunk: ChunkId) -> (&ClockWord, u64) {
@@ -184,6 +316,46 @@ impl Clock {
         let word = &self.words[(index / Self::WORD_BITS) as usize];
         (word, 1 << (index % Self::WORD_BITS))
     }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    fn occupied_chunks_at_rest(&self) -> Vec<ChunkId> {
+        let mut chunks = Vec::new();
+        for (word_index, word) in self.words.iter().enumerate() {
+            let first_chunk = word_index as u32 * Self::WORD_BITS;
+            let valid_bits = (self.chunk_count - first_chunk).min(Self::WORD_BITS);
+            let valid_mask = Self::range_mask(0, valid_bits);
+            let occupied = word.occupied.load(Ordering::Relaxed);
+            let referenced = word.referenced.load(Ordering::Relaxed);
+            assert_eq!(
+                occupied & !valid_mask,
+                0,
+                "Clock occupied word {word_index} has padding bits >= {} set: {occupied:#x}",
+                self.chunk_count,
+            );
+            assert_eq!(
+                referenced & !valid_mask,
+                0,
+                "Clock referenced word {word_index} has padding bits >= {} set: {referenced:#x}",
+                self.chunk_count,
+            );
+            let mut bits = occupied;
+            while bits != 0 {
+                let offset = bits.trailing_zeros();
+                bits &= bits - 1;
+                chunks.push(ChunkId::new(first_chunk + offset));
+            }
+        }
+        chunks
+    }
+}
+
+struct ClaimedSlice {
+    pos: usize,
+    next_pos: usize,
+    word_index: usize,
+    start_bit: u32,
+    attempt_end: u32,
+    cas_claimed: bool,
 }
 
 /// Aligned to its size so an admit or sweep touches both words in one cache line.
@@ -319,8 +491,15 @@ mod tests {
     fn a_tier_of_a_partial_word_picks_its_chunks_only() {
         crate::io::test_schedule::TestSchedule::once(|| {
             let policy = policy(70);
+            assert_eq!(policy.occupied_chunks_at_rest(Tier::Memory), Some(vec![]));
+            assert_eq!(policy.occupied_chunks_at_rest(Tier::Disk), Some(vec![]));
             admit(&policy, Tier::Memory, 0..70);
+            assert_eq!(
+                policy.occupied_chunks_at_rest(Tier::Memory),
+                Some((0..70).map(ChunkId::new).collect())
+            );
             assert_eq!(pick(&policy, 100), (0..70).collect::<Vec<_>>());
+            assert_eq!(policy.occupied_chunks_at_rest(Tier::Memory), Some(vec![]));
         });
     }
 
@@ -416,6 +595,92 @@ mod tests {
             assert_eq!(second[0].chunk(), ChunkId::new(0));
             assert_eq!(second[0].action(), VictimAction::Drop);
             assert!(policy.pick_memory_victims(2).is_empty());
+        });
+    }
+
+    #[test]
+    fn pick_one_preserves_second_chances_of_unvisited_chunks_in_same_word() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let policy = policy(64);
+            admit(&policy, Tier::Memory, 0..64);
+            admit(&policy, Tier::Disk, 0..64);
+            for chunk in (0..64).filter(|&c| c != 5) {
+                hit(&policy, chunk);
+                assert_eq!(disk_hit(&policy, chunk), DiskHit::Stay);
+            }
+
+            // Picking 1 victim visits bits 0..=5 (clearing second-chance bits on 0..5 and taking
+            // unreferenced chunk 5), leaving bits 6..64 untouched with their second chances intact.
+            assert_eq!(pick(&policy, 1), [5]);
+            assert_eq!(policy.pick_disk_victims(1), [ChunkId::new(5)]);
+
+            // Disk chunks 6..64 still promote on their next hit, while visited chunks 0..5 need two.
+            for chunk in 6..64 {
+                assert_eq!(
+                    disk_hit(&policy, chunk),
+                    DiskHit::Promote,
+                    "unvisited disk chunk {chunk} lost its first-hit bit prematurely"
+                );
+            }
+            for chunk in 0..5 {
+                assert_eq!(
+                    disk_hit(&policy, chunk),
+                    DiskHit::Stay,
+                    "visited disk chunk {chunk} should have had its second-chance bit cleared"
+                );
+            }
+
+            // Memory hand now sits at chunk 6: picking 5 victims skips referenced 6..64 and takes
+            // 0..5 (whose second-chance bits were cleared when the hand passed them), without
+            // evicting any of 6..64.
+            assert_eq!(pick(&policy, 5), [0, 1, 2, 3, 4]);
+        });
+    }
+
+    #[test]
+    fn sweep_leaves_unvisited_references_intact_and_never_restores_stale_bits() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let policy = policy(64);
+            admit(&policy, Tier::Disk, 0..64);
+            for chunk in 0..64 {
+                assert_eq!(disk_hit(&policy, chunk), DiskHit::Stay);
+            }
+
+            // Picker 1 claims the whole 64-bit word while all 64 chunks are referenced.
+            let disk = policy.clock(Tier::Disk);
+            let claimed = disk.claim_slice(64, 1);
+            assert_eq!((claimed.start_bit, claimed.attempt_end), (0, 64));
+
+            // Before Picker 1 runs `sweep`, Picker 2 evicts and cold-admits chunk 0, chunks
+            // 1..=5 are evicted and chunk 5 is freshly cold-admitted (`referenced == false`), and
+            // a reader hits unvisited chunk 10 (`referenced == true`).
+            assert_eq!(policy.pick_disk_victims(6).len(), 6);
+            admit(&policy, Tier::Disk, [0, 5]);
+            assert_eq!(disk_hit(&policy, 10), DiskHit::Stay);
+
+            // Picker 1 now executes `sweep(0, 0, 64, 1)`: it finds chunk 0 unreferenced at offset 0
+            // and stops after visiting bit 0 alone. It must NOT mark newly cold-admitted chunk 5
+            // as referenced, and unvisited chunk 10 must keep its existing referenced bit.
+            let mut victims = Vec::new();
+            let inspected = disk.sweep(
+                claimed.word_index,
+                claimed.start_bit,
+                claimed.attempt_end,
+                1,
+                &mut victims,
+            );
+            assert_eq!(inspected, 1);
+            assert_eq!(victims, [ChunkId::new(0)]);
+            assert_eq!(
+                disk_hit(&policy, 5),
+                DiskHit::Stay,
+                "cold-admitted chunk 5 must not inherit a restored stale reference bit"
+            );
+            assert_eq!(
+                disk_hit(&policy, 10),
+                DiskHit::Promote,
+                "unvisited chunk 10 must retain its first-hit reference bit"
+            );
         });
     }
 

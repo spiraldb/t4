@@ -49,6 +49,12 @@ pub trait PlacementPolicy: Send + Sync {
     fn spill_to_disk_when_memory_full(&self) -> bool {
         false
     }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    #[doc(hidden)]
+    fn occupied_chunks_at_rest(&self, _tier: Tier) -> Option<Vec<ChunkId>> {
+        None
+    }
 }
 
 /// Every chunk a policy hears of or picks is below its tier's count.

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use super::FileIdentity;
 use crate::PAGE_SIZE_U64;
-use crate::io::common::CompletionEvent;
+use crate::io::backend_loop::CompletionEvent;
 use crate::io::error::{Error, Result};
 #[cfg(feature = "simulation")]
 use crate::sim::{LogAppendFault, SimCore};
@@ -75,6 +75,9 @@ impl FileSystem {
                 "simulated write failure",
             ));
         }
+        if let Some(replaced) = disk.names.remove(path) {
+            disk.unname(replaced);
+        }
         let inode = disk.named_or_made(path, now);
         disk.write_whole_inode(inode, bytes)?;
         Ok(disk.open(self, inode, true, false))
@@ -97,7 +100,8 @@ impl FileSystem {
 
     pub(crate) fn file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
         let disk = self.disk();
-        Ok(FileIdentity::new(InMemoryDisk::DEVICE, disk.named(path)?))
+        let inode = disk.named(path)?;
+        Ok(FileIdentity::new(disk.inode(inode).device, inode))
     }
 
     #[cfg(any(feature = "__fuzz", all(test, feature = "simulation")))]
@@ -127,7 +131,17 @@ impl FileSystem {
 
     pub(crate) fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let mut disk = self.disk();
-        let inode = disk.names.remove(from).ok_or(io::ErrorKind::NotFound)?;
+        let inode = *disk.names.get(from).ok_or(io::ErrorKind::NotFound)?;
+        let from_device = disk.inode(inode).device;
+        let to_device = disk
+            .names
+            .get(to)
+            .map(|&id| disk.inode(id).device)
+            .unwrap_or_else(|| disk.device_for_path(to));
+        if from_device != to_device {
+            return Err(io::ErrorKind::CrossesDevices.into());
+        }
+        disk.names.remove(from);
         if let Some(replaced) = disk.names.insert(to.to_owned(), inode) {
             disk.unname(replaced);
         }
@@ -190,7 +204,11 @@ pub(crate) struct InMemoryDisk {
     boot_id: String,
     process_epoch: u64,
     #[cfg(feature = "simulation")]
-    free_space_override: Option<u64>,
+    path_devices: BTreeMap<PathBuf, u64>,
+    #[cfg(feature = "simulation")]
+    prefix_devices: BTreeMap<String, u64>,
+    #[cfg(feature = "simulation")]
+    free_space_overrides: BTreeMap<u64, u64>,
     #[cfg(all(test, feature = "shuttle"))]
     fail_writes_to: BTreeSet<PathBuf>,
     #[cfg(all(test, feature = "shuttle"))]
@@ -207,7 +225,7 @@ impl Default for InMemoryDisk {
 impl InMemoryDisk {
     /// Far past what any test writes, so it fills only when constrained or overridden.
     const CAPACITY: u64 = 1 << 40;
-    const DEVICE: u64 = 0;
+    const DEFAULT_DEVICE: u64 = 0;
 
     pub(crate) fn new(seed: u64, boot_id: String) -> Self {
         Self {
@@ -220,7 +238,11 @@ impl InMemoryDisk {
             boot_id,
             process_epoch: 1,
             #[cfg(feature = "simulation")]
-            free_space_override: None,
+            path_devices: BTreeMap::new(),
+            #[cfg(feature = "simulation")]
+            prefix_devices: BTreeMap::new(),
+            #[cfg(feature = "simulation")]
+            free_space_overrides: BTreeMap::new(),
             #[cfg(all(test, feature = "shuttle"))]
             fail_writes_to: BTreeSet::new(),
             #[cfg(all(test, feature = "shuttle"))]
@@ -244,13 +266,101 @@ impl InMemoryDisk {
     }
 
     #[cfg(feature = "simulation")]
+    pub(crate) fn set_path_device(&mut self, path: &Path, device: u64) {
+        self.path_devices.insert(path.to_owned(), device);
+        if let Some(&inode_id) = self.names.get(path)
+            && self.inode(inode_id).data.allocated() == 0
+        {
+            self.inode_mut(inode_id).device = device;
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn set_prefix_device(&mut self, prefix: &str, device: u64) {
+        self.prefix_devices.insert(prefix.to_owned(), device);
+        let matches: Vec<u64> = self
+            .names
+            .iter()
+            .filter_map(|(path, &inode_id)| {
+                (Self::matches_prefix(path, prefix) && self.inode(inode_id).data.allocated() == 0)
+                    .then_some(inode_id)
+            })
+            .collect();
+        for inode_id in matches {
+            let resolved = self
+                .names
+                .iter()
+                .find_map(|(path, &id)| (id == inode_id).then(|| self.device_for_path(path)))
+                .unwrap_or(device);
+            self.inode_mut(inode_id).device = resolved;
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn file_device(&self, path: &Path) -> io::Result<u64> {
+        Ok(self.inode(self.named(path)?).device)
+    }
+
+    #[cfg(feature = "simulation")]
     pub(crate) fn free_space_override(&self) -> Option<u64> {
-        self.free_space_override
+        self.device_free_space_override(Self::DEFAULT_DEVICE)
     }
 
     #[cfg(feature = "simulation")]
     pub(crate) fn set_free_space_override(&mut self, bytes: Option<u64>) {
-        self.free_space_override = bytes;
+        self.set_device_free_space_override(Self::DEFAULT_DEVICE, bytes);
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn device_free_space_override(&self, device: u64) -> Option<u64> {
+        self.free_space_overrides.get(&device).copied()
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn set_device_free_space_override(&mut self, device: u64, bytes: Option<u64>) {
+        match bytes {
+            Some(bytes) => {
+                self.free_space_overrides.insert(device, bytes);
+            }
+            None => {
+                self.free_space_overrides.remove(&device);
+            }
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    fn matches_prefix(path: &Path, raw_prefix: &str) -> bool {
+        let path_str = path.to_string_lossy();
+        if let Some(stem) = raw_prefix.strip_suffix('*') {
+            path_str.starts_with(stem)
+        } else {
+            path.starts_with(Path::new(raw_prefix))
+                || (raw_prefix.ends_with('/') && path_str.starts_with(raw_prefix))
+        }
+    }
+
+    fn device_for_path(&self, _path: &Path) -> u64 {
+        #[cfg(feature = "simulation")]
+        {
+            if let Some(&device) = self.path_devices.get(_path) {
+                return device;
+            }
+            if _path.extension().and_then(|ext| ext.to_str()) == Some("tmp") {
+                let stem = _path.with_extension("");
+                if let Some(&device) = self.path_devices.get(&stem) {
+                    return device;
+                }
+            }
+            if let Some((_, &device)) = self
+                .prefix_devices
+                .iter()
+                .filter(|(prefix, _)| Self::matches_prefix(_path, prefix))
+                .max_by_key(|(prefix, _)| prefix.len())
+            {
+                return device;
+            }
+        }
+        Self::DEFAULT_DEVICE
     }
 
     /// Releases all `flock` locks and open counts held by the current epoch and advances to the
@@ -303,12 +413,14 @@ impl InMemoryDisk {
         if let Some(&inode) = self.names.get(path) {
             return inode;
         }
+        let device = self.device_for_path(path);
         self.inodes_made += 1;
         let inode = self.inodes_made;
         self.names.insert(path.to_owned(), inode);
         self.inodes.insert(
             inode,
             Inode {
+                device,
                 data: SparsePages::default(),
                 locked_by: None,
                 opens: 0,
@@ -339,7 +451,7 @@ impl InMemoryDisk {
             && let Some(_removed) = self.inodes.remove(&inode)
         {
             #[cfg(feature = "simulation")]
-            self.credit_freed_bytes(_removed.data.allocated());
+            self.credit_freed_bytes(_removed.device, _removed.data.allocated());
         }
     }
 
@@ -351,7 +463,8 @@ impl InMemoryDisk {
         direct_io: bool,
     ) -> OpenFile {
         self.opens += 1;
-        self.inode_mut(inode).opens += 1;
+        let entry = self.inode_mut(inode);
+        entry.opens += 1;
         OpenFile(Arc::new(OpenDescription {
             file_system: file_system.clone(),
             inode,
@@ -364,50 +477,55 @@ impl InMemoryDisk {
         }))
     }
 
-    fn free_bytes(&self) -> u64 {
+    fn free_bytes_on(&self, device: u64) -> u64 {
         #[cfg(feature = "simulation")]
-        if let Some(free) = self.free_space_override {
+        if let Some(&free) = self.free_space_overrides.get(&device) {
             return free;
         }
         let allocated = self
             .inodes
             .values()
+            .filter(|inode| inode.device == device)
             .map(|inode| inode.data.allocated())
             .sum::<u64>();
         Self::CAPACITY.saturating_sub(allocated)
     }
 
     #[cfg(feature = "simulation")]
-    fn credit_freed_bytes(&mut self, freed: u64) {
-        if let Some(free) = &mut self.free_space_override {
+    fn credit_freed_bytes(&mut self, device: u64, freed: u64) {
+        if let Some(free) = self.free_space_overrides.get_mut(&device) {
             *free = free.saturating_add(freed);
         }
     }
 
     fn set_inode_size(&mut self, inode_id: u64, size: u64) {
         #[cfg(feature = "simulation")]
-        let before = self.inode(inode_id).data.allocated();
+        let (device, before) = {
+            let inode = self.inode(inode_id);
+            (inode.device, inode.data.allocated())
+        };
         self.inode_mut(inode_id).data.set_size(size);
         #[cfg(feature = "simulation")]
         {
             let after = self.inode(inode_id).data.allocated();
-            self.credit_freed_bytes(before.saturating_sub(after));
+            self.credit_freed_bytes(device, before.saturating_sub(after));
         }
     }
 
     fn write_inode_at(&mut self, inode_id: u64, bytes: &[u8], offset: u64) -> io::Result<()> {
         #[cfg(feature = "simulation")]
-        if let Some(free) = self.free_space_override {
-            let needed = self
-                .inode(inode_id)
-                .data
-                .new_allocation_bytes(bytes.len(), offset);
-            if needed > free {
-                return Err(io::Error::from_raw_os_error(CompletionEvent::raw_os_error(
-                    io::ErrorKind::StorageFull,
-                )));
+        {
+            let inode = self.inode(inode_id);
+            let device = inode.device;
+            if let Some(&free) = self.free_space_overrides.get(&device) {
+                let needed = inode.data.new_allocation_bytes(bytes.len(), offset);
+                if needed > free {
+                    return Err(io::Error::from_raw_os_error(CompletionEvent::raw_os_error(
+                        io::ErrorKind::StorageFull,
+                    )));
+                }
+                self.free_space_overrides.insert(device, free - needed);
             }
-            self.free_space_override = Some(free - needed);
         }
         self.inode_mut(inode_id).data.write_at(bytes, offset);
         Ok(())
@@ -420,6 +538,7 @@ impl InMemoryDisk {
 }
 
 struct Inode {
+    device: u64,
     data: SparsePages,
     /// `(open_id, process_epoch)` whose `flock` it is.
     locked_by: Option<(u64, u64)>,
@@ -429,7 +548,7 @@ struct Inode {
 }
 
 /// A `try_clone` shares the open, and with it its lock, held till every clone drops.
-pub struct OpenFile(Arc<OpenDescription>);
+pub(crate) struct OpenFile(Arc<OpenDescription>);
 
 struct OpenDescription {
     file_system: FileSystem,
@@ -444,6 +563,10 @@ struct OpenDescription {
 }
 
 impl OpenFile {
+    pub(crate) fn is_direct_io(&self) -> bool {
+        self.0.direct_io
+    }
+
     #[cfg(all(feature = "simulation", feature = "shuttle", any(test, t4_simulated)))]
     pub(crate) fn is_simulated(&self) -> bool {
         self.0.file_system.sim.is_some()
@@ -517,7 +640,8 @@ impl OpenFile {
     }
 
     pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
-        Ok(FileIdentity::new(InMemoryDisk::DEVICE, self.0.inode))
+        let device = self.0.file_system.disk().inode(self.0.inode).device;
+        Ok(FileIdentity::new(device, self.0.inode))
     }
 
     pub(crate) fn created(&self) -> Option<Duration> {
@@ -525,7 +649,9 @@ impl OpenFile {
     }
 
     pub(crate) fn free_bytes(&self) -> io::Result<u64> {
-        Ok(self.0.file_system.disk().free_bytes())
+        let disk = self.0.file_system.disk();
+        let device = disk.inode(self.0.inode).device;
+        Ok(disk.free_bytes_on(device))
     }
 
     pub(crate) fn try_clone(&self) -> io::Result<Self> {
@@ -568,18 +694,41 @@ impl OpenFile {
     }
 
     pub(crate) fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
+        // SAFETY: `bytes` is valid for `bytes.len()` readable bytes.
+        unsafe { self.write_at_ptr_capped(bytes.as_ptr(), bytes.len(), offset, bytes.len()) }
+    }
+
+    /// Writes up to `max_bytes.min(buf_len)` bytes from `buf_ptr` while checking `O_DIRECT`
+    /// alignment on the submitted `(offset, buf_ptr, buf_len)` slice.
+    ///
+    /// # Safety
+    ///
+    /// `buf_ptr` must be valid for `buf_len` readable bytes for the duration of this call.
+    pub(crate) unsafe fn write_at_ptr_capped(
+        &self,
+        buf_ptr: *const u8,
+        buf_len: usize,
+        offset: u64,
+        max_bytes: usize,
+    ) -> io::Result<usize> {
         self.0.check_writable()?;
-        self.0.check_direct(offset, bytes.as_ptr(), bytes.len())?;
+        self.0.check_direct(offset, buf_ptr, buf_len)?;
         #[cfg(all(test, feature = "shuttle"))]
         self.0.wait_if_paused();
+        let cap = max_bytes.min(buf_len);
         let mut disk = self.0.file_system.disk();
         self.0.check_epoch(&disk)?;
+        if cap == 0 {
+            return Ok(0);
+        }
         #[cfg(all(test, feature = "shuttle"))]
         if offset >= PAGE_SIZE_U64 && disk.fail_data_inodes.contains(&self.0.inode) {
             return Err(io::Error::other("simulated chunk data write failure"));
         }
+        // SAFETY: caller guarantees `buf_ptr` is valid for `buf_len >= cap` readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(buf_ptr, cap) };
         disk.write_inode_at(self.0.inode, bytes, offset)?;
-        Ok(bytes.len())
+        Ok(cap)
     }
 
     pub(crate) fn append(&self, bytes: &[u8]) -> io::Result<()> {
@@ -904,5 +1053,58 @@ mod tests {
         // Removing the remaining file recovers the full budget.
         fs.remove(Path::new("dst")).unwrap();
         assert_eq!(sim.free_space(), Some(budget));
+    }
+
+    #[test]
+    fn multi_device_prefixes_isolate_identities_and_free_space_budgets() {
+        let sim = Simulation::new(72);
+        sim.set_prefix_device("drive0/*", 0);
+        sim.set_prefix_device("drive1/*", 1);
+        sim.set_path_device("drive1/special.dat", 2);
+
+        sim.set_device_free_space(0, Some(2 * PAGE_SIZE_U64));
+        sim.set_device_free_space(1, Some(4 * PAGE_SIZE_U64));
+        sim.set_device_free_space(2, Some(PAGE_SIZE_U64));
+
+        let fs = super::FileSystem::from_sim(
+            std::sync::Arc::clone(sim.core().disk_arc()),
+            std::sync::Arc::clone(sim.core()),
+        );
+        let f0 = fs
+            .open_cache_file(Path::new("drive0/cache.dat"), false)
+            .unwrap();
+        let f1 = fs
+            .open_cache_file(Path::new("drive1/cache.dat"), false)
+            .unwrap();
+        let f2 = fs
+            .open_cache_file(Path::new("drive1/special.dat"), false)
+            .unwrap();
+
+        assert_eq!(f0.identity().unwrap().device(), 0);
+        assert_eq!(f1.identity().unwrap().device(), 1);
+        assert_eq!(f2.identity().unwrap().device(), 2);
+
+        let two_pages = vec![0x5A; 2 * PAGE_SIZE];
+        f0.write_at(&two_pages, 0).unwrap();
+        assert_eq!(f0.free_bytes().unwrap(), 0);
+        assert_eq!(f1.free_bytes().unwrap(), 4 * PAGE_SIZE_U64);
+        assert_eq!(f2.free_bytes().unwrap(), PAGE_SIZE_U64);
+
+        f1.write_at(&two_pages, 0).unwrap();
+        assert_eq!(sim.device_free_space(0), Some(0));
+        assert_eq!(sim.device_free_space(1), Some(2 * PAGE_SIZE_U64));
+        assert!(f2.write_at(&two_pages, 0).is_err());
+        assert_eq!(sim.device_free_space(2), Some(PAGE_SIZE_U64));
+
+        // Reassigning an already-open empty file's device updates both its descriptor identity
+        // and its headroom queries immediately.
+        let moved = fs
+            .open_cache_file(Path::new("drive0/movable.dat"), false)
+            .unwrap();
+        assert_eq!(moved.identity().unwrap().device(), 0);
+        assert_eq!(moved.free_bytes().unwrap(), 0);
+        sim.set_path_device("drive0/movable.dat", 1);
+        assert_eq!(moved.identity().unwrap().device(), 1);
+        assert_eq!(moved.free_bytes().unwrap(), 2 * PAGE_SIZE_U64);
     }
 }

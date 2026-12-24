@@ -13,14 +13,25 @@ use futures_util::future::BoxFuture;
 use super::Sleep;
 use crate::cache::cache_stores::FileVersionKey;
 use crate::io::sync::atomic::{AtomicU64, Ordering};
-use crate::io::sync::{Arc, Mutex, MutexGuard, catch_foreign_unwind};
+use crate::io::sync::{Arc, Mutex, MutexGuard};
+use crate::io::waker_relay::WakerRelay;
 
-#[derive(Debug)]
 pub(super) struct GetQueue {
     most: u64,
     merged_up_to: u64,
     track_stalls: bool,
     state: Mutex<QueueState>,
+    wakers: Arc<WakerRelay>,
+}
+
+impl std::fmt::Debug for GetQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetQueue")
+            .field("most", &self.most)
+            .field("merged_up_to", &self.merged_up_to)
+            .field("track_stalls", &self.track_stalls)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(super) enum GetTurn {
@@ -38,12 +49,23 @@ pub(super) enum JoinedOutcome {
 }
 
 impl GetQueue {
-    pub(super) fn new(most: NonZeroU64, merged_up_to: u64, track_stalls: bool) -> Self {
+    pub(super) fn new(
+        most: NonZeroU64,
+        merged_up_to: u64,
+        track_stalls: bool,
+        is_simulated: bool,
+    ) -> Self {
+        let wakers = match is_simulated || cfg!(loom) {
+            #[cfg(any(test, feature = "shuttle", feature = "simulation"))]
+            true => WakerRelay::inline(),
+            _ => WakerRelay::new_with_inline_fallback("t4-get-waker"),
+        };
         Self {
             most: most.get(),
             merged_up_to,
             track_stalls,
             state: Mutex::default(),
+            wakers: Arc::new(wakers),
         }
     }
 
@@ -112,7 +134,7 @@ impl GetQueue {
                 }
             }
         };
-        TurnSlot::hand_all(turns);
+        self.hand_all(turns);
     }
 
     /// First come, first served: a GET without room holds up those behind it.
@@ -143,7 +165,7 @@ impl GetQueue {
             }
             self.admit(&mut state)
         };
-        TurnSlot::hand_all(turns);
+        self.hand_all(turns);
     }
 
     fn group(&self, state: &QueueState, number: u64, first: &WaitingGet) -> Vec<u64> {
@@ -193,7 +215,10 @@ impl GetQueue {
         let mut turns = Vec::with_capacity(members.len() + 1);
         let mut parts = VecDeque::with_capacity(members.len());
         for member in members {
-            let handoff = Arc::new(Handoff::new(place.active.tracked()));
+            let handoff = Arc::new(Handoff::new(
+                place.active.tracked(),
+                Arc::clone(&self.wakers),
+            ));
             let bytes = member.merged_bytes().expect("merged").clone();
             parts.push_back(JoinedPart::new(bytes, Arc::clone(&handoff)));
             turns.push((member.turn, GetTurn::Joined(JoinedGet { handoff })));
@@ -206,13 +231,22 @@ impl GetQueue {
     fn leave(self: &Arc<Self>, number: u64) {
         let turns = {
             let mut state = self.state();
-            if state.take(number).is_none() {
+            if !state.cancel_waiter(number) {
                 return;
             }
             // A GET too big for the room left held up those behind it.
             self.admit(&mut state)
         };
-        TurnSlot::hand_all(turns);
+        self.hand_all(turns);
+    }
+
+    /// Stores every admitted turn before dropping any `Arc<TurnSlot>` or waking any waiter, so a
+    /// cancelled earlier waiter's `GetPlace::drop -> give_back` cannot admit and wake a later
+    /// waiter before sibling turns are stored, and a slow earlier waker never delays sibling
+    /// visibility.
+    fn hand_all(&self, turns: Vec<(Arc<TurnSlot>, GetTurn)>) {
+        let wakers = TurnSlot::store_all(turns);
+        self.wakers.wake_all(wakers);
     }
 
     #[cfg(test)]
@@ -230,9 +264,14 @@ impl GetQueue {
             .sum()
     }
 
-    #[cfg(all(test, feature = "shuttle"))]
+    #[cfg(test)]
     pub(super) fn waiting(&self) -> usize {
         self.state().waiting.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn order_len(&self) -> usize {
+        self.state().order.len()
     }
 
     fn state(&self) -> MutexGuard<'_, QueueState> {
@@ -388,6 +427,18 @@ impl QueueState {
             }
         }
         Some(waiting)
+    }
+
+    fn cancel_waiter(&mut self, number: u64) -> bool {
+        if self.take(number).is_none() {
+            return false;
+        }
+        if self.waiting.is_empty() {
+            self.order.clear();
+        } else if self.order.len() > self.waiting.len().saturating_mul(2).max(32) {
+            self.order.retain(|id| self.waiting.contains_key(id));
+        }
+        true
     }
 }
 
@@ -564,11 +615,7 @@ impl TurnSlot {
         waker
     }
 
-    /// Stores every admitted turn before dropping any `Arc<TurnSlot>` or waking any waiter, so a
-    /// cancelled earlier waiter's `GetPlace::drop -> give_back` cannot admit and wake a later
-    /// waiter before sibling turns are stored, and a slow earlier waker never delays sibling
-    /// visibility.
-    fn hand_all(turns: Vec<(Arc<Self>, GetTurn)>) {
+    fn store_all(turns: Vec<(Arc<Self>, GetTurn)>) -> Vec<Waker> {
         let mut slots = Vec::with_capacity(turns.len());
         let mut wakers = Vec::with_capacity(turns.len());
         for (slot, turn) in turns {
@@ -578,9 +625,7 @@ impl TurnSlot {
             slots.push(slot);
         }
         drop(slots);
-        for waker in wakers {
-            catch_foreign_unwind(|| waker.wake());
-        }
+        wakers
     }
 
     fn state(&self) -> MutexGuard<'_, SlotState> {
@@ -682,7 +727,7 @@ pub(super) struct JoinedGet {
 }
 
 impl JoinedGet {
-    #[cfg(all(test, feature = "shuttle"))]
+    #[cfg(test)]
     pub(super) async fn bytes(self) -> Option<Vec<Bytes>> {
         match self.wait_bytes(None).await {
             JoinedOutcome::Bytes(pieces) => Some(pieces),
@@ -712,8 +757,19 @@ impl JoinedGet {
     }
 }
 
-#[derive(Debug)]
+impl Drop for JoinedGet {
+    fn drop(&mut self) {
+        // A canceled wait must release its task before the sender finishes.
+        let waker = match &mut *self.handoff.state() {
+            Handed::Not(slot) => slot.take(),
+            _ => None,
+        };
+        drop(waker);
+    }
+}
+
 struct Handoff {
+    wakers: Arc<WakerRelay>,
     state: Mutex<Handed>,
     sender: Option<Arc<ActiveGet>>,
 }
@@ -726,8 +782,9 @@ enum Handed {
 }
 
 impl Handoff {
-    fn new(sender: Option<Arc<ActiveGet>>) -> Self {
+    fn new(sender: Option<Arc<ActiveGet>>, wakers: Arc<WakerRelay>) -> Self {
         Self {
+            wakers,
             state: Mutex::new(Handed::Not(None)),
             sender,
         }
@@ -767,7 +824,7 @@ impl Handoff {
             waker
         };
         if let Some(waker) = waker {
-            catch_foreign_unwind(|| waker.wake());
+            self.wakers.wake(waker);
         }
     }
 
@@ -779,7 +836,7 @@ impl Handoff {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]

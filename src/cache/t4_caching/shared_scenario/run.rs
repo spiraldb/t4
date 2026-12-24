@@ -49,11 +49,17 @@ struct Slot {
 struct Process {
     cache: T4Caching,
     built: usize,
+    witnessed: [usize; Model::FILES],
+    in_flight_spawns: [usize; Model::FILES],
+    overlap_min: [Option<usize>; Model::FILES],
+    tainted_overlap: [bool; Model::FILES],
 }
 
 struct SpawnedRead {
+    slot: usize,
     read: ScenarioRead,
     built: usize,
+    witnessed: usize,
     started: usize,
     thread: JoinHandle<Answer>,
 }
@@ -70,10 +76,16 @@ impl<'s> ScenarioRun<'s> {
     const CACHE_FILES: usize = 3;
 
     pub(super) fn start(settings: &'s SharedSettings) -> Self {
-        let transport = match settings.loses_wakeups {
-            true => TestTransport::default().losing_shutdown_wakeups(),
-            false => TestTransport::default(),
-        };
+        let mut transport = TestTransport::default();
+        if settings.loses_wakeups {
+            transport = transport.losing_shutdown_wakeups();
+        }
+        if let Some(bytes) = settings.region_bytes() {
+            transport = transport.with_region_bytes(bytes);
+        }
+        if settings.coalesces_frames() {
+            transport = transport.coalescing_frames();
+        }
         let remote = Arc::new(Remote::default());
         let slots = (0..settings.processes)
             .map(|_| Slot {
@@ -134,6 +146,10 @@ impl<'s> ScenarioRun<'s> {
             .with_multiprocess_sharing()
             .with_test_transport(self.transport.clone())
             .with_test_file_system(self.file_system.clone());
+        let builder = match settings.max_tracked_paths {
+            Some(limit) => builder.with_max_tracked_paths(limit),
+            None => builder,
+        };
         let builder = match settings.on_disk {
             true => {
                 builder.with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
@@ -143,7 +159,14 @@ impl<'s> ScenarioRun<'s> {
         let cache = builder
             .build()
             .unwrap_or_else(|error| panic!("process {slot} built at step {step}: {error}"));
-        self.slots[slot].process = Some(Process { cache, built: step });
+        self.slots[slot].process = Some(Process {
+            cache,
+            built: step,
+            witnessed: [0; Model::FILES],
+            in_flight_spawns: [0; Model::FILES],
+            overlap_min: [None; Model::FILES],
+            tainted_overlap: [false; Model::FILES],
+        });
     }
 
     fn slot(&self, process: usize) -> usize {
@@ -158,33 +181,53 @@ impl<'s> ScenarioRun<'s> {
         match *operation {
             SharedOperation::Read { process, ref read } => {
                 self.release_gets();
-                let Some(process) = self.process(process) else {
+                let slot = self.slot(process);
+                let Some(proc) = self.slots[slot].process.as_ref() else {
                     return;
                 };
-                let answer = block_on(read.answer(&process.cache));
-                self.check_answer(read, process.built, step, &answer);
+                let (built, witnessed) = (proc.built, proc.witnessed[read.file()]);
+                let answer = block_on(read.answer(&proc.cache));
+                self.check_answer(read, built, witnessed, step, &answer);
+                self.record_witnessed(slot, built, read, step, &answer);
             }
             SharedOperation::ReadAtOnce { process, ref reads } => {
                 self.release_gets();
-                let Some(process) = self.process(process) else {
+                let slot = self.slot(process);
+                let Some(proc) = self.slots[slot].process.as_ref() else {
                     return;
                 };
-                let answers = block_on(join_all(
-                    reads.iter().map(|read| read.answer(&process.cache)),
-                ));
+                let (built, before_witnessed) = (proc.built, proc.witnessed);
+                let answers = block_on(join_all(reads.iter().map(|read| read.answer(&proc.cache))));
                 for (read, answer) in reads.iter().zip(&answers) {
-                    self.check_answer(read, process.built, step, answer);
+                    self.check_answer(read, built, before_witnessed[read.file()], step, answer);
+                }
+                for (read, answer) in reads.iter().zip(&answers) {
+                    self.record_witnessed(slot, built, read, step, answer);
                 }
             }
             SharedOperation::Spawn { process, ref read } => {
-                let Some(process) = self.process(process) else {
+                let slot = self.slot(process);
+                let Some(proc) = self.slots[slot].process.as_mut() else {
                     return;
                 };
-                let (cache, built, asked) = (process.cache.clone(), process.built, read.clone());
+                let file = read.file();
+                if proc.in_flight_spawns[file] == 0 {
+                    proc.overlap_min[file] = None;
+                    proc.tainted_overlap[file] = false;
+                }
+                proc.in_flight_spawns[file] += 1;
+                let (cache, built, witnessed, asked) = (
+                    proc.cache.clone(),
+                    proc.built,
+                    proc.witnessed[file],
+                    read.clone(),
+                );
                 let thread = thread::spawn(move || block_on(asked.answer(&cache)));
                 self.spawned.push(SpawnedRead {
+                    slot,
                     read: read.clone(),
                     built,
+                    witnessed,
                     started: step,
                     thread,
                 });
@@ -195,17 +238,56 @@ impl<'s> ScenarioRun<'s> {
                 ref read,
                 polls,
             } => {
-                let Some(process) = self.process(process) else {
+                let slot = self.slot(process);
+                let Some((cache, built, witnessed)) = self.slots[slot]
+                    .process
+                    .as_ref()
+                    .map(|p| (p.cache.clone(), p.built, p.witnessed[read.file()]))
+                else {
                     return;
                 };
-                self.give_up(&process.cache, read, polls, process.built, step);
+                if let Some(answer) = self.give_up(&cache, read, polls, built, witnessed, step) {
+                    self.record_witnessed(slot, built, read, step, &answer);
+                } else if let Some(proc) = self.slots[slot].process.as_mut()
+                    && proc.in_flight_spawns[read.file()] > 0
+                {
+                    proc.tainted_overlap[read.file()] = true;
+                }
                 self.note_given_up(read, step);
             }
             SharedOperation::WriteBehind { file, size } => {
                 let file = file % Model::FILES;
                 let size = size.map(|size| size.min(SharedScenario::MOST_FILE_BYTES));
                 let version = self.model.write(file, step, size);
-                block_on(self.remote.write(file, version));
+                block_on(self.remote.write(None, file, version));
+            }
+            SharedOperation::Write {
+                process,
+                file,
+                size,
+            } => {
+                let slot = self.slot(process);
+                let Some(proc) = self.slots[slot].process.as_mut() else {
+                    return;
+                };
+                let file = file % Model::FILES;
+                let size = size.map(|size| size.min(SharedScenario::MOST_FILE_BYTES));
+                let version = self.model.write(file, step, size);
+                block_on(self.remote.write(Some(&proc.cache), file, version));
+                proc.witnessed[file] = step;
+            }
+            SharedOperation::Forget { process, file } => {
+                let Some(proc) = self.process(process) else {
+                    return;
+                };
+                let path = Remote::path(file % Model::FILES);
+                let store = proc.cache.cache_store();
+                store.forget_path(
+                    path.as_ref().as_bytes(),
+                    crate::cache::storage::PathRetirement::All,
+                );
+                block_on(store.sync_forgets());
+                self.disruptions.push(step);
             }
             SharedOperation::Drop { process } => self.drop_process(process, step),
             SharedOperation::Kill { process } => {
@@ -225,7 +307,14 @@ impl<'s> ScenarioRun<'s> {
                 let Some(process) = self.slots[slot].process.take() else {
                     return;
                 };
-                self.give_up(&process.cache, read, polls, process.built, step);
+                let _ = self.give_up(
+                    &process.cache,
+                    read,
+                    polls,
+                    process.built,
+                    process.witnessed[read.file()],
+                    step,
+                );
                 drop(process);
                 self.note_given_up(read, step);
             }
@@ -265,16 +354,18 @@ impl<'s> ScenarioRun<'s> {
         read: &ScenarioRead,
         polls: u8,
         built: usize,
+        witnessed: usize,
         step: usize,
-    ) {
+    ) -> Option<Answer> {
         let mut answer = pin!(read.answer(cache));
         let mut context = Context::from_waker(Waker::noop());
         for _ in 0..polls {
             if let Poll::Ready(answer) = answer.as_mut().poll(&mut context) {
-                self.check_answer(read, built, step, &answer);
-                return;
+                self.check_answer(read, built, witnessed, step, &answer);
+                return Some(answer);
             }
         }
+        None
     }
 
     /// A read given up abandons its claims, and leaves its writes in flight.
@@ -294,15 +385,107 @@ impl<'s> ScenarioRun<'s> {
         self.release_gets();
         for spawned in std::mem::take(&mut self.spawned) {
             let answer = spawned.thread.join().expect("a spawned read panicked");
-            self.check_answer(&spawned.read, spawned.built, spawned.started, &answer);
+            self.check_answer(
+                &spawned.read,
+                spawned.built,
+                spawned.witnessed,
+                spawned.started,
+                &answer,
+            );
+            let file = spawned.read.file();
+            let observed = self.observed_step(&spawned.read, spawned.started, &answer);
+            if let Some(proc) = self.slots[spawned.slot].process.as_mut()
+                && proc.built == spawned.built
+            {
+                if let Some(obs_step) = observed {
+                    proc.overlap_min[file] =
+                        Some(proc.overlap_min[file].map_or(obs_step, |m| m.min(obs_step)));
+                } else {
+                    proc.tainted_overlap[file] = true;
+                }
+                proc.in_flight_spawns[file] -= 1;
+                if proc.in_flight_spawns[file] == 0 {
+                    if !proc.tainted_overlap[file]
+                        && let Some(min_obs) = proc.overlap_min[file].take()
+                    {
+                        proc.witnessed[file] = proc.witnessed[file].max(min_obs);
+                    }
+                    proc.overlap_min[file] = None;
+                    proc.tainted_overlap[file] = false;
+                }
+            }
         }
     }
 
-    fn check_answer(&self, read: &ScenarioRead, built: usize, started: usize, answer: &Answer) {
+    fn observed_content(&self, read: &ScenarioRead, answer: &Answer) -> Option<Content> {
+        let e_tag = answer.e_tag()?;
+        self.remote.content_of_etag(read.file(), e_tag)
+    }
+
+    fn observed_step(&self, read: &ScenarioRead, started: usize, answer: &Answer) -> Option<usize> {
+        let observed = self.observed_content(read, answer);
+        self.model
+            .witnessed_step(read.file(), started, answer, observed)
+    }
+
+    fn record_witnessed(
+        &mut self,
+        slot: usize,
+        built: usize,
+        read: &ScenarioRead,
+        started: usize,
+        answer: &Answer,
+    ) {
+        let file = read.file();
+        let observed = self.observed_step(read, started, answer);
+        let Some(proc) = self.slots[slot].process.as_mut() else {
+            return;
+        };
+        if proc.built != built {
+            return;
+        }
+        if proc.in_flight_spawns[file] == 0 {
+            if let Some(obs_step) = observed {
+                proc.witnessed[file] = proc.witnessed[file].max(obs_step);
+            }
+        } else if let Some(obs_step) = observed {
+            proc.overlap_min[file] =
+                Some(proc.overlap_min[file].map_or(obs_step, |m| m.min(obs_step)));
+        } else {
+            proc.tainted_overlap[file] = true;
+        }
+    }
+
+    fn check_answer(
+        &self,
+        read: &ScenarioRead,
+        built: usize,
+        witnessed: usize,
+        started: usize,
+        answer: &Answer,
+    ) {
+        let observed = answer.e_tag().map(|e_tag| {
+            self.remote
+                .content_of_etag(read.file(), e_tag)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{read:?} returned unknown ETag {e_tag} for file {}",
+                        read.file()
+                    )
+                })
+        });
         assert!(
-            (self.model).allows(read.file(), built, started, read.range(), answer),
-            "{read:?} by a process built at step {built}, started at step {started}, \
-             answered {answer:?}; the model: {:?}",
+            self.model.allows(
+                read.file(),
+                built,
+                witnessed,
+                started,
+                read.range(),
+                answer,
+                observed,
+            ),
+            "{read:?} by a process built at step {built} (witnessed={witnessed}), \
+             started at step {started}, answered {answer:?}; the model: {:?}",
             self.model
         );
     }
@@ -378,6 +561,15 @@ impl<'s> ScenarioRun<'s> {
         let mut clients = 0;
         for (slot, process) in live() {
             let store = process.cache.cache_store();
+            #[cfg(test)]
+            if let Some(limit) = self.settings.max_tracked_paths {
+                assert_eq!(process.cache.known_files_capacity(), limit);
+                assert!(process.cache.known_files_len() <= limit);
+                if let Some(owner) = store.owned() {
+                    assert_eq!(owner.tracked_paths_capacity(), limit);
+                    assert!(owner.tracked_paths_len() <= limit);
+                }
+            }
             if let Some(cache) = store.owned()
                 && let Err(error) = cache.check_at_rest()
             {
@@ -394,7 +586,16 @@ impl<'s> ScenarioRun<'s> {
             if owner.owner_gone() {
                 continue;
             }
-            if !owner.region_all_free() {
+            #[cfg(test)]
+            let region_free = match self.settings.region_bytes() {
+                Some(bytes) => owner
+                    .region_free_pages()
+                    .is_none_or(|free| free == bytes / crate::PAGE_SIZE_U64),
+                None => owner.region_all_free(),
+            };
+            #[cfg(not(test))]
+            let region_free = owner.region_all_free();
+            if !region_free {
                 return Some(format!("process {slot} has spans lent or held"));
             }
             clients += 1;
@@ -414,9 +615,14 @@ impl<'s> ScenarioRun<'s> {
     /// beside the chunks reads given up may still write, when eviction or want of room explains
     /// any count.
     fn check_fetches(&self, step: usize, after: &SharedOperation) {
-        let fetched = self.remote.fetched();
+        let (paths, fetched) = self.remote.fetched();
         let evicted = fetched.len() as u64 + self.given_up_chunks > self.settings.tier_blocks();
-        if evicted {
+        // A path eviction also permits a fresh fetch under a new version ID.
+        let paths_full = self
+            .settings
+            .max_tracked_paths
+            .is_some_and(|limit| paths > limit);
+        if evicted || paths_full {
             return;
         }
         for (&(content, block), &count) in &fetched {

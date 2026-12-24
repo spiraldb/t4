@@ -1,10 +1,37 @@
 use super::super::index::Location;
 use super::super::persistence::LogBase;
+use super::disk_writer::StopDisposition;
 use super::{ObjectCache, Tiers};
 use crate::cache::BlockKey;
 use crate::cache::policy::Tier;
 
 impl Tiers {
+    pub(super) fn seal_disk(&self) -> crate::Result<()> {
+        let files = &self.disk().files;
+        files.chunks().close();
+        if let Some(log) = files.log() {
+            log.finish_and_seal()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn fail_disk(&self) {
+        let files = &self.disk().files;
+        files.chunks().close();
+        if let Some(log) = files.log() {
+            log.mark_failed();
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(super) fn abandon_unflushed_disk(&self) {
+        let files = &self.disk().files;
+        files.chunks().close();
+        if let Some(log) = files.log() {
+            log.abandon_unflushed();
+        }
+    }
+
     /// The base was checked as it was replayed: each chunk in it once, and in the tier.
     pub(super) fn restore(&self, base: &LogBase) {
         self.paths.resume_ids_at(base.next_id());
@@ -61,52 +88,33 @@ impl ObjectCache {
         let Some(writer) = &self.writer else {
             return Ok(());
         };
-        let writer_res = writer.shutdown().await;
-        let files = &self.tiers.disk().files;
-        files.chunks().close();
-        if let Err(err) = writer_res {
-            if let Some(log) = files.log() {
-                log.mark_failed();
-            }
+        if let Err(err) = writer.shutdown().await {
+            self.tiers.fail_disk();
             return Err(err);
         }
-        if let Some(log) = files.log() {
-            log.finish_and_seal()?;
-        }
-        Ok(())
+        self.tiers.seal_disk()
     }
 }
 
-/// Waits until the writer finishes what waits and releases its `Arc<Tiers>`, before the tier,
-/// the log and the cache files' locks close, then appends its last adds.
 impl Drop for ObjectCache {
     fn drop(&mut self) {
         let Some(writer) = &self.writer else {
             return;
         };
-        let files = &self.tiers.disk().files;
-        if files.is_io_worker_thread() {
-            // A foreign disk-read waker dropped the final cache handle inline on `t4-io-worker`:
-            // `t4-disk-writer` may be blocked waiting for this thread to finish a pending write
-            // batch, so do not block here. Mark the log failed, close disk allocation, and signal
-            // the writer to stop asynchronously; `t4-disk-writer` retains `Arc<Tiers>` ->
-            // `CacheFiles` -> `IoWorker` -> `Arc<UnlockOnDrop>`, so `flock` releases only after
-            // both threads exit cleanly.
-            if let Some(log) = files.log() {
-                log.mark_failed();
-            }
-            files.chunks().close();
+        if self.tiers.disk().files.is_io_worker_thread() {
+            // The writer can wait for this worker. The writer retains the file locks until exit.
+            self.tiers.fail_disk();
             writer.stop_without_waiting();
             return;
         }
-        let flush_log = writer.stop();
-        files.chunks().close();
-        if let Some(log) = files.log() {
-            if flush_log {
-                let _ = log.finish_and_seal();
-            } else {
-                log.mark_failed();
+        match writer.stop() {
+            StopDisposition::SealNow => {
+                let _ = self.tiers.seal_disk();
             }
+            StopDisposition::MarkFailedNow => self.tiers.fail_disk(),
+            #[cfg(feature = "simulation")]
+            StopDisposition::AbandonUnflushedNow => self.tiers.abandon_unflushed_disk(),
+            StopDisposition::DeferredToWriterExit => {}
         }
     }
 }

@@ -115,6 +115,55 @@ impl ObjectCache {
                 ));
             }
         }
+        #[cfg(any(test, feature = "__fuzz"))]
+        self.check_policy_occupied_at_rest(&in_use)?;
         Ok(in_use)
+    }
+
+    /// Verifies that every live chunk in `in_use` is marked occupied in `PlacementPolicy` (no
+    /// leaked un-evictable chunk) and every occupied bit in the policy names a valid unique chunk
+    /// below `chunk_count` (where any extra bit not in `in_use` was already verified free in
+    /// `FreeChunks` by `blocks_at_rest` above, from non-eviction unpublishes such as version
+    /// retirement, disk-to-memory promotion, or disk-read error eviction).
+    #[cfg(any(test, feature = "__fuzz"))]
+    fn check_policy_occupied_at_rest(&self, in_use: &[(Tier, ChunkId)]) -> Result<(), String> {
+        let mut tiers_to_check = vec![(Tier::Memory, self.tiers.memory.chunk_count())];
+        if let Some(disk) = &self.tiers.disk {
+            tiers_to_check.push((Tier::Disk, disk.files.chunks().chunk_count()));
+        }
+        for (tier, chunk_count) in tiers_to_check {
+            let Some(mut policy_chunks) = self.tiers.placement.occupied_chunks_at_rest(tier) else {
+                continue;
+            };
+            policy_chunks.sort_unstable_by_key(|chunk| chunk.index());
+            for window in policy_chunks.windows(2) {
+                if window[0] == window[1] {
+                    return Err(format!(
+                        "{tier:?} policy occupied bitmap lists {:?} twice",
+                        window[0]
+                    ));
+                }
+            }
+            if let Some(&out_of_range) = policy_chunks
+                .iter()
+                .find(|chunk| chunk.index() >= chunk_count)
+            {
+                return Err(format!(
+                    "{tier:?} policy occupied bitmap marks {out_of_range:?} >= chunk_count {chunk_count}"
+                ));
+            }
+            for &(used_tier, chunk) in in_use {
+                if used_tier == tier
+                    && policy_chunks
+                        .binary_search_by_key(&chunk.index(), |c| c.index())
+                        .is_err()
+                {
+                    return Err(format!(
+                        "{tier:?} {chunk:?} holds a live block in in_use, yet placement policy marks it unoccupied (policy={policy_chunks:?})"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }

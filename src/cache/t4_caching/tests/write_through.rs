@@ -199,6 +199,7 @@ impl ObjectStore for ScriptedMultipartStore {
 /// remote commit, or pause before/after inner block admission to test concurrent invalidations.
 pub(super) struct SuspendingAdmitStore {
     inner: Arc<dyn CacheStore>,
+    before_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     suspend_next: AtomicBool,
     gate: Mutex<Option<Arc<ManualGate>>>,
     after_gate: Mutex<Option<Arc<ManualGate>>>,
@@ -210,6 +211,7 @@ impl SuspendingAdmitStore {
     pub(super) fn new(inner: Arc<dyn CacheStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            before_sync: Mutex::new(None),
             suspend_next: AtomicBool::new(false),
             gate: Mutex::new(None),
             after_gate: Mutex::new(None),
@@ -244,16 +246,8 @@ impl SuspendingAdmitStore {
 }
 
 impl CacheStore for SuspendingAdmitStore {
-    fn try_read_resident_block(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-    ) -> Option<Bytes> {
-        self.inner
-            .try_read_resident_block(path, e_tag, size, range, intent)
+    fn local_cache(&self) -> Option<&crate::cache::storage::ObjectCache> {
+        self.inner.local_cache()
     }
 
     fn start_read<'s>(
@@ -267,30 +261,6 @@ impl CacheStore for SuspendingAdmitStore {
     ) -> BoxFuture<'s, CacheResult<Option<Box<dyn ReadRound<'s> + 's>>>> {
         self.inner
             .start_read(path, e_tag, size, range, intent, reads)
-    }
-
-    fn try_read_memory(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-    ) -> Option<Bytes> {
-        self.inner.try_read_memory(path, e_tag, size, range)
-    }
-
-    fn admit_written<'s>(
-        &'s self,
-        path: &'s [u8],
-        e_tag: &'s str,
-        size: u64,
-        pieces: &'s [Bytes],
-    ) -> BoxFuture<'s, ()> {
-        self.inner.admit_written(path, e_tag, size, pieces)
-    }
-
-    fn begin_admit_written(&self, path: &[u8], e_tag: &str, size: u64) -> Option<FileVersion> {
-        self.inner.begin_admit_written(path, e_tag, size)
     }
 
     fn admit_written_version<'s>(
@@ -333,16 +303,19 @@ impl CacheStore for SuspendingAdmitStore {
         self.inner.is_local_owner()
     }
 
-    fn next_version_id(&self) -> Option<u64> {
-        self.inner.next_version_id()
-    }
-
     fn forget_path(&self, path: &[u8], scope: crate::cache::storage::PathRetirement<'_>) {
         self.inner.forget_path(path, scope);
     }
 
     fn forget_all_paths(&self) {
         self.inner.forget_all_paths();
+    }
+
+    fn sync_forgets(&self) -> BoxFuture<'_, ()> {
+        if let Some(switch) = self.before_sync.lock().unwrap().take() {
+            switch();
+        }
+        self.inner.sync_forgets()
     }
 
     fn shutdown(&self) -> BoxFuture<'_, crate::Result<()>> {
@@ -1135,5 +1108,140 @@ fn delayed_write_admission_fenced_by_not_found_failed_condition_and_newer_metada
                 new.slice(0..64)
             );
         }
+    });
+}
+
+#[test]
+fn mc29_external_revert_to_matching_etag_during_write_admission_revokes_ticket() {
+    let run = || {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = Arc::new(
+            dir.builder(&inner)
+                .with_memory_capacity(16 * MIB)
+                .with_direct_io(false)
+                .with_write_through()
+                .build()
+                .unwrap(),
+        );
+        let path = Path::from("mc29");
+        let v1 = file_bytes(8192, 0x11);
+        let v2 = file_bytes(8192, 0x22);
+        let first = block_on(inner.put(&path, v1.clone().into())).unwrap();
+        let original = block_on(inner.head(&path)).unwrap();
+        let reverted = Arc::new(AtomicBool::new(false));
+        let reverted_hook = Arc::clone(&reverted);
+        let first_tag = first.e_tag.unwrap();
+        let original_time = original.last_modified;
+        inner.on_get(move |mem, loc, opts| {
+            let old_tag = first_tag.clone();
+            let is_reverted = reverted_hook.load(Ordering::Acquire);
+            Box::pin(async move {
+                if !is_reverted {
+                    return mem.get_opts(loc, opts).await;
+                }
+                let meta = ObjectMeta {
+                    location: loc.clone(),
+                    last_modified: original_time,
+                    size: 8192,
+                    e_tag: Some(old_tag.clone()),
+                    version: None,
+                };
+                opts.check_preconditions(&meta)?;
+                let stripped = GetOptions {
+                    range: opts.range,
+                    head: opts.head,
+                    ..Default::default()
+                };
+                let mut answer = mem.get_opts(loc, stripped).await?;
+                answer.meta.e_tag = Some(old_tag);
+                answer.meta.last_modified = original_time;
+                Ok(answer)
+            })
+        });
+
+        // Warm `Verified(v1)` in `KnownFiles` and RAM.
+        assert_eq!(get_range(&store, &path, 0..64), v1.slice(0..64));
+
+        // Start write-through `put(v2)` paused right after remote commit (`ack_writes_late`).
+        inner.ack_writes_late(true);
+        let mut put_fut = pin!(store.put_opts(&path, v2.clone().into(), PutOptions::default()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(put_fut.as_mut().poll(&mut cx).is_pending());
+        let v2_meta = block_on(inner.head(&path)).unwrap();
+        assert_ne!(v2_meta.e_tag, original.e_tag);
+
+        // External revert restores `v1` with its original content-based ETag and timestamp, and a
+        // forwarded conditional GET observes `v1` while `put(v2)`'s admission is active
+        // (`KnownFiles` already holds `Verified(v1)`, so `remember_answer` must NOT skip `writes`
+        // and leave `put(v2)`'s ticket valid).
+        block_on(inner.put(&path, v1.clone().into())).unwrap();
+        reverted.store(true, Ordering::Release);
+        let opts = GetOptions {
+            if_none_match: Some("unrelated".to_owned()),
+            ..Default::default()
+        };
+        let ans = block_on(store.get_opts(&path, opts)).unwrap();
+        assert_eq!(block_on(ans.bytes()).unwrap(), v1);
+
+        inner.ack_writes_late(false);
+        let _ = block_on(put_fut).unwrap();
+
+        let handle = store.open_listed(v2_meta);
+        assert_eq!(
+            handle.try_read_memory(0..64),
+            None,
+            "superseded v2 admission must never be published into PathTable"
+        );
+        assert!(matches!(
+            block_on(handle.read(0..64, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        assert_eq!(get_range(&store, &path, 0..64), v1.slice(0..64));
+    };
+    #[cfg(feature = "shuttle")]
+    TestSchedule::iterations(64, run);
+    #[cfg(not(feature = "shuttle"))]
+    TestSchedule::once(run);
+}
+
+#[test]
+fn reconnect_before_barrier_replays_forgets_to_the_new_owner() {
+    use super::super::known_files::KnownFiles;
+    TestSchedule::once(|| {
+        let directory = Arc::new(CacheDirectory::new());
+        let dir = Arc::clone(&directory);
+        let inner = Arc::new(CountingStore::default());
+        #[cfg(feature = "shuttle")]
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let build = move || {
+            let builder = dir.builder(&inner).with_multiprocess_sharing();
+            #[cfg(feature = "shuttle")]
+            let builder = builder.with_test_transport(transport.clone());
+            builder.build().unwrap()
+        };
+        let first = build();
+        let client = build();
+        let connection = client.cache_store().owner_connection().unwrap();
+        let proxy = SuspendingAdmitStore::new(client.cache_store());
+        let store: Arc<dyn CacheStore> = proxy.clone();
+        let known = KnownFiles::new(std::num::NonZeroUsize::MIN, Arc::downgrade(&store));
+        let (send, receive) = mpsc::channel();
+        *proxy.before_sync.lock().unwrap() = Some(Box::new(move || {
+            drop(first);
+            wait_until(|| connection.owner_gone(), "old owner disconnects");
+            let second = build();
+            block_on(
+                second
+                    .cache_store()
+                    .admit_written(b"path", "v1", 64, &[file_bytes(64, 101)]),
+            );
+            assert_eq!(block_on(second.known_size(&Path::from("path"))), Some(64));
+            send.send(second).unwrap();
+        }));
+        known.forget_path(&Path::from("path"));
+        block_on(known.sync_forgets());
+        let second = receive.recv().unwrap();
+        assert_eq!(block_on(second.known_size(&Path::from("path"))), None);
     });
 }

@@ -21,10 +21,10 @@ use t4::policy::{
     IoPhase, LocatedRead, MemoryVictim, PlacementPolicy, PlannedGet, ReadIntent, ReadPlan,
     ReadPolicy, Tier, TierSizes, VictimAction,
 };
-use t4::{PAGE_SIZE_U64, RemoteByteStream, RemoteCache, RemoteFile, RemoteResult, RemoteStorage};
+use t4::{RemoteByteStream, RemoteCache, RemoteFile, RemoteResult, RemoteStorage};
 use t4_models::{
     BLOCK_SIZE, ByteRange, ByteScript, FileSize, ModelBlockSource, ModelPlannedGet, ObjectContent,
-    PAGE_SIZE, ReadPlanOracle,
+    PAGE_SIZE, PageAlignment, ReadPlanOracle,
 };
 
 #[cfg(feature = "object-store")]
@@ -40,25 +40,6 @@ mod io_uring;
 
 #[cfg(all(unix, not(feature = "object-store")))]
 use io_uring::IoUringPolicy;
-
-struct AlignmentCheck;
-
-impl AlignmentCheck {
-    /// Verifies `t4`'s 4 KiB page-offset pointer invariant on every non-empty read slice.
-    fn assert_page_offset(bytes: &Bytes, file_offset: u64, context: &str) {
-        if bytes.is_empty() {
-            return;
-        }
-        assert_eq!(
-            bytes.as_ptr() as u64 % PAGE_SIZE_U64,
-            file_offset % PAGE_SIZE_U64,
-            "{context}: pointer {:p} (mod 4 KiB = {}) disagrees with file offset {file_offset} (mod 4 KiB = {})",
-            bytes.as_ptr(),
-            bytes.as_ptr() as u64 % PAGE_SIZE_U64,
-            file_offset % PAGE_SIZE_U64,
-        );
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 enum SpillMode {
@@ -155,70 +136,53 @@ impl PlacementPolicy for ScriptedPlacement {
     }
 }
 
-/// Property 3: `LocatedRead::accepts` exercised through a custom `ReadPolicy` on `RemoteCache`
-/// agrees with `t4_models::ReadPlanOracle::accepts_bitmap` across arbitrary file sizes,
-/// `BlockSource` vectors (`Memory`, `Disk`, `Remote`, `InFlight`), and candidate `ReadPlan`s.
+/// Deterministic end-to-end verification that `RemoteCache` honors accepted custom `ReadPolicy`
+/// plans (including plans strictly distinguishable from `FetchRuns` fallback across `Memory`,
+/// `Disk`, `Remote`, and `InFlight` sources) and falls back to `FetchRuns::default()` on every
+/// rejection category. Exhaustive random bitmap validation lives in `cache::policy::read::tests`
+/// and Verus `ValidatedReadPlan::validate`.
 mod read_plan_properties {
     use super::*;
 
     struct AsyncGate {
-        state: Mutex<GateState>,
-    }
-
-    struct GateState {
-        open: bool,
-        wakers: Vec<Waker>,
+        state: Mutex<(bool, Vec<Waker>)>,
     }
 
     impl AsyncGate {
         fn new() -> Self {
             Self {
-                state: Mutex::new(GateState {
-                    open: true,
-                    wakers: Vec::new(),
-                }),
+                state: Mutex::new((true, Vec::new())),
             }
         }
 
         fn close(&self) {
             let mut state = self.state.lock().unwrap();
-            state.open = false;
-            state.wakers.clear();
+            state.0 = false;
+            state.1.clear();
         }
 
         fn open(&self) {
             let wakers = {
                 let mut state = self.state.lock().unwrap();
-                state.open = true;
-                std::mem::take(&mut state.wakers)
+                state.0 = true;
+                std::mem::take(&mut state.1)
             };
             for waker in wakers {
                 waker.wake();
             }
         }
 
-        fn wait(self: &Arc<Self>) -> GateWait {
-            GateWait {
-                gate: Arc::clone(self),
-            }
-        }
-    }
-
-    struct GateWait {
-        gate: Arc<AsyncGate>,
-    }
-
-    impl Future for GateWait {
-        type Output = ();
-
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            let mut state = self.gate.state.lock().unwrap();
-            if state.open {
-                Poll::Ready(())
-            } else {
-                state.wakers.push(cx.waker().clone());
-                Poll::Pending
-            }
+        fn wait(self: &Arc<Self>) -> impl Future<Output = ()> {
+            let gate = Arc::clone(self);
+            std::future::poll_fn(move |cx| {
+                let mut state = gate.state.lock().unwrap();
+                if state.0 {
+                    Poll::Ready(())
+                } else {
+                    state.1.push(cx.waker().clone());
+                    Poll::Pending
+                }
+            })
         }
     }
 
@@ -264,8 +228,7 @@ mod read_plan_properties {
             _version: Option<&str>,
             range: Range<u64>,
         ) -> RemoteResult<RemoteByteStream> {
-            let should_wait = self.gated_path.lock().unwrap().as_deref() == Some(path);
-            if should_wait {
+            if self.gated_path.lock().unwrap().as_deref() == Some(path) {
                 self.gate.wait().await;
             }
             let content = *self
@@ -274,12 +237,14 @@ mod read_plan_properties {
                 .unwrap()
                 .get(path)
                 .ok_or_else(|| format!("missing test object {path}"))?;
-            let bytes = Bytes::from(content.bytes(range));
-            Ok(Box::pin(stream::iter([Ok(bytes)])))
+            Ok(Box::pin(stream::iter([Ok(Bytes::from(
+                content.bytes(range),
+            ))])))
         }
     }
 
-    struct ControlledPlacementState {
+    #[derive(Default)]
+    struct PlacementState {
         admits: HashMap<(Vec<u8>, u32), Admit>,
         memory_fifo: VecDeque<ChunkId>,
         disk_fifo: VecDeque<ChunkId>,
@@ -287,19 +252,14 @@ mod read_plan_properties {
     }
 
     struct ControlledPlacement {
-        state: Mutex<ControlledPlacementState>,
+        state: Mutex<PlacementState>,
         disk_admitted: Condvar,
     }
 
     impl ControlledPlacement {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: Mutex::new(ControlledPlacementState {
-                    admits: HashMap::new(),
-                    memory_fifo: VecDeque::new(),
-                    disk_fifo: VecDeque::new(),
-                    disk_admits: 0,
-                }),
+                state: Mutex::new(PlacementState::default()),
                 disk_admitted: Condvar::new(),
             })
         }
@@ -334,20 +294,19 @@ mod read_plan_properties {
 
     impl PlacementPolicy for PlacementAdapter {
         fn on_memory_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) {}
-
         fn on_disk_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
             DiskHit::Stay
         }
-
         fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-            let state = self.inner.state.lock().unwrap();
-            state
+            self.inner
+                .state
+                .lock()
+                .unwrap()
                 .admits
                 .get(&(read.path().to_vec(), read.block().index()))
                 .copied()
                 .unwrap_or(Admit::Discard)
         }
-
         fn on_admit(&self, tier: Tier, chunk: ChunkId, _block: BlockKey) {
             let mut state = self.inner.state.lock().unwrap();
             match tier {
@@ -359,22 +318,87 @@ mod read_plan_properties {
                 }
             }
         }
-
         fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
             let mut state = self.inner.state.lock().unwrap();
             let take = count.min(state.memory_fifo.len());
-            (0..take)
-                .filter_map(|_| state.memory_fifo.pop_front())
+            state
+                .memory_fifo
+                .drain(..take)
                 .map(|chunk| MemoryVictim::new(chunk, VictimAction::Drop))
                 .collect()
         }
-
         fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
             let mut state = self.inner.state.lock().unwrap();
             let take = count.min(state.disk_fifo.len());
-            (0..take)
-                .filter_map(|_| state.disk_fifo.pop_front())
-                .collect()
+            state.disk_fifo.drain(..take).collect()
+        }
+    }
+
+    #[cfg(all(unix, feature = "object-store"))]
+    #[test]
+    fn deleted_disk_version_stays_retired_after_fifo_eviction() {
+        use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
+        use std::os::unix::fs::MetadataExt;
+
+        for compact in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("fifo.log");
+            let store = Arc::new(InMemory::new());
+            let placement = ControlledPlacement::new();
+            let build = |cap| {
+                let inner = placement.clone();
+                t4::T4Caching::builder(store.clone())
+                    .with_memory_capacity(BLOCK_SIZE)
+                    .with_disk_file(dir.path().join("fifo.cache"), 4 * BLOCK_SIZE)
+                    .with_log_file(&log)
+                    .with_max_tracked_paths(cap)
+                    .with_max_log_bytes(if compact { 512 } else { 1 << 20 })
+                    .with_placement_policy(move |_| PlacementAdapter { inner })
+                    .with_direct_io(false)
+                    .build()
+            };
+            let cache = match build(1) {
+                Ok(cache) => cache,
+                Err(error) if IoUringPolicy::allow_fallback(&error) => return,
+                Err(error) => panic!("{error}"),
+            };
+            block_on(async {
+                let a = Path::from("a");
+                let b = Path::from("b");
+                let trigger = Path::from("c".repeat(600));
+                let data = Bytes::from_static(b"version one");
+                for path in [&a, &b, &trigger] {
+                    store.put(path, data.clone().into()).await.unwrap();
+                }
+                let old = store.head(&a).await.unwrap();
+                for (i, path) in [&a, &b].into_iter().enumerate() {
+                    placement.configure_admits(path.as_ref().as_bytes(), &[(0, Admit::Disk)]);
+                    assert_eq!(cache.get_range(path, 0..4).await.unwrap(), data.slice(..4));
+                    placement.wait_disk_admits(i + 1);
+                }
+                assert_eq!(cache.known_size(&a).await, None);
+                cache.delete(&a).await.unwrap();
+                let inode = std::fs::metadata(&log).unwrap().ino();
+                if compact {
+                    // Keep at most two replay candidates even if retirement fails for a.
+                    cache.delete(&b).await.unwrap();
+                    placement.configure_admits(trigger.as_ref().as_bytes(), &[(0, Admit::Disk)]);
+                    cache.get_range(&trigger, 0..4).await.unwrap();
+                    placement.wait_disk_admits(3);
+                }
+                cache.shutdown().await.unwrap();
+                drop(cache);
+                assert_eq!(std::fs::metadata(&log).unwrap().ino() != inode, compact);
+                let reopened = build(2).unwrap();
+                let survivor = if compact { &trigger } else { &b };
+                assert_eq!(reopened.known_size(survivor).await, Some(data.len() as u64));
+                let read = reopened.open_listed(old).read(0..4, None).await;
+                assert!(
+                    matches!(read, Err(object_store::Error::NotFound { .. })),
+                    "compact={compact}, {read:?}"
+                );
+                reopened.shutdown().await.unwrap();
+            });
         }
     }
 
@@ -395,20 +419,20 @@ mod read_plan_properties {
         },
     }
 
-    struct ControlledReadsState {
+    struct ReadsState {
         phase: ReadPhase,
         recording: bool,
         started_gets: Vec<(Range<u64>, u8)>,
     }
 
     struct ControlledReads {
-        state: Mutex<ControlledReadsState>,
+        state: Mutex<ReadsState>,
     }
 
     impl ControlledReads {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: Mutex::new(ControlledReadsState {
+                state: Mutex::new(ReadsState {
                     phase: ReadPhase::Setup {
                         race: NonZeroU8::MIN,
                     },
@@ -491,11 +515,11 @@ mod read_plan_properties {
             match &mut state.phase {
                 ReadPhase::Setup { race } => {
                     let race = *race;
-                    let gets = read
-                        .remote_runs()
-                        .map(|run| PlannedGet::new(run, race))
-                        .collect();
-                    ReadPlan::new(gets)
+                    ReadPlan::new(
+                        read.remote_runs()
+                            .map(|run| PlannedGet::new(run, race))
+                            .collect(),
+                    )
                 }
                 ReadPhase::Probe {
                     candidate,
@@ -511,8 +535,8 @@ mod read_plan_properties {
                                 )
                             })
                             .collect();
-                        let default_plan = FetchRuns::default().plan(read);
-                        let fallback_gets = default_plan
+                        let fallback_gets = FetchRuns::default()
+                            .plan(read)
                             .gets()
                             .iter()
                             .map(|g| ModelPlannedGet::new(g.blocks(), g.race()))
@@ -532,10 +556,9 @@ mod read_plan_properties {
         }
 
         fn on_io(&self, event: &IoEvent<'_>) {
-            if event.phase() != IoPhase::Started {
-                return;
-            }
-            if let Io::Get { bytes, racer, .. } = event.io() {
+            if event.phase() == IoPhase::Started
+                && let Io::Get { bytes, racer, .. } = event.io()
+            {
                 let mut state = self.inner.state.lock().unwrap();
                 if state.recording {
                     state.started_gets.push((bytes.clone(), *racer));
@@ -550,13 +573,6 @@ mod read_plan_properties {
         distinguishable_from_fallback: bool,
     }
 
-    /// Drives `ReadPolicy::plan` on a real `RemoteCache` and verifies acceptance against
-    /// `ReadPlanOracle::accepts_bitmap`.
-    ///
-    /// `LocatedRead::accepts` is `pub(in crate::cache)`, so integration tests verify acceptance
-    /// via the `Io::Get` events `t4` actually dispatches and ensure deterministic tests cover both
-    /// rejections and accepted plans whose `Io::Get` events differ from the default `FetchRuns`
-    /// fallback.
     struct ReadPlanHarness {
         #[cfg(unix)]
         _dir: Option<tempfile::TempDir>,
@@ -628,85 +644,6 @@ mod read_plan_properties {
             }
         }
 
-        fn run_case(&mut self, u: &mut Unstructured<'_>) -> arbitrary::Result<PlanCheckOutcome> {
-            // Generate 0-byte, exact-block, short-final-block, and multi-block file sizes (0..=5 blocks).
-            let file_size = if u.ratio(1u8, 12u8)? {
-                0
-            } else {
-                let whole = u.int_in_range(0u64..=4)?;
-                let tail = match u.int_in_range(0u8..=3)? {
-                    0 if whole > 0 => 0,
-                    1 => u.int_in_range(1..=PAGE_SIZE)?,
-                    2 => BLOCK_SIZE - u.int_in_range(1..=PAGE_SIZE)?,
-                    _ => u.int_in_range(1..=BLOCK_SIZE - 1)?,
-                };
-                whole * BLOCK_SIZE + tail
-            };
-
-            if file_size == 0 {
-                self.next_case_id += 1;
-                let path = format!("rp-{}", self.next_case_id);
-                let oracle = ReadPlanOracle::new(0, 0, Vec::new());
-                let candidate = oracle.arbitrary_candidate_plan(u)?;
-                let accepted = oracle.accepts_bitmap(&candidate);
-                assert_eq!(accepted, candidate.is_empty());
-                let file = self.cache.open(path, Some("v0".into()), 0);
-                assert!(block_on(file.read(0..1, None)).is_err());
-                assert!(file.try_read_memory(0..1).is_none());
-                return Ok(PlanCheckOutcome {
-                    accepted,
-                    distinguishable_from_fallback: false,
-                });
-            }
-
-            let total_blocks = u32::try_from(file_size.div_ceil(BLOCK_SIZE)).unwrap();
-            let first_block = u.int_in_range(0..=total_blocks - 1)?;
-            let last_block = u.int_in_range(first_block + 1..=total_blocks)?;
-            let window_len = (last_block - first_block) as usize;
-
-            let mut desired_sources = Vec::with_capacity(window_len);
-            for _ in 0..window_len {
-                let source = match u.int_in_range(0u8..=3)? {
-                    0 => ModelBlockSource::Memory,
-                    1 if self.has_disk => ModelBlockSource::Disk,
-                    2 => ModelBlockSource::InFlight {
-                        requests: u32::from(u.int_in_range(1u8..=3)?),
-                    },
-                    _ => ModelBlockSource::Remote,
-                };
-                desired_sources.push(source);
-            }
-            // Guarantee at least one Remote or InFlight block so `ReadPolicy::plan` is invoked.
-            if desired_sources
-                .iter()
-                .all(|src| matches!(src, ModelBlockSource::Memory | ModelBlockSource::Disk))
-            {
-                let replace = u.choose_index(desired_sources.len())?;
-                desired_sources[replace] = ModelBlockSource::Remote;
-            }
-
-            let oracle = ReadPlanOracle::new(file_size, first_block, desired_sources.clone());
-            let candidate = oracle.arbitrary_candidate_plan(u)?;
-
-            let probe_start = u64::from(first_block) * BLOCK_SIZE
-                + u.int_in_range(
-                    0..=(oracle.block_bytes(first_block).end
-                        - oracle.block_bytes(first_block).start
-                        - 1)
-                    .min(PAGE_SIZE),
-                )?;
-            let last_bytes = oracle.block_bytes(last_block - 1);
-            let last_len = last_bytes.end - last_bytes.start;
-            let probe_end = last_bytes.start + u.int_in_range(1..=last_len.min(PAGE_SIZE))?;
-            let probe_range = if probe_start < probe_end {
-                probe_start..probe_end
-            } else {
-                oracle.block_bytes(first_block).start..last_bytes.end
-            };
-
-            Ok(self.run_explicit_plan(oracle, &candidate, probe_range))
-        }
-
         fn run_explicit_plan(
             &mut self,
             oracle: ReadPlanOracle,
@@ -737,9 +674,7 @@ mod read_plan_properties {
                         admits.push((block, Admit::Disk));
                         disk_blocks.push(block);
                     }
-                    ModelBlockSource::Remote => {
-                        admits.push((block, Admit::Discard));
-                    }
+                    ModelBlockSource::Remote => admits.push((block, Admit::Discard)),
                     ModelBlockSource::InFlight { requests } => {
                         admits.push((block, Admit::Discard));
                         in_flight_blocks.push((block, requests));
@@ -778,9 +713,8 @@ mod read_plan_properties {
                             .set_setup(NonZeroU8::new(requests as u8).unwrap());
                         let b = oracle.block_bytes(block);
                         let mut fut = Box::pin(file.read(b.start..b.start + 1, None));
-                        let poll = fut.as_mut().poll(&mut cx);
                         assert!(
-                            poll.is_pending(),
+                            fut.as_mut().poll(&mut cx).is_pending(),
                             "gated holder for block {block} should stay in flight"
                         );
                         holders.push(fut);
@@ -796,7 +730,7 @@ mod read_plan_properties {
                     let mut cx = Context::from_waker(Waker::noop());
                     let first_poll = probe.as_mut().poll(&mut cx);
                     self.source.release_gate();
-                    let probe_result = match first_poll {
+                    match first_poll {
                         Poll::Ready(result) => {
                             for holder in join_all(holders).await {
                                 holder.expect("in-flight holder must succeed");
@@ -810,8 +744,8 @@ mod read_plan_properties {
                             }
                             probe_res
                         }
-                    };
-                    probe_result.expect("probe read must succeed")
+                    }
+                    .expect("probe read must succeed")
                 };
 
                 assert_eq!(
@@ -819,7 +753,7 @@ mod read_plan_properties {
                     &content.bytes(probe_range.clone())[..],
                     "probe read returned wrong bytes"
                 );
-                AlignmentCheck::assert_page_offset(&actual_bytes, probe_range.start, "probe read");
+                PageAlignment::assert_offset(&actual_bytes, probe_range.start, "probe read");
 
                 let (observed, mut actual_ios) = self.reads.take_probe_result();
                 let observed = observed.expect("ReadPolicy::plan must have been called");
@@ -852,60 +786,42 @@ mod read_plan_properties {
     }
 
     #[test]
-    fn read_plan_acceptance_matches_bitmap_oracle() {
+    fn read_plan_acceptance_and_fallback_matrix() {
         let mut harness = ReadPlanHarness::new();
-        arbtest(|u| {
-            let _ = harness.run_case(u)?;
-            Ok(())
-        })
-        .budget_ms(250)
-        .size_min(32)
-        .size_max(512)
-        .run();
-    }
 
-    #[test]
-    fn read_plan_acceptance_deterministic_seeds() {
-        let mut harness = ReadPlanHarness::new();
-        let mut completed = 0usize;
-        for seed in [
-            // Low 32 bits of an arbtest seed encode the entropy buffer length (512 bytes).
-            0x0102_0304_0000_0200u64,
-            0xDEAD_BEEF_0000_0200u64,
-            0xA5A5_5A5A_0000_0200u64,
-        ] {
-            arbtest(|u| {
-                let _ = harness.run_case(u)?;
-                completed += 1;
-                Ok(())
-            })
-            .seed(seed)
-            .run();
-        }
-        assert_eq!(completed, 3);
+        // Zero-byte file boundary check.
+        let empty = harness.cache.open("rp-empty", Some("v0".into()), 0);
+        assert!(block_on(empty.read(0..1, None)).is_err());
+        assert!(empty.try_read_memory(0..1).is_none());
 
-        // Explicit matrix proving both distinguishable accepted plans (where dispatched Io::Get
+        // Explicit matrix proving distinguishable accepted plans (where dispatched Io::Get
         // events strictly differ from FetchRuns fallback) and every rejection category.
-        let file_size = 4 * BLOCK_SIZE + PAGE_SIZE;
-        let probe = (BLOCK_SIZE + 17)..(3 * BLOCK_SIZE + 123);
+        let file_size = 5 * BLOCK_SIZE + PAGE_SIZE;
+        let probe = (BLOCK_SIZE + 17)..(4 * BLOCK_SIZE + 123);
+        let middle_hit = if harness.has_disk {
+            ModelBlockSource::Disk
+        } else {
+            ModelBlockSource::Memory
+        };
         let base_sources = vec![
             ModelBlockSource::Remote,
             ModelBlockSource::Memory,
+            middle_hit,
             ModelBlockSource::Remote,
         ];
         let race = |n| NonZeroU8::new(n).unwrap();
 
         let accepted_cases: &[(&str, Vec<ModelPlannedGet>)] = &[
-            ("merged over memory hit", vec![ModelPlannedGet::once(1..4)]),
+            ("merged over cached hits", vec![ModelPlannedGet::once(1..5)]),
             (
                 "widened to outer blocks",
-                vec![ModelPlannedGet::once(0..2), ModelPlannedGet::once(3..5)],
+                vec![ModelPlannedGet::once(0..2), ModelPlannedGet::once(4..6)],
             ),
             (
                 "raced remote runs",
                 vec![
                     ModelPlannedGet::new(1..2, race(2)),
-                    ModelPlannedGet::new(3..4, race(2)),
+                    ModelPlannedGet::new(4..5, race(2)),
                 ],
             ),
         ];
@@ -923,18 +839,18 @@ mod read_plan_properties {
             ("missing remote block", vec![ModelPlannedGet::once(1..2)]),
             (
                 "overlapping GETs",
-                vec![ModelPlannedGet::once(1..3), ModelPlannedGet::once(2..4)],
+                vec![ModelPlannedGet::once(1..4), ModelPlannedGet::once(3..5)],
             ),
             (
                 "out-of-bounds GET",
-                vec![ModelPlannedGet::once(1..2), ModelPlannedGet::once(3..6)],
+                vec![ModelPlannedGet::once(1..2), ModelPlannedGet::once(4..7)],
             ),
             (
                 "empty GET",
                 vec![
                     ModelPlannedGet::once(1..2),
                     ModelPlannedGet::once(2..2),
-                    ModelPlannedGet::once(3..4),
+                    ModelPlannedGet::once(4..5),
                 ],
             ),
         ];
@@ -948,18 +864,19 @@ mod read_plan_properties {
         let in_flight_sources = vec![
             ModelBlockSource::Remote,
             ModelBlockSource::InFlight { requests: 2 },
+            ModelBlockSource::Memory,
             ModelBlockSource::Remote,
         ];
         let raced_ok = harness.run_explicit_plan(
             ReadPlanOracle::new(file_size, 1, in_flight_sources.clone()),
-            &[ModelPlannedGet::new(1..4, race(3))],
+            &[ModelPlannedGet::new(1..5, race(3))],
             probe.clone(),
         );
         assert!(raced_ok.accepted && raced_ok.distinguishable_from_fallback);
 
         let raced_too_few = harness.run_explicit_plan(
             ReadPlanOracle::new(file_size, 1, in_flight_sources),
-            &[ModelPlannedGet::new(1..4, race(2))],
+            &[ModelPlannedGet::new(1..5, race(2))],
             probe,
         );
         assert!(!raced_too_few.accepted);
@@ -971,6 +888,7 @@ mod read_plan_properties {
 /// small memory pools forcing `CallerPins` copy fallback and disk spillover, and 4 KiB alignment.
 mod remote_cache_properties {
     use super::*;
+    use t4::policy::FixedPlacementPolicy;
 
     #[derive(Clone, Debug)]
     struct RemoteHandleSpec {
@@ -983,6 +901,14 @@ mod remote_cache_properties {
     enum RemotePolicyMode {
         Clock,
         SpilloverScripted { script: Vec<u8>, spill: SpillMode },
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum AdmitTarget {
+        ImmutableAlpha,
+        ImmutableBeta,
+        VersionV3Alpha { slot: usize },
+        VersionV3Beta,
     }
 
     #[derive(Clone, Debug)]
@@ -1001,6 +927,18 @@ mod remote_cache_properties {
         ConcurrentReads {
             reads: [(usize, Range<u64>); 3],
         },
+        AdmitCommitted {
+            target: AdmitTarget,
+            pieces: u8,
+            split_seed: u8,
+        },
+        CancelRead {
+            handle: usize,
+            range: Range<u64>,
+            polls: u8,
+        },
+        #[cfg(unix)]
+        ShutdownAndReopen,
         ReleasePins,
     }
 
@@ -1011,6 +949,8 @@ mod remote_cache_properties {
         disk_blocks: Option<u64>,
         policy: RemotePolicyMode,
         handles: Vec<RemoteHandleSpec>,
+        alpha_v3_content: ObjectContent,
+        beta_v3_content: ObjectContent,
         ops: Vec<RemoteOp>,
     }
 
@@ -1055,12 +995,13 @@ mod remote_cache_properties {
             };
 
             // Include same path with both `None` (immutable) and `Some(etag)` versions to verify
-            // distinct keys never collide.
-            let templates: [(&str, Option<&str>); 4] = [
+            // distinct keys never collide and versioned slots can upgrade to `Some("v3")`.
+            let templates: [(&str, Option<&str>); 5] = [
                 ("alpha", None),
                 ("alpha", Some("v1")),
                 ("alpha", Some("v2")),
                 ("beta", None),
+                ("beta", Some("v1")),
             ];
             let mut handles = Vec::with_capacity(templates.len());
             for (idx, (path, version)) in templates.into_iter().enumerate() {
@@ -1071,11 +1012,19 @@ mod remote_cache_properties {
                     content: ObjectContent::new((idx as u64) + 1, size),
                 });
             }
+            let alpha_v3_content =
+                ObjectContent::new(101, FileSize::arbitrary_within(u, 2)?.bytes());
+            let beta_v3_content =
+                ObjectContent::new(102, FileSize::arbitrary_within(u, 2)?.bytes());
 
-            let op_count = u.int_in_range(4usize..=16)?;
+            let op_count = u.int_in_range(6usize..=18)?;
             let mut ops = Vec::with_capacity(op_count);
             for _ in 0..op_count {
-                let op = match u.choose_index(8)? {
+                #[cfg(unix)]
+                let choice_count = 12usize;
+                #[cfg(not(unix))]
+                let choice_count = 11usize;
+                let op = match u.choose_index(choice_count)? {
                     0..=3 => RemoteOp::Read {
                         handle: u.choose_index(handles.len())?,
                         range: ByteRange::arbitrary_bounded_within(u, 2)?,
@@ -1103,6 +1052,28 @@ mod remote_cache_properties {
                             ),
                         ],
                     },
+                    7 | 8 => {
+                        let target = match u.choose_index(4)? {
+                            0 => AdmitTarget::ImmutableAlpha,
+                            1 => AdmitTarget::ImmutableBeta,
+                            2 => AdmitTarget::VersionV3Alpha {
+                                slot: u.int_in_range(1usize..=2)?,
+                            },
+                            _ => AdmitTarget::VersionV3Beta,
+                        };
+                        RemoteOp::AdmitCommitted {
+                            target,
+                            pieces: u.int_in_range(1u8..=5)?,
+                            split_seed: u.arbitrary()?,
+                        }
+                    }
+                    9 => RemoteOp::CancelRead {
+                        handle: u.choose_index(handles.len())?,
+                        range: ByteRange::arbitrary_bounded_within(u, 2)?,
+                        polls: u.int_in_range(1u8..=3)?,
+                    },
+                    #[cfg(unix)]
+                    11 => RemoteOp::ShutdownAndReopen,
                     _ => RemoteOp::ReleasePins,
                 };
                 ops.push(op);
@@ -1114,13 +1085,15 @@ mod remote_cache_properties {
                 disk_blocks,
                 policy,
                 handles,
+                alpha_v3_content,
+                beta_v3_content,
                 ops,
             })
         }
     }
 
     struct VersionedRemoteSource {
-        entries: HashMap<(String, Option<String>), ObjectContent>,
+        entries: Mutex<HashMap<(String, Option<String>), ObjectContent>>,
         chunk_script: ByteScript,
     }
 
@@ -1131,9 +1104,30 @@ mod remote_cache_properties {
                 .map(|spec| ((spec.path.clone(), spec.version.clone()), spec.content))
                 .collect();
             Arc::new(Self {
-                entries,
+                entries: Mutex::new(entries),
                 chunk_script: ByteScript::new(script),
             })
+        }
+
+        fn register(&self, path: String, version: Option<String>, content: ObjectContent) {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert((path, version), content);
+        }
+
+        async fn yield_once() {
+            let mut yielded = false;
+            std::future::poll_fn(move |cx| {
+                if yielded {
+                    Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
         }
     }
 
@@ -1147,6 +1141,8 @@ mod remote_cache_properties {
         ) -> RemoteResult<RemoteByteStream> {
             let content = self
                 .entries
+                .lock()
+                .unwrap()
                 .get(&(path.to_owned(), version.map(str::to_owned)))
                 .copied()
                 .ok_or_else(|| format!("unknown object ({path:?}, {version:?})"))?;
@@ -1160,14 +1156,23 @@ mod remote_cache_properties {
             for remaining in (1..=pieces_count).rev() {
                 if remaining == 1 || rest.is_empty() {
                     if !rest.is_empty() {
-                        pieces.push(Ok(rest));
+                        pieces.push(rest);
                     }
                     break;
                 }
                 let cut = (rest.len() / remaining).max(1);
-                pieces.push(Ok(rest.split_to(cut)));
+                pieces.push(rest.split_to(cut));
             }
-            Ok(Box::pin(stream::iter(pieces)))
+            Ok(Box::pin(stream::unfold(
+                (pieces.into_iter(), 0usize),
+                |(mut iter, idx)| async move {
+                    if idx == 1 {
+                        Self::yield_once().await;
+                    }
+                    let piece = iter.next()?;
+                    Some((Ok(piece), (iter, idx + 1)))
+                },
+            )))
         }
     }
 
@@ -1184,7 +1189,7 @@ mod remote_cache_properties {
                 &self.content.bytes(self.range.clone())[..],
                 "retained caller-pinned slice was corrupted after subsequent cache activity"
             );
-            AlignmentCheck::assert_page_offset(
+            PageAlignment::assert_offset(
                 &self.bytes,
                 self.range.start,
                 "retained caller-pinned slice",
@@ -1195,30 +1200,44 @@ mod remote_cache_properties {
     struct RemoteHarness;
 
     impl RemoteHarness {
+        fn make_base_builder(
+            scenario: &RemoteScenario,
+            source: Arc<dyn RemoteStorage>,
+        ) -> t4::RemoteCacheBuilder {
+            let mut builder = RemoteCache::builder(source)
+                .with_memory_capacity(scenario.memory_blocks * BLOCK_SIZE)
+                .with_direct_io(false);
+            if let RemotePolicyMode::SpilloverScripted { script, spill } = &scenario.policy {
+                let script = script.clone();
+                let spill = *spill;
+                builder = builder.with_placement_policy(move |sizes| {
+                    ScriptedPlacement::new(sizes, script, spill)
+                });
+            }
+            builder
+        }
+
+        #[cfg(unix)]
+        fn open_disk_cache(
+            scenario: &RemoteScenario,
+            source: Arc<dyn RemoteStorage>,
+            dir: &std::path::Path,
+            disk_blocks: u64,
+        ) -> t4::Result<RemoteCache> {
+            Self::make_base_builder(scenario, source)
+                .with_disk_file(dir.join("remote.cache"), disk_blocks * BLOCK_SIZE)
+                .with_log_file(dir.join("remote.log"))
+                .build()
+        }
+
         fn build_cache(
             scenario: &RemoteScenario,
             source: Arc<dyn RemoteStorage>,
         ) -> (Option<tempfile::TempDir>, RemoteCache) {
-            let make_builder = || {
-                let mut builder = RemoteCache::builder(Arc::clone(&source))
-                    .with_memory_capacity(scenario.memory_blocks * BLOCK_SIZE)
-                    .with_direct_io(false);
-                if let RemotePolicyMode::SpilloverScripted { script, spill } = &scenario.policy {
-                    let script = script.clone();
-                    let spill = *spill;
-                    builder = builder.with_placement_policy(move |sizes| {
-                        ScriptedPlacement::new(sizes, script, spill)
-                    });
-                }
-                builder
-            };
-
             #[cfg(unix)]
             if let Some(disk_blocks) = scenario.disk_blocks {
                 let dir = tempfile::tempdir().expect("tempdir");
-                match make_builder()
-                    .with_disk_file(dir.path().join("remote.cache"), disk_blocks * BLOCK_SIZE)
-                    .build()
+                match Self::open_disk_cache(scenario, Arc::clone(&source), dir.path(), disk_blocks)
                 {
                     Ok(cache) => return (Some(dir), cache),
                     Err(error) if IoUringPolicy::allow_fallback(&error) => {}
@@ -1226,10 +1245,70 @@ mod remote_cache_properties {
                 }
             }
 
-            let cache = make_builder()
+            let cache = Self::make_base_builder(scenario, source)
                 .build()
                 .expect("memory-only RemoteCache builds");
             (None, cache)
+        }
+
+        fn split_into_pieces(mut bytes: Bytes, pieces: u8, split_seed: u8) -> Vec<Bytes> {
+            let count = usize::from(pieces.clamp(1, 5));
+            if count == 1 || bytes.is_empty() {
+                return vec![bytes];
+            }
+            let mut out = Vec::with_capacity(count);
+            for idx in 0..(count - 1) {
+                if bytes.is_empty() {
+                    out.push(Bytes::new());
+                    continue;
+                }
+                let remaining_pieces = count - idx;
+                let base = (bytes.len() / remaining_pieces).max(1);
+                let jitter = usize::from(split_seed.wrapping_add(idx as u8 * 37)) % (base.max(1));
+                let cut = (base + jitter).min(bytes.len());
+                out.push(bytes.split_to(cut));
+            }
+            out.push(bytes);
+            out
+        }
+
+        #[cfg(feature = "__fuzz")]
+        fn assert_at_rest(cache: &RemoteCache) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match cache.check_at_rest() {
+                    Ok(_) => return,
+                    Err(error) if Instant::now() > deadline => {
+                        panic!("RemoteCache failed check_at_rest: {error}");
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        }
+
+        fn verify_read_outcome(
+            actual: RemoteResult<Bytes>,
+            expected: Option<Range<u64>>,
+            content: &ObjectContent,
+            range: &Range<u64>,
+            context: &str,
+        ) -> Option<(Bytes, Range<u64>)> {
+            match (actual, expected) {
+                (Ok(bytes), Some(resolved)) => {
+                    assert_eq!(
+                        bytes.as_ref(),
+                        &content.bytes(resolved.clone())[..],
+                        "{context} mismatch on {range:?}"
+                    );
+                    PageAlignment::assert_offset(&bytes, resolved.start, context);
+                    Some((bytes, resolved))
+                }
+                (Err(_), None) => None,
+                (actual, expected) => panic!(
+                    "{context} outcome mismatch on {range:?} (size={}): actual={actual:?}, expected={expected:?}",
+                    content.size()
+                ),
+            }
         }
 
         fn run(scenario: &RemoteScenario) {
@@ -1238,10 +1317,11 @@ mod remote_cache_properties {
                 RemotePolicyMode::SpilloverScripted { script, .. } => script.clone(),
             };
             let source = VersionedRemoteSource::new(&scenario.handles, chunk_script);
-            let (_dir, cache) = Self::build_cache(scenario, source);
+            let source_dyn: Arc<dyn RemoteStorage> = source.clone();
+            let (dir, mut cache) = Self::build_cache(scenario, Arc::clone(&source_dyn));
 
-            let files: Vec<(RemoteFile, ObjectContent)> = scenario
-                .handles
+            let mut active_specs = scenario.handles.clone();
+            let mut files: Vec<(RemoteFile, ObjectContent)> = active_specs
                 .iter()
                 .map(|spec| {
                     (
@@ -1265,31 +1345,20 @@ mod remote_cache_properties {
                             let expected =
                                 ByteRange::Bounded(range.clone()).resolve(content.size());
                             let actual = file.read(range.clone(), *intent).await;
-                            match (actual, expected) {
-                                (Ok(bytes), Some(resolved)) => {
-                                    assert_eq!(
-                                        bytes.as_ref(),
-                                        &content.bytes(resolved.clone())[..],
-                                        "RemoteFile::read mismatch on {range:?}"
-                                    );
-                                    AlignmentCheck::assert_page_offset(
-                                        &bytes,
-                                        resolved.start,
-                                        "RemoteFile::read",
-                                    );
-                                    if *retain_pin && retained.len() < 4 {
-                                        retained.push(HeldSlice {
-                                            bytes,
-                                            content: *content,
-                                            range: resolved,
-                                        });
-                                    }
-                                }
-                                (Err(_), None) => {}
-                                (actual, expected) => panic!(
-                                    "RemoteFile::read outcome mismatch on {range:?} (size={}): actual={actual:?}, expected={expected:?}",
-                                    content.size()
-                                ),
+                            if let Some((bytes, resolved)) = Self::verify_read_outcome(
+                                actual,
+                                expected,
+                                content,
+                                range,
+                                "RemoteFile::read",
+                            ) && *retain_pin
+                                && retained.len() < 4
+                            {
+                                retained.push(HeldSlice {
+                                    bytes,
+                                    content: *content,
+                                    range: resolved,
+                                });
                             }
                         }
                         RemoteOp::TryReadMemory {
@@ -1309,7 +1378,7 @@ mod remote_cache_properties {
                                     &content.bytes(resolved.clone())[..],
                                     "RemoteFile::try_read_memory mismatch on {range:?}"
                                 );
-                                AlignmentCheck::assert_page_offset(
+                                PageAlignment::assert_offset(
                                     &bytes,
                                     resolved.start,
                                     "RemoteFile::try_read_memory",
@@ -1333,23 +1402,119 @@ mod remote_cache_properties {
                                 let (_, content) = &files[*handle];
                                 let expected =
                                     ByteRange::Bounded(range.clone()).resolve(content.size());
-                                match (actual, expected) {
-                                    (Ok(bytes), Some(resolved)) => {
-                                        assert_eq!(
-                                            bytes.as_ref(),
-                                            &content.bytes(resolved.clone())[..]
-                                        );
-                                        AlignmentCheck::assert_page_offset(
-                                            &bytes,
-                                            resolved.start,
-                                            "RemoteFile concurrent read",
-                                        );
-                                    }
-                                    (Err(_), None) => {}
-                                    (actual, expected) => panic!(
-                                        "concurrent read mismatch: actual={actual:?}, expected={expected:?}"
-                                    ),
+                                let _ = Self::verify_read_outcome(
+                                    actual,
+                                    expected,
+                                    content,
+                                    range,
+                                    "RemoteFile concurrent read",
+                                );
+                            }
+                        }
+                        RemoteOp::AdmitCommitted {
+                            target,
+                            pieces,
+                            split_seed,
+                        } => {
+                            let (slot, path, version, content) = match *target {
+                                AdmitTarget::ImmutableAlpha => {
+                                    (0usize, "alpha".to_owned(), None, active_specs[0].content)
                                 }
+                                AdmitTarget::ImmutableBeta => {
+                                    (3usize, "beta".to_owned(), None, active_specs[3].content)
+                                }
+                                AdmitTarget::VersionV3Alpha { slot } => (
+                                    slot,
+                                    "alpha".to_owned(),
+                                    Some("v3".to_owned()),
+                                    scenario.alpha_v3_content,
+                                ),
+                                AdmitTarget::VersionV3Beta => (
+                                    4usize,
+                                    "beta".to_owned(),
+                                    Some("v3".to_owned()),
+                                    scenario.beta_v3_content,
+                                ),
+                            };
+                            source.register(path.clone(), version.clone(), content);
+                            let full = Bytes::from(content.whole_bytes());
+                            let chunk_pieces = Self::split_into_pieces(full, *pieces, *split_seed);
+                            let admitted = cache
+                                .admit_committed(path.clone(), version.clone(), chunk_pieces)
+                                .await;
+                            assert_eq!(admitted.path(), path);
+                            assert_eq!(admitted.version(), version.as_deref());
+                            assert_eq!(admitted.size(), content.size());
+                            active_specs[slot] = RemoteHandleSpec {
+                                path,
+                                version,
+                                content,
+                            };
+                            files[slot] = (admitted, content);
+                        }
+                        RemoteOp::CancelRead {
+                            handle,
+                            range,
+                            polls,
+                        } => {
+                            let (file, content) = &files[*handle];
+                            let expected =
+                                ByteRange::Bounded(range.clone()).resolve(content.size());
+                            let completed = {
+                                let mut fut = pin!(file.read(range.clone(), None));
+                                let mut cx = Context::from_waker(Waker::noop());
+                                let mut ready = None;
+                                for _ in 0..*polls {
+                                    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                                        ready = Some(out);
+                                        break;
+                                    }
+                                }
+                                ready
+                            };
+                            if let Some(actual) = completed {
+                                let _ = Self::verify_read_outcome(
+                                    actual,
+                                    expected,
+                                    content,
+                                    range,
+                                    "RemoteFile::read (completed before cancel)",
+                                );
+                            }
+                        }
+                        #[cfg(unix)]
+                        RemoteOp::ShutdownAndReopen => {
+                            for held in &retained {
+                                held.verify_intact();
+                            }
+                            cache.shutdown().await.unwrap();
+                            if let (Some(dir), Some(disk_blocks)) =
+                                (dir.as_ref(), scenario.disk_blocks)
+                            {
+                                // Release all clones of `RemoteCache` held by `RemoteFile`s so
+                                // `flock` on `remote.cache` releases synchronously before reopen.
+                                files.clear();
+                                drop(cache);
+                                cache = Self::open_disk_cache(
+                                    scenario,
+                                    Arc::clone(&source_dyn),
+                                    dir.path(),
+                                    disk_blocks,
+                                )
+                                .expect("reopening RemoteCache on disk + log files succeeds");
+                                files = active_specs
+                                    .iter()
+                                    .map(|spec| {
+                                        (
+                                            cache.open(
+                                                spec.path.clone(),
+                                                spec.version.clone(),
+                                                spec.content.size(),
+                                            ),
+                                            spec.content,
+                                        )
+                                    })
+                                    .collect();
                             }
                         }
                         RemoteOp::ReleasePins => {
@@ -1363,7 +1528,11 @@ mod remote_cache_properties {
                 for held in &retained {
                     held.verify_intact();
                 }
+                retained.clear();
+                #[cfg(feature = "__fuzz")]
+                Self::assert_at_rest(&cache);
             });
+            let _ = dir;
         }
     }
 
@@ -1386,6 +1555,10 @@ mod remote_cache_properties {
     #[test]
     fn remote_cache_deterministic_seeds() {
         let mut completed = 0usize;
+        let mut saw_admit_committed = false;
+        let mut saw_cancel_read = false;
+        #[cfg(unix)]
+        let mut saw_shutdown_reopen = false;
         #[cfg(unix)]
         let mut saw_memory_only = false;
         #[cfg(unix)]
@@ -1396,14 +1569,30 @@ mod remote_cache_properties {
             0x5555_6666_0000_0200u64,
             0x9999_AAAA_0000_0200u64,
             0x1234_5678_0000_0200u64,
+            0xABCD_EF01_0000_0200u64,
+            0x2468_ACE0_0000_0200u64,
         ] {
             arbtest(|u| {
                 let scenario: RemoteScenario = u.arbitrary()?;
+                saw_admit_committed |= scenario
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RemoteOp::AdmitCommitted { .. }));
+                saw_cancel_read |= scenario
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RemoteOp::CancelRead { .. }));
                 #[cfg(unix)]
-                if scenario.requests_disk() {
-                    saw_disk_backed = true;
-                } else {
-                    saw_memory_only = true;
+                {
+                    saw_shutdown_reopen |= scenario
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, RemoteOp::ShutdownAndReopen));
+                    if scenario.requests_disk() {
+                        saw_disk_backed = true;
+                    } else {
+                        saw_memory_only = true;
+                    }
                 }
                 RemoteHarness::run(&scenario);
                 completed += 1;
@@ -1412,11 +1601,440 @@ mod remote_cache_properties {
             .seed(seed)
             .run();
         }
-        assert_eq!(completed, 4);
+        assert_eq!(completed, 6);
+        assert!(
+            saw_admit_committed && saw_cancel_read,
+            "deterministic RemoteCache seeds must exercise AdmitCommitted and CancelRead"
+        );
         #[cfg(unix)]
         assert!(
-            saw_memory_only && saw_disk_backed,
-            "deterministic RemoteCache seeds must exercise both memory-only and disk-backed modes"
+            saw_memory_only && saw_disk_backed && saw_shutdown_reopen,
+            "deterministic RemoteCache seeds must exercise memory-only, disk-backed, and ShutdownAndReopen"
+        );
+    }
+
+    struct ManualSleepGate {
+        state: Mutex<(bool, Vec<Waker>)>,
+    }
+
+    impl ManualSleepGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new((false, Vec::new())),
+            })
+        }
+
+        fn open(&self) {
+            let wakers = {
+                let mut state = self.state.lock().unwrap();
+                state.0 = true;
+                std::mem::take(&mut state.1)
+            };
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+
+        async fn wait(&self) {
+            std::future::poll_fn(|cx| {
+                let mut state = self.state.lock().unwrap();
+                if state.0 {
+                    Poll::Ready(())
+                } else {
+                    state.1.push(cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+
+    #[derive(Default)]
+    struct ControlledSleeps {
+        gates: Arc<Mutex<Vec<Arc<ManualSleepGate>>>>,
+    }
+
+    impl ControlledSleeps {
+        fn make_sleep(
+            &self,
+            expected_timeout: Duration,
+        ) -> impl Fn(Duration) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync + 'static
+        {
+            let gates = Arc::clone(&self.gates);
+            move |duration| {
+                assert_eq!(
+                    duration, expected_timeout,
+                    "unexpected sleep duration requested"
+                );
+                let gate = ManualSleepGate::new();
+                gates.lock().unwrap().push(Arc::clone(&gate));
+                Box::pin(async move {
+                    gate.wait().await;
+                })
+            }
+        }
+
+        fn open_all(&self) -> usize {
+            // Count only new timers. Old timers mask the wait for disk I/O.
+            let snapshot = std::mem::take(&mut *self.gates.lock().unwrap());
+            for gate in &snapshot {
+                gate.open();
+            }
+            snapshot.len()
+        }
+    }
+
+    struct StallFirstRemoteSource {
+        content: ObjectContent,
+        first_gate: Arc<ManualSleepGate>,
+        stall_after_partial: bool,
+        gets: Mutex<usize>,
+    }
+
+    impl StallFirstRemoteSource {
+        fn new(
+            content: ObjectContent,
+            first_gate: Arc<ManualSleepGate>,
+            stall_after_partial: bool,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                content,
+                first_gate,
+                stall_after_partial,
+                gets: Mutex::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl RemoteStorage for StallFirstRemoteSource {
+        async fn get(
+            &self,
+            _path: &str,
+            _version: Option<&str>,
+            range: Range<u64>,
+        ) -> RemoteResult<RemoteByteStream> {
+            let call_idx = {
+                let mut gets = self.gets.lock().unwrap();
+                let current = *gets;
+                *gets += 1;
+                current
+            };
+            let slice = Bytes::from(self.content.bytes(range));
+            if call_idx == 0 {
+                let gate = Arc::clone(&self.first_gate);
+                if self.stall_after_partial && slice.len() > 64 {
+                    let cut = (slice.len() / 2).min(PAGE_SIZE as usize);
+                    let head = slice.slice(..cut);
+                    let tail = slice.slice(cut..);
+                    return Ok(Box::pin(stream::unfold(0u8, move |stage| {
+                        let gate = Arc::clone(&gate);
+                        let head = head.clone();
+                        let tail = tail.clone();
+                        async move {
+                            match stage {
+                                0 => Some((Ok(head), 1)),
+                                1 => {
+                                    gate.wait().await;
+                                    Some((Ok(tail), 2))
+                                }
+                                _ => None,
+                            }
+                        }
+                    })));
+                }
+                return Ok(Box::pin(stream::unfold(Some(slice), move |pending| {
+                    let gate = Arc::clone(&gate);
+                    async move {
+                        let bytes = pending?;
+                        gate.wait().await;
+                        Some((Ok(bytes), None))
+                    }
+                })));
+            }
+            Ok(Box::pin(stream::iter([Ok(slice)])))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum StallPlacementMode {
+        Clock,
+        Memory,
+        Disk,
+        Discard,
+    }
+
+    #[derive(Clone, Debug)]
+    struct StalledPeerScenario {
+        memory_blocks: u64,
+        #[cfg(unix)]
+        disk_blocks: Option<u64>,
+        placement: StallPlacementMode,
+        file_size: u64,
+        stalled_range: Range<u64>,
+        peer_ranges: Vec<Range<u64>>,
+        stall_after_partial: bool,
+        tight_network_cap: bool,
+        resume_stalled: bool,
+        immutable: bool,
+    }
+
+    impl StalledPeerScenario {
+        fn bounded_nonempty_range(
+            u: &mut Unstructured<'_>,
+            file_size: u64,
+        ) -> arbitrary::Result<Range<u64>> {
+            let start = u.int_in_range(0u64..=(file_size - 1))?;
+            let max_len = (file_size - start).min(2 * BLOCK_SIZE);
+            let len = u.int_in_range(1u64..=max_len)?;
+            Ok(start..(start + len))
+        }
+    }
+
+    impl<'a> Arbitrary<'a> for StalledPeerScenario {
+        fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+            let memory_blocks = u.int_in_range(1u64..=2)?;
+            #[cfg(unix)]
+            let disk_blocks = if u.arbitrary()? {
+                Some(u.int_in_range(2u64..=4)?)
+            } else {
+                None
+            };
+            let placement = match u.choose_index(4)? {
+                0 => StallPlacementMode::Clock,
+                1 => StallPlacementMode::Memory,
+                2 => StallPlacementMode::Disk,
+                _ => StallPlacementMode::Discard,
+            };
+            let file_size = FileSize::arbitrary_within(u, 3)?.bytes().max(1);
+            let stalled_range = Self::bounded_nonempty_range(u, file_size)?;
+            let peer_count = u.int_in_range(1usize..=3)?;
+            let mut peer_ranges = Vec::with_capacity(peer_count);
+            // Bias first peer into the same first block as `stalled_range` so `InFlight` stall
+            // recovery is directly exercised alongside wider ranges.
+            let stalled_block_start = (stalled_range.start / BLOCK_SIZE) * BLOCK_SIZE;
+            let stalled_block_end = (stalled_block_start + BLOCK_SIZE).min(file_size);
+            let p0_start = u.int_in_range(stalled_block_start..=(stalled_block_end - 1))?;
+            let p0_end = u.int_in_range((p0_start + 1)..=file_size)?;
+            peer_ranges.push(p0_start..p0_end);
+            for _ in 1..peer_count {
+                peer_ranges.push(Self::bounded_nonempty_range(u, file_size)?);
+            }
+
+            Ok(Self {
+                memory_blocks,
+                #[cfg(unix)]
+                disk_blocks,
+                placement,
+                file_size,
+                stalled_range,
+                peer_ranges,
+                stall_after_partial: u.arbitrary()?,
+                tight_network_cap: u.arbitrary()?,
+                resume_stalled: u.arbitrary()?,
+                immutable: u.arbitrary()?,
+            })
+        }
+    }
+
+    struct StalledPeerHarness;
+
+    impl StalledPeerHarness {
+        const TIMEOUT: Duration = Duration::from_millis(25);
+
+        fn run(scenario: &StalledPeerScenario) {
+            let content = ObjectContent::new(77, scenario.file_size);
+            let first_gate = ManualSleepGate::new();
+            let sleeps = ControlledSleeps::default();
+            let source = StallFirstRemoteSource::new(
+                content,
+                Arc::clone(&first_gate),
+                scenario.stall_after_partial,
+            );
+
+            let configure = |mut builder: t4::RemoteCacheBuilder| {
+                builder = builder
+                    .with_memory_capacity(scenario.memory_blocks * BLOCK_SIZE)
+                    .with_direct_io(false)
+                    .with_read_policy(FetchRuns::default())
+                    .with_sleep(sleeps.make_sleep(Self::TIMEOUT))
+                    .with_in_flight_wait_timeout(Self::TIMEOUT);
+                if scenario.tight_network_cap {
+                    builder = builder.with_network_rate(BLOCK_SIZE, Duration::from_secs(1));
+                }
+                match scenario.placement {
+                    StallPlacementMode::Clock => builder,
+                    StallPlacementMode::Memory => builder.with_placement_policy(|sizes| {
+                        FixedPlacementPolicy::new(sizes, Admit::Memory)
+                    }),
+                    StallPlacementMode::Disk => builder.with_placement_policy(|sizes| {
+                        FixedPlacementPolicy::new(sizes, Admit::Disk)
+                    }),
+                    StallPlacementMode::Discard => builder.with_placement_policy(|sizes| {
+                        FixedPlacementPolicy::new(sizes, Admit::Discard)
+                    }),
+                }
+            };
+
+            let (_dir, cache) = {
+                #[cfg(unix)]
+                let built_disk = scenario.disk_blocks.and_then(|disk_blocks| {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let builder = configure(RemoteCache::builder(
+                        source.clone() as Arc<dyn RemoteStorage>
+                    ))
+                    .with_disk_file(dir.path().join("stall.cache"), disk_blocks * BLOCK_SIZE);
+                    match builder.build() {
+                        Ok(cache) => Some((Some(dir), cache)),
+                        Err(error) if IoUringPolicy::allow_fallback(&error) => None,
+                        Err(error) => panic!("building stalled-peer RemoteCache failed: {error}"),
+                    }
+                });
+                #[cfg(unix)]
+                let pair = built_disk.unwrap_or_else(|| {
+                    let cache = configure(RemoteCache::builder(
+                        source.clone() as Arc<dyn RemoteStorage>
+                    ))
+                    .build()
+                    .expect("memory-only stalled-peer RemoteCache builds");
+                    (None, cache)
+                });
+                #[cfg(not(unix))]
+                let pair = (
+                    None::<tempfile::TempDir>,
+                    configure(RemoteCache::builder(
+                        source.clone() as Arc<dyn RemoteStorage>
+                    ))
+                    .build()
+                    .expect("memory-only stalled-peer RemoteCache builds"),
+                );
+                pair
+            };
+
+            let version = (!scenario.immutable).then(|| "v1".to_owned());
+            let file = cache.open("stalled-obj", version, scenario.file_size);
+
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            let mut stalled_fut = Box::pin(file.read(scenario.stalled_range.clone(), None));
+            assert!(
+                stalled_fut.as_mut().poll(&mut noop_cx).is_pending(),
+                "first reader must stall on gated primary GET"
+            );
+
+            // Drive all peer readers concurrently, firing 25ms timeout gates whenever peers park
+            // on the stalled `InFlight` claim or wedged `Network` byte cap.
+            let mut peer_futs: Vec<_> = scenario
+                .peer_ranges
+                .iter()
+                .map(|range| Some(Box::pin(file.read(range.clone(), None))))
+                .collect();
+            let mut peer_results: Vec<Option<Bytes>> = vec![None; peer_futs.len()];
+            for _ in 0..64 {
+                let mut pending_any = false;
+                for (idx, slot) in peer_futs.iter_mut().enumerate() {
+                    let Some(fut) = slot.as_mut() else {
+                        continue;
+                    };
+                    match fut.as_mut().poll(&mut noop_cx) {
+                        Poll::Ready(res) => {
+                            peer_results[idx] = Some(res.expect("peer read must recover"));
+                            *slot = None;
+                        }
+                        Poll::Pending => pending_any = true,
+                    }
+                }
+                if !pending_any {
+                    break;
+                }
+                let opened = sleeps.open_all();
+                if opened == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+
+            for (range, got) in scenario.peer_ranges.iter().zip(peer_results) {
+                let bytes = got.expect("all peer readers must complete via 25ms stall bypass");
+                assert_eq!(bytes.as_ref(), &content.bytes(range.clone())[..]);
+                PageAlignment::assert_offset(&bytes, range.start, "stalled-peer recovery read");
+            }
+
+            if scenario.resume_stalled {
+                first_gate.open();
+                let _ = sleeps.open_all();
+                let primary = block_on(stalled_fut).expect("resumed stalled reader must succeed");
+                assert_eq!(
+                    primary.as_ref(),
+                    &content.bytes(scenario.stalled_range.clone())[..]
+                );
+                PageAlignment::assert_offset(
+                    &primary,
+                    scenario.stalled_range.start,
+                    "resumed stalled primary read",
+                );
+            } else {
+                drop(stalled_fut);
+                first_gate.open();
+            }
+
+            // Follow-up read verifies the late or dropped stalled reader left cached blocks coherent.
+            let verify_range = 0..scenario.file_size.min(BLOCK_SIZE + 513);
+            let after = block_on(file.read(verify_range.clone(), None)).unwrap();
+            assert_eq!(after.as_ref(), &content.bytes(verify_range.clone())[..]);
+            PageAlignment::assert_offset(&after, 0, "post-stall coherence read");
+            drop(after);
+
+            #[cfg(feature = "__fuzz")]
+            RemoteHarness::assert_at_rest(&cache);
+        }
+    }
+
+    #[test]
+    fn remote_cache_stalled_peer_recovery_matches_reference_model() {
+        let mut completed = 0usize;
+        arbtest(|u| {
+            let scenario: StalledPeerScenario = u.arbitrary()?;
+            StalledPeerHarness::run(&scenario);
+            completed += 1;
+            Ok(())
+        })
+        .budget_ms(200)
+        .size_min(64)
+        .size_max(512)
+        .run();
+        assert!(completed > 0, "expected at least one completed scenario");
+    }
+
+    #[test]
+    fn remote_cache_stalled_peer_deterministic_seeds() {
+        let mut completed = 0usize;
+        let mut saw_resume = false;
+        let mut saw_drop = false;
+        let mut saw_tight_cap = false;
+        for seed in [
+            0x7001_0001_0000_0100u64,
+            0x7002_0002_0000_0100u64,
+            0x7003_0003_0000_0100u64,
+            0x7004_0004_0000_0100u64,
+            0x7005_0005_0000_0100u64,
+            0x7006_0006_0000_0100u64,
+            0x8580_a777_0000_009c,
+        ] {
+            arbtest(|u| {
+                let scenario: StalledPeerScenario = u.arbitrary()?;
+                saw_resume |= scenario.resume_stalled;
+                saw_drop |= !scenario.resume_stalled;
+                saw_tight_cap |= scenario.tight_network_cap;
+                StalledPeerHarness::run(&scenario);
+                completed += 1;
+                Ok(())
+            })
+            .seed(seed)
+            .run();
+        }
+        assert_eq!(completed, 7);
+        assert!(
+            saw_resume && saw_drop && saw_tight_cap,
+            "stalled-peer seeds must cover resumed and dropped primary readers and tight network cap"
         );
     }
 }
@@ -1725,14 +2343,14 @@ mod regressions {
                         match (actual, expected) {
                             (Ok(bytes), Some(resolved)) => {
                                 assert_eq!(bytes.as_ref(), &content.bytes(resolved.clone())[..]);
-                                AlignmentCheck::assert_page_offset(
+                                PageAlignment::assert_offset(
                                     &bytes,
                                     resolved.start,
                                     "boundary cold/warm read",
                                 );
                                 if let Some(mem) = file.try_read_memory(range.clone()) {
                                     assert_eq!(mem.as_ref(), &content.bytes(resolved.clone())[..]);
-                                    AlignmentCheck::assert_page_offset(
+                                    PageAlignment::assert_offset(
                                         &mem,
                                         resolved.start,
                                         "boundary try_read_memory",
@@ -1775,11 +2393,11 @@ mod regressions {
                     let pin_c = file.try_read_memory(r0.clone());
                     assert_eq!(pin_a.as_ref(), &content.bytes(r0.clone())[..]);
                     assert_eq!(pin_b.as_ref(), &content.bytes(r0.clone())[..]);
-                    AlignmentCheck::assert_page_offset(&pin_a, r0.start, "pin_a");
-                    AlignmentCheck::assert_page_offset(&pin_b, r0.start, "pin_b");
+                    PageAlignment::assert_offset(&pin_a, r0.start, "pin_a");
+                    PageAlignment::assert_offset(&pin_b, r0.start, "pin_b");
                     if let Some(ref hit) = pin_c {
                         assert_eq!(hit.as_ref(), &content.bytes(r0.clone())[..]);
-                        AlignmentCheck::assert_page_offset(hit, r0.start, "pin_c");
+                        PageAlignment::assert_offset(hit, r0.start, "pin_c");
                     }
 
                     // Interleaved & concurrent reads while pins remain held force copy fallback
@@ -1799,7 +2417,7 @@ mod regressions {
                         (b0_again.unwrap(), &r0, "b0_again"),
                     ] {
                         assert_eq!(got.as_ref(), &content.bytes(range.clone())[..], "{label}");
-                        AlignmentCheck::assert_page_offset(&got, range.start, label);
+                        PageAlignment::assert_offset(&got, range.start, label);
                     }
 
                     // Verify retained pins were never overwritten or corrupted.
@@ -1813,7 +2431,7 @@ mod regressions {
                     // Post-release reads continue to work cleanly.
                     let after = file.read(r2.clone(), None).await.unwrap();
                     assert_eq!(after.as_ref(), &content.bytes(r2.clone())[..]);
-                    AlignmentCheck::assert_page_offset(&after, r2.start, "after pin release");
+                    PageAlignment::assert_offset(&after, r2.start, "after pin release");
                 });
             }
         }
@@ -1847,7 +2465,8 @@ mod regressions {
                 let handle_v1 = cache.open_listed(meta_v1.clone());
                 let bytes_v1 = handle_v1.read(range.clone(), None).await.unwrap();
                 assert_eq!(bytes_v1.as_ref(), &v1.bytes(range.clone())[..]);
-                AlignmentCheck::assert_page_offset(&bytes_v1, range.start, "handle_v1 initial");
+                PageAlignment::assert_offset(&bytes_v1, range.start, "handle_v1 initial");
+                model.observe_refresh(f0, &etag_v1);
 
                 // 2. External write v2 behind the cache's back.
                 let v2 = model.next_content(FileSize::new(BLOCK_SIZE + 8192));
@@ -1875,13 +2494,15 @@ mod regressions {
                 // handle_v1 MUST still read v1 (cached) or fail (uncached block) — NEVER v2!
                 let h1_outcome = match handle_v1.read(range.clone(), None).await {
                     Ok(bytes) => {
-                        AlignmentCheck::assert_page_offset(&bytes, range.start, "handle_v1 cached");
+                        PageAlignment::assert_offset(&bytes, range.start, "handle_v1 cached");
                         ReadOutcome::Bytes {
                             range: range.clone(),
                             bytes,
                         }
                     }
-                    Err(_) => ReadOutcome::Failed,
+                    Err(object_store::Error::Precondition { .. }) => ReadOutcome::Precondition,
+                    Err(object_store::Error::NotFound { .. }) => ReadOutcome::NotFound,
+                    Err(_) => ReadOutcome::Other,
                 };
                 assert!(model.allows_pinned_read(
                     f0,
@@ -1937,14 +2558,14 @@ mod regressions {
 
                 let got_v3 = cache.get_range(&path, range.clone()).await.unwrap();
                 assert_eq!(got_v3.as_ref(), &v3.bytes(range.clone())[..]);
-                AlignmentCheck::assert_page_offset(&got_v3, range.start, "adapter write v3");
+                PageAlignment::assert_offset(&got_v3, range.start, "adapter write v3");
 
                 // open_listed with meta_v3 opens v3 and reads aligned bytes from memory.
                 let handle_v3 = cache.open_listed(meta_v3);
                 assert_eq!(handle_v3.meta().e_tag.as_deref(), Some(etag_v3.as_str()));
                 if let Some(mem_v3) = handle_v3.try_read_memory(range.clone()) {
                     assert_eq!(mem_v3.as_ref(), &v3.bytes(range.clone())[..]);
-                    AlignmentCheck::assert_page_offset(&mem_v3, range.start, "handle_v3 mem hit");
+                    PageAlignment::assert_offset(&mem_v3, range.start, "handle_v3 mem hit");
                 }
 
                 // 4. Adapter delete invalidates KnownFiles immediately: path reads must fail.
@@ -1959,20 +2580,20 @@ mod regressions {
                     Err(object_store::Error::NotFound { .. })
                 ));
 
-                // handle_v3 may still serve cached block 0 or fail, never corrupt bytes.
+                // handle_v3 was locally retired by `cache.delete`: stale hits are forbidden and
+                // reads must fail with NotFound / Precondition.
+                assert!(
+                    handle_v3.try_read_memory(range.clone()).is_none(),
+                    "locally retired handle_v3 must not hit try_read_memory after delete"
+                );
                 let h3_outcome = match handle_v3.read(range.clone(), None).await {
-                    Ok(bytes) => {
-                        AlignmentCheck::assert_page_offset(
-                            &bytes,
-                            range.start,
-                            "handle_v3 after delete",
-                        );
-                        ReadOutcome::Bytes {
-                            range: range.clone(),
-                            bytes,
-                        }
-                    }
-                    Err(_) => ReadOutcome::Failed,
+                    Ok(bytes) => ReadOutcome::Bytes {
+                        range: range.clone(),
+                        bytes,
+                    },
+                    Err(object_store::Error::NotFound { .. }) => ReadOutcome::NotFound,
+                    Err(object_store::Error::Precondition { .. }) => ReadOutcome::Precondition,
+                    Err(_) => ReadOutcome::Other,
                 };
                 assert!(model.allows_pinned_read(
                     f0,
@@ -2021,7 +2642,7 @@ mod regressions {
                 assert_eq!(handle_b1.meta().e_tag.as_deref(), Some(etag_b1.as_str()));
                 let b0 = handle_b1.read(block0.clone(), None).await.unwrap();
                 assert_eq!(b0.as_ref(), &content.bytes(block0.clone())[..]);
-                AlignmentCheck::assert_page_offset(&b0, block0.start, "copy #1 block 0");
+                PageAlignment::assert_offset(&b0, block0.start, "copy #1 block 0");
 
                 // Second copy(src, dst): same ObjectContent, fresh ETag invalidating `etag_b1`.
                 cache.copy(&path_src, &path_dst).await.unwrap();
@@ -2057,19 +2678,23 @@ mod regressions {
                     dst,
                     &etag_b1,
                     &ByteRange::Bounded(block1.clone()),
-                    &ReadOutcome::failed(),
+                    &ReadOutcome::precondition(),
                 ));
 
-                // Cached block 0 on `handle_b1` may still return `content` bytes or fail.
+                // Previously cached block 0 on `handle_b1` was locally retired by the second
+                // adapter `copy`, so it must reject stale hits and fail with Precondition.
+                assert!(
+                    handle_b1.try_read_memory(block0.clone()).is_none(),
+                    "locally retired handle_b1 must not hit try_read_memory after second copy"
+                );
                 let b0_stale_outcome = match handle_b1.read(block0.clone(), None).await {
-                    Ok(bytes) => {
-                        AlignmentCheck::assert_page_offset(&bytes, block0.start, "stale copy b0");
-                        ReadOutcome::Bytes {
-                            range: block0.clone(),
-                            bytes,
-                        }
-                    }
-                    Err(_) => ReadOutcome::Failed,
+                    Ok(bytes) => ReadOutcome::Bytes {
+                        range: block0.clone(),
+                        bytes,
+                    },
+                    Err(object_store::Error::Precondition { .. }) => ReadOutcome::Precondition,
+                    Err(object_store::Error::NotFound { .. }) => ReadOutcome::NotFound,
+                    Err(_) => ReadOutcome::Other,
                 };
                 assert!(model.allows_pinned_read(
                     dst,
@@ -2081,7 +2706,7 @@ mod regressions {
                 // Fresh `handle_b2` must succeed on both block 0 and block 1.
                 for range in [block0, block1] {
                     let bytes = handle_b2.read(range.clone(), None).await.unwrap();
-                    AlignmentCheck::assert_page_offset(&bytes, range.start, "copy #2 read");
+                    PageAlignment::assert_offset(&bytes, range.start, "copy #2 read");
                     let outcome = ReadOutcome::Bytes {
                         range: range.clone(),
                         bytes,
@@ -2096,7 +2721,7 @@ mod regressions {
                         dst,
                         &etag_b2,
                         &ByteRange::Bounded(range),
-                        &ReadOutcome::failed(),
+                        &ReadOutcome::precondition(),
                     ));
                 }
             });

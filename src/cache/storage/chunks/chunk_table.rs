@@ -1,7 +1,8 @@
+use std::num::NonZeroU32;
 use std::sync::PoisonError;
 
 use super::free_chunks::FreeChunks;
-use crate::cache::{BlockKey, ChunkId};
+use crate::cache::{BLOCK_SIZE, BlockKey, ChunkId};
 use crate::io::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
@@ -12,7 +13,10 @@ pub(in crate::cache::storage) struct ChunkTable {
 
 impl ChunkTable {
     const PUBLISHED: u32 = 1 << 31;
-    const READERS: u32 = Self::PUBLISHED - 1;
+    const ACTIVE: u32 = 1 << 30;
+    const READERS: u32 = Self::ACTIVE - 1;
+    const FULL_CHUNK_LEN: NonZeroU32 =
+        NonZeroU32::new(BLOCK_SIZE as u32).expect("a chunk has bytes");
 
     pub(in crate::cache::storage) fn new(chunk_count: u32) -> Self {
         Self {
@@ -46,10 +50,10 @@ impl ChunkTable {
                     return Err(format!("{chunk:?} is held"));
                 }
                 match (state & Self::PUBLISHED != 0, free.is_free(chunk)) {
-                    (true, false) => Ok(Some(slot.owner())),
-                    (false, true) => Ok(None),
+                    (true, false) if state & Self::ACTIVE != 0 => Ok(Some(slot.owner())),
+                    (false, true) if state & Self::ACTIVE == 0 => Ok(None),
                     (true, true) => Err(format!("{chunk:?} holds a block, yet is free")),
-                    (false, false) => Err(format!(
+                    _ => Err(format!(
                         "{chunk:?} is taken, though it holds no block and nothing holds it"
                     )),
                 }
@@ -62,8 +66,10 @@ impl ChunkTable {
         self.free_chunks().take(chunk);
         let slot = self.slot(chunk);
         slot.set_owner(block);
-        // Release: the owner comes before any pin that sees `PUBLISHED`.
-        slot.state.store(Self::PUBLISHED, Ordering::Release);
+        slot.set_initialized_len(Self::FULL_CHUNK_LEN);
+        // Release: owner and length come before any pin that sees `PUBLISHED`.
+        slot.state
+            .store(Self::PUBLISHED | Self::ACTIVE, Ordering::Release);
     }
 
     pub(in crate::cache::storage) fn close(&self) {
@@ -76,11 +82,22 @@ impl ChunkTable {
 
     pub(in crate::cache::storage) fn allocate(&self) -> Option<ChunkLease<'_>> {
         let chunk = self.free_chunks().allocate()?;
-        // Relaxed: the free bitmap's lock orders this after the chunk's last holder.
-        self.slot(chunk).state.store(1, Ordering::Relaxed);
+        // `fetch_add` sets `ACTIVE` and the lease's holder count while preserving any transient
+        // speculative `pin` count that is concurrently unwinding after observing `!PUBLISHED`.
+        let prev = self
+            .slot(chunk)
+            .state
+            .fetch_add(Self::ACTIVE | 1, Ordering::Relaxed);
+        debug_assert_eq!(prev & (Self::PUBLISHED | Self::ACTIVE), 0);
+        assert_ne!(
+            prev & Self::READERS,
+            Self::READERS,
+            "{chunk:?} has too many readers"
+        );
         Some(ChunkLease { table: self, chunk })
     }
 
+    #[inline]
     pub(in crate::cache::storage) fn pin_block(
         &self,
         chunk: ChunkId,
@@ -89,34 +106,63 @@ impl ChunkTable {
         self.pin(chunk).filter(|pin| pin.block() == block)
     }
 
+    #[inline]
     pub(in crate::cache::storage) fn pin(&self, chunk: ChunkId) -> Option<ChunkPin<'_>> {
-        let slot = self.slots.get(chunk.index() as usize)?;
-        let mut state = slot.state.load(Ordering::Relaxed);
-        loop {
-            if state & Self::PUBLISHED == 0 {
-                return None;
-            }
-            assert_ne!(
-                state & Self::READERS,
-                Self::READERS,
-                "{chunk:?} has too many readers"
-            );
-            // Acquire: sees the owner, and the bytes, its writer published.
-            match slot.state.compare_exchange_weak(
-                state,
-                state + 1,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(current) => state = current,
-            }
+        let slot = self.slot_checked(chunk)?;
+        if slot.state.load(Ordering::Relaxed) & Self::PUBLISHED == 0 {
+            return None;
+        }
+        // Acquire: sees the owner, initialized length, and bytes its writer published, using a
+        // single `fetch_add` instead of a contended CAS loop on hot blocks.
+        let state = slot.state.fetch_add(1, Ordering::Acquire);
+        assert_ne!(
+            state & Self::READERS,
+            Self::READERS,
+            "{chunk:?} has too many readers"
+        );
+        if state & Self::PUBLISHED == 0 {
+            self.unpin_slot(chunk, slot);
+            return None;
         }
         Some(ChunkPin {
             table: self,
             chunk,
             block: slot.owner(),
         })
+    }
+
+    /// Fast check whether `chunk` currently has `PUBLISHED` set without a `SeqCst` index fence.
+    #[inline]
+    pub(in crate::cache::storage) fn has_published_flag(&self, chunk: ChunkId) -> bool {
+        self.slots
+            .get(chunk.index() as usize)
+            .is_some_and(|slot| slot.state.load(Ordering::Acquire) & Self::PUBLISHED != 0)
+    }
+
+    /// Initialized byte length of a currently pinned chunk.
+    #[inline]
+    pub(in crate::cache::storage) fn initialized_len(&self, chunk: ChunkId) -> NonZeroU32 {
+        self.slot(chunk).initialized_len()
+    }
+
+    /// Closes `chunk` while caller holds an active shared or direct pin (`READERS >= 1`).
+    pub(in crate::cache::storage) fn unpublish_pinned(&self, chunk: ChunkId) -> bool {
+        self.unpublish(chunk)
+    }
+
+    /// Releases a shared hold previously donated from a [`ChunkPin`] via `std::mem::forget`.
+    #[inline]
+    pub(in crate::cache::storage) fn release_shared_hold(&self, chunk: ChunkId) {
+        self.unpin(chunk);
+    }
+
+    /// Creates an [`OwnedChunkHold`] for a chunk already held via a striped caller pin.
+    pub(in crate::cache::storage) fn hold_owned_pinned<T: ChunkTier>(
+        &self,
+        chunk: ChunkId,
+        tier: &Arc<T>,
+    ) -> OwnedChunkHold<T> {
+        OwnedChunkHold::new(self, chunk, tier)
     }
 
     /// Whether `chunk` currently has `PUBLISHED` set. Callers relying on `true` to guard against
@@ -127,15 +173,18 @@ impl ChunkTable {
         // followed by `is_published` cannot miss `!PUBLISHED` when a concurrent `unpublish`
         // followed by `BlockTable::remove_if` saw no entry (including an empty-root Acquire load).
         fence(Ordering::SeqCst);
-        self.slots
-            .get(chunk.index() as usize)
-            .is_some_and(|slot| slot.state.load(Ordering::Acquire) & Self::PUBLISHED != 0)
+        self.has_published_flag(chunk)
     }
 
-    fn publish(&self, chunk: ChunkId, block: BlockKey) {
+    fn publish(&self, chunk: ChunkId, block: BlockKey, initialized_len: NonZeroU32) {
+        debug_assert!(
+            initialized_len.get() as usize <= BLOCK_SIZE,
+            "published length {initialized_len} exceeds chunk size"
+        );
         let slot = self.slot(chunk);
         slot.set_owner(block);
-        // AcqRel: publishes owner/bytes before any pin sees `PUBLISHED` and orders transitions.
+        slot.set_initialized_len(initialized_len);
+        // AcqRel: publishes owner/length/bytes before any pin sees `PUBLISHED` and orders transitions.
         let state = slot.state.fetch_or(Self::PUBLISHED, Ordering::AcqRel);
         assert_eq!(
             state & Self::PUBLISHED,
@@ -168,20 +217,37 @@ impl ChunkTable {
         closed
     }
 
+    #[inline]
     fn unpin(&self, chunk: ChunkId) {
+        self.unpin_slot(chunk, self.slot(chunk));
+    }
+
+    #[inline]
+    fn unpin_slot(&self, chunk: ChunkId, slot: &ChunkSlot) {
         // Release: this holder is done with the chunk before it is freed.
         // Acquire: if this call frees it, so is every other holder.
-        let state = self.slot(chunk).state.fetch_sub(1, Ordering::AcqRel);
+        let state = slot.state.fetch_sub(1, Ordering::AcqRel);
         debug_assert_ne!(
             state & Self::READERS,
             0,
             "{chunk:?} released more than held"
         );
-        if state & (Self::PUBLISHED | Self::READERS) == 1 {
+        if state == (Self::ACTIVE | 1)
+            && slot
+                .state
+                .compare_exchange(Self::ACTIVE, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
             self.free_chunks().free(chunk);
         }
     }
 
+    #[inline]
+    fn slot_checked(&self, chunk: ChunkId) -> Option<&ChunkSlot> {
+        self.slots.get(chunk.index() as usize)
+    }
+
+    #[inline]
     fn slot(&self, chunk: ChunkId) -> &ChunkSlot {
         &self.slots[chunk.index() as usize]
     }
@@ -194,14 +260,21 @@ impl ChunkTable {
 
 struct ChunkSlot {
     state: AtomicU32,
+    /// Whole-page byte length written before publish (`PAGE_SIZE..=BLOCK_SIZE`), occupying the
+    /// 4-byte alignment gap before `owner`.
+    initialized_bytes: AtomicU32,
     /// Set while unpublished, read while pinned: atomic only to share it without `unsafe`.
     owner: AtomicU64,
 }
+
+#[cfg(not(any(all(loom, test), all(feature = "shuttle", any(test, t4_simulated)))))]
+const _: () = assert!(std::mem::size_of::<ChunkSlot>() == 16);
 
 impl ChunkSlot {
     fn new() -> Self {
         Self {
             state: AtomicU32::new(0),
+            initialized_bytes: AtomicU32::new(ChunkTable::FULL_CHUNK_LEN.get()),
             owner: AtomicU64::new(0),
         }
     }
@@ -212,6 +285,15 @@ impl ChunkSlot {
 
     fn set_owner(&self, block: BlockKey) {
         self.owner.store(block.packed(), Ordering::Relaxed);
+    }
+
+    fn initialized_len(&self) -> NonZeroU32 {
+        NonZeroU32::new(self.initialized_bytes.load(Ordering::Relaxed))
+            .expect("published chunk length is non-zero")
+    }
+
+    fn set_initialized_len(&self, len: NonZeroU32) {
+        self.initialized_bytes.store(len.get(), Ordering::Relaxed);
     }
 }
 
@@ -233,10 +315,18 @@ impl<'table> ChunkLease<'table> {
     }
 
     pub(in crate::cache::storage) fn publish(self, block: BlockKey) -> ChunkPin<'table> {
+        self.publish_with_len(block, ChunkTable::FULL_CHUNK_LEN)
+    }
+
+    pub(in crate::cache::storage) fn publish_with_len(
+        self,
+        block: BlockKey,
+        initialized_len: NonZeroU32,
+    ) -> ChunkPin<'table> {
         let (table, chunk) = (self.table, self.chunk);
         // The lease's count goes on as the pin's.
         std::mem::forget(self);
-        table.publish(chunk, block);
+        table.publish(chunk, block, initialized_len);
         ChunkPin {
             table,
             chunk,
@@ -258,12 +348,19 @@ pub(in crate::cache::storage) struct ChunkPin<'table> {
 }
 
 impl ChunkPin<'_> {
+    #[inline]
     pub(in crate::cache::storage) fn chunk(&self) -> ChunkId {
         self.chunk
     }
 
+    #[inline]
     pub(in crate::cache::storage) fn block(&self) -> BlockKey {
         self.block
+    }
+
+    #[inline]
+    pub(in crate::cache::storage) fn initialized_len(&self) -> NonZeroU32 {
+        self.table.slot(self.chunk).initialized_len()
     }
 
     pub(in crate::cache::storage) fn hold_owned<T: ChunkTier>(
@@ -273,6 +370,7 @@ impl ChunkPin<'_> {
         OwnedChunkHold::new(self.table, self.chunk, tier)
     }
 
+    #[cfg(all(test, not(feature = "shuttle")))]
     pub(in crate::cache::storage) fn into_owned<T: ChunkTier>(
         self,
         tier: &Arc<T>,
@@ -301,6 +399,7 @@ impl ChunkPin<'_> {
 }
 
 impl Drop for ChunkPin<'_> {
+    #[inline]
     fn drop(&mut self) {
         self.table.unpin(self.chunk);
     }
@@ -331,10 +430,7 @@ impl<T: ChunkTier> OwnedChunkHold<T> {
         }
     }
 
-    pub(in crate::cache::storage) fn tier(&self) -> &Arc<T> {
-        &self.tier
-    }
-
+    #[cfg(all(test, not(feature = "shuttle")))]
     pub(in crate::cache::storage) fn chunk(&self) -> ChunkId {
         self.chunk
     }
@@ -363,21 +459,30 @@ mod tests {
 
     #[test]
     fn allocates_until_exhausted_and_a_dropped_lease_frees() {
-        let table = ChunkTable::new(3);
-        let leases: Vec<_> = std::iter::from_fn(|| table.allocate()).collect();
-        assert_eq!(leases.len(), 3);
-        assert!(table.allocate().is_none());
-        assert_eq!(table.free_count(), 0);
-        drop(leases);
-        assert_eq!(table.free_count(), 3);
+        for count in [3, 16, 20, 64, 70] {
+            let table = ChunkTable::new(count);
+            let leases: Vec<_> = std::iter::from_fn(|| table.allocate()).collect();
+            assert_eq!(leases.len(), count as usize);
+            assert!(table.allocate().is_none());
+            assert_eq!(table.free_count(), 0);
+            drop(leases);
+            assert_eq!(table.free_count(), count);
+        }
     }
 
     #[test]
     fn a_published_chunk_pins_for_its_block_only() {
         let table = ChunkTable::new(2);
-        let chunk = table.allocate().unwrap().publish(block(1)).chunk();
+        let len = NonZeroU32::new(4096).unwrap();
+        let chunk = table
+            .allocate()
+            .unwrap()
+            .publish_with_len(block(1), len)
+            .chunk();
         assert_eq!(table.free_count(), 1, "published, with no reader, it stays");
-        assert_eq!(table.pin_block(chunk, block(1)).unwrap().block(), block(1));
+        let pin = table.pin_block(chunk, block(1)).unwrap();
+        assert_eq!(pin.block(), block(1));
+        assert_eq!(pin.initialized_len(), len);
         assert!(table.pin_block(chunk, block(2)).is_none(), "a stale entry");
         assert!(table.pin(ChunkId::new(1)).is_none(), "a free chunk");
     }
@@ -501,6 +606,7 @@ mod loom_tests {
         loom::model(|| {
             let table = Arc::new(ChunkTable::new(1));
             let payload = Arc::new(UnsafeCell::new(0u64));
+            let len_4k = NonZeroU32::new(4096).unwrap();
 
             let lease = table.allocate().unwrap();
             let chunk = lease.chunk();
@@ -514,8 +620,13 @@ mod loom_tests {
                 if let Some(pin) = reader_table.pin(chunk) {
                     // SAFETY: holding a pin prevents reuse and synchronizes with `publish`.
                     let value = reader_payload.with(|slot| unsafe { *slot });
-                    let expected = if pin.block() == block(1) { 1 } else { 2 };
+                    let (expected, expected_len) = if pin.block() == block(1) {
+                        (1, ChunkTable::FULL_CHUNK_LEN)
+                    } else {
+                        (2, len_4k)
+                    };
                     assert_eq!(value, expected);
+                    assert_eq!(pin.initialized_len(), expected_len);
                     drop(pin);
                 }
             });
@@ -531,7 +642,7 @@ mod loom_tests {
                     assert_eq!(reused.chunk(), chunk);
                     // SAFETY: allocation succeeds only after every prior reader has unpinned.
                     evictor_payload.with_mut(|slot| unsafe { *slot = 2 });
-                    drop(reused.publish(block(2)));
+                    drop(reused.publish_with_len(block(2), len_4k));
                 }
             });
 
@@ -540,6 +651,7 @@ mod loom_tests {
 
             if let Some(pin) = table.pin(chunk) {
                 assert_eq!(pin.block(), block(2));
+                assert_eq!(pin.initialized_len(), len_4k);
                 assert!(pin.unpublish());
             }
             assert_eq!(table.free_count(), 1);
@@ -654,6 +766,56 @@ mod loom_tests {
                 assert!(!pin.is_published());
                 drop(pin);
                 assert_eq!(table.free_count(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn loom_clock_retire_refill_race() {
+        use std::num::NonZeroU32;
+
+        use crate::cache::policy::{ClockPolicy, PlacementPolicy, Tier};
+
+        loom::model(|| {
+            let table = Arc::new(ChunkTable::new(1));
+            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
+            let chunk = ChunkId::new(0);
+
+            // Retiring an entry leaves a stale occupied bit on the freed chunk until swept.
+            let old = table.allocate().unwrap().publish(block(1));
+            policy.on_admit(Tier::Memory, chunk, block(1));
+            assert!(old.unpublish());
+            drop(old);
+
+            let filler_table = Arc::clone(&table);
+            let filler_policy = Arc::clone(&policy);
+            let filler = thread::spawn(move || {
+                let new = filler_table.allocate().unwrap().publish(block(2));
+                filler_policy.on_admit(Tier::Memory, chunk, block(2));
+                drop(new);
+            });
+
+            let sweeper_table = Arc::clone(&table);
+            let sweeper_policy = Arc::clone(&policy);
+            let sweeper = thread::spawn(move || {
+                for victim in sweeper_policy.pick_memory_victims(1) {
+                    if let Some(pin) = sweeper_table.pin(victim.chunk()) {
+                        pin.unpublish();
+                    }
+                }
+            });
+            filler.join().unwrap();
+            sweeper.join().unwrap();
+
+            if let Some(live) = table.pin(chunk) {
+                assert_eq!(live.block(), block(2));
+                let occupied = policy.occupied_chunks_at_rest(Tier::Memory).unwrap();
+                assert!(
+                    occupied.contains(&chunk),
+                    "live published chunk must remain visible to Clock eviction"
+                );
+                assert_eq!(policy.pick_memory_victims(1).len(), 1);
+                drop(live);
             }
         });
     }

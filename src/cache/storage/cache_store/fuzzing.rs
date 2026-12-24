@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 
 use super::ObjectCache;
@@ -219,7 +219,7 @@ impl FuzzedLogRecords {
         CacheFileOwner::new([1; 16])
             .claim(std::slice::from_ref(&file))
             .expect("claim cache file");
-        let Some(log) = PersistenceLog::at(
+        let Some(mut log) = PersistenceLog::at(
             &file_system,
             &log_path,
             std::slice::from_ref(&file),
@@ -228,6 +228,7 @@ impl FuzzedLogRecords {
         .expect("open persistence log") else {
             return;
         };
+        log.set_paths_capacity(StructuredOracle::PATHS_CAPACITY);
 
         let (mut bytes, oracle) = match &self.source {
             LogRecordSource::Raw(raw) => (raw.clone(), None),
@@ -291,10 +292,10 @@ impl FuzzedLogRecords {
 struct LogOracle {
     minimum_new_id: u64,
     next_id: u64,
-    versions: BTreeMap<u64, VersionOnDisk>,
+    chunk_count: u32,
+    versions: BTreeMap<u64, (Box<str>, FileVersion)>,
     paths: BTreeMap<Box<[u8]>, u64>,
-    chunks: Vec<Option<BlockKey>>,
-    blocks: HashSet<BlockKey>,
+    chunks: BTreeMap<u32, (u64, u32)>,
 }
 
 impl LogOracle {
@@ -306,8 +307,8 @@ impl LogOracle {
         }
         let mut versions = BTreeMap::new();
         let mut paths = BTreeMap::new();
-        let mut chunks = vec![None; chunk_count as usize];
-        let mut blocks = HashSet::new();
+        let mut chunks = BTreeMap::new();
+        let mut seen_blocks = HashSet::new();
         let mut last_path: Option<&[u8]> = None;
         for entry in base.versions() {
             let id = entry.version().id().get();
@@ -327,35 +328,25 @@ impl LogOracle {
                 if last_index.is_some_and(|prev| prev >= index)
                     || index >= BlockKey::INDEX_LIMIT
                     || u64::from(index) * BLOCK_SIZE_U64 >= size
+                    || chunk.index() >= chunk_count
+                    || !seen_blocks.insert((id, index))
+                    || chunks.insert(chunk.index(), (id, index)).is_some()
                 {
                     return None;
                 }
                 last_index = Some(index);
-                let slot = chunks.get_mut(chunk.index() as usize)?;
-                let key = BlockKey::new(entry.version().id(), index);
-                if slot.is_some() || !blocks.insert(key) {
-                    return None;
-                }
-                *slot = Some(key);
             }
-            paths.insert(entry.path().into(), id);
-            versions.insert(
-                id,
-                VersionOnDisk::new(
-                    entry.path().into(),
-                    entry.e_tag().into(),
-                    entry.version(),
-                    Vec::new(),
-                ),
-            );
+            let path: Box<[u8]> = entry.path().into();
+            paths.insert(path, id);
+            versions.insert(id, (entry.e_tag().into(), entry.version()));
         }
         Some(Self {
             minimum_new_id: base.next_id(),
             next_id: base.next_id(),
+            chunk_count,
             versions,
             paths,
             chunks,
-            blocks,
         })
     }
 
@@ -380,16 +371,9 @@ impl LogOracle {
                     return false;
                 }
                 self.next_id = self.next_id.max(id + 1);
-                self.paths.insert(path.as_slice().into(), id);
-                self.versions.insert(
-                    id,
-                    VersionOnDisk::new(
-                        path.as_slice().into(),
-                        e_tag.as_str().into(),
-                        version,
-                        Vec::new(),
-                    ),
-                );
+                let path: Box<[u8]> = path.as_slice().into();
+                self.paths.insert(path, id);
+                self.versions.insert(id, (e_tag.as_str().into(), version));
                 true
             }
             FuzzedLogEntry::Add {
@@ -397,59 +381,97 @@ impl LogOracle {
                 index,
                 chunk,
             } => {
-                let version = FileVersionId::new(version % FileVersionId::LIMIT);
-                let block = BlockKey::new(version, index % BlockKey::INDEX_LIMIT);
-                let Some(entry) = self.versions.get(&block.file_version().get()) else {
+                let version = version % FileVersionId::LIMIT;
+                let index = index % BlockKey::INDEX_LIMIT;
+                let Some((_, file_version)) = self.versions.get(&version) else {
                     return false;
                 };
-                if u64::from(block.index()) * BLOCK_SIZE_U64 >= entry.version().size() {
+                if u64::from(index) * BLOCK_SIZE_U64 >= file_version.size()
+                    || *chunk >= self.chunk_count
+                    || self.chunks.contains_key(chunk)
+                    || self.chunks.values().any(|&pair| pair == (version, index))
+                {
                     return false;
                 }
-                let Some(slot) = self.chunks.get_mut(*chunk as usize) else {
-                    return false;
-                };
-                if slot.is_some() || !self.blocks.insert(block) {
-                    return false;
-                }
-                *slot = Some(block);
+                self.chunks.insert(*chunk, (version, index));
                 true
             }
-            FuzzedLogEntry::Free { chunk } => {
-                let Some(key) = self.chunks.get_mut(*chunk as usize).and_then(Option::take) else {
-                    return false;
-                };
-                self.blocks.remove(&key);
-                true
-            }
+            FuzzedLogEntry::Free { chunk } => self.chunks.remove(chunk).is_some(),
         }
     }
 
     fn snapshot(&self) -> LogBase {
-        let mut by_version: BTreeMap<u64, Vec<(u32, ChunkId)>> = BTreeMap::new();
-        for (chunk, key) in self.chunks.iter().enumerate() {
-            if let Some(key) = key {
-                by_version
-                    .entry(key.file_version().get())
-                    .or_default()
-                    .push((key.index(), ChunkId::new(chunk as u32)));
-            }
-        }
         let versions = self
             .paths
-            .values()
-            .filter_map(|id| {
-                let mut blocks = by_version.remove(id)?;
+            .iter()
+            .filter_map(|(path, &id)| {
+                let mut blocks: Vec<(u32, ChunkId)> = self
+                    .chunks
+                    .iter()
+                    .filter_map(|(&chunk, &(ver, index))| {
+                        (ver == id).then_some((index, ChunkId::new(chunk)))
+                    })
+                    .collect();
+                if blocks.is_empty() {
+                    return None;
+                }
                 blocks.sort_unstable_by_key(|&(index, _)| index);
-                let entry = &self.versions[id];
+                let (e_tag, version) = &self.versions[&id];
                 Some(VersionOnDisk::new(
-                    entry.path().into(),
-                    entry.e_tag().into(),
-                    entry.version(),
+                    path.clone(),
+                    e_tag.clone(),
+                    *version,
                     blocks,
                 ))
             })
             .collect();
         LogBase::new(self.next_id, versions)
+    }
+}
+
+#[derive(Clone)]
+enum PendingOracleEntry {
+    Path {
+        id: u64,
+        size: u64,
+        path: Vec<u8>,
+        e_tag: String,
+    },
+    Add {
+        version: u64,
+        index: u32,
+        chunk: u32,
+    },
+    Free {
+        chunk: u32,
+    },
+}
+
+impl PendingOracleEntry {
+    fn into_fuzzed(self) -> FuzzedLogEntry {
+        match self {
+            Self::Path {
+                id,
+                size,
+                path,
+                e_tag,
+            } => FuzzedLogEntry::Path {
+                id,
+                size,
+                path,
+                e_tag,
+            },
+            Self::Add {
+                version,
+                index,
+                chunk,
+            } => FuzzedLogEntry::Add {
+                version,
+                index,
+                chunk,
+            },
+            Self::Free { chunk } => FuzzedLogEntry::Free { chunk },
+        }
     }
 }
 
@@ -459,6 +481,64 @@ struct StructuredOracle {
 }
 
 impl StructuredOracle {
+    const PATHS_CAPACITY: usize = 2;
+    const PRUNE_SLACK: usize = 64;
+
+    fn prune_pending(
+        pending: &mut Vec<PendingOracleEntry>,
+        paths: &PathTable,
+        logged_paths: &HashSet<Box<[u8]>>,
+        retained_after_prune: &mut usize,
+    ) {
+        if pending.is_empty() {
+            *retained_after_prune = 0;
+            return;
+        }
+        let referenced: HashSet<u64> = pending
+            .iter()
+            .filter_map(|entry| match entry {
+                PendingOracleEntry::Add { version, .. } => Some(*version),
+                _ => None,
+            })
+            .collect();
+        let mut keep_flags = vec![false; pending.len()];
+        let mut surviving_paths: HashSet<Box<[u8]>> = HashSet::new();
+        for (index, entry) in pending.iter().enumerate() {
+            match entry {
+                PendingOracleEntry::Path {
+                    id,
+                    size,
+                    path,
+                    e_tag,
+                } => {
+                    let version = FileVersion::named(FileVersionId::new(*id), *size)
+                        .expect("queued Path entry has valid FileVersion");
+                    let live_in_paths = paths.find(path, e_tag, *size) == Some(version);
+                    let keeps_entry = referenced.contains(id) || live_in_paths;
+                    if keeps_entry {
+                        keep_flags[index] = true;
+                    }
+                    if keeps_entry || logged_paths.contains(path.as_slice()) {
+                        surviving_paths.insert(path.as_slice().into());
+                    }
+                }
+                PendingOracleEntry::Add { .. } | PendingOracleEntry::Free { .. } => {
+                    keep_flags[index] = true;
+                }
+            }
+        }
+        for (index, entry) in pending.iter().enumerate().rev() {
+            if let PendingOracleEntry::Path { path, .. } = entry
+                && surviving_paths.remove(path.as_slice())
+            {
+                keep_flags[index] = true;
+            }
+        }
+        let mut iter = keep_flags.into_iter();
+        pending.retain(|_| iter.next().unwrap_or(true));
+        *retained_after_prune = pending.len();
+    }
+
     fn record(
         file_system: &FileSystem,
         log_path: &Path,
@@ -468,14 +548,29 @@ impl StructuredOracle {
         chunk_count: u32,
     ) -> Self {
         log.rebase(base).expect("rebase log");
+        let paths = PathTable::with_capacity(
+            NonZeroUsize::new(Self::PATHS_CAPACITY).expect("non-zero capacity"),
+        );
+        let mut logged_paths: HashSet<Box<[u8]>> = HashSet::new();
+        if let Some(base) = base {
+            for v in base.versions() {
+                logged_paths.insert(v.path().into());
+            }
+        }
         let base_end = file_system.read(log_path).expect("read log base").len();
         let mut state = LogOracle::from_base(base, chunk_count);
+        if state.is_some()
+            && let Some(base) = base
+        {
+            paths.restore_versions(base.versions());
+        }
         let mut prefixes =
             CommittedLogPrefixes::new(base_end, state.as_ref().map(LogOracle::snapshot));
+        let mut retained_after_prune = 0usize;
 
         for batch in batches {
             let mut changes = log.changes();
-            let mut wrote_any = false;
+            let mut pending = Vec::new();
             for entry in batch {
                 match entry {
                     FuzzedLogEntry::Path {
@@ -488,8 +583,23 @@ impl StructuredOracle {
                         let Some(version) = FileVersion::named(id, *size) else {
                             continue;
                         };
-                        changes.path(path, e_tag, version);
-                        wrote_any = true;
+                        changes.record_path(path, e_tag, version, &paths);
+                        pending.push(PendingOracleEntry::Path {
+                            id: id.get(),
+                            size: *size,
+                            path: path.clone(),
+                            e_tag: e_tag.clone(),
+                        });
+                        let next_prune = retained_after_prune
+                            .saturating_add(retained_after_prune.max(Self::PRUNE_SLACK));
+                        if pending.len() >= next_prune {
+                            Self::prune_pending(
+                                &mut pending,
+                                &paths,
+                                &logged_paths,
+                                &mut retained_after_prune,
+                            );
+                        }
                     }
                     FuzzedLogEntry::Add {
                         version,
@@ -499,21 +609,35 @@ impl StructuredOracle {
                         let version = FileVersionId::new(version % FileVersionId::LIMIT);
                         let block = BlockKey::new(version, index % BlockKey::INDEX_LIMIT);
                         changes.add(block, ChunkId::new(*chunk));
-                        wrote_any = true;
+                        pending.push(PendingOracleEntry::Add {
+                            version: version.get(),
+                            index: block.index(),
+                            chunk: *chunk,
+                        });
                     }
                     FuzzedLogEntry::Free { chunk } => {
                         changes.free_raw(ChunkId::new(*chunk));
-                        wrote_any = true;
+                        pending.push(PendingOracleEntry::Free { chunk: *chunk });
                     }
                 }
             }
-            if !wrote_any {
+            if pending.is_empty() {
                 continue;
             }
             changes.flush().expect("flush log batch");
+            retained_after_prune = 0;
+            for entry in &pending {
+                if let PendingOracleEntry::Path { path, .. } = entry {
+                    logged_paths.insert(path.as_slice().into());
+                }
+            }
             let record_end = file_system.read(log_path).expect("read encoded log").len();
             if let Some(oracle) = &mut state {
-                if batch.iter().all(|entry| oracle.apply(entry)) {
+                let flushed: Vec<FuzzedLogEntry> = pending
+                    .into_iter()
+                    .map(PendingOracleEntry::into_fuzzed)
+                    .collect();
+                if flushed.iter().all(|entry| oracle.apply(entry)) {
                     prefixes.push_valid(record_end, oracle.snapshot());
                 } else {
                     prefixes.push_invalid(record_end);
@@ -529,6 +653,113 @@ impl StructuredOracle {
             original_bytes,
             prefixes,
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedVersion {
+    fn arbitrary(u: &mut arbtest::arbitrary::Unstructured<'a>) -> arbtest::arbitrary::Result<Self> {
+        let mib = BLOCK_SIZE_U64 as u32;
+        let id = u.int_in_range(0..=6)?;
+        let size = u64::from(u.int_in_range(0..=4 * mib + 1)?);
+        let path = (0..u.int_in_range(0..=2)?)
+            .map(|_| u.int_in_range(b'a'..=b'c'))
+            .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+        let e_tag: String = u.arbitrary()?;
+        let mut blocks = (0..u.int_in_range(0..=4)?)
+            .map(|_| Ok((u.int_in_range(0..=5)?, u.int_in_range(0..=8)?)))
+            .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+        if u.arbitrary()? {
+            blocks.sort_unstable();
+        }
+        Ok(Self::new(id, size, path, e_tag, blocks))
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogEntry {
+    fn arbitrary(u: &mut arbtest::arbitrary::Unstructured<'a>) -> arbtest::arbitrary::Result<Self> {
+        let mib = BLOCK_SIZE_U64 as u32;
+        match u.int_in_range(0..=2)? {
+            0 => {
+                let id = u.int_in_range(0..=8)?;
+                let size = u64::from(u.int_in_range(0..=4 * mib + 1)?);
+                let path = (0..u.int_in_range(0..=2)?)
+                    .map(|_| u.int_in_range(b'a'..=b'c'))
+                    .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+                let e_tag: String = u.arbitrary()?;
+                Ok(Self::Path {
+                    id,
+                    size,
+                    path,
+                    e_tag,
+                })
+            }
+            1 => Ok(Self::Add {
+                version: u.int_in_range(0..=8)?,
+                index: u.int_in_range(0..=5)?,
+                chunk: u.int_in_range(0..=8)?,
+            }),
+            _ => Ok(Self::Free {
+                chunk: u.int_in_range(0..=8)?,
+            }),
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogRecords {
+    fn arbitrary(u: &mut arbtest::arbitrary::Unstructured<'a>) -> arbtest::arbitrary::Result<Self> {
+        let mut records = match u.int_in_range(0..=5)? {
+            0 => Self::raw(u.arbitrary()?),
+            1 => Self::after_header(u.arbitrary()?),
+            2 => Self::after_base(u.arbitrary()?),
+            _ => {
+                let base = if u.arbitrary()? {
+                    let next_id = u.int_in_range(0..=6)?;
+                    let mut versions = (0..u.int_in_range(0..=3)?)
+                        .map(|_| FuzzedVersion::arbitrary(u))
+                        .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+                    if u.arbitrary()? {
+                        versions.sort_by(|a, b| a.path.cmp(&b.path));
+                    }
+                    Some((next_id, versions))
+                } else {
+                    None
+                };
+                let batches = (0..u.int_in_range(0..=6)?)
+                    .map(|_| {
+                        let batch_len = if u.ratio(1u8, 8u8)? {
+                            u.int_in_range(64..=80)?
+                        } else {
+                            u.int_in_range(0..=6)?
+                        };
+                        (0..batch_len)
+                            .map(|_| FuzzedLogEntry::arbitrary(u))
+                            .collect::<arbtest::arbitrary::Result<Vec<_>>>()
+                    })
+                    .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+                match base {
+                    Some((next_id, versions)) => {
+                        Self::of_base_and_batches(next_id, versions, batches)
+                    }
+                    None => Self::of_batches(batches),
+                }
+            }
+        };
+        for _ in 0..u.int_in_range(0..=3)? {
+            records = match u.int_in_range(0..=3)? {
+                0 => records
+                    .with_bit_flip(usize::from(u.arbitrary::<u16>()?), u.int_in_range(0..=7)?),
+                1 => records.with_zero_run(
+                    usize::from(u.arbitrary::<u16>()?),
+                    usize::from(u.int_in_range(1u16..=64)?),
+                ),
+                2 => records.with_truncate(usize::from(u.arbitrary::<u16>()?)),
+                _ => records.with_trailing_bytes(u.arbitrary()?),
+            };
+        }
+        Ok(records)
     }
 }
 
@@ -684,5 +915,76 @@ mod tests {
             records.check(dir.path());
             Ok(())
         });
+    }
+
+    #[test]
+    fn structured_oracle_exercises_record_path_pending_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_versions = vec![FuzzedVersion::new(
+            0,
+            BLOCK_SIZE_U64,
+            b"a".to_vec(),
+            "v0".to_owned(),
+            vec![(0, 0)],
+        )];
+        let mut big_batch = Vec::new();
+        // Queue > 64 unreferenced Path entries plus a superseding Path for base path `a` and one
+        // referenced Path `live` so `record_path` triggers `prune_unreferenced_pending`.
+        for id in 1..=70u64 {
+            big_batch.push(FuzzedLogEntry::Path {
+                id,
+                size: BLOCK_SIZE_U64,
+                path: format!("ephemeral-{id}").into_bytes(),
+                e_tag: format!("e{id}"),
+            });
+        }
+        big_batch.push(FuzzedLogEntry::Path {
+            id: 71,
+            size: BLOCK_SIZE_U64,
+            path: b"a".to_vec(),
+            e_tag: "v71".to_owned(),
+        });
+        big_batch.push(FuzzedLogEntry::Path {
+            id: 72,
+            size: BLOCK_SIZE_U64,
+            path: b"live".to_vec(),
+            e_tag: "v72".to_owned(),
+        });
+        big_batch.push(FuzzedLogEntry::Add {
+            version: 72,
+            index: 0,
+            chunk: 1,
+        });
+        for id in 73..=80u64 {
+            big_batch.push(FuzzedLogEntry::Path {
+                id,
+                size: BLOCK_SIZE_U64,
+                path: format!("tail-{id}").into_bytes(),
+                e_tag: format!("e{id}"),
+            });
+        }
+        FuzzedLogRecords::of_base_and_batches(1, base_versions, vec![big_batch]).check(dir.path());
+    }
+
+    #[test]
+    fn duplicate_queued_path_pruning_keeps_logged_path_entry_for_surviving_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        arbtest::arbtest(|u| {
+            let records: FuzzedLogRecords = u.arbitrary()?;
+            records.check(dir.path());
+            Ok(())
+        })
+        .seed(0xf459_092d_0000_0028);
+    }
+
+    #[test]
+    fn arbtest_fuzzed_log_records_driver_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        arbtest::arbtest(|u| {
+            let records: FuzzedLogRecords = u.arbitrary()?;
+            records.check(dir.path());
+            Ok(())
+        })
+        .budget_ms(250);
     }
 }

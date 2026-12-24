@@ -23,7 +23,7 @@ pub(crate) use simulated::InMemoryDisk;
 cfg_if::cfg_if! {
     if #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] {
         pub(crate) use simulated::FileSystem;
-        pub use simulated::OpenFile;
+        pub(crate) use simulated::OpenFile;
         #[cfg(test)]
         pub(crate) use simulated::WritePause;
     } else if #[cfg(feature = "simulation")] {
@@ -98,7 +98,7 @@ cfg_if::cfg_if! {
                 });
             }
 
-            pub struct OpenFile(OpenFileInner);
+            pub(crate) struct OpenFile(OpenFileInner);
 
             enum OpenFileInner {
                 Os(os::OpenFile),
@@ -135,6 +135,8 @@ cfg_if::cfg_if! {
                 }
 
                 dispatch_methods!(OpenFileInner {
+                    #[cfg_attr(not(unix), allow(dead_code))]
+                    pub(crate) fn is_direct_io(&self) -> bool;
                     pub(crate) fn try_lock(&self) -> Result<()>;
                     #[cfg(unix)]
                     pub(crate) fn unlock(&self) -> io::Result<()>;
@@ -158,17 +160,6 @@ cfg_if::cfg_if! {
                 }
             }
 
-            impl From<OpenFile> for std::fs::File {
-                fn from(file: OpenFile) -> Self {
-                    match file.0 {
-                        OpenFileInner::Os(file) => std::fs::File::from(file),
-                        OpenFileInner::Sim(_) => {
-                            panic!("cannot convert simulated OpenFile to OS File")
-                        }
-                    }
-                }
-            }
-
             #[cfg(unix)]
             impl std::os::fd::AsFd for OpenFile {
                 fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
@@ -183,10 +174,10 @@ cfg_if::cfg_if! {
         }
 
         pub(crate) use dispatch::FileSystem;
-        pub use dispatch::OpenFile;
+        pub(crate) use dispatch::OpenFile;
     } else {
         pub(crate) use os::FileSystem;
-        pub use os::OpenFile;
+        pub(crate) use os::OpenFile;
     }
 }
 

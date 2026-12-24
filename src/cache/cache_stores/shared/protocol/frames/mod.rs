@@ -6,14 +6,13 @@ use bytes::Bytes;
 
 use super::region::SpanName;
 use crate::cache::policy::{BlockSource, IoPhase, PlannedGet, ReadIntent, ReadPlan};
-use crate::cache::storage::FileVersion;
-use crate::cache::storage::LocatedRun;
+use crate::cache::storage::{FileVersion, LocatedRun, PathTable};
 use crate::cache::{BlockKey, FileVersionId};
 use crate::io::error::{Error, Result};
 
 /// `Hello` and `Welcome` stay the same in every version, so that peers of different versions
 /// learn each other's; a version that needs more handshake adds frames after the welcome.
-pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 6;
+pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 7;
 
 /// A read's bytes come back in one frame, which holds 2 GiB, or in a span of a 1 GiB region: a
 /// client asks for no more, and its owner serves no more.
@@ -79,6 +78,72 @@ pub(in crate::cache::cache_stores::shared) enum ClientFrame {
         call: u64,
         path: Bytes,
     },
+    ForgetPath {
+        path: Box<[u8]>,
+        scope: OwnedPathRetirement,
+    },
+    ForgetAllPaths,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::cache::cache_stores::shared) enum OwnedPathRetirement {
+    All,
+    OnlyETag(Box<str>),
+    ExceptETag(Box<str>),
+    ExceptVersion { e_tag: Box<str>, size: u64 },
+}
+
+impl OwnedPathRetirement {
+    pub(in crate::cache::cache_stores::shared) fn within_bounds(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::OnlyETag(e_tag) | Self::ExceptETag(e_tag) | Self::ExceptVersion { e_tag, .. } => {
+                e_tag.len() <= PathTable::MAX_ETAG_LEN
+            }
+        }
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache::cache_stores::shared) fn from_retirement(
+        scope: crate::cache::storage::PathRetirement<'_>,
+    ) -> Option<Self> {
+        use crate::cache::storage::PathRetirement;
+        match scope {
+            PathRetirement::All => Some(Self::All),
+            PathRetirement::OnlyETag(e_tag) => {
+                (e_tag.len() <= PathTable::MAX_ETAG_LEN).then(|| Self::OnlyETag(e_tag.into()))
+            }
+            PathRetirement::ExceptETag(e_tag) => Some(if e_tag.len() <= PathTable::MAX_ETAG_LEN {
+                Self::ExceptETag(e_tag.into())
+            } else {
+                Self::All
+            }),
+            PathRetirement::ExceptVersion { e_tag, size } => {
+                Some(if e_tag.len() <= PathTable::MAX_ETAG_LEN {
+                    Self::ExceptVersion {
+                        e_tag: e_tag.into(),
+                        size,
+                    }
+                } else {
+                    Self::All
+                })
+            }
+        }
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn as_ref(
+        &self,
+    ) -> crate::cache::storage::PathRetirement<'_> {
+        use crate::cache::storage::PathRetirement;
+        match self {
+            Self::All => PathRetirement::All,
+            Self::OnlyETag(e_tag) => PathRetirement::OnlyETag(e_tag),
+            Self::ExceptETag(e_tag) => PathRetirement::ExceptETag(e_tag),
+            Self::ExceptVersion { e_tag, size } => {
+                PathRetirement::ExceptVersion { e_tag, size: *size }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +247,8 @@ impl ClientFrame {
     const END_READ: u8 = 8;
     const LAND_STAGED: u8 = 9;
     const KNOWN_SIZE: u8 = 10;
+    const FORGET_PATH: u8 = 11;
+    const FORGET_ALL_PATHS: u8 = 12;
 
     const MAGIC: [u8; 4] = *b"t4sh";
 
@@ -259,17 +326,20 @@ impl ClientFrame {
                 frame.u64(*read);
                 frame.finish()
             }
-            Self::EndRead { read } => {
-                let mut frame = FrameWriter::new(Self::END_READ);
-                frame.u64(*read);
-                frame.finish()
-            }
+            Self::EndRead { read } => FrameWriter::numbered(Self::END_READ, *read),
             Self::KnownSize { call, path } => {
                 let mut frame = FrameWriter::new(Self::KNOWN_SIZE);
                 frame.u64(*call);
                 frame.bytes(path);
                 frame.finish()
             }
+            Self::ForgetPath { path, scope } => {
+                let mut frame = FrameWriter::new(Self::FORGET_PATH);
+                frame.bytes(path);
+                frame.path_retirement(scope);
+                frame.finish()
+            }
+            Self::ForgetAllPaths => FrameWriter::new(Self::FORGET_ALL_PATHS).finish(),
         }
     }
 
@@ -331,6 +401,11 @@ impl ClientFrame {
                 call: frame.u64()?,
                 path: frame.bytes()?,
             },
+            Self::FORGET_PATH => Self::ForgetPath {
+                path: frame.bytes()?.as_ref().into(),
+                scope: frame.path_retirement()?,
+            },
+            Self::FORGET_ALL_PATHS => Self::ForgetAllPaths,
             _ => return Err(FrameReader::malformed("a client frame's tag")),
         };
         frame.finish()?;
@@ -577,6 +652,25 @@ impl FrameWriter {
         });
     }
 
+    fn path_retirement(&mut self, scope: &OwnedPathRetirement) {
+        match scope {
+            OwnedPathRetirement::All => self.u8(0),
+            OwnedPathRetirement::OnlyETag(e_tag) => {
+                self.u8(1);
+                self.bytes(e_tag.as_bytes());
+            }
+            OwnedPathRetirement::ExceptETag(e_tag) => {
+                self.u8(2);
+                self.bytes(e_tag.as_bytes());
+            }
+            OwnedPathRetirement::ExceptVersion { e_tag, size } => {
+                self.u8(3);
+                self.bytes(e_tag.as_bytes());
+                self.u64(*size);
+            }
+        }
+    }
+
     pub(in crate::cache::cache_stores::shared) fn sources(&mut self, sources: &[BlockSource]) {
         self.u32(u32::try_from(sources.len()).expect("a run's blocks fit a u32"));
         for source in sources {
@@ -764,6 +858,25 @@ impl FrameReader {
             2 => Ok(Some(ReadIntent::Throughput)),
             3 => Ok(Some(ReadIntent::Warm)),
             _ => Err(Self::malformed("read intent")),
+        }
+    }
+
+    fn e_tag(&mut self) -> Result<Box<str>> {
+        String::from_utf8(self.bytes()?.to_vec())
+            .map(String::into_boxed_str)
+            .map_err(|_| Self::malformed("an e_tag"))
+    }
+
+    fn path_retirement(&mut self) -> Result<OwnedPathRetirement> {
+        match self.u8()? {
+            0 => Ok(OwnedPathRetirement::All),
+            1 => Ok(OwnedPathRetirement::OnlyETag(self.e_tag()?)),
+            2 => Ok(OwnedPathRetirement::ExceptETag(self.e_tag()?)),
+            3 => Ok(OwnedPathRetirement::ExceptVersion {
+                e_tag: self.e_tag()?,
+                size: self.u64()?,
+            }),
+            _ => Err(Self::malformed("path retirement")),
         }
     }
 

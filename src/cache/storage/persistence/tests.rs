@@ -303,7 +303,7 @@ fn online_compaction_triggers_at_max_of_cap_and_base_and_retires_memory_only_pat
 }
 
 #[test]
-fn online_compaction_failure_marks_log_failed_and_preserves_existing_log() {
+fn online_compaction_failure_invalidates_the_log() {
     use std::num::NonZeroU64;
 
     let dir = tempfile::tempdir().unwrap();
@@ -325,13 +325,12 @@ fn online_compaction_failure_marks_log_failed_and_preserves_existing_log() {
         changes.path(name.as_bytes(), "ef", version);
         changes.flush().unwrap();
     }
-    let before = std::fs::read(&log_path).unwrap();
+    assert!(log.replay().is_some());
     let tmp_dir = dir.path().join("log.tmp");
     std::fs::create_dir(&tmp_dir).unwrap();
 
     assert!(log.compact_if_needed(&paths).is_err());
-    assert_eq!(std::fs::read(&log_path).unwrap(), before);
-    assert!(log.replay().is_some(), "existing log remains replayable");
+    assert!(log.replay().is_none());
     assert!(
         CacheFileOwner::of(&files[0]).unwrap().is_some(),
         "ordinary I/O errors must preserve cache file owner stamps"
@@ -1036,7 +1035,7 @@ fn mark_failed_releases_pending_metadata_and_latches_failure() {
         .unwrap()
         .unwrap();
     log.rebase(Some(&sample_base())).unwrap();
-    let committed = std::fs::read(&log_path).unwrap();
+    assert!(log.replay().is_some());
 
     let paths = PathTable::new();
     paths.resume_ids_at(sample_base().next_id());
@@ -1048,12 +1047,12 @@ fn mark_failed_releases_pending_metadata_and_latches_failure() {
     log.mark_failed();
     assert_eq!(log.pending_metadata_counts(), (0, 0));
     assert!(!log.knows_version(FileVersionId::new(3)));
-    assert_eq!(std::fs::read(&log_path).unwrap(), committed);
+    assert!(log.replay().is_none());
 
     let (after_v, _) = paths.name(b"digest/after", "v1", MIB);
     log.changes()
         .record_path(b"digest/after", "v1", after_v, &paths);
     assert_eq!(log.pending_metadata_counts(), (0, 0));
     assert!(log.finish_and_seal().is_err());
-    assert_eq!(std::fs::read(&log_path).unwrap(), committed);
+    assert!(log.replay().is_none());
 }

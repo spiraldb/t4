@@ -8,7 +8,6 @@ use futures_util::future::BoxFuture;
 use super::{Cache, CacheBuilder};
 use crate::cache::network::{RangeReader, RemoteByteStream, RemoteError, RemoteResult};
 use crate::cache::policy::ReadIntent;
-use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::PathTable;
 use crate::io::sync::Arc;
 
@@ -83,6 +82,17 @@ impl RemoteCache {
     /// the disk tier; clients return [`crate::Error::InvalidArgument`].
     pub async fn shutdown(&self) -> crate::Result<()> {
         self.inner.shutdown().await
+    }
+
+    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[doc(hidden)]
+    pub fn check_at_rest(
+        &self,
+    ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
+        match self.inner.cache_store.local_cache() {
+            Some(cache) => cache.check_at_rest(),
+            None => Err("a client holds no cache: its owner does".to_owned()),
+        }
     }
 
     /// Admits an object's bytes to the cache after the caller writes them to remote storage.
@@ -321,7 +331,10 @@ impl RemoteFile {
             .await?
         {
             Some(bytes) => Ok(bytes),
-            None => ReadOutput::collect_range(self, self.get(range.clone()).await?, range).await,
+            None => {
+                self.collect_range(self.get(range.clone()).await?, range)
+                    .await
+            }
         }
     }
 }

@@ -40,13 +40,14 @@ impl Network {
         clock: crate::io::time::Clock,
     ) -> Self {
         Self {
-            clock,
             reads,
             gets: Arc::new(GetQueue::new(
                 bytes_in_flight,
                 merged_up_to,
                 wait_timeout.is_some(),
+                clock.is_simulated(),
             )),
+            clock,
             sleep,
             wait_timeout,
         }
@@ -88,39 +89,33 @@ pub(super) trait RangeReader: Sync {
     ) -> impl Future<Output = Result<Self::Body, Self::Error>> + Send;
     fn cache_error(error: crate::io::error::Error) -> Self::Error;
     fn wrong_length(message: String) -> Self::Error;
-    fn failed(&self, _error: &Self::Error) {}
-    fn stream_failed(&self, _error: &Self::Error) {}
-}
 
-impl ReadOutput {
-    pub(super) async fn collect_range<R: RangeReader>(
-        reader: &R,
-        mut body: R::Body,
+    fn collect_range(
+        &self,
+        mut body: Self::Body,
         range: Range<u64>,
-    ) -> Result<Bytes, R::Error> {
-        let mut output = ReadOutput::new(range.clone()).map_err(R::cache_error)?;
-        let mut at = range.start;
-        let wrong_length = || {
-            R::wrong_length(format!(
-                "the inner store's body for {range:?} held other bytes"
-            ))
-        };
-        while let Some(piece) = body
-            .try_next()
-            .await
-            .inspect_err(|error| reader.stream_failed(error))?
-        {
-            if piece.len() as u64 > range.end - at {
+    ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send {
+        async move {
+            let mut output = ReadOutput::new(range.clone()).map_err(Self::cache_error)?;
+            let mut at = range.start;
+            let wrong_length = || {
+                Self::wrong_length(format!(
+                    "the inner store's body for {range:?} held other bytes"
+                ))
+            };
+            while let Some(piece) = body.try_next().await? {
+                if piece.len() as u64 > range.end - at {
+                    return Err(wrong_length());
+                }
+                output.copy_in(at, &piece);
+                at += piece.len() as u64;
+            }
+            if at != range.end {
                 return Err(wrong_length());
             }
-            output.copy_in(at, &piece);
-            at += piece.len() as u64;
+            Ok(output
+                .into_bytes()
+                .expect("an output that lent no buffer is its caller's once filled"))
         }
-        if at != range.end {
-            return Err(wrong_length());
-        }
-        Ok(output
-            .into_bytes()
-            .expect("an output that lent no buffer is its caller's once filled"))
     }
 }

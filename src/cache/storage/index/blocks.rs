@@ -5,7 +5,7 @@ use bbtree::BBTreeMap;
 use super::paths::FileVersion;
 use super::read_plan::{ReadPlan, ReadPlanner};
 use crate::cache::InsertOrAbort;
-use crate::cache::{BlockKey, ChunkId};
+use crate::cache::{BlockKey, ChunkId, FileVersionId};
 use crate::io::sync::cooperative_yield;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +79,34 @@ impl BlockTable {
         self.blocks
             .remove_if(&key.packed(), |_, location| *location == expected)
             .is_some()
+    }
+
+    pub(in crate::cache) fn has_version(&self, id: FileVersionId) -> bool {
+        cooperative_yield();
+        let range =
+            BlockKey::new(id, 0).packed()..=BlockKey::new(id, BlockKey::INDEX_LIMIT - 1).packed();
+        self.blocks
+            .scan(range, |_, _| ControlFlow::Break(()))
+            .is_some()
+    }
+
+    #[cfg(any(unix, test, feature = "object-store"))]
+    pub(in crate::cache) fn remove_version(&self, id: FileVersionId) -> Vec<(BlockKey, Location)> {
+        cooperative_yield();
+        let range =
+            BlockKey::new(id, 0).packed()..=BlockKey::new(id, BlockKey::INDEX_LIMIT - 1).packed();
+        let mut keys = Vec::new();
+        self.blocks.scan(range, |key, _| {
+            keys.push(*key);
+            ControlFlow::<()>::Continue(())
+        });
+        let mut removed = Vec::with_capacity(keys.len());
+        for packed in keys {
+            if let Some(location) = self.blocks.remove(&packed) {
+                removed.push((BlockKey::from_packed(packed), location));
+            }
+        }
+        removed
     }
 
     /// Neither a snapshot nor a hold: a block may move or leave as eviction goes on.
@@ -166,6 +194,42 @@ mod tests {
             assert!(table.remove_if(key(1, 0), disk(4)));
             assert_eq!(table.get(key(1, 0)), None);
             assert!(!table.remove_if(key(1, 0), disk(4)));
+        });
+    }
+
+    #[test]
+    fn has_version_and_remove_version_stay_within_version_range() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let table = BlockTable::new();
+            let (v1, v2, v3) = (
+                FileVersionId::new(1),
+                FileVersionId::new(2),
+                FileVersionId::new(3),
+            );
+            table.insert(key(1, BlockKey::INDEX_LIMIT - 1), memory(1));
+            table.insert(key(2, 0), memory(2));
+            table.insert(key(2, BlockKey::INDEX_LIMIT - 1), disk(3));
+            table.insert(key(3, 0), disk(4));
+
+            assert!(table.has_version(v1));
+            assert!(table.has_version(v2));
+            assert!(table.has_version(v3));
+            assert!(!table.has_version(FileVersionId::new(4)));
+
+            let removed = table.remove_version(v2);
+            assert_eq!(
+                removed,
+                vec![
+                    (key(2, 0), memory(2)),
+                    (key(2, BlockKey::INDEX_LIMIT - 1), disk(3)),
+                ]
+            );
+            assert!(!table.has_version(v2));
+            assert_eq!(
+                table.get(key(1, BlockKey::INDEX_LIMIT - 1)),
+                Some(memory(1))
+            );
+            assert_eq!(table.get(key(3, 0)), Some(disk(4)));
         });
     }
 }

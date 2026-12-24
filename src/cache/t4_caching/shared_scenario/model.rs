@@ -55,15 +55,28 @@ impl fmt::Debug for Version {
 
 #[derive(PartialEq, Eq)]
 pub(super) enum Answer {
-    Bytes { range: Range<u64>, bytes: Bytes },
-    Failed,
+    Bytes {
+        range: Range<u64>,
+        bytes: Bytes,
+        e_tag: Option<String>,
+    },
+    NotFound,
+    InvalidRange,
+    Other,
 }
 
 impl Answer {
+    pub(super) fn e_tag(&self) -> Option<&str> {
+        match self {
+            Self::Bytes { e_tag, .. } => e_tag.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Whether `version` read over `asked` answers this.
     fn is_of(&self, version: Option<&Version>, asked: Option<&GetRange>) -> bool {
         let Some(version) = version else {
-            return *self == Self::Failed;
+            return *self == Self::NotFound;
         };
         let size = version.content.size;
         let range = match asked {
@@ -71,11 +84,11 @@ impl Answer {
             Some(asked) => asked.as_range(size),
         };
         match (self, range) {
-            (Self::Bytes { range, bytes }, Ok(expected)) => {
+            (Self::Bytes { range, bytes, .. }, Ok(expected)) => {
                 *range == expected
                     && version.bytes[range.start as usize..range.end as usize] == bytes[..]
             }
-            (Self::Failed, Err(_)) => true,
+            (Self::InvalidRange, Err(_)) => true,
             _ => false,
         }
     }
@@ -84,12 +97,19 @@ impl Answer {
 impl fmt::Debug for Answer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Bytes { range, bytes } => f
+            Self::Bytes {
+                range,
+                bytes,
+                e_tag,
+            } => f
                 .debug_struct("Bytes")
                 .field("range", range)
+                .field("e_tag", e_tag)
                 .field("head", &&bytes[..bytes.len().min(16)])
                 .finish(),
-            Self::Failed => f.write_str("Failed"),
+            Self::NotFound => f.write_str("NotFound"),
+            Self::InvalidRange => f.write_str("InvalidRange"),
+            Self::Other => f.write_str("Other"),
         }
     }
 }
@@ -108,7 +128,7 @@ struct Written {
 }
 
 impl Model {
-    pub(super) const FILES: usize = 3;
+    pub(super) const FILES: usize = 4;
 
     pub(super) fn write(&mut self, file: usize, step: usize, size: Option<u64>) -> Option<Version> {
         let version = size.map(|size| {
@@ -139,23 +159,31 @@ impl Model {
             .unwrap_or(0)
     }
 
-    /// What a read that started at `started`, by a process built at `built`, may answer.
+    /// What a read that started at `started`, by a process built at `built` that has already
+    /// witnessed version step `witnessed` for `file`, may answer.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn allows(
         &self,
         file: usize,
         built: usize,
+        witnessed: usize,
         started: usize,
         asked: Option<&GetRange>,
         answer: &Answer,
+        observed_content: Option<Content>,
     ) -> bool {
         let versions = &self.files[file];
         // The version current at a step is the last written by then: none before the first.
         let current_at = |step: usize| versions.iter().rposition(|written| written.step <= step);
-        let since_built = current_at(built).unwrap_or(0);
-        let known = versions[since_built..]
+        let floor_step = built.max(witnessed);
+        let since_floor = current_at(floor_step).unwrap_or(0);
+        let known = versions[since_floor..]
             .iter()
             .filter_map(|written| written.version.as_ref())
-            .any(|version| answer.is_of(Some(version), asked));
+            .any(|version| {
+                (observed_content.is_none() || observed_content == Some(version.content()))
+                    && answer.is_of(Some(version), asked)
+            });
         let gone = match current_at(started) {
             None => true,
             Some(at) => versions[at..]
@@ -163,6 +191,35 @@ impl Model {
                 .any(|written| written.version.is_none()),
         };
         known || (gone && answer.is_of(None, asked))
+    }
+
+    /// Returns the minimum write step witnessed by a completed path read, if any.
+    pub(super) fn witnessed_step(
+        &self,
+        file: usize,
+        started: usize,
+        answer: &Answer,
+        observed_content: Option<Content>,
+    ) -> Option<usize> {
+        let versions = &self.files[file];
+        if let Some(content) = observed_content {
+            return versions
+                .iter()
+                .find(|written| written.content() == Some(content))
+                .map(|written| written.step);
+        }
+        if *answer == Answer::NotFound {
+            let current_at =
+                |step: usize| versions.iter().rposition(|written| written.step <= step);
+            return match current_at(started) {
+                None => Some(0),
+                Some(at) => versions[at..]
+                    .iter()
+                    .find(|written| written.version.is_none())
+                    .map(|written| written.step),
+            };
+        }
+        None
     }
 
     /// When `content` was written, if its file was written that once: the owner holds a path's

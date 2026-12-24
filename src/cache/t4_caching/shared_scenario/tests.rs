@@ -390,3 +390,345 @@ fn a_group_moves_files_once_its_reads_on_threads_are_answered() {
     )
     .check();
 }
+
+#[test]
+fn witnessed_version_watermark_forbids_stale_regression_on_subsequent_reads() {
+    let mut model = Model::default();
+    let v1 = model.write(0, 1, Some(64)).unwrap();
+    let v2 = model.write(0, 3, Some(128)).unwrap();
+    let ans_v1 = Answer::Bytes {
+        range: 0..64,
+        bytes: v1.bytes().clone(),
+        e_tag: Some("e1".into()),
+    };
+    let ans_v2 = Answer::Bytes {
+        range: 0..128,
+        bytes: v2.bytes().clone(),
+        e_tag: Some("e2".into()),
+    };
+
+    // Before witnessing v2 (`witnessed = 1`), both v1 and v2 are allowed.
+    assert!(model.allows(0, 0, 1, 4, None, &ans_v1, Some(v1.content())));
+    assert!(model.allows(0, 0, 1, 4, None, &ans_v2, Some(v2.content())));
+
+    // Once the process completes a read observing v2 (`witnessed = 3`), a subsequent read
+    // started strictly later (`started = 4`) must NOT regress to v1 (`step 1 < 3`).
+    assert_eq!(
+        model.witnessed_step(0, 4, &ans_v2, Some(v2.content())),
+        Some(3)
+    );
+    assert!(!model.allows(0, 0, 3, 4, None, &ans_v1, Some(v1.content())));
+    assert!(model.allows(0, 0, 3, 4, None, &ans_v2, Some(v2.content())));
+
+    // External delete at step 5 witnessed via NotFound at step 6 advances watermark to 5,
+    // forbidding v2 (`step 3 < 5`) even after v3 is written at step 7.
+    let _ = model.write(0, 5, None);
+    assert_eq!(model.witnessed_step(0, 6, &Answer::NotFound, None), Some(5));
+    let v3 = model.write(0, 7, Some(96)).unwrap();
+    let ans_v3 = Answer::Bytes {
+        range: 0..96,
+        bytes: v3.bytes().clone(),
+        e_tag: Some("e3".into()),
+    };
+    assert!(!model.allows(0, 0, 5, 8, None, &ans_v2, Some(v2.content())));
+    assert!(model.allows(0, 0, 5, 8, None, &ans_v3, Some(v3.content())));
+}
+
+/// A 2 MiB shared region cannot stage 3–6 MiB multi-block outputs or fetches, forcing clients onto
+/// backpressured 1 MiB inline `ClientFrame::Land` chunks (`CR-D-44`), owner heap-output / remote
+/// fallback under `GiveUp` cancellations, and clean span accounting across owner takeover.
+#[test]
+fn a_small_shared_region_overflows_to_backpressured_inline_lands_and_owner_takeover() {
+    // 1. Roomy tiers verify that multi-block reads overflowing the 2 MiB region still land and
+    //    commit through chunked 1 MiB inline `ClientFrame::Land` frames with zero redundant GETs.
+    SharedScenario::new(
+        roomy(3, 2).with_region_bytes(2 * MIB),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(4 * MIB + 37),
+            },
+            WriteBehind {
+                file: 1,
+                size: Some(5 * MIB + 4096),
+            },
+            ReadAtOnce {
+                process: 1,
+                reads: vec![bounded(0, 0..4 * MIB + 37), bounded(1, MIB..5 * MIB + 4096)],
+            },
+            ReadAtOnce {
+                process: 2,
+                reads: vec![whole(0), bounded(1, MIB..5 * MIB + 4096)],
+            },
+        ],
+    )
+    .check();
+
+    // 2. Concurrent 3–6 MiB reads + region-fitting reads + `GiveUp` cancellations + owner takeover
+    //    repeatedly overflow the 2 MiB region and exceed the 32 MiB owner heap-output cap so
+    //    backpressured `Land` streams, cancelled spans, and remote fallback reads interleave.
+    SharedScenario::new(
+        SharedSettings::new(3)
+            .with_tiers(4, 8)
+            .with_network_blocks(2)
+            .on_disk()
+            .with_region_bytes(2 * MIB),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(6 * MIB),
+            },
+            WriteBehind {
+                file: 1,
+                size: Some(5 * MIB + 19),
+            },
+            WriteBehind {
+                file: 2,
+                size: Some(3 * MIB + 4096),
+            },
+            Spawn {
+                process: 1,
+                read: bounded(2, 0..MIB + 4096),
+            },
+            GiveUp {
+                process: 1,
+                read: whole(0),
+                polls: 2,
+            },
+            ReadAtOnce {
+                process: 1,
+                reads: vec![
+                    whole(0),
+                    whole(0),
+                    whole(1),
+                    whole(1),
+                    bounded(0, 0..6 * MIB),
+                    bounded(1, 0..5 * MIB + 19),
+                    whole(2),
+                ],
+            },
+            GiveUp {
+                process: 2,
+                read: bounded(1, MIB..4 * MIB),
+                polls: 3,
+            },
+            Spawn {
+                process: 2,
+                read: whole(0),
+            },
+            Kill { process: 0 },
+            Join,
+            Tick,
+            ReadAtOnce {
+                process: 2,
+                reads: vec![whole(0), whole(1), whole(2)],
+            },
+        ],
+    )
+    .check();
+}
+
+/// Sub-header / mid-frame byte fragmentation paired with yield-then-drain bursts coalesces
+/// `GiveUp`'s `EndRead` directly ahead of pipelined `ReadAtOnce` `StartRead` frames (`CR-D-45`).
+#[test]
+fn coalesced_and_fragmented_frames_pipeline_end_read_into_start_read() {
+    SharedScenario::new(
+        roomy(3, 3).with_region_bytes(2 * MIB).coalescing_frames(),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(3 * MIB + 13),
+            },
+            WriteBehind {
+                file: 1,
+                size: Some(MIB + 512),
+            },
+            WriteBehind {
+                file: 2,
+                size: Some(4 * MIB),
+            },
+            // Keep a spawned read held on process 2 so intermediate steps on process 1 execute
+            // back-to-back without settling between `GiveUp` (`EndRead`) and `ReadAtOnce` (`StartRead`).
+            HoldGets { process: 2 },
+            Spawn {
+                process: 2,
+                read: whole(1),
+            },
+            GiveUp {
+                process: 1,
+                read: whole(0),
+                polls: 1,
+            },
+            GiveUp {
+                process: 1,
+                read: bounded(1, 0..MIB),
+                polls: 2,
+            },
+            ReadAtOnce {
+                process: 1,
+                reads: vec![whole(0), whole(1), bounded(2, MIB..4 * MIB)],
+            },
+            GiveUp {
+                process: 1,
+                read: whole(2),
+                polls: 2,
+            },
+            ReadAtOnce {
+                process: 1,
+                reads: vec![whole(2), bounded(0, 4096..2 * MIB)],
+            },
+            Join,
+            ReadAtOnce {
+                process: 2,
+                reads: vec![whole(0), whole(1), whole(2)],
+            },
+        ],
+    )
+    .check();
+}
+
+#[test]
+fn tiny_path_tables_survive_pipelined_reads_and_takeover() {
+    for limit in 1..=2 {
+        let mut operations: Vec<_> = (0..Model::FILES)
+            .map(|file| Write {
+                process: file % 2,
+                file,
+                size: Some(64),
+            })
+            .collect();
+        operations.extend([
+            ReadAtOnce {
+                process: 1,
+                reads: (0..Model::FILES).map(whole).collect(),
+            },
+            Forget {
+                process: 1,
+                file: 3,
+            },
+            Read {
+                process: 0,
+                read: whole(0),
+            },
+            Drop { process: 0 },
+            Settle,
+            Tick,
+            Read {
+                process: 1,
+                read: whole(3),
+            },
+            Restart { process: 0 },
+            Write {
+                process: 0,
+                file: 3,
+                size: Some(97),
+            },
+            ReadAtOnce {
+                process: 0,
+                reads: vec![whole(3), whole(2), whole(0)],
+            },
+            Read {
+                process: 1,
+                read: whole(1),
+            },
+        ]);
+        let scenario = SharedScenario::new(
+            roomy(2, 4)
+                .with_max_tracked_paths(limit)
+                .coalescing_frames(),
+            operations,
+        );
+        crate::io::test_schedule::TestSchedule::check_with_default_seeds(
+            &[0x0404_0000 + limit as u64],
+            1,
+            move || scenario.play(),
+        );
+    }
+}
+
+impl SharedScenario {
+    fn arbitrary(u: &mut arbtest::arbitrary::Unstructured<'_>) -> arbtest::arbitrary::Result<Self> {
+        let processes = u.int_in_range(2..=3)?;
+        let mut settings = SharedSettings::new(processes)
+            .with_tiers(4, 4)
+            .with_max_tracked_paths(u.int_in_range(1..=2)?)
+            .with_region_bytes(8 * crate::PAGE_SIZE_U64);
+        if u.arbitrary()? {
+            settings = settings.coalescing_frames();
+        }
+        if u.arbitrary()? {
+            settings = settings.on_disk();
+        }
+        let mut operations = Vec::new();
+        for file in 0..Model::FILES {
+            operations.push(WriteBehind {
+                file,
+                size: Some(u.int_in_range(32..=256)?),
+            });
+        }
+        for _ in 0..u.int_in_range(5..=12)? {
+            let process = u.choose_index(processes)?;
+            let file = u.choose_index(Model::FILES)?;
+            let read = whole(file);
+            operations.push(match u.choose_index(16)? {
+                0..=2 => Read { process, read },
+                3 | 4 => ReadAtOnce {
+                    process,
+                    reads: vec![read, whole(u.choose_index(Model::FILES)?)],
+                },
+                5 | 6 => Spawn { process, read },
+                7 => GiveUp {
+                    process,
+                    read,
+                    polls: u.int_in_range(1..=3)?,
+                },
+                8 => Join,
+                9 => WriteBehind {
+                    file,
+                    size: Some(u.int_in_range(32..=256)?),
+                },
+                10 => Write {
+                    process,
+                    file,
+                    size: u.arbitrary::<bool>()?.then_some(128),
+                },
+                11 => Forget { process, file },
+                12 => Kill { process: 0 },
+                13 => Restart { process },
+                14 => HoldGets { process },
+                _ => Tick,
+            });
+        }
+        Ok(Self::new(settings, operations))
+    }
+}
+
+#[test]
+fn arbtest_shared_schedules() {
+    use std::time::{Duration, Instant};
+    let check = |seed| {
+        arbtest::arbtest(|u| {
+            let schedule = u.arbitrary()?;
+            let scenario = SharedScenario::arbitrary(u)?;
+            crate::io::test_schedule::TestSchedule::check_with_default_seeds(
+                &[schedule],
+                1,
+                move || scenario.play(),
+            );
+            Ok(())
+        })
+        .seed(seed)
+        .run();
+    };
+    // A GET observed a put before the writer recorded its ETag.
+    check(0x0459_bd54_0000_0080);
+    let start = Instant::now();
+    let mut count = 0_u32;
+    // An explicit arbtest seed runs one case. Its low word sets the input size.
+    // The time budget only changes the length of this reproducible sequence.
+    while start.elapsed() < Duration::from_secs(2) {
+        count += 1;
+        check(u64::from(count.wrapping_mul(0x9e37_79b9)) << 32 | 128);
+    }
+    eprintln!("checked {count} shared schedules");
+}

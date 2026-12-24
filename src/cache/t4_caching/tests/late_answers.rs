@@ -370,7 +370,8 @@ fn a_late_head_that_finds_no_file_does_not_forget_one_written_since() {
         assert!(matches!(late, object_store::Error::NotFound { .. }));
         store.take_asked();
         assert_eq!(read(&cache, true), answer_of(&written, true));
-        assert_eq!(store.take_asked(), []);
+        assert_eq!(store.take_asked(), [Asked::Head]);
+        assert_eq!(read(&cache, false), answer_of(&written, false));
     });
 }
 
@@ -630,5 +631,29 @@ fn a_late_not_found_evicts_a_verified_entry_without_an_intervening_local_write()
                 Err(object_store::Error::NotFound { .. })
             ));
         }
+    });
+}
+
+#[test]
+fn one_delete_result_respects_the_inner_buffer_limit() {
+    use super::super::known_files::{InFlightDeletes, KnownFiles};
+    TestSchedule::once(|| {
+        let (_dir, cache, _) = t4_caching();
+        let known = Arc::new(KnownFiles::new(
+            std::num::NonZeroUsize::MIN,
+            Arc::downgrade(&cache.cache_store()),
+        ));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&pulls);
+        let input = stream::iter((0..32).map(move |n| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(Path::from(n.to_string()))
+        }))
+        .boxed();
+        let mut deletes = InFlightDeletes::wrap_stream(&known, input, |paths| {
+            paths.map(std::future::ready).buffered(10).boxed()
+        });
+        assert_eq!(block_on(deletes.next()).unwrap().unwrap(), Path::from("0"));
+        assert_eq!(pulls.load(Ordering::Relaxed), 10);
     });
 }

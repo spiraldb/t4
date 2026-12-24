@@ -98,60 +98,40 @@ mod tests {
 
     #[test]
     fn write_buffer_preserves_padded_provenance_and_guard_lifetime() {
-        let key = BlockKey::new(FileVersionId::new(7), 3);
-        let mut landing = ReadOutput::new_zeroed_padding(0..100).unwrap();
-        landing.copy_in(0, &[0x5A; 100]);
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let key = BlockKey::new(FileVersionId::new(7), 3);
+            let mut landing = ReadOutput::new_zeroed_padding(0..100).unwrap();
+            landing.copy_in(0, &[0x5A; 100]);
 
-        let landed = LandedBlock::new(key, landing, None).expect("unlent landing builds");
-        assert_eq!(landed.block(), key);
+            let landed = LandedBlock::new(key, landing, None).expect("unlent landing builds");
+            assert_eq!(landed.block(), key);
 
-        let dropped = Arc::new(AtomicBool::new(false));
-        let buf = landed.write_buffer(DropFlag(Arc::clone(&dropped)));
-        landed.ended(None);
+            let dropped = Arc::new(AtomicBool::new(false));
+            let buf = landed.write_buffer(DropFlag(Arc::clone(&dropped)));
+            landed.ended(None);
 
-        assert!(!dropped.load(Ordering::Acquire), "write_buffer keeps guard");
-        assert_eq!(buf.len(), PAGE_SIZE);
-        assert_eq!(buf.len_u32(), PAGE_SIZE as u32);
-        assert!((buf.as_ptr() as usize).is_multiple_of(PAGE_SIZE));
+            assert!(!dropped.load(Ordering::Acquire), "write_buffer keeps guard");
+            assert_eq!(buf.len(), PAGE_SIZE);
+            assert_eq!(buf.len_u32(), PAGE_SIZE as u32);
+            assert!((buf.as_ptr() as usize).is_multiple_of(PAGE_SIZE));
 
-        // SAFETY: `write_buffer` keeps the full page-padded allocation alive and read-only.
-        let padded = unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) };
-        assert_eq!(&padded[..100], &[0x5A; 100]);
-        assert!(padded[100..].iter().all(|&byte| byte == 0));
+            // SAFETY: `write_buffer` keeps the full page-padded allocation alive and read-only.
+            let padded = unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) };
+            assert_eq!(&padded[..100], &[0x5A; 100]);
+            assert!(padded[100..].iter().all(|&byte| byte == 0));
 
-        drop(buf);
-        assert!(dropped.load(Ordering::Acquire), "dropping buf drops guard");
+            drop(buf);
+            assert!(dropped.load(Ordering::Acquire), "dropping buf drops guard");
+        });
     }
 
     #[test]
     fn new_rejects_still_lent_landing() {
-        let key = BlockKey::new(FileVersionId::new(1), 0);
-        let mut landing = ReadOutput::new_zeroed_padding(0..PAGE_SIZE as u64).unwrap();
-        let (_lent, _fill) = landing.lend(0..PAGE_SIZE as u64).unwrap();
-        assert!(LandedBlock::new(key, landing, None).is_none());
-    }
-
-    #[test]
-    fn aligned_buf_zeroed_and_copy_in_round_trip() {
-        let len = NonZeroU32::new(2 * PAGE_SIZE as u32).unwrap();
-        let mut buf = AlignedBuf::new_zeroed(len).unwrap();
-        assert_eq!(buf.len(), 2 * PAGE_SIZE);
-        assert_eq!(buf.len_u32(), 2 * PAGE_SIZE as u32);
-        assert!((buf.as_ptr() as usize).is_multiple_of(PAGE_SIZE));
-        assert_eq!(buf.as_ptr(), buf.as_mut_ptr().cast_const());
-
-        let payload = [0xC3; 137];
-        let offset = PAGE_SIZE - 41;
-        buf.copy_in(offset, &payload);
-
-        // SAFETY: `buf` is owned and initialized by `new_zeroed` + `copy_in`.
-        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.len()) };
-        assert!(bytes[..offset].iter().all(|&byte| byte == 0));
-        assert_eq!(&bytes[offset..offset + payload.len()], &payload);
-        assert!(
-            bytes[offset + payload.len()..]
-                .iter()
-                .all(|&byte| byte == 0)
-        );
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let key = BlockKey::new(FileVersionId::new(1), 0);
+            let mut landing = ReadOutput::new_zeroed_padding(0..PAGE_SIZE as u64).unwrap();
+            let (_lent, _fill) = landing.lend(0..PAGE_SIZE as u64).unwrap();
+            assert!(LandedBlock::new(key, landing, None).is_none());
+        });
     }
 }

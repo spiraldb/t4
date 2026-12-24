@@ -44,7 +44,7 @@ fn spans_lent_come_back_only_once_the_owner_ends_their_read() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let region = ClientRegion::make().unwrap();
         let all = region.free_pages();
-        let span = || region.span(1).unwrap();
+        let span = || std::sync::Arc::new(region.span(1).unwrap());
         let lent = LentSpans::default();
         lent.keep_until_ended(1, vec![span()]);
         lent.keep_until_ended(2, vec![span(), span()]);
@@ -72,7 +72,7 @@ fn owner_frames_unwind_fails_waiting_calls_keeps_live_lent_spans_and_shuts_socke
         let all = region.free_pages();
         let calls = std::sync::Arc::new(CallTable::default());
         let lent = std::sync::Arc::new(LentSpans::default());
-        lent.keep_until_ended(1, vec![region.span(1).unwrap()]);
+        lent.keep_until_ended(1, vec![std::sync::Arc::new(region.span(1).unwrap())]);
         assert_eq!(region.free_pages(), all - 1);
 
         let mut waiting = calls.wait().unwrap();
@@ -92,6 +92,8 @@ fn owner_frames_unwind_fails_waiting_calls_keeps_live_lent_spans_and_shuts_socke
             calls: std::sync::Arc::clone(&calls),
             lent: std::sync::Arc::clone(&lent),
             reads: Arc::new(PanickingReadPolicy),
+            #[cfg(not(feature = "shuttle"))]
+            call_timeout: OwnerConnection::CALL_TIMEOUT,
             #[cfg(test)]
             traffic: std::sync::Arc::new(Traffic::default()),
         };
@@ -197,6 +199,7 @@ fn owner_frames_keeps_unanswered_calls_alive_past_io_timeout() {
         calls: std::sync::Arc::clone(&calls),
         lent,
         reads: Arc::new(FetchRuns::default()),
+        call_timeout: OwnerConnection::CALL_TIMEOUT,
         traffic: std::sync::Arc::new(Traffic::default()),
     };
     let reader_thread = thread::spawn(move || reader.run());
@@ -238,7 +241,7 @@ fn owner_frames_times_out_incomplete_frame_and_preserves_lent_spans() {
     let all = region.free_pages();
     let calls = std::sync::Arc::new(CallTable::default());
     let lent = std::sync::Arc::new(LentSpans::default());
-    lent.keep_until_ended(1, vec![region.span(1).unwrap()]);
+    lent.keep_until_ended(1, vec![std::sync::Arc::new(region.span(1).unwrap())]);
     assert_eq!(region.free_pages(), all - 1);
 
     let mut waiting = calls.wait().unwrap();
@@ -249,6 +252,7 @@ fn owner_frames_times_out_incomplete_frame_and_preserves_lent_spans() {
         calls: std::sync::Arc::clone(&calls),
         lent: std::sync::Arc::clone(&lent),
         reads: Arc::new(FetchRuns::default()),
+        call_timeout: OwnerConnection::CALL_TIMEOUT,
         traffic: std::sync::Arc::new(Traffic::default()),
     };
     let reader_thread = thread::spawn(move || reader.run());
@@ -299,7 +303,7 @@ fn a_lent_span_keeps_its_bytes_for_the_owner_past_the_connection() {
         let mut staged = connection.span(staged_bytes.len() as u64).unwrap();
         staged.copy_in(0, &staged_bytes);
         let staged_name = staged.name();
-        connection.keep_until_ended(1, vec![staged]);
+        connection.keep_until_ended(1, vec![std::sync::Arc::new(staged)]);
         if owner_closes_first {
             owner_end.shutdown(std::net::Shutdown::Both).unwrap();
             while !connection.owner_gone() {
@@ -415,4 +419,251 @@ fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
             other => panic!("expected BrokenPipe error after disconnect, got {other:?}"),
         }
     });
+}
+
+#[test]
+fn dropping_waiting_call_after_table_pop_cancels_waker_before_complete() {
+    use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+    use std::task::Wake;
+
+    struct TrackingWake {
+        wakes: StdArc<AtomicUsize>,
+        drops: StdArc<AtomicUsize>,
+    }
+
+    impl Wake for TrackingWake {
+        fn wake(self: StdArc<Self>) {
+            self.wakes.fetch_add(1, StdOrdering::AcqRel);
+        }
+    }
+
+    impl Drop for TrackingWake {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, StdOrdering::AcqRel);
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let table = std::sync::Arc::new(CallTable::default());
+        let mut waiting = table.wait().unwrap();
+        waiting.disable_spin();
+        let number = waiting.number;
+
+        let wakes = StdArc::new(AtomicUsize::new(0));
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let waker = Waker::from(StdArc::new(TrackingWake {
+            wakes: StdArc::clone(&wakes),
+            drops: StdArc::clone(&drops),
+        }));
+        assert!(
+            Pin::new(&mut waiting)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(waker);
+
+        // Simulate `t4-client-reader` popping the entry in `CallTable::answer` right before
+        // the caller cancels/drops `WaitingCall` (`CR-D-43`).
+        let popped = table
+            .calls()
+            .waiting
+            .remove(&number)
+            .expect("call registered");
+        assert_eq!(drops.load(StdOrdering::Acquire), 0);
+
+        drop(waiting);
+        assert_eq!(
+            drops.load(StdOrdering::Acquire),
+            1,
+            "WaitingCall::drop must cancel and drop its registered waker immediately"
+        );
+
+        popped
+            .completion
+            .complete(Ok(OwnerFrame::Committed { call: number }));
+        assert_eq!(
+            wakes.load(StdOrdering::Acquire),
+            0,
+            "completing a cancelled call must never invoke the cancelled waker"
+        );
+    });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn dropping_final_owner_connection_under_waker_lock_does_not_deadlock() {
+    use std::sync::mpsc as std_mpsc;
+    use std::task::Wake;
+    use std::time::Duration;
+
+    struct LockingWake {
+        lock: std::sync::Arc<std::sync::Mutex<()>>,
+        entered: std_mpsc::Sender<()>,
+    }
+
+    impl Wake for LockingWake {
+        fn wake(self: std::sync::Arc<Self>) {
+            let _ = self.entered.send(());
+            let _guard = self.lock.lock().unwrap();
+        }
+    }
+
+    let (mut owner_end, client_end) = UnixStream::pair().unwrap();
+    let socket = FrameSocket::new(client_end).unwrap();
+    socket.set_read_timeout(Some(FrameSocket::RECHECK)).unwrap();
+    let frames = FrameReceiver::new(socket.try_clone().unwrap());
+    let connection = std::sync::Arc::new(
+        OwnerConnection::start(socket, frames, None, Arc::new(FetchRuns::default()), 1).unwrap(),
+    );
+    let mut waiting = connection
+        .send_call(|call| ClientFrame::Finish { call, read: 1 })
+        .unwrap();
+    waiting.disable_spin();
+    let call_number = waiting.number;
+
+    let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let (entered_tx, entered_rx) = std_mpsc::channel();
+    let waker = Waker::from(std::sync::Arc::new(LockingWake {
+        lock: std::sync::Arc::clone(&lock),
+        entered: entered_tx,
+    }));
+    assert!(
+        Pin::new(&mut waiting)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(waker);
+
+    let (drop_now_tx, drop_now_rx) = std_mpsc::channel();
+    let (drop_done_tx, drop_done_rx) = std_mpsc::channel();
+    let dropper_lock = std::sync::Arc::clone(&lock);
+    let dropper = std::thread::spawn(move || {
+        let _guard = dropper_lock.lock().unwrap();
+        drop_now_rx.recv().unwrap();
+        drop(connection);
+        drop_done_tx.send(()).unwrap();
+    });
+
+    owner_end
+        .write_all(&OwnerFrame::Committed { call: call_number }.encode())
+        .unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("t4-client-reader did not enter inline waker");
+    drop_now_tx.send(()).unwrap();
+
+    drop_done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("final OwnerConnection::drop deadlocked against reader waker lock (MC-7)");
+    dropper.join().unwrap();
+    drop(owner_end);
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn owner_frames_fails_unanswered_calls_after_call_timeout_unless_socket_makes_progress() {
+    use std::time::Duration;
+
+    // 1. Active owner streaming `DiskRead` frames resets the silence deadline.
+    let (mut active_owner, client_end) = UnixStream::pair().unwrap();
+    let client_socket = FrameSocket::new(client_end).unwrap();
+    client_socket
+        .set_read_timeout(Some(Duration::from_millis(15)))
+        .unwrap();
+    let calls = std::sync::Arc::new(CallTable::default());
+    let mut waiting = calls.wait().unwrap();
+    let call_num = waiting.number;
+    let reader = OwnerFrames {
+        frames: FrameReceiver::new(client_socket),
+        calls: std::sync::Arc::clone(&calls),
+        lent: std::sync::Arc::new(LentSpans::default()),
+        reads: Arc::new(FetchRuns::default()),
+        call_timeout: Duration::from_millis(70),
+        traffic: std::sync::Arc::new(Traffic::default()),
+    };
+    let reader_thread = thread::spawn(move || reader.run());
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(30));
+        active_owner
+            .write_all(
+                &OwnerFrame::DiskRead {
+                    drive: 0,
+                    bytes: 4096,
+                    phase: IoPhase::Started,
+                }
+                .encode(),
+            )
+            .unwrap();
+    }
+    assert!(
+        !calls.owner_gone(),
+        "owner socket byte progress must keep unanswered calls alive"
+    );
+    active_owner
+        .write_all(&OwnerFrame::Committed { call: call_num }.encode())
+        .unwrap();
+    drop(active_owner);
+    reader_thread.join().unwrap();
+    assert_eq!(
+        Pin::new(&mut waiting)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .map(Result::unwrap),
+        Poll::Ready(OwnerFrame::Committed { call: call_num })
+    );
+
+    // 2. Complete owner silence past `call_timeout` fails unanswered calls and shuts the socket.
+    let (_stalled_owner, stalled_client) = UnixStream::pair().unwrap();
+    let stalled_socket = FrameSocket::new(stalled_client).unwrap();
+    stalled_socket
+        .set_read_timeout(Some(Duration::from_millis(15)))
+        .unwrap();
+    let stalled_calls = std::sync::Arc::new(CallTable::default());
+    let mut stalled_waiting = stalled_calls.wait().unwrap();
+    let stalled_reader = OwnerFrames {
+        frames: FrameReceiver::new(stalled_socket),
+        calls: std::sync::Arc::clone(&stalled_calls),
+        lent: std::sync::Arc::new(LentSpans::default()),
+        reads: Arc::new(FetchRuns::default()),
+        call_timeout: Duration::from_millis(60),
+        traffic: std::sync::Arc::new(Traffic::default()),
+    };
+    let stalled_thread = thread::spawn(move || stalled_reader.run());
+    stalled_thread.join().unwrap();
+    assert!(stalled_calls.owner_gone());
+    match Pin::new(&mut stalled_waiting).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(Err(Error::Io(err))) => assert_eq!(err.kind(), io::ErrorKind::BrokenPipe),
+        other => panic!("expected BrokenPipe after owner call silence timeout, got {other:?}"),
+    }
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn an_unanswered_finish_probe_closes_a_silent_connection() {
+    let (peer, client) = UnixStream::pair().unwrap();
+    let socket = FrameSocket::new(client).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(15)))
+        .unwrap();
+    let frames = FrameReceiver::new(socket.try_clone().unwrap());
+    let connection = OwnerConnection::start_with_call_timeout(
+        socket,
+        frames,
+        None,
+        Arc::new(FetchRuns::default()),
+        1,
+        Duration::from_millis(60),
+    )
+    .unwrap();
+    let finish = connection
+        .send_deferred_call(|call| ClientFrame::Finish { call, read: 1 })
+        .unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut frames = FrameReceiver::new(FrameSocket::new(peer).unwrap());
+    let mut next =
+        || ClientFrame::decode(frames.receive(FrameSocket::MOST_BYTES).unwrap().unwrap()).unwrap();
+    assert!(matches!(next(), ClientFrame::Finish { .. }));
+    assert!(matches!(next(), ClientFrame::KnownSize { .. }));
+    assert!(pollster::block_on(finish).is_err());
+    assert!(connection.owner_gone());
 }

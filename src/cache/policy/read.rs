@@ -808,4 +808,70 @@ mod tests {
         })
         .budget_ms(100);
     }
+
+    #[test]
+    fn fetch_runs_default_and_racing_plans_always_validate() {
+        const PATHS: [&[u8]; 4] = [b"", b"dir/data.bin", b"t/part.parquet", b"t/part.vortex"];
+        const INTENTS: [Option<ReadIntent>; 4] = [
+            None,
+            Some(ReadIntent::Latency),
+            Some(ReadIntent::Throughput),
+            Some(ReadIntent::Warm),
+        ];
+
+        arbtest::arbtest(|u| {
+            let total_blocks = u.int_in_range(0u32..=20)?;
+            let file_size = if total_blocks == 0 {
+                0
+            } else {
+                u64::from(total_blocks - 1) * MIB + u.int_in_range(1..=MIB)?
+            };
+            let first = if total_blocks == 0 {
+                0
+            } else {
+                u.int_in_range(0..=total_blocks - 1)?
+            };
+            let len = if total_blocks == 0 {
+                0
+            } else {
+                u.int_in_range(0..=total_blocks - first)? as usize
+            };
+            let mut sources = Vec::with_capacity(len);
+            for _ in 0..len {
+                let source = match u.choose_index(4)? {
+                    0 => BlockSource::Memory,
+                    1 => BlockSource::Disk,
+                    2 => BlockSource::Remote,
+                    _ => BlockSource::InFlight {
+                        requests: u.int_in_range(1u32..=4)?,
+                    },
+                };
+                sources.push(source);
+            }
+
+            let max_asked_start = (u64::from(first) * MIB).min(file_size);
+            let min_asked_end = (u64::from(first + len as u32) * MIB).min(file_size);
+            let asked_start = u.int_in_range(max_asked_start..=min_asked_end)?;
+            let asked_end = u.int_in_range(asked_start..=min_asked_end)?;
+            let path = PATHS[u.choose_index(PATHS.len())?];
+            let intent = INTENTS[u.choose_index(INTENTS.len())?];
+            let located =
+                LocatedRead::new(path, file_size, asked_start..asked_end, intent, first, &sources);
+
+            let default_plan = FetchRuns::default().plan(&located);
+            assert!(
+                located.validate(&default_plan).is_some(),
+                "FetchRuns::default() produced an invalid plan {default_plan:?} for {located:?}"
+            );
+
+            let race = NonZeroU8::new(u.int_in_range(1u8..=4)?).unwrap();
+            let raced_plan = FetchRuns::racing_footers(race).plan(&located);
+            assert!(
+                located.validate(&raced_plan).is_some(),
+                "FetchRuns::racing_footers({race}) produced an invalid plan {raced_plan:?} for {located:?}"
+            );
+            Ok(())
+        })
+        .budget_ms(100);
+    }
 }

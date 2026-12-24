@@ -4,15 +4,14 @@ use crate::io::aligned_buf::AlignedBuf;
     feature = "simulation",
     all(feature = "shuttle", any(test, t4_simulated))
 ))]
-use crate::io::common::BackendLoop;
+use crate::io::backend_loop::BackendLoop;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
-use crate::io::common::IoDriver;
-#[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
-use crate::io::io_task::worker_disconnected_error;
+use crate::io::backend_loop::IoDriver;
 use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerRequest};
 use crate::io::sync::Arc;
 use crate::io::sync::mpsc;
 use crate::io::sync::thread::{self, JoinHandle};
+use crate::io::waker_relay::WakerRelay;
 use crate::{Error, Result};
 use core::fmt;
 use std::num::NonZeroU32;
@@ -23,10 +22,11 @@ use crate::io::new_backend;
 
 /// The last clone's drop joins the thread, so its files are closed once the drop returns.
 #[derive(Clone)]
-pub struct IoWorker {
+pub(crate) struct IoWorker {
     // Before `_thread`, so it drops first: the worker sees its channel close before the join.
     tx: mpsc::Sender<WorkerRequest>,
     queue_depth: NonZeroU32,
+    read_waker: Arc<WakerRelay>,
     #[cfg(feature = "simulation")]
     sim: Option<crate::sim::SimWorkerNotify>,
     _thread: Arc<WorkerThread>,
@@ -78,7 +78,7 @@ struct WorkerThread {
     thread: Option<JoinHandle<()>>,
     _unlock: Arc<UnlockOnDrop>,
     #[cfg(all(unix, test))]
-    read_gate: Option<Arc<crate::io::common::ReadGate>>,
+    read_gate: Option<Arc<crate::io::backend_loop::ReadGate>>,
     #[cfg(feature = "simulation")]
     _sim_worker: Option<crate::sim::SimIoWorkerRegistration>,
 }
@@ -105,7 +105,7 @@ impl IoWorker {
         feature = "simulation",
         all(feature = "shuttle", any(test, t4_simulated))
     )))]
-    pub fn new(_queue_depth: NonZeroU32, _files: Vec<OpenFile>) -> Result<Self> {
+    pub(crate) fn new(_queue_depth: NonZeroU32, _files: Vec<OpenFile>) -> Result<Self> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
     }
 
@@ -114,7 +114,7 @@ impl IoWorker {
         feature = "simulation",
         all(feature = "shuttle", any(test, t4_simulated))
     ))]
-    pub fn new(queue_depth: NonZeroU32, files: Vec<OpenFile>) -> Result<Self> {
+    pub(crate) fn new(queue_depth: NonZeroU32, files: Vec<OpenFile>) -> Result<Self> {
         if files.is_empty() {
             return Err(Error::InvalidArgument("an I/O worker needs a file"));
         }
@@ -158,6 +158,7 @@ impl IoWorker {
         Ok(Self {
             tx,
             queue_depth,
+            read_waker: Arc::new(WakerRelay::inline()),
             sim: Some(notify),
             _thread: Arc::new(WorkerThread {
                 thread: None,
@@ -181,7 +182,7 @@ impl IoWorker {
     }
 
     #[cfg(all(unix, test))]
-    pub(crate) fn pausing_next_read(&self) -> crate::io::common::ReadPause {
+    pub(crate) fn pausing_next_read(&self) -> crate::io::backend_loop::ReadPause {
         self._thread
             .read_gate
             .as_ref()
@@ -195,21 +196,33 @@ impl IoWorker {
         unlock_on_drop: UnlockOnDrop,
         backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<BackendLoop<D>> + Send + 'static,
     ) -> Result<Self> {
+        struct CloseRelayOnDrop(Arc<WakerRelay>);
+
+        impl Drop for CloseRelayOnDrop {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
         let unlock = Arc::new(unlock_on_drop);
         let worker_unlock = Arc::clone(&unlock);
+        let read_waker = Arc::new(WakerRelay::new("t4-io-waker"));
+        let worker_waker = Arc::clone(&read_waker);
         #[cfg(all(unix, test))]
-        let read_gate = Arc::new(crate::io::common::ReadGate::default());
+        let read_gate = Arc::new(crate::io::backend_loop::ReadGate::default());
         #[cfg(all(unix, test))]
         let worker_read_gate = Arc::clone(&read_gate);
 
         let thread = thread::Builder::new()
             .name("t4-io-worker".into())
             .spawn(move || {
-                // Declared before `backend` so `backend` (and its files/ring) drops completely
-                // before `worker_unlock` drops.
+                // Declared before `_close_waker` and `backend` so `backend` drains and posts all
+                // completions first, `_close_waker` detaches the relay channel next, and
+                // `worker_unlock` releases file locks last.
                 let _unlock = worker_unlock;
+                let _close_waker = CloseRelayOnDrop(worker_waker);
                 #[cfg_attr(not(all(unix, test)), allow(unused_mut))]
                 let mut backend = match backend(rx) {
                     Ok(backend) => {
@@ -230,6 +243,7 @@ impl IoWorker {
             Ok(Ok(())) => Ok(Self {
                 tx,
                 queue_depth,
+                read_waker,
                 #[cfg(feature = "simulation")]
                 sim: None,
                 _thread: Arc::new(WorkerThread {
@@ -243,18 +257,26 @@ impl IoWorker {
             }),
             Ok(Err(err)) => {
                 let _ = thread.join();
+                read_waker.close();
                 Err(err)
             }
             Err(_) => {
                 let _ = thread.join();
-                Err(worker_disconnected_error())
+                read_waker.close();
+                Err(Error::worker_disconnected())
             }
         }
     }
 
-    pub fn read_at(&self, buf: AlignedBuf, at: FilePosition) -> Result<FileReadTask> {
+    pub(crate) fn read_at(&self, buf: AlignedBuf, at: FilePosition) -> Result<FileReadTask> {
+        match self.read_waker.try_start() {
+            Ok(true) => {}
+            Ok(false) => return Err(Error::worker_disconnected()),
+            Err(err) => return Err(Error::Io(err)),
+        }
         FileReadTask::submit(
             &self.tx,
+            Some(Arc::clone(&self.read_waker)),
             #[cfg(feature = "simulation")]
             self.sim.clone(),
             buf,
@@ -262,7 +284,7 @@ impl IoWorker {
         )
     }
 
-    pub fn write(&self, writes: Vec<PageWrite>) -> Result<FileWriteTask> {
+    pub(crate) fn write(&self, writes: Vec<PageWrite>) -> Result<FileWriteTask> {
         if writes.is_empty() {
             return Ok(FileWriteTask::ready(Ok(())));
         }
@@ -274,7 +296,11 @@ impl IoWorker {
         )
     }
 
-    pub async fn read_exact_at(&self, buf: AlignedBuf, at: FilePosition) -> Result<AlignedBuf> {
+    pub(crate) async fn read_exact_at(
+        &self,
+        buf: AlignedBuf,
+        at: FilePosition,
+    ) -> Result<AlignedBuf> {
         let expected = buf.len();
         let (buf, n) = self.read_at(buf, at)?.await?;
         if n != expected {
@@ -597,7 +623,7 @@ mod test {
     #[cfg(unix)]
     #[test]
     fn early_worker_exit_keeps_file_lock_until_owner_drops() {
-        use crate::io::common::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+        use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
         use crate::io::file_system::FileSystem;
         use crate::io::io_task::WorkerRequest;
         use crate::io::sync::mpsc;
@@ -719,7 +745,7 @@ mod test {
         use std::task::{Context, Poll, Wake, Waker};
         use std::time::{Duration, Instant};
 
-        use crate::io::common::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+        use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
         use crate::io::file_system::FileSystem;
         use crate::io::io_task::WorkerRequest;
         use crate::io::sync::mpsc;
@@ -815,7 +841,7 @@ mod test {
         release_tx.send(()).unwrap();
         assert_eq!(
             done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            ("t4-io-worker".into(), false)
+            ("t4-io-waker".into(), false)
         );
         drop(task);
 
@@ -827,5 +853,193 @@ mod test {
         probe
             .try_lock()
             .expect("flock must release after self-drop teardown");
+    }
+
+    #[cfg(all(unix, not(feature = "shuttle")))]
+    #[test]
+    fn final_worker_drop_under_executor_lock_never_deadlocks_with_inflight_read_waker() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Mutex as StdMutex, mpsc as std_mpsc};
+        use std::task::{Context, Wake, Waker};
+        use std::time::Duration;
+
+        use crate::io::file_system::FileSystem;
+
+        struct LockingWake {
+            lock: Arc<StdMutex<()>>,
+            entered: std_mpsc::Sender<()>,
+            finished: std_mpsc::Sender<()>,
+        }
+
+        impl Wake for LockingWake {
+            fn wake(self: Arc<Self>) {
+                self.entered.send(()).unwrap();
+                let _guard = self.lock.lock().unwrap();
+                self.finished.send(()).unwrap();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mc6.cache");
+        let fs = FileSystem::default();
+        let file = fs.open_cache_file(&path, false).unwrap();
+        file.set_size(PAGE_SIZE_U64).unwrap();
+        file.try_lock().unwrap();
+        let worker = IoWorker::new(std::num::NonZeroU32::MIN, vec![file]).unwrap();
+        let pause = worker.pausing_next_read();
+        let buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        let mut read = Box::pin(worker.read_at(buf, FilePosition::new(0, 0)).unwrap());
+        pause.wait_until_started();
+
+        let lock = Arc::new(StdMutex::new(()));
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let (finished_tx, finished_rx) = std_mpsc::channel();
+        let waker = Waker::from(Arc::new(LockingWake {
+            lock: Arc::clone(&lock),
+            entered: entered_tx,
+            finished: finished_tx,
+        }));
+        assert!(
+            Pin::as_mut(&mut read)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(waker);
+
+        // Hold the executor task mutex while dropping the final `IoWorker` handle, releasing the
+        // paused read so `t4-io-waker` enters `LockingWake::wake` and blocks on `lock`.
+        let (locked_tx, locked_rx) = std_mpsc::channel();
+        let (drop_done_tx, drop_done_rx) = std_mpsc::channel();
+        let (unlock_lock_tx, unlock_lock_rx) = std_mpsc::channel();
+        let lock_for_dropper = Arc::clone(&lock);
+        let dropper = std::thread::spawn(move || {
+            let guard = lock_for_dropper.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            drop(worker);
+            drop_done_tx.send(()).unwrap();
+            unlock_lock_rx.recv().unwrap();
+            drop(guard);
+        });
+
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        pause.resume();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t4-io-waker must enter foreign waker");
+
+        // Even while `LockingWake` is blocked on `lock`, `drop(worker)` must return promptly and
+        // `UnlockOnDrop` must already have unlocked the cache file.
+        drop_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("final IoWorker drop must not deadlock on blocked foreign waker");
+        let probe = fs.open_existing(&path, true).unwrap();
+        probe
+            .try_lock()
+            .expect("cache file flock must be unlocked before caller releases executor lock");
+
+        unlock_lock_tx.send(()).unwrap();
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("relay thread finishes wake once executor lock releases");
+        dropper.join().unwrap();
+
+        let (completed_buf, read_len) = block_on(read).unwrap();
+        assert_eq!(read_len, completed_buf.len());
+    }
+
+    #[cfg(all(feature = "simulation", not(feature = "shuttle")))]
+    #[test]
+    fn unaligned_direct_io_short_read_returns_eof_instead_of_einval() {
+        use std::num::NonZeroU32;
+        use std::path::Path;
+
+        use crate::sim::Simulation;
+
+        let sim = Simulation::new(42);
+        let fs = sim.file_system();
+
+        // 1. 137-byte direct-I/O file read with 4096-byte page returns 137 bytes / UnexpectedEof.
+        let short_path = Path::new("cr-d-42-direct-137");
+        fs.write(short_path, &[0x5a; 137]).unwrap();
+        let short_file = fs.open_cache_file(short_path, true).unwrap();
+
+        // 2. 4233-byte (4096 + 137) direct-I/O file read with 8192-byte buffer resumes the
+        //    first aligned page and stops cleanly after the 137-byte unaligned tail.
+        let tail_path = Path::new("cr-d-42-direct-4233");
+        let tail_expected: Vec<u8> = (0..(PAGE_SIZE + 137)).map(|i| (i % 251) as u8).collect();
+        fs.write(tail_path, &tail_expected).unwrap();
+        let tail_file = fs.open_cache_file(tail_path, true).unwrap();
+
+        let worker =
+            IoWorker::new(NonZeroU32::new(2).unwrap(), vec![short_file, tail_file]).unwrap();
+
+        let buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        let (read_buf, n) = block_on(worker.read_at(buf, FilePosition::new(0, 0)).unwrap())
+            .expect("direct read at unaligned EOF must return byte count, not EINVAL");
+        assert_eq!(n, 137);
+        assert_eq!(&read_buf.as_slice()[..137], &[0x5a; 137]);
+
+        let exact_buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        let err = block_on(worker.read_exact_at(exact_buf, FilePosition::new(0, 0))).unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof, got {err:?}"
+        );
+
+        let two_pages = NonZeroU32::new(2 * PAGE_SIZE as u32).unwrap();
+        let multi_buf = AlignedBuf::new_zeroed(two_pages).unwrap();
+        let (multi_buf, multi_n) =
+            block_on(worker.read_at(multi_buf, FilePosition::new(1, 0)).unwrap()).unwrap();
+        assert_eq!(multi_n, PAGE_SIZE + 137);
+        assert_eq!(&multi_buf.as_slice()[..multi_n], tail_expected.as_slice());
+    }
+
+    #[cfg(all(feature = "simulation", not(feature = "shuttle")))]
+    #[test]
+    fn short_transfers_respect_buffered_vs_direct_io_file_mode() {
+        use std::num::NonZeroU32;
+        use std::path::Path;
+
+        use crate::sim::Simulation;
+
+        let sim = Simulation::new(60);
+        let fs = sim.file_system();
+        let buffered_path = Path::new("cr-d-60-buffered");
+        fs.write(buffered_path, &[0x5a; PAGE_SIZE]).unwrap();
+        let buffered = fs.open_cache_file(buffered_path, false).unwrap();
+        let direct_path = Path::new("cr-d-60-direct");
+        let direct = fs.open_cache_file(direct_path, true).unwrap();
+        let worker = IoWorker::new(NonZeroU32::new(2).unwrap(), vec![buffered, direct]).unwrap();
+
+        // 1. A positive unaligned short read on a buffered (`direct_io = false`) file must
+        //    resubmit and finish reading the remaining bytes instead of returning `UnexpectedEof`.
+        sim.short_read_next_chunk(137);
+        let buf = block_on(worker.read_exact_at(
+            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            FilePosition::new(0, 0),
+        ))
+        .expect("buffered short read must resume to full 4 KiB page");
+        assert_eq!(buf.as_slice(), &[0x5a; PAGE_SIZE]);
+
+        // 2. A positive unaligned short write on a direct (`direct_io = true`) file cannot
+        //    resubmit an unaligned tail under `O_DIRECT` and must fail with `WriteZero` rather
+        //    than submitting an invalid unaligned SQE (`EINVAL`).
+        sim.short_write_next_chunk(137);
+        let mut page = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        page.as_mut_slice().fill(0x42);
+        let err = block_on(
+            worker
+                .write(vec![PageWrite {
+                    buf: page,
+                    at: FilePosition::new(1, PAGE_SIZE as u64),
+                }])
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::WriteZero),
+            "expected WriteZero on unaligned O_DIRECT short write, got {err:?}"
+        );
     }
 }

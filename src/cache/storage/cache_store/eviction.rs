@@ -95,7 +95,9 @@ impl Tiers {
             if victims.is_empty() {
                 return None;
             }
-            self.evict_memory_victims(&victims);
+            if !self.evict_memory_victims(&victims) {
+                break;
+            }
         }
         self.memory.allocate()
     }
@@ -139,33 +141,50 @@ impl Tiers {
         (chunk_count as usize / 16).clamp(1, Self::EVICTION_BATCH)
     }
 
-    fn evict_memory_victims(&self, victims: &[MemoryVictim]) {
-        #[cfg(feature = "simulation")]
+    /// Returns `true` when another synchronous eviction round could still free a memory chunk
+    /// immediately (either because this round synchronously unpublished at least one chunk, or
+    /// because every picked victim bit was already stale so zero async `ToDisk` writes or
+    /// full-queue returns occurred).
+    fn evict_memory_victims(&self, victims: &[MemoryVictim]) -> bool {
         let mut enqueued_for_disk = false;
+        let mut returned_full = false;
+        let mut unpublished_any = false;
         for victim in victims {
             match (victim.action(), &self.disk) {
                 (VictimAction::Drop, _) | (_, None) => {
-                    self.evict_from_memory(victim.chunk());
+                    unpublished_any |= self.evict_from_memory(victim.chunk());
+                }
+                (VictimAction::ToDisk, Some(disk)) if !disk.files.takes_a_block() => {
+                    unpublished_any |= self.evict_from_memory(victim.chunk());
                 }
                 (VictimAction::ToDisk, Some(disk)) => {
                     if let Some(held) = self.memory.pin_for_eviction(victim.chunk()) {
+                        if disk
+                            .files
+                            .log()
+                            .is_some_and(|log| !log.knows_version(held.block().file_version()))
+                        {
+                            unpublished_any |= self.evict_memory_reader(held);
+                            continue;
+                        }
                         match disk.pending.enqueue_victim(held.chunk(), held.block()) {
                             super::disk_writer::VictimEnqueue::Queued => {
-                                #[cfg(feature = "simulation")]
-                                {
-                                    enqueued_for_disk = true;
-                                }
+                                enqueued_for_disk = true;
                             }
                             super::disk_writer::VictimEnqueue::Full => {
-                                self.placement
-                                    .on_admit(Tier::Memory, held.chunk(), held.block());
+                                if !disk.files.takes_a_block() {
+                                    unpublished_any |= self.evict_memory_reader(held);
+                                } else {
+                                    returned_full = true;
+                                    self.placement.on_admit(
+                                        Tier::Memory,
+                                        held.chunk(),
+                                        held.block(),
+                                    );
+                                }
                             }
                             super::disk_writer::VictimEnqueue::Closed => {
-                                self.forget_if_closed(
-                                    held.unpublish(),
-                                    held.block(),
-                                    Location::Memory(victim.chunk()),
-                                );
+                                unpublished_any |= self.evict_memory_reader(held);
                             }
                         }
                     }
@@ -176,9 +195,12 @@ impl Tiers {
         if enqueued_for_disk && let Some(disk) = &self.disk {
             disk.pending.auto_step_if_enabled();
         }
+        unpublished_any || (!enqueued_for_disk && !returned_full)
     }
 
-    /// Gives back the victims it couldn't move, for memory to keep.
+    /// Moves victims and landed blocks to disk; when disk is closed, out of headroom, or returns a
+    /// write/log failure, memory victims are unpublished and evicted rather than returned to
+    /// freeze a full `MemoryPool`.
     pub(super) async fn write_disk_batch(&self, batch: Vec<PendingWrite>) {
         let mut batch_victims = super::disk_writer::UnwindVictims::new(self, &batch);
         let files = &self.disk().files;
@@ -202,19 +224,24 @@ impl Tiers {
                 .log()
                 .is_some_and(|log| !log.knows_version(moving.block().file_version()))
             {
-                self.discard_unlogged(moving);
+                self.discard_unwritten(moving);
                 continue;
             }
-            let writer = if !files.chunks().is_closed() && headroom.has_free_space() {
-                self.allocate_disk_chunk(files)
-                    .filter(|writer| headroom.try_reserve(writer.position().file()))
-            } else {
-                None
-            };
-            let Some(writer) = writer else {
+            if files.chunks().is_closed() || !headroom.has_free_space() {
+                self.discard_unwritten(moving);
+                continue;
+            }
+            let Some(writer) = self.allocate_disk_chunk(files) else {
+                // Disk is open and has headroom; only transient reader pins on every disk chunk
+                // (or a policy declining disk eviction) prevented allocation.
                 self.leave_unmoved(moving, &mut kept);
                 continue;
             };
+            if !headroom.try_reserve(writer.position().file()) {
+                drop(writer);
+                self.discard_unwritten(moving);
+                continue;
+            }
             let hold = writer.hold_for_write(files.chunks());
             let buf = match &moving {
                 DiskMove::Victim(victim) => victim.lend_for_write(&self.memory, hold),
@@ -226,10 +253,10 @@ impl Tiers {
             });
             moves.push((moving, writer));
         }
-        let leave_all = |moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>)>,
-                         kept: &mut Vec<(ChunkId, BlockKey)>| {
-            for (moving, _) in moves {
-                self.leave_unmoved(moving, kept);
+        let discard_all = |moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>)>| {
+            for (moving, writer) in moves {
+                drop(writer);
+                self.discard_unwritten(moving);
             }
         };
         let frees_logged = files.log().is_none_or(|log| {
@@ -242,15 +269,19 @@ impl Tiers {
                 .is_ok()
         });
         if !frees_logged {
+            drop(writes);
             drop(headroom);
             files.chunks().close();
-            leave_all(moves, &mut kept);
+            discard_all(moves);
+            for (chunk, block) in kept.drain(..) {
+                self.drop_memory_block(chunk, block);
+            }
             batch_victims.return_kept(kept);
             return;
         }
         if writes.is_empty() {
             drop(headroom);
-            leave_all(moves, &mut kept);
+            debug_assert!(moves.is_empty());
             self.compact_log_if_needed();
             batch_victims.return_kept(kept);
             return;
@@ -259,7 +290,7 @@ impl Tiers {
         let write_ok = files.write_batch(writes).await.is_ok();
         drop(headroom);
         if !write_ok {
-            leave_all(moves, &mut kept);
+            discard_all(moves);
             self.compact_log_if_needed();
             batch_victims.return_kept(kept);
             return;
@@ -309,7 +340,7 @@ impl Tiers {
             self.leave_uncached(landed);
         }
         for moving in retired_unlogged {
-            self.discard_unlogged(moving);
+            self.discard_unwritten(moving);
         }
         for (chunk, block) in admitted {
             self.placement.on_admit(Tier::Disk, chunk, block);
@@ -318,14 +349,10 @@ impl Tiers {
         batch_victims.return_kept(kept);
     }
 
-    fn discard_unlogged(&self, moving: DiskMove<'_>) {
+    fn discard_unwritten(&self, moving: DiskMove<'_>) {
         match moving {
             DiskMove::Victim(victim) => {
-                self.forget_if_closed(
-                    victim.unpublish(),
-                    victim.block(),
-                    Location::Memory(victim.chunk()),
-                );
+                self.evict_memory_reader(victim);
             }
             DiskMove::Landed(landed) => self.leave_uncached(landed),
         }
@@ -351,12 +378,20 @@ impl Tiers {
         let Some(victim) = self.memory.pin_for_eviction(chunk) else {
             return false;
         };
-        self.forget_if_closed(victim.unpublish(), victim.block(), Location::Memory(chunk))
+        self.evict_memory_reader(victim)
+    }
+
+    pub(super) fn evict_memory_reader(&self, victim: MemoryChunkReader<'_>) -> bool {
+        self.forget_if_closed(
+            victim.unpublish(),
+            victim.block(),
+            Location::Memory(victim.chunk()),
+        )
     }
 
     pub(super) fn drop_memory_block(&self, chunk: ChunkId, block: BlockKey) {
         if let Some(held) = self.memory.read(chunk, block) {
-            self.forget_if_closed(held.unpublish(), block, Location::Memory(chunk));
+            self.evict_memory_reader(held);
         }
     }
 
@@ -420,5 +455,259 @@ impl DiskMove<'_> {
             Self::Victim(victim) => victim.block(),
             Self::Landed(landed) => landed.block(),
         }
+    }
+}
+
+#[cfg(all(test, any(unix, feature = "shuttle")))]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(not(feature = "shuttle"))]
+    use pollster::block_on;
+    #[cfg(feature = "shuttle")]
+    use shuttle::future::block_on;
+
+    use super::*;
+    use crate::cache::BLOCK_SIZE_U64;
+    use crate::cache::policy::{
+        Admit, BlockRead, ClockPolicy, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, Tier,
+    };
+    use crate::cache::storage::DiskFile;
+    use crate::io::file_system::FileSystem;
+    use crate::io::sync::{Arc, thread};
+
+    struct CountingToDiskPolicy {
+        inner: ClockPolicy,
+        picks: AtomicUsize,
+    }
+
+    impl PlacementPolicy for CountingToDiskPolicy {
+        fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+            self.inner.on_memory_hit(chunk, read);
+        }
+
+        fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+            self.inner.on_disk_hit(chunk, read)
+        }
+
+        fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+            self.inner.on_remote_read(read)
+        }
+
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+            self.inner.on_admit(tier, chunk, block);
+        }
+
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            self.picks.fetch_add(1, Ordering::AcqRel);
+            self.inner.pick_memory_victims(count)
+        }
+
+        fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+            self.inner.pick_disk_victims(count)
+        }
+
+        fn spill_to_disk_when_memory_full(&self) -> bool {
+            true
+        }
+    }
+
+    fn open_test_disk(fs: &FileSystem, path: &Path, chunks: u32) -> CacheFiles {
+        CacheFiles::open(
+            fs,
+            &[DiskFile::new(
+                path.to_path_buf(),
+                u64::from(chunks) * BLOCK_SIZE_U64,
+            )],
+            None,
+            NonZeroU32::new(8).unwrap(),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn degraded_two_tier_evicts_memory_victims_and_bounds_async_eviction_rounds() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let fs = FileSystem::default();
+            #[cfg(not(feature = "shuttle"))]
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(not(feature = "shuttle"))]
+            let cache_path = dir.path().join("a1-degraded.cache");
+            #[cfg(feature = "shuttle")]
+            let cache_path = std::path::PathBuf::from("a1-degraded.cache");
+
+            let mem_chunks = NonZeroU32::new(4).unwrap();
+            let disk_chunks = NonZeroU32::new(8).unwrap();
+            let disk = open_test_disk(&fs, &cache_path, disk_chunks.get());
+            let policy = Arc::new(CountingToDiskPolicy {
+                inner: ClockPolicy::new(mem_chunks, disk_chunks),
+                picks: AtomicUsize::new(0),
+            });
+            let cache = ObjectCache::open(
+                mem_chunks,
+                Some(disk),
+                Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+                None,
+                crate::io::time::Clock::default(),
+                #[cfg(feature = "simulation")]
+                None,
+            )
+            .unwrap();
+
+            let fill_one = |name: &[u8], byte: u8| {
+                let file = cache.resolve(name, Some("v1"), 4096).unwrap();
+                let reads = FetchRuns::default();
+                let (mut read, mut work) = cache.start_read(&file, 0..4096, None, &reads);
+                if let Some(held) = work.locate(&mut read).unwrap() {
+                    let gets = held.run().planned_by(&reads, &file, None);
+                    work.take_gets(&mut read, held, &gets);
+                }
+                let fetches = read.fetches().to_vec();
+                for fetch in &fetches {
+                    let mut blocks = cache.receive(&mut read, fetch.clone()).unwrap();
+                    let payload = vec![byte; 4096];
+                    block_on(blocks.land(payload.as_slice())).unwrap();
+                    block_on(blocks.finish()).unwrap();
+                }
+                assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+                fetches.len()
+            };
+
+            // Fill all 4 memory chunks.
+            for idx in 0..4u8 {
+                assert_eq!(fill_one(&[b'a', idx], idx + 1), 1);
+            }
+            assert_eq!(policy.picks.load(Ordering::Acquire), 0);
+
+            // 1. Healthy two-tier eviction queues 1 async `ToDisk` round without sweeping 4x.
+            assert_eq!(fill_one(b"healthy-5", 0x55), 1);
+            assert_eq!(
+                policy.picks.load(Ordering::Acquire),
+                1,
+                "async ToDisk queue must not spin through all 4 EVICTION_ROUNDS"
+            );
+            cache.wait_for_disk_writes();
+
+            // 2. Once disk closes (e.g. log compaction failure), memory victims degrade to
+            //    synchronous eviction so fresh blocks continue caching and hitting in RAM!
+            cache.tiers.disk().files.chunks().close();
+            for step in 0..12u8 {
+                let name = [b'd', step];
+                assert_eq!(fill_one(&name, 0x80 + step), 1);
+                assert_eq!(
+                    fill_one(&name, 0x80 + step),
+                    0,
+                    "degraded two-tier cache froze RAM instead of admitting fresh block {step}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn degraded_two_tier_full_pinned_memory_coalesces_concurrent_readers_via_passing() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let fs = FileSystem::default();
+            #[cfg(not(feature = "shuttle"))]
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(not(feature = "shuttle"))]
+            let cache_path = dir.path().join("a1-passing.cache");
+            #[cfg(feature = "shuttle")]
+            let cache_path = std::path::PathBuf::from("a1-passing.cache");
+
+            let disk = open_test_disk(&fs, &cache_path, 2);
+            let policy = Arc::new(ClockPolicy::new(
+                NonZeroU32::MIN,
+                NonZeroU32::new(2).unwrap(),
+            ));
+            let cache = Arc::new(
+                ObjectCache::open(
+                    NonZeroU32::MIN,
+                    Some(disk),
+                    policy,
+                    None,
+                    crate::io::time::Clock::default(),
+                    #[cfg(feature = "simulation")]
+                    None,
+                )
+                .unwrap(),
+            );
+
+            // Pin the sole memory chunk with an active reader and close disk writes so neither
+            // tier can allocate a chunk for a subsequent `Admit::Memory` miss.
+            let pinned_file = cache.resolve(b"pinned", Some("v1"), 4096).unwrap();
+            let pinned_key = BlockKey::new(pinned_file.version().id(), 0);
+            let mut writer = cache.tiers.memory.allocate().unwrap();
+            writer.bytes_mut()[..4096].fill(0x11);
+            let held_reader = writer.publish(pinned_key);
+            assert!(
+                cache
+                    .tiers
+                    .blocks
+                    .insert_if_absent(pinned_key, Location::Memory(held_reader.chunk()))
+            );
+            cache
+                .tiers
+                .placement
+                .on_admit(Tier::Memory, held_reader.chunk(), pinned_key);
+            cache.tiers.disk().files.chunks().close();
+
+            let _ = cache.resolve(b"coalesced", Some("v1"), 4096).unwrap();
+            let (claimed_tx, claimed_rx) = crate::io::sync::mpsc::channel();
+            let (release_tx, release_rx) = crate::io::sync::mpsc::channel();
+
+            let leader_cache = Arc::clone(&cache);
+            let leader = thread::spawn(move || {
+                let file = leader_cache
+                    .resolve(b"coalesced", Some("v1"), 4096)
+                    .unwrap();
+                let reads = FetchRuns::default();
+                let (mut read, mut work) = leader_cache.start_read(&file, 0..4096, None, &reads);
+                let held = work.locate(&mut read).unwrap().expect("cold miss");
+                let gets = held.run().planned_by(&reads, &file, None);
+                work.take_gets(&mut read, held, &gets);
+                assert_eq!(read.fetches().len(), 1);
+                assert_eq!(read.fetches()[0], 0..4096);
+                claimed_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+
+                let mut blocks = leader_cache.receive(&mut read, 0..4096).unwrap();
+                block_on(blocks.land([0x7E_u8; 4096].as_slice())).unwrap();
+                block_on(blocks.finish()).unwrap();
+                assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+                read.into_bytes().unwrap().to_vec()
+            });
+
+            claimed_rx.recv().unwrap();
+            let waiter_cache = Arc::clone(&cache);
+            let waiter = thread::spawn(move || {
+                let file = waiter_cache
+                    .resolve(b"coalesced", Some("v1"), 4096)
+                    .unwrap();
+                let reads = FetchRuns::default();
+                let (mut read, mut work) = waiter_cache.start_read(&file, 0..4096, None, &reads);
+                if let Some(held) = work.locate(&mut read).unwrap() {
+                    let gets = held.run().planned_by(&reads, &file, None);
+                    work.take_gets(&mut read, held, &gets);
+                }
+                assert!(
+                    read.fetches().is_empty(),
+                    "waiter must join leader's InFlight claim instead of issuing a second GET"
+                );
+                release_tx.send(()).unwrap();
+                let retry = block_on(work.finish(&mut read, None)).unwrap();
+                assert!(
+                    retry.is_empty(),
+                    "two-tier uncacheable miss must pass bytes via Landing::Passing without retry"
+                );
+                read.into_bytes().unwrap().to_vec()
+            });
+
+            assert_eq!(leader.join().unwrap(), vec![0x7E; 4096]);
+            assert_eq!(waiter.join().unwrap(), vec![0x7E; 4096]);
+            drop(held_reader);
+        });
     }
 }

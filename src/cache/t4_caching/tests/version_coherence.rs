@@ -490,11 +490,12 @@ fn shared_client_open_listed_recovers_caching_after_write_overflow() {
         inner.take_asked();
 
         assert_precondition(block_on(client.open_listed(meta_a1).read(0..64, None)));
-        assert_eq!(inner.take_asked(), [bounded(0..64)]);
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
         let h = client.open_listed(meta_a2);
         assert_eq!(block_on(h.read(0..64, None)).unwrap(), a2.slice(0..64));
         assert_eq!(block_on(h.read(64..128, None)).unwrap(), a2.slice(64..128));
-        assert_eq!(inner.take_asked(), [bounded(0..64), bounded(0..4096)]);
+        // The live owner can cache the first read after the rejected ETag.
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
         assert_eq!(
             block_on(h.read(128..192, None)).unwrap(),
             a2.slice(128..192)
@@ -888,6 +889,59 @@ fn rejected_etag_retires_stale_version_even_behind_verified_v2() {
 }
 
 #[test]
+fn compatible_conditional_error_fences_cold_head_across_listed_and_fifo_eviction() {
+    TestSchedule::once(|| {
+        for evict in [false, true] {
+            for if_match in [true, false] {
+                let dir = CacheDirectory::new();
+                let inner = Arc::new(CountingStore::default());
+                let store = dir
+                    .builder(&inner)
+                    .with_max_tracked_paths(1)
+                    .with_direct_io(false)
+                    .build()
+                    .unwrap();
+                let path = Path::from("cold");
+                put(inner.as_ref(), &path, &file_bytes(64, 1));
+                let old = head(inner.as_ref(), &path);
+                let (captured, release) = inner.gate_next_meta();
+                let (caller, target) = (store.clone(), path.clone());
+                let delayed = thread::spawn(move || head(&caller, &target));
+                captured.recv().unwrap();
+
+                put(inner.as_ref(), &path, &file_bytes(128, 2));
+                let current = head(inner.as_ref(), &path);
+                store.open_listed(current.clone());
+                let options = GetOptions {
+                    head: true,
+                    if_match: if_match.then(|| old.e_tag.clone().unwrap()),
+                    if_none_match: (!if_match).then(|| current.e_tag.clone().unwrap()),
+                    ..Default::default()
+                };
+                let error = block_on(store.get_opts(&path, options)).unwrap_err();
+                assert!(matches!(
+                    (if_match, error),
+                    (true, object_store::Error::Precondition { .. })
+                        | (false, object_store::Error::NotModified { .. })
+                ));
+                if evict {
+                    let mut other = current.clone();
+                    other.location = Path::from("evict");
+                    store.open_listed(other);
+                }
+                release.send(()).unwrap();
+                assert_eq!(delayed.join().unwrap(), old);
+                assert_eq!(
+                    head(&store, &path),
+                    current,
+                    "if_match={if_match}, evict={evict}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn fifo_generation_guard_blocks_cold_head_aba_and_allows_full_list() {
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
@@ -1032,21 +1086,24 @@ fn shared_client_write_protection_survives_head_eviction_and_owner_takeover() {
 
         // (a) Client writes A/V2, runs HEAD(A), then evicts A from its 2-slot `KnownFiles`:
         // `client_unverified` must NOT have been cleared by `HEAD(A)`, so `open_listed(A/V1)`
-        // still returns `Precondition` rather than serving the owner's stale V1 bytes.
+        // still returns `Precondition` rather than serving the owner's stale V1 bytes, and
+        // `client.known_size(&pa)` returns `None`.
         put(&client, &pa, &a2);
+        assert_eq!(block_on(client.known_size(&pa)), None);
         let meta_a2 = head(&client, &pa);
         assert_ne!(meta_a1.e_tag, meta_a2.e_tag);
+        // Evict metadata without a third verified path that forces full replay.
         let _ = head(&client, &pb);
-        let _ = head(&client, &pc);
+        client.open_listed(head(inner.as_ref(), &pc));
         inner.take_asked();
         assert_precondition(block_on(
             client.open_listed(meta_a1.clone()).read(0..64, None),
         ));
-        assert_eq!(inner.take_asked(), [bounded(0..64)]);
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
 
         // (b) Owner drops (sealing the persistence log containing A/V1 and keep/V1), and client
-        // takes over as the new owner, replaying A/V1 into its local `PathTable`. Pre-takeover
-        // `client_unverified` must continue blocking stale `open_listed(A/V1)` and `If-Match`.
+        // takes over as the new owner, replaying keep/V1 warm while flushing pre-takeover
+        // `client_unverified` (`pa`) out of its local `PathTable`.
         drop(owner);
         wait_until(
             || {
@@ -1055,8 +1112,8 @@ fn shared_client_write_protection_survives_head_eviction_and_owner_takeover() {
             },
             "client takes over ownership after owner drops",
         );
-        // Confirm log replay succeeded warm (both `keep/V1` and stale `A/V1` were restored).
-        assert_eq!(block_on(client.known_size(&pa)), Some(4096));
+        assert_eq!(block_on(client.known_size(&pkeep)), Some(4096));
+        assert_eq!(block_on(client.known_size(&pa)), None);
         inner.take_asked();
         assert_eq!(
             block_on(client.open_listed(meta_keep).read(0..4096, None)).unwrap(),
@@ -1203,8 +1260,8 @@ fn not_found_retires_pre_request_version_across_unrelated_write_and_keeps_newer_
         );
         assert_not_found(block_on(store.open_listed(meta_a1).read(0..64, None)));
 
-        // Part 2: `HEAD(A) start -> write-through PUT(A, V2) -> delayed 404(A)` preserves A/V2 in
-        // `PathTable` because A/V2 resolved `id >= before.next_version_id`.
+        // Part 2: `HEAD(A) start -> write-through PUT(A, V2) -> delayed 404(A)` retires
+        // `PathRetirement::All` and re-verifies on read, returning V2 bytes and never stale bytes.
         let (erx, rtx) = inner.pause_next_not_found();
         let (caller, target) = (store.clone(), pa.clone());
         let job = thread::spawn(move || block_on(caller.head(&target)));
@@ -1215,9 +1272,10 @@ fn not_found_retires_pre_request_version_across_unrelated_write_and_keeps_newer_
         assert_not_found(job.join().unwrap());
         inner.clear_on_get();
         assert_eq!(
-            store.open_listed(meta_a2.clone()).try_read_memory(0..64),
-            Some(a2.slice(0..64))
+            block_on(store.open_listed(meta_a2.clone()).read(0..64, None)).unwrap(),
+            a2.slice(0..64)
         );
+        assert_eq!(get_range(&store, &pa, 0..64), a2.slice(0..64));
 
         // Part 3: `HEAD(A) start -> external PUT(A, V3) + metadata-only HEAD(A, V3) -> delayed 404(A)`
         // conservatively re-verifies `A/V3` on next `HEAD` while still retiring pre-delete `A/V2`
@@ -1429,6 +1487,20 @@ fn not_modified_preserves_warm_disk_mappings_after_restart() {
             )),
             Err(object_store::Error::NotModified { .. })
         ));
+
+        inner.take_asked();
+        assert_eq!(
+            block_on(restarted.open_listed(meta.clone()).read(0..4096, None)).unwrap(),
+            data
+        );
+        assert_eq!(
+            inner.take_asked(),
+            Vec::<Asked>::new(),
+            "If-None-Match 304 NotModified must not evict matching warm disk mappings"
+        );
+
+        // Once `KnownFiles` knows `meta` (`Listed`), a compatible `If-Modified-Since` 304 also
+        // preserves warm disk mappings with 0 backend calls.
         assert!(matches!(
             block_on(restarted.get_opts(
                 &path,
@@ -1439,17 +1511,12 @@ fn not_modified_preserves_warm_disk_mappings_after_restart() {
             )),
             Err(object_store::Error::NotModified { .. })
         ));
-
         inner.take_asked();
         assert_eq!(
             block_on(restarted.open_listed(meta.clone()).read(0..4096, None)).unwrap(),
             data
         );
-        assert_eq!(
-            inner.take_asked(),
-            Vec::<Asked>::new(),
-            "304 NotModified must not evict warm disk mappings from PathTable"
-        );
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
 
         // Overwriting remotely to v2 and hitting `If-None-Match: v2 -> 304 NotModified` retires
         // contradicted warm v1 from `PathTable` so `open_listed(v1)` cannot serve stale bytes.
@@ -1768,5 +1835,690 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
 
         assert_eq!(head(&store2, &path_a).e_tag, v2_meta.e_tag);
         assert_eq!(get_range(&store2, &path_a, 0..4096), v2);
+    });
+}
+
+#[test]
+fn mc26_delayed_not_found_retires_concurrent_open_listed_version() {
+    TestSchedule::once(|| {
+        let (_dir, cache, inner) = t4_caching();
+        let path = Path::from("mc26");
+        let bytes = file_bytes(4096, 0x26);
+        put(inner.as_ref(), &path, &bytes);
+        let listed = head(inner.as_ref(), &path);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release = Arc::new(Mutex::new(Some(release_rx)));
+        let target = path.clone();
+        inner.on_get(move |mem, loc, opts| {
+            let release = Arc::clone(&release);
+            let entered_tx = entered_tx.clone();
+            let target = target.clone();
+            Box::pin(async move {
+                if opts.head
+                    && loc == &target
+                    && let Some(rx) = release.lock().unwrap().take()
+                {
+                    entered_tx.send(()).unwrap();
+                    rx.recv().unwrap();
+                }
+                mem.get_opts(loc, opts).await
+            })
+        });
+
+        let racing_cache = cache.clone();
+        let racing_path = path.clone();
+        let pending_head = thread::spawn(move || block_on(racing_cache.open(&racing_path)));
+        entered_rx.recv().unwrap();
+
+        // Concurrent `open_listed` read commits V1 at `id == before.next_version_id`.
+        assert_eq!(
+            block_on(cache.open_listed(listed.clone()).read(0..4096, None)).unwrap(),
+            bytes
+        );
+        block_on(inner.delete(&path)).unwrap();
+        release_tx.send(()).unwrap();
+        assert_not_found(pending_head.join().unwrap());
+        inner.clear_on_get();
+
+        assert_eq!(
+            cache.open_listed(listed.clone()).try_read_memory(0..64),
+            None
+        );
+        assert_not_found(block_on(cache.open_listed(listed).read(0..4096, None)));
+    });
+}
+
+#[test]
+fn mc27_forwarded_body_errors_and_short_circuit_fetches_invalidate_cache() {
+    TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+
+        // 1. Forwarded body stream yielding `NotFound` invalidates `KnownFiles` and `PathTable`.
+        let p_del = Path::from("mc27-forward-not-found");
+        let old = file_bytes(4096, 0x47);
+        put(inner.as_ref(), &p_del, &old);
+        assert_eq!(get_range(&store, &p_del, 0..4096), old);
+
+        let backend = Arc::clone(&inner);
+        let body_path = p_del.clone();
+        inner.next_body(move |_| {
+            stream::once(async move {
+                backend
+                    .store
+                    .get_opts(&body_path, GetOptions::default())
+                    .await?
+                    .bytes()
+                    .await
+            })
+            .boxed()
+        });
+        let response = block_on(store.get_opts(
+            &p_del,
+            GetOptions {
+                if_none_match: Some("a-different-tag".to_owned()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        block_on(inner.delete(&p_del)).unwrap();
+        assert_not_found(block_on(response.bytes()));
+        assert_not_found(block_on(store.get_opts(&p_del, GetOptions::default())));
+
+        // 2. Forwarded body stream yielding `Precondition` invalidates `KnownFiles` and `PathTable`.
+        let p_pre = Path::from("mc27-forward-precondition");
+        let new = file_bytes(4096, 0x48);
+        put(inner.as_ref(), &p_pre, &old);
+        assert_eq!(get_range(&store, &p_pre, 0..4096), old);
+        let old_tag = head(inner.as_ref(), &p_pre).e_tag;
+        let backend = Arc::clone(&inner);
+        let body_path = p_pre.clone();
+        inner.next_body(move |_| {
+            stream::once(async move {
+                backend
+                    .store
+                    .get_opts(&body_path, GetOptions::new().with_if_match(old_tag))
+                    .await?
+                    .bytes()
+                    .await
+            })
+            .boxed()
+        });
+        let response = block_on(store.get_opts(
+            &p_pre,
+            GetOptions {
+                if_none_match: Some("a-different-tag".to_owned()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        put(inner.as_ref(), &p_pre, &new);
+        assert_precondition(block_on(response.bytes()));
+        let refreshed = block_on(store.get_opts(&p_pre, GetOptions::default())).unwrap();
+        assert_eq!(block_on(refreshed.bytes()).unwrap(), new);
+
+        // 3. `read_through_slow` short-circuits a stalled sibling GET immediately when an earlier
+        // planned GET fails with `412 Precondition`.
+        let split_inner = Arc::new(CountingStore::default());
+        let p_short = Path::from("mc27-short-circuit");
+        put(split_inner.as_ref(), &p_short, &file_bytes(2 * MIB, 0x51));
+        split_inner.on_get(|_, loc, opts| {
+            Box::pin(async move {
+                if opts.head {
+                    return Ok(GetResult {
+                        payload: GetResultPayload::Stream(stream::empty().boxed()),
+                        meta: ObjectMeta {
+                            location: loc.clone(),
+                            last_modified: std::time::UNIX_EPOCH.into(),
+                            size: 2 * MIB,
+                            e_tag: Some("\"v1\"".into()),
+                            version: None,
+                        },
+                        range: 0..2 * MIB,
+                        attributes: Attributes::default(),
+                        extensions: Extensions::default(),
+                    });
+                }
+                if opts.range == Some(GetRange::Bounded(0..MIB)) {
+                    return Err(object_store::Error::Precondition {
+                        path: loc.to_string(),
+                        source: "first span failed immediately".into(),
+                    });
+                }
+                pending::<object_store::Result<GetResult>>().await
+            })
+        });
+        let split_store = T4Caching::builder(Arc::clone(&split_inner) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(4 * MIB)
+            .with_read_policy(ScriptedReads::one_per_block())
+            .build()
+            .unwrap();
+        let handle = block_on(split_store.open(&p_short)).unwrap();
+        assert_precondition(block_on(handle.read(0..2 * MIB, None)));
+    });
+}
+
+#[test]
+fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
+    let run = || {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        #[cfg(feature = "shuttle")]
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let build = |max_paths: usize, disk_only: bool| {
+            let b = dir
+                .builder(&inner)
+                .with_memory_capacity(4 * MIB)
+                .with_max_tracked_paths(max_paths)
+                .with_direct_io(false)
+                .with_multiprocess_sharing();
+            let b = if disk_only {
+                b.with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            } else {
+                b
+            };
+            #[cfg(feature = "shuttle")]
+            let b = b.with_test_transport(transport.clone());
+            b.build().unwrap()
+        };
+        let (owner, client) = (build(4, true), build(2, false));
+        assert!(owner.cache_store().owned().is_some());
+        assert!(client.cache_store().owner_connection().is_some());
+
+        let (pa, pkeep, pevict1, pevict2) = (
+            Path::from("mc28-a"),
+            Path::from("mc28-keep"),
+            Path::from("mc28-ev1"),
+            Path::from("mc28-ev2"),
+        );
+        let (a1, a2, keep_bytes) = (
+            file_bytes(4096, 101),
+            file_bytes(4096, 201),
+            file_bytes(4096, 77),
+        );
+        put(inner.as_ref(), &pa, &a1);
+        put(inner.as_ref(), &pkeep, &keep_bytes);
+        put(inner.as_ref(), &pevict1, &file_bytes(64, 1));
+        put(inner.as_ref(), &pevict2, &file_bytes(64, 2));
+        let meta_a1 = head(inner.as_ref(), &pa);
+        let meta_keep = head(inner.as_ref(), &pkeep);
+
+        // 1. Carbon [A-04.2]: compatible `If-Modified-Since -> 304 NotModified` on a shared client
+        // holding `Listed(meta_keep)` (`scope = None`) must NOT mark `pkeep` in `client_unverified`.
+        assert_eq!(get_range(&owner, &pa, 0..4096), a1);
+        assert_eq!(get_range(&owner, &pkeep, 0..4096), keep_bytes);
+        let keep_client_handle = client.open_listed(meta_keep.clone());
+        assert!(matches!(
+            block_on(client.get_opts(
+                &pkeep,
+                GetOptions {
+                    if_modified_since: Some(meta_keep.last_modified),
+                    ..Default::default()
+                }
+            )),
+            Err(object_store::Error::NotModified { .. })
+        ));
+        // A listed hint evicts metadata without another retirement.
+        head(&client, &pevict1);
+        client.open_listed(head(inner.as_ref(), &pevict2));
+        inner.take_asked();
+        assert_eq!(
+            block_on(keep_client_handle.read(0..4096, None)).unwrap(),
+            keep_bytes
+        );
+        assert_eq!(
+            inner.take_asked(),
+            Vec::<Asked>::new(),
+            "scope=None 304 on shared client must not mark path client_unverified"
+        );
+
+        // 2. MC-28 race: `open(A)` obtains V1 metadata while `put(A, V2)` races owner shutdown +
+        // client->owner takeover. After `put(A, V2)` finishes, no handle may serve stale V1 bytes.
+        let _ = head(&client, &pa);
+        let client_writer = client.clone();
+        let pa_writer = pa.clone();
+        let a2_writer = a2.clone();
+        let client_opener = client.clone();
+
+        let open_job = thread::spawn(move || {
+            let _ = block_on(client_opener.known_size(&Path::from("mc28-keep")));
+            client_opener.open_listed(meta_a1)
+        });
+        let write_job = thread::spawn(move || {
+            put(&client_writer, &pa_writer, &a2_writer);
+        });
+        drop(owner);
+        write_job.join().unwrap();
+        let stale_handle = open_job.join().unwrap();
+        wait_until(
+            || {
+                // A probe before owner shutdown can defer the next takeover attempt.
+                #[cfg(feature = "shuttle")]
+                transport.clock().advance(Duration::from_millis(10));
+                let _ = block_on(client.known_size(&pkeep));
+                client.cache_store().owned().is_some()
+            },
+            "client takes over ownership",
+        );
+
+        assert_eq!(stale_handle.try_read_memory(0..64), None);
+        assert_precondition(block_on(stale_handle.read(0..64, None)));
+
+        // Untouched `pkeep` stays warm (0 backend calls), promotes to RAM on second hit, and
+        // recovers `direct_local_owner` memory reads.
+        inner.take_asked();
+        let keep_after = client.open_listed(meta_keep);
+        for _ in 0..2 {
+            assert_eq!(
+                block_on(keep_after.read(0..4096, None)).unwrap(),
+                keep_bytes
+            );
+        }
+        assert_eq!(
+            keep_after.try_read_memory(0..4096),
+            Some(keep_bytes),
+            "post-takeover handle recovers direct_local_owner memory reads"
+        );
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+    };
+    #[cfg(feature = "shuttle")]
+    TestSchedule::iterations(32, run);
+    #[cfg(not(feature = "shuttle"))]
+    TestSchedule::once(run);
+}
+
+#[test]
+fn mc14_restart_after_overwrite_or_delete_never_resurrects_retired_disk_blocks() {
+    TestSchedule::once(|| {
+        for write_through in [false, true] {
+            let dir = CacheDirectory::new();
+            let inner = Arc::new(CountingStore::default());
+            let build = || {
+                let b = dir
+                    .builder(&inner)
+                    .with_direct_io(false)
+                    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk));
+                let b = if write_through {
+                    b.with_write_through()
+                } else {
+                    b.with_write_through_limit(0)
+                };
+                b.build().unwrap()
+            };
+            let (p_over, p_del) = (Path::from("mc14-overwrite"), Path::from("mc14-delete"));
+            let (old, new) = (file_bytes(4096, 0x61), file_bytes(4096, 0x62));
+            put(inner.as_ref(), &p_over, &old);
+            put(inner.as_ref(), &p_del, &old);
+            let old_over_meta = head(inner.as_ref(), &p_over);
+            let old_del_meta = head(inner.as_ref(), &p_del);
+
+            {
+                let cache = build();
+                assert_eq!(get_range(&cache, &p_over, 0..4096), old);
+                assert_eq!(get_range(&cache, &p_del, 0..4096), old);
+                put(&cache, &p_over, &new);
+                block_on(cache.delete(&p_del)).unwrap();
+                block_on(cache.shutdown()).unwrap();
+            }
+
+            let restarted = build();
+            restarted.open_listed(old_over_meta.clone());
+            restarted.open_listed(old_del_meta.clone());
+            assert_precondition(block_on(
+                restarted.get_opts(&p_over, if_match_opts(old_over_meta.e_tag, 0..4096)),
+            ));
+            assert_not_found(block_on(
+                restarted.get_opts(&p_del, if_match_opts(old_del_meta.e_tag, 0..4096)),
+            ));
+            assert_eq!(get_range(&restarted, &p_over, 0..4096), new);
+        }
+    });
+}
+
+#[test]
+fn astra_p1_2_compatible_precondition_bumps_observation_and_evicted_304_retires_stale() {
+    TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_max_tracked_paths(1)
+            .with_direct_io(false)
+            .build()
+            .unwrap();
+
+        // 1. Astra P1.2: `Verified(A)` in `KnownFiles` -> delayed `HEAD` starts (capturing
+        // `before.kept_observation = Some(obs_A)`) and observes `B` -> backend reverts `B -> A` ->
+        // `If-Match: B` fails `412 Precondition` (compatible with `Verified(A)`) -> delayed
+        // `HEAD(B)` finishes and must NOT install contradicted `B`!
+        let path = Path::from("p1-2-revert");
+        let (bytes_a, bytes_b) = (file_bytes(128, 0xA1), file_bytes(256, 0xB2));
+        put(inner.as_ref(), &path, &bytes_a);
+        let meta_a = head(&store, &path);
+        let tag_a = meta_a.e_tag.clone().unwrap();
+
+        put(inner.as_ref(), &path, &bytes_b);
+        let meta_b = head(inner.as_ref(), &path);
+        let tag_b = meta_b.e_tag.clone().unwrap();
+        assert_ne!(tag_a, tag_b);
+
+        let (captured_rx, release_tx) = inner.gate_next_meta();
+        let caller = store.clone();
+        let target = path.clone();
+        let delayed_head_b = thread::spawn(move || {
+            block_on(caller.get_opts(
+                &target,
+                GetOptions {
+                    head: true,
+                    if_none_match: Some("\"never\"".into()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap()
+            .meta
+        });
+        captured_rx.recv().unwrap();
+
+        // Revert backend to ETag A and size 128, then issue `If-Match: B -> 412 Precondition`.
+        let reverted = Arc::new(AtomicBool::new(true));
+        let rev_hook = Arc::clone(&reverted);
+        let tag_a_hook = tag_a.clone();
+        let a_time = meta_a.last_modified;
+        let a_data = bytes_a.clone();
+        inner.on_get(move |_, loc, opts| {
+            let (tag_a, a_data) = (tag_a_hook.clone(), a_data.clone());
+            let is_rev = rev_hook.load(Ordering::Acquire);
+            Box::pin(async move {
+                assert!(is_rev);
+                let meta = ObjectMeta {
+                    location: loc.clone(),
+                    last_modified: a_time,
+                    size: a_data.len() as u64,
+                    e_tag: Some(tag_a),
+                    version: None,
+                };
+                opts.check_preconditions(&meta)?;
+                let range = match opts.range {
+                    Some(r) => r.as_range(meta.size).unwrap(),
+                    None => 0..meta.size,
+                };
+                let slice = a_data.slice(range.start as usize..range.end as usize);
+                Ok(GetResult {
+                    payload: GetResultPayload::Stream(stream::once(ready(Ok(slice))).boxed()),
+                    meta,
+                    range,
+                    attributes: Attributes::default(),
+                    extensions: Extensions::default(),
+                })
+            })
+        });
+
+        assert_precondition(block_on(
+            store.get_opts(&path, if_match_opts(Some(tag_b.clone()), 0..64)),
+        ));
+
+        // Release delayed `HEAD(B)`: bumped observation on `Verified(A)` must reject `B`.
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            delayed_head_b.join().unwrap().e_tag.as_deref(),
+            Some(tag_b.as_str())
+        );
+
+        inner.take_asked();
+        assert_eq!(head(&store, &path).e_tag.as_deref(), Some(tag_a.as_str()));
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+        inner.clear_on_get();
+
+        // 2. Carbon [A-04.3]: when `p_ims` is evicted from `KnownFiles` (`kept_state.is_none()`),
+        // an `If-Modified-Since` `304 NotModified` retires `PathTable` (`PathRetirement::All`) so
+        // a contradicted pre-eviction version with a newer timestamp cannot survive.
+        let (p_ims, p_evict) = (Path::from("ims-evicted"), Path::from("ims-evictor"));
+        let newer_time = std::time::UNIX_EPOCH + Duration::from_secs(2_000);
+        let older_time = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
+        let use_older = Arc::new(AtomicBool::new(false));
+        let use_older_hook = Arc::clone(&use_older);
+        inner.on_get(move |_, loc, opts| {
+            let older = use_older_hook.load(Ordering::Acquire);
+            Box::pin(async move {
+                let (tag, ts, fill) = if loc.as_ref() == "ims-evictor" {
+                    ("\"ev\"", newer_time, 0x33u8)
+                } else if !older {
+                    ("\"v-newer\"", newer_time, 0x11u8)
+                } else {
+                    ("\"v-rolled-back\"", older_time, 0x22u8)
+                };
+                let meta = ObjectMeta {
+                    location: loc.clone(),
+                    last_modified: ts.into(),
+                    size: 4096,
+                    e_tag: Some(tag.into()),
+                    version: None,
+                };
+                opts.check_preconditions(&meta)?;
+                let range = match opts.range {
+                    Some(r) => r.as_range(4096).unwrap(),
+                    None => 0..4096,
+                };
+                let body = file_bytes(4096, fill).slice(range.start as usize..range.end as usize);
+                Ok(GetResult {
+                    payload: GetResultPayload::Stream(stream::once(ready(Ok(body))).boxed()),
+                    meta,
+                    range,
+                    attributes: Attributes::default(),
+                    extensions: Extensions::default(),
+                })
+            })
+        });
+        let newer_meta = head(&store, &p_ims);
+        assert_eq!(get_range(&store, &p_ims, 0..4096), file_bytes(4096, 0x11));
+        // Evict `p_ims` from 1-slot `KnownFiles` while keeping `"v-newer"` warm in `PathTable`.
+        head(&store, &p_evict);
+        // Remote rolls back to `older_time` (1000s <= cutoff 1500s), returning `304 NotModified`.
+        use_older.store(true, Ordering::Release);
+        assert!(matches!(
+            block_on(store.get_opts(
+                &p_ims,
+                GetOptions {
+                    if_modified_since: Some(
+                        (std::time::UNIX_EPOCH + Duration::from_secs(1_500)).into()
+                    ),
+                    ..Default::default()
+                }
+            )),
+            Err(object_store::Error::NotModified { .. })
+        ));
+        assert_eq!(
+            store.open_listed(newer_meta.clone()).try_read_memory(0..64),
+            None
+        );
+        assert_precondition(block_on(store.open_listed(newer_meta).read(0..64, None)));
+    });
+}
+
+#[test]
+fn a4_hot_ram_only_version_stays_zero_get_hit_across_online_compaction() {
+    struct HotRamPolicy;
+    impl crate::cache::policy::PlacementPolicy for HotRamPolicy {
+        fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {}
+        fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
+            DiskHit::Stay
+        }
+        fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+            if read.path() == b"hot-ram" {
+                Admit::Memory
+            } else {
+                Admit::Disk
+            }
+        }
+        fn on_admit(&self, _: Tier, _: ChunkId, _: BlockKey) {}
+        fn pick_memory_victims(&self, _: usize) -> Vec<MemoryVictim> {
+            Vec::new()
+        }
+        fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+            (0..count as u32).map(ChunkId::new).collect()
+        }
+    }
+
+    TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_memory_capacity(4 * MIB)
+            .with_direct_io(false)
+            .with_max_log_bytes(128)
+            .with_placement_policy(|_| HotRamPolicy)
+            .build()
+            .unwrap();
+
+        let hot = Path::from("hot-ram");
+        let hot_bytes = file_bytes(4096, 0xA4);
+        put(inner.as_ref(), &hot, &hot_bytes);
+        assert_eq!(get_range(&store, &hot, 0..4096), hot_bytes);
+        let hot_handle = block_on(store.open(&hot)).unwrap();
+
+        // Churn disk-admitted objects until online compaction runs and rebases `t4.log`.
+        for i in 0..16usize {
+            let p = Path::from(format!("disk-churn-{i:02}-compaction-padding.parquet"));
+            let d = file_bytes(4096, i as u8);
+            put(inner.as_ref(), &p, &d);
+            assert_eq!(get_range(&store, &p, 0..4096), d);
+        }
+
+        // `hot-ram` has 0 disk blocks (omitted from `LogBase`), yet its live RAM block keeps its
+        // `PathTable` entry intact so reads stay 100% 0-GET RAM hits across compaction.
+        inner.take_asked();
+        assert_eq!(hot_handle.try_read_memory(0..4096), Some(hot_bytes.clone()));
+        assert_eq!(get_range(&store, &hot, 0..4096), hot_bytes);
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+    });
+}
+
+#[test]
+fn padded_if_match_retires_the_rejected_tag() {
+    TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let cache = dir
+            .builder(&inner)
+            .with_max_tracked_paths(1)
+            .build()
+            .unwrap();
+        let path = Path::from("padded");
+        put(inner.as_ref(), &path, &file_bytes(64, 1));
+        let old = head(inner.as_ref(), &path);
+        get_range(&cache, &path, 0..64);
+        let mut other = old.clone();
+        other.location = Path::from("evict");
+        cache.open_listed(other);
+        put(inner.as_ref(), &path, &file_bytes(64, 2));
+        let tag = format!(" {} ", old.e_tag.as_ref().unwrap());
+        assert_precondition(block_on(cache.get_opts(
+            &path,
+            GetOptions {
+                head: true,
+                if_match: Some(tag),
+                ..Default::default()
+            },
+        )));
+        assert_precondition(block_on(cache.open_listed(old).read(0..64, None)));
+    });
+}
+
+fn shared_pair() -> (CacheDirectory, Arc<CountingStore>, T4Caching, T4Caching) {
+    let dir = CacheDirectory::new();
+    let inner = Arc::new(CountingStore::default());
+    #[cfg(feature = "shuttle")]
+    let transport = crate::cache::cache_stores::TestTransport::default();
+    let build = |cap| {
+        let builder = dir
+            .builder(&inner)
+            .with_max_tracked_paths(cap)
+            .with_multiprocess_sharing();
+        #[cfg(feature = "shuttle")]
+        let builder = builder.with_test_transport(transport.clone());
+        builder.build().unwrap()
+    };
+    let owner = build(4);
+    let client = build(1);
+    assert!(client.cache_store().owner_connection().is_some());
+    (dir, inner, owner, client)
+}
+
+#[test]
+fn failed_updates_cannot_expose_stale_owner_bytes_after_overflow() {
+    TestSchedule::once(|| {
+        let (_dir, inner, owner, client) = shared_pair();
+        let mut warm = Vec::new();
+        for name in ["first", "second"] {
+            let path = Path::from(name);
+            let tag = block_on(inner.put(&path, "v0".into())).unwrap().e_tag;
+            put(inner.as_ref(), &path, &file_bytes(64, 1));
+            let old = head(inner.as_ref(), &path);
+            assert_eq!(get_range(&owner, &path, 0..64), file_bytes(64, 1));
+            put(inner.as_ref(), &path, &file_bytes(64, 2));
+            let update = object_store::UpdateVersion {
+                e_tag: tag,
+                version: None,
+            };
+            assert_precondition(block_on(client.put_opts(
+                &path,
+                "v3".into(),
+                PutOptions {
+                    mode: object_store::PutMode::Update(update),
+                    ..Default::default()
+                },
+            )));
+            warm.push(old);
+        }
+        for old in warm {
+            assert_precondition(block_on(client.open_listed(old).read(0..64, None)));
+        }
+    });
+}
+
+#[test]
+fn shared_head_retires_the_old_owner_version_before_metadata_eviction() {
+    TestSchedule::once(|| {
+        let (_dir, inner, owner, client) = shared_pair();
+        let path = Path::from("changed");
+        put(inner.as_ref(), &path, &file_bytes(64, 101));
+        assert_eq!(get_range(&owner, &path, 0..64)[0], 101);
+        let old = head(&client, &path);
+        put(inner.as_ref(), &path, &file_bytes(64, 201));
+        let current = block_on(client.get_opts(
+            &path,
+            GetOptions {
+                head: true,
+                if_none_match: Some("other".into()),
+                ..Default::default()
+            },
+        ))
+        .unwrap()
+        .meta;
+        assert_ne!(current.e_tag, old.e_tag);
+        let mut other = current;
+        other.location = Path::from("evict");
+        client.open_listed(other);
+        client.open_listed(old.clone());
+        assert_precondition(block_on(
+            client.get_opts(&path, if_match_opts(old.e_tag, 0..16)),
+        ));
+    });
+}
+
+#[test]
+fn oversized_known_size_sends_no_frame() {
+    TestSchedule::once(|| {
+        let (_dir, _inner, _owner, client) = shared_pair();
+        let connection = client.cache_store().owner_connection().unwrap();
+        let before = connection.socket_bytes().0;
+        assert_eq!(
+            block_on(client.known_size(&Path::from("x".repeat(1025)))),
+            None
+        );
+        assert_eq!(connection.socket_bytes().0, before);
+        assert!(!connection.owner_gone());
     });
 }

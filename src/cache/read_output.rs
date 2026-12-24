@@ -1,3 +1,4 @@
+use crate::io::sync::atomic::{AtomicBool, Ordering};
 use std::alloc::{Layout, alloc, dealloc};
 #[cfg(any(unix, test))]
 use std::any::Any;
@@ -5,7 +6,6 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 #[cfg(verus_only)]
@@ -384,74 +384,578 @@ impl OutputLayout {
 }
 
 /// Disjoint, sorted, coalesced non-empty byte ranges.
-#[derive(Debug, Default)]
+#[cfg_attr(verus_only, verus_verify)]
+#[derive(Debug)]
 struct WrittenRanges {
     ranges: Vec<Range<u64>>,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl WrittenRanges {
-    fn add_checked_non_overlapping(&mut self, range: Range<u64>) {
-        if range.is_empty() {
-            return;
-        }
-        // Fast path: sequential or forward writes append in O(1).
-        match self.ranges.last_mut() {
-            None => {
-                self.ranges.push(range);
-                return;
-            }
-            Some(last) if last.end == range.start => {
-                last.end = range.end;
-                return;
-            }
-            Some(last) if last.end < range.start => {
-                self.ranges.push(range);
-                return;
-            }
-            Some(_) => {}
+    #[cfg(verus_only)]
+    verus_impl! {
+        spec fn in_range(r: Range<u64>, b: int) -> bool {
+            r.start <= b < r.end
         }
 
-        let pos = self
-            .ranges
-            .partition_point(|existing| existing.start < range.start);
-        let merge_prev = if let Some(prev) = pos.checked_sub(1).and_then(|i| self.ranges.get(i)) {
-            assert!(
-                prev.end <= range.start,
-                "{range:?} overlaps a write before it"
-            );
-            prev.end == range.start
-        } else {
-            false
-        };
-        let merge_next = if let Some(next) = self.ranges.get(pos) {
-            assert!(
-                range.end <= next.start,
-                "{range:?} overlaps a write before it"
-            );
-            range.end == next.start
-        } else {
-            false
-        };
+        spec fn range_set(start: u64, end: u64) -> Set<int> {
+            Set::range(start as int, end as int)
+        }
+
+        spec fn seq_covered(ranges: Seq<Range<u64>>) -> Set<int> {
+            Set::range(0, u64::MAX as int + 1).filter(|b: int| exists|i: int|
+                0 <= i < ranges.len() && #[trigger] Self::in_range(ranges[i], b))
+        }
+
+        spec fn covered_bytes(self) -> Set<int> {
+            Self::seq_covered(self.ranges@)
+        }
+
+        spec fn seq_wf(ranges: Seq<Range<u64>>) -> bool {
+            &&& forall|i: int| #![trigger ranges[i]]
+                0 <= i < ranges.len() ==> ranges[i].start < ranges[i].end
+            &&& forall|i: int, j: int| #![trigger ranges[i], ranges[j]]
+                0 <= i < j < ranges.len() ==> ranges[i].end < ranges[j].start
+        }
+
+        spec fn wf(self) -> bool {
+            Self::seq_wf(self.ranges@)
+        }
+
+        proof fn lemma_insert_covered(
+            old_r: Seq<Range<u64>>,
+            new_r: Seq<Range<u64>>,
+            pos: int,
+            start: u64,
+            end: u64,
+        )
+            requires
+                Self::seq_wf(old_r),
+                start < end,
+                0 <= pos <= old_r.len(),
+                pos > 0 ==> old_r[pos - 1].end < start,
+                pos < old_r.len() ==> end < old_r[pos].start,
+                new_r.len() == old_r.len() + 1,
+                forall|k: int| 0 <= k < pos ==> new_r[k] == old_r[k],
+                new_r[pos] == (Range { start, end }),
+                forall|k: int| pos < k < new_r.len() ==> new_r[k] == old_r[k - 1],
+            ensures
+                Self::seq_wf(new_r),
+                Self::seq_covered(new_r)
+                    == Self::seq_covered(old_r).union(Self::range_set(start, end)),
+        {
+            assert forall|i: int, j: int|
+                #![trigger new_r[i], new_r[j]]
+                0 <= i < j < new_r.len() implies new_r[i].end < new_r[j].start by {
+                if j < pos {
+                    assert(old_r[i].end < old_r[j].start);
+                } else if i > pos {
+                    assert(old_r[i - 1].end < old_r[j - 1].start);
+                } else if j == pos {
+                    if i < pos - 1 {
+                        assert(old_r[i].end < old_r[pos - 1].start);
+                    }
+                } else if i == pos {
+                    if j > pos + 1 {
+                        assert(old_r[pos].end < old_r[j - 1].start);
+                    }
+                } else {
+                    if i < pos - 1 {
+                        assert(old_r[i].end < old_r[pos - 1].start);
+                    }
+                    if j > pos + 1 {
+                        assert(old_r[pos].end < old_r[j - 1].start);
+                    }
+                }
+            };
+            assert forall|b: int|
+                #[trigger] Self::seq_covered(new_r).contains(b) <==> (
+                    Self::seq_covered(old_r).contains(b) || (start <= b < end)
+                ) by {
+                if Self::seq_covered(new_r).contains(b) {
+                    let i = choose|i: int|
+                        0 <= i < new_r.len() && #[trigger] Self::in_range(new_r[i], b);
+                    if i < pos {
+                        assert(Self::in_range(old_r[i], b));
+                    } else if i > pos {
+                        assert(Self::in_range(old_r[i - 1], b));
+                    }
+                }
+                if Self::seq_covered(old_r).contains(b) {
+                    let i = choose|i: int|
+                        0 <= i < old_r.len() && #[trigger] Self::in_range(old_r[i], b);
+                    let ni = if i < pos { i } else { i + 1 };
+                    assert(Self::in_range(new_r[ni], b));
+                } else if start <= b < end {
+                    assert(Self::in_range(new_r[pos], b));
+                }
+            };
+            assert(Self::seq_covered(new_r)
+                =~= Self::seq_covered(old_r).union(Self::range_set(start, end)));
+        }
+
+        proof fn lemma_extend_covered(
+            old_r: Seq<Range<u64>>,
+            new_r: Seq<Range<u64>>,
+            idx: int,
+            start: u64,
+            end: u64,
+        )
+            requires
+                Self::seq_wf(old_r),
+                start < end,
+                0 <= idx < old_r.len(),
+                new_r.len() == old_r.len(),
+                forall|k: int| 0 <= k < old_r.len() && k != idx ==> new_r[k] == old_r[k],
+                (old_r[idx].end == start
+                    && (idx + 1 < old_r.len() ==> end < old_r[idx + 1].start)
+                    && new_r[idx] == Range { start: old_r[idx].start, end })
+                    || (end == old_r[idx].start
+                        && (idx > 0 ==> old_r[idx - 1].end < start)
+                        && new_r[idx] == Range { start, end: old_r[idx].end }),
+            ensures
+                Self::seq_wf(new_r),
+                Self::seq_covered(new_r)
+                    == Self::seq_covered(old_r).union(Self::range_set(start, end)),
+        {
+            assert forall|i: int, j: int|
+                #![trigger new_r[i], new_r[j]]
+                0 <= i < j < new_r.len() implies new_r[i].end < new_r[j].start by {
+                if i != idx && j != idx {
+                    assert(old_r[i].end < old_r[j].start);
+                } else if i == idx && j > idx + 1 {
+                    assert(old_r[idx + 1].end < old_r[j].start);
+                } else if j == idx && i < idx - 1 {
+                    assert(old_r[i].end < old_r[idx - 1].start);
+                }
+            };
+            assert forall|b: int|
+                #[trigger] Self::seq_covered(new_r).contains(b) <==> (
+                    Self::seq_covered(old_r).contains(b) || (start <= b < end)
+                ) by {
+                if Self::seq_covered(new_r).contains(b) {
+                    let i = choose|i: int|
+                        0 <= i < new_r.len() && #[trigger] Self::in_range(new_r[i], b);
+                    if i != idx || !(start <= b < end) {
+                        assert(Self::in_range(old_r[i], b));
+                    }
+                }
+                if Self::seq_covered(old_r).contains(b) {
+                    let i = choose|i: int|
+                        0 <= i < old_r.len() && #[trigger] Self::in_range(old_r[i], b);
+                    assert(Self::in_range(new_r[i], b));
+                } else if start <= b < end {
+                    assert(Self::in_range(new_r[idx], b));
+                }
+            };
+            assert(Self::seq_covered(new_r)
+                =~= Self::seq_covered(old_r).union(Self::range_set(start, end)));
+        }
+
+        proof fn lemma_bridge_covered(
+            old_r: Seq<Range<u64>>,
+            new_r: Seq<Range<u64>>,
+            pos: int,
+            start: u64,
+            end: u64,
+        )
+            requires
+                Self::seq_wf(old_r),
+                start < end,
+                1 <= pos < old_r.len(),
+                old_r[pos - 1].end == start,
+                end == old_r[pos].start,
+                new_r.len() == old_r.len() - 1,
+                forall|k: int| 0 <= k < pos - 1 ==> new_r[k] == old_r[k],
+                new_r[pos - 1] == (Range { start: old_r[pos - 1].start, end: old_r[pos].end }),
+                forall|k: int| pos <= k < new_r.len() ==> new_r[k] == old_r[k + 1],
+            ensures
+                Self::seq_wf(new_r),
+                Self::seq_covered(new_r)
+                    == Self::seq_covered(old_r).union(Self::range_set(start, end)),
+        {
+            assert forall|i: int, j: int|
+                #![trigger new_r[i], new_r[j]]
+                0 <= i < j < new_r.len() implies new_r[i].end < new_r[j].start by {
+                let oi_end = if i < pos - 1 { i } else { i + 1 };
+                let oj_start = if j <= pos - 1 { j } else { j + 1 };
+                assert(old_r[oi_end].end < old_r[oj_start].start);
+            };
+            assert forall|b: int|
+                #[trigger] Self::seq_covered(new_r).contains(b) <==> (
+                    Self::seq_covered(old_r).contains(b) || (start <= b < end)
+                ) by {
+                if Self::seq_covered(new_r).contains(b) {
+                    let i = choose|i: int|
+                        0 <= i < new_r.len() && #[trigger] Self::in_range(new_r[i], b);
+                    if i < pos - 1 {
+                        assert(Self::in_range(old_r[i], b));
+                    } else if i == pos - 1 {
+                        if b < start {
+                            assert(Self::in_range(old_r[pos - 1], b));
+                        } else if b >= end {
+                            assert(Self::in_range(old_r[pos], b));
+                        }
+                    } else {
+                        assert(Self::in_range(old_r[i + 1], b));
+                    }
+                }
+                if Self::seq_covered(old_r).contains(b) {
+                    let i = choose|i: int|
+                        0 <= i < old_r.len() && #[trigger] Self::in_range(old_r[i], b);
+                    let ni = if i < pos { i } else { i - 1 };
+                    assert(Self::in_range(new_r[ni], b));
+                } else if start <= b < end {
+                    assert(Self::in_range(new_r[pos - 1], b));
+                }
+            };
+            assert(Self::seq_covered(new_r)
+                =~= Self::seq_covered(old_r).union(Self::range_set(start, end)));
+        }
+
+        proof fn lemma_disjoint_at_pos(
+            ranges: Seq<Range<u64>>,
+            pos: int,
+            start: u64,
+            end: u64,
+        )
+            requires
+                Self::seq_wf(ranges),
+                start < end,
+                0 <= pos <= ranges.len(),
+                pos > 0 ==> ranges[pos - 1].end <= start,
+                pos < ranges.len() ==> end <= ranges[pos].start,
+            ensures
+                Self::seq_covered(ranges).disjoint(Self::range_set(start, end)),
+        {
+            assert forall|b: int|
+                !(#[trigger] Self::seq_covered(ranges).contains(b)
+                    && Self::range_set(start, end).contains(b))
+            by {
+                if Self::seq_covered(ranges).contains(b) && start <= b < end {
+                    let i = choose|i: int|
+                        0 <= i < ranges.len() && #[trigger] Self::in_range(ranges[i], b);
+                    if i < pos - 1 {
+                        assert(ranges[i].end < ranges[pos - 1].start);
+                    } else if i > pos {
+                        assert(ranges[pos].end < ranges[i].start);
+                    }
+                }
+            };
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(empty =>
+        ensures
+            empty.wf(),
+            empty.covered_bytes() == Set::<int>::empty(),
+    ))]
+    fn new() -> Self {
+        let empty = Self { ranges: Vec::new() };
+        #[cfg(verus_only)]
+        proof! {
+            assert(empty.covered_bytes() =~= Set::<int>::empty());
+        }
+        empty
+    }
+
+    #[cfg_attr(verus_only, verifier::loop_isolation(false))]
+    #[cfg_attr(verus_only, verus_spec(pos =>
+        requires
+            self.wf(),
+        ensures
+            pos <= self.ranges@.len(),
+            forall|k: int| #![trigger self.ranges@[k]]
+                0 <= k < pos ==> self.ranges@[k].start < start,
+            forall|k: int| #![trigger self.ranges@[k]]
+                pos <= k < self.ranges@.len() ==> start <= self.ranges@[k].start,
+    ))]
+    fn find_insert_pos(&self, start: u64) -> usize {
+        let len = self.ranges.len();
+        let mut lo: usize = 0;
+        let mut hi: usize = len;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                len == self.ranges@.len(),
+                lo <= hi <= len,
+                forall|k: int| #![trigger self.ranges@[k]]
+                    0 <= k < lo ==> self.ranges@[k].start < start,
+                forall|k: int| #![trigger self.ranges@[k]]
+                    hi <= k < len ==> start <= self.ranges@[k].start,
+            decreases hi - lo,
+        ))]
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.ranges[mid].start < start {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    #[cfg_attr(verus_only, verus_spec(added =>
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            added <==> old(self)
+                .covered_bytes()
+                .disjoint(Self::range_set(range.start, range.end)),
+            added ==> final(self).covered_bytes()
+                == old(self)
+                    .covered_bytes()
+                    .union(Self::range_set(range.start, range.end)),
+            !added ==> final(self).covered_bytes() == old(self).covered_bytes(),
+    ))]
+    fn try_add_non_overlapping(&mut self, range: Range<u64>) -> bool {
+        let start = range.start;
+        let end = range.end;
+        if start >= end {
+            #[cfg(verus_only)]
+            proof! {
+                assert(Self::range_set(start, end) =~= Set::empty());
+                assert(old(self).covered_bytes().union(Set::empty()) =~= old(self).covered_bytes());
+            }
+            return true;
+        }
+
+        let len = self.ranges.len();
+        if len == 0 {
+            self.ranges.push(start..end);
+            #[cfg(verus_only)]
+            proof! {
+                Self::lemma_insert_covered(old(self).ranges@, self.ranges@, 0, start, end);
+            }
+            return true;
+        }
+
+        // Fast path: sequential or forward writes append in O(1).
+        let last_idx = len - 1;
+        let last_start = self.ranges[last_idx].start;
+        let last_end = self.ranges[last_idx].end;
+        if last_end <= start {
+            #[cfg(verus_only)]
+            proof! {
+                Self::lemma_disjoint_at_pos(old(self).ranges@, len as int, start, end);
+            }
+            if last_end == start {
+                self.ranges[last_idx] = last_start..end;
+                #[cfg(verus_only)]
+                proof! {
+                    Self::lemma_extend_covered(
+                        old(self).ranges@,
+                        self.ranges@,
+                        last_idx as int,
+                        start,
+                        end,
+                    );
+                }
+            } else {
+                self.ranges.push(start..end);
+                #[cfg(verus_only)]
+                proof! {
+                    Self::lemma_insert_covered(
+                        old(self).ranges@,
+                        self.ranges@,
+                        len as int,
+                        start,
+                        end,
+                    );
+                }
+            }
+            return true;
+        }
+
+        let pos = self.find_insert_pos(start);
+
+        if pos > 0 && self.ranges[pos - 1].end > start {
+            #[cfg(verus_only)]
+            proof! {
+                assert(Self::in_range(self.ranges@[(pos - 1) as int], start as int));
+                assert(old(self).covered_bytes().contains(start as int));
+                assert(Self::range_set(start, end).contains(start as int));
+            }
+            return false;
+        }
+        if pos < len && end > self.ranges[pos].start {
+            #[cfg(verus_only)]
+            proof! {
+                let witness = self.ranges@[pos as int].start as int;
+                assert(Self::in_range(self.ranges@[pos as int], witness));
+                assert(old(self).covered_bytes().contains(witness));
+                assert(Self::range_set(start, end).contains(witness));
+            }
+            return false;
+        }
+
+        #[cfg(verus_only)]
+        proof! {
+            Self::lemma_disjoint_at_pos(old(self).ranges@, pos as int, start, end);
+        }
+
+        let merge_prev = pos > 0 && self.ranges[pos - 1].end == start;
+        let merge_next = pos < len && end == self.ranges[pos].start;
 
         match (merge_prev, merge_next) {
             (true, true) => {
+                let prev_start = self.ranges[pos - 1].start;
                 let next_end = self.ranges.remove(pos).end;
-                self.ranges[pos - 1].end = next_end;
+                self.ranges[pos - 1] = prev_start..next_end;
+                #[cfg(verus_only)]
+                proof! {
+                    Self::lemma_bridge_covered(
+                        old(self).ranges@,
+                        self.ranges@,
+                        pos as int,
+                        start,
+                        end,
+                    );
+                }
             }
-            (true, false) => self.ranges[pos - 1].end = range.end,
-            (false, true) => self.ranges[pos].start = range.start,
-            (false, false) => self.ranges.insert(pos, range),
+            (true, false) => {
+                let prev_start = self.ranges[pos - 1].start;
+                self.ranges[pos - 1] = prev_start..end;
+                #[cfg(verus_only)]
+                proof! {
+                    Self::lemma_extend_covered(
+                        old(self).ranges@,
+                        self.ranges@,
+                        (pos - 1) as int,
+                        start,
+                        end,
+                    );
+                }
+            }
+            (false, true) => {
+                let next_end = self.ranges[pos].end;
+                self.ranges[pos] = start..next_end;
+                #[cfg(verus_only)]
+                proof! {
+                    Self::lemma_extend_covered(
+                        old(self).ranges@,
+                        self.ranges@,
+                        pos as int,
+                        start,
+                        end,
+                    );
+                }
+            }
+            (false, false) => {
+                self.ranges.insert(pos, start..end);
+                #[cfg(verus_only)]
+                proof! {
+                    Self::lemma_insert_covered(
+                        old(self).ranges@,
+                        self.ranges@,
+                        pos as int,
+                        start,
+                        end,
+                    );
+                }
+            }
         }
+        true
+    }
+
+    #[cfg_attr(verus_only, verus_spec(
+        requires
+            old(self).wf(),
+            old(self)
+                .covered_bytes()
+                .disjoint(Self::range_set(range.start, range.end)),
+        ensures
+            final(self).wf(),
+            final(self).covered_bytes()
+                == old(self)
+                    .covered_bytes()
+                    .union(Self::range_set(range.start, range.end)),
+    ))]
+    fn add_checked_non_overlapping(&mut self, range: Range<u64>) {
+        let start = range.start;
+        let end = range.end;
+        assert!(
+            self.try_add_non_overlapping(start..end),
+            "{start}..{end} overlaps a write before it"
+        );
     }
 
     /// Because `self.ranges` coalesces adjacent intervals, `range` is 100% covered iff it
     /// is empty or contained within a single coalesced interval.
+    #[cfg_attr(verus_only, verifier::loop_isolation(false))]
+    #[cfg_attr(verus_only, verus_spec(covered =>
+        requires
+            self.wf(),
+        ensures
+            covered <==> Self::range_set(range.start, range.end).subset_of(self.covered_bytes()),
+    ))]
     fn covers(&self, range: &Range<u64>) -> bool {
-        range.is_empty()
-            || self
-                .ranges
-                .iter()
-                .any(|written| written.start <= range.start && range.end <= written.end)
+        let start = range.start;
+        let end = range.end;
+        if start >= end {
+            #[cfg(verus_only)]
+            proof! {
+                assert(Self::range_set(start, end) =~= Set::empty());
+            }
+            return true;
+        }
+        let mut lo: usize = 0;
+        let mut hi: usize = self.ranges.len();
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                lo <= hi <= self.ranges@.len(),
+                forall|k: int| #![trigger self.ranges@[k]]
+                    0 <= k < lo ==> self.ranges@[k].end <= start,
+                forall|k: int| #![trigger self.ranges@[k]]
+                    hi <= k < self.ranges@.len() ==> start < self.ranges@[k].end,
+            decreases hi - lo,
+        ))]
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.ranges[mid].end <= start {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.ranges.len() && self.ranges[lo].start <= start && end <= self.ranges[lo].end {
+            #[cfg(verus_only)]
+            proof! {
+                assert forall|b: int|
+                    #[trigger] Self::range_set(start, end).contains(b)
+                    implies self.covered_bytes().contains(b) by {
+                    assert(Self::in_range(self.ranges@[lo as int], b));
+                };
+            }
+            return true;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            if Self::range_set(start, end).subset_of(self.covered_bytes()) {
+                assert(Self::range_set(start, end).contains(start as int));
+                assert(self.covered_bytes().contains(start as int));
+                let k = choose|k: int|
+                    0 <= k < self.ranges@.len()
+                        && #[trigger] Self::in_range(self.ranges@[k], start as int);
+                if k > lo as int {
+                    assert(self.ranges@[lo as int].end < self.ranges@[k].start);
+                }
+                assert(k == lo as int);
+                let gap = self.ranges@[k].end as int;
+                assert(Self::range_set(start, end).contains(gap));
+                assert(self.covered_bytes().contains(gap));
+                let m = choose|m: int|
+                    0 <= m < self.ranges@.len()
+                        && #[trigger] Self::in_range(self.ranges@[m], gap);
+                if m < k {
+                    assert(self.ranges@[m].end < self.ranges@[k].start);
+                } else if m > k {
+                    assert(self.ranges@[k].end < self.ranges@[m].start);
+                }
+            }
+        }
+        false
     }
 }
 
@@ -540,7 +1044,7 @@ impl ReadOutput {
             memory: Arc::new(memory),
             layout,
             padding_zeroed: false,
-            written: WrittenRanges::default(),
+            written: WrittenRanges::new(),
         }
     }
 
@@ -634,7 +1138,8 @@ impl ReadOutput {
             "into_padded_bytes requires zeroed padding"
         );
         let (memory, _, _) = self.take_allocated_filled()?;
-        Some(Bytes::from_owner(PaddedFilledOutput(memory)))
+        let len = memory.len;
+        Some(Bytes::from_owner(FilledOutput { memory, at: 0, len }))
     }
 
     fn take_allocated_filled(self) -> Option<(OutputMemory, usize, usize)> {
@@ -647,8 +1152,8 @@ impl ReadOutput {
 
     fn take_filled(self) -> Option<(OutputMemory, usize, usize)> {
         let asked = self.asked();
-        let mut memory = Arc::try_unwrap(self.memory).ok()?;
-        if *memory.incomplete.get_mut() || !self.written.covers(&asked) {
+        let memory = Arc::try_unwrap(self.memory).ok()?;
+        if memory.incomplete.load(Ordering::Acquire) || !self.written.covers(&asked) {
             return None;
         }
         let (at, len) = self.layout.asked_slice();
@@ -886,330 +1391,354 @@ struct FilledOutput {
 
 impl AsRef<[u8]> for FilledOutput {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: `at..at + len` lies within the allocation, every byte in it was written,
-        // and no lent buffer is left to write more (`into_bytes`).
+        // SAFETY: `at..at + len` lies within the allocation, every byte in it was written or
+        // zeroed (`into_bytes` / `into_padded_bytes`), and no lent buffer is left to write more.
         unsafe { std::slice::from_raw_parts(self.memory.ptr.add(self.at).as_ptr(), self.len) }
-    }
-}
-
-struct PaddedFilledOutput(OutputMemory);
-
-impl AsRef<[u8]> for PaddedFilledOutput {
-    fn as_ref(&self) -> &[u8] {
-        // SAFETY: every byte in the allocation is written or zeroed (`new_zeroed_padding`),
-        // and no lent buffer is left to write more (`into_padded_bytes`).
-        unsafe { std::slice::from_raw_parts(self.0.ptr.as_ptr(), self.0.len) }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::test_schedule::TestSchedule;
 
     const PAGE: u64 = PAGE_SIZE_U64;
 
     #[test]
     fn copies_and_lent_reads_land_where_their_bytes_go() {
-        let mut output = ReadOutput::new(100..3 * PAGE + 50).unwrap();
-        output.copy_in(100, &[1; PAGE as usize - 100]);
-        let (mut lent, fill) = output.lend_to_disk_read(PAGE..3 * PAGE).unwrap();
-        // SAFETY: the lent pages are this test's to write, as a read would.
-        unsafe { lent.as_mut_ptr().write_bytes(2, 2 * PAGE as usize) };
-        // SAFETY: all lent pages were written above.
-        unsafe { fill.assume_filled() };
-        drop(lent);
-        output.copy_in(3 * PAGE, &[3; 50]);
-        let bytes = output.into_bytes().unwrap();
-        let mut expected = vec![1; PAGE as usize - 100];
-        expected.extend(vec![2; 2 * PAGE as usize]);
-        expected.extend(vec![3; 50]);
-        assert_eq!(bytes, expected);
+        TestSchedule::once(|| {
+            let mut output = ReadOutput::new(100..3 * PAGE + 50).unwrap();
+            output.copy_in(100, &[1; PAGE as usize - 100]);
+            let (mut lent, fill) = output.lend_to_disk_read(PAGE..3 * PAGE).unwrap();
+            // SAFETY: the lent pages are this test's to write, as a read would.
+            unsafe { lent.as_mut_ptr().write_bytes(2, 2 * PAGE as usize) };
+            // SAFETY: all lent pages were written above.
+            unsafe { fill.assume_filled() };
+            drop(lent);
+            output.copy_in(3 * PAGE, &[3; 50]);
+            let bytes = output.into_bytes().unwrap();
+            let mut expected = vec![1; PAGE as usize - 100];
+            expected.extend(vec![2; 2 * PAGE as usize]);
+            expected.extend(vec![3; 50]);
+            assert_eq!(bytes, expected);
+        });
     }
 
     #[test]
     fn finishing_lent_fill_without_writing_rejects_uninitialized_output() {
-        let mut output = ReadOutput::new(0..PAGE).unwrap();
-        let (lent, fill) = output.lend(0..PAGE).unwrap();
-        fill.finish();
-        drop(lent);
-        assert!(output.into_bytes().is_none());
+        TestSchedule::once(|| {
+            let mut output = ReadOutput::new(0..PAGE).unwrap();
+            let (lent, fill) = output.lend(0..PAGE).unwrap();
+            fill.finish();
+            drop(lent);
+            assert!(output.into_bytes().is_none());
 
-        let mut output = ReadOutput::new(0..PAGE).unwrap();
-        let (lent, fill) = output.lend(0..PAGE).unwrap();
-        fill.finish();
-        drop(lent);
-        assert!(!output.filled_in_place());
+            let mut output = ReadOutput::new(0..PAGE).unwrap();
+            let (lent, fill) = output.lend(0..PAGE).unwrap();
+            fill.finish();
+            drop(lent);
+            assert!(!output.filled_in_place());
 
-        let mut output = ReadOutput::new_zeroed_padding(0..100).unwrap();
-        let (lent, fill) = output.lend(0..PAGE).unwrap();
-        fill.finish();
-        drop(lent);
-        assert!(output.into_padded_bytes().is_none());
+            let mut output = ReadOutput::new_zeroed_padding(0..100).unwrap();
+            let (lent, fill) = output.lend(0..PAGE).unwrap();
+            fill.finish();
+            drop(lent);
+            assert!(output.into_padded_bytes().is_none());
 
-        let mut partial = ReadOutput::new(0..PAGE).unwrap();
-        let (mut lent, mut fill) = partial.lend(0..PAGE).unwrap();
-        fill.copy_in(&mut lent, 0, &[4; 100]);
-        fill.finish();
-        drop(lent);
-        assert!(partial.into_bytes().is_none());
+            let mut partial = ReadOutput::new(0..PAGE).unwrap();
+            let (mut lent, mut fill) = partial.lend(0..PAGE).unwrap();
+            fill.copy_in(&mut lent, 0, &[4; 100]);
+            fill.finish();
+            drop(lent);
+            assert!(partial.into_bytes().is_none());
 
-        let mut exact = ReadOutput::new(10..110).unwrap();
-        let (mut lent, mut fill) = exact.lend(0..PAGE).unwrap();
-        fill.copy_in(&mut lent, 10, &[9; 100]);
-        fill.finish();
-        drop(lent);
-        assert_eq!(exact.into_bytes().unwrap(), vec![9; 100]);
+            let mut exact = ReadOutput::new(10..110).unwrap();
+            let (mut lent, mut fill) = exact.lend(0..PAGE).unwrap();
+            fill.copy_in(&mut lent, 10, &[9; 100]);
+            fill.finish();
+            drop(lent);
+            assert_eq!(exact.into_bytes().unwrap(), vec![9; 100]);
+        });
     }
 
     #[test]
     fn a_lent_buffer_still_out_keeps_the_bytes() {
-        let mut output = ReadOutput::new(0..PAGE).unwrap();
-        let (lent, fill) = output.lend(0..PAGE).unwrap();
-        assert!(output.into_bytes().is_none(), "a read may still write them");
-        drop((lent, fill));
+        TestSchedule::once(|| {
+            let mut output = ReadOutput::new(0..PAGE).unwrap();
+            let (lent, fill) = output.lend(0..PAGE).unwrap();
+            assert!(output.into_bytes().is_none(), "a read may still write them");
+            drop((lent, fill));
+        });
     }
 
     #[test]
     fn an_unfinished_lent_fill_poisons_the_output() {
-        let mut output = ReadOutput::new(0..PAGE).unwrap();
-        let (lent, fill) = output.lend(0..PAGE).unwrap();
-        drop((lent, fill));
-        assert!(output.into_bytes().is_none());
+        TestSchedule::once(|| {
+            let mut output = ReadOutput::new(0..PAGE).unwrap();
+            let (lent, fill) = output.lend(0..PAGE).unwrap();
+            drop((lent, fill));
+            assert!(output.into_bytes().is_none());
 
-        let mut output = ReadOutput::new(0..PAGE).unwrap();
-        let (lent, fill) = output.lend(0..PAGE).unwrap();
-        drop((lent, fill));
-        assert!(!output.filled_in_place());
+            let mut output = ReadOutput::new(0..PAGE).unwrap();
+            let (lent, fill) = output.lend(0..PAGE).unwrap();
+            drop((lent, fill));
+            assert!(!output.filled_in_place());
 
-        let mut output = ReadOutput::new_zeroed_padding(0..100).unwrap();
-        let (lent, fill) = output.lend(0..PAGE).unwrap();
-        drop((lent, fill));
-        assert!(output.into_padded_bytes().is_none());
+            let mut output = ReadOutput::new_zeroed_padding(0..100).unwrap();
+            let (lent, fill) = output.lend(0..PAGE).unwrap();
+            drop((lent, fill));
+            assert!(output.into_padded_bytes().is_none());
+        });
     }
 
     #[test]
     fn an_output_over_kept_memory_drops_its_keeper_last() {
-        struct Keeper {
-            _memory: OutputMemory,
-            dropped: std::sync::mpsc::Sender<()>,
-        }
-        impl Drop for Keeper {
-            fn drop(&mut self) {
-                let _ = self.dropped.send(());
+        TestSchedule::once(|| {
+            struct Keeper {
+                _memory: OutputMemory,
+                dropped: std::sync::mpsc::Sender<()>,
             }
-        }
-        let memory = OutputMemory::new(2 * PAGE as usize).unwrap();
-        let ptr = memory.ptr;
-        let (dropped, keeper_gone) = std::sync::mpsc::channel();
-        let keeper = Box::new(Keeper {
-            _memory: memory,
-            dropped,
-        });
-        // SAFETY: the keeper holds the two pages, page-aligned, and nothing else touches them.
-        let output = unsafe { ReadOutput::over(0..2 * PAGE, ptr, 2 * PAGE as usize, keeper) };
-        let mut output = output.unwrap();
-        output.copy_in(0, &[1; PAGE as usize]);
-        let (lent, fill) = output.lend(PAGE..2 * PAGE).unwrap();
-        drop(output);
-        assert!(keeper_gone.try_recv().is_err(), "the lent buffer holds it");
-        drop((lent, fill));
-        assert!(keeper_gone.try_recv().is_ok());
+            impl Drop for Keeper {
+                fn drop(&mut self) {
+                    let _ = self.dropped.send(());
+                }
+            }
+            let memory = OutputMemory::new(2 * PAGE as usize).unwrap();
+            let ptr = memory.ptr;
+            let (dropped, keeper_gone) = std::sync::mpsc::channel();
+            let keeper = Box::new(Keeper {
+                _memory: memory,
+                dropped,
+            });
+            // SAFETY: the keeper holds the two pages, page-aligned, and nothing else touches them.
+            let output = unsafe { ReadOutput::over(0..2 * PAGE, ptr, 2 * PAGE as usize, keeper) };
+            let mut output = output.unwrap();
+            output.copy_in(0, &[1; PAGE as usize]);
+            let (lent, fill) = output.lend(PAGE..2 * PAGE).unwrap();
+            drop(output);
+            assert!(keeper_gone.try_recv().is_err(), "the lent buffer holds it");
+            drop((lent, fill));
+            assert!(keeper_gone.try_recv().is_ok());
 
-        let short = OutputMemory::new(PAGE as usize).unwrap();
-        let ptr = short.ptr;
-        // SAFETY: as above, a page.
-        let refused = unsafe { ReadOutput::over(0..2 * PAGE, ptr, PAGE as usize, Box::new(short)) };
-        assert!(refused.is_err(), "a page holds no two");
+            let short = OutputMemory::new(PAGE as usize).unwrap();
+            let ptr = short.ptr;
+            // SAFETY: as above, a page.
+            let refused =
+                unsafe { ReadOutput::over(0..2 * PAGE, ptr, PAGE as usize, Box::new(short)) };
+            assert!(refused.is_err(), "a page holds no two");
+        });
     }
 
     #[test]
     fn guarded_allocated_output_holds_guard_until_last_memory_reference_drops() {
-        struct DropFlag(Arc<AtomicBool>);
-        impl Drop for DropFlag {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
+        TestSchedule::once(|| {
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
             }
-        }
 
-        // Lent buffer outlives ReadOutput: guard drops only after the lent buffer drops.
-        let dropped = Arc::new(AtomicBool::new(false));
-        let mut output =
-            ReadOutput::new_with_guard(0..PAGE, Box::new(DropFlag(Arc::clone(&dropped)))).unwrap();
-        let (lent, fill) = output.lend(0..PAGE).unwrap();
-        drop((output, fill));
-        assert!(
-            !dropped.load(Ordering::Acquire),
-            "guard must remain held while a lent AlignedBuf retains OutputMemory"
-        );
-        drop(lent);
-        assert!(dropped.load(Ordering::Acquire));
+            // Lent buffer outlives ReadOutput: guard drops only after the lent buffer drops.
+            let dropped = Arc::new(AtomicBool::new(false));
+            let mut output =
+                ReadOutput::new_with_guard(0..PAGE, Box::new(DropFlag(Arc::clone(&dropped))))
+                    .unwrap();
+            let (lent, fill) = output.lend(0..PAGE).unwrap();
+            drop((output, fill));
+            assert!(
+                !dropped.load(Ordering::Acquire),
+                "guard must remain held while a lent AlignedBuf retains OutputMemory"
+            );
+            drop(lent);
+            assert!(dropped.load(Ordering::Acquire));
 
-        // Filled Bytes owns OutputMemory: guard drops only once the returned Bytes drops.
-        let dropped = Arc::new(AtomicBool::new(false));
-        let mut output =
-            ReadOutput::new_with_guard(0..100, Box::new(DropFlag(Arc::clone(&dropped)))).unwrap();
-        output.copy_in(0, &[0x3C; 100]);
-        let bytes = output.into_bytes().unwrap();
-        assert_eq!(bytes.as_ref(), &[0x3C; 100]);
-        assert!(
-            !dropped.load(Ordering::Acquire),
-            "guard must remain held while FilledOutput backs Bytes"
-        );
-        drop(bytes);
-        assert!(dropped.load(Ordering::Acquire));
+            // Filled Bytes owns OutputMemory: guard drops only once the returned Bytes drops.
+            let dropped = Arc::new(AtomicBool::new(false));
+            let mut output =
+                ReadOutput::new_with_guard(0..100, Box::new(DropFlag(Arc::clone(&dropped))))
+                    .unwrap();
+            output.copy_in(0, &[0x3C; 100]);
+            let bytes = output.into_bytes().unwrap();
+            assert_eq!(bytes.as_ref(), &[0x3C; 100]);
+            assert!(
+                !dropped.load(Ordering::Acquire),
+                "guard must remain held while FilledOutput backs Bytes"
+            );
+            drop(bytes);
+            assert!(dropped.load(Ordering::Acquire));
+        });
     }
 
     #[test]
     #[should_panic(expected = "ReadOutput::over memory cannot become Bytes")]
     fn into_bytes_rejects_kept_memory() {
-        let memory = OutputMemory::new(PAGE as usize).unwrap();
-        let ptr = memory.ptr;
-        // SAFETY: `memory` owns one page-aligned page for the lifetime of `output`.
-        let mut output =
-            unsafe { ReadOutput::over(0..PAGE, ptr, PAGE as usize, Box::new(memory)) }.unwrap();
-        output.copy_in(0, &[5; PAGE as usize]);
-        let _ = output.into_bytes();
+        TestSchedule::once(|| {
+            let memory = OutputMemory::new(PAGE as usize).unwrap();
+            let ptr = memory.ptr;
+            // SAFETY: `memory` owns one page-aligned page for the lifetime of `output`.
+            let mut output =
+                unsafe { ReadOutput::over(0..PAGE, ptr, PAGE as usize, Box::new(memory)) }.unwrap();
+            output.copy_in(0, &[5; PAGE as usize]);
+            let _ = output.into_bytes();
+        });
     }
 
     #[test]
     fn an_empty_read_takes_no_bytes() {
-        let output = ReadOutput::new(5..5).unwrap();
-        assert_eq!(output.into_bytes().unwrap(), Bytes::new());
+        TestSchedule::once(|| {
+            let output = ReadOutput::new(5..5).unwrap();
+            assert_eq!(output.into_bytes().unwrap(), Bytes::new());
+        });
     }
 
     #[test]
     fn into_bytes_preserves_page_offset_alignment_without_padding_zeroing() {
-        let mut output = ReadOutput::new(137..PAGE + 29).unwrap();
-        let data: Vec<u8> = (0..(PAGE + 29 - 137) as usize)
-            .map(|i| (i % 251) as u8)
-            .collect();
-        output.copy_in(137, &data);
-        let bytes = output.into_bytes().unwrap();
-        assert_eq!(bytes, data);
-        assert_eq!(bytes.as_ptr() as u64 % PAGE, 137 % PAGE);
+        TestSchedule::once(|| {
+            let mut output = ReadOutput::new(137..PAGE + 29).unwrap();
+            let data: Vec<u8> = (0..(PAGE + 29 - 137) as usize)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            output.copy_in(137, &data);
+            let bytes = output.into_bytes().unwrap();
+            assert_eq!(bytes, data);
+            assert_eq!(bytes.as_ptr() as u64 % PAGE, 137 % PAGE);
+        });
     }
 
     #[test]
     fn zeroed_padding_output_zeroes_tail_and_returns_full_padded_pages() {
-        let mut output = ReadOutput::new_zeroed_padding(0..100).unwrap();
-        output.copy_in(0, &[7; 100]);
-        let full_page = output.into_padded_bytes().unwrap();
-        assert_eq!(full_page.len(), PAGE as usize);
-        assert_eq!(full_page.as_ptr() as u64 % PAGE, 0);
-        assert_eq!(&full_page[..100], &[7; 100]);
-        assert!(full_page[100..].iter().all(|&byte| byte == 0));
+        TestSchedule::once(|| {
+            let mut output = ReadOutput::new_zeroed_padding(0..100).unwrap();
+            output.copy_in(0, &[7; 100]);
+            let full_page = output.into_padded_bytes().unwrap();
+            assert_eq!(full_page.len(), PAGE as usize);
+            assert_eq!(full_page.as_ptr() as u64 % PAGE, 0);
+            assert_eq!(&full_page[..100], &[7; 100]);
+            assert!(full_page[100..].iter().all(|&byte| byte == 0));
+        });
     }
 
     #[test]
     #[should_panic(expected = "overlaps a write before it")]
     fn overlapping_writes_are_refused() {
-        let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
-        let (_lent, _fill) = output.lend(0..PAGE).unwrap();
-        output.copy_in(PAGE - 1, &[0; 2]);
+        TestSchedule::once(|| {
+            let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
+            let (_lent, _fill) = output.lend(0..PAGE).unwrap();
+            output.copy_in(PAGE - 1, &[0; 2]);
+        });
     }
 
     #[test]
     #[should_panic(expected = "overlaps a write before it")]
     fn overlapping_higher_offset_write_is_refused() {
-        let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
-        let (_lent, _fill) = output.lend(PAGE..2 * PAGE).unwrap();
-        output.copy_in(PAGE - 1, &[0; 2]);
+        TestSchedule::once(|| {
+            let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
+            let (_lent, _fill) = output.lend(PAGE..2 * PAGE).unwrap();
+            output.copy_in(PAGE - 1, &[0; 2]);
+        });
     }
 
     #[test]
     fn ranges_near_u64_max_are_checked_without_overflow() {
-        let top_page_boundary = u64::MAX - (PAGE - 1);
+        TestSchedule::once(|| {
+            let top_page_boundary = u64::MAX - (PAGE - 1);
 
-        for invalid in [
-            (u64::MAX - 8191)..(u64::MAX - 10),
-            (u64::MAX - 100)..u64::MAX,
-            top_page_boundary..top_page_boundary,
-            top_page_boundary..u64::MAX,
-            Range {
-                start: 100,
-                end: 50,
-            },
-        ] {
-            assert!(
-                matches!(
-                    ReadOutput::padded_len(&invalid),
-                    Err(Error::InvalidArgument(_))
-                ),
-                "expected InvalidArgument for {invalid:?}"
-            );
-            assert!(
-                matches!(
-                    ReadOutput::new(invalid.clone()),
-                    Err(Error::InvalidArgument(_))
-                ),
-                "expected ReadOutput::new Err for {invalid:?}"
-            );
-        }
+            for invalid in [
+                (u64::MAX - 8191)..(u64::MAX - 10),
+                (u64::MAX - 100)..u64::MAX,
+                top_page_boundary..top_page_boundary,
+                top_page_boundary..u64::MAX,
+                Range {
+                    start: 100,
+                    end: 50,
+                },
+            ] {
+                assert!(
+                    matches!(
+                        ReadOutput::padded_len(&invalid),
+                        Err(Error::InvalidArgument(_))
+                    ),
+                    "expected InvalidArgument for {invalid:?}"
+                );
+                assert!(
+                    matches!(
+                        ReadOutput::new(invalid.clone()),
+                        Err(Error::InvalidArgument(_))
+                    ),
+                    "expected ReadOutput::new Err for {invalid:?}"
+                );
+            }
 
-        // Highest representable single-page range ends at `top_page_boundary`.
-        let high_asked = (top_page_boundary - PAGE + 13)..(top_page_boundary - 7);
-        assert_eq!(ReadOutput::padded_len(&high_asked).unwrap(), PAGE);
-        let mut output = ReadOutput::new(high_asked.clone()).unwrap();
-        let payload = vec![0xAB; (high_asked.end - high_asked.start) as usize];
-        output.copy_in(high_asked.start, &payload);
-        assert_eq!(output.into_bytes().unwrap(), payload);
+            // Highest representable single-page range ends at `top_page_boundary`.
+            let high_asked = (top_page_boundary - PAGE + 13)..(top_page_boundary - 7);
+            assert_eq!(ReadOutput::padded_len(&high_asked).unwrap(), PAGE);
+            let mut output = ReadOutput::new(high_asked.clone()).unwrap();
+            let payload = vec![0xAB; (high_asked.end - high_asked.start) as usize];
+            output.copy_in(high_asked.start, &payload);
+            assert_eq!(output.into_bytes().unwrap(), payload);
+        });
     }
 
     #[test]
     fn pages_over_near_u64_max_does_not_overflow() {
-        let top_end = u64::MAX - (PAGE - 1);
-        let top_start = top_end - 2 * PAGE;
-        let output = ReadOutput::new((top_start + 5)..(top_end - 3)).unwrap();
+        TestSchedule::once(|| {
+            let top_end = u64::MAX - (PAGE - 1);
+            let top_start = top_end - 2 * PAGE;
+            let output = ReadOutput::new((top_start + 5)..(top_end - 3)).unwrap();
 
-        assert_eq!(
-            output.pages_over(top_start..u64::MAX),
-            Some(top_start..top_end)
-        );
-        assert_eq!(
-            output.pages_over((top_start + PAGE)..(u64::MAX - 10)),
-            Some((top_start + PAGE)..top_end)
-        );
-        assert_eq!(output.pages_over(top_end..u64::MAX), None);
-        assert_eq!(output.pages_over(top_start..top_start), None);
+            assert_eq!(
+                output.pages_over(top_start..u64::MAX),
+                Some(top_start..top_end)
+            );
+            assert_eq!(
+                output.pages_over((top_start + PAGE)..(u64::MAX - 10)),
+                Some((top_start + PAGE)..top_end)
+            );
+            assert_eq!(output.pages_over(top_end..u64::MAX), None);
+            assert_eq!(output.pages_over(top_start..top_start), None);
+        });
     }
 
     #[test]
     fn incomplete_fills_are_rejected_in_all_builds() {
-        assert!(ReadOutput::new(0..100).unwrap().into_bytes().is_none());
-        assert!(!ReadOutput::new(0..100).unwrap().filled_in_place());
-        assert!(
-            ReadOutput::new_zeroed_padding(0..100)
-                .unwrap()
-                .into_padded_bytes()
-                .is_none()
-        );
+        TestSchedule::once(|| {
+            assert!(ReadOutput::new(0..100).unwrap().into_bytes().is_none());
+            assert!(!ReadOutput::new(0..100).unwrap().filled_in_place());
+            assert!(
+                ReadOutput::new_zeroed_padding(0..100)
+                    .unwrap()
+                    .into_padded_bytes()
+                    .is_none()
+            );
 
-        // Missing head byte.
-        let mut missing_head = ReadOutput::new(10..100).unwrap();
-        missing_head.copy_in(11, &[1; 89]);
-        assert!(missing_head.into_bytes().is_none());
+            // Missing head byte.
+            let mut missing_head = ReadOutput::new(10..100).unwrap();
+            missing_head.copy_in(11, &[1; 89]);
+            assert!(missing_head.into_bytes().is_none());
 
-        // Missing tail byte.
-        let mut missing_tail = ReadOutput::new(10..100).unwrap();
-        missing_tail.copy_in(10, &[2; 89]);
-        assert!(missing_tail.into_bytes().is_none());
+            // Missing tail byte.
+            let mut missing_tail = ReadOutput::new(10..100).unwrap();
+            missing_tail.copy_in(10, &[2; 89]);
+            assert!(missing_tail.into_bytes().is_none());
 
-        // Missing interior byte.
-        let mut missing_middle = ReadOutput::new(0..200).unwrap();
-        missing_middle.copy_in(0, &[3; 100]);
-        missing_middle.copy_in(101, &[4; 99]);
-        assert!(missing_middle.into_bytes().is_none());
+            // Missing interior byte.
+            let mut missing_middle = ReadOutput::new(0..200).unwrap();
+            missing_middle.copy_in(0, &[3; 100]);
+            missing_middle.copy_in(101, &[4; 99]);
+            assert!(missing_middle.into_bytes().is_none());
 
-        // Bridging an interior gap coalesces intervals and succeeds.
-        let mut bridged = ReadOutput::new(0..200).unwrap();
-        bridged.copy_in(0, &[3; 100]);
-        bridged.copy_in(101, &[4; 99]);
-        bridged.copy_in(100, &[5; 1]);
-        assert_eq!(bridged.written.ranges.len(), 1);
-        let bytes = bridged.into_bytes().unwrap();
-        assert_eq!(&bytes[..100], &[3; 100]);
-        assert_eq!(bytes[100], 5);
-        assert_eq!(&bytes[101..], &[4; 99]);
+            // Bridging an interior gap coalesces intervals and succeeds.
+            let mut bridged = ReadOutput::new(0..200).unwrap();
+            bridged.copy_in(0, &[3; 100]);
+            bridged.copy_in(101, &[4; 99]);
+            bridged.copy_in(100, &[5; 1]);
+            assert_eq!(bridged.written.ranges.len(), 1);
+            let bytes = bridged.into_bytes().unwrap();
+            assert_eq!(&bytes[..100], &[3; 100]);
+            assert_eq!(bytes[100], 5);
+            assert_eq!(&bytes[101..], &[4; 99]);
+        });
     }
 
     pub(super) fn check_padded_len_and_pages_over(
@@ -1393,30 +1922,38 @@ mod tests {
 
     #[test]
     fn seeded_properties_hold_without_host_clock() {
-        for seed in [
-            0x5eed_0001_0000_0100,
-            0x5eed_0002_0000_0200,
-            0x5eed_0003_0000_0400,
-        ] {
-            arbtest::arbtest(check_padded_len_and_pages_over)
-                .budget_ms(1)
-                .seed(seed);
-            arbtest::arbtest(check_fragmented_copy_in_and_lend_fills)
-                .budget_ms(1)
-                .seed(seed);
-        }
+        TestSchedule::once(|| {
+            for seed in [
+                0x5eed_0001_0000_0100,
+                0x5eed_0002_0000_0200,
+                0x5eed_0003_0000_0400,
+            ] {
+                arbtest::arbtest(check_padded_len_and_pages_over)
+                    .budget_ms(1)
+                    .seed(seed);
+                arbtest::arbtest(check_fragmented_copy_in_and_lend_fills)
+                    .budget_ms(1)
+                    .seed(seed);
+            }
+        });
     }
 }
 
 #[cfg(test)]
 mod prop_tests {
+    use crate::io::test_schedule::TestSchedule;
+
     #[test]
     fn prop_padded_len_and_pages_over_never_overflow() {
-        arbtest::arbtest(super::tests::check_padded_len_and_pages_over);
+        TestSchedule::once(|| {
+            arbtest::arbtest(super::tests::check_padded_len_and_pages_over);
+        });
     }
 
     #[test]
     fn prop_fragmented_copy_in_and_lend_fills() {
-        arbtest::arbtest(super::tests::check_fragmented_copy_in_and_lend_fills);
+        TestSchedule::once(|| {
+            arbtest::arbtest(super::tests::check_fragmented_copy_in_and_lend_fills);
+        });
     }
 }

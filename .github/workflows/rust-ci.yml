@@ -58,10 +58,9 @@ jobs:
       - name: Run proof check
         run: nix build -L .#proofs
 
-  # Every PR passes macOS before entering the merge queue, and `push` to `main` runs it
-  # post-merge. Loom and Verus proofs are OS-independent and run in `ci` on Linux.
+  # Runs on PRs, merge_group batches, and `push` to `main` so batched merges cannot break macOS.
+  # Loom and Verus proofs are OS-independent and run in `ci` on Linux.
   macos:
-    if: github.event_name != 'merge_group'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -78,10 +77,8 @@ jobs:
         timeout-minutes: 15
         run: nix build -L .#tests
 
-  # Every PR passes Windows before entering the merge queue, and `push` to `main` runs it
-  # post-merge.
+  # Runs on PRs, merge_group batches, and `push` to `main` so batched merges cannot break Windows.
   windows:
-    if: github.event_name != 'merge_group'
     runs-on: windows-latest
     timeout-minutes: 15
     steps:

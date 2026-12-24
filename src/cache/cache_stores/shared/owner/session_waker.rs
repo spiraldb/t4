@@ -70,10 +70,18 @@ impl SessionWaker {
     pub(super) fn wait_for(
         &self,
         socket: &FrameSocket,
+        poll_incoming: bool,
         wait_limit: Option<Duration>,
     ) -> io::Result<bool> {
+        let socket_flags = if poll_incoming {
+            PollFlags::IN
+        } else {
+            // Darwin XNU ignores descriptors polled with empty `events`; `POLLHUP` wakes on peer
+            // closure on both Linux and macOS without waking on unread bytes while backpressured.
+            PollFlags::HUP
+        };
         let mut ready = [
-            PollFd::new(socket, PollFlags::IN),
+            PollFd::new(socket, socket_flags),
             PollFd::new(&self.bell, PollFlags::IN),
         ];
         let now = Timespec::default();

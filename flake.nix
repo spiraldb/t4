@@ -221,6 +221,7 @@
                 doCheck = false;
                 buildPhaseCargoCommand = ''
                   cargoWithProfile check --locked --offline --workspace --all-targets --all-features
+                  cargoWithProfile check --locked --offline --package t4 --no-default-features --features object-store --all-targets
                   RUSTFLAGS="--cfg t4_simulated" cargoWithProfile check --locked --offline --package t4-fuzz --bins
                   EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargoWithProfile test --locked --offline --package t4-ephyra
                 '';
@@ -259,13 +260,16 @@
               );
               tests = craneLib.cargoTest (
                 checkArgs
+                // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+                  T4_REQUIRE_IO_URING = "1";
+                }
                 // {
                   inherit cargoArtifacts;
+                  cargoTestExtraArgs = "--features __fuzz";
                   postBuild = ''
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --no-default-features
-                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features __fuzz --lib --test properties
                     cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --lib
-                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation --test simulation_dst
+                    cargoWithProfile test ${commonArgs.cargoExtraArgs} --features simulation,__fuzz --test simulation_dst
                     cargoWithProfile test --locked --offline --package t4-models
                   '';
                 }
@@ -290,8 +294,8 @@
                         passed += line + 0
                       }
                       END {
-                        if (!found || passed < 1) {
-                          printf "loom check: expected at least 1 passed test, saw %d\n", passed > "/dev/stderr"
+                        if (!found || passed < 18) {
+                          printf "loom check: expected at least 18 passed tests, saw %d\n", passed > "/dev/stderr"
                           exit 1
                         }
                       }
@@ -309,7 +313,7 @@
                     trap 'rm -f "$log"' EXIT
                     set -o pipefail
                     cargo verus focus ${verusArgs.cargoExtraArgs} 2>&1 | tee "$log"
-                    awk -v min_verified=96 '
+                    awk -v min_verified=122 '
                       /verification results:: [0-9]+ verified, [0-9]+ errors/ {
                         found = 1
                         line = $0

@@ -540,18 +540,20 @@ fn a_clients_lent_spans_stay_taken_once_its_owner_goes() {
         let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
         let (owner, _, _) = process(&path, &data, shared);
         let (client, clients, clients_meta) = process(&path, &data, shared);
-        let all = region_free_pages(&client);
+        // The retry can take ownership. Inspect the region of the original connection.
+        let connection = client.cache_store().owner_connection().unwrap();
+        let all = connection.region_free_pages().unwrap();
         let open = clients.gate_next_get();
         let read = read_on_thread(client.clone(), clients_meta, 0..MIB);
         wait_until(|| clients.gets_out_now() == 1, "the client's GET goes out");
-        let free_while_lent = region_free_pages(&client);
+        let free_while_lent = connection.region_free_pages().unwrap();
         assert!(free_while_lent < all, "the read's span is lent");
 
         drop(owner);
         drop(open);
         assert_eq!(read.recv().unwrap(), data);
-        wait_until(|| !reads_through_an_owner(&client), "the owner is gone");
-        assert_eq!(region_free_pages(&client), free_while_lent);
+        wait_until(|| connection.owner_gone(), "the owner is gone");
+        assert_eq!(connection.region_free_pages().unwrap(), free_while_lent);
     });
 }
 
@@ -1166,4 +1168,314 @@ fn sharing_builder(
     dir.builder(inner)
         .with_multiprocess_sharing()
         .with_test_transport(transport.clone())
+}
+
+#[test]
+fn a_clients_forget_path_delete_and_put_retire_its_owners_path_table() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        use crate::cache::storage::PathRetirement;
+
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let (a, b) = (Path::from("retire-a"), Path::from("retire-b"));
+        let (a_v1, a_v2, b_v1) = (
+            file_bytes(4096, 0x41),
+            file_bytes(8192, 0x42),
+            file_bytes(2048, 0x43),
+        );
+        put(inner.as_ref(), &a, &a_v1);
+        put(inner.as_ref(), &b, &b_v1);
+        let a_v1_meta = listed(&inner, &a);
+
+        let owner = sharing_builder(&inner, &dir, &transport).build().unwrap();
+        let client = sharing_builder(&inner, &dir, &transport).build().unwrap();
+        let sibling = sharing_builder(&inner, &dir, &transport).build().unwrap();
+        assert!(reads_through_an_owner(&client));
+        assert!(reads_through_an_owner(&sibling));
+
+        // Warm both `a` and `b` on the owner before `client` performs any read.
+        assert_eq!(get_range(&owner, &a, 0..4096), a_v1);
+        assert_eq!(get_range(&owner, &b, 0..2048), b_v1);
+        assert_eq!(block_on(owner.known_size(&a)), Some(4096));
+        assert_eq!(block_on(client.known_size(&a)), Some(4096));
+
+        // 1. Overwrite `a` via `client.put`, which sends `ClientFrame::ForgetPath` to retire `a`
+        // on the owner's `PathTable`, then verify `client.known_size(&a)` recovers once re-warmed.
+        block_on(client.put(&a, a_v2.clone().into())).unwrap();
+        assert_eq!(block_on(client.known_size(&a)), None);
+        assert_eq!(block_on(owner.known_size(&a)), None);
+        assert!(
+            matches!(
+                block_on(sibling.open_listed(a_v1_meta).read(0..64, None)),
+                Err(object_store::Error::Precondition { .. })
+            ),
+            "sibling with stale listed metadata must miss retired owner PathTable entry"
+        );
+        assert_eq!(get_range(&client, &a, 0..8192), a_v2);
+        assert_eq!(
+            block_on(client.known_size(&a)),
+            Some(8192),
+            "synced live-owner forget must not leave client.known_size permanently returning None"
+        );
+
+        // 2. Delete `a` via `deleter.delete` on a fresh client that has performed zero prior reads.
+        let deleter = sharing_builder(&inner, &dir, &transport).build().unwrap();
+        block_on(deleter.delete(&a)).unwrap();
+        assert_eq!(block_on(deleter.known_size(&a)), None);
+        assert_eq!(block_on(owner.known_size(&a)), None);
+        assert_eq!(block_on(owner.known_size(&b)), Some(2048));
+
+        // 3. `delete_stream` on a tiny `max_tracked_paths(2)` client retires >2 paths in one batch
+        // without latching `known_size` or `open_listed` into permanent unverified degradation.
+        let tiny_client = sharing_builder(&inner, &dir, &transport)
+            .with_max_tracked_paths(2)
+            .build()
+            .unwrap();
+        let batch_paths: Vec<Path> = (0..4).map(|i| Path::from(format!("batch-{i}"))).collect();
+        for p in &batch_paths {
+            put(inner.as_ref(), p, &b_v1);
+            assert_eq!(get_range(&owner, p, 0..2048), b_v1);
+            assert_eq!(block_on(owner.known_size(p)), Some(2048));
+        }
+        let deleted: Vec<_> = block_on(
+            tiny_client
+                .delete_stream(stream::iter(batch_paths.clone().into_iter().map(Ok)).boxed())
+                .try_collect(),
+        )
+        .unwrap();
+        assert_eq!(deleted.len(), 4);
+        for p in &batch_paths {
+            assert_eq!(block_on(owner.known_size(p)), None);
+        }
+        assert_eq!(
+            block_on(tiny_client.known_size(&b)),
+            Some(2048),
+            "client_overflowed failover tracking must not disable live-owner known_size"
+        );
+        let b_meta = listed(&inner, &b);
+        inner.take_asked();
+        assert_eq!(read_listed(&tiny_client, &b_meta, 0..2048), b_v1);
+        assert_eq!(
+            inner.take_asked(),
+            Vec::<Asked>::new(),
+            "open_listed on tiny_client must still serve warm owner blocks without extra store calls"
+        );
+
+        // 4. `forget_all_paths` from a client retires every remaining path on the owner.
+        client.cache_store().forget_all_paths();
+        block_on(client.cache_store().sync_forgets());
+        assert_eq!(block_on(client.known_size(&b)), None);
+        assert_eq!(block_on(owner.known_size(&b)), None);
+
+        // 5. Oversized paths and ETags on the client are safely normalized without disconnecting.
+        let long_path = vec![b'p'; 1025];
+        let long_etag = "e".repeat(1025);
+        client
+            .cache_store()
+            .forget_path(&long_path, PathRetirement::All);
+        client
+            .cache_store()
+            .forget_path(b"x", PathRetirement::OnlyETag(&long_etag));
+        client
+            .cache_store()
+            .forget_path(b"x", PathRetirement::ExceptETag(&long_etag));
+        assert!(reads_through_an_owner(&client));
+    });
+}
+
+#[test]
+fn read_only_client_replays_overflow_once_after_reconnect() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let build = || sharing_builder(&inner, &dir, &transport);
+        let first = build().build().unwrap();
+        let client = build().with_max_tracked_paths(1).build().unwrap();
+        let old = client.cache_store().owner_connection().unwrap();
+        for name in ["first", "second"] {
+            let path = Path::from(name);
+            put(inner.as_ref(), &path, &file_bytes(64, 1));
+            block_on(client.head(&path)).unwrap();
+        }
+        drop(first);
+        wait_until(|| old.owner_gone(), "first owner disconnects");
+        let next = build().build().unwrap();
+        let path = Path::from("keep");
+        let bytes = file_bytes(64, 2);
+        put(inner.as_ref(), &path, &bytes);
+        assert_eq!(get_range(&next, &path, 0..64), bytes);
+        assert_eq!(block_on(client.known_size(&path)), None);
+        assert_eq!(block_on(next.known_size(&path)), None);
+        assert_eq!(get_range(&next, &path, 0..64), bytes);
+        assert_eq!(block_on(client.known_size(&path)), Some(64));
+    });
+}
+
+#[test]
+fn a_size_probe_replays_other_paths_after_reconnect() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
+        let first = build();
+        let client = build();
+        let old = client.cache_store().owner_connection().unwrap();
+        let path = Path::from("changed");
+        drop(first);
+        wait_until(|| old.owner_gone(), "first owner disconnects");
+        let next = build();
+        block_on(
+            next.cache_store()
+                .admit_written(b"changed", "v1", 64, &[file_bytes(64, 1)]),
+        );
+        put(inner.as_ref(), &path, &file_bytes(64, 2));
+        block_on(client.head(&path)).unwrap();
+        assert_eq!(client.unconfirmed_client_retirements(), 1);
+        assert_eq!(block_on(next.known_size(&path)), Some(64));
+        assert_eq!(block_on(client.known_size(&Path::from("other"))), None);
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+        assert_eq!(block_on(next.known_size(&path)), None);
+    });
+}
+
+#[test]
+fn first_size_probe_after_takeover_waits_for_local_retirement() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let build = || {
+            sharing_builder(&inner, &dir, &transport)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .build()
+                .unwrap()
+        };
+        let owner = build();
+        let client = build();
+        let connection = client.cache_store().owner_connection().unwrap();
+        let path = Path::from("warm");
+        let bytes = file_bytes(64, 1);
+        put(inner.as_ref(), &path, &bytes);
+        assert_eq!(get_range(&owner, &path, 0..64), bytes);
+        assert_eq!(block_on(client.known_size(&path)), Some(64));
+        drop(owner);
+        wait_until(|| connection.owner_gone(), "the owner disconnects");
+        // Overwrite remotely while disconnected: `client.head` records `ExceptVersion(v2, 128)`
+        // before takeover, which `own()` must apply to the replayed log before `known_size` reads.
+        put(inner.as_ref(), &path, &file_bytes(128, 2));
+        block_on(client.head(&path)).unwrap();
+        assert!(!owns(&client));
+        assert_eq!(block_on(client.known_size(&path)), None);
+        assert!(owns(&client));
+    });
+}
+
+#[test]
+fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_reconnect() {
+    use futures_util::TryStreamExt;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
+        let first = build();
+        let client = build();
+        let old = client.cache_store().owner_connection().unwrap();
+
+        for idx in 0..320usize {
+            put(
+                inner.as_ref(),
+                &Path::from(format!("listed-a/{idx:04}")),
+                &file_bytes(32, 1),
+            );
+        }
+        let listed_a: Vec<_> =
+            block_on(client.list(Some(&Path::from("listed-a"))).try_collect()).unwrap();
+        assert_eq!(listed_a.len(), 320);
+        assert_eq!(client.unconfirmed_client_retirements(), 320);
+
+        // An RPC on the same connection confirms and drains all 320 queued retirements.
+        assert_eq!(block_on(client.known_size(&Path::from("probe"))), None);
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+
+        // Queue >256 unconfirmed listing observations right before the owner disconnects;
+        // reconnecting must coalesce them without sending `ForgetAllPaths` or wiping warm files.
+        for idx in 0..320usize {
+            put(
+                inner.as_ref(),
+                &Path::from(format!("listed-b/{idx:04}")),
+                &file_bytes(32, 2),
+            );
+        }
+        let listed_b: Vec<_> =
+            block_on(client.list(Some(&Path::from("listed-b"))).try_collect()).unwrap();
+        assert_eq!(listed_b.len(), 320);
+        assert_eq!(client.unconfirmed_client_retirements(), 320);
+
+        drop(first);
+        wait_until(|| old.owner_gone(), "first owner disconnects");
+        let next = build();
+        let keep = Path::from("keep");
+        let keep_bytes = file_bytes(64, 7);
+        put(inner.as_ref(), &keep, &keep_bytes);
+        assert_eq!(get_range(&next, &keep, 0..64), keep_bytes);
+
+        assert_eq!(
+            block_on(client.known_size(&keep)),
+            Some(64),
+            "reconnecting after >256 listed paths must preserve warm files on the new owner"
+        );
+        assert_eq!(block_on(next.known_size(&keep)), Some(64));
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+    });
+}
+
+#[test]
+fn client_invalidation_revokes_owners_delayed_write_through_admission() {
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let build = || {
+            sharing_builder(&inner, &dir, &transport)
+                .with_write_through()
+                .build()
+                .unwrap()
+        };
+        let owner = build();
+        let client = build();
+        let path = Path::from("shared-wt-race");
+        let v1 = file_bytes(4096, 41);
+        let v2 = file_bytes(4096, 42);
+
+        // 1. Owner starts a staged PUT of V1; remote commits V1 while its ack stays pending.
+        inner.ack_writes_late(true);
+        let mut owner_put = pin!(owner.put(&path, v1.into()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(owner_put.as_mut().poll(&mut cx).is_pending());
+        let v1_meta = block_on(inner.head(&path)).unwrap();
+
+        // 2. Client commits V2 and waits for `ForgetPath` acknowledgment on the owner.
+        inner.ack_writes_late(false);
+        put(&client, &path, &v2);
+
+        // 3. Delayed owner PUT(V1) response completes; revoked `PathTable` ticket forbids V1 admission.
+        block_on(owner_put).unwrap();
+        assert_eq!(
+            owner.open_listed(v1_meta.clone()).try_read_memory(0..64),
+            None
+        );
+        assert!(matches!(
+            block_on(client.open_listed(v1_meta).read(0..64, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        assert_eq!(get_range(&client, &path, 0..4096), v2);
+    });
 }

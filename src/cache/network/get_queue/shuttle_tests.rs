@@ -61,6 +61,7 @@ fn shuttle_gets_take_turns_merge_and_hand_their_bytes_over() {
             NonZeroU64::new(MOST).unwrap(),
             2 * BLOCK,
             false,
+            true,
         ));
         let fetches: Vec<_> = (0..4)
             .map(|block| {
@@ -95,6 +96,7 @@ fn shuttle_timed_out_turns_and_joined_waits_never_leak_in_flight() {
         let queue = Arc::new(GetQueue::new(
             NonZeroU64::new(MOST).unwrap(),
             2 * BLOCK,
+            true,
             true,
         ));
         let timeout = Duration::from_millis(1);

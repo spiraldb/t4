@@ -25,6 +25,7 @@ impl SessionWaker {
     pub(super) fn wait_for(
         &self,
         socket: &FrameSocket,
+        poll_incoming: bool,
         wait_limit: Option<Duration>,
     ) -> io::Result<bool> {
         let seen = {
@@ -32,7 +33,7 @@ impl SessionWaker {
             *last_now.get_or_insert_with(|| socket.now())
         };
         loop {
-            let ready = socket.ready();
+            let ready = socket.ready(poll_incoming);
             if self.rung.swap(false, Ordering::AcqRel)
                 || ready
                 || wait_limit.is_some_and(|limit| limit.is_zero())

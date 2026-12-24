@@ -10,7 +10,7 @@ use crate::PAGE_SIZE;
 use crate::io::error::{Error, Result};
 
 #[derive(Debug)]
-pub struct AlignedBuf {
+pub(crate) struct AlignedBuf {
     ptr: NonNull<u8>,
     len_u32: NonZeroU32,
     memory: BufMemory,
@@ -64,7 +64,7 @@ impl AlignedBuf {
     }
 
     #[allow(clippy::len_without_is_empty)]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.len_u32.get() as usize
     }
 
@@ -72,16 +72,16 @@ impl AlignedBuf {
         self.len_u32.get()
     }
 
-    pub fn as_ptr(&self) -> *const u8 {
+    pub(crate) fn as_ptr(&self) -> *const u8 {
         self.ptr.as_ptr()
     }
 
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.as_ptr()
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         debug_assert!(
             self.is_owned(),
             "a lent buffer is only touched by raw pointers"
@@ -90,7 +90,7 @@ impl AlignedBuf {
     }
 
     #[cfg(test)]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         debug_assert!(
             self.is_owned(),
             "a lent buffer is only touched by raw pointers"
@@ -127,5 +127,135 @@ impl Drop for AlignedBuf {
             BufMemory::Owned(layout) => unsafe { dealloc(self.ptr.as_ptr(), layout) },
             BufMemory::Lent { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    struct PageAlignedGuard {
+        ptr: NonNull<u8>,
+        layout: Layout,
+        dropped: Arc<AtomicBool>,
+    }
+
+    // SAFETY: owns an exclusively allocated heap buffer freed only when the final `Arc` drops.
+    unsafe impl Send for PageAlignedGuard {}
+    unsafe impl Sync for PageAlignedGuard {}
+
+    impl PageAlignedGuard {
+        fn new(len: usize, dropped: Arc<AtomicBool>) -> Arc<Self> {
+            let layout = Layout::from_size_align(len, PAGE_SIZE).expect("valid page layout");
+            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).expect("heap allocation");
+            Arc::new(Self {
+                ptr,
+                layout,
+                dropped,
+            })
+        }
+
+        fn ptr(&self) -> NonNull<u8> {
+            self.ptr
+        }
+    }
+
+    impl Drop for PageAlignedGuard {
+        fn drop(&mut self) {
+            unsafe {
+                dealloc(self.ptr.as_ptr(), self.layout);
+            }
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn new_zeroed_is_page_aligned_zero_filled_and_supports_copy_in_and_slices() {
+        let len_bytes = 2 * PAGE_SIZE;
+        let len_u32 = NonZeroU32::new(len_bytes as u32).unwrap();
+        let mut buf = AlignedBuf::new_zeroed(len_u32).unwrap();
+
+        assert_eq!(buf.len(), len_bytes);
+        assert_eq!(buf.len_u32(), len_bytes as u32);
+        assert!((buf.as_ptr() as usize).is_multiple_of(PAGE_SIZE));
+        assert!(buf.as_slice().iter().all(|&b| b == 0));
+
+        buf.copy_in(0, b"header");
+        buf.copy_in(PAGE_SIZE - 3, b"cross-page");
+        buf.copy_in(len_bytes - 4, b"tail");
+        buf.copy_in(len_bytes, &[]);
+        buf.as_mut_slice()[16..20].copy_from_slice(b"edit");
+
+        assert_eq!(&buf.as_slice()[..6], b"header");
+        assert_eq!(&buf.as_slice()[6..16], &[0; 10]);
+        assert_eq!(&buf.as_slice()[16..20], b"edit");
+        assert_eq!(&buf.as_slice()[PAGE_SIZE - 3..PAGE_SIZE + 7], b"cross-page");
+        assert_eq!(&buf.as_slice()[len_bytes - 4..], b"tail");
+    }
+
+    #[test]
+    #[should_panic(expected = "fit in")]
+    fn copy_in_panics_past_buffer_end() {
+        let mut buf = AlignedBuf::new_zeroed(NonZeroU32::new(PAGE_SIZE as u32).unwrap()).unwrap();
+        buf.copy_in(PAGE_SIZE - 2, b"abc");
+    }
+
+    #[test]
+    #[should_panic(expected = "fit in")]
+    fn copy_in_panics_on_overflowing_offset() {
+        let mut buf = AlignedBuf::new_zeroed(NonZeroU32::new(PAGE_SIZE as u32).unwrap()).unwrap();
+        buf.copy_in(usize::MAX, &[1]);
+    }
+
+    #[test]
+    fn lent_writes_through_raw_pointers_and_retains_arc_guard_until_drop() {
+        let len_bytes = 2 * PAGE_SIZE;
+        let len_u32 = NonZeroU32::new(len_bytes as u32).unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = PageAlignedGuard::new(len_bytes, Arc::clone(&dropped));
+
+        // SAFETY: `guard.ptr()` is page-aligned and valid for `len_bytes` while `guard` lives.
+        let mut buf = unsafe { AlignedBuf::lent(guard.ptr(), len_u32, Arc::clone(&guard) as _) };
+        drop(guard);
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "AlignedBuf must retain the lent guard while alive"
+        );
+
+        // Write exclusively via `copy_in` and `as_mut_ptr` without forming `&[u8]` over lent pages.
+        buf.copy_in(0, b"lent-head");
+        buf.copy_in(PAGE_SIZE + 17, b"lent-interior");
+        unsafe {
+            buf.as_mut_ptr().add(64).write_bytes(0xA5, 8);
+        }
+
+        let mut head = [0u8; 9];
+        let mut raw_fill = [0u8; 8];
+        let mut interior = [0u8; 13];
+        let mut untouched = [0u8; 8];
+        unsafe {
+            head.as_mut_ptr().copy_from_nonoverlapping(buf.as_ptr(), 9);
+            raw_fill
+                .as_mut_ptr()
+                .copy_from_nonoverlapping(buf.as_ptr().add(64), 8);
+            interior
+                .as_mut_ptr()
+                .copy_from_nonoverlapping(buf.as_ptr().add(PAGE_SIZE + 17), 13);
+            untouched
+                .as_mut_ptr()
+                .copy_from_nonoverlapping(buf.as_ptr().add(128), 8);
+        }
+        assert_eq!(&head, b"lent-head");
+        assert_eq!(raw_fill, [0xA5; 8]);
+        assert_eq!(&interior, b"lent-interior");
+        assert_eq!(untouched, [0; 8]);
+
+        drop(buf);
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "lent guard must drop once AlignedBuf drops"
+        );
     }
 }

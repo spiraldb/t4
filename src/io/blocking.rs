@@ -1,13 +1,12 @@
-use std::fs::File;
-
-use crate::io::common::{CompletionEvent, SubmissionEntry};
+use crate::io::backend_loop::{CompletionEvent, SubmissionEntry};
+use crate::io::file_system::OpenFile;
 use crate::io::io_task::FilePosition;
 
 impl SubmissionEntry {
     /// Performs a single `EINTR`-retried `pread`/`pwrite` transfer and reports as an `io_uring`
     /// completion would: the byte count, or a negated errno. Partial transfers are resumed by
     /// `BackendLoop`.
-    pub(crate) fn execute(&self, files: &[File]) -> CompletionEvent {
+    pub(crate) fn execute(&self, files: &[OpenFile]) -> CompletionEvent {
         let (user_data, result) = match *self {
             Self::Read {
                 buf_ptr,
@@ -45,20 +44,20 @@ impl SubmissionEntry {
         CompletionEvent { user_data, result }
     }
 
-    fn file(files: &[File], at: FilePosition) -> std::io::Result<&File> {
+    fn file(files: &[OpenFile], at: FilePosition) -> std::io::Result<&OpenFile> {
         files
             .get(at.file() as usize)
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF))
     }
 
     unsafe fn read_at(
-        file: &File,
+        file: &OpenFile,
         buf_ptr: *mut u8,
         buf_len: usize,
         offset: u64,
     ) -> std::io::Result<usize> {
-        use std::os::fd::AsRawFd;
-        let fd = file.as_raw_fd();
+        use std::os::fd::{AsFd, AsRawFd};
+        let fd = file.as_fd().as_raw_fd();
         let pos = libc::off_t::try_from(offset)
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
         Self::retry_eintr(|| {
@@ -73,8 +72,7 @@ impl SubmissionEntry {
         })
     }
 
-    fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
-        use std::os::unix::fs::FileExt;
+    fn write_at(file: &OpenFile, buf: &[u8], offset: u64) -> std::io::Result<usize> {
         Self::retry_eintr(|| file.write_at(buf, offset))
     }
 

@@ -1037,32 +1037,15 @@ fn bounded_discard_churn_over_large_persisted_base_does_not_rewrite_log() {
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn bounded_mixed_disk_and_discard_after_warm_restart_bounds_prune_scans() {
-    struct PrefixDiscardPolicy(FixedPlacementPolicy);
-
-    impl PlacementPolicy for PrefixDiscardPolicy {
-        fn on_memory_hit(&self, c: ChunkId, r: &BlockRead<'_>) {
-            self.0.on_memory_hit(c, r);
-        }
-        fn on_disk_hit(&self, c: ChunkId, r: &BlockRead<'_>) -> DiskHit {
-            self.0.on_disk_hit(c, r)
-        }
-        fn on_remote_read(&self, r: &BlockRead<'_>) -> Admit {
+    let discard_or_disk = |sizes| {
+        ScriptedPlacement::wrapping(FixedPlacementPolicy::new(sizes, Admit::Disk), |r| {
             if r.path().starts_with(b"discard-") {
                 Admit::Discard
             } else {
                 Admit::Disk
             }
-        }
-        fn on_admit(&self, t: Tier, c: ChunkId, b: BlockKey) {
-            self.0.on_admit(t, c, b);
-        }
-        fn pick_memory_victims(&self, n: usize) -> Vec<MemoryVictim> {
-            self.0.pick_memory_victims(n)
-        }
-        fn pick_disk_victims(&self, n: usize) -> Vec<ChunkId> {
-            self.0.pick_disk_victims(n)
-        }
-    }
+        })
+    };
 
     let dir = CacheDirectory::new();
     let inner = Arc::new(CountingStore::default());
@@ -1075,9 +1058,7 @@ fn bounded_mixed_disk_and_discard_after_warm_restart_bounds_prune_scans() {
         .with_log_file(dir.log())
         .with_direct_io(false)
         .with_max_tracked_paths(cap)
-        .with_placement_policy(|sizes| {
-            PrefixDiscardPolicy(FixedPlacementPolicy::new(sizes, Admit::Disk))
-        })
+        .with_placement_policy(discard_or_disk)
         .build()
         .unwrap()
     };
@@ -1141,9 +1122,7 @@ fn bounded_mixed_disk_and_discard_after_warm_restart_bounds_prune_scans() {
         .with_log_file(fresh_dir.log())
         .with_direct_io(false)
         .with_max_tracked_paths(256)
-        .with_placement_policy(|sizes| {
-            PrefixDiscardPolicy(FixedPlacementPolicy::new(sizes, Admit::Disk))
-        })
+        .with_placement_policy(discard_or_disk)
         .build()
         .unwrap();
     let live_store = live.cache_store();
@@ -1305,7 +1284,9 @@ fn bounded_shuttle_concurrent_reads_and_evictions_under_small_cap() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn shuttle_first_put_racing_open_listed_never_restores_stale_metadata() {
-    shuttle::check_random_with_seed(
+    crate::io::test_schedule::TestSchedule::check_with_default_seeds(
+        &[12074813638214461241],
+        500,
         || {
             let inner = Arc::new(CountingStore::default());
             let store = T4Caching::builder(inner.clone())
@@ -1325,15 +1306,15 @@ fn shuttle_first_put_racing_open_listed_never_restores_stale_metadata() {
             worker.join().unwrap();
             assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"new"));
         },
-        12074813638214461241,
-        500,
     );
 }
 
 #[cfg(feature = "shuttle")]
 #[test]
 fn shuttle_put_racing_unverified_hit_never_promotes_overwritten_version() {
-    shuttle::check_random_with_seed(
+    crate::io::test_schedule::TestSchedule::check_with_default_seeds(
+        &[4661820167612157615],
+        1000,
         || {
             let inner = Arc::new(CountingStore::default());
             let store = T4Caching::builder(inner.clone())
@@ -1358,8 +1339,6 @@ fn shuttle_put_racing_unverified_hit_never_promotes_overwritten_version() {
             }
             assert_eq!(get_range(&store, &a, 0..3), Bytes::from_static(b"new"));
         },
-        4661820167612157615,
-        1000,
     );
 }
 

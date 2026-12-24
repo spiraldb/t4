@@ -22,7 +22,11 @@ use super::storage::{DiskFile, PathTable};
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
 use bytes::Bytes;
-use futures_util::future::{BoxFuture, join, join_all};
+use futures_util::future::BoxFuture;
+#[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
+use futures_util::future::join;
+#[cfg(all(unix, test, feature = "object-store"))]
+use futures_util::future::join_all;
 
 #[derive(Clone)]
 struct Cache<B> {
@@ -506,21 +510,46 @@ impl<B> Cache<B> {
             return Ok(None);
         };
         loop {
-            let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {
+            let Ok(RoundFetches { fetches, mut ended }) = round.plan_gets().await else {
                 return Ok(None);
             };
-            // The GETs are polled first, so they are sent before the tier work is waited on.
-            let fetches = join_all(fetches.into_iter().map(|blocks| async move {
-                // Invalidate before a sibling GET can stall or cancel this round.
-                self.network
-                    .fetch(reader, blocks)
-                    .await
-                    .inspect_err(|error| reader.failed(error))
-            }));
-            let (fetched, ended) = join(fetches, ended).await;
-            for fetched in fetched {
-                fetched?;
-            }
+            // The GETs are polled first, so they are sent before the tier work is waited on; each
+            // poll pass polls every remaining active fetch once so sibling invalidations in the
+            // same turn run before any fetch error short-circuits remaining stalled GETs.
+            let mut fetches: Vec<_> = fetches
+                .into_iter()
+                .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
+                .collect();
+            let mut ended_res = None;
+            let ended = std::future::poll_fn(|cx| {
+                let mut first_err = None;
+                fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
+                    std::task::Poll::Ready(Ok(())) => false,
+                    std::task::Poll::Ready(Err(err)) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        false
+                    }
+                    std::task::Poll::Pending => true,
+                });
+                if let Some(err) = first_err {
+                    return std::task::Poll::Ready(Err(err));
+                }
+                if ended_res.is_none()
+                    && let std::task::Poll::Ready(res) = ended.as_mut().poll(cx)
+                {
+                    ended_res = Some(res);
+                }
+                if fetches.is_empty()
+                    && let Some(res) = ended_res.take()
+                {
+                    std::task::Poll::Ready(Ok(res))
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await?;
             match ended {
                 Ok(RoundEnd::Retry(next)) => round = next,
                 Ok(RoundEnd::Served(output)) => return Ok(output.into_bytes()),
@@ -570,6 +599,8 @@ impl<B> Cache<B> {
 
 #[cfg(feature = "object-store")]
 mod file_handle;
+#[cfg(feature = "object-store")]
+mod known_files;
 #[cfg(feature = "object-store")]
 mod object_store_integration;
 mod remote;

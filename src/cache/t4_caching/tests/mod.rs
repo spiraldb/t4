@@ -608,12 +608,9 @@ fn disk_eviction_and_landing_succeed_for_small_queue_depths() {
                 .with_queue_depth(queue_depth)
                 .with_direct_io(false);
             if let Some(admit) = admit {
-                builder =
-                    builder.with_placement_policy(move |tiers: TierSizes| RecordingPlacement {
-                        clock: ClockPolicy::new(tiers.memory_chunks(), tiers.disk_chunks()),
-                        admit,
-                        remote_reads: RemoteReads::default(),
-                    });
+                builder = builder.with_placement_policy(move |tiers| {
+                    ScriptedPlacement::new(tiers, move |_| admit)
+                });
             }
             (dir, inner, builder.build().unwrap())
         };
@@ -1097,8 +1094,8 @@ fn a_transient_get_error_does_not_hide_not_found_invalidation() {
     });
 }
 
-/// The GET that finds the file gone or changed forgets it there, not once its round ends: the
-/// read may be given up on with a sibling GET still out.
+/// A GET that finds the file gone or changed forgets it immediately and aborts any stalled
+/// sibling GET instead of waiting for the stalled body to finish.
 #[cfg(feature = "shuttle")]
 #[test]
 fn a_read_given_up_forgets_a_file_a_sibling_get_found_missing() {
@@ -1116,34 +1113,59 @@ fn a_read_given_up_forgets_a_file_a_sibling_get_found_missing() {
             let reads = ScriptedReads::one_per_block();
             let (_dir, store, inner, _, _) = planned_by(&reads, Admit::Memory);
             let path = Path::from("a");
-            block_on(store.head(&path)).unwrap();
+            let handle = block_on(store.open(&path)).unwrap();
             inner.take_asked();
             inner.stall_next_body((MIB / 4) as usize);
             inner.script_get_errors([None, Some(missing)]);
 
-            let mut read = Box::pin(store.get_range(&path, 0..2 * MIB));
+            let mut read = Box::pin(handle.read(0..2 * MIB, None));
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut aborted = false;
             wait_until(
                 || {
-                    assert!(read.as_mut().poll(&mut context).is_pending());
-                    inner.stalled.load(Ordering::Relaxed)
+                    if let Poll::Ready(res) = read.as_mut().poll(&mut context) {
+                        assert!(res.is_err());
+                        aborted = true;
+                    }
+                    aborted
                 },
-                "one GET stays out while its sibling finds the file missing",
+                "failing sibling GET aborts the stalled GET and fails the pinned read",
             );
+            assert!(inner.stalled.load(Ordering::Relaxed));
             drop(read);
 
             assert_eq!(
                 inner.take_asked(),
                 [bounded(0..MIB), bounded(MIB..2 * MIB)],
-                "both GETs went out before the read was given up on"
+                "both GETs went out before the stalled sibling was aborted"
             );
             block_on(store.head(&path)).unwrap();
-            assert_eq!(
-                inner.take_asked(),
-                [Asked::Head],
-                "the read given up on left the file unknown"
-            );
+            assert_eq!(inner.take_asked(), [Asked::Head]);
         }
+
+        // On an unpinned `get_range`, sibling `Precondition` aborts the stalled GET immediately
+        // and falls back to an unconditional `forward` GET without hanging on the stalled body.
+        let reads = ScriptedReads::one_per_block();
+        let (_dir, store, inner, _, _) = planned_by(&reads, Admit::Memory);
+        let path = Path::from("a");
+        block_on(store.head(&path)).unwrap();
+        inner.take_asked();
+        inner.stall_next_body((MIB / 4) as usize);
+        inner.script_get_errors([
+            None,
+            Some(object_store::Error::Precondition {
+                path: "a".to_owned(),
+                source: "overwritten".into(),
+            }),
+        ]);
+
+        let bytes = block_on(store.get_range(&path, 0..2 * MIB)).unwrap();
+        assert_eq!(bytes.len() as u64, 2 * MIB);
+        assert!(inner.stalled.load(Ordering::Relaxed));
+        assert_eq!(
+            inner.take_asked(),
+            [bounded(0..MIB), bounded(MIB..2 * MIB), bounded(0..2 * MIB)],
+        );
     });
 }
 
@@ -1530,42 +1552,6 @@ impl ReadPolicy for ScriptedReads {
 /// Per block placed: its index, the read's intent, and whether the read asked for it.
 type RemoteReads = Arc<Mutex<Vec<(u32, Option<ReadIntent>, bool)>>>;
 
-struct RecordingPlacement {
-    clock: ClockPolicy,
-    admit: Admit,
-    remote_reads: RemoteReads,
-}
-
-impl PlacementPolicy for RecordingPlacement {
-    fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
-        self.clock.on_memory_hit(chunk, read);
-    }
-
-    fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
-        self.clock.on_disk_hit(chunk, read)
-    }
-
-    fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-        self.remote_reads
-            .lock()
-            .unwrap()
-            .push((read.block().index(), read.intent(), read.asked()));
-        self.admit
-    }
-
-    fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
-        self.clock.on_admit(tier, chunk, block);
-    }
-
-    fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
-        self.clock.pick_memory_victims(count)
-    }
-
-    fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
-        self.clock.pick_disk_victims(count)
-    }
-}
-
 fn planned_by(
     reads: &ScriptedReads,
     admit: Admit,
@@ -1582,10 +1568,14 @@ fn planned_by(
     let recorded = Arc::clone(&remote_reads);
     let store = dir
         .builder(&inner)
-        .with_placement_policy(move |tiers: TierSizes| RecordingPlacement {
-            clock: ClockPolicy::new(tiers.memory_chunks(), tiers.disk_chunks()),
-            admit,
-            remote_reads: recorded,
+        .with_placement_policy(move |tiers: TierSizes| {
+            ScriptedPlacement::new(tiers, move |read| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((read.block().index(), read.intent(), read.asked()));
+                admit
+            })
         })
         .with_read_policy(reads.clone())
         .build()
@@ -2520,27 +2510,35 @@ fn a_scan_larger_than_memory_hits_disk_on_the_second_pass() {
     });
 }
 
-struct ScriptedPlacement<F> {
-    clock: ClockPolicy,
+pub(super) struct ScriptedPlacement<F, P = ClockPolicy> {
+    inner: P,
     decide: F,
 }
 
-impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync> ScriptedPlacement<F> {
+impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync> ScriptedPlacement<F, ClockPolicy> {
     fn new(tiers: TierSizes, decide: F) -> Self {
-        Self {
-            clock: ClockPolicy::new(tiers.memory_chunks(), tiers.disk_chunks()),
+        Self::wrapping(
+            ClockPolicy::new(tiers.memory_chunks(), tiers.disk_chunks()),
             decide,
-        }
+        )
     }
 }
 
-impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync> PlacementPolicy for ScriptedPlacement<F> {
+impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync, P: PlacementPolicy> ScriptedPlacement<F, P> {
+    pub(super) fn wrapping(inner: P, decide: F) -> Self {
+        Self { inner, decide }
+    }
+}
+
+impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync, P: PlacementPolicy> PlacementPolicy
+    for ScriptedPlacement<F, P>
+{
     fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
-        self.clock.on_memory_hit(chunk, read);
+        self.inner.on_memory_hit(chunk, read);
     }
 
     fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
-        self.clock.on_disk_hit(chunk, read)
+        self.inner.on_disk_hit(chunk, read)
     }
 
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
@@ -2548,15 +2546,15 @@ impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync> PlacementPolicy for ScriptedP
     }
 
     fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
-        self.clock.on_admit(tier, chunk, block);
+        self.inner.on_admit(tier, chunk, block);
     }
 
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
-        self.clock.pick_memory_victims(count)
+        self.inner.pick_memory_victims(count)
     }
 
     fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
-        self.clock.pick_disk_victims(count)
+        self.inner.pick_disk_victims(count)
     }
 }
 
@@ -3141,279 +3139,77 @@ fn builder_rejects_zero_max_log_bytes_and_formats_debug() {
     });
 }
 
+/// End-to-end adapter smoke test for `T4Caching::builder().with_max_log_bytes(...)`
+/// (detailed compaction edge cases are covered in `cache::storage::cache_store::tests`).
 #[test]
-fn online_log_compaction_bounds_log_and_recovers_warm() {
-    const OBJECTS: usize = 72;
-    const MAX_LOG_BYTES: u64 = 4096;
+fn t4_caching_online_log_compaction_recovers_warm_after_abrupt_drop() {
+    const OBJECTS: usize = 20;
+    const MAX_LOG_BYTES: u64 = 1024;
     let payloads: Vec<Bytes> = (0..OBJECTS)
-        .map(|i| {
-            let mut bytes = vec![((i * 29 + 7) % 251) as u8; MIB as usize];
-            bytes[0..8].copy_from_slice(&(i as u64).to_le_bytes());
-            Bytes::from(bytes)
-        })
+        .map(|i| file_bytes(MIB, ((i * 29 + 7) % 251) as u8))
         .collect();
     let paths: Vec<Path> = (0..OBJECTS)
-        .map(|i| {
-            Path::from(format!(
-                "online-compact/partition-0000/object-{i:04}-padding-for-log-records.parquet"
-            ))
-        })
+        .map(|i| Path::from(format!("compact-smoke/object-{i:03}-padding-path.parquet")))
         .collect();
 
-    crate::io::test_schedule::TestSchedule::check(move || {
-        for abandon_on_restart in [false, true] {
-            let dir = CacheDirectory::new();
-            let inner = Arc::new(CountingStore::default());
-            let mut metas = Vec::with_capacity(OBJECTS);
-            for i in 0..OBJECTS {
-                put(inner.as_ref(), &paths[i], &payloads[i]);
-                metas.push(block_on(inner.head(&paths[i])).unwrap());
-            }
-            let open = || {
-                dir.holding(T4Caching::builder(
-                    Arc::clone(&inner) as Arc<dyn ObjectStore>
-                ))
-                .with_memory_capacity(2 * MIB)
-                .with_disk_file(dir.path().join("cache"), 4 * MIB)
-                .with_log_file(dir.log())
-                .with_max_log_bytes(MAX_LOG_BYTES)
-                .with_direct_io(false)
-                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
-                .build()
-                .unwrap()
-            };
-
-            let cache = open();
-            let mut prev_len = dir.file_len(&dir.log());
-            let mut max_len = prev_len;
-            let mut compactions = 0usize;
-            for i in 0..OBJECTS {
-                let bytes =
-                    block_on(cache.open_listed(metas[i].clone()).read(0..MIB, None)).unwrap();
-                cache.cache_store().owned().unwrap().wait_for_disk_writes();
-                assert_eq!(bytes, payloads[i]);
-
-                let len = dir.file_len(&dir.log());
-                if len < prev_len {
-                    compactions += 1;
-                }
-                max_len = max_len.max(len);
-                prev_len = len;
-            }
-            assert!(
-                compactions >= 2,
-                "expected multiple online compactions, saw {compactions}"
-            );
-            assert!(
-                max_len <= MAX_LOG_BYTES + 2048,
-                "log size {max_len} exceeded bound near base_bytes + {MAX_LOG_BYTES}"
-            );
-
-            // On simulated kill, the last batch's Add may still be pending if it did not itself
-            // trigger compaction, whereas the 3 earlier resident blocks' Adds were already flushed.
-            if abandon_on_restart {
-                cache.cache_store().owned().unwrap().abandon_persistence();
-            }
-            drop(cache);
-            inner.take_asked();
-
-            let restarted = open();
-            let recovered: Vec<usize> = (0..OBJECTS)
-                .filter(|&i| block_on(restarted.known_size(&paths[i])).is_some())
-                .collect();
-            let expected_min = if abandon_on_restart { 3 } else { 4 };
-            assert!(
-                recovered.len() >= expected_min,
-                "abandon={abandon_on_restart}: expected at least {expected_min} warm blocks, got {}",
-                recovered.len()
-            );
-            for i in recovered {
-                let bytes =
-                    block_on(restarted.open_listed(metas[i].clone()).read(0..MIB, None)).unwrap();
-                restarted
-                    .cache_store()
-                    .owned()
-                    .unwrap()
-                    .wait_for_disk_writes();
-                assert_eq!(bytes, payloads[i]);
-            }
-            assert_eq!(
-                inner.take_asked(),
-                [],
-                "abandon={abandon_on_restart}: resident disk blocks must recover warm with 0 GETs"
-            );
+    crate::io::test_schedule::TestSchedule::once(move || {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let mut metas = Vec::with_capacity(OBJECTS);
+        for i in 0..OBJECTS {
+            put(inner.as_ref(), &paths[i], &payloads[i]);
+            metas.push(block_on(inner.head(&paths[i])).unwrap());
         }
-    });
-}
+        let open = || {
+            dir.holding(T4Caching::builder(
+                Arc::clone(&inner) as Arc<dyn ObjectStore>
+            ))
+            .with_memory_capacity(2 * MIB)
+            .with_disk_file(dir.path().join("cache"), 4 * MIB)
+            .with_log_file(dir.log())
+            .with_max_log_bytes(MAX_LOG_BYTES)
+            .with_direct_io(false)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap()
+        };
 
-#[test]
-fn memory_only_pre_compaction_version_recovers_warm_after_compaction() {
-    use crate::cache::policy::{PlacementPolicy, VictimAction};
-
-    /// Admits `mem-only` and `mem-evictor-*` to memory (with `VictimAction::ToDisk` on eviction)
-    /// while routing churn objects straight to disk, then routes `mem-only` to disk once flipped.
-    struct MemThenDiskPolicy {
-        admit_mem_only_to_disk: Arc<AtomicBool>,
-        memory: Mutex<VecDeque<ChunkId>>,
-        disk: Mutex<VecDeque<ChunkId>>,
-    }
-
-    impl PlacementPolicy for MemThenDiskPolicy {
-        fn on_memory_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) {}
-
-        fn on_disk_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
-            DiskHit::Stay
-        }
-
-        fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-            if read.path() == b"mem-only" {
-                if self.admit_mem_only_to_disk.load(Ordering::Acquire) {
-                    Admit::Disk
-                } else {
-                    Admit::Memory
-                }
-            } else if read.path().starts_with(b"mem-evictor-") {
-                Admit::Memory
-            } else {
-                Admit::Disk
-            }
-        }
-
-        fn on_admit(&self, tier: Tier, chunk: ChunkId, _block: BlockKey) {
-            match tier {
-                Tier::Memory => self.memory.lock().unwrap().push_back(chunk),
-                Tier::Disk => self.disk.lock().unwrap().push_back(chunk),
-            }
-        }
-
-        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
-            let mut q = self.memory.lock().unwrap();
-            let n = count.min(q.len());
-            q.drain(..n)
-                .map(|chunk| MemoryVictim::new(chunk, VictimAction::ToDisk))
-                .collect()
-        }
-
-        fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
-            let mut q = self.disk.lock().unwrap();
-            let n = count.min(q.len());
-            q.drain(..n).collect()
-        }
-    }
-
-    const MAX_LOG_BYTES: u64 = 4096;
-    let mem_data = file_bytes(MIB, 0xA1);
-    let evictor_data = file_bytes(MIB, 0xB2);
-    let churn_data = file_bytes(MIB, 0xC3);
-    let sentinel_data = file_bytes(MIB, 0xD4);
-
-    crate::io::test_schedule::TestSchedule::check(move || {
-        for abandon_on_restart in [false, true] {
-            let dir = CacheDirectory::new();
-            let inner = Arc::new(CountingStore::default());
-            let mem_path = Path::from("mem-only");
-            put(inner.as_ref(), &mem_path, &mem_data);
-            let mem_meta = block_on(inner.head(&mem_path)).unwrap();
-
-            let evictor_paths = [Path::from("mem-evictor-0"), Path::from("mem-evictor-1")];
-            let mut evictor_metas = Vec::new();
-            for p in &evictor_paths {
-                put(inner.as_ref(), p, &evictor_data);
-                evictor_metas.push(block_on(inner.head(p)).unwrap());
-            }
-
-            let sentinel_path = Path::from("disk-sentinel");
-            put(inner.as_ref(), &sentinel_path, &sentinel_data);
-            let sentinel_meta = block_on(inner.head(&sentinel_path)).unwrap();
-
-            let admit_mem_only_to_disk = Arc::new(AtomicBool::new(false));
-            let open = |admit_flag: &Arc<AtomicBool>| {
-                let flag = Arc::clone(admit_flag);
-                dir.holding(T4Caching::builder(
-                    Arc::clone(&inner) as Arc<dyn ObjectStore>
-                ))
-                .with_memory_capacity(2 * MIB)
-                .with_disk_file(dir.path().join("cache"), 4 * MIB)
-                .with_log_file(dir.log())
-                .with_max_log_bytes(MAX_LOG_BYTES)
-                .with_direct_io(false)
-                .with_placement_policy(move |_sizes| MemThenDiskPolicy {
-                    admit_mem_only_to_disk: flag,
-                    memory: Mutex::new(VecDeque::new()),
-                    disk: Mutex::new(VecDeque::new()),
-                })
-                .build()
-                .unwrap()
-            };
-
-            let cache = open(&admit_mem_only_to_disk);
-
-            // 1. Cache `mem-only` in MemoryPool (0 blocks on disk).
-            let bytes = block_on(cache.open_listed(mem_meta.clone()).read(0..MIB, None)).unwrap();
+        let cache = open();
+        let mut prev_len = dir.file_len(&dir.log());
+        let mut compactions = 0usize;
+        for i in 0..OBJECTS {
+            let bytes = block_on(cache.open_listed(metas[i].clone()).read(0..MIB, None)).unwrap();
             cache.cache_store().owned().unwrap().wait_for_disk_writes();
-            assert_eq!(bytes, mem_data);
-
-            // 2. Churn disk-admitted objects until online compaction fires while `mem-only` stays
-            // in MemoryPool with 0 disk blocks.
-            let mut prev_len = dir.file_len(&dir.log());
-            let mut compacted = false;
-            for step in 0..80usize {
-                let p = Path::from(format!(
-                    "mem-only-churn/partition-0000/item-{step:04}-padding-to-hit-compaction.parquet"
-                ));
-                put(inner.as_ref(), &p, &churn_data);
-                let meta = block_on(inner.head(&p)).unwrap();
-                let out = block_on(cache.open_listed(meta).read(0..MIB, None)).unwrap();
-                cache.cache_store().owned().unwrap().wait_for_disk_writes();
-                assert_eq!(out, churn_data);
-                let len = dir.file_len(&dir.log());
-                if len < prev_len {
-                    compacted = true;
-                    break;
-                }
-                prev_len = len;
+            assert_eq!(bytes, payloads[i]);
+            let len = dir.file_len(&dir.log());
+            if len < prev_len {
+                compactions += 1;
             }
-            assert!(compacted, "online compaction must fire during disk churn");
-
-            // 3. Evict `mem-only`'s pre-compaction memory chunk via `VictimAction::ToDisk`.
-            for meta in &evictor_metas {
-                let out = block_on(cache.open_listed(meta.clone()).read(0..MIB, None)).unwrap();
-                cache.cache_store().owned().unwrap().wait_for_disk_writes();
-                assert_eq!(out, evictor_data);
-            }
-
-            // 4. Read `mem-only` again so it gets a fresh version id >= compacted.next_id() and
-            // lands on disk, followed by a sentinel write so its Add is flushed before kill.
-            admit_mem_only_to_disk.store(true, Ordering::Release);
-            let out = block_on(cache.open_listed(mem_meta.clone()).read(0..MIB, None)).unwrap();
-            cache.cache_store().owned().unwrap().wait_for_disk_writes();
-            assert_eq!(out, mem_data);
-            let out =
-                block_on(cache.open_listed(sentinel_meta.clone()).read(0..MIB, None)).unwrap();
-            cache.cache_store().owned().unwrap().wait_for_disk_writes();
-            assert_eq!(out, sentinel_data);
-
-            if abandon_on_restart {
-                cache.cache_store().owned().unwrap().abandon_persistence();
-            }
-            drop(cache);
-            inner.take_asked();
-
-            // 5. Restart and verify `mem-only` is served warm with 0 GETs!
-            let restarted = open(&admit_mem_only_to_disk);
-            let out = block_on(restarted.open_listed(mem_meta.clone()).read(0..MIB, None)).unwrap();
-            restarted
-                .cache_store()
-                .owned()
-                .unwrap()
-                .wait_for_disk_writes();
-            assert_eq!(out, mem_data);
-            assert_eq!(
-                inner.take_asked(),
-                [],
-                "abandon={abandon_on_restart}: mem-only must recover warm with 0 GETs"
-            );
+            prev_len = len;
         }
+        assert!(
+            compactions >= 1,
+            "expected online compaction, saw {compactions}"
+        );
+        cache.cache_store().owned().unwrap().abandon_persistence();
+        drop(cache);
+        inner.take_asked();
+
+        let restarted = open();
+        let recovered: Vec<usize> = (0..OBJECTS)
+            .filter(|&i| block_on(restarted.known_size(&paths[i])).is_some())
+            .collect();
+        assert!(
+            recovered.len() >= 3,
+            "expected at least 3 warm resident disk blocks after abrupt drop, got {}",
+            recovered.len()
+        );
+        for i in recovered {
+            let bytes =
+                block_on(restarted.open_listed(metas[i].clone()).read(0..MIB, None)).unwrap();
+            assert_eq!(bytes, payloads[i]);
+        }
+        assert_eq!(inner.take_asked(), [], "warm blocks must serve with 0 GETs");
     });
 }
 
@@ -3504,77 +3300,6 @@ fn stalled_owner_reader_recovers_after_in_flight_wait_timeout() {
 
             owned.check_at_rest().unwrap();
         }
-    });
-}
-
-#[test]
-fn online_compaction_failure_closes_disk_writes_without_corrupting_reads() {
-    const MAX_LOG_BYTES: u64 = 1024;
-    let kept_data = file_bytes(MIB, 0x51);
-    let churn_data = file_bytes(MIB, 0x52);
-    let after_data = file_bytes(MIB, 0x53);
-
-    crate::io::test_schedule::TestSchedule::check(move || {
-        let dir = CacheDirectory::new();
-        let inner = Arc::new(CountingStore::default());
-        let kept_path = Path::from("kept-before-failure");
-        put(inner.as_ref(), &kept_path, &kept_data);
-        let kept_meta = block_on(inner.head(&kept_path)).unwrap();
-
-        let after_path = Path::from("read-after-failure");
-        put(inner.as_ref(), &after_path, &after_data);
-        let after_meta = block_on(inner.head(&after_path)).unwrap();
-
-        let open = || {
-            dir.holding(T4Caching::builder(
-                Arc::clone(&inner) as Arc<dyn ObjectStore>
-            ))
-            .with_memory_capacity(2 * MIB)
-            .with_disk_file(dir.path().join("cache"), 4 * MIB)
-            .with_log_file(dir.log())
-            .with_max_log_bytes(MAX_LOG_BYTES)
-            .with_direct_io(false)
-            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
-            .build()
-            .unwrap()
-        };
-
-        let cache = open();
-        assert_eq!(
-            block_on(cache.open_listed(kept_meta.clone()).read(0..MIB, None)).unwrap(),
-            kept_data
-        );
-        cache.cache_store().owned().unwrap().wait_for_disk_writes();
-
-        // Block writes to `<log>.tmp` so the next online compaction fails gracefully.
-        let mut tmp = dir.log().into_os_string();
-        tmp.push(".tmp");
-        let tmp_path = std::path::PathBuf::from(tmp);
-        dir.fail_writes_to(&tmp_path);
-
-        // Churn enough objects to cross MAX_LOG_BYTES and trigger the failing compaction.
-        for step in 0..24usize {
-            let p = Path::from(format!(
-                "fail-compact/object-{step:04}-padding-to-cross-max-log-bytes.parquet"
-            ));
-            put(inner.as_ref(), &p, &churn_data);
-            let meta = block_on(inner.head(&p)).unwrap();
-            let out = block_on(cache.open_listed(meta).read(0..MIB, None)).unwrap();
-            cache.cache_store().owned().unwrap().wait_for_disk_writes();
-            assert_eq!(out, churn_data);
-        }
-
-        // Reads continue working cleanly after disk writes close (Decision 12).
-        let out = block_on(cache.open_listed(after_meta).read(0..MIB, None)).unwrap();
-        cache.cache_store().owned().unwrap().wait_for_disk_writes();
-        assert_eq!(out, after_data);
-        drop(cache);
-
-        // Once `<log>.tmp` is writable again, the untouched log replays cleanly on restart.
-        dir.allow_writes_to(&tmp_path);
-        let restarted = open();
-        let out = block_on(restarted.open_listed(kept_meta).read(0..MIB, None)).unwrap();
-        assert_eq!(out, kept_data);
     });
 }
 
@@ -3747,6 +3472,8 @@ mod restarts;
 #[cfg(feature = "shuttle")]
 mod sharing;
 
+#[cfg(not(loom))]
+mod chaos_linearizability;
 #[cfg(feature = "shuttle")]
 mod timing;
 mod version_coherence;

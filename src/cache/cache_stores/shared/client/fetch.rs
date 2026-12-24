@@ -8,6 +8,7 @@ use futures_util::future::BoxFuture;
 
 use super::connection::OwnerConnection;
 use super::read::ReadNumber;
+use crate::cache::BLOCK_SIZE;
 use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, FetchSpec, OwnerFrame, RegionSpan, SpanName,
 };
@@ -43,6 +44,16 @@ impl ClientFetch {
             settled: false,
         }
     }
+
+    fn wrong_length(&self) -> Error {
+        Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the fetch of {:?} brought other bytes than it holds",
+                self.spec.bytes()
+            ),
+        ))
+    }
 }
 
 impl<'c> CacheStoreFetch<'c> for ClientFetch {
@@ -62,30 +73,56 @@ impl<'c> CacheStoreFetch<'c> for ClientFetch {
         self.spec.late_race()
     }
 
-    /// Bytes past the span go in the frame: the owner refuses the fetch at the commit.
-    fn land(&mut self, piece: Bytes) -> BoxFuture<'_, Result<()>> {
-        let (read, fetch, at) = (self.read.number(), self.fetch, self.landed);
-        let len = piece.len() as u64;
-        let staged = (self.staged.as_mut()).filter(|span| at + len <= span.name().len());
-        let frame = match staged {
-            Some(span) => {
-                span.copy_in(at as usize, &piece);
-                let staged = SpanName::new(span.name().offset() + at, len);
-                ClientFrame::LandStaged {
-                    read,
-                    fetch,
-                    staged,
+    fn land(&mut self, mut piece: Bytes) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let (read, fetch) = (self.read.number(), self.fetch);
+            let owner = self.read.owner();
+            if let Some(span) = &mut self.staged {
+                let range = self.spec.bytes();
+                let expected = range.end - range.start;
+                let at = self.landed;
+                if piece.len() as u64 > expected - at {
+                    return Err(self.wrong_length());
                 }
+                if piece.is_empty() {
+                    return Ok(());
+                }
+                span.copy_in(at as usize, &piece);
+                self.landed += piece.len() as u64;
+                // A stalled owner can drain the socket into its inbox. Bound the
+                // frame count by complete blocks plus one tail per fetch.
+                let block = BLOCK_SIZE as u64;
+                let start = at / block * block;
+                let end = if self.landed == expected {
+                    expected
+                } else {
+                    self.landed / block * block
+                };
+                if end > start {
+                    let staged = SpanName::new(span.name().offset() + start, end - start);
+                    owner
+                        .tell_backpressured(ClientFrame::LandStaged {
+                            read,
+                            fetch,
+                            staged,
+                        })
+                        .await;
+                }
+                return Ok(());
             }
-            None => ClientFrame::Land {
-                read,
-                fetch,
-                bytes: piece,
-            },
-        };
-        self.landed += len;
-        self.read.owner().tell(&[frame]);
-        Box::pin(std::future::ready(Ok(())))
+            while !piece.is_empty() {
+                let step = piece.len().min(BLOCK_SIZE);
+                let chunk = piece.split_to(step);
+                owner
+                    .tell_backpressured(ClientFrame::Land {
+                        read,
+                        fetch,
+                        bytes: chunk,
+                    })
+                    .await;
+            }
+            Ok(())
+        })
     }
 
     /// An owner gone is no error here: the read finds it, and goes to the remote.
@@ -98,13 +135,7 @@ impl<'c> CacheStoreFetch<'c> for ClientFetch {
                 .await;
             match answer {
                 Ok(OwnerFrame::Committed { .. }) | Err(_) => Ok(()),
-                Ok(OwnerFrame::Failed { .. }) => Err(Error::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "the fetch of {:?} brought other bytes than it holds",
-                        self.spec.bytes()
-                    ),
-                ))),
+                Ok(OwnerFrame::Failed { .. }) => Err(self.wrong_length()),
                 Ok(answer) => Err(OwnerConnection::unexpected(&answer)),
             }
         })
@@ -120,6 +151,6 @@ impl Drop for ClientFetch {
             }]);
         }
         // The owner may read the span until it ends the read.
-        self.read.keep_staged(self.staged.take());
+        self.read.finish_fetch(self.staged.take());
     }
 }

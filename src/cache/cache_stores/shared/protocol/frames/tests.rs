@@ -87,6 +87,26 @@ fn client_frames() -> Vec<ClientFrame> {
             call: 9,
             path: Bytes::from_static(b"digest/a.vortex"),
         },
+        ClientFrame::ForgetPath {
+            path: Box::from(&b"digest/a.vortex"[..]),
+            scope: OwnedPathRetirement::All,
+        },
+        ClientFrame::ForgetPath {
+            path: Box::from(&b"digest/b.vortex"[..]),
+            scope: OwnedPathRetirement::OnlyETag("v1".into()),
+        },
+        ClientFrame::ForgetPath {
+            path: Box::from(&b"digest/c.vortex"[..]),
+            scope: OwnedPathRetirement::ExceptETag("v2".into()),
+        },
+        ClientFrame::ForgetPath {
+            path: Box::from(&b"digest/d.vortex"[..]),
+            scope: OwnedPathRetirement::ExceptVersion {
+                e_tag: "v3".into(),
+                size: 4096,
+            },
+        },
+        ClientFrame::ForgetAllPaths,
     ]
 }
 
@@ -328,6 +348,23 @@ fn a_value_no_field_takes_is_malformed() {
     assert!(
         OwnerFrame::decode(past).is_err(),
         "past a file's last block"
+    );
+
+    let forget = ClientFrame::ForgetPath {
+        path: Box::from(&b"p"[..]),
+        scope: OwnedPathRetirement::OnlyETag("e".into()),
+    }
+    .encode();
+    // Tag, path len + 1 byte, retirement tag, e_tag len + 1 byte.
+    let scope_tag = 1 + 8 + 1;
+    assert!(
+        ClientFrame::decode(patched(&forget, scope_tag, &[4])).is_err(),
+        "retirement tag"
+    );
+    let forget_etag = scope_tag + 1 + 8;
+    assert!(
+        ClientFrame::decode(patched(&forget, forget_etag, &[0xff])).is_err(),
+        "forget e_tag UTF-8"
     );
 }
 

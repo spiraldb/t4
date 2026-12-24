@@ -16,6 +16,6 @@ ephyra = { version = "0.0.1", features = ["coverage"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 object_store = { version = "0.14.2", default-features = false }
 pollster = "1.0"
-t4 = { path = ".." }
+t4 = { path = "..", features = ["__fuzz"] }
 t4-models = { path = "../models" }
 tempfile = "3"

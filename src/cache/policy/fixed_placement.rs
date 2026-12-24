@@ -54,6 +54,11 @@ impl PlacementPolicy for FixedPlacementPolicy {
         // Single-tier benchmarks must not silently spill memory admissions to disk.
         false
     }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    fn occupied_chunks_at_rest(&self, tier: Tier) -> Option<Vec<ChunkId>> {
+        self.clock.occupied_chunks_at_rest(tier)
+    }
 }
 
 #[cfg(test)]
@@ -78,6 +83,12 @@ mod tests {
             for admit in [Admit::Memory, Admit::Disk, Admit::Discard, Admit::Bypass] {
                 let policy = FixedPlacementPolicy::new(sizes, admit);
                 assert_eq!(policy.on_write(&write), admit);
+                policy.on_admit(Tier::Disk, ChunkId::new(2), write.block());
+                assert_eq!(
+                    policy.occupied_chunks_at_rest(Tier::Disk),
+                    Some(vec![ChunkId::new(2)])
+                );
+                assert_eq!(policy.occupied_chunks_at_rest(Tier::Memory), Some(vec![]));
             }
         });
     }

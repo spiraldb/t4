@@ -41,6 +41,17 @@ impl Clock {
         Self(ClockInner::Sim(clock))
     }
 
+    pub(crate) fn is_simulated(&self) -> bool {
+        match &self.0 {
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            ClockInner::System(_) => false,
+            #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+            ClockInner::Manual(_) => true,
+            #[cfg(feature = "simulation")]
+            ClockInner::Sim(_) => true,
+        }
+    }
+
     pub(crate) fn now(&self) -> Duration {
         match &self.0 {
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]

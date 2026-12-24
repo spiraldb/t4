@@ -1,122 +1,165 @@
 use std::io;
+use std::sync::PoisonError;
 
 use crate::cache::BLOCK_SIZE_U64;
 use crate::io::file_system::{FileIdentity, OpenFile};
+#[cfg(test)]
+use crate::io::sync::Arc;
+use crate::io::sync::Mutex;
 use crate::io::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(test)]
+type FreeSpaceProbeHook = Arc<dyn Fn() -> io::Result<u64> + Send + Sync>;
+
+struct SampleState {
+    /// Last `fstatvfs` reading capped at `MAX_CACHED_FREE`, or `UNPROBED` before the first probe
+    /// or after a probe failure.
+    cached_free: u64,
+    /// Bytes reserved by the active `HeadroomBatch` not yet reflected in `fstatvfs`.
+    reserved_bytes: u64,
+    /// Monotonic writer epoch incremented on batch sample and write-consuming release so a reader
+    /// probe updates `cached_free` only when zero writer activity overlapped it (`MC-23`).
+    generation: u64,
+}
 
 struct MonitoredDrive {
     drive: OpenFile,
-    /// Last `fstatvfs` reading capped at `MAX_CACHED_FREE`, or `UNPROBED` before the first probe
-    /// or after a probe failure.
-    cached_free: AtomicU64,
-    /// Bytes reserved by in-flight sparse disk writes not yet reflected in `fstatvfs`.
-    reserved_bytes: AtomicU64,
+    state: Mutex<SampleState>,
+    /// Single atomic advisory free-byte snapshot (`cached_free - reserved_bytes`, or `UNPROBED`)
+    /// published atomically under `state` so lock-free reader checks never observe a torn
+    /// `(cached_free, reserved_bytes)` pair or transient upward spike (`MC-24`).
+    advisory_available: AtomicU64,
     #[cfg(test)]
     probe_count: AtomicU64,
+    #[cfg(test)]
+    probe_hook: Mutex<Option<FreeSpaceProbeHook>>,
 }
 
 impl MonitoredDrive {
     const UNPROBED: u64 = u64::MAX;
     const MAX_CACHED_FREE: u64 = u64::MAX - 1;
-    /// Margin above `keep_free` where admission checks reuse the cached `fstatvfs` reading without
-    /// re-probing (one full 16-block write batch).
+    /// Margin above `keep_free` where reader admission checks reuse `advisory_available` without
+    /// re-probing `fstatvfs` (one full 16-block write batch).
     const REFRESH_MARGIN: u64 = 16 * BLOCK_SIZE_U64;
 
     fn new(drive: OpenFile) -> Self {
         Self {
             drive,
-            cached_free: AtomicU64::new(Self::UNPROBED),
-            reserved_bytes: AtomicU64::new(0),
+            state: Mutex::new(SampleState {
+                cached_free: Self::UNPROBED,
+                reserved_bytes: 0,
+                generation: 0,
+            }),
+            advisory_available: AtomicU64::new(Self::UNPROBED),
             #[cfg(test)]
             probe_count: AtomicU64::new(0),
+            #[cfg(test)]
+            probe_hook: Mutex::new(None),
         }
     }
 
-    fn refresh(&self) -> Option<u64> {
+    fn lock_state(&self) -> crate::io::sync::MutexGuard<'_, SampleState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn publish_advisory(&self, state: &SampleState) {
+        let available = if state.cached_free == Self::UNPROBED {
+            Self::UNPROBED
+        } else {
+            state.cached_free.saturating_sub(state.reserved_bytes)
+        };
+        self.advisory_available.store(available, Ordering::Release);
+    }
+
+    fn probe_free_bytes(&self) -> Option<u64> {
         #[cfg(test)]
         self.probe_count.fetch_add(1, Ordering::Relaxed);
-        match self.drive.free_bytes() {
-            Ok(free) => {
-                let capped = free.min(Self::MAX_CACHED_FREE);
-                self.cached_free.store(capped, Ordering::Release);
-                Some(capped)
+        #[cfg(test)]
+        let raw = {
+            let hook = self
+                .probe_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            match hook {
+                Some(hook) => hook(),
+                None => self.drive.free_bytes(),
             }
-            Err(_) => {
-                self.cached_free.store(Self::UNPROBED, Ordering::Release);
-                None
-            }
-        }
+        };
+        #[cfg(not(test))]
+        let raw = self.drive.free_bytes();
+
+        raw.ok().map(|free| free.min(Self::MAX_CACHED_FREE))
     }
 
     fn has_free_space(&self, keep_free: u64) -> bool {
-        let cached = self.cached_free.load(Ordering::Acquire);
-        let reserved = self.reserved_bytes.load(Ordering::Acquire);
+        let available = self.advisory_available.load(Ordering::Acquire);
         let fast_threshold = keep_free.saturating_add(Self::REFRESH_MARGIN);
-        if cached != Self::UNPROBED && cached.saturating_sub(reserved) >= fast_threshold {
+        if available != Self::UNPROBED && available >= fast_threshold {
             return true;
         }
-        let Some(fresh) = self.refresh() else {
-            return false;
-        };
-        fresh.saturating_sub(self.reserved_bytes.load(Ordering::Acquire)) >= keep_free
-    }
-
-    fn has_cached_free_space(&self, keep_free: u64) -> bool {
-        let cached = self.cached_free.load(Ordering::Acquire);
-        if cached == Self::UNPROBED {
-            return false;
+        let gen_before = self.lock_state().generation;
+        let probed = self.probe_free_bytes();
+        let mut state = self.lock_state();
+        if state.generation == gen_before && state.reserved_bytes == 0 {
+            state.cached_free = probed.unwrap_or(Self::UNPROBED);
+            self.publish_advisory(&state);
         }
-        let reserved = self.reserved_bytes.load(Ordering::Acquire);
-        cached.saturating_sub(reserved) >= keep_free
-    }
-
-    fn try_reserve(&self, bytes: u64, keep_free: u64) -> bool {
-        let cached = self.cached_free.load(Ordering::Acquire);
-        if cached == Self::UNPROBED {
-            return false;
-        }
-        let mut reserved = self.reserved_bytes.load(Ordering::Acquire);
-        loop {
-            let Some(next) = (cached.saturating_sub(reserved) >= keep_free)
-                .then(|| reserved.checked_add(bytes))
-                .flatten()
-            else {
-                return false;
-            };
-            match self.reserved_bytes.compare_exchange_weak(
-                reserved,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => reserved = actual,
+        let effective_free = match (state.cached_free, probed) {
+            (Self::UNPROBED, p) => p.unwrap_or(Self::UNPROBED),
+            (cached, Some(p)) if state.generation != gen_before || state.reserved_bytes != 0 => {
+                cached.min(p)
             }
-        }
+            (cached, _) => cached,
+        };
+        effective_free != Self::UNPROBED
+            && effective_free.saturating_sub(state.reserved_bytes) >= keep_free
+    }
+
+    /// Samples `fstatvfs` once for the single writer's new `HeadroomBatch`.
+    fn sample_for_batch(&self) -> Option<u64> {
+        let probed = self.probe_free_bytes();
+        let mut state = self.lock_state();
+        state.generation = state.generation.wrapping_add(1);
+        state.cached_free = probed.unwrap_or(Self::UNPROBED);
+        self.publish_advisory(&state);
+        probed.map(|free| free.saturating_sub(state.reserved_bytes))
+    }
+
+    fn record_reserve(&self, bytes: u64) {
+        let mut state = self.lock_state();
+        state.reserved_bytes = state
+            .reserved_bytes
+            .checked_add(bytes)
+            .expect("batch headroom reservation overflow");
+        self.publish_advisory(&state);
     }
 
     fn release(&self, bytes: u64, consume_cached: bool) {
         if bytes == 0 {
             return;
         }
-        // Decrement `cached_free` before releasing `reserved_bytes` so concurrent admission checks
-        // never observe a transient upward spike in available headroom.
+        let mut state = self.lock_state();
         if consume_cached {
-            let mut cached = self.cached_free.load(Ordering::Acquire);
-            while cached != Self::UNPROBED {
-                match self.cached_free.compare_exchange_weak(
-                    cached,
-                    cached.saturating_sub(bytes),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cached = actual,
-                }
+            state.generation = state.generation.wrapping_add(1);
+            if state.cached_free != Self::UNPROBED {
+                state.cached_free = state.cached_free.saturating_sub(bytes);
             }
         }
-        let prev = self.reserved_bytes.fetch_sub(bytes, Ordering::AcqRel);
-        debug_assert!(prev >= bytes, "released more headroom than reserved");
+        debug_assert!(
+            state.reserved_bytes >= bytes,
+            "released more headroom than reserved"
+        );
+        state.reserved_bytes = state.reserved_bytes.saturating_sub(bytes);
+        self.publish_advisory(&state);
+    }
+
+    #[cfg(test)]
+    fn set_probe_hook(&self, hook: Option<FreeSpaceProbeHook>) {
+        *self
+            .probe_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
     }
 }
 
@@ -184,56 +227,56 @@ impl DriveHeadroom {
     pub(super) fn begin_batch(&self) -> HeadroomBatch<'_> {
         HeadroomBatch {
             headroom: self,
-            refreshed: false,
+            remaining_per_drive: None,
             reserved_per_drive: vec![0; self.drives.len()],
             writes_submitted: false,
         }
     }
-
-    fn refresh_all(&self) {
-        for drive in &self.drives {
-            let _ = drive.refresh();
-        }
-    }
-
-    fn has_cached_free_space(&self) -> bool {
-        self.drives
-            .iter()
-            .all(|drive| drive.has_cached_free_space(self.keep_free))
-    }
 }
 
-/// RAII reservation guard for one disk-write batch: refreshes `fstatvfs` at most once per distinct
-/// drive when the batch first checks space, reserves `BLOCK_SIZE_U64` per admitted chunk, and
-/// releases every reservation on completion, abort, or unwind.
+/// RAII reservation guard for the single `DiskWriter`'s active write batch: samples `fstatvfs` at
+/// most once per distinct drive into batch-local `remaining_per_drive`, reserves `BLOCK_SIZE_U64`
+/// per admitted chunk without re-reading shared atomics mid-batch, and releases every reservation
+/// on completion, abort, or unwind.
 pub(super) struct HeadroomBatch<'a> {
     headroom: &'a DriveHeadroom,
-    refreshed: bool,
+    remaining_per_drive: Option<Vec<Option<u64>>>,
     reserved_per_drive: Vec<u64>,
     writes_submitted: bool,
 }
 
 impl HeadroomBatch<'_> {
-    fn ensure_refreshed(&mut self) {
-        if !self.refreshed {
-            self.headroom.refresh_all();
-            self.refreshed = true;
-        }
+    fn ensure_sampled(&mut self) -> &mut [Option<u64>] {
+        let headroom = self.headroom;
+        self.remaining_per_drive.get_or_insert_with(|| {
+            headroom
+                .drives
+                .iter()
+                .map(MonitoredDrive::sample_for_batch)
+                .collect()
+        })
     }
 
     pub(super) fn has_free_space(&mut self) -> bool {
-        self.ensure_refreshed();
-        self.headroom.has_cached_free_space()
+        let keep_free = self.headroom.keep_free;
+        self.ensure_sampled()
+            .iter()
+            .all(|&free| free.is_some_and(|bytes| bytes >= keep_free))
     }
 
     pub(super) fn try_reserve(&mut self, file_idx: u32) -> bool {
-        self.ensure_refreshed();
         let Some(&drive_idx) = self.headroom.file_to_drive.get(file_idx as usize) else {
             return false;
         };
-        if !self.headroom.drives[drive_idx].try_reserve(BLOCK_SIZE_U64, self.headroom.keep_free) {
+        let keep_free = self.headroom.keep_free;
+        let Some(remaining) = self.ensure_sampled()[drive_idx].as_mut() else {
+            return false;
+        };
+        if *remaining < keep_free {
             return false;
         }
+        *remaining = remaining.saturating_sub(BLOCK_SIZE_U64);
+        self.headroom.drives[drive_idx].record_reserve(BLOCK_SIZE_U64);
         self.reserved_per_drive[drive_idx] += BLOCK_SIZE_U64;
         true
     }
@@ -251,11 +294,15 @@ impl Drop for HeadroomBatch<'_> {
     }
 }
 
-#[cfg(all(unix, test, not(feature = "shuttle")))]
+#[cfg(all(unix, test))]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::io::file_system::FileSystem;
+    use crate::io::sync::{mpsc, thread};
 
+    #[cfg(not(feature = "shuttle"))]
     #[test]
     fn retains_flocks_deduplicates_device_and_enforces_batch_reservations() {
         let dir = tempfile::tempdir().unwrap();
@@ -279,47 +326,47 @@ mod tests {
         assert!(matches!(probe_b.try_lock(), Err(crate::Error::Busy)));
 
         // Tight 66 MiB drive: block 0 on file 0 reserves 1 MiB, block 1 on sibling file 1 declines.
-        headroom.drives[0]
-            .cached_free
-            .store(DriveHeadroom::KEEP_FREE, Ordering::Release);
-        let mut batch = HeadroomBatch {
-            headroom: &headroom,
-            refreshed: true,
-            reserved_per_drive: vec![0],
-            writes_submitted: false,
-        };
+        let simulated_disk = Arc::new(AtomicU64::new(DriveHeadroom::KEEP_FREE));
+        let disk_for_hook = Arc::clone(&simulated_disk);
+        headroom.drives[0].set_probe_hook(Some(Arc::new(move || {
+            Ok(disk_for_hook.load(Ordering::Acquire))
+        })));
+
+        let mut batch = headroom.begin_batch();
         assert!(batch.has_free_space() && batch.try_reserve(0));
         assert!(!batch.has_free_space() && !batch.try_reserve(1));
         assert_eq!(
-            headroom.drives[0].reserved_bytes.load(Ordering::Acquire),
+            headroom.drives[0].state.lock().unwrap().reserved_bytes,
             BLOCK_SIZE_U64
         );
         drop(batch);
-        assert_eq!(headroom.drives[0].reserved_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(headroom.drives[0].state.lock().unwrap().reserved_bytes, 0);
         assert_eq!(
-            headroom.drives[0].cached_free.load(Ordering::Acquire),
+            headroom.drives[0]
+                .advisory_available
+                .load(Ordering::Acquire),
             DriveHeadroom::KEEP_FREE
         );
 
-        let mut submitted = HeadroomBatch {
-            headroom: &headroom,
-            refreshed: true,
-            reserved_per_drive: vec![0],
-            writes_submitted: false,
-        };
+        let mut submitted = headroom.begin_batch();
         assert!(submitted.try_reserve(0));
         submitted.mark_writes_submitted();
         drop(submitted);
-        assert_eq!(headroom.drives[0].reserved_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(headroom.drives[0].state.lock().unwrap().reserved_bytes, 0);
         assert_eq!(
-            headroom.drives[0].cached_free.load(Ordering::Acquire),
+            headroom.drives[0]
+                .advisory_available
+                .load(Ordering::Acquire),
             DriveHeadroom::KEEP_FREE - BLOCK_SIZE_U64
         );
 
         // Ample free space: 16 admission checks + 16-block batch perform at most 1 fstatvfs probe.
+        headroom.drives[0].set_probe_hook(None);
         headroom.keep_free = 0;
         assert!(headroom.has_free_space());
-        if headroom.drives[0].cached_free.load(Ordering::Acquire)
+        if headroom.drives[0]
+            .advisory_available
+            .load(Ordering::Acquire)
             >= MonitoredDrive::REFRESH_MARGIN + 16 * BLOCK_SIZE_U64
         {
             let before = headroom.drives[0].probe_count.load(Ordering::Relaxed);
@@ -336,11 +383,103 @@ mod tests {
                 before + 1
             );
             drop(ample);
-            assert_eq!(headroom.drives[0].reserved_bytes.load(Ordering::Acquire), 0);
+            assert_eq!(headroom.drives[0].state.lock().unwrap().reserved_bytes, 0);
         }
 
         drop(headroom);
         probe_a.try_lock().expect("file a flock releases on drop");
         probe_b.try_lock().expect("file b flock releases on drop");
+    }
+
+    #[test]
+    fn stale_reader_probe_never_clobbers_writer_batch_or_spikes_advisory_headroom() {
+        crate::io::test_schedule::TestSchedule::check(|| {
+            let fs = FileSystem::default();
+            #[cfg(not(feature = "shuttle"))]
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(not(feature = "shuttle"))]
+            let path_buf = dir.path().join("mc23.cache");
+            #[cfg(not(feature = "shuttle"))]
+            let path: &Path = &path_buf;
+            #[cfg(feature = "shuttle")]
+            let path = Path::new("mc23.cache");
+
+            let file = fs.open_cache_file(path, false).unwrap();
+            let headroom = Arc::new(DriveHeadroom::of(&[file]).unwrap());
+
+            // Start at 68 MiB (`KEEP_FREE + 2 MiB`): exactly 3 blocks can be admitted before
+            // hitting 65 MiB (< KEEP_FREE = 66 MiB), or 2 blocks down to 66 MiB followed by 1 more.
+            // Specifically reproduce MC-23: start at `KEEP_FREE + BLOCK_SIZE_U64` (67 MiB -> 2
+            // blocks allowed, leaving 65 MiB < 66 MiB).
+            let initial_free = DriveHeadroom::KEEP_FREE + BLOCK_SIZE_U64;
+            let physical_free = Arc::new(AtomicU64::new(initial_free));
+            let (sampled_tx, sampled_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let pause_reader_once = Arc::new(Mutex::new(Some((sampled_tx, resume_rx))));
+
+            let phys_for_hook = Arc::clone(&physical_free);
+            let pause_for_hook = Arc::clone(&pause_reader_once);
+            let writer_thread_id = thread::current().id();
+            headroom.drives[0].set_probe_hook(Some(Arc::new(move || {
+                let free = phys_for_hook.load(Ordering::Acquire);
+                if thread::current().id() != writer_thread_id
+                    && let Some((sampled_tx, resume_rx)) = pause_for_hook.lock().unwrap().take()
+                {
+                    sampled_tx.send(free).unwrap();
+                    resume_rx.recv().unwrap();
+                }
+                Ok(free)
+            })));
+
+            let reader_headroom = Arc::clone(&headroom);
+            let reader = thread::spawn(move || reader_headroom.has_free_space());
+
+            // 1. Reader samples `67 MiB` and pauses before storing.
+            assert_eq!(sampled_rx.recv().unwrap(), initial_free);
+
+            // 2. Writer Batch 1 admits 2 blocks (67 MiB -> 66 MiB -> 65 MiB), writes 2 MiB to disk,
+            //    and releases reservations (`consume_cached = true`), leaving 65 MiB (< 66 MiB).
+            {
+                let mut batch1 = headroom.begin_batch();
+                assert!(batch1.try_reserve(0));
+                assert!(batch1.try_reserve(0));
+                assert!(!batch1.try_reserve(0));
+                physical_free.fetch_sub(2 * BLOCK_SIZE_U64, Ordering::AcqRel);
+                batch1.mark_writes_submitted();
+            }
+            let post_batch1 = initial_free - 2 * BLOCK_SIZE_U64;
+            assert_eq!(
+                headroom.drives[0]
+                    .advisory_available
+                    .load(Ordering::Acquire),
+                post_batch1,
+                "MC-24: release must publish post-write available bytes without upward spike"
+            );
+
+            // 3. Writer begins Batch 2 (samples 65 MiB < 66 MiB), then stalled reader wakes up and
+            //    attempts to store its stale 67 MiB sample.
+            let mut batch2 = headroom.begin_batch();
+            assert!(!batch2.has_free_space());
+            resume_tx.send(()).unwrap();
+            assert!(
+                !reader.join().unwrap(),
+                "reader with stale pre-write sample must observe post-write 65 MiB < KEEP_FREE"
+            );
+
+            // 4. Stale reader sample was discarded: neither `advisory_available` nor `batch2`
+            //    nor a subsequent `batch3` may admit another block below `KEEP_FREE`.
+            assert_eq!(
+                headroom.drives[0]
+                    .advisory_available
+                    .load(Ordering::Acquire),
+                post_batch1
+            );
+            assert!(!batch2.try_reserve(0));
+            drop(batch2);
+
+            let mut batch3 = headroom.begin_batch();
+            assert!(!batch3.has_free_space());
+            assert!(!batch3.try_reserve(0));
+        });
     }
 }

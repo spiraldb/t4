@@ -85,7 +85,8 @@ impl ObjectCache {
     /// A block bound for disk lands in pages of its own, outside the memory tier: every fetch
     /// in flight lands its blocks however small the tier. A memory-admitted block whose tier is
     /// still full after eviction falls back to disk when the placement policy allows spillover
-    /// and disk can take a block, or passes its bytes to waiting reads when there is no disk tier.
+    /// and disk can take a block; whenever neither tier can cache a non-`Bypass` block, its bytes
+    /// are passed directly to all concurrent `InFlight` waiters via `Landing::Passing`.
     fn landing(&self, key: BlockKey, admit: Admit, len: usize) -> Landing<'_> {
         if self.tiers.blocks.get(key).is_some() {
             return Landing::Nowhere;
@@ -105,27 +106,25 @@ impl ObjectCache {
                         let (chunk, lent) = writer.lend_for_read(&self.tiers.memory, pages);
                         Landing::Memory { chunk, lent }
                     }
-                    None if self.tiers.disk.is_none() => Landing::Passing(Passing::new(len)),
                     None if self.tiers.placement.spill_to_disk_when_memory_full() => {
-                        self.disk_landing(len)
+                        self.disk_landing_or_passing(len)
                     }
-                    None => Landing::Nowhere,
+                    None => Landing::Passing(Passing::new(len)),
                 }
             }
-            Admit::Disk => self.disk_landing(len),
+            Admit::Disk => self.disk_landing_or_passing(len),
             Admit::Discard => Landing::Passing(Passing::new(len)),
             Admit::Bypass => Landing::Nowhere,
         }
     }
 
-    fn disk_landing(&self, len: usize) -> Landing<'_> {
-        if !self.tiers.takes_disk_block() {
-            return Landing::Nowhere;
+    fn disk_landing_or_passing(&self, len: usize) -> Landing<'_> {
+        if self.tiers.takes_disk_block()
+            && let Ok(pages) = ReadOutput::new_zeroed_padding(0..len as u64)
+        {
+            return Landing::Disk(pages);
         }
-        match ReadOutput::new_zeroed_padding(0..len as u64) {
-            Ok(pages) => Landing::Disk(pages),
-            Err(_) => Landing::Nowhere,
-        }
+        Landing::Passing(Passing::new(len))
     }
 
     /// Ends its fetch once written; reads find it meanwhile, and the queue's room paces the
@@ -298,6 +297,8 @@ impl<'c> FetchedBlocks<'c> {
     pub(super) fn for_write(
         cache: &'c ObjectCache,
         version: FileVersion,
+        first: u32,
+        range: Range<u64>,
         blocks: Vec<Option<(Admit, FetchClaim)>>,
     ) -> Self {
         let blocks = blocks
@@ -319,11 +320,11 @@ impl<'c> FetchedBlocks<'c> {
             cache,
             version,
             provisional: None,
-            range: 0..version.size(),
+            range,
             race: NonZeroU8::MIN,
             late: None,
             received: 0,
-            first: 0,
+            first,
             blocks,
         }
     }

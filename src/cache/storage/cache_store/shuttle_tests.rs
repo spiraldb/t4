@@ -1358,3 +1358,76 @@ fn disk_republish_vs_delayed_plan_io_error_leaves_no_stale_index_entry() {
         cache.check_at_rest().unwrap();
     });
 }
+
+#[test]
+fn multi_block_try_read_resident_block_serves_ram_hits_aligned_and_bails_on_eviction() {
+    explore(|| {
+        let mib = crate::cache::BLOCK_SIZE_U64;
+        let size = 2 * mib + 321;
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let (cache, _policy) = cache(3, 3);
+        let file = cache.resolve(b"multi", Some("v1"), size).unwrap();
+
+        let mut warm = block_on(cache.read(&file, 0..size, None, &FetchRuns::default())).unwrap();
+        for fetch in warm.fetches() {
+            block_on(cache.take_fetched(
+                &mut warm,
+                fetch.clone(),
+                &data[fetch.start as usize..fetch.end as usize],
+            ))
+            .unwrap();
+        }
+        assert_eq!(warm.into_bytes().unwrap(), data);
+
+        // Unaligned multi-block read across all 3 RAM blocks succeeds synchronously and preserves
+        // 4 KiB page-offset alignment.
+        let range = 137..2 * mib + 200;
+        let hit = cache
+            .try_read_resident_block(b"multi", "v1", size, range.clone(), None)
+            .expect("all blocks resident in RAM");
+        assert_eq!(hit, &data[range.start as usize..range.end as usize]);
+        assert_eq!(
+            hit.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+            range.start % crate::PAGE_SIZE_U64
+        );
+        drop(hit);
+
+        let chunk0 = match cache
+            .tiers
+            .blocks
+            .get(BlockKey::new(file.version().id(), 0))
+        {
+            Some(Location::Memory(chunk)) => chunk,
+            other => panic!("expected block 0 in memory, got {other:?}"),
+        };
+        let expected = data[range.start as usize..range.end as usize].to_vec();
+        let reader_range = range.clone();
+        let reader = spawn(&cache, move |cache| {
+            if let Some(bytes) =
+                cache.try_read_resident_block(b"multi", "v1", size, reader_range.clone(), None)
+            {
+                assert_eq!(bytes, expected);
+                assert_eq!(
+                    bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+                    reader_range.start % crate::PAGE_SIZE_U64
+                );
+            }
+        });
+        let mover = spawn(&cache, move |cache| {
+            let _ = cache
+                .tiers
+                .disk()
+                .pending
+                .enqueue(chunk0, BlockKey::new(file.version().id(), 0));
+            cache.wait_for_disk_writes();
+        });
+        join_all([reader, mover]);
+        assert!(
+            cache
+                .try_read_resident_block(b"multi", "v1", size, range, None)
+                .is_none(),
+            "first block spilled to disk must bail out of RAM fast path"
+        );
+        cache.check_at_rest().unwrap();
+    });
+}

@@ -14,7 +14,11 @@ mod read_output;
 mod seeded_bytes;
 mod storage;
 mod t4_caching;
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(all(
+    test,
+    not(loom),
+    any(feature = "shuttle", all(unix, feature = "object-store"))
+))]
 mod test_waker;
 
 #[cfg(all(

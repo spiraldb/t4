@@ -16,8 +16,9 @@ use super::partial_read::{BlockFate, FetchBlockPlan};
 use super::{CacheableFile, ObjectCache};
 
 impl ObjectCache {
-    /// Fast path for a read already resident in a single memory chunk (or empty):
-    /// skips round planning, future boxing, and output allocation/copying.
+    /// Synchronously serves `range` if every block it touches is resident in memory (or empty):
+    /// single-block hits return zero-copy bytes when the caller-pin budget allows; multi-block
+    /// hits assemble into a page-aligned `ReadOutput`, skipping round planning and future boxing.
     #[inline]
     pub(in crate::cache) fn try_read_resident_block(
         &self,
@@ -36,7 +37,7 @@ impl ObjectCache {
         }
         let block_index = start / BLOCK_SIZE_U64;
         if (end - 1) / BLOCK_SIZE_U64 != block_index {
-            return None;
+            return self.try_read_multi_memory_blocks(version, path, range, block_index, intent);
         }
         self.try_read_single_memory_block(version, path, range, start..end, block_index, intent)
     }
@@ -53,25 +54,7 @@ impl ObjectCache {
         size: u64,
         range: Range<u64>,
     ) -> Option<Bytes> {
-        let e_tag = PathTable::cacheable(path, Some(e_tag), size).ok()?;
-        let version = self.tiers.paths.find(path, e_tag, size)?;
-        let end = range.end.min(version.size());
-        let start = range.start.min(end);
-        if start == end {
-            return Some(Bytes::new());
-        }
-        let block_index = start / BLOCK_SIZE_U64;
-        if (end - 1) / BLOCK_SIZE_U64 == block_index {
-            return self.try_read_single_memory_block(
-                version,
-                path,
-                range,
-                start..end,
-                block_index,
-                None,
-            );
-        }
-        self.try_read_multi_memory_blocks(version, path, range)
+        self.try_read_resident_block(path, e_tag, size, range, None)
     }
 
     #[cold]
@@ -80,7 +63,14 @@ impl ObjectCache {
         version: FileVersion,
         path: &[u8],
         range: Range<u64>,
+        first_block: u64,
+        intent: Option<ReadIntent>,
     ) -> Option<Bytes> {
+        let first_index = u32::try_from(first_block).ok()?;
+        let first_key = BlockKey::new(version.id(), first_index);
+        if !matches!(self.tiers.blocks.get(first_key), Some(Location::Memory(_))) {
+            return None;
+        }
         let plan = self.tiers.blocks.plan_read(version, range.clone());
         let bytes = plan.bytes();
         let blocks = plan.into_blocks();
@@ -93,8 +83,14 @@ impl ObjectCache {
         let mut output = ReadOutput::new(bytes).ok()?;
         for block in &blocks {
             let reader = self.hold_memory(block.key(), block.location())?;
-            let context =
-                BlockRead::new(block.key(), version.size(), range.clone(), path, None, true);
+            let context = BlockRead::new(
+                block.key(),
+                version.size(),
+                range.clone(),
+                path,
+                intent,
+                true,
+            );
             self.tiers.placement.on_memory_hit(reader.chunk(), &context);
             let wanted = block.window().bytes();
             let at = block.object_range().start + u64::from(wanted.start);

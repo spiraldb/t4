@@ -46,8 +46,12 @@ impl<'r> IoReport<'r> {
     }
 
     pub(super) fn finished(&mut self, bytes: u64) {
+        self.finished_at(bytes, self.clock.now());
+    }
+
+    pub(super) fn finished_at(&mut self, bytes: u64, at: Duration) {
         self.ended = true;
-        self.received = self.clock.now().saturating_sub(self.started);
+        self.received = at.saturating_sub(self.started);
         self.report(IoPhase::Finished {
             bytes,
             after: self.received,

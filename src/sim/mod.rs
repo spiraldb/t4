@@ -32,10 +32,10 @@ pub(crate) use driver::SimDriver;
 pub(crate) use faults::LogAppendFault;
 pub use faults::{IoCompletionOrder, SimIoStats};
 
-use faults::{ChunkReadFault, FaultQueue};
+use faults::{ChunkReadFault, ChunkWriteFault, FaultQueue};
 use rng::SimRng;
 
-use crate::io::common::{BackendLoop, DeferredCompletion};
+use crate::io::backend_loop::{BackendLoop, DeferredCompletion};
 use crate::io::error::Error;
 use crate::io::file_system::{FileSystem, InMemoryDisk};
 use crate::io::time::Clock;
@@ -168,16 +168,46 @@ impl Simulation {
         self.core.scheduler().completion_order
     }
 
-    /// Overrides the simulated free disk space (`None` restores the default 1 TiB virtual drive;
-    /// `Some(bytes)` simulates low disk headroom and `ENOSPC` once exhausted).
+    /// Overrides the simulated free disk space on the default device `0` (`None` restores the
+    /// default 1 TiB virtual drive; `Some(bytes)` simulates low disk headroom and `ENOSPC` once
+    /// exhausted).
     pub fn set_free_space(&self, bytes: Option<u64>) {
         self.core.disk().set_free_space_override(bytes);
     }
 
-    /// Returns the current simulated free disk space override, or `None` when using the default
-    /// virtual drive capacity.
+    /// Returns the current simulated free disk space override on the default device `0`, or
+    /// `None` when using the default virtual drive capacity.
     pub fn free_space(&self) -> Option<u64> {
         self.core.disk().free_space_override()
+    }
+
+    /// Assigns an exact simulated file `path` to filesystem `device` (default `0`).
+    pub fn set_path_device(&self, path: impl AsRef<Path>, device: u64) {
+        self.core.disk().set_path_device(path.as_ref(), device);
+    }
+
+    /// Assigns simulated files matching `prefix` (such as `"drive1/*"` or `"drive1/"`) to
+    /// filesystem `device` (default `0`).
+    pub fn set_prefix_device(&self, prefix: impl AsRef<str>, device: u64) {
+        self.core.disk().set_prefix_device(prefix.as_ref(), device);
+    }
+
+    /// Returns the filesystem `device` ID assigned to `path` on the simulated disk.
+    pub fn file_device(&self, path: impl AsRef<Path>) -> io::Result<u64> {
+        self.core.disk().file_device(path.as_ref())
+    }
+
+    /// Overrides the simulated free disk space on filesystem `device` (`None` restores the
+    /// default 1 TiB virtual drive capacity for `device`).
+    pub fn set_device_free_space(&self, device: u64, bytes: Option<u64>) {
+        self.core
+            .disk()
+            .set_device_free_space_override(device, bytes);
+    }
+
+    /// Returns the current simulated free disk space override on filesystem `device`.
+    pub fn device_free_space(&self, device: u64) -> Option<u64> {
+        self.core.disk().device_free_space_override(device)
     }
 
     /// Injects an error of `kind` into the next simulated async chunk read.
@@ -196,7 +226,17 @@ impl Simulation {
 
     /// Injects an error of `kind` into the next simulated async chunk write.
     pub fn fail_next_chunk_write(&self, kind: io::ErrorKind) {
-        self.core.faults().push_chunk_write(kind);
+        self.core
+            .faults()
+            .push_chunk_write(ChunkWriteFault::Error(kind));
+    }
+
+    /// Truncates the next simulated async chunk write to at most `max_bytes` so `BackendLoop`
+    /// exercises partial-write resumption (or `WriteZero` when `max_bytes == 0`).
+    pub fn short_write_next_chunk(&self, max_bytes: usize) {
+        self.core
+            .faults()
+            .push_chunk_write(ChunkWriteFault::ShortWrite(max_bytes));
     }
 
     /// Injects an error of `kind` into the next simulated persistence log append without writing.
