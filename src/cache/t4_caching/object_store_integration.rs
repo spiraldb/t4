@@ -1087,7 +1087,7 @@ impl RangeReader for ObjectRead<'_> {
                 return Err(error);
             }
         };
-        let accepted = known.remember_answer_for_file(self.file, &answer, &before);
+        let accepted = known.remember_answer(&meta.location, &answer, &before);
         let matches_bytes = KnownFile::answer_has_bytes_of(&answer, meta);
         if meta.e_tag.is_some() && (!matches_bytes || answer.range != range) {
             let error = object_store::Error::Precondition {

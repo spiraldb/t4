@@ -685,3 +685,27 @@ fn one_delete_result_respects_the_inner_buffer_limit() {
         assert_eq!(pulls.load(Ordering::Relaxed), 10);
     });
 }
+
+#[test]
+fn rollback_handle_observes_newest_attributes() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let a = Version::new("1", Some("same"), "gzip", 1);
+        let b = Version::new("2", Some("same"), "zstd", 1);
+        let path = OneFileStore::path();
+        store.hold(Some(&a));
+        let handle = block_on(cache.open(&path)).unwrap();
+
+        store.hold(Some(&b));
+        let options = GetOptions::new()
+            .with_head(true)
+            .with_if_match(Some("same"));
+        let answer = block_on(cache.get_opts(&path, options)).unwrap();
+        assert_eq!(answer.meta, b.meta);
+        assert_eq!(read(&cache, true), answer_of(&b, true));
+
+        store.hold(Some(&a));
+        assert_eq!(block_on(handle.read(0..16, None)).unwrap()[0], 1);
+        assert_eq!(read(&cache, true), answer_of(&a, true));
+    });
+}
