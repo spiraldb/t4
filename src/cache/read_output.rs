@@ -422,52 +422,56 @@ impl WrittenRanges {
             Self::seq_wf(self.ranges@)
         }
 
-        proof fn lemma_insert_covered(
+        spec fn is_spliced(
             old_r: Seq<Range<u64>>,
             new_r: Seq<Range<u64>>,
-            pos: int,
+            cut_start: int,
+            cut_end: int,
+            start: u64,
+            end: u64,
+        ) -> bool {
+            &&& start < end
+            &&& 0 <= cut_start <= cut_end <= old_r.len()
+            &&& cut_end - cut_start <= 2
+            &&& new_r.len() == old_r.len() + 1 - (cut_end - cut_start)
+            &&& forall|k: int| #![trigger new_r[k]] 0 <= k < cut_start ==> new_r[k] == old_r[k]
+            &&& forall|k: int|
+                #![trigger new_r[k]]
+                cut_start < k < new_r.len() ==> new_r[k] == old_r[k - 1 + (cut_end - cut_start)]
+            &&& if cut_end == cut_start {
+                new_r[cut_start] == (Range { start, end })
+            } else if cut_end == cut_start + 1 {
+                (old_r[cut_start].end == start
+                    && new_r[cut_start] == Range { start: old_r[cut_start].start, end })
+                    || (end == old_r[cut_start].start
+                        && new_r[cut_start] == Range { start, end: old_r[cut_start].end })
+            } else {
+                &&& old_r[cut_start].end == start
+                &&& end == old_r[cut_start + 1].start
+                &&& new_r[cut_start] == Range {
+                    start: old_r[cut_start].start,
+                    end: old_r[cut_start + 1].end,
+                }
+            }
+        }
+
+        proof fn lemma_splice_bytes(
+            old_r: Seq<Range<u64>>,
+            new_r: Seq<Range<u64>>,
+            cut_start: int,
+            cut_end: int,
             start: u64,
             end: u64,
         )
             requires
-                Self::seq_wf(old_r),
-                start < end,
-                0 <= pos <= old_r.len(),
-                pos > 0 ==> old_r[pos - 1].end < start,
-                pos < old_r.len() ==> end < old_r[pos].start,
-                new_r.len() == old_r.len() + 1,
-                forall|k: int| 0 <= k < pos ==> new_r[k] == old_r[k],
-                new_r[pos] == (Range { start, end }),
-                forall|k: int| pos < k < new_r.len() ==> new_r[k] == old_r[k - 1],
+                Self::is_spliced(old_r, new_r, cut_start, cut_end, start, end),
+                cut_end > cut_start ==> old_r[cut_start].start < old_r[cut_start].end,
+                cut_end == cut_start + 2 ==> old_r[cut_start + 1].start < old_r[cut_start + 1].end,
             ensures
-                Self::seq_wf(new_r),
                 Self::seq_covered(new_r)
                     == Self::seq_covered(old_r).union(Self::range_set(start, end)),
         {
-            assert forall|i: int, j: int|
-                #![trigger new_r[i], new_r[j]]
-                0 <= i < j < new_r.len() implies new_r[i].end < new_r[j].start by {
-                if j < pos {
-                    assert(old_r[i].end < old_r[j].start);
-                } else if i > pos {
-                    assert(old_r[i - 1].end < old_r[j - 1].start);
-                } else if j == pos {
-                    if i < pos - 1 {
-                        assert(old_r[i].end < old_r[pos - 1].start);
-                    }
-                } else if i == pos {
-                    if j > pos + 1 {
-                        assert(old_r[pos].end < old_r[j - 1].start);
-                    }
-                } else {
-                    if i < pos - 1 {
-                        assert(old_r[i].end < old_r[pos - 1].start);
-                    }
-                    if j > pos + 1 {
-                        assert(old_r[pos].end < old_r[j - 1].start);
-                    }
-                }
-            };
+            let shift = cut_end - cut_start - 1;
             assert forall|b: int|
                 #[trigger] Self::seq_covered(new_r).contains(b) <==> (
                     Self::seq_covered(old_r).contains(b) || (start <= b < end)
@@ -475,142 +479,85 @@ impl WrittenRanges {
                 if Self::seq_covered(new_r).contains(b) {
                     let i = choose|i: int|
                         0 <= i < new_r.len() && #[trigger] Self::in_range(new_r[i], b);
-                    if i < pos {
+                    if i < cut_start {
                         assert(Self::in_range(old_r[i], b));
-                    } else if i > pos {
-                        assert(Self::in_range(old_r[i - 1], b));
+                    } else if i > cut_start {
+                        assert(Self::in_range(old_r[i + shift], b));
+                    } else if b < start {
+                        assert(Self::in_range(old_r[cut_start], b));
+                    } else if b >= end {
+                        assert(Self::in_range(old_r[cut_end - 1], b));
                     }
                 }
                 if Self::seq_covered(old_r).contains(b) {
                     let i = choose|i: int|
                         0 <= i < old_r.len() && #[trigger] Self::in_range(old_r[i], b);
-                    let ni = if i < pos { i } else { i + 1 };
-                    assert(Self::in_range(new_r[ni], b));
-                } else if start <= b < end {
-                    assert(Self::in_range(new_r[pos], b));
-                }
-            };
-            assert(Self::seq_covered(new_r)
-                =~= Self::seq_covered(old_r).union(Self::range_set(start, end)));
-        }
-
-        proof fn lemma_extend_covered(
-            old_r: Seq<Range<u64>>,
-            new_r: Seq<Range<u64>>,
-            idx: int,
-            start: u64,
-            end: u64,
-        )
-            requires
-                Self::seq_wf(old_r),
-                start < end,
-                0 <= idx < old_r.len(),
-                new_r.len() == old_r.len(),
-                forall|k: int| 0 <= k < old_r.len() && k != idx ==> new_r[k] == old_r[k],
-                (old_r[idx].end == start
-                    && (idx + 1 < old_r.len() ==> end < old_r[idx + 1].start)
-                    && new_r[idx] == Range { start: old_r[idx].start, end })
-                    || (end == old_r[idx].start
-                        && (idx > 0 ==> old_r[idx - 1].end < start)
-                        && new_r[idx] == Range { start, end: old_r[idx].end }),
-            ensures
-                Self::seq_wf(new_r),
-                Self::seq_covered(new_r)
-                    == Self::seq_covered(old_r).union(Self::range_set(start, end)),
-        {
-            assert forall|i: int, j: int|
-                #![trigger new_r[i], new_r[j]]
-                0 <= i < j < new_r.len() implies new_r[i].end < new_r[j].start by {
-                if i != idx && j != idx {
-                    assert(old_r[i].end < old_r[j].start);
-                } else if i == idx && j > idx + 1 {
-                    assert(old_r[idx + 1].end < old_r[j].start);
-                } else if j == idx && i < idx - 1 {
-                    assert(old_r[i].end < old_r[idx - 1].start);
-                }
-            };
-            assert forall|b: int|
-                #[trigger] Self::seq_covered(new_r).contains(b) <==> (
-                    Self::seq_covered(old_r).contains(b) || (start <= b < end)
-                ) by {
-                if Self::seq_covered(new_r).contains(b) {
-                    let i = choose|i: int|
-                        0 <= i < new_r.len() && #[trigger] Self::in_range(new_r[i], b);
-                    if i != idx || !(start <= b < end) {
-                        assert(Self::in_range(old_r[i], b));
-                    }
-                }
-                if Self::seq_covered(old_r).contains(b) {
-                    let i = choose|i: int|
-                        0 <= i < old_r.len() && #[trigger] Self::in_range(old_r[i], b);
-                    assert(Self::in_range(new_r[i], b));
-                } else if start <= b < end {
-                    assert(Self::in_range(new_r[idx], b));
-                }
-            };
-            assert(Self::seq_covered(new_r)
-                =~= Self::seq_covered(old_r).union(Self::range_set(start, end)));
-        }
-
-        proof fn lemma_bridge_covered(
-            old_r: Seq<Range<u64>>,
-            new_r: Seq<Range<u64>>,
-            pos: int,
-            start: u64,
-            end: u64,
-        )
-            requires
-                Self::seq_wf(old_r),
-                start < end,
-                1 <= pos < old_r.len(),
-                old_r[pos - 1].end == start,
-                end == old_r[pos].start,
-                new_r.len() == old_r.len() - 1,
-                forall|k: int| 0 <= k < pos - 1 ==> new_r[k] == old_r[k],
-                new_r[pos - 1] == (Range { start: old_r[pos - 1].start, end: old_r[pos].end }),
-                forall|k: int| pos <= k < new_r.len() ==> new_r[k] == old_r[k + 1],
-            ensures
-                Self::seq_wf(new_r),
-                Self::seq_covered(new_r)
-                    == Self::seq_covered(old_r).union(Self::range_set(start, end)),
-        {
-            assert forall|i: int, j: int|
-                #![trigger new_r[i], new_r[j]]
-                0 <= i < j < new_r.len() implies new_r[i].end < new_r[j].start by {
-                let oi_end = if i < pos - 1 { i } else { i + 1 };
-                let oj_start = if j <= pos - 1 { j } else { j + 1 };
-                assert(old_r[oi_end].end < old_r[oj_start].start);
-            };
-            assert forall|b: int|
-                #[trigger] Self::seq_covered(new_r).contains(b) <==> (
-                    Self::seq_covered(old_r).contains(b) || (start <= b < end)
-                ) by {
-                if Self::seq_covered(new_r).contains(b) {
-                    let i = choose|i: int|
-                        0 <= i < new_r.len() && #[trigger] Self::in_range(new_r[i], b);
-                    if i < pos - 1 {
-                        assert(Self::in_range(old_r[i], b));
-                    } else if i == pos - 1 {
-                        if b < start {
-                            assert(Self::in_range(old_r[pos - 1], b));
-                        } else if b >= end {
-                            assert(Self::in_range(old_r[pos], b));
-                        }
+                    let ni = if i < cut_start {
+                        i
+                    } else if i < cut_end {
+                        cut_start
                     } else {
-                        assert(Self::in_range(old_r[i + 1], b));
-                    }
-                }
-                if Self::seq_covered(old_r).contains(b) {
-                    let i = choose|i: int|
-                        0 <= i < old_r.len() && #[trigger] Self::in_range(old_r[i], b);
-                    let ni = if i < pos { i } else { i - 1 };
+                        i - shift
+                    };
                     assert(Self::in_range(new_r[ni], b));
                 } else if start <= b < end {
-                    assert(Self::in_range(new_r[pos - 1], b));
+                    assert(Self::in_range(new_r[cut_start], b));
                 }
             };
             assert(Self::seq_covered(new_r)
                 =~= Self::seq_covered(old_r).union(Self::range_set(start, end)));
+        }
+
+        proof fn lemma_splice_covered(
+            old_r: Seq<Range<u64>>,
+            new_r: Seq<Range<u64>>,
+            cut_start: int,
+            cut_end: int,
+            start: u64,
+            end: u64,
+        )
+            requires
+                Self::seq_wf(old_r),
+                Self::is_spliced(old_r, new_r, cut_start, cut_end, start, end),
+                cut_start > 0 ==> old_r[cut_start - 1].end < new_r[cut_start].start,
+                cut_end < old_r.len() ==> new_r[cut_start].end < old_r[cut_end].start,
+            ensures
+                Self::seq_wf(new_r),
+                Self::seq_covered(new_r)
+                    == Self::seq_covered(old_r).union(Self::range_set(start, end)),
+        {
+            let shift = cut_end - cut_start - 1;
+            assert forall|k: int|
+                #![trigger new_r[k]]
+                0 <= k < new_r.len() implies new_r[k].start < new_r[k].end by {
+                if k < cut_start {
+                    assert(old_r[k].start < old_r[k].end);
+                } else if k > cut_start {
+                    assert(old_r[k + shift].start < old_r[k + shift].end);
+                } else if cut_end > cut_start {
+                    assert(old_r[cut_start].start < old_r[cut_start].end);
+                    if cut_end == cut_start + 2 {
+                        assert(old_r[cut_start + 1].start < old_r[cut_start + 1].end);
+                    }
+                }
+            };
+            assert forall|i: int, j: int|
+                #![trigger new_r[i], new_r[j]]
+                0 <= i < j < new_r.len() implies new_r[i].end < new_r[j].start by {
+                if j < cut_start {
+                    assert(old_r[i].end < old_r[j].start);
+                } else if i > cut_start {
+                    assert(old_r[i + shift].end < old_r[j + shift].start);
+                } else {
+                    if i < cut_start - 1 {
+                        assert(old_r[i].end < old_r[cut_start - 1].start);
+                    }
+                    if j > cut_start + 1 {
+                        assert(old_r[cut_end].end < old_r[j + shift].start);
+                    }
+                }
+            };
+            Self::lemma_splice_bytes(old_r, new_r, cut_start, cut_end, start, end);
         }
 
         proof fn lemma_disjoint_at_pos(
@@ -726,7 +673,7 @@ impl WrittenRanges {
             self.ranges.push(start..end);
             #[cfg(verus_only)]
             proof! {
-                Self::lemma_insert_covered(old(self).ranges@, self.ranges@, 0, start, end);
+                Self::lemma_splice_covered(old(self).ranges@, self.ranges@, 0, 0, start, end);
             }
             return true;
         }
@@ -744,10 +691,11 @@ impl WrittenRanges {
                 self.ranges[last_idx] = last_start..end;
                 #[cfg(verus_only)]
                 proof! {
-                    Self::lemma_extend_covered(
+                    Self::lemma_splice_covered(
                         old(self).ranges@,
                         self.ranges@,
                         last_idx as int,
+                        len as int,
                         start,
                         end,
                     );
@@ -756,9 +704,10 @@ impl WrittenRanges {
                 self.ranges.push(start..end);
                 #[cfg(verus_only)]
                 proof! {
-                    Self::lemma_insert_covered(
+                    Self::lemma_splice_covered(
                         old(self).ranges@,
                         self.ranges@,
+                        len as int,
                         len as int,
                         start,
                         end,
@@ -805,10 +754,11 @@ impl WrittenRanges {
                 self.ranges[pos - 1] = prev_start..next_end;
                 #[cfg(verus_only)]
                 proof! {
-                    Self::lemma_bridge_covered(
+                    Self::lemma_splice_covered(
                         old(self).ranges@,
                         self.ranges@,
-                        pos as int,
+                        (pos - 1) as int,
+                        (pos + 1) as int,
                         start,
                         end,
                     );
@@ -819,10 +769,11 @@ impl WrittenRanges {
                 self.ranges[pos - 1] = prev_start..end;
                 #[cfg(verus_only)]
                 proof! {
-                    Self::lemma_extend_covered(
+                    Self::lemma_splice_covered(
                         old(self).ranges@,
                         self.ranges@,
                         (pos - 1) as int,
+                        pos as int,
                         start,
                         end,
                     );
@@ -833,10 +784,11 @@ impl WrittenRanges {
                 self.ranges[pos] = start..next_end;
                 #[cfg(verus_only)]
                 proof! {
-                    Self::lemma_extend_covered(
+                    Self::lemma_splice_covered(
                         old(self).ranges@,
                         self.ranges@,
                         pos as int,
+                        (pos + 1) as int,
                         start,
                         end,
                     );
@@ -846,9 +798,10 @@ impl WrittenRanges {
                 self.ranges.insert(pos, start..end);
                 #[cfg(verus_only)]
                 proof! {
-                    Self::lemma_insert_covered(
+                    Self::lemma_splice_covered(
                         old(self).ranges@,
                         self.ranges@,
+                        pos as int,
                         pos as int,
                         start,
                         end,
@@ -919,52 +872,40 @@ impl WrittenRanges {
                 hi = mid;
             }
         }
-        #[cfg(not(verus_only))]
-        {
-            lo < self.ranges.len() && self.ranges[lo].start <= start && end <= self.ranges[lo].end
-        }
+        let covered =
+            lo < self.ranges.len() && self.ranges[lo].start <= start && end <= self.ranges[lo].end;
         #[cfg(verus_only)]
-        {
-            if lo < self.ranges.len()
-                && self.ranges[lo].start <= start
-                && end <= self.ranges[lo].end
-            {
-                proof! {
-                    assert forall|b: int|
-                        #[trigger] Self::range_set(start, end).contains(b)
-                        implies self.covered_bytes().contains(b) by {
-                        assert(Self::in_range(self.ranges@[lo as int], b));
-                    };
+        proof! {
+            if covered {
+                assert forall|b: int|
+                    #[trigger] Self::range_set(start, end).contains(b)
+                    implies self.covered_bytes().contains(b) by {
+                    assert(Self::in_range(self.ranges@[lo as int], b));
+                };
+            } else if Self::range_set(start, end).subset_of(self.covered_bytes()) {
+                assert(Self::range_set(start, end).contains(start as int));
+                assert(self.covered_bytes().contains(start as int));
+                let k = choose|k: int|
+                    0 <= k < self.ranges@.len()
+                        && #[trigger] Self::in_range(self.ranges@[k], start as int);
+                if k > lo as int {
+                    assert(self.ranges@[lo as int].end < self.ranges@[k].start);
                 }
-                true
-            } else {
-                proof! {
-                    if Self::range_set(start, end).subset_of(self.covered_bytes()) {
-                        assert(Self::range_set(start, end).contains(start as int));
-                        assert(self.covered_bytes().contains(start as int));
-                        let k = choose|k: int|
-                            0 <= k < self.ranges@.len()
-                                && #[trigger] Self::in_range(self.ranges@[k], start as int);
-                        if k > lo as int {
-                            assert(self.ranges@[lo as int].end < self.ranges@[k].start);
-                        }
-                        assert(k == lo as int);
-                        let gap = self.ranges@[k].end as int;
-                        assert(Self::range_set(start, end).contains(gap));
-                        assert(self.covered_bytes().contains(gap));
-                        let m = choose|m: int|
-                            0 <= m < self.ranges@.len()
-                                && #[trigger] Self::in_range(self.ranges@[m], gap);
-                        if m < k {
-                            assert(self.ranges@[m].end < self.ranges@[k].start);
-                        } else if m > k {
-                            assert(self.ranges@[k].end < self.ranges@[m].start);
-                        }
-                    }
+                assert(k == lo as int);
+                let gap = self.ranges@[k].end as int;
+                assert(Self::range_set(start, end).contains(gap));
+                assert(self.covered_bytes().contains(gap));
+                let m = choose|m: int|
+                    0 <= m < self.ranges@.len()
+                        && #[trigger] Self::in_range(self.ranges@[m], gap);
+                if m < k {
+                    assert(self.ranges@[m].end < self.ranges@[k].start);
+                } else if m > k {
+                    assert(self.ranges@[k].end < self.ranges@[m].start);
                 }
-                false
             }
         }
+        covered
     }
 }
 

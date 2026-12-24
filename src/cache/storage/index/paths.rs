@@ -30,35 +30,78 @@ impl WriteNaming {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(in crate::cache) enum PathRetirement<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::cache) enum PathRetirementScope<S> {
     #[cfg(any(unix, test, feature = "object-store"))]
     All,
     #[cfg(any(unix, test, feature = "object-store"))]
-    OnlyETag(&'a str),
+    OnlyETag(S),
     #[cfg(any(unix, test, feature = "object-store"))]
-    ExceptETag(&'a str),
+    ExceptETag(S),
     ExceptVersion {
-        e_tag: &'a str,
+        e_tag: S,
         size: u64,
     },
 }
 
-impl PathRetirement<'_> {
-    fn matches(self, entry: &FileEntry) -> bool {
+pub(in crate::cache) type PathRetirement<'a> = PathRetirementScope<&'a str>;
+
+impl<S: AsRef<str>> PathRetirementScope<S> {
+    #[cfg(unix)]
+    pub(in crate::cache) fn as_ref(&self) -> PathRetirement<'_> {
+        match self {
+            Self::All => PathRetirementScope::All,
+            Self::OnlyETag(e_tag) => PathRetirementScope::OnlyETag(e_tag.as_ref()),
+            Self::ExceptETag(e_tag) => PathRetirementScope::ExceptETag(e_tag.as_ref()),
+            Self::ExceptVersion { e_tag, size } => PathRetirementScope::ExceptVersion {
+                e_tag: e_tag.as_ref(),
+                size: *size,
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    pub(in crate::cache) fn within_bounds(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::OnlyETag(e_tag) | Self::ExceptETag(e_tag) | Self::ExceptVersion { e_tag, .. } => {
+                e_tag.as_ref().len() <= PathTable::MAX_ETAG_LEN
+            }
+        }
+    }
+
+    fn matches(&self, entry: &FileEntry) -> bool {
         self.matches_meta(&entry.e_tag, entry.size)
     }
 
-    pub(in crate::cache::storage) fn matches_meta(self, tag: &str, bytes: u64) -> bool {
+    pub(in crate::cache::storage) fn matches_meta(&self, tag: &str, bytes: u64) -> bool {
         match self {
             #[cfg(any(unix, test, feature = "object-store"))]
             Self::All => true,
             #[cfg(any(unix, test, feature = "object-store"))]
-            Self::OnlyETag(e_tag) => tag == e_tag,
+            Self::OnlyETag(e_tag) => tag == e_tag.as_ref(),
             #[cfg(any(unix, test, feature = "object-store"))]
-            Self::ExceptETag(e_tag) => tag != e_tag,
-            Self::ExceptVersion { e_tag, size } => tag != e_tag || bytes != size,
+            Self::ExceptETag(e_tag) => tag != e_tag.as_ref(),
+            Self::ExceptVersion { e_tag, size } => tag != e_tag.as_ref() || bytes != *size,
         }
+    }
+}
+
+#[cfg(all(unix, feature = "object-store"))]
+impl PathRetirementScope<Box<str>> {
+    pub(in crate::cache) fn from_retirement(scope: PathRetirement<'_>) -> Option<Self> {
+        if !scope.within_bounds() {
+            return (!matches!(scope, PathRetirementScope::OnlyETag(_))).then_some(Self::All);
+        }
+        Some(match scope {
+            PathRetirementScope::All => Self::All,
+            PathRetirementScope::OnlyETag(e_tag) => Self::OnlyETag(e_tag.into()),
+            PathRetirementScope::ExceptETag(e_tag) => Self::ExceptETag(e_tag.into()),
+            PathRetirementScope::ExceptVersion { e_tag, size } => Self::ExceptVersion {
+                e_tag: e_tag.into(),
+                size,
+            },
+        })
     }
 }
 
@@ -206,53 +249,25 @@ impl AdmissionTrack {
 }
 
 /// Monotonic write-admission ticket tracker fencing in-flight write-through admissions against
-/// concurrent or subsequent path mutations and full-table clears. Keeps a reusable single-path
-/// slot so uncontended writes perform zero heap allocations or hash probes.
+/// concurrent or subsequent path mutations and full-table clears.
 #[cfg(feature = "object-store")]
 #[derive(Default)]
 pub(in crate::cache) struct AdmissionTickets {
     next_ticket: u64,
     last_clear_all: u64,
-    single_key: Vec<u8>,
-    single_track: Option<AdmissionTrack>,
-    spill: HashMap<Box<[u8]>, AdmissionTrack>,
+    tracks: HashMap<Box<[u8]>, AdmissionTrack>,
 }
 
 #[cfg(feature = "object-store")]
 impl AdmissionTickets {
-    const MAX_RETAINED_KEY_CAP: usize = 1024;
-
     pub(in crate::cache) fn begin(&mut self, path: &[u8]) -> u64 {
         self.next_ticket += 1;
         let ticket = self.next_ticket;
-        if self.spill.is_empty() {
-            match &mut self.single_track {
-                None => {
-                    self.single_key.clear();
-                    self.single_key.extend_from_slice(path);
-                    self.single_track = Some(AdmissionTrack {
-                        active: 1,
-                        latest_ticket: ticket,
-                    });
-                    return ticket;
-                }
-                Some(track) if self.single_key.as_slice() == path => {
-                    track.active += 1;
-                    track.latest_ticket = ticket;
-                    return ticket;
-                }
-                Some(_) => {
-                    let prev = self.single_track.take().expect("checked Some");
-                    self.spill.insert(self.single_key.as_slice().into(), prev);
-                    self.trim_single_key();
-                }
-            }
-        }
-        if let Some(track) = self.spill.get_mut(path) {
+        if let Some(track) = self.tracks.get_mut(path) {
             track.active += 1;
             track.latest_ticket = ticket;
         } else {
-            self.spill.insert(
+            self.tracks.insert(
                 path.into(),
                 AdmissionTrack {
                     active: 1,
@@ -264,54 +279,26 @@ impl AdmissionTickets {
     }
 
     pub(in crate::cache) fn cancel(&mut self, path: &[u8]) {
-        if let Some(track) = &mut self.single_track
-            && self.single_key.as_slice() == path
-        {
-            if track.cancel() {
-                self.single_track = None;
-                self.trim_single_key();
-            }
-            return;
-        }
-        if let Some(track) = self.spill.get_mut(path)
+        if let Some(track) = self.tracks.get_mut(path)
             && track.cancel()
         {
-            self.spill.remove(path);
+            self.tracks.remove(path);
         }
     }
 
     pub(in crate::cache) fn complete(&mut self, path: &[u8], ticket: u64) -> bool {
-        if let Some(track) = &mut self.single_track
-            && self.single_key.as_slice() == path
-        {
-            let (current, empty) =
-                track.complete(ticket, self.last_clear_all, &mut self.next_ticket);
-            if empty {
-                self.single_track = None;
-                self.trim_single_key();
-            }
-            return current;
-        }
-        let Some(track) = self.spill.get_mut(path) else {
+        let Some(track) = self.tracks.get_mut(path) else {
             return false;
         };
         let (current, empty) = track.complete(ticket, self.last_clear_all, &mut self.next_ticket);
         if empty {
-            self.spill.remove(path);
+            self.tracks.remove(path);
         }
         current
     }
 
     pub(in crate::cache) fn note_mutation(&mut self, path: &[u8]) {
-        if let Some(track) = &mut self.single_track
-            && self.single_key.as_slice() == path
-        {
-            track.note_mutation(&mut self.next_ticket);
-            return;
-        }
-        if !self.spill.is_empty()
-            && let Some(track) = self.spill.get_mut(path)
-        {
+        if let Some(track) = self.tracks.get_mut(path) {
             track.note_mutation(&mut self.next_ticket);
         }
     }
@@ -319,13 +306,6 @@ impl AdmissionTickets {
     pub(in crate::cache) fn note_clear_all(&mut self) {
         self.next_ticket += 1;
         self.last_clear_all = self.next_ticket;
-    }
-
-    fn trim_single_key(&mut self) {
-        self.single_key.clear();
-        if self.single_key.capacity() > Self::MAX_RETAINED_KEY_CAP {
-            self.single_key = Vec::new();
-        }
     }
 }
 
@@ -348,21 +328,6 @@ impl ProvisionalVersions {
             #[cfg(feature = "object-store")]
             admissions: AdmissionTickets::default(),
         }
-    }
-
-    #[cfg(feature = "object-store")]
-    fn begin_admission(&mut self, path: &[u8]) -> u64 {
-        self.admissions.begin(path)
-    }
-
-    #[cfg(feature = "object-store")]
-    fn cancel_admission(&mut self, path: &[u8]) {
-        self.admissions.cancel(path);
-    }
-
-    #[cfg(feature = "object-store")]
-    fn complete_admission(&mut self, path: &[u8], ticket: u64) -> bool {
-        self.admissions.complete(path, ticket)
     }
 
     #[cfg_attr(not(feature = "object-store"), allow(unused_variables))]
@@ -658,12 +623,12 @@ impl PathTable {
 
     #[cfg(feature = "object-store")]
     pub(in crate::cache) fn begin_write_admission(&self, path: &[u8]) -> u64 {
-        self.lock_provisional().begin_admission(path)
+        self.lock_provisional().admissions.begin(path)
     }
 
     #[cfg(feature = "object-store")]
     pub(in crate::cache) fn cancel_write_admission(&self, path: &[u8]) {
-        self.lock_provisional().cancel_admission(path);
+        self.lock_provisional().admissions.cancel(path);
     }
 
     /// Allocates a fresh `FileVersionId` for a newly completed write when `ticket` is still
@@ -684,7 +649,7 @@ impl PathTable {
         let mut retired = RetiredVersions::default();
         let mut provisional = self.lock_provisional();
         if let Some(ticket) = ticket
-            && !provisional.complete_admission(path, ticket)
+            && !provisional.admissions.complete(path, ticket)
         {
             return None;
         }
@@ -819,7 +784,7 @@ impl PathTable {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// As the cache resolves a path, less its log (`Tiers::resolve`).
+    /// Resolves a test path without a persistence log.
     #[cfg(test)]
     pub(in crate::cache) fn resolve(
         &self,
@@ -1410,141 +1375,43 @@ mod tests {
 
     #[cfg(feature = "object-store")]
     #[test]
-    fn admission_tickets_match_reference_hashmap_across_spill_and_retired_versions_dedup_spill() {
-        #[derive(Default)]
-        struct RefTickets {
-            next: u64,
-            last_clear: u64,
-            map: HashMap<Box<[u8]>, (usize, u64)>,
-        }
-
-        impl RefTickets {
-            fn begin(&mut self, p: &[u8]) -> u64 {
-                self.next += 1;
-                let t = self.next;
-                match self.map.get_mut(p) {
-                    Some((active, latest)) => {
-                        *active += 1;
-                        *latest = t;
-                    }
-                    None => {
-                        self.map.insert(p.into(), (1, t));
-                    }
-                }
-                t
-            }
-
-            fn cancel(&mut self, p: &[u8]) {
-                if let Some((active, _)) = self.map.get_mut(p) {
-                    *active -= 1;
-                    if *active == 0 {
-                        self.map.remove(p);
-                    }
-                }
-            }
-
-            fn complete(&mut self, p: &[u8], t: u64) -> bool {
-                let mut ok = false;
-                if let Some((active, latest)) = self.map.get_mut(p) {
-                    ok = self.last_clear < t && *latest == t;
-                    *active -= 1;
-                    if *active == 0 {
-                        self.map.remove(p);
-                    } else if !ok {
-                        self.next += 1;
-                        *latest = self.next;
-                    }
-                }
-                ok
-            }
-
-            fn note_mutation(&mut self, p: &[u8]) {
-                if let Some((_, latest)) = self.map.get_mut(p) {
-                    self.next += 1;
-                    *latest = self.next;
-                }
-            }
-
-            fn note_clear_all(&mut self) {
-                self.next += 1;
-                self.last_clear = self.next;
-            }
-        }
-
+    fn admission_tickets_fence_overlapping_writes_mutations_and_clear_all() {
         crate::io::test_schedule::TestSchedule::once(|| {
-            let paths: Vec<Vec<u8>> = [
-                b"a".as_slice(),
-                b"b",
-                b"c",
-                &vec![b'x'; AdmissionTickets::MAX_RETAINED_KEY_CAP + 64],
-            ]
-            .into_iter()
-            .map(<[u8]>::to_vec)
-            .collect();
+            let mut tickets = AdmissionTickets::default();
 
-            let mut sut = AdmissionTickets::default();
-            let mut oracle = RefTickets::default();
-            let mut live: Vec<(usize, u64)> = Vec::new();
-            let mut state = 0xD1FF_A0B1_5EED_1234u64;
-            let mut next_u64 = || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state
-            };
+            // Overlapping writes on one path: older ticket completion first fails and fences any
+            // other pre-existing ticket, while sole current ticket succeeds.
+            let t1 = tickets.begin(b"a");
+            let t2 = tickets.begin(b"a");
+            assert!(!tickets.complete(b"a", t1));
+            assert!(!tickets.complete(b"a", t2));
+            assert!(tickets.tracks.is_empty());
 
-            for _ in 0..600 {
-                match next_u64() % 5 {
-                    0 | 1 if live.len() < 16 => {
-                        let idx = (next_u64() as usize) % paths.len();
-                        let t_sut = sut.begin(&paths[idx]);
-                        let t_ref = oracle.begin(&paths[idx]);
-                        assert_eq!(t_sut, t_ref);
-                        live.push((idx, t_sut));
-                    }
-                    2 if !live.is_empty() => {
-                        let pick = (next_u64() as usize) % live.len();
-                        let (idx, _) = live.swap_remove(pick);
-                        sut.cancel(&paths[idx]);
-                        oracle.cancel(&paths[idx]);
-                    }
-                    3 if !live.is_empty() => {
-                        let pick = (next_u64() as usize) % live.len();
-                        let (idx, t) = live.swap_remove(pick);
-                        assert_eq!(
-                            sut.complete(&paths[idx], t),
-                            oracle.complete(&paths[idx], t)
-                        );
-                    }
-                    4 => {
-                        if next_u64() % 4 == 0 {
-                            sut.note_clear_all();
-                            oracle.note_clear_all();
-                        } else {
-                            let idx = (next_u64() as usize) % paths.len();
-                            sut.note_mutation(&paths[idx]);
-                            oracle.note_mutation(&paths[idx]);
-                        }
-                    }
-                    _ => {
-                        let idx = (next_u64() as usize) % paths.len();
-                        let t = sut.begin(&paths[idx]);
-                        assert_eq!(t, oracle.begin(&paths[idx]));
-                        live.push((idx, t));
-                    }
-                }
-                assert!(!(sut.single_track.is_some() && !sut.spill.is_empty()));
-            }
-            for (idx, t) in live {
-                assert_eq!(
-                    sut.complete(&paths[idx], t),
-                    oracle.complete(&paths[idx], t)
-                );
-            }
-            assert!(sut.single_track.is_none() && sut.spill.is_empty());
-            assert!(sut.single_key.capacity() <= AdmissionTickets::MAX_RETAINED_KEY_CAP);
+            // Newer ticket completing first succeeds; older ticket then fails cleanly.
+            let t3 = tickets.begin(b"a");
+            let t4 = tickets.begin(b"a");
+            assert!(tickets.complete(b"a", t4));
+            assert!(!tickets.complete(b"a", t3));
+            assert!(tickets.tracks.is_empty());
 
-            // Also verify `RetiredVersions` inline (<= 2) -> heap spill (>= 3) + `push_unique`.
+            // Path mutation and clear_all fence only affected tickets; cancel cleans up map entry.
+            let ta = tickets.begin(b"a");
+            let tb = tickets.begin(b"b");
+            tickets.note_mutation(b"a");
+            assert!(!tickets.complete(b"a", ta));
+            assert!(tickets.complete(b"b", tb));
+
+            let tc = tickets.begin(b"c");
+            tickets.note_clear_all();
+            let td = tickets.begin(b"d");
+            assert!(!tickets.complete(b"c", tc));
+            assert!(tickets.complete(b"d", td));
+
+            let _ = tickets.begin(b"e");
+            tickets.cancel(b"e");
+            assert!(tickets.tracks.is_empty());
+
+            // `RetiredVersions` inline (<= 2) -> heap spill (>= 3) + `push_unique`.
             let mut retired = RetiredVersions::default();
             for raw in [10u64, 20, 10, 30, 20, 40, 30] {
                 retired.push_unique(FileVersionId::new(raw));

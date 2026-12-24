@@ -6,7 +6,7 @@ use bytes::Bytes;
 
 use super::region::SpanName;
 use crate::cache::policy::{BlockSource, IoPhase, PlannedGet, ReadIntent, ReadPlan};
-use crate::cache::storage::{FileVersion, LocatedRun, PathTable};
+use crate::cache::storage::{FileVersion, LocatedRun};
 use crate::cache::{BlockKey, FileVersionId};
 use crate::io::error::{Error, Result};
 
@@ -85,66 +85,8 @@ pub(in crate::cache::cache_stores::shared) enum ClientFrame {
     ForgetAllPaths,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::cache::cache_stores::shared) enum OwnedPathRetirement {
-    All,
-    OnlyETag(Box<str>),
-    ExceptETag(Box<str>),
-    ExceptVersion { e_tag: Box<str>, size: u64 },
-}
-
-impl OwnedPathRetirement {
-    pub(in crate::cache::cache_stores::shared) fn within_bounds(&self) -> bool {
-        match self {
-            Self::All => true,
-            Self::OnlyETag(e_tag) | Self::ExceptETag(e_tag) | Self::ExceptVersion { e_tag, .. } => {
-                e_tag.len() <= PathTable::MAX_ETAG_LEN
-            }
-        }
-    }
-
-    #[cfg(feature = "object-store")]
-    pub(in crate::cache::cache_stores::shared) fn from_retirement(
-        scope: crate::cache::storage::PathRetirement<'_>,
-    ) -> Option<Self> {
-        use crate::cache::storage::PathRetirement;
-        match scope {
-            PathRetirement::All => Some(Self::All),
-            PathRetirement::OnlyETag(e_tag) => {
-                (e_tag.len() <= PathTable::MAX_ETAG_LEN).then(|| Self::OnlyETag(e_tag.into()))
-            }
-            PathRetirement::ExceptETag(e_tag) => Some(if e_tag.len() <= PathTable::MAX_ETAG_LEN {
-                Self::ExceptETag(e_tag.into())
-            } else {
-                Self::All
-            }),
-            PathRetirement::ExceptVersion { e_tag, size } => {
-                Some(if e_tag.len() <= PathTable::MAX_ETAG_LEN {
-                    Self::ExceptVersion {
-                        e_tag: e_tag.into(),
-                        size,
-                    }
-                } else {
-                    Self::All
-                })
-            }
-        }
-    }
-
-    pub(in crate::cache::cache_stores::shared) fn as_ref(
-        &self,
-    ) -> crate::cache::storage::PathRetirement<'_> {
-        use crate::cache::storage::PathRetirement;
-        match self {
-            Self::All => PathRetirement::All,
-            Self::OnlyETag(e_tag) => PathRetirement::OnlyETag(e_tag),
-            Self::ExceptETag(e_tag) => PathRetirement::ExceptETag(e_tag),
-            Self::ExceptVersion { e_tag, size } => {
-                PathRetirement::ExceptVersion { e_tag, size: *size }
-            }
-        }
-    }
-}
+pub(in crate::cache::cache_stores::shared) type OwnedPathRetirement =
+    crate::cache::storage::PathRetirementScope<Box<str>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::cache::cache_stores::shared) enum OwnerFrame {

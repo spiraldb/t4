@@ -95,23 +95,15 @@ impl BlockTable {
         id: FileVersionId,
         mut on_removed: impl FnMut(BlockKey, Location),
     ) {
-        const INLINE_KEYS: usize = 8;
         cooperative_yield();
         let range =
             BlockKey::new(id, 0).packed()..=BlockKey::new(id, BlockKey::INDEX_LIMIT - 1).packed();
-        let mut inline = [0u64; INLINE_KEYS];
-        let mut inline_len = 0usize;
-        let mut spill = Vec::new();
+        let mut keys = Vec::new();
         self.blocks.scan(range, |key, _| {
-            if inline_len < INLINE_KEYS {
-                inline[inline_len] = *key;
-                inline_len += 1;
-            } else {
-                spill.push(*key);
-            }
+            keys.push(*key);
             ControlFlow::<()>::Continue(())
         });
-        for &packed in inline[..inline_len].iter().chain(spill.iter()) {
+        for packed in keys {
             if let Some(location) = self.blocks.remove(&packed) {
                 on_removed(BlockKey::from_packed(packed), location);
             }
@@ -247,7 +239,7 @@ mod tests {
             );
             assert_eq!(table.get(key(3, 0)), Some(disk(4)));
 
-            // Spill past `INLINE_KEYS` (8 blocks) on one version and confirm every block removes.
+            // Confirm removing a multi-block version clears every block entry.
             let v_many = FileVersionId::new(99);
             for idx in 0..12u32 {
                 table.insert(BlockKey::new(v_many, idx), memory(idx));
