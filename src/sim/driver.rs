@@ -279,7 +279,7 @@ mod tests {
             .push(SubmissionEntry::Read {
                 buf_ptr: short_read_buf.as_mut_ptr(),
                 buf_len: short_read_buf.len_u32(),
-                at: FilePosition::new(0, 2 * PAGE_SIZE_U64),
+                at: FilePosition::new(0, PAGE_SIZE_U64),
                 user_data: 21,
             })
             .unwrap();
@@ -292,7 +292,7 @@ mod tests {
         assert!(
             short_read_buf.as_slice()[..PAGE_SIZE]
                 .iter()
-                .all(|&b| b == 0xA5)
+                .all(|&b| b == 0x00)
         );
         assert!(
             short_read_buf.as_slice()[PAGE_SIZE..]

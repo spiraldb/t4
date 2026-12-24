@@ -128,13 +128,15 @@ jobs:
           nix develop -c cargo test --locked --release -p t4 --features simulation,__fuzz --test simulation_dst --no-run
           nix develop -c cargo test --locked --release -p t4 --features __fuzz --test properties --lib --no-run
 
-      - name: Run 256-seed simulation DST sweep
+      - name: Run simulation DST sweep
+        env:
+          T4_DST_SEED_COUNT: "4096"
         run: |
           dst_seed=0x$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
-          echo "T4_DST_SEED_START=$dst_seed T4_DST_SEED_COUNT=256"
-          if ! T4_DST_SEED_START="$dst_seed" T4_DST_SEED_COUNT=256 \
+          echo "T4_DST_SEED_START=$dst_seed T4_DST_SEED_COUNT=$T4_DST_SEED_COUNT"
+          if ! T4_DST_SEED_START="$dst_seed" \
             nix develop -c cargo test --locked --release -p t4 --features simulation,__fuzz --test simulation_dst; then
-            echo "::error::simulation_dst failed on T4_DST_SEED_START=$dst_seed T4_DST_SEED_COUNT=256"
+            echo "::error::simulation_dst failed on T4_DST_SEED_START=$dst_seed T4_DST_SEED_COUNT=$T4_DST_SEED_COUNT"
             exit 1
           fi
 
@@ -225,7 +227,7 @@ jobs:
       - ephyra-fresh-seed
     if: >-
       !cancelled() &&
-      contains(needs.*.result, 'failure')
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -236,4 +238,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/report-ci-failure
         with:
-          marker: "<!-- t4-weekly-fuzz-failure -->"
+          marker: "<!-- t4-nightly-fuzz-failure -->"

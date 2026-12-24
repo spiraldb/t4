@@ -10,7 +10,7 @@
 | **Loom** | Weak-memory atomic orderings in `ChunkTable`, `CallerPins`, `MemoryPool`, `BellLatch`, `IoTask`, and `WakerRelay` | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib loom` | PR, `merge_group`, push to `main` (`.#loom`) |
 | **Miri** | Undefined behavior, aliasing, and alignment in pure-Rust unit tests | CI-only (see [Miri](#undefined-behavior-checking-miri)) | PR, `merge_group`, push to `main` (`miri` job) |
 | **Shuttle** | Multi-threaded races and deadlocks under Probabilistic Concurrency Testing (PCT) schedules (`12-seeded-concurrency-tests.md`) | `cargo test --locked --features shuttle` | PR and push to `main` (Linux + macOS). `merge_group` (Linux). Nightly fresh seeds |
-| **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__fuzz --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows). Nightly 256-seed sweep |
+| **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__fuzz --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows). Nightly 4096-seed sweep |
 | **Properties (`t4-models` + `arbtest`)** | Reference-model equivalence, at-rest/kill invariants, compaction, write-through | `cargo test --locked --features __fuzz --lib --test properties` | PR, `merge_group`, push to `main` (`.#tests`). Nightly 30 s budget + chaos sweep |
 | **Transparency (`t4-ephyra`)** | Shrunk `ObjectStore` transparency tests (conditional reads, `HEAD`, listings) | `cargo test --locked -p t4-ephyra` | PR, `merge_group`, push to `main` (fixed seed). Nightly fresh seed |
 | **Fuzzing (`t4-fuzz`)** | Coverage-guided fuzzing across 6 targets (cache, log, frames, shared mode) | `TMPDIR=/dev/shm cargo fuzz run <target> -- -timeout=10` | PR compile check (`.#workspace`). Nightly 25-minute run per target |
@@ -94,7 +94,8 @@ CI runs `nix build -L .#loom` (Clippy with `-D warnings` plus the Loom test suit
 
 ## Undefined behavior checking (Miri)
 
-Miri runs in CI only. `.github/workflows/rust-ci.yml` runs Miri via `nix develop .#miri -c cargo miri nextest run --locked --package t4 --no-default-features --lib --config-file .github/miri-nextest.toml --no-tests=fail`.
+Miri runs in CI only. The workflow in `.github/workflows/rust-ci.yml` runs both nextest profiles from `.github/miri-nextest.toml`.
+Both profiles disable default features. The `default` profile uses no extra features. The `simulation` profile enables the `simulation` feature.
 
 - Test selection: `.github/miri-nextest.toml` defines `test(/.../)` filter clauses targeting pure-Rust unit tests (excluding Linux `io_uring`, `madvise`, sockets, shared-memory `mmap` pools, clocks, and filesystem syscalls). Do not annotate tests with `#[cfg_attr(miri, ignore)]`. Add a filter clause to `.github/miri-nextest.toml` to run a test under Miri.
 - Zero-match CI guard: before running Miri, the `miri` CI job lists tests and fails if any filter clause in `.github/miri-nextest.toml` matches zero tests.
