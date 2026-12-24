@@ -918,6 +918,22 @@ mod read_plan_properties {
             })
             .build()
             .expect("memory-only RemoteCache builds");
+
+        // A single replay seed can hit only memory. Always probe one cold block first.
+        {
+            let path = "fr-cold.bin";
+            source.register(path.to_owned(), ObjectContent::new(0, BLOCK_SIZE));
+            placement.configure_admits(path.as_bytes(), &[(0, Admit::Discard)]);
+            reads.set_probe(None);
+            let file = cache.open(path.to_owned(), Some("v1".into()), BLOCK_SIZE);
+            block_on(file.read(0..1, None)).unwrap();
+            let (observed, _) = reads.take_probe_result();
+            observed
+                .expect("a cold read must invoke the planner")
+                .assert_fetch_runs_valid(&[], &[0]);
+            source.unregister(path);
+        }
+
         let mut case_id = 0u64;
         let mut inspected = 0usize;
 
@@ -1034,8 +1050,8 @@ mod read_plan_properties {
         .run();
 
         assert!(
-            inspected > 0,
-            "expected arbtest to exercise FetchRuns::default().plan(&located)"
+            std::env::var_os("ARBTEST_SEED").is_some() || inspected > 0,
+            "expected unseeded arbtest sweep to exercise FetchRuns::default().plan(&located)"
         );
     }
 }

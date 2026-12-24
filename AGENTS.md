@@ -10,7 +10,11 @@
 
 - Scope each PR to minimize total human review cognitive load across the stack. Use the single-sentence test to keep each PR to one cohesive mental model. Split unrelated fixes, and separate production logic from large test or verification harnesses. Do not split tightly coupled parts of one mechanism into micro-PRs that force a reviewer to reload the same context.
 
-- Whenever a change takes more than one round of review, after the review cycle converges, step back and explicitly assess the cumulative diff for over-engineering (defensive accretion or complexity disproportionate to the problem) and simplify before shipping.
+- When you fix a bug, fix the root cause in the design, not the symptom. Prefer a unified mechanism or deletion of special cases over point patches, side channels, or defensive guards. If a bug escaped automated checks, widen the model, fuzzer, simulation, or proof that missed that bug class. Do not ship a point patch with only a narrow regression test.
+
+- Whenever a change takes more than one round of review or spans multiple follow-up PRs, step back after convergence and assess the cumulative diff for over-engineering (defensive accretion, edge-case scaffolding, or complexity disproportionate to the problem). If a simpler design eliminates whole classes of edge cases without sacrificing the core requirement, simplify before shipping.
+
+- Do not merge a pull request or enable auto-merge without explicit user approval.
 
 ## Engineering
 

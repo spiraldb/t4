@@ -107,6 +107,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selects_uring_on_supported_host() {
+        let driver = LinuxIoDriver::new(vec![tempfile::tempfile().unwrap().into()], 1);
+        assert!(matches!(driver, Ok(LinuxIoDriver::Uring(_))));
+    }
+
+    #[test]
     fn only_unavailable_errors_select_the_generic_driver() {
         let setup =
             |errno| LinuxIoDriver::new_with(vec![], 1, Err(io::Error::from_raw_os_error(errno)));

@@ -23,16 +23,22 @@ runs:
 
         jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100")"
         failed_jobs="$(jq -rs '
-          [
-            .[].jobs[]?
-            | select(.name != "required" and (.conclusion == "failure" or .conclusion == "timed_out"))
-            | ([.steps[]? | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")) as $steps
+          def failed: .conclusion == "failure" or .conclusion == "timed_out";
+          [.[].jobs[]? | select(.name != "required")]
+          # Prefer explicit failures across all pages (avoiding fail-fast sibling noise);
+          # fall back to cancelled jobs when a job hit timeout-minutes without an explicit failure.
+          | if any(.[]; failed) then map(select(failed))
+            else map(select(.conclusion == "cancelled"))
+            end
+          | map(
+            .conclusion as $job_conclusion
+            | ([.steps[]? | select(failed or ($job_conclusion == "cancelled" and .conclusion == "cancelled")) | .name] | join(", ")) as $steps
             | if ($steps | length) > 0 then
                 "- [\(.name)](\(.html_url)) (`\(.conclusion)` in `\($steps)`)"
               else
                 "- [\(.name)](\(.html_url)) (`\(.conclusion)`)"
               end
-          ]
+          )
           | join("\n")
         ' <<<"$jobs_json")"
         if [[ -z "$failed_jobs" ]]; then

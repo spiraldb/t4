@@ -14,3 +14,4 @@ bench/spiral_cache/results
 
 .claude/
 .impeccable/
+__pycache__/
