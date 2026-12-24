@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use super::{Cache, CacheBuilder};
 use crate::cache::network::{RangeReader, RemoteByteStream, RemoteError, RemoteResult};
 use crate::cache::policy::ReadIntent;
-use crate::cache::storage::PathTable;
+use crate::cache::storage::{FileVersion, PathTable};
 use crate::io::sync::Arc;
 
 /// A source of byte ranges. The caller supplies all metadata at open time.
@@ -135,10 +135,11 @@ impl RemoteCache {
             AdmittedPieces::collect(key_path, tag, pieces)
         };
         file.size = total_bytes;
-        if let Some(admitted) = admitted {
+        if let Some(admitted) = admitted
+            && let Some(cache) = self.inner.cache_store.local_cache()
+        {
             let (key_path, tag) = file.key();
-            self.inner
-                .cache_store
+            cache
                 .admit_written(key_path, tag, file.size(), admitted.as_slice())
                 .await;
         }
@@ -176,7 +177,7 @@ impl AdmittedPieces {
             }
             let Some(next_total) = total_bytes
                 .checked_add(piece.len() as u64)
-                .filter(|&size| PathTable::cacheable(key_path, Some(tag), size).is_ok())
+                .filter(|&size| size <= FileVersion::MAX_SIZE)
             else {
                 let start = total_bytes.saturating_add(piece.len() as u64);
                 drop(piece);
@@ -198,9 +199,8 @@ impl AdmittedPieces {
                         drop(piece);
                         drop(many);
                         let final_bytes = Self::sum_remaining(total_bytes, iter);
-                        let displace_only = PathTable::cacheable(key_path, Some(tag), final_bytes)
-                            .is_ok()
-                            .then_some(Self::Empty);
+                        let displace_only =
+                            (final_bytes <= FileVersion::MAX_SIZE).then_some(Self::Empty);
                         return (final_bytes, displace_only);
                     }
                     many.push(piece);

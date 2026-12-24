@@ -726,7 +726,10 @@ impl<'c> ServedRead<'c> {
         mut finish: Option<u64>,
         output: Option<SpanName>,
     ) -> Option<Landed> {
-        let mut fetches: Vec<_> = fetches.into_iter().map(LandingFetch::Landing).collect();
+        let mut fetches: Vec<_> = fetches
+            .into_iter()
+            .map(|blocks| LandingFetch::Landing(Box::new(blocks)))
+            .collect();
         let mut all_committed = true;
         while finish.is_none() || fetches.iter().any(LandingFetch::is_open) {
             let frame = self.next_frame().await;
@@ -817,7 +820,7 @@ struct Landed {
 }
 
 enum LandingFetch<'c> {
-    Landing(FetchedBlocks<'c>),
+    Landing(Box<FetchedBlocks<'c>>),
     Overflowed,
     Settled,
 }
@@ -878,7 +881,7 @@ impl LandingFetch<'_> {
 
     async fn commit(&mut self) -> std::result::Result<bool, &'static str> {
         match std::mem::replace(self, Self::Settled) {
-            Self::Landing(blocks) => Ok(blocks.finish().await.is_ok()),
+            Self::Landing(blocks) => Ok((*blocks).finish().await.is_ok()),
             Self::Overflowed => Ok(false),
             Self::Settled => Err("commit: after its fetch was settled"),
         }

@@ -986,6 +986,35 @@ impl ReadOutput {
         Ok(Self::over_memory(layout, memory))
     }
 
+    /// Copies one contiguous slice covering `asked` into a page-aligned [`Bytes`] without
+    /// intermediate [`Arc`] or range-tracking allocations.
+    pub(super) fn copy_slice(asked: Range<u64>, bytes: &[u8]) -> Result<Bytes> {
+        let layout = OutputLayout::for_asked(asked.start, asked.end)?;
+        let (end, dst_offset) = match layout.checked_copy(asked.start, bytes.len()) {
+            Ok(copy) => copy,
+            Err(CopyError::OverflowsU64) => panic!("copy_slice range overflows u64"),
+            Err(CopyError::OutOfBounds { copy_end }) => {
+                panic!("{}..{copy_end} lie within the output", asked.start);
+            }
+        };
+        assert_eq!(end, asked.end, "copy_slice must cover the full asked range");
+        let (at, len) = layout.asked_slice();
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let memory = OutputMemory::new(layout.alloc_len())?;
+        // SAFETY: `checked_copy` proves `dst_offset + bytes.len() <= alloc_len`, and `memory` is
+        // freshly allocated and uniquely owned here.
+        unsafe {
+            memory
+                .ptr
+                .add(dst_offset)
+                .as_ptr()
+                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        }
+        Ok(Bytes::from_owner(FilledOutput { memory, at, len }))
+    }
+
     #[cfg(any(unix, test))]
     pub(super) fn new_with_guard(
         asked: Range<u64>,
@@ -1612,6 +1641,11 @@ mod tests {
             let bytes = output.into_bytes().unwrap();
             assert_eq!(bytes, data);
             assert_eq!(bytes.as_ptr() as u64 % PAGE, 137 % PAGE);
+
+            let direct = ReadOutput::copy_slice(137..PAGE + 29, &data).unwrap();
+            assert_eq!(direct, data);
+            assert_eq!(direct.as_ptr() as u64 % PAGE, 137 % PAGE);
+            assert_eq!(ReadOutput::copy_slice(137..137, &[]).unwrap(), Bytes::new());
         });
     }
 

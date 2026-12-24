@@ -36,26 +36,27 @@ impl ObjectCache {
             blocks: planned,
             ..
         } = read.fetches.remove(at);
-        let mut blocks = Vec::with_capacity(planned.len());
-        for (index, FetchBlockPlan { fate, claim }) in (first..).zip(planned) {
-            let (landing, output) = match fate {
-                BlockFate::Asked(admit) => (
-                    Landing::Due(admit),
-                    read.lend_for_block(read.version.block_range(index))?,
-                ),
-                BlockFate::Widened(admit) => (Landing::Due(admit), None),
-                BlockFate::Bypass => (
-                    Landing::Nowhere,
-                    read.lend_for_block(read.version.block_range(index))?,
-                ),
-                BlockFate::Dropped => (Landing::Nowhere, None),
-            };
-            blocks.push(FetchedBlock {
+        let blocks = if planned.len() == 1 {
+            let FetchBlockPlan { fate, claim } =
+                planned.into_iter().next().expect("single planned block");
+            let (landing, output) = Self::plan_landing(read, first, fate)?;
+            FetchedBlockSlots::Single([FetchedBlock {
                 landing,
                 output,
                 claim,
-            });
-        }
+            }])
+        } else {
+            let mut blocks = Vec::with_capacity(planned.len());
+            for (index, FetchBlockPlan { fate, claim }) in (first..).zip(planned) {
+                let (landing, output) = Self::plan_landing(read, index, fate)?;
+                blocks.push(FetchedBlock {
+                    landing,
+                    output,
+                    claim,
+                });
+            }
+            FetchedBlockSlots::Many(blocks)
+        };
         Ok(FetchedBlocks {
             cache: self,
             version: read.version,
@@ -67,6 +68,26 @@ impl ObjectCache {
             first,
             blocks,
         })
+    }
+
+    fn plan_landing(
+        read: &mut PartialRead,
+        index: u32,
+        fate: BlockFate,
+    ) -> Result<(Landing<'static>, Option<FetchedOutput>)> {
+        let (landing, output) = match fate {
+            BlockFate::Asked(admit) => (
+                Landing::Due(admit),
+                read.lend_for_block(read.version.block_range(index))?,
+            ),
+            BlockFate::Widened(admit) => (Landing::Due(admit), None),
+            BlockFate::Bypass => (
+                Landing::Nowhere,
+                read.lend_for_block(read.version.block_range(index))?,
+            ),
+            BlockFate::Dropped => (Landing::Nowhere, None),
+        };
+        Ok((landing, output))
     }
 
     #[cfg(all(test, feature = "shuttle"))]
@@ -169,7 +190,34 @@ pub(in crate::cache) struct FetchedBlocks<'c> {
     late: Option<Duration>,
     received: u64,
     first: u32,
-    blocks: Vec<FetchedBlock<'c>>,
+    blocks: FetchedBlockSlots<'c>,
+}
+
+enum FetchedBlockSlots<'c> {
+    Single([FetchedBlock<'c>; 1]),
+    Many(Vec<FetchedBlock<'c>>),
+}
+
+impl<'c> std::ops::Index<usize> for FetchedBlockSlots<'c> {
+    type Output = FetchedBlock<'c>;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        match self {
+            Self::Single(one) => &one[index],
+            Self::Many(many) => &many[index],
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for FetchedBlockSlots<'_> {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        match self {
+            Self::Single(one) => &mut one[index],
+            Self::Many(many) => &mut many[index],
+        }
+    }
 }
 
 struct FetchedBlock<'c> {
@@ -293,6 +341,29 @@ impl FetchedBlocks<'_> {
 }
 
 impl<'c> FetchedBlocks<'c> {
+    pub(super) fn for_single_write(
+        cache: &'c ObjectCache,
+        version: FileVersion,
+        admit: Admit,
+        claim: FetchClaim,
+    ) -> Self {
+        Self {
+            cache,
+            version,
+            provisional: None,
+            range: 0..version.size(),
+            race: NonZeroU8::MIN,
+            late: None,
+            received: 0,
+            first: 0,
+            blocks: FetchedBlockSlots::Single([FetchedBlock {
+                landing: Landing::Due(admit),
+                output: None,
+                claim: Some(claim),
+            }]),
+        }
+    }
+
     pub(super) fn for_write(
         cache: &'c ObjectCache,
         version: FileVersion,
@@ -324,7 +395,7 @@ impl<'c> FetchedBlocks<'c> {
             late: None,
             received: 0,
             first,
-            blocks,
+            blocks: FetchedBlockSlots::Many(blocks),
         }
     }
 }

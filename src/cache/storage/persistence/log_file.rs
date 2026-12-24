@@ -577,7 +577,7 @@ impl LogChanges<'_> {
     /// FIFO eviction drops the lookup entry before its disk blocks leave the log. Both the
     /// latest queued `Path` and any older version still at the tail of `<log>` on disk are
     /// inspected so an unflushed provisional `Path` never hides a persisted version's blocks.
-    #[cfg(any(unix, test, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache::storage) fn collect_path(
         &self,
         path: &[u8],

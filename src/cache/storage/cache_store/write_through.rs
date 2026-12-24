@@ -98,6 +98,34 @@ impl ObjectCache {
         if block_count == 0 {
             return;
         }
+        if block_count == 1 {
+            let key = BlockKey::new(version.id(), 0);
+            if self.tiers.blocks.get(key).is_some() {
+                return;
+            }
+            let admit = self
+                .tiers
+                .placement
+                .on_write(&BlockWrite::new(key, size, path));
+            if matches!(admit, Admit::Discard | Admit::Bypass) {
+                return;
+            }
+            let Ok(claim) = self.in_flight.claim(key, admit) else {
+                return;
+            };
+            if let Some(cached) = self.tiers.blocks.get(key) {
+                claim.ended(Some(cached));
+                return;
+            }
+            let mut fetched = FetchedBlocks::for_single_write(self, version, admit, claim);
+            for piece in pieces {
+                if !piece.is_empty() && fetched.land(piece.clone()).await.is_err() {
+                    return;
+                }
+            }
+            let _ = fetched.finish().await;
+            return;
+        }
         let mut cursor = PieceCursor::new(pieces);
         let mut first = 0u32;
         while first < block_count {

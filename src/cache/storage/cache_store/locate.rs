@@ -133,10 +133,7 @@ impl ObjectCache {
         clamped: Range<u64>,
         slice: Range<usize>,
     ) -> Option<Bytes> {
-        let start = clamped.start;
-        let mut output = ReadOutput::new(clamped).ok()?;
-        output.copy_in(start, &reader.bytes()[slice]);
-        output.into_bytes()
+        ReadOutput::copy_slice(clamped, &reader.bytes()[slice]).ok()
     }
 
     pub(super) fn locate(&self, block: &PlannedBlock, context: &BlockRead<'_>) -> Located<'_> {

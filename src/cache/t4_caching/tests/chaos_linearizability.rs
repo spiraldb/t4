@@ -522,6 +522,7 @@ type StickyFaultRule = Arc<dyn Fn(&Path, &GetOptions) -> Option<ProxyFault> + Se
 /// Deterministic fault- and delay-injecting `ObjectStore` wrapping `InMemory`.
 struct ChaosObjectStore {
     inner: InMemory,
+    backing_io: Arc<Mutex<()>>,
     oracle: Option<Arc<LinearizabilityOracle>>,
     rng: ChaosRng,
     chaos_enabled: AtomicBool,
@@ -550,6 +551,7 @@ impl ChaosObjectStore {
     fn new(seed: u64) -> Arc<Self> {
         Arc::new(Self {
             inner: InMemory::new(),
+            backing_io: Arc::new(Mutex::new(())),
             oracle: None,
             rng: ChaosRng::new(seed),
             chaos_enabled: AtomicBool::new(false),
@@ -564,6 +566,7 @@ impl ChaosObjectStore {
     fn with_oracle(seed: u64, oracle: Arc<LinearizabilityOracle>) -> Arc<Self> {
         Arc::new(Self {
             inner: InMemory::new(),
+            backing_io: Arc::new(Mutex::new(())),
             oracle: Some(oracle),
             rng: ChaosRng::new(seed),
             chaos_enabled: AtomicBool::new(true),
@@ -573,6 +576,12 @@ impl ChaosObjectStore {
             sticky_fault: Mutex::new(None),
             get_barriers: Mutex::new(VecDeque::new()),
         })
+    }
+
+    fn lock_backing(&self) -> MutexGuard<'_, ()> {
+        self.backing_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set_chaos(&self, enabled: bool) {
@@ -646,6 +655,7 @@ impl ChaosObjectStore {
     fn read_backing_direct(&self, location: &Path) -> Option<Bytes> {
         use futures_util::FutureExt;
 
+        let _io = self.lock_backing();
         let res = self
             .inner
             .get_opts(location, GetOptions::default())
@@ -667,6 +677,7 @@ impl ChaosObjectStore {
     fn head_backing_direct(&self, location: &Path) -> ObjectMeta {
         use futures_util::FutureExt;
 
+        let _io = self.lock_backing();
         self.inner
             .get_opts(location, GetOptions::new().with_head(true))
             .now_or_never()
@@ -689,16 +700,18 @@ impl ChaosObjectStore {
             .flat_map(|chunk| chunk.iter().copied())
             .take(16)
             .collect();
+        // Serialize backing `InMemory` mutation + `LinearizabilityOracle` sequence recording
+        // against every concurrent `InMemory` read/list/delete so readers never observe an ETag
+        // before its version record enters `oracle`.
+        let _io = self.lock_backing();
+        let put_res = self
+            .inner
+            .put_opts(location, payload, opts)
+            .now_or_never()
+            .expect("InMemory put_opts is immediate")?;
         if let Some(ref oracle) = self.oracle
             && let Some(path_idx) = oracle.catalog().path_index(location)
         {
-            // Keep `InMemory` mutation and oracle sequence assignment atomic per path.
-            let _guard = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
-            let put_res = self
-                .inner
-                .put_opts(location, payload, opts)
-                .now_or_never()
-                .expect("InMemory put_opts is immediate")?;
             let meta = self
                 .inner
                 .get_opts(location, GetOptions::new().with_head(true))
@@ -706,12 +719,8 @@ impl ChaosObjectStore {
                 .expect("InMemory head is immediate")?
                 .meta;
             oracle.record_store_put(path_idx, meta, &sample, origin);
-            return Ok(put_res);
         }
-        self.inner
-            .put_opts(location, payload, opts)
-            .now_or_never()
-            .expect("InMemory put_opts is immediate")
+        Ok(put_res)
     }
 
     fn apply_delete_inner(
@@ -721,22 +730,18 @@ impl ChaosObjectStore {
     ) -> object_store::Result<()> {
         use futures_util::FutureExt;
 
+        let _io = self.lock_backing();
+        let res = self
+            .inner
+            .delete(location)
+            .now_or_never()
+            .expect("InMemory delete is immediate");
         if let Some(ref oracle) = self.oracle
             && let Some(path_idx) = oracle.catalog().path_index(location)
         {
-            let _guard = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
-            let res = self
-                .inner
-                .delete(location)
-                .now_or_never()
-                .expect("InMemory delete is immediate");
             oracle.record_store_delete(path_idx, origin);
-            return res;
         }
-        self.inner
-            .delete(location)
-            .now_or_never()
-            .expect("InMemory delete is immediate")
+        res
     }
 
     fn record_request(&self, req: RecordedRequest) {
@@ -932,7 +937,15 @@ impl ObjectStore for ChaosObjectStore {
             }
         }
 
-        let answer = self.inner.get_opts(location, options).await?;
+        let answer = {
+            use futures_util::FutureExt;
+
+            let _io = self.lock_backing();
+            self.inner
+                .get_opts(location, options)
+                .now_or_never()
+                .expect("InMemory get_opts is immediate")?
+        };
 
         if chaos {
             // Yield after capturing headers from `inner` and before returning them to `T4Caching`
@@ -994,23 +1007,34 @@ impl ObjectStore for ChaosObjectStore {
         let pre_polls = if chaos { self.rng.below(2) } else { 0 };
         let post_polls = if chaos { self.rng.below(2) } else { 0 };
         let this_inner = self.inner.clone();
+        let backing_io = Arc::clone(&self.backing_io);
         let oracle = self.oracle.clone();
         // Record via stream wrapper while keeping per-path oracle update synchronized.
         locations
             .then(move |loc| {
                 let this_inner = this_inner.clone();
+                let backing_io = Arc::clone(&backing_io);
                 let oracle = oracle.clone();
                 async move {
                     let path = loc?;
                     if pre_polls > 0 {
                         ChaosYield::polls(pre_polls).await;
                     }
-                    let res = this_inner.delete(&path).await;
-                    if let Some(ref oracle) = oracle
-                        && let Some(path_idx) = oracle.catalog().path_index(&path)
-                    {
-                        oracle.record_store_delete(path_idx, MutationOrigin::LocalCache);
-                    }
+                    let res = {
+                        use futures_util::FutureExt;
+
+                        let _io = backing_io.lock().unwrap_or_else(PoisonError::into_inner);
+                        let res = this_inner
+                            .delete(&path)
+                            .now_or_never()
+                            .expect("InMemory delete is immediate");
+                        if let Some(ref oracle) = oracle
+                            && let Some(path_idx) = oracle.catalog().path_index(&path)
+                        {
+                            oracle.record_store_delete(path_idx, MutationOrigin::LocalCache);
+                        }
+                        res
+                    };
                     if post_polls > 0 {
                         ChaosYield::polls(post_polls).await;
                     }
@@ -1027,18 +1051,27 @@ impl ObjectStore for ChaosObjectStore {
         let item_polls = if chaos { self.rng.below(2) } else { 0 };
         let prefix_owned = prefix.cloned();
         let inner = self.inner.clone();
+        let backing_io = Arc::clone(&self.backing_io);
         stream::once(async move {
             if entry_polls > 0 {
                 ChaosYield::polls(entry_polls).await;
             }
-            inner
-                .list(prefix_owned.as_ref())
-                .then(move |item| async move {
-                    if item_polls > 0 {
-                        ChaosYield::polls(item_polls).await;
-                    }
-                    item
-                })
+            let items: Vec<object_store::Result<ObjectMeta>> = {
+                use futures_util::FutureExt;
+
+                let _io = backing_io.lock().unwrap_or_else(PoisonError::into_inner);
+                inner
+                    .list(prefix_owned.as_ref())
+                    .collect::<Vec<_>>()
+                    .now_or_never()
+                    .expect("InMemory list is immediate")
+            };
+            stream::iter(items).then(move |item| async move {
+                if item_polls > 0 {
+                    ChaosYield::polls(item_polls).await;
+                }
+                item
+            })
         })
         .flatten()
         .boxed()
@@ -1050,7 +1083,15 @@ impl ObjectStore for ChaosObjectStore {
         if chaos {
             ChaosYield::polls(self.rng.below(3)).await;
         }
-        let listed = self.inner.list_with_delimiter(prefix).await?;
+        let listed = {
+            use futures_util::FutureExt;
+
+            let _io = self.lock_backing();
+            self.inner
+                .list_with_delimiter(prefix)
+                .now_or_never()
+                .expect("InMemory list_with_delimiter is immediate")?
+        };
         if chaos {
             ChaosYield::polls(self.rng.below(3)).await;
         }
@@ -1063,7 +1104,13 @@ impl ObjectStore for ChaosObjectStore {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        use futures_util::FutureExt;
+
+        let _io = self.lock_backing();
+        self.inner
+            .copy_opts(from, to, options)
+            .now_or_never()
+            .expect("InMemory copy_opts is immediate")
     }
 }
 

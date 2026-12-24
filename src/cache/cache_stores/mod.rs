@@ -87,6 +87,7 @@ pub(super) trait CacheStore: Send + Sync {
 
     /// Best-effort write-through admission for an object whose bytes are already committed
     /// remotely. Multiprocess shared-mode clients treat this as a best-effort no-op in v1.
+    #[cfg(all(unix, test, feature = "object-store"))]
     fn admit_written<'s>(
         &'s self,
         path: &'s [u8],

@@ -678,17 +678,22 @@ impl CallerPins {
         }
         // Bound the work before a copy fallback. The next attempt probes the next window.
         let window = len.min(16);
-        let start = self
+        let mut candidate_idx = self
             .reclaim_cursor
             .fetch_add(window as u32, Ordering::Relaxed) as usize
             % len;
-        for offset in 0..window {
-            let candidate_idx = (start + offset) % len;
-            if candidate_idx == skip.index() as usize {
+        let skip_idx = skip.index() as usize;
+        for _ in 0..window {
+            let idx = candidate_idx;
+            candidate_idx += 1;
+            if candidate_idx == len {
+                candidate_idx = 0;
+            }
+            if idx == skip_idx {
                 continue;
             }
-            let candidate = ChunkId::new(candidate_idx as u32);
-            let ctrl = &self.ctrls[candidate_idx];
+            let candidate = ChunkId::new(idx as u32);
+            let ctrl = &self.ctrls[idx];
             if ctrl.phase.load(Ordering::Acquire) != ChunkCtrl::STRIPED {
                 continue;
             }
@@ -732,22 +737,25 @@ impl CallerPins {
             return self.free_tokens.load(Ordering::Acquire) > 0;
         }
         let window = len.min(16);
-        let start = if len <= window {
+        let mut candidate_idx = if len <= window {
             0
         } else {
             self.reclaim_cursor.load(Ordering::Relaxed) as usize % len
         };
         let skip_idx = skip.index() as usize;
-        for offset in 0..window {
-            let candidate_idx = (start + offset) % len;
-            if candidate_idx == skip_idx {
-                continue;
+        for _ in 0..window {
+            let idx = candidate_idx;
+            candidate_idx += 1;
+            if candidate_idx == len {
+                candidate_idx = 0;
             }
-            let ctrl = &self.ctrls[candidate_idx];
-            if ctrl.phase.load(Ordering::Relaxed) == ChunkCtrl::STRIPED
-                && self.appears_idle(ChunkId::new(candidate_idx as u32), ctrl)
-            {
-                return true;
+            if idx != skip_idx {
+                let ctrl = &self.ctrls[idx];
+                if ctrl.phase.load(Ordering::Relaxed) == ChunkCtrl::STRIPED
+                    && self.appears_idle(ChunkId::new(idx as u32), ctrl)
+                {
+                    return true;
+                }
             }
         }
         if len > window {
@@ -758,10 +766,10 @@ impl CallerPins {
     }
 
     fn appears_idle(&self, chunk: ChunkId, ctrl: &ChunkCtrl) -> bool {
-        if ctrl.token_owners.load(Ordering::Acquire) & ChunkCtrl::UNSTRIPED_OWNER != 0 {
+        if ctrl.token_owners.load(Ordering::Relaxed) & ChunkCtrl::UNSTRIPED_OWNER != 0 {
             return false;
         }
-        let mut mask = ctrl.enabled_mask.load(Ordering::Acquire);
+        let mut mask = ctrl.enabled_mask.load(Ordering::Relaxed);
         while mask != 0 {
             let stripe_idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
