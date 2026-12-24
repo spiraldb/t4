@@ -643,6 +643,9 @@ fn owner_frames_fails_unanswered_calls_after_call_timeout_unless_socket_makes_pr
 #[test]
 fn an_unanswered_finish_probe_closes_a_silent_connection() {
     let (peer, client) = UnixStream::pair().unwrap();
+    let peer = FrameSocket::new(peer).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut peer_frames = FrameReceiver::new(peer);
     let socket = FrameSocket::new(client).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_millis(15)))
@@ -660,10 +663,15 @@ fn an_unanswered_finish_probe_closes_a_silent_connection() {
     let finish = connection
         .send_deferred_call(|call| ClientFrame::Finish { call, read: 1 })
         .unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let mut frames = FrameReceiver::new(FrameSocket::new(peer).unwrap());
-    let mut next =
-        || ClientFrame::decode(frames.receive(FrameSocket::MOST_BYTES).unwrap().unwrap()).unwrap();
+    let mut next = || {
+        ClientFrame::decode(
+            peer_frames
+                .receive(FrameSocket::MOST_BYTES)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    };
     assert!(matches!(next(), ClientFrame::Finish { .. }));
     assert!(matches!(next(), ClientFrame::KnownSize { .. }));
     assert!(pollster::block_on(finish).is_err());

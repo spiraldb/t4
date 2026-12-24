@@ -202,20 +202,17 @@ impl IoDriver for UringDriver {
         })
     }
 
-    /// Busy-waits while low-depth kernel I/O is actively in flight (`< max(queue_depth / 2, 16)`):
-    /// flushes deferred task work when pending, else hints the CPU spin loop so point reads avoid
-    /// wakeup latency. When `request_rx.is_none()` (ring full or teardown drain) or at least half
-    /// of an `O_DIRECT` ring (`>= 16` submitted ops) is already queued in the block layer after
-    /// draining ready channel requests, blocks in `io_uring_enter` (`to_submit = 0, GETEVENTS`)
-    /// and coalesces `(kernel_in_flight / 8).clamp(1, 8)` completions so a transient refill dip
-    /// below `queue_depth` cannot drop out of batched `GETEVENTS` into 100% userspace spin.
+    /// Busy-waits while kernel I/O is actively in flight and the worker can still accept new
+    /// requests (`request_rx.is_some()`): flushes deferred task work when pending, else hints the
+    /// CPU spin loop. When `request_rx.is_none()` (queue-full backpressure or teardown drain) and
+    /// kernel-submitted operations are in flight, blocks in the kernel via `io_uring_enter`
+    /// (`to_submit = 0, GETEVENTS`) instead of spinning a CPU core at 100%, coalescing up to 8
+    /// completions on saturated `O_DIRECT` rings so completions, waker relays, and refills batch.
     fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
         let unsubmitted = self.unsubmitted();
-        let kernel_in_flight = self.in_flight.saturating_sub(unsubmitted);
-        let saturated_direct_io =
-            self.all_direct_io && kernel_in_flight >= (self.queue_depth / 2).max(16);
-        if (request_rx.is_none() || saturated_direct_io) && kernel_in_flight > 0 {
+        if request_rx.is_none() && self.in_flight > unsubmitted {
             if self.ring.completion().is_empty() {
+                let kernel_in_flight = self.in_flight - unsubmitted;
                 let min_complete = if self.all_direct_io {
                     (kernel_in_flight / 8).clamp(1, 8) as u32
                 } else {

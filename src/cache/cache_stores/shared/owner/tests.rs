@@ -212,6 +212,15 @@ mod acceptor_and_session_tests {
         })
     }
 
+    fn bound_eof_wait(stream: &UnixStream) {
+        match stream.set_read_timeout(Some(Duration::from_secs(2))) {
+            Ok(()) => {}
+            #[cfg(target_vendor = "apple")]
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(err) => panic!("set_read_timeout failed: {err}"),
+        }
+    }
+
     #[test]
     fn acceptor_rejects_mismatched_peer_uid() {
         let dir = tempfile::tempdir().unwrap();
@@ -227,9 +236,7 @@ mod acceptor_and_session_tests {
         let accept_thread = thread::spawn(move || acceptor.run());
 
         let mut rejected = UnixStream::connect(&mismatch_sock).unwrap();
-        rejected
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        bound_eof_wait(&rejected);
         let mut buf = [0_u8; 1];
         assert_eq!(rejected.read(&mut buf).unwrap(), 0);
         assert!(
@@ -258,9 +265,7 @@ mod acceptor_and_session_tests {
         wait_until(|| !lock_sessions(&sessions).is_empty());
 
         let mut excess = UnixStream::connect(&capped_sock).unwrap();
-        excess
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        bound_eof_wait(&excess);
         let mut buf = [0_u8; 1];
         assert_eq!(
             excess.read(&mut buf).unwrap(),
