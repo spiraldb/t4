@@ -489,6 +489,43 @@ def binary_help_text(exe: Path) -> str | None:
         return None
 
 
+@functools.lru_cache(maxsize=16)
+def binary_list_text(exe: Path) -> str | None:
+    """Return `--list` output for a divan/libtest bench binary (or None if unsupported)."""
+    try:
+        proc = subprocess.run(
+            [str(exe), "--list", "--color", "never"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        out = proc.stdout or ""
+        return out if (proc.returncode == 0 and (": benchmark" in out or ": test" in out)) else None
+    except OSError:
+        return None
+
+
+def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]) -> int:
+    """Detect whether prebuilt historical binaries in `target_dir` predate schema v2."""
+    if any(rec["id"] in RETIRED_BENCHMARK_IDS for rec in records):
+        return 1
+    with contextlib.suppress(FileNotFoundError):
+        cold_help = binary_help_text(find_executable(target_dir, "cold_reads"))
+        if cold_help is not None and "--read-bytes" not in cold_help:
+            return 1
+    for bench_name, v2_marker in (
+        ("cache_paths", "known_files_lookup_64k"),
+        ("shared_reads", "client_reads_warm_disk"),
+    ):
+        with contextlib.suppress(FileNotFoundError):
+            listing = binary_list_text(find_executable(target_dir, bench_name, is_bench=True))
+            if listing is not None and v2_marker not in listing:
+                return 1
+    return WORKLOAD_SCHEMA_VERSION
+
+
 BENCH_NOFILE_LIMIT = 65536
 
 
@@ -1517,8 +1554,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                     records.extend(parse_disk_restart_csv(restart_csv, case_name))
 
         total_seconds = time.monotonic() - started_all
+        detected_schema = (
+            detect_target_schema_version(target_dir, records)
+            if args.allow_missing
+            else WORKLOAD_SCHEMA_VERSION
+        )
         system.update(
             {
+                "workload_schema_version": detected_schema,
                 "suite": args.suite,
                 "smoke": bool(args.smoke),
                 "include_competitors": bool(args.include_competitors),

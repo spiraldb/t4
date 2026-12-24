@@ -69,6 +69,7 @@ jobs:
           # advance the daily reference commit.
           paired_full_suite_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and ((.display_title // "") | (contains("[suite=all]") and contains("[paired]") and (contains("[anchor-only]") | not) and (contains("[advisory]") | not))))'
           anchor_full_suite_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and ((.display_title // "") | (contains("[suite=all]") and contains("[paired]") and (contains("[anchor]") or contains("[anchor-only]")) and (contains("[advisory]") | not))))'
+          any_gated_full_suite_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and ((.display_title // "") | (contains("[suite=all]") and (contains("[advisory]") | not))))'
 
           # Query status=success directly so failed runs can never push the last successful
           # paired full-suite main reference out of the pagination window, and confirm its
@@ -136,19 +137,32 @@ jobs:
             exit 0
           fi
 
-          # Daily mode: only skip when HEAD already has a *successful* paired full-suite run
-          # (or a confirmed measured regression on schedule; infra/spot failures are retried).
-          head_succeeded="$(find_successful_sha "${paired_full_suite_filter}" "${head_sha}")"
+          # Resolve `last_sha` first, falling back to any gated `[suite=all]` run (including an
+          # `[anchor-only]` or `[unpaired]` bootstrap run) when no commit-over-commit `[paired]`
+          # run exists yet in the window.
+          last_sha="$(find_successful_sha "${paired_full_suite_filter}" "" "${head_sha}")"
+          if [[ -z "${last_sha}" ]]; then
+            last_sha="$(find_successful_sha "${any_gated_full_suite_filter}" "" "${head_sha}")"
+          fi
+
+          # Daily mode: when a prior reference `last_sha` exists, require a commit-over-commit
+          # `paired_full_suite_filter` run on `head_sha` (so a weekly `[anchor-only]` run never
+          # suppresses Monday's `compare_base` check). When `last_sha` is empty (cold bootstrap
+          # with no prior reference), any successful gated `[suite=all]` run on `head_sha`
+          # satisfies the bootstrap tick without re-benchmarking unchanged `HEAD`.
+          head_check_filter="${paired_full_suite_filter}"
+          if [[ -z "${last_sha}" ]]; then
+            head_check_filter="${any_gated_full_suite_filter}"
+          fi
+          head_succeeded="$(find_successful_sha "${head_check_filter}" "${head_sha}")"
           if [[ -n "${head_succeeded}" ]]; then
-            echo "main HEAD ${head_sha} already has a successful paired full-suite Benchmarks run; skipping."
+            echo "main HEAD ${head_sha} already has a successful full-suite Benchmarks run; skipping."
             exit 0
           fi
-          if [[ "${EVENT_NAME}" == "schedule" ]] && has_confirmed_regression "${head_sha}" "${paired_full_suite_filter}"; then
+          if [[ "${EVENT_NAME}" == "schedule" ]] && has_confirmed_regression "${head_sha}" "${head_check_filter}"; then
             echo "main HEAD ${head_sha} already has a confirmed benchmark regression (reported via issue); keeping reference anchored until new commits land."
             exit 0
           fi
-
-          last_sha="$(find_successful_sha "${paired_full_suite_filter}" "" "${head_sha}")"
           if [[ -n "${last_sha}" ]]; then
             if compare_json="$(gh api "repos/${GH_REPO}/compare/${last_sha}...${head_sha}" 2>/dev/null)"; then
               changed_relevant="$(jq -r '

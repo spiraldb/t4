@@ -97,6 +97,7 @@ def load_run_suite():
     spec = importlib.util.spec_from_file_location("run_suite", RUN_SUITE_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -1252,7 +1253,117 @@ exec(compile(code, "<irq>", "exec"), {{"__name__": "__main__"}})
         self.assertIn("report-main-failure", bench_wf)
         self.assertIn("inputs[anchor_ref]=latest-release", trigger_wf)
         self.assertIn("[anchor-only]", trigger_wf)
+        self.assertIn("any_gated_full_suite_filter", trigger_wf)
         self.assertIn("has_confirmed_regression", trigger_wf)
+
+    def test_v1_micro_binaries_auto_detect_schema_v1_under_allow_missing_and_fail_on_head(
+        self,
+    ) -> None:
+        sys.modules.pop("run_suite", None)
+        reloaded = load_run_suite()
+        self.assertIs(sys.modules["run_suite"], reloaded)
+
+        v1_cache_ids = sorted(i.removeprefix("micro/cache_paths/") for i in FE898A0_CACHE_PATHS_IDS)
+        v1_shared_names = (
+            "client_reads_hot",
+            "client_reads_hot_contended",
+            "owner_reads_hot",
+            "unshared_reads_hot",
+        )
+        fake_cache_paths = f"""\
+#!{sys.executable}
+import sys
+ids = {v1_cache_ids!r}
+if "--list" in sys.argv:
+    for item in ids:
+        print(f"cache_paths::{{item}}: benchmark")
+    sys.exit(0)
+print("cache_paths")
+for idx, item in enumerate(ids):
+    parts = item.split("/")
+    prefix = "╰─" if idx == len(ids) - 1 else "├─"
+    if len(parts) == 1:
+        print(f"{{prefix}} {{parts[0]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+    elif len(parts) == 2:
+        print(f"{{prefix}} {{parts[0]}} │ │ │ │ │")
+        print(f"│  ╰─ {{parts[1]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+    else:
+        print(f"{{prefix}} {{parts[0]}} │ │ │ │ │")
+        print(f"│  ╰─ {{parts[1]}} │ │ │ │ │")
+        print(f"│     ╰─ {{parts[2]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+"""
+        fake_shared_reads = f"""\
+#!{sys.executable}
+import sys
+names = {v1_shared_names!r}
+if "--list" in sys.argv:
+    for n in names:
+        for sz in (4096, 1048576):
+            print(f"shared_reads::{{n}}::{{sz}}: benchmark")
+    sys.exit(0)
+print("shared_reads")
+for idx, n in enumerate(names):
+    prefix = "╰─" if idx == len(names) - 1 else "├─"
+    print(f"{{prefix}} {{n}} │ │ │ │ │")
+    print("│  ├─ 4096     100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+    print("│  ╰─ 1048576  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bins, nvme0, out_base, out_head = (
+                tmp_path / "bins",
+                tmp_path / "nvme0",
+                tmp_path / "out-base",
+                tmp_path / "out-head",
+            )
+            bins.mkdir()
+            nvme0.mkdir()
+            write_executable(bins / "bench-cache_paths", fake_cache_paths)
+            write_executable(bins / "bench-shared_reads", fake_shared_reads)
+            run_suite.binary_list_text.cache_clear()
+
+            base_args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_base),
+                    "--suite",
+                    "micro",
+                    "--allow-missing",
+                    "--keep-page-cache",
+                    "--commit",
+                    "fe898a0e92",
+                ]
+            )
+            with mock.patch.object(run_suite, "wrap_command", side_effect=lambda c, _: list(c)):
+                self.assertEqual(run_suite.cmd_run(base_args), 0)
+            base_payload = json.loads((out_base / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(base_payload["system"]["workload_schema_version"], 1)
+
+            head_args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(bins),
+                    "--nvme-dirs",
+                    str(nvme0),
+                    "--out-dir",
+                    str(out_head),
+                    "--suite",
+                    "micro",
+                    "--keep-page-cache",
+                    "--commit",
+                    "0400000000",
+                ]
+            )
+            with mock.patch.object(run_suite, "wrap_command", side_effect=lambda c, _: list(c)):
+                with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
+                    run_suite.cmd_run(head_args)
+            run_suite.binary_list_text.cache_clear()
 
 
 if __name__ == "__main__":
