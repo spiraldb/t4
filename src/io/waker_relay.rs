@@ -179,7 +179,7 @@ impl WakerRelay {
     }
 
     /// Invokes every waker on the current thread with individual panic isolation.
-    pub(crate) fn wake_inline(wakers: Vec<Waker>) {
+    pub(crate) fn wake_inline(wakers: impl IntoIterator<Item = Waker>) {
         for waker in wakers {
             catch_foreign_unwind(|| waker.wake());
         }

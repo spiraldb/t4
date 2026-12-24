@@ -3,12 +3,12 @@ use std::sync::PoisonError;
 
 use crate::cache::BLOCK_SIZE_U64;
 use crate::io::file_system::{FileIdentity, OpenFile};
-#[cfg(test)]
+#[cfg(all(unix, test))]
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 type FreeSpaceProbeHook = Arc<dyn Fn() -> io::Result<u64> + Send + Sync>;
 
 struct SampleState {
@@ -29,9 +29,9 @@ struct MonitoredDrive {
     /// published atomically under `state` so lock-free reader checks never observe a torn
     /// `(cached_free, reserved_bytes)` pair or transient upward spike (`MC-24`).
     advisory_available: AtomicU64,
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     probe_count: AtomicU64,
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     probe_hook: Mutex<Option<FreeSpaceProbeHook>>,
 }
 
@@ -51,9 +51,9 @@ impl MonitoredDrive {
                 generation: 0,
             }),
             advisory_available: AtomicU64::new(Self::UNPROBED),
-            #[cfg(test)]
+            #[cfg(all(unix, test))]
             probe_count: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(all(unix, test))]
             probe_hook: Mutex::new(None),
         }
     }
@@ -72,9 +72,9 @@ impl MonitoredDrive {
     }
 
     fn probe_free_bytes(&self) -> Option<u64> {
-        #[cfg(test)]
+        #[cfg(all(unix, test))]
         self.probe_count.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(all(unix, test))]
         let raw = {
             let hook = self
                 .probe_hook
@@ -86,7 +86,7 @@ impl MonitoredDrive {
                 None => self.drive.free_bytes(),
             }
         };
-        #[cfg(not(test))]
+        #[cfg(not(all(unix, test)))]
         let raw = self.drive.free_bytes();
 
         raw.ok().map(|free| free.min(Self::MAX_CACHED_FREE))
@@ -154,7 +154,7 @@ impl MonitoredDrive {
         self.publish_advisory(&state);
     }
 
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     fn set_probe_hook(&self, hook: Option<FreeSpaceProbeHook>) {
         *self
             .probe_hook

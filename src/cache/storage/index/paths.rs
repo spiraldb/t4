@@ -178,6 +178,7 @@ impl ProvisionalVersions {
         }
     }
 
+    #[cfg(any(unix, test, feature = "object-store"))]
     fn note_clear_all(&mut self) {
         #[cfg(feature = "object-store")]
         {

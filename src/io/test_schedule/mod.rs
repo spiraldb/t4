@@ -2,7 +2,7 @@
 //! from this file or from the caller, who prints it, so every failure replays.
 #[cfg(feature = "shuttle")]
 use shuttle::scheduler::PctScheduler;
-#[cfg(all(test, feature = "object-store", feature = "shuttle"))]
+#[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
 use shuttle::scheduler::RandomScheduler;
 #[cfg(all(test, feature = "shuttle"))]
 use shuttle::scheduler::{ReplayScheduler, Scheduler};
@@ -52,7 +52,7 @@ impl TestSchedule {
 
     /// Runs preserved random regression `default_seeds` on PRs while honoring `T4_SHUTTLE_REPLAY`,
     /// `T4_SHUTTLE_SEED`, and `T4_SHUTTLE_BUDGET` overrides in weekly fresh-seed runs.
-    #[cfg(all(test, feature = "object-store", feature = "shuttle"))]
+    #[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
     pub(crate) fn check_with_default_seeds(
         default_seeds: &[u64],
         iterations: usize,

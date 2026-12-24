@@ -919,43 +919,52 @@ impl WrittenRanges {
                 hi = mid;
             }
         }
-        if lo < self.ranges.len() && self.ranges[lo].start <= start && end <= self.ranges[lo].end {
-            #[cfg(verus_only)]
-            proof! {
-                assert forall|b: int|
-                    #[trigger] Self::range_set(start, end).contains(b)
-                    implies self.covered_bytes().contains(b) by {
-                    assert(Self::in_range(self.ranges@[lo as int], b));
-                };
-            }
-            return true;
+        #[cfg(not(verus_only))]
+        {
+            lo < self.ranges.len() && self.ranges[lo].start <= start && end <= self.ranges[lo].end
         }
         #[cfg(verus_only)]
-        proof! {
-            if Self::range_set(start, end).subset_of(self.covered_bytes()) {
-                assert(Self::range_set(start, end).contains(start as int));
-                assert(self.covered_bytes().contains(start as int));
-                let k = choose|k: int|
-                    0 <= k < self.ranges@.len()
-                        && #[trigger] Self::in_range(self.ranges@[k], start as int);
-                if k > lo as int {
-                    assert(self.ranges@[lo as int].end < self.ranges@[k].start);
+        {
+            if lo < self.ranges.len()
+                && self.ranges[lo].start <= start
+                && end <= self.ranges[lo].end
+            {
+                proof! {
+                    assert forall|b: int|
+                        #[trigger] Self::range_set(start, end).contains(b)
+                        implies self.covered_bytes().contains(b) by {
+                        assert(Self::in_range(self.ranges@[lo as int], b));
+                    };
                 }
-                assert(k == lo as int);
-                let gap = self.ranges@[k].end as int;
-                assert(Self::range_set(start, end).contains(gap));
-                assert(self.covered_bytes().contains(gap));
-                let m = choose|m: int|
-                    0 <= m < self.ranges@.len()
-                        && #[trigger] Self::in_range(self.ranges@[m], gap);
-                if m < k {
-                    assert(self.ranges@[m].end < self.ranges@[k].start);
-                } else if m > k {
-                    assert(self.ranges@[k].end < self.ranges@[m].start);
+                true
+            } else {
+                proof! {
+                    if Self::range_set(start, end).subset_of(self.covered_bytes()) {
+                        assert(Self::range_set(start, end).contains(start as int));
+                        assert(self.covered_bytes().contains(start as int));
+                        let k = choose|k: int|
+                            0 <= k < self.ranges@.len()
+                                && #[trigger] Self::in_range(self.ranges@[k], start as int);
+                        if k > lo as int {
+                            assert(self.ranges@[lo as int].end < self.ranges@[k].start);
+                        }
+                        assert(k == lo as int);
+                        let gap = self.ranges@[k].end as int;
+                        assert(Self::range_set(start, end).contains(gap));
+                        assert(self.covered_bytes().contains(gap));
+                        let m = choose|m: int|
+                            0 <= m < self.ranges@.len()
+                                && #[trigger] Self::in_range(self.ranges@[m], gap);
+                        if m < k {
+                            assert(self.ranges@[m].end < self.ranges@[k].start);
+                        } else if m > k {
+                            assert(self.ranges@[k].end < self.ranges@[m].start);
+                        }
+                    }
                 }
+                false
             }
         }
-        false
     }
 }
 

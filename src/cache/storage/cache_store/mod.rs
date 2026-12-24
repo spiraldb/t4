@@ -7,10 +7,10 @@ use std::time::Duration;
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
 use super::index::{BlockTable, FileVersion, PathTable, PlannedBlock, UncacheableObject};
-#[cfg(any(unix, test, feature = "object-store"))]
+#[cfg(any(unix, feature = "object-store"))]
 use super::index::{Location, PathRetirement};
 use super::memory::MemoryPool;
-#[cfg(any(unix, test, feature = "object-store"))]
+#[cfg(any(unix, feature = "object-store"))]
 use crate::cache::FileVersionId;
 use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
 #[cfg(unix)]
@@ -278,12 +278,12 @@ impl ObjectCache {
         Ok((CacheableFile { path, version }, provisional))
     }
 
-    #[cfg(any(unix, test, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
         self.tiers.forget_path(path, scope);
     }
 
-    #[cfg(any(unix, test, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn forget_all_paths(&self) {
         self.tiers.forget_all_paths();
     }
@@ -434,7 +434,7 @@ impl Tiers {
             .map(|log| log.changes())
     }
 
-    #[cfg(any(unix, test, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store"))]
     fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
         let mut changes = self.log_changes();
         let mut retired = self.paths.forget(path, scope);
@@ -444,7 +444,7 @@ impl Tiers {
         self.retire_versions_locked(&retired, changes.as_mut());
     }
 
-    #[cfg(any(unix, test, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store"))]
     fn forget_all_paths(&self) {
         let mut changes = self.log_changes();
         let mut retired = self.paths.clear();
@@ -478,7 +478,7 @@ impl Tiers {
     /// Reclaims cached memory and disk chunks for retired `FileVersionId`s and records `Free`
     /// entries in the persistence log so clean shutdown/restart drops retired versions without
     /// changing `DiskLog::FORMAT`.
-    #[cfg(any(unix, test, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store"))]
     fn retire_versions_locked(
         &self,
         retired: &[FileVersionId],

@@ -12,7 +12,7 @@ use super::index::Location;
 use crate::cache::BlockKey;
 use crate::cache::network::Sleep;
 use crate::cache::policy::Admit;
-use crate::io::sync::{Arc, Mutex, MutexGuard, catch_foreign_unwind};
+use crate::io::sync::{Arc, Mutex, MutexGuard};
 use crate::io::time::Clock;
 
 #[derive(Debug, Default)]
@@ -399,9 +399,7 @@ impl WaitDeadline {
             let mut slot = self.lock();
             slot.take_if(|(at, _)| now >= *at).map(|(_, waker)| waker)
         };
-        if let Some(waker) = waker {
-            catch_foreign_unwind(|| waker.wake());
-        }
+        crate::io::waker_relay::WakerRelay::wake_inline(waker);
     }
 
     fn set(&self, armed: Option<(Duration, Waker)>) {

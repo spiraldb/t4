@@ -1508,7 +1508,10 @@ mod shuttle_unit_tests {
                 if known.get(&path).is_some() {
                     assert!(
                         admitted.is_none()
-                            || store.owned().unwrap().known_size(path.as_ref().as_bytes())
+                            || store
+                                .local_cache()
+                                .unwrap()
+                                .known_size(path.as_ref().as_bytes())
                                 != Some(128),
                         "Verified(v1) in KnownFiles must never coexist with unretired v2 in PathTable"
                     );

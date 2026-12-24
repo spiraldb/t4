@@ -80,6 +80,7 @@ enum TaskCompletionState<T> {
 }
 
 impl<T> TaskCompletion<T> {
+    #[cfg(any(unix, test))]
     pub(crate) fn new() -> Self {
         Self::with_relay(None)
     }

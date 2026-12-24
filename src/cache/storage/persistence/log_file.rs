@@ -478,7 +478,7 @@ impl BaseWriteError {
 
 impl LogChanges<'_> {
     /// Before any chunk the pending frees name is written again.
-    #[cfg(any(all(unix, test), feature = "__fuzz"))]
+    #[cfg(any(all(test, any(unix, feature = "shuttle")), feature = "__fuzz"))]
     pub(in crate::cache::storage) fn flush(&mut self) -> io::Result<()> {
         let cache_files = self.cache_files;
         let append = self
@@ -577,7 +577,7 @@ impl LogChanges<'_> {
     /// FIFO eviction drops the lookup entry before its disk blocks leave the log. Both the
     /// latest queued `Path` and any older version still at the tail of `<log>` on disk are
     /// inspected so an unflushed provisional `Path` never hides a persisted version's blocks.
-    #[cfg(any(unix, test, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache::storage) fn collect_path(
         &self,
         path: &[u8],
@@ -607,7 +607,7 @@ impl LogChanges<'_> {
         }
     }
 
-    #[cfg(any(unix, test, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache::storage) fn collect_all(&self, retired: &mut Vec<FileVersionId>) {
         if let Some(append) = self.append.as_ref() {
             retired.extend(
@@ -630,7 +630,7 @@ impl LogChanges<'_> {
     /// If `<log>` was already sealed by `shutdown().await`, retiring a live version invalidates the
     /// sealed log so post-shutdown retirements cannot resurrect on same-boot reopen. Returns
     /// `false` if the log entered `Failed` (so the caller closes disk chunk allocation).
-    #[cfg(any(unix, test, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn retire_versions(&mut self, retired: &[FileVersionId]) -> bool {
         let cache_files = self.cache_files;
         let Some(append) = self.append.as_mut() else {
@@ -728,16 +728,16 @@ impl BasePaths {
 
 #[derive(Clone)]
 struct PathStamp {
-    #[cfg_attr(not(any(unix, test, feature = "object-store")), allow(dead_code))]
+    #[cfg_attr(not(any(unix, feature = "object-store")), allow(dead_code))]
     version: FileVersion,
-    #[cfg(any(unix, test, feature = "object-store"))]
+    #[cfg(any(unix, feature = "object-store"))]
     e_tag: Box<str>,
 }
 
 /// The latest Path can still be in memory. Retaining `flushed` alongside `latest` prevents an
 /// unflushed provisional Path from hiding an earlier disk-persisted version during retirement.
 struct LoggedPath {
-    #[cfg_attr(not(any(unix, test, feature = "object-store")), allow(dead_code))]
+    #[cfg_attr(not(any(unix, feature = "object-store")), allow(dead_code))]
     latest: PathStamp,
     flushed: Option<PathStamp>,
 }
@@ -821,7 +821,7 @@ impl LogAppend {
             LoggedPath {
                 latest: PathStamp {
                     version,
-                    #[cfg(any(unix, test, feature = "object-store"))]
+                    #[cfg(any(unix, feature = "object-store"))]
                     e_tag: e_tag.into(),
                 },
                 flushed,
@@ -1031,7 +1031,7 @@ impl LogAppend {
                         .expect("queued Path")
                         .flushed = Some(PathStamp {
                         version: version.version(),
-                        #[cfg(any(unix, test, feature = "object-store"))]
+                        #[cfg(any(unix, feature = "object-store"))]
                         e_tag: version.e_tag().into(),
                     });
                     self.flushed_versions = self.flushed_versions.saturating_add(1);

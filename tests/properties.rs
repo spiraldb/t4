@@ -1318,7 +1318,10 @@ mod remote_cache_properties {
             };
             let source = VersionedRemoteSource::new(&scenario.handles, chunk_script);
             let source_dyn: Arc<dyn RemoteStorage> = source.clone();
+            #[cfg(unix)]
             let (dir, mut cache) = Self::build_cache(scenario, Arc::clone(&source_dyn));
+            #[cfg(not(unix))]
+            let (dir, cache) = Self::build_cache(scenario, Arc::clone(&source_dyn));
 
             let mut active_specs = scenario.handles.clone();
             let mut files: Vec<(RemoteFile, ObjectContent)> = active_specs
