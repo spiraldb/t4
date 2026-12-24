@@ -316,51 +316,68 @@ def validate_suite_completeness(
 # `WarmDiskFile`'s 9 threads including 4 concurrent 100 µs `SpinWait` loops), so 8 CPUs forced
 # co-scheduling collisions across `SpinWait::BEFORE_SLEEP`.
 MICRO_BENCH_MAX_CPUS = {"cache_paths": 16, "shared_reads": 32}
-# Cap `#[tokio::main]` NVMe binaries (`cold_reads`, `disk_restart`) to 16 dedicated cores (32 for
-# `tier_workload` so its 16 pinned `cold_point_4k_bypass` threads have headroom for background
-# cache workers) and disable `mimalloc` v3's background `MADV_DONTNEED` purge timer (default
-# 1,000 ms) across benchmark runs so post-fill / post-`PageCache::drop_all()` buffer decommits do
-# not inject minor-fault or `mmap_lock` TLB-shootdown spikes into `cpu_s_per_gb` or `disk_restart`.
+# Cap `#[tokio::main]` NVMe binaries (`cold_reads`, `disk_restart`) to 16 dedicated cores and
+# `tier_workload` to a 32-core `taskset` slice with `TOKIO_WORKER_THREADS` capped at 16 across
+# `base`, `head`, and `anchor` so 32-way `cold_tail_default_4k` admission churn leaves dedicated
+# cores for `t4-disk-writer` / `t4-io-worker` (and `cold_point_4k_bypass`'s 16 pinned threads).
+# Also disable `mimalloc` v3's background `MADV_DONTNEED` purge timer (default 1,000 ms) across
+# runs so post-fill / post-`PageCache::drop_all()` buffer decommits do not inject minor-fault or
+# `mmap_lock` TLB-shootdown spikes into `cpu_s_per_gb` or `disk_restart`.
 NVME_SUITE_MAX_CPUS = 16
 WORKLOAD_MAX_CPUS = 32
+WORKLOAD_MAX_TOKIO_WORKERS = 16
 BENCH_EXTRA_ENV = {"MIMALLOC_PURGE_DELAY": "-1"}
 DIVAN_TIME_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(ns|µs|us|ms|s)\s*$")
 DIVAN_BRANCH_RE = re.compile(r"^(?P<prefix>[│\s]*)(?P<branch>[├╰]─)\s+(?P<rest>.*)$")
 
 
-def slice_cpu_list(cpu_spec: str, max_cpus: int) -> str:
-    """Return the first `max_cpus` CPUs from a Linux taskset cpulist spec (or cpu_spec unchanged)."""
-    if max_cpus <= 0 or not cpu_spec.strip():
-        return cpu_spec
+def _parse_cpu_list_prefix(cpu_spec: str, limit: int) -> list[int] | None:
+    if limit <= 0 or not cpu_spec.strip():
+        return None
     cpus: list[int] = []
     seen: set[int] = set()
     for part in cpu_spec.split(","):
         token = part.strip()
         if not token:
-            return cpu_spec
+            return None
         stride = 1
         if ":" in token:
             token, stride_part = token.split(":", 1)
             if not stride_part.isdigit() or int(stride_part) <= 0:
-                return cpu_spec
+                return None
             stride = int(stride_part)
         if "-" in token:
             start_s, end_s = token.split("-", 1)
             if not (start_s.isdigit() and end_s.isdigit()) or int(end_s) < int(start_s):
-                return cpu_spec
+                return None
             seq = range(int(start_s), int(end_s) + 1, stride)
         else:
             if stride != 1 or not token.isdigit():
-                return cpu_spec
+                return None
             seq = (int(token),)
-        if len(cpus) <= max_cpus:
+        if len(cpus) <= limit:
             for cpu in seq:
                 if cpu not in seen:
                     seen.add(cpu)
                     cpus.append(cpu)
-                    if len(cpus) > max_cpus:
+                    if len(cpus) > limit:
                         break
-    return cpu_spec if len(cpus) <= max_cpus else ",".join(str(cpu) for cpu in cpus[:max_cpus])
+    return cpus
+
+
+def slice_cpu_list(cpu_spec: str, max_cpus: int) -> str:
+    """Return the first `max_cpus` CPUs from a Linux taskset cpulist spec (or cpu_spec unchanged)."""
+    cpus = _parse_cpu_list_prefix(cpu_spec, max_cpus)
+    if cpus is None or len(cpus) <= max_cpus:
+        return cpu_spec
+    return ",".join(str(cpu) for cpu in cpus[:max_cpus])
+
+
+def workload_tokio_workers(cpu_spec: str | None) -> int:
+    """Cap `tier_workload` Tokio worker threads at 16 without oversubscribing smaller hosts."""
+    if cpu_spec and (cpus := _parse_cpu_list_prefix(cpu_spec, WORKLOAD_MAX_TOKIO_WORKERS)):
+        return min(len(cpus), WORKLOAD_MAX_TOKIO_WORKERS)
+    return max(1, min(os.cpu_count() or 1, WORKLOAD_MAX_TOKIO_WORKERS))
 
 
 def is_informational_record(rec: dict[str, Any]) -> bool:
@@ -1500,7 +1517,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                         bench_cpus=wl_cpus,
                         timeout_s=180,
                         log_path=out_dir / "tier_workload.log",
-                        extra_env=BENCH_EXTRA_ENV,
+                        extra_env={
+                            **BENCH_EXTRA_ENV,
+                            "TOKIO_WORKER_THREADS": str(workload_tokio_workers(wl_cpus)),
+                        },
                     )
                     records.extend(parse_tier_workload_json(wl_json))
 
