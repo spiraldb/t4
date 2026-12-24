@@ -61,6 +61,51 @@ METRIC_SPECS: dict[str, MetricSpec] = {
 INFORMATIONAL_METRICS = frozenset(k for k, spec in METRIC_SPECS.items() if spec.informational)
 GATED_TAIL_IDS = frozenset({"workloads/net_straggler_raced/p99_ns"})
 
+
+SINGLE_BLOCK_WARM_RAM_6PCT_IDS = frozenset({
+    "micro/cache_paths/warm_ram_read/4096",
+    "micro/cache_paths/warm_ram_read/65536",
+    "micro/cache_paths/warm_ram_read/1048576",
+    "micro/cache_paths/remote_warm_ram_read/4096",
+    "micro/cache_paths/remote_warm_ram_read/1048576",
+    "micro/cache_paths/remote_immutable_warm_ram_read/4096",
+    "micro/cache_paths/remote_immutable_warm_ram_read/1048576",
+    "micro/cache_paths/contended_warm_ram_read/4096/t=1",
+    "micro/cache_paths/contended_warm_ram_read/1048576/t=1",
+    "micro/cache_paths/object_store_get_range_warm/4096",
+    "micro/cache_paths/object_store_get_range_warm/1048576",
+    "micro/shared_reads/owner_reads_hot/4096",
+    "micro/shared_reads/owner_reads_hot/1048576",
+    "micro/shared_reads/unshared_reads_hot/4096",
+    "micro/shared_reads/unshared_reads_hot/1048576",
+})
+SINGLE_BLOCK_TRY_READ_8PCT_IDS = frozenset({
+    "micro/cache_paths/try_read_memory_hit/64",
+    "micro/cache_paths/try_read_memory_hit/4096",
+    "micro/cache_paths/try_read_memory_hit/1048576",
+    "micro/cache_paths/remote_try_read_memory_hit/64",
+    "micro/cache_paths/remote_try_read_memory_hit/4096",
+    "micro/cache_paths/remote_try_read_memory_hit/1048576",
+    "micro/cache_paths/remote_immutable_try_read_memory_hit/64",
+    "micro/cache_paths/remote_immutable_try_read_memory_hit/4096",
+    "micro/cache_paths/remote_immutable_try_read_memory_hit/1048576",
+    "micro/cache_paths/contended_try_read_memory_hit/4096/t=1",
+    "micro/cache_paths/contended_try_read_memory_hit/1048576/t=1",
+    "micro/cache_paths/distinct_try_read_memory_hit/4096/t=1",
+    "micro/cache_paths/distinct_try_read_memory_hit/1048576/t=1",
+})
+
+
+def regression_threshold_pct(rec_id: str, override: float | None = None) -> float:
+    if override is not None:
+        return override
+    if rec_id in SINGLE_BLOCK_WARM_RAM_6PCT_IDS:
+        return 6.0
+    if rec_id in SINGLE_BLOCK_TRY_READ_8PCT_IDS:
+        return 8.0
+    return 10.0
+
+
 DEFAULT_MIN_ABS_DELTA_NS = 5.0
 DEFAULT_MIN_ABS_DELTA_MS = 0.25
 DEFAULT_MIN_ABS_DELTA_S_PER_GB = 0.003
@@ -1724,7 +1769,7 @@ def compare_payloads(
     base_data: dict[str, Any],
     head_data: dict[str, Any],
     *,
-    threshold: float = 10.0,
+    threshold: float | None = None,
     min_abs_delta_ns: float = DEFAULT_MIN_ABS_DELTA_NS,
     min_abs_delta_ms: float = DEFAULT_MIN_ABS_DELTA_MS,
     min_abs_delta_s_per_gb: float = DEFAULT_MIN_ABS_DELTA_S_PER_GB,
@@ -1752,7 +1797,7 @@ def compare_payloads(
     if base_ret is not None and head_ret is not None and bool(base_ret) != bool(head_ret):
         raise ValueError(f"cannot compare runs with unequal temp-dir retention (base={base_ret}, head={head_ret})")
     for flag, val in (
-        ("--regression-threshold", threshold),
+        ("--regression-threshold", threshold if threshold is not None else 0.0),
         ("--min-abs-delta-ns", min_abs_delta_ns),
         ("--min-abs-delta-ms", min_abs_delta_ms),
         ("--min-abs-delta-s-per-gb", min_abs_delta_s_per_gb),
@@ -1768,6 +1813,8 @@ def compare_payloads(
 
     for head_rec in head_results:
         rec_id = head_rec["id"]
+        informational = is_informational_record(head_rec)
+        gate = regression_threshold_pct(rec_id, threshold)
         seen_head_ids.add(rec_id)
         base_rec = base_map.get(rec_id)
         if base_rec is None:
@@ -1780,7 +1827,8 @@ def compare_payloads(
                     "name": head_rec["name"],
                     "unit": head_rec["unit"],
                     "higher_is_better": head_rec["higher_is_better"],
-                    "gated": not is_informational_record(head_rec),
+                    "gated": not informational,
+                    "threshold_pct": None if informational else gate,
                     "base": None,
                     "head": head_val,
                     "delta_pct": None,
@@ -1789,7 +1837,7 @@ def compare_payloads(
             )
             continue
 
-        informational = is_informational_record(head_rec) or is_informational_record(base_rec)
+        informational = informational or is_informational_record(base_rec)
         base_val, head_val = resolve_comparable_values(base_rec, head_rec)
         delta_pct = (head_val - base_val) / base_val * 100.0
         if not math.isfinite(delta_pct):
@@ -1814,10 +1862,10 @@ def compare_payloads(
 
             if abs_delta == 0.0 or delta_pct == 0.0 or not above_floor:
                 status = "neutral"
-            elif (higher and delta_pct <= -threshold) or (not higher and delta_pct >= threshold):
+            elif (higher and delta_pct <= -gate) or (not higher and delta_pct >= gate):
                 status = "regression"
                 regressions += 1
-            elif (higher and delta_pct >= threshold) or (not higher and delta_pct <= -threshold):
+            elif (higher and delta_pct >= gate) or (not higher and delta_pct <= -gate):
                 status = "improvement"
                 improvements += 1
             else:
@@ -1831,6 +1879,7 @@ def compare_payloads(
                 "unit": head_rec["unit"],
                 "higher_is_better": higher,
                 "gated": not informational,
+                "threshold_pct": None if informational else gate,
                 "base": base_val,
                 "head": head_val,
                 "delta_pct": round(delta_pct, 2),
@@ -1843,6 +1892,7 @@ def compare_payloads(
         if rec_id in seen_head_ids:
             continue
         base_val = _require_positive_float(base_rec.get("value"), f"base {rec_id}")
+        informational = is_informational_record(base_rec)
         if rec_id in RETIRED_BENCHMARK_IDS:
             retired_benches += 1
             status = "retired"
@@ -1856,7 +1906,8 @@ def compare_payloads(
                 "name": base_rec["name"],
                 "unit": base_rec["unit"],
                 "higher_is_better": bool(base_rec["higher_is_better"]),
-                "gated": not is_informational_record(base_rec),
+                "gated": not informational,
+                "threshold_pct": None if informational else regression_threshold_pct(rec_id, threshold),
                 "base": base_val,
                 "head": None,
                 "delta_pct": None,
@@ -1867,10 +1918,11 @@ def compare_payloads(
     resolved_base_sha = (base_sha or str(base_system.get("commit", "base")))[:10]
     resolved_head_sha = (head_sha or str(head_system.get("commit", "head")))[:10]
     compared = len(comparisons) - new_benches - missing_benches - retired_benches
+    policy = "6% / 8% / 10% by metric" if threshold is None else f"{threshold:g}% uniform"
     if regressions > 0 and missing_benches > 0:
-        status_badge = f"⚠️ {regressions} regression(s) (>= {threshold:.0f}%), {missing_benches} missing benchmark(s)"
+        status_badge = f"⚠️ {regressions} regression(s), {missing_benches} missing benchmark(s)"
     elif regressions > 0:
-        status_badge = f"⚠️ {regressions} regression(s) (>= {threshold:.0f}%)"
+        status_badge = f"⚠️ {regressions} regression(s)"
     elif missing_benches > 0:
         status_badge = f"⚠️ {missing_benches} missing benchmark(s)"
     elif compared == 0:
@@ -1878,15 +1930,15 @@ def compare_payloads(
     elif gated_compared == 0:
         status_badge = f"⚠️ No gated benchmarks compared (0 gated, {informational_compared} informational)"
     elif informational_compared > 0:
-        status_badge = f"✅ No regressions >= {threshold:.0f}% ({gated_compared} gated, {informational_compared} informational)"
+        status_badge = f"✅ No regressions ({gated_compared} gated, {informational_compared} informational)"
     else:
-        status_badge = f"✅ No regressions >= {threshold:.0f}% ({compared} compared)"
+        status_badge = f"✅ No regressions ({compared} compared)"
 
     retired_note = f" · {retired_benches} retired" if retired_benches > 0 else ""
     lines = [
         f"## t4 Benchmark Comparison: `{resolved_base_sha}` → `{resolved_head_sha}`",
         "",
-        f"**{status_badge}** · {improvements} improvement(s) · {new_benches} new · {missing_benches} missing{retired_note}",
+        f"**{status_badge}** · {policy} · {improvements} improvement(s) · {new_benches} new · {missing_benches} missing{retired_note}",
         "",
         f"- **Host:** `{head_system.get('arch', 'unknown')}` · `{head_system.get('cpu_count', 'unknown')}` CPUs (`{head_system.get('cpu_model', 'unknown')}`) · `nvme_backed={head_system['nvme_backed']}`",
     ]
@@ -1905,20 +1957,21 @@ def compare_payloads(
         group = [c for c in comparisons if c["suite"] == suite_key]
         if not group:
             continue
-        lines += [f"### {title}", "", "| Benchmark | Base | Head | Delta | Status |", "| --- | ---: | ---: | ---: | --- |"]
+        lines += [f"### {title}", "", "| Benchmark | Base | Head | Delta | Gate | Status |", "| --- | ---: | ---: | ---: | ---: | --- |"]
         for c in group:
+            gate_str = f"{c['threshold_pct']:g}%" if c["gated"] else "—"
             if c["head"] is None:
                 base_str = format_value(c["base"], c["unit"])
                 tag, icon = ("retired", "➖") if c["status"] == "retired" else ("missing", "❌")
-                lines.append(f"| `{c['name']}` | {base_str} | **—** | {tag} | {icon} |")
+                lines.append(f"| `{c['name']}` | {base_str} | **—** | {tag} | {gate_str} | {icon} |")
                 continue
             head_str = format_value(c["head"], c["unit"])
             if c["base"] is None:
-                lines.append(f"| `{c['name']}` | — | **{head_str}** | new | 🆕 |")
+                lines.append(f"| `{c['name']}` | — | **{head_str}** | new | {gate_str} | 🆕 |")
             else:
                 base_str = format_value(c["base"], c["unit"])
                 sign = "+" if c["delta_pct"] >= 0 else ""
-                lines.append(f"| `{c['name']}` | {base_str} | **{head_str}** | {sign}{c['delta_pct']:.1f}% | {badges[c['status']]} |")
+                lines.append(f"| `{c['name']}` | {base_str} | **{head_str}** | {sign}{c['delta_pct']:.1f}% | {gate_str} | {badges[c['status']]} |")
         lines.append("")
 
     summary_json: dict[str, Any] = {
@@ -1926,6 +1979,7 @@ def compare_payloads(
         "head_sha": resolved_head_sha,
         "workload_schema_version": WORKLOAD_SCHEMA_VERSION,
         "threshold_pct": threshold,
+        "threshold_policy": policy,
         "min_abs_delta_ns": min_abs_delta_ns,
         "min_abs_delta_ms": min_abs_delta_ms,
         "min_abs_delta_s_per_gb": min_abs_delta_s_per_gb,
@@ -1948,7 +2002,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     summary_json, markdown = compare_payloads(
         base_data,
         head_data,
-        threshold=float(args.regression_threshold),
+        threshold=args.regression_threshold,
         min_abs_delta_ns=float(getattr(args, "min_abs_delta_ns", DEFAULT_MIN_ABS_DELTA_NS)),
         min_abs_delta_ms=float(getattr(args, "min_abs_delta_ms", DEFAULT_MIN_ABS_DELTA_MS)),
         min_abs_delta_s_per_gb=float(getattr(args, "min_abs_delta_s_per_gb", DEFAULT_MIN_ABS_DELTA_S_PER_GB)),
@@ -2005,7 +2059,7 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--head", required=True)
     cmp_p.add_argument("--out-md", required=True)
     cmp_p.add_argument("--out-json", required=True)
-    cmp_p.add_argument("--regression-threshold", type=float, default=10.0)
+    cmp_p.add_argument("--regression-threshold", type=float, help="Override all percentage gates (default: 6%%, 8%% or 10%% by metric)")
     cmp_p.add_argument("--min-abs-delta-ns", type=float, default=DEFAULT_MIN_ABS_DELTA_NS)
     cmp_p.add_argument("--min-abs-delta-ms", type=float, default=DEFAULT_MIN_ABS_DELTA_MS)
     cmp_p.add_argument("--min-abs-delta-s-per-gb", type=float, default=DEFAULT_MIN_ABS_DELTA_S_PER_GB)

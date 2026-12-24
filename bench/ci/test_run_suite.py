@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -286,7 +287,7 @@ def run_cli_compare(
     head_records: list[dict[str, Any]],
     *,
     fail_on_regression: bool = False,
-    threshold: float = 10.0,
+    threshold: float | None = None,
     min_abs_delta_ns: float | None = None,
     min_abs_delta_ms: float | None = None,
     min_abs_delta_s_per_gb: float | None = None,
@@ -311,9 +312,9 @@ def run_cli_compare(
             str(out_md),
             "--out-json",
             str(out_json),
-            "--regression-threshold",
-            str(threshold),
         ]
+        if threshold is not None:
+            argv += ["--regression-threshold", str(threshold)]
         if min_abs_delta_ns is not None:
             argv += ["--min-abs-delta-ns", str(min_abs_delta_ns)]
         if min_abs_delta_ms is not None:
@@ -580,6 +581,52 @@ class TestCsvAndJsonParsers(unittest.TestCase):
 
 
 class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
+    def test_read_gates_against_current_suite(self) -> None:
+        warm = {f"micro/cache_paths/warm_ram_read/{size}" for size in (4096, 65536, 1048576)}
+        hits = set()
+        for size in (4096, 1048576):
+            warm.update({
+                f"micro/cache_paths/remote_warm_ram_read/{size}",
+                f"micro/cache_paths/remote_immutable_warm_ram_read/{size}",
+                f"micro/cache_paths/contended_warm_ram_read/{size}/t=1",
+                f"micro/cache_paths/object_store_get_range_warm/{size}",
+                f"micro/shared_reads/owner_reads_hot/{size}",
+                f"micro/shared_reads/unshared_reads_hot/{size}",
+            })
+            hits.add(f"micro/cache_paths/contended_try_read_memory_hit/{size}/t=1")
+            hits.add(f"micro/cache_paths/distinct_try_read_memory_hit/{size}/t=1")
+        for prefix in ("", "remote_", "remote_immutable_"):
+            for size in (64, 4096, 1048576):
+                hits.add(f"micro/cache_paths/{prefix}try_read_memory_hit/{size}")
+
+        self.assertTrue(run_suite.SINGLE_BLOCK_WARM_RAM_6PCT_IDS.isdisjoint(run_suite.SINGLE_BLOCK_TRY_READ_8PCT_IDS))
+        records = make_full_v2_records()
+        _, summary, _ = run_cli_compare(records, records)
+        self.assertEqual((summary["gated_compared"], summary["informational"]), (77, 15))
+        gates = {row["id"]: row["threshold_pct"] for row in summary["comparisons"]}
+        self.assertEqual(Counter(gates.values()), {6: 15, 8: 13, 10: 49, None: 15})
+        self.assertEqual({key for key, gate in gates.items() if gate == 6}, warm)
+        self.assertEqual({key for key, gate in gates.items() if gate == 8}, hits)
+
+    def test_read_gates_and_uniform_cli_override(self) -> None:
+        ids = [
+            "micro/cache_paths/warm_ram_read/4096",
+            "micro/cache_paths/try_read_memory_hit/4096",
+            "micro/cache_paths/warm_ram_read/2097152",
+        ]
+        base = [rec(key, 100) for key in ids]
+        head = [rec(key, 107) for key in ids]
+        rc, summary, md = run_cli_compare(base, head, fail_on_regression=True)
+        self.assertEqual(rc, 1)
+        self.assertIsNone(summary["threshold_pct"])
+        self.assertIn("6% / 8% / 10% by metric", md)
+        self.assertEqual([row["status"] for row in summary["comparisons"]], ["regression", "neutral", "neutral"])
+
+        rc, summary, md = run_cli_compare(base, head, threshold=10, fail_on_regression=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("10% uniform", md)
+        self.assertEqual([row["threshold_pct"] for row in summary["comparisons"]], [10, 10, 10])
+
     def test_thresholds_noise_floors_and_cpu_s_per_gb_gating(self) -> None:
         self.assertEqual(run_suite.DEFAULT_MIN_ABS_DELTA_NS, 5.0)
         self.assertEqual(run_suite.DEFAULT_MIN_ABS_DELTA_MS, 0.25)
