@@ -701,15 +701,14 @@ def collect_system_info(
 
 
 def _extract_cold_reads_cpu_seconds(row: dict[str, str], label: str) -> float | None:
+    """Extract high-resolution `CLOCK_PROCESS_CPUTIME_ID` `cpu_seconds` (schema v2+).
+
+    Legacy v1 CSVs lack `cpu_seconds` and only expose 10 ms tick-quantized `/proc/self/stat`
+    `user_cpu_ms + system_cpu_ms` from an un-reopened, log-less harness; do not synthesize a
+    gated `cpu_s_per_gb` record from incommensurable `/proc/self/stat` ticks.
+    """
     if cpu_raw := (row.get("cpu_seconds") or "").strip():
         return _require_positive_float(float(cpu_raw), f"cold_reads {label} cpu_seconds")
-    user_raw, sys_raw = (row.get("user_cpu_ms") or "").strip(), (row.get("system_cpu_ms") or "").strip()
-    if user_raw and sys_raw:
-        total_ms = _require_finite_float(float(user_raw), f"cold_reads {label} user_cpu_ms") + _require_finite_float(
-            float(sys_raw), f"cold_reads {label} system_cpu_ms"
-        )
-        if total_ms > 0.0:
-            return total_ms / 1000.0
     return None
 
 

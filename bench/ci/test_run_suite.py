@@ -268,8 +268,6 @@ def make_fe898a0_records(*, include_competitors: bool = False) -> list[dict[str,
     for tag in tags:
         records.append(rec(f"nvme/cold_reads/{tag}/throughput", 10.0))
         records.append(rec(f"nvme/cold_reads/{tag}/p99_us", 10.0))
-        if tag in ("t4", "t4-striped"):
-            records.append(rec(f"nvme/cold_reads/{tag}/cpu_s_per_gb", 0.025))
     for case_name in ("64m-files", "1m-files", "64m-churn"):
         records.append(rec(f"nvme/disk_restart/{case_name}/build_ms", 10.0))
         records.append(rec(f"nvme/disk_restart/{case_name}/log_replay_ms", 10.0))
@@ -480,7 +478,8 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 run_suite.is_informational_record(tp_by_id["nvme/cold_reads/t4/cpu_s_per_gb"])
             )
 
-            # 2. Legacy fe898a0/v0.3.2 CSV with user_cpu_ms + system_cpu_ms (no cpu_seconds column).
+            # 2. Legacy fe898a0/v0.3.2 CSV with user_cpu_ms + system_cpu_ms (no cpu_seconds column)
+            # must NOT synthesize an incommensurable cpu_s_per_gb from 10 ms /proc/self/stat ticks.
             legacy = tmp_path / "legacy.csv"
             legacy.write_text(
                 "variant,cache,pass,blocks,in_flight,seconds,gb_per_s,source_gets,misses,wrong,"
@@ -489,12 +488,7 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 encoding="utf-8",
             )
             leg_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(legacy, "t4-striped")}
-            self.assertIn("nvme/cold_reads/t4-striped/cpu_s_per_gb", leg_by_id)
-            self.assertAlmostEqual(
-                leg_by_id["nvme/cold_reads/t4-striped/cpu_s_per_gb"]["value"],
-                0.344 / (16384 * 1048576 / 1e9),
-                places=5,
-            )
+            self.assertNotIn("nvme/cold_reads/t4-striped/cpu_s_per_gb", leg_by_id)
 
             # 3. QD=1 warm-disk latency CSV (`t4-qd1-4k`).
             qd1 = tmp_path / "qd1.csv"
@@ -672,8 +666,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(summary["regressions"], 0)
         self.assertEqual(summary["missing"], 0)
         self.assertEqual(summary["retired"], 12)
-        # 6 new cache_paths + 2 new shared_reads + 4 new QD=1 nvme records (cpu_s_per_gb matched!).
-        self.assertEqual(summary["new"], 12)
+        # 6 new cache_paths + 2 new shared_reads + 2 new cpu_s_per_gb + 4 new QD=1 nvme records.
+        self.assertEqual(summary["new"], 14)
         self.assertGreater(summary["gated_compared"], 50)
         self.assertIn("12 retired", md)
         self.assertIn("➖", md)
