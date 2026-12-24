@@ -620,7 +620,16 @@ def run_cmd(
     log_path.write_text(proc.stdout, encoding="utf-8")
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout)
-        raise RuntimeError(f"command failed (exit {proc.returncode}) after {elapsed:.1f}s: {' '.join(cmd)}")
+        tail = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()][-5:]
+        detail = " | ".join(tail)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print(
+                f"::error title=Benchmark command failed ({Path(cmd[0]).name})::"
+                f"exit {proc.returncode} after {elapsed:.1f}s: {detail}",
+                flush=True,
+            )
+        suffix = f" — {detail}" if detail else ""
+        raise RuntimeError(f"command failed (exit {proc.returncode}) after {elapsed:.1f}s: {' '.join(cmd)}{suffix}")
     return proc.stdout, elapsed
 
 

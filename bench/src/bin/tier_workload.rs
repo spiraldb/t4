@@ -1940,6 +1940,10 @@ impl<'a> WorkloadRunner<'a> {
             40_000_000_000,
         )
         .with_piece_bytes(piece_bytes)
+        .with_tail_delay(
+            NonZeroU64::new(6).expect("non-zero tail cadence"),
+            Duration::from_micros(950),
+        )
         .with_straggler_every(
             self.config.net_straggler_every,
             self.config.net_straggler_extra_delay,
