@@ -3,6 +3,7 @@ use super::FrameSocket as UnixStream;
 use std::io::Write;
 #[cfg(not(feature = "shuttle"))]
 use std::os::unix::net::UnixStream;
+use std::task::Wake;
 
 use super::SessionWaker;
 use crate::cache::cache_stores::shared::protocol::{ClientFrame, FrameSocket};
@@ -880,7 +881,7 @@ fn batched_starts_register_in_wire_order_before_forget() {
 fn client_reads_caps_open_reads_and_heap_output_bytes() {
     crate::io::test_schedule::TestSchedule::once(|| {
         use std::num::NonZeroU32;
-        use std::task::Context;
+        use std::task::{Context, Waker};
 
         use super::ClientReads;
         use crate::cache::cache_stores::shared::protocol::OwnerFrame;
@@ -903,7 +904,7 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
             .unwrap(),
         );
         let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
-        let task_waker = waker.task_waker();
+        let task_waker = Waker::from(std::sync::Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
         let mut reads = ClientReads::new(&cache, None, std::sync::Arc::clone(&waker));
 
@@ -969,7 +970,7 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
 fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_memory() {
     crate::io::test_schedule::TestSchedule::once(|| {
         use std::num::NonZeroU32;
-        use std::task::Context;
+        use std::task::{Context, Waker};
 
         use super::ClientReads;
         use crate::cache::BLOCK_SIZE_U64;
@@ -1019,7 +1020,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
         cache.wait_for_disk_writes();
 
         let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
-        let task_waker = waker.task_waker();
+        let task_waker = Waker::from(std::sync::Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
         let mut reads = ClientReads::new(&cache, None, std::sync::Arc::clone(&waker));
 
@@ -1123,7 +1124,7 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
 fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end() {
     crate::io::test_schedule::TestSchedule::once(|| {
         use std::num::NonZeroU32;
-        use std::task::Context;
+        use std::task::{Context, Waker};
 
         use super::ClientReads;
         use crate::cache::BLOCK_SIZE;
@@ -1146,7 +1147,7 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
             .unwrap(),
         );
         let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
-        let task_waker = waker.task_waker();
+        let task_waker = Waker::from(std::sync::Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
 
         let start = |read| ClientFrame::StartRead {
@@ -1266,7 +1267,7 @@ fn client_reads_caps_queued_inbox_bytes_and_frames_and_releases_on_drain_or_end(
 fn client_reads_executes_protocol_v7_forgets_without_object_store_feature() {
     crate::io::test_schedule::TestSchedule::once(|| {
         use std::num::NonZeroU32;
-        use std::task::Context;
+        use std::task::{Context, Waker};
 
         use super::ClientReads;
         use crate::cache::cache_stores::shared::protocol::{OwnedPathRetirement, OwnerFrame};
@@ -1289,7 +1290,7 @@ fn client_reads_executes_protocol_v7_forgets_without_object_store_feature() {
         let _ = cache.resolve(b"p2", Some("v1"), 8192).unwrap();
 
         let waker = std::sync::Arc::new(SessionWaker::new().unwrap());
-        let task_waker = waker.task_waker();
+        let task_waker = Waker::from(std::sync::Arc::clone(&waker));
         let mut cx = Context::from_waker(&task_waker);
         let mut reads = ClientReads::new(&cache, None, waker);
 

@@ -277,6 +277,7 @@ impl IoWorker {
         }
         FileReadTask::submit(
             &self.tx,
+            Some(Arc::clone(&self.read_waker)),
             #[cfg(feature = "simulation")]
             self.sim.clone(),
             buf,
@@ -946,6 +947,83 @@ mod test {
 
         let (completed_buf, read_len) = block_on(read).unwrap();
         assert_eq!(read_len, completed_buf.len());
+    }
+
+    #[cfg(all(unix, not(feature = "shuttle")))]
+    #[test]
+    fn orphaned_channel_read_dropped_with_receiver_dispatches_foreign_waker_on_relay() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Mutex as StdMutex, mpsc as std_mpsc};
+        use std::task::{Context, Wake, Waker};
+        use std::time::Duration;
+
+        use crate::io::io_task::FileReadTask;
+        use crate::io::waker_relay::WakerRelay;
+
+        struct LockingWake {
+            lock: Arc<StdMutex<()>>,
+            thread_name: std_mpsc::Sender<Option<String>>,
+        }
+
+        impl Wake for LockingWake {
+            fn wake(self: Arc<Self>) {
+                let _guard = self.lock.lock().unwrap();
+                let _ = self
+                    .thread_name
+                    .send(std::thread::current().name().map(str::to_owned));
+            }
+        }
+
+        let relay = crate::io::sync::Arc::new(WakerRelay::new("t4-orphan-read-relay"));
+        assert!(relay.try_start().unwrap());
+        let exited = relay.exited_flag();
+        let (tx, rx) = crate::io::sync::mpsc::channel();
+        let buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        let mut read = Box::pin(
+            FileReadTask::submit(
+                &tx,
+                Some(crate::io::sync::Arc::clone(&relay)),
+                #[cfg(feature = "simulation")]
+                None,
+                buf,
+                FilePosition::new(0, 0),
+            )
+            .unwrap(),
+        );
+        drop(tx);
+
+        let lock = Arc::new(StdMutex::new(()));
+        let (name_tx, name_rx) = std_mpsc::channel();
+        let waker = Waker::from(Arc::new(LockingWake {
+            lock: Arc::clone(&lock),
+            thread_name: name_tx,
+        }));
+        assert!(
+            Pin::as_mut(&mut read)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(waker);
+
+        // Hold `lock` while dropping `rx` on the current thread (modeling a late request queued
+        // after `BackendLoop::fail_remaining_with` and dropped inside `Receiver::drop`).
+        let guard = lock.lock().unwrap();
+        drop(rx);
+        drop(guard);
+
+        assert_eq!(
+            name_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .as_deref(),
+            Some("t4-orphan-read-relay")
+        );
+        assert!(block_on(read).is_err());
+        relay.close();
+        while !exited.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
     }
 
     #[cfg(all(feature = "simulation", not(feature = "shuttle")))]

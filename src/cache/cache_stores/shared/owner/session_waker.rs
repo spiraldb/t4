@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::task::Waker;
+use std::task::Wake;
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
@@ -9,7 +9,6 @@ use rustix::event::{PollFd, PollFlags, Timespec};
 use crate::cache::cache_stores::shared::protocol::FrameSocket;
 use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 use crate::io::sync::atomic::{AtomicBool, Ordering};
-use crate::io::waker_relay::{InlineSafeWake, WakerRelay};
 
 struct BellLatch {
     rung: AtomicBool,
@@ -123,17 +122,6 @@ impl SessionWaker {
 }
 
 impl SessionWaker {
-    pub(super) fn task_waker(self: &std::sync::Arc<Self>) -> Waker {
-        WakerRelay::inline_safe_waker(std::sync::Arc::clone(self))
-    }
-
-    pub(super) fn wake_by_ref(&self) {
-        if self.latch.try_ring() {
-            // A full bell has a byte to wake the thread already.
-            let _ = (&self.ring).write(&[1]);
-        }
-    }
-
     /// Its own thread sends what is queued before it waits, and would only ring its own bell.
     pub(super) fn wake_to_send(self: &std::sync::Arc<Self>) {
         if thread::current().id() != self.session {
@@ -142,9 +130,16 @@ impl SessionWaker {
     }
 }
 
-impl InlineSafeWake for SessionWaker {
-    fn wake_inline_safe(&self) {
+impl Wake for SessionWaker {
+    fn wake(self: std::sync::Arc<Self>) {
         self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        if self.latch.try_ring() {
+            // A full bell has a byte to wake the thread already.
+            let _ = (&self.ring).write(&[1]);
+        }
     }
 }
 

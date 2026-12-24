@@ -1,6 +1,5 @@
 use std::io;
-use std::mem::ManuallyDrop;
-use std::task::{RawWaker, RawWakerVTable, Waker};
+use std::task::Waker;
 
 #[cfg(test)]
 use crate::io::sync::Arc;
@@ -9,79 +8,6 @@ use crate::io::sync::atomic::AtomicBool;
 use crate::io::sync::atomic::{AtomicU8, Ordering};
 use crate::io::sync::thread;
 use crate::io::sync::{Mutex, catch_foreign_unwind, mpsc};
-
-/// Internal `t4`-owned wakeup primitive that is guaranteed never to panic, block, acquire caller
-/// locks, or drop cache/worker handles, and is therefore safe to invoke inline on internal worker
-/// threads without hopping through a [`WakerRelay`] helper thread.
-#[cfg(any(unix, test))]
-pub(crate) trait InlineSafeWake: Send + Sync + 'static {
-    fn wake_inline_safe(&self);
-}
-
-#[cfg(any(unix, test))]
-impl<T: InlineSafeWake> InlineSafeWake for std::sync::Arc<T> {
-    fn wake_inline_safe(&self) {
-        (**self).wake_inline_safe();
-    }
-}
-
-struct InlineWaker {
-    #[cfg(any(unix, test))]
-    inner: Box<dyn InlineSafeWake>,
-}
-
-impl InlineWaker {
-    #[cfg(any(unix, test))]
-    fn into_waker(wake: impl InlineSafeWake) -> Waker {
-        let raw = std::sync::Arc::into_raw(std::sync::Arc::new(Self {
-            inner: Box::new(wake),
-        }))
-        .cast::<()>();
-        // SAFETY: `raw` comes from `Arc::into_raw(Arc<InlineWaker>)`, and `vtable()` upholds
-        // `RawWakerVTable`'s ownership contract on that `Arc` across threads (`Send + Sync`).
-        unsafe { Waker::from_raw(RawWaker::new(raw, Self::vtable())) }
-    }
-
-    #[inline(never)]
-    fn vtable() -> &'static RawWakerVTable {
-        const VTABLE: RawWakerVTable = RawWakerVTable::new(
-            InlineWaker::clone_raw,
-            InlineWaker::wake_raw,
-            InlineWaker::wake_by_ref_raw,
-            InlineWaker::drop_raw,
-        );
-        &VTABLE
-    }
-
-    unsafe fn clone_raw(data: *const ()) -> RawWaker {
-        // SAFETY: `data` is a live `Arc<Self>` raw pointer owned by the cloned `Waker`.
-        unsafe { std::sync::Arc::increment_strong_count(data.cast::<Self>()) };
-        RawWaker::new(data, Self::vtable())
-    }
-
-    unsafe fn wake_raw(data: *const ()) {
-        // SAFETY: `wake` consumes the `Waker`'s owned `Arc<Self>` reference.
-        let this = unsafe { std::sync::Arc::from_raw(data.cast::<Self>()) };
-        #[cfg(any(unix, test))]
-        this.inner.wake_inline_safe();
-        #[cfg(not(any(unix, test)))]
-        let _ = this;
-    }
-
-    unsafe fn wake_by_ref_raw(data: *const ()) {
-        // SAFETY: `data` remains borrowed for the duration of `wake_by_ref`.
-        let this = ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(data.cast::<Self>()) });
-        #[cfg(any(unix, test))]
-        this.inner.wake_inline_safe();
-        #[cfg(not(any(unix, test)))]
-        let _ = this;
-    }
-
-    unsafe fn drop_raw(data: *const ()) {
-        // SAFETY: `drop` consumes the `Waker`'s owned `Arc<Self>` reference.
-        drop(unsafe { std::sync::Arc::from_raw(data.cast::<Self>()) });
-    }
-}
 
 enum WakeItem {
     One(Waker),
@@ -228,35 +154,11 @@ impl WakerRelay {
         }
     }
 
-    /// Wraps an internal [`InlineSafeWake`] into a [`Waker`] that [`WakerRelay`] delivers inline
-    /// on the completing thread without hopping through the detached foreign-waker relay thread.
-    #[cfg(any(unix, test))]
-    pub(crate) fn inline_safe_waker(wake: impl InlineSafeWake) -> Waker {
-        InlineWaker::into_waker(wake)
-    }
-
-    #[inline]
-    fn is_inline_safe(waker: &Waker) -> bool {
-        std::ptr::eq(waker.vtable(), InlineWaker::vtable())
-    }
-
     pub(crate) fn wake(&self, waker: Waker) {
-        if Self::is_inline_safe(&waker) {
-            waker.wake();
-            return;
-        }
         self.dispatch(WakeItem::One(waker));
     }
 
     pub(crate) fn wake_all(&self, mut wakers: Vec<Waker>) {
-        wakers.retain(|waker| {
-            if Self::is_inline_safe(waker) {
-                waker.wake_by_ref();
-                false
-            } else {
-                true
-            }
-        });
         match wakers.len() {
             0 => {}
             1 => self.dispatch(WakeItem::One(wakers.pop().expect("single waker"))),
@@ -393,84 +295,6 @@ mod tests {
             })));
             assert!(inline_rx.try_recv().is_ok());
             inline.close();
-        });
-    }
-
-    struct InlineThreadRecorder {
-        tx: mpsc::Sender<thread::ThreadId>,
-    }
-
-    impl InlineSafeWake for InlineThreadRecorder {
-        fn wake_inline_safe(&self) {
-            let _ = self.tx.send(thread::current().id());
-        }
-    }
-
-    #[test]
-    fn inline_safe_wakers_bypass_relay_thread_in_single_and_mixed_batches() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let relay = WakerRelay::new("t4-test-mixed-relay");
-            let caller_id = thread::current().id();
-            let (inline_tx, inline_rx) = mpsc::channel();
-            let inline_source = StdArc::new(InlineThreadRecorder { tx: inline_tx });
-
-            // Waking an inline-safe waker neither spawns nor queues onto the relay thread.
-            relay.wake(WakerRelay::inline_safe_waker(StdArc::clone(&inline_source)));
-            assert!(!relay.has_thread());
-            assert_eq!(inline_rx.try_recv().unwrap(), caller_id);
-
-            // Cloned inline-safe wakers preserve vtable identity across `wake_all` mixed batches.
-            assert!(relay.try_start().unwrap());
-            let exited = relay.exited_flag();
-            let (foreign_tx, foreign_rx) = mpsc::channel();
-            let inline_waker = WakerRelay::inline_safe_waker(inline_source).clone();
-            let foreign_waker = Waker::from(StdArc::new(ThreadRecorder {
-                tx: foreign_tx,
-                panic_after_send: false,
-            }));
-            relay.wake_all(vec![inline_waker, foreign_waker]);
-            assert_eq!(inline_rx.try_recv().unwrap(), caller_id);
-            assert_eq!(
-                foreign_rx.recv().unwrap().as_deref(),
-                Some("t4-test-mixed-relay")
-            );
-            relay.close();
-            while !exited.load(Ordering::Acquire) {
-                thread::yield_now();
-            }
-        });
-    }
-
-    #[test]
-    fn miri_inline_safe_waker_clone_wake_by_ref_wake_and_drop() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            use crate::io::sync::atomic::AtomicUsize;
-
-            struct Counter(AtomicUsize);
-
-            impl InlineSafeWake for Counter {
-                fn wake_inline_safe(&self) {
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-
-            let relay = WakerRelay::new("t4-unstarted-miri-relay");
-            let count = StdArc::new(Counter(AtomicUsize::new(0)));
-            let w1 = WakerRelay::inline_safe_waker(StdArc::clone(&count));
-            let w2 = w1.clone();
-            let w3 = w2.clone();
-            w1.wake_by_ref();
-            drop(w1);
-
-            let worker = thread::spawn(move || {
-                w2.wake_by_ref();
-                w2.wake();
-            });
-            relay.wake_all(vec![w3.clone(), w3]);
-            worker.join().unwrap();
-
-            assert!(!relay.has_thread());
-            assert_eq!(count.0.load(Ordering::Relaxed), 5);
         });
     }
 }

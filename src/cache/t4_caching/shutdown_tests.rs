@@ -1125,3 +1125,70 @@ fn post_shutdown_mutation_after_fifo_eviction_invalidates_sealed_log_across_larg
         .expect_err("deleted FIFO-evicted path must not replay from sealed log on larger reopen");
     assert!(matches!(err, object_store::Error::NotFound { .. }));
 }
+
+#[cfg(feature = "object-store")]
+#[test]
+fn post_shutdown_uncached_object_store_reads_preserve_sealed_log_and_idempotency() {
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    use crate::T4Caching;
+
+    let mib = crate::cache::BLOCK_SIZE_U64;
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("sealed-idempotent.cache");
+    let log_path = dir.path().join("sealed-idempotent.log");
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+    let cached_path = Path::from("cached-a.bin");
+    let uncached_path = Path::from("uncached-b.bin");
+    let missing_path = Path::from("missing-c.bin");
+    let data_a = Bytes::from(vec![0x5Au8; mib as usize]);
+    let data_b = Bytes::from(vec![0x6Bu8; 4096]);
+    block_on(inner.put(&cached_path, data_a.clone().into())).unwrap();
+    block_on(inner.put(&uncached_path, data_b.clone().into())).unwrap();
+
+    let build = || {
+        T4Caching::builder(Arc::clone(&inner))
+            .with_memory_capacity(2 * mib)
+            .with_disk_file(&cache_path, 4 * mib)
+            .with_log_file(&log_path)
+            .with_direct_io(false)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap()
+    };
+
+    let sealed_log_bytes = {
+        let store = build();
+        assert_eq!(
+            block_on(store.get_range(&cached_path, 0..4096)).unwrap(),
+            data_a.slice(0..4096)
+        );
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        block_on(store.shutdown()).unwrap();
+        let bytes_before = std::fs::read(&log_path).unwrap();
+        assert!(!bytes_before.is_empty());
+
+        // Post-shutdown metadata probes and reads on uncached or missing paths must not truncate
+        // the sealed `<log>` or break `shutdown()` idempotency.
+        assert_eq!(block_on(store.head(&uncached_path)).unwrap().size, 4096);
+        assert!(matches!(
+            block_on(store.head(&missing_path)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert_eq!(
+            block_on(store.get_range(&uncached_path, 0..4096)).unwrap(),
+            data_b
+        );
+        block_on(store.shutdown()).unwrap();
+        bytes_before
+    };
+
+    assert_eq!(std::fs::read(&log_path).unwrap(), sealed_log_bytes);
+    block_on(inner.delete(&cached_path)).unwrap();
+    let reopened = build();
+    assert_eq!(block_on(reopened.known_size(&cached_path)), Some(mib));
+    block_on(reopened.shutdown()).unwrap();
+}

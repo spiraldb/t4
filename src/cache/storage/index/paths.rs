@@ -897,6 +897,10 @@ impl PathTable {
         } else {
             HashSet::new()
         };
+        if !live_in_blocks.is_empty() {
+            self.has_compacted_ram_entries
+                .store(true, Ordering::Release);
+        }
         self.paths.retain(|_, entry| {
             let raw = entry.id.get();
             if raw >= minimum_new_id || keep.contains(&raw) {
@@ -904,8 +908,6 @@ impl PathTable {
             }
             if live_in_blocks.contains(&raw) {
                 entry.mark_ram_only_compacted();
-                self.has_compacted_ram_entries
-                    .store(true, Ordering::Release);
                 return true;
             }
             false

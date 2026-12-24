@@ -377,7 +377,8 @@ impl CallerPins {
             return None;
         }
         let word = self.stripes[stripe_idx].word(chunk);
-        if word.load(Ordering::Relaxed) & STRIPE_ENABLED == 0 {
+        let observed = word.load(Ordering::Relaxed);
+        if observed & STRIPE_ENABLED == 0 || (observed & STRIPE_COUNT_MASK) == STRIPE_COUNT_MASK {
             return None;
         }
         self.acquire_after_probe(stripe_idx, chunk, block, is_published, on_unpin)
@@ -393,11 +394,34 @@ impl CallerPins {
         is_published: impl FnOnce(ChunkId) -> bool,
         on_unpin: impl FnOnce(ChunkId),
     ) -> Option<u8> {
+        const STRIPE_FAST_ADD_LIMIT: u32 = STRIPE_COUNT_MASK - 65_536;
         let idx = chunk.index() as usize;
         let word = self.stripes[stripe_idx].word(chunk);
         // Acquire pairs with `Release` when enabling `STRIPE_ENABLED`, ordering `cached_block`,
         // the shared `ChunkTable` hold, and the chunk's published bytes before this reader.
-        let prev = word.fetch_add(1, Ordering::Acquire);
+        // Near `STRIPE_COUNT_MASK`, switch from single-instruction `fetch_add` to `fetch_update`
+        // so saturation returns `None` (copy fallback) without overflowing into `STRIPE_DRAINING`.
+        let prev = if (word.load(Ordering::Relaxed) & STRIPE_COUNT_MASK) < STRIPE_FAST_ADD_LIMIT {
+            word.fetch_add(1, Ordering::Acquire)
+        } else {
+            let mut observed = word.load(Ordering::Relaxed);
+            loop {
+                if (observed & STRIPE_ENABLED == 0)
+                    || (observed & STRIPE_COUNT_MASK) == STRIPE_COUNT_MASK
+                {
+                    return None;
+                }
+                match word.compare_exchange_weak(
+                    observed,
+                    observed + 1,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(prev) => break prev,
+                    Err(actual) => observed = actual,
+                }
+            }
+        };
         debug_assert_ne!(prev, STRIPE_DRAINING, "a drain token requires a live hold");
         assert_ne!(
             prev & STRIPE_COUNT_MASK,
@@ -512,7 +536,12 @@ impl CallerPins {
                         ) {
                             return PromoteOutcome::JoinedExisting { stripe };
                         }
-                        if ctrl.phase.load(Ordering::Acquire) == ChunkCtrl::DRAINING {
+                        if ctrl.phase.load(Ordering::Acquire) == ChunkCtrl::DRAINING
+                            || ctrl.cached_block.load(Ordering::Acquire) != block.packed()
+                            || self.stripes[stripe_idx].word(chunk).load(Ordering::Acquire)
+                                & STRIPE_ENABLED
+                                != 0
+                        {
                             return PromoteOutcome::Exhausted;
                         }
                         continue;
@@ -1071,6 +1100,69 @@ mod tests {
                 });
                 assert_eq!(table_holds[id as usize].load(Ordering::Acquire), 0);
             }
+        });
+    }
+
+    #[test]
+    fn stripe_counter_saturation_falls_back_cleanly_without_wrapping_control_bits() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let pins = CallerPins::new(2);
+            let chunk = ChunkId::new(0);
+            let key = block(1);
+            let holds = [AtomicU32::new(0), AtomicU32::new(0)];
+
+            // First acquire takes the one-shot unstriped path; second promotes onto a stripe.
+            let first = acquire_for_test(&pins, chunk, &holds).unwrap();
+            assert_eq!(first, CallerPins::UNSTRIPED_SLICE);
+            let stripe = acquire_for_test(&pins, chunk, &holds).unwrap();
+            assert!((stripe as usize) < CallerPins::STRIPE_COUNT);
+            release_for_test(&pins, first, chunk, &holds);
+
+            // Fast-forward the active stripe counter to `STRIPE_COUNT_MASK - 1`.
+            let bump = STRIPE_COUNT_MASK - 2;
+            pins.stripes[stripe as usize]
+                .word(chunk)
+                .fetch_add(bump, Ordering::AcqRel);
+
+            // Acquiring the final slot up to `STRIPE_COUNT_MASK` succeeds.
+            assert_eq!(
+                pins.try_acquire_striped_on(stripe as usize, chunk, key, |_| true, |_| {}),
+                Some(stripe)
+            );
+            assert_eq!(
+                pins.stripes[stripe as usize]
+                    .word(chunk)
+                    .load(Ordering::Acquire),
+                STRIPE_ENABLED | STRIPE_COUNT_MASK
+            );
+
+            // At saturation, both `try_acquire_striped_on` and `try_promote_or_join` return
+            // `None` / `Exhausted` (copy fallback) without mutating `STRIPE_DRAINING`.
+            assert_eq!(
+                pins.try_acquire_striped_on(stripe as usize, chunk, key, |_| true, |_| {}),
+                None
+            );
+            assert!(matches!(
+                pins.try_promote_or_join(chunk, key, stripe as usize, |_| true, |_| {}, |_| {}),
+                PromoteOutcome::Exhausted
+            ));
+            assert_eq!(
+                pins.stripes[stripe as usize]
+                    .word(chunk)
+                    .load(Ordering::Acquire),
+                STRIPE_ENABLED | STRIPE_COUNT_MASK
+            );
+
+            // Undo the synthetic `bump` and release the 2 real holds cleanly.
+            pins.stripes[stripe as usize]
+                .word(chunk)
+                .fetch_sub(bump, Ordering::AcqRel);
+            release_for_test(&pins, stripe, chunk, &holds);
+            release_for_test(&pins, stripe, chunk, &holds);
+            pins.drain_chunk(chunk, |c| {
+                holds[c.index() as usize].fetch_sub(1, Ordering::AcqRel);
+            });
+            assert_eq!(holds[0].load(Ordering::Acquire), 0);
         });
     }
 }

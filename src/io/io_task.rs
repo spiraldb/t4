@@ -6,29 +6,42 @@ use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::io::sync::mpsc;
 use crate::io::sync::{Arc, Mutex, catch_foreign_unwind, cooperative_yield};
-#[cfg(all(loom, test, not(feature = "shuttle")))]
 use crate::io::waker_relay::WakerRelay;
 
 pub(crate) type PendingReadCompletion = PendingCompletion<(AlignedBuf, usize)>;
 pub(crate) type PendingWriteCompletion = PendingCompletion<()>;
 
 /// Ensures every request accepted onto the worker channel completes even if the worker unwinds or
-/// drops its receiver concurrently with `Sender::send`.
-pub(crate) struct PendingCompletion<T>(Option<Arc<TaskCompletion<T>>>);
+/// drops its receiver concurrently with `Sender::send`, routing orphaned read wakers through
+/// [`WakerRelay`] so foreign wakers never execute inline on `t4-io-worker`.
+pub(crate) struct PendingCompletion<T> {
+    completion: Option<Arc<TaskCompletion<T>>>,
+    relay: Option<Arc<WakerRelay>>,
+}
 
 impl<T> PendingCompletion<T> {
-    fn new(completion: Arc<TaskCompletion<T>>) -> Self {
-        Self(Some(completion))
+    fn new(completion: Arc<TaskCompletion<T>>, relay: Option<Arc<WakerRelay>>) -> Self {
+        Self {
+            completion: Some(completion),
+            relay,
+        }
     }
 
     pub(super) fn complete(mut self, result: Result<T>) {
-        if let Some(completion) = self.0.take() {
-            completion.complete(result);
+        if let Some(completion) = self.completion.take() {
+            if let Some(relay) = self.relay.take() {
+                if let Some(waker) = completion.complete_taking_waker(result) {
+                    relay.wake(waker);
+                }
+            } else {
+                completion.complete(result);
+            }
         }
     }
 
     pub(super) fn complete_taking_waker(mut self, result: Result<T>) -> Option<Waker> {
-        self.0
+        self.relay = None;
+        self.completion
             .take()
             .and_then(|completion| completion.complete_taking_waker(result))
     }
@@ -36,8 +49,15 @@ impl<T> PendingCompletion<T> {
 
 impl<T> Drop for PendingCompletion<T> {
     fn drop(&mut self) {
-        if let Some(completion) = self.0.take() {
-            completion.complete(Err(Error::worker_disconnected()));
+        if let Some(completion) = self.completion.take() {
+            let err = Err(Error::worker_disconnected());
+            if let Some(relay) = self.relay.take() {
+                if let Some(waker) = completion.complete_taking_waker(err) {
+                    relay.wake(waker);
+                }
+            } else {
+                completion.complete(err);
+            }
         }
     }
 }
@@ -315,11 +335,12 @@ impl<T> WorkerTask<T> {
 
     fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
+        relay: Option<Arc<WakerRelay>>,
         #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
         make_request: impl FnOnce(PendingCompletion<T>) -> WorkerRequest,
     ) -> Result<Self> {
         let completion = Arc::new(TaskCompletion::new());
-        make_request(PendingCompletion::new(Arc::clone(&completion))).send(
+        make_request(PendingCompletion::new(Arc::clone(&completion), relay)).send(
             tx,
             #[cfg(feature = "simulation")]
             sim.as_ref(),
@@ -373,6 +394,7 @@ impl FileReadTask {
     ) -> Result<Self> {
         Self::submit(
             &tx,
+            None,
             #[cfg(feature = "simulation")]
             None,
             buf,
@@ -382,12 +404,14 @@ impl FileReadTask {
 
     pub(crate) fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
+        relay: Option<Arc<WakerRelay>>,
         #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
         buf: AlignedBuf,
         at: FilePosition,
     ) -> Result<Self> {
         Ok(Self(WorkerTask::submit(
             tx,
+            relay,
             #[cfg(feature = "simulation")]
             sim,
             |completion| WorkerRequest::Read {
@@ -424,6 +448,7 @@ impl FileWriteTask {
     ) -> Result<Self> {
         Ok(Self(WorkerTask::submit(
             tx,
+            None,
             #[cfg(feature = "simulation")]
             sim,
             |completion| WorkerRequest::Write {
@@ -632,7 +657,7 @@ mod loom_tests {
 
             let completer_completion = Arc::clone(&completion);
             let completer = thread::spawn(move || {
-                PendingCompletion::new(completer_completion).complete(Ok(42));
+                PendingCompletion::new(completer_completion, None).complete(Ok(42));
             });
 
             let observed = poller.join().unwrap();
@@ -716,7 +741,10 @@ mod loom_tests {
                 caller_completion.poll_result(&mut Context::from_waker(&waker))
             });
 
-            let pending = PendingCompletion::new(Arc::clone(&completion));
+            let pending = PendingCompletion::new(
+                Arc::clone(&completion),
+                Some(Arc::new(WakerRelay::inline())),
+            );
             let worker = thread::spawn(move || {
                 drop(pending);
             });

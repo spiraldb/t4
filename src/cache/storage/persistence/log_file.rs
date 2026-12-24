@@ -588,6 +588,9 @@ impl LogChanges<'_> {
         let Some(append) = self.append.as_ref() else {
             return;
         };
+        if append.state == AppendState::Failed {
+            return;
+        }
         let logged = append.logged_paths.get(path);
         let queued = logged.map(|entry| (entry.latest.version, entry.latest.e_tag.as_ref()));
         let on_disk = logged
@@ -599,7 +602,9 @@ impl LogChanges<'_> {
             })
             .or_else(|| append.base_paths.get(path));
         for (version, tag) in queued.into_iter().chain(on_disk) {
-            if scope.matches_meta(tag, version.size()) && self.knows_version(version.id()) {
+            if scope.matches_meta(tag, version.size())
+                && append.known_versions.contains(&version.id().get())
+            {
                 on_match(version.id());
             }
         }
@@ -634,9 +639,13 @@ impl LogChanges<'_> {
             return true;
         };
         if append.state == AppendState::Sealed {
-            // `seal()` already cleared path metadata (`base_paths` / `logged_paths`), so even a
-            // FIFO-evicted path whose `retired` slice is empty may still reside in `<log>` on disk
-            // (`MC-39`). Any post-shutdown path retirement or write therefore invalidates `<log>`.
+            // `seal()` retains persisted path metadata (`known_versions`, `base_paths`, and
+            // `logged_paths`), so `collect_path_with` reports any persisted version matching the
+            // retired path — even after `BoundedPathMap` FIFO eviction (`MC-39`) — while leaving
+            // `<log>` intact across uncached post-shutdown metadata reads.
+            if retired.is_empty() {
+                return true;
+            }
             append.mark_failed(cache_files);
             return false;
         }
@@ -986,7 +995,9 @@ impl LogAppend {
 
     fn seal(&mut self) {
         self.state = AppendState::Sealed;
-        self.clear_metadata();
+        let _ = std::mem::take(&mut self.pending);
+        self.has_pending_frees = false;
+        self.retained_after_prune = 0;
     }
 
     fn mark_failed(&mut self, cache_files: &[OpenFile]) {
@@ -1310,17 +1321,17 @@ mod tests {
         assert!(append.is_logged_path(b"base/m"));
         assert_eq!(append.pending.len(), 1);
 
-        // Both `seal` and `mark_failed` clear every collection via `clear_metadata`.
+        // `seal` drops unflushed `pending` entries while retaining persisted path metadata so
+        // post-shutdown retirements can distinguish persisted paths (`MC-39`) from uncached reads.
         append.queue_path(b"extra", "e3", v3);
         append.seal();
         assert!(append.state == AppendState::Sealed);
         assert!(append.pending.is_empty());
+        assert!(!append.has_pending_frees);
         assert_eq!(append.retained_after_prune, 0);
-        assert_eq!(append.flushed_versions, 0);
-        assert!(append.known_versions.is_empty());
-        assert_eq!(append.base_paths.len(), 0);
-        assert!(append.base_paths.bytes.is_empty());
-        assert!(append.logged_paths.is_empty());
+        assert!(!append.known_versions.is_empty());
+        assert_eq!(append.base_paths.len(), 3);
+        assert_eq!(append.logged_paths.len(), 2);
 
         let mut failed =
             LogAppend::from_base(file_system.open_existing(&path, false).unwrap(), 0, &base);
