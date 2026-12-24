@@ -15,9 +15,6 @@ impl ChunkTable {
     const PUBLISHED: u32 = 1 << 31;
     const ACTIVE: u32 = 1 << 30;
     const READERS: u32 = Self::ACTIVE - 1;
-    /// Pins stop 65,536 holders below the counter limit. This reserves space for
-    /// `allocate` and `add_holder`, which also increment the count.
-    const PIN_LIMIT: u32 = Self::READERS - (1 << 16);
     const FULL_CHUNK_LEN: NonZeroU32 =
         NonZeroU32::new(BLOCK_SIZE as u32).expect("a chunk has bytes");
 
@@ -85,10 +82,18 @@ impl ChunkTable {
 
     pub(in crate::cache::storage) fn allocate(&self) -> Option<ChunkLease<'_>> {
         let chunk = self.free_chunks().allocate()?;
-        // A free slot has no holders. Only publication permits new pins.
-        self.slot(chunk)
+        // `fetch_add` sets `ACTIVE` and the lease's holder count while preserving any transient
+        // speculative `pin` count that is concurrently unwinding after observing `!PUBLISHED`.
+        let prev = self
+            .slot(chunk)
             .state
-            .store(Self::ACTIVE | 1, Ordering::Relaxed);
+            .fetch_add(Self::ACTIVE | 1, Ordering::Relaxed);
+        debug_assert_eq!(prev & (Self::PUBLISHED | Self::ACTIVE), 0);
+        assert_ne!(
+            prev & Self::READERS,
+            Self::READERS,
+            "{chunk:?} has too many readers"
+        );
         Some(ChunkLease { table: self, chunk })
     }
 
@@ -104,14 +109,21 @@ impl ChunkTable {
     #[inline]
     pub(in crate::cache::storage) fn pin(&self, chunk: ChunkId) -> Option<ChunkPin<'_>> {
         let slot = self.slot_checked(chunk)?;
-        // Acquire observes the owner and bytes from publish. Check the count and
-        // increment it in one operation so concurrent pins cannot use the reserve.
-        slot.state
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
-                (state & Self::PUBLISHED != 0 && state & Self::READERS < Self::PIN_LIMIT)
-                    .then(|| state + 1)
-            })
-            .ok()?;
+        if slot.state.load(Ordering::Relaxed) & Self::PUBLISHED == 0 {
+            return None;
+        }
+        // Acquire: sees the owner, initialized length, and bytes its writer published, using a
+        // single `fetch_add` instead of a contended CAS loop on hot blocks.
+        let state = slot.state.fetch_add(1, Ordering::Acquire);
+        assert_ne!(
+            state & Self::READERS,
+            Self::READERS,
+            "{chunk:?} has too many readers"
+        );
+        if state & Self::PUBLISHED == 0 {
+            self.unpin_slot(chunk, slot);
+            return None;
+        }
         Some(ChunkPin {
             table: self,
             chunk,
@@ -207,7 +219,11 @@ impl ChunkTable {
 
     #[inline]
     fn unpin(&self, chunk: ChunkId) {
-        let slot = self.slot(chunk);
+        self.unpin_slot(chunk, self.slot(chunk));
+    }
+
+    #[inline]
+    fn unpin_slot(&self, chunk: ChunkId, slot: &ChunkSlot) {
         // Release: this holder is done with the chunk before it is freed.
         // Acquire: if this call frees it, so is every other holder.
         let state = slot.state.fetch_sub(1, Ordering::AcqRel);
@@ -569,36 +585,6 @@ mod tests {
         let (table, other) = (ChunkTable::new(1), Arc::new(ChunkTable::new(1)));
         let lease = table.allocate().unwrap();
         let _hold = lease.hold_owned(&other);
-    }
-
-    #[test]
-    fn saturated_pins_leave_room_for_holders() {
-        let table = ChunkTable::new(1);
-        let published = table.allocate().unwrap().publish(block(7));
-        let chunk = published.chunk();
-        let slot = table.slot(chunk);
-        let flags = ChunkTable::PUBLISHED | ChunkTable::ACTIVE;
-        slot.state
-            .store(flags | (ChunkTable::PIN_LIMIT - 1), Ordering::Release);
-        let last = table.pin_block(chunk, block(7)).unwrap();
-        assert!(table.pin(chunk).is_none());
-        assert!(table.pin_block(chunk, block(7)).is_none());
-        assert_eq!(
-            slot.state.load(Ordering::Acquire),
-            flags | ChunkTable::PIN_LIMIT
-        );
-        table.add_holder(chunk);
-        assert_eq!(
-            slot.state.load(Ordering::Acquire),
-            flags | (ChunkTable::PIN_LIMIT + 1)
-        );
-        table.unpin(chunk);
-        drop(last);
-        drop(table.pin(chunk).unwrap());
-        slot.state.store(flags | 1, Ordering::Release);
-        assert!(published.unpublish());
-        drop(published);
-        assert_eq!(table.free_count(), 1);
     }
 }
 
