@@ -264,15 +264,6 @@ pub(crate) enum SubmissionEntry {
 }
 
 impl SubmissionEntry {
-    #[cfg_attr(
-        all(
-            feature = "io-uring",
-            target_os = "linux",
-            not(feature = "simulation"),
-            not(all(feature = "shuttle", any(test, t4_simulated)))
-        ),
-        allow(dead_code)
-    )]
     pub(crate) fn user_data(&self) -> u64 {
         match *self {
             Self::Read { user_data, .. } | Self::Write { user_data, .. } => user_data,

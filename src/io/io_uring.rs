@@ -3,13 +3,13 @@ use std::os::fd::{AsFd, AsRawFd};
 
 use io_uring::{EnterFlags, IoUring, opcode, squeue, types};
 
-use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+use crate::io::backend_loop::{CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
 use crate::io::file_system::OpenFile;
 use crate::io::io_task::{FilePosition, WorkerRequest};
 use crate::io::sync::mpsc;
 
-pub(crate) struct UringDriver {
+pub(super) struct UringDriver {
     ring: IoUring,
     files: Box<[OpenFile]>,
     /// True when every file uses `O_DIRECT` (regular block-backed cache files, never pipes),
@@ -22,23 +22,28 @@ pub(crate) struct UringDriver {
 }
 
 impl UringDriver {
+    #[cfg(test)]
     fn new(files: Vec<OpenFile>, queue_depth: u32) -> Result<Self> {
         let ring = Self::build_ring(queue_depth)?;
+        Ok(Self::with_ring(ring, files, queue_depth))
+    }
+
+    pub(super) fn with_ring(ring: IoUring, files: Vec<OpenFile>, queue_depth: u32) -> Self {
         let sq_capacity = ring.params().sq_entries() as usize;
         let all_direct_io = !files.is_empty() && files.iter().all(OpenFile::is_direct_io);
-        Ok(Self {
+        Self {
             ring,
             files: files.into_boxed_slice(),
             all_direct_io,
             queue_depth: (queue_depth as usize).min(sq_capacity),
             in_flight: 0,
-        })
+        }
     }
 
     /// `IoWorker` builds, submits to, reaps from, and drops the ring on one thread, so
     /// `SINGLE_ISSUER | DEFER_TASKRUN` eliminates cross-CPU `task_work` reschedule IPIs without
     /// spawning a second polling core (`SQPOLL`). Falls back cleanly on older Linux kernels.
-    fn build_ring(queue_depth: u32) -> io::Result<IoUring> {
+    pub(super) fn build_ring(queue_depth: u32) -> io::Result<IoUring> {
         let attempts: &[fn(&mut io_uring::Builder)] = &[
             |builder| {
                 builder
@@ -237,15 +242,6 @@ impl IoDriver for UringDriver {
             std::hint::spin_loop();
         }
     }
-}
-
-pub(crate) fn new_backend(
-    files: Vec<OpenFile>,
-    queue_depth: u32,
-    rx: mpsc::Receiver<WorkerRequest>,
-) -> Result<BackendLoop<UringDriver>> {
-    let driver = UringDriver::new(files, queue_depth)?;
-    Ok(BackendLoop::new(queue_depth as usize, rx, driver))
 }
 
 #[cfg(test)]

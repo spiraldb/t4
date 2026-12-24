@@ -3,7 +3,7 @@ use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Select, Sender, unbounded};
 
-use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+use crate::io::backend_loop::{CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
 use crate::io::file_system::OpenFile;
 use crate::io::io_task::WorkerRequest;
@@ -14,7 +14,7 @@ struct IoJob {
     entry: SubmissionEntry,
 }
 
-pub(crate) struct GenericIoDriver {
+pub(super) struct GenericIoDriver {
     files: Arc<[OpenFile]>,
     queue_size: usize,
     inflight: usize,
@@ -25,7 +25,7 @@ pub(crate) struct GenericIoDriver {
 }
 
 impl GenericIoDriver {
-    fn new(files: Vec<OpenFile>, queue_size: usize) -> Result<Self> {
+    pub(super) fn new(files: Vec<OpenFile>, queue_size: usize) -> Result<Self> {
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())?
             .min(queue_size.max(1));
@@ -159,14 +159,19 @@ impl IoJob {
     }
 }
 
-pub(crate) fn new_backend(
+#[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+pub(super) fn new_backend(
     files: Vec<OpenFile>,
     queue_depth: u32,
     rx: mpsc::Receiver<WorkerRequest>,
-) -> Result<BackendLoop<GenericIoDriver>> {
+) -> Result<super::backend_loop::BackendLoop<GenericIoDriver>> {
     let queue_depth = queue_depth as usize;
     let driver = GenericIoDriver::new(files, queue_depth)?;
-    Ok(BackendLoop::new(queue_depth, rx, driver))
+    Ok(super::backend_loop::BackendLoop::new(
+        queue_depth,
+        rx,
+        driver,
+    ))
 }
 
 #[cfg(test)]

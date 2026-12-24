@@ -31,16 +31,6 @@ use t4_models::{
 #[path = "support/equivalence.rs"]
 mod equivalence;
 
-#[cfg(all(unix, feature = "object-store"))]
-use equivalence::IoUringPolicy;
-
-#[cfg(all(unix, not(feature = "object-store")))]
-#[path = "support/io_uring.rs"]
-mod io_uring;
-
-#[cfg(all(unix, not(feature = "object-store")))]
-use io_uring::IoUringPolicy;
-
 #[derive(Clone, Copy, Debug)]
 enum SpillMode {
     Never,
@@ -372,11 +362,7 @@ mod read_plan_properties {
                     .with_direct_io(false)
                     .build()
             };
-            let cache = match build(1) {
-                Ok(cache) => cache,
-                Err(error) if IoUringPolicy::allow_fallback(&error) => return,
-                Err(error) => panic!("{error}"),
-            };
+            let cache = build(1).unwrap();
             block_on(async {
                 let a = Path::from("a");
                 let b = Path::from("b");
@@ -628,8 +614,7 @@ mod read_plan_properties {
 
     struct ReadPlanHarness {
         #[cfg(unix)]
-        _dir: Option<tempfile::TempDir>,
-        has_disk: bool,
+        _dir: tempfile::TempDir,
         source: Arc<GateableSource>,
         placement: Arc<ControlledPlacement>,
         reads: Arc<ControlledReads>,
@@ -643,38 +628,7 @@ mod read_plan_properties {
             let placement = ControlledPlacement::new();
             let reads = ControlledReads::new();
 
-            #[cfg(unix)]
-            {
-                let dir = tempfile::tempdir().unwrap();
-                let disk_builder = RemoteCache::builder(source.clone())
-                    .with_memory_capacity(16 * BLOCK_SIZE)
-                    .with_disk_file(dir.path().join("read_plan.cache"), 16 * BLOCK_SIZE)
-                    .with_direct_io(false)
-                    .with_placement_policy({
-                        let placement = Arc::clone(&placement);
-                        move |_sizes| PlacementAdapter { inner: placement }
-                    })
-                    .with_read_policy(ReadsAdapter {
-                        inner: Arc::clone(&reads),
-                    });
-                match disk_builder.build() {
-                    Ok(cache) => {
-                        return Self {
-                            _dir: Some(dir),
-                            has_disk: true,
-                            source,
-                            placement,
-                            reads,
-                            cache,
-                            next_case_id: 0,
-                        };
-                    }
-                    Err(error) if IoUringPolicy::allow_fallback(&error) => {}
-                    Err(error) => panic!("building read-plan harness cache failed: {error}"),
-                }
-            }
-
-            let cache = RemoteCache::builder(source.clone())
+            let builder = RemoteCache::builder(source.clone())
                 .with_memory_capacity(16 * BLOCK_SIZE)
                 .with_placement_policy({
                     let placement = Arc::clone(&placement);
@@ -682,13 +636,17 @@ mod read_plan_properties {
                 })
                 .with_read_policy(ReadsAdapter {
                     inner: Arc::clone(&reads),
-                })
-                .build()
-                .expect("memory-only RemoteCache builds");
+                });
+            #[cfg(unix)]
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            let builder = builder
+                .with_disk_file(dir.path().join("read_plan.cache"), 16 * BLOCK_SIZE)
+                .with_direct_io(false);
+            let cache = builder.build().unwrap();
             Self {
                 #[cfg(unix)]
-                _dir: None,
-                has_disk: false,
+                _dir: dir,
                 source,
                 placement,
                 reads,
@@ -852,7 +810,7 @@ mod read_plan_properties {
         // events strictly differ from FetchRuns fallback) and every rejection category.
         let file_size = 5 * BLOCK_SIZE + PAGE_SIZE;
         let probe = (BLOCK_SIZE + 17)..(4 * BLOCK_SIZE + 123);
-        let middle_hit = if harness.has_disk {
+        let middle_hit = if cfg!(unix) {
             ModelBlockSource::Disk
         } else {
             ModelBlockSource::Memory
@@ -1436,12 +1394,9 @@ mod remote_cache_properties {
             #[cfg(unix)]
             if let Some(disk_blocks) = scenario.disk_blocks {
                 let dir = tempfile::tempdir().expect("tempdir");
-                match Self::open_disk_cache(scenario, Arc::clone(&source), dir.path(), disk_blocks)
-                {
-                    Ok(cache) => return (Some(dir), cache),
-                    Err(error) if IoUringPolicy::allow_fallback(&error) => {}
-                    Err(error) => panic!("building RemoteCache failed: {error}"),
-                }
+                let cache =
+                    Self::open_disk_cache(scenario, source, dir.path(), disk_blocks).unwrap();
+                return (Some(dir), cache);
             }
 
             let cache = Self::make_base_builder(scenario, source)
@@ -2080,17 +2035,13 @@ mod remote_cache_properties {
 
             let (_dir, cache) = {
                 #[cfg(unix)]
-                let built_disk = scenario.disk_blocks.and_then(|disk_blocks| {
+                let built_disk = scenario.disk_blocks.map(|disk_blocks| {
                     let dir = tempfile::tempdir().expect("tempdir");
                     let builder = configure(RemoteCache::builder(
                         source.clone() as Arc<dyn RemoteStorage>
                     ))
                     .with_disk_file(dir.path().join("stall.cache"), disk_blocks * BLOCK_SIZE);
-                    match builder.build() {
-                        Ok(cache) => Some((Some(dir), cache)),
-                        Err(error) if IoUringPolicy::allow_fallback(&error) => None,
-                        Err(error) => panic!("building stalled-peer RemoteCache failed: {error}"),
-                    }
+                    (Some(dir), builder.build().unwrap())
                 });
                 #[cfg(unix)]
                 let pair = built_disk.unwrap_or_else(|| {
@@ -2248,7 +2199,7 @@ mod remote_cache_properties {
 /// online log compaction, bounded tracked paths, write-through, and 4 KiB pointer alignment.
 #[cfg(feature = "object-store")]
 mod t4_caching_properties {
-    use super::equivalence::{self, EquivalenceHarness, EquivalenceOptions, IoUringFallback};
+    use super::equivalence::{self, EquivalenceHarness};
     use super::*;
 
     use t4_models::{Op, Scenario};
@@ -2281,9 +2232,7 @@ mod t4_caching_properties {
 
     impl T4CachingRunner {
         fn run(scenario: &Scenario) {
-            let options = EquivalenceOptions::new(IoUringFallback::MemoryOnly, true);
-            let mut harness = EquivalenceHarness::<ActiveInspector>::new(scenario, options)
-                .expect("MemoryOnly fallback always builds");
+            let mut harness = EquivalenceHarness::<ActiveInspector>::new(scenario);
             block_on(harness.run(scenario.operations()));
         }
     }
@@ -2403,16 +2352,13 @@ mod regressions {
             #[cfg(unix)]
             {
                 let dir = tempfile::tempdir().expect("tempdir");
-                let disk_res = RemoteCache::builder(source)
+                let cache = RemoteCache::builder(source)
                     .with_memory_capacity(memory_blocks * BLOCK_SIZE)
                     .with_disk_file(dir.path().join("reg.cache"), 4 * BLOCK_SIZE)
                     .with_direct_io(false)
-                    .build();
-                match disk_res {
-                    Ok(cache) => caches.push((Some(dir), cache)),
-                    Err(error) if IoUringPolicy::allow_fallback(&error) => {}
-                    Err(error) => panic!("disk-backed RemoteCache failed: {error}"),
-                }
+                    .build()
+                    .unwrap();
+                caches.push((Some(dir), cache));
             }
             caches
         }
@@ -2442,17 +2388,14 @@ mod regressions {
             {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let disk_store = Arc::new(InMemory::new());
-                let disk_res = T4Caching::builder(Arc::clone(&disk_store) as Arc<dyn ObjectStore>)
+                let cache = T4Caching::builder(Arc::clone(&disk_store) as Arc<dyn ObjectStore>)
                     .with_memory_capacity(memory_blocks * BLOCK_SIZE)
                     .with_disk_file(dir.path().join("reg.cache"), 4 * BLOCK_SIZE)
                     .with_log_file(dir.path().join("reg.log"))
                     .with_direct_io(false)
-                    .build();
-                match disk_res {
-                    Ok(cache) => caches.push((Some(dir), disk_store, cache)),
-                    Err(error) if IoUringPolicy::allow_fallback(&error) => {}
-                    Err(error) => panic!("disk-backed T4Caching failed: {error}"),
-                }
+                    .build()
+                    .unwrap();
+                caches.push((Some(dir), disk_store, cache));
             }
             caches
         }

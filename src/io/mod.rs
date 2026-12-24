@@ -41,14 +41,19 @@ pub(crate) mod waker_relay;
 cfg_if::cfg_if! {
     if #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] {
         pub(crate) mod simulated;
-        pub(crate) use simulated::new_backend;
-    } else if #[cfg(all(feature = "io-uring", target_os = "linux"))] {
-        mod io_uring;
-        pub(crate) use io_uring::new_backend;
+        use simulated::new_backend;
     } else if #[cfg(unix)] {
         mod blocking;
         mod generic;
-        pub(crate) use generic::new_backend;
+        cfg_if::cfg_if! {
+            if #[cfg(all(feature = "io-uring", target_os = "linux"))] {
+                mod io_uring;
+                mod linux_driver;
+                use linux_driver::new_backend;
+            } else {
+                use generic::new_backend;
+            }
+        }
     }
 }
 

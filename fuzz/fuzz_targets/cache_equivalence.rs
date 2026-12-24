@@ -6,9 +6,7 @@
 #[path = "../../tests/support/equivalence.rs"]
 mod equivalence;
 
-use equivalence::{
-    CacheInspector, EquivalenceHarness, EquivalenceOptions, ExpectedVersionBytes, IoUringFallback,
-};
+use equivalence::{CacheInspector, EquivalenceHarness, ExpectedVersionBytes};
 use libfuzzer_sys::fuzz_target;
 use pollster::block_on;
 use t4::T4Caching;
@@ -35,8 +33,6 @@ impl CacheInspector for FuzzInspector {
 }
 
 fuzz_target!(|scenario: Scenario| {
-    let options = EquivalenceOptions::new(IoUringFallback::Skip, true);
-    if let Some(mut harness) = EquivalenceHarness::<FuzzInspector>::new(&scenario, options) {
-        block_on(harness.run(scenario.operations()));
-    }
+    let mut harness = EquivalenceHarness::<FuzzInspector>::new(&scenario);
+    block_on(harness.run(scenario.operations()));
 });
