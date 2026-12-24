@@ -563,7 +563,7 @@ fn dropping_final_owner_connection_under_waker_lock_does_not_deadlock() {
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn owner_frames_fails_unanswered_calls_after_call_timeout_unless_socket_makes_progress() {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     // 1. Active owner streaming `DiskRead` frames resets the silence deadline.
     let (mut active_owner, client_end) = UnixStream::pair().unwrap();
@@ -574,17 +574,19 @@ fn owner_frames_fails_unanswered_calls_after_call_timeout_unless_socket_makes_pr
     let calls = std::sync::Arc::new(CallTable::default());
     let mut waiting = calls.wait().unwrap();
     let call_num = waiting.number;
+    let call_timeout = Duration::from_millis(350);
     let reader = OwnerFrames {
         frames: FrameReceiver::new(client_socket),
         calls: std::sync::Arc::clone(&calls),
         lent: std::sync::Arc::new(LentSpans::default()),
         reads: Arc::new(FetchRuns::default()),
-        call_timeout: Duration::from_millis(70),
+        call_timeout,
         traffic: std::sync::Arc::new(Traffic::default()),
     };
     let reader_thread = thread::spawn(move || reader.run());
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(30));
+    let started = Instant::now();
+    while started.elapsed() < call_timeout + Duration::from_millis(100) {
+        std::thread::sleep(Duration::from_millis(20));
         active_owner
             .write_all(
                 &OwnerFrame::DiskRead {
