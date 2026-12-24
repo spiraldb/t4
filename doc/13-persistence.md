@@ -151,7 +151,8 @@ pending disk writes and seal the log (`AppendState::Sealed`).
 8. **Online compaction bounds log size and tracked paths.** Without
    compaction, writing 100 MiB/s for a month would accumulate ~6 GiB of log
    records. Each MiB written adds ~25 bytes, and each new version adds ~150
-   bytes. Between disk-writer batches, under the append lock,
+   bytes. Between disk-writer batches (and during path retirement when the
+   disk writer has no queued or active batch), under the append lock,
    `PersistenceLog::compact_if_needed` rebases the log whenever any of three
    triggers fires:
    - `appended_bytes >= max_log_bytes.max(base_bytes)` (`max_log_bytes`

@@ -357,7 +357,6 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
     /// Inserts or updates `key` in place, evicting the oldest FIFO entries if `key` is absent and
     /// the map is at capacity. Updating an existing key preserves its FIFO slot without pushing a
     /// duplicate queue entry, while advancing its observation generation.
-    #[cfg(any(test, feature = "object-store"))]
     pub(in crate::cache) fn insert(&self, key: &[u8], value: V) -> Option<V> {
         let mut state = self.lock_state();
         let existing_fifo_gen = self.entries.read(key, |_, slot| slot.fifo_gen);
@@ -396,7 +395,6 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
 
     /// Removes `key` if present, returning any removed value so it drops outside the eviction
     /// mutex.
-    #[cfg(any(unix, test, feature = "object-store"))]
     pub(in crate::cache) fn remove(&self, key: &[u8]) -> Option<V> {
         let mut state = self.lock_state();
         let removed = self.entries.remove(key).map(|slot| {
