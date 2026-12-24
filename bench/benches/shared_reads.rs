@@ -2,6 +2,7 @@
 //! its client, built on the owner's file (plus a disk-resident shared owner served to its client).
 //! The file leaves the store, so a read the cache didn't serve fails rather than times the store.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,12 +23,16 @@ fn main() {
     divan::main();
 }
 
-/// Within memory's chunks for RAM cases, or disk's chunks for `WarmDiskFile`.
+/// Within memory's chunks for RAM cases.
 const FILE_BYTES: u64 = 4 << 20;
+/// 24 contiguous 1 MiB blocks so each 24-iteration Divan sample spans all 3 physical NVMe drives
+/// evenly (8 blocks per drive) across power-of-two `md` RAID-0 stripe sizes (`4 KiB..8 MiB`).
+const WARM_DISK_BLOCKS: u64 = 24;
+const WARM_DISK_BYTES: u64 = WARM_DISK_BLOCKS << 20;
 
 const READ_BYTES: [u64; 2] = [4 << 10, 1 << 20];
 const HOT_RAM_SAMPLE_SIZE: u32 = 16;
-const WARM_DISK_SAMPLE_SIZE: u32 = 8;
+const WARM_DISK_SAMPLE_SIZE: u32 = WARM_DISK_BLOCKS as u32;
 
 struct BenchTempDir;
 
@@ -121,6 +126,7 @@ struct WarmDiskFile {
     _dir: tempfile::TempDir,
     _caches: [T4Caching; 2],
     through_client: FileHandle,
+    next_block: Cell<u64>,
 }
 
 impl WarmDiskFile {
@@ -128,7 +134,9 @@ impl WarmDiskFile {
         let dir = BenchTempDir::create();
         let store = Arc::new(InMemory::new());
         let path = Path::from("warm-disk");
-        let data: Bytes = (0..FILE_BYTES).map(|byte| (byte % 251) as u8).collect();
+        let data: Bytes = (0..WARM_DISK_BYTES)
+            .map(|byte| (byte % 251) as u8)
+            .collect();
         block_on(store.put(&path, data.into())).unwrap();
         let meta = block_on(store.head(&path)).unwrap();
 
@@ -138,7 +146,10 @@ impl WarmDiskFile {
 
         let initial_owner = Self::build_owner(&store, &shared_file, &log_file, direct_io);
         let warm_handle = initial_owner.open_listed(meta.clone());
-        block_on(warm_handle.read(0..FILE_BYTES, None)).unwrap();
+        for block in 0..WARM_DISK_BLOCKS {
+            let offset = block << 20;
+            block_on(warm_handle.read(offset..offset + (1 << 20), None)).unwrap();
+        }
         drop(warm_handle);
         block_on(initial_owner.shutdown()).unwrap();
         drop(initial_owner);
@@ -154,14 +165,26 @@ impl WarmDiskFile {
             .build()
             .unwrap();
         let through_client = client.open_listed(meta);
-        // Verify client warm disk hit succeeds with backing store deleted before timing begins.
-        HotFile::read(&through_client, 4 << 10);
-
-        Self {
+        let disk = Self {
             through_client,
+            next_block: Cell::new(0),
             _dir: dir,
             _caches: [owner, client],
+        };
+        // Verify every disk block hits cleanly with the backing store deleted before timing begins.
+        for _ in 0..WARM_DISK_BLOCKS {
+            disk.read(4 << 10);
         }
+        disk
+    }
+
+    fn read(&self, len: u64) {
+        let block = self.next_block.get();
+        self.next_block.set((block + 1) % WARM_DISK_BLOCKS);
+        let start = block << 20;
+        let bytes: Bytes = block_on(self.through_client.read(start..start + len, None)).unwrap();
+        assert_eq!(bytes.len() as u64, len);
+        divan::black_box(bytes);
     }
 
     fn probe_direct_io(store: &Arc<InMemory>, cache_file: &PathBuf, log_file: &PathBuf) -> bool {
@@ -231,5 +254,5 @@ fn client_reads_hot_contended(bencher: Bencher, len: u64) {
 #[divan::bench(args = READ_BYTES, sample_size = WARM_DISK_SAMPLE_SIZE)]
 fn client_reads_warm_disk(bencher: Bencher, len: u64) {
     let disk = WarmDiskFile::new();
-    bencher.bench_local(|| HotFile::read(&disk.through_client, len));
+    bencher.bench_local(|| disk.read(len));
 }

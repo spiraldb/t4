@@ -925,6 +925,11 @@ out.write_text(
                 cold_wraps,
                 ["2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"] * 4,
             )
+            restart_wraps = [cpus for exe, cpus in seen_wraps if exe == "disk_restart"]
+            self.assertEqual(
+                restart_wraps,
+                ["2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"] * 3,
+            )
 
             history = json.loads(rec_file.read_text(encoding="utf-8"))
             self.assertEqual(set(history), {"t4", "t4-striped", "t4-qd1-4k", "t4-qd1-1m"})

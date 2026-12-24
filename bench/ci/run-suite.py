@@ -316,12 +316,15 @@ def validate_suite_completeness(
 # `WarmDiskFile`'s 9 threads including 4 concurrent 100 µs `SpinWait` loops), so 8 CPUs forced
 # co-scheduling collisions across `SpinWait::BEFORE_SLEEP`.
 MICRO_BENCH_MAX_CPUS = {"cache_paths": 16, "shared_reads": 32}
-# Cap `cold_reads` (`#[tokio::main]`, single `IoWorker`) to 16 dedicated cores and disable
-# `mimalloc` v2's 10 ms `MADV_DONTNEED` purge timer so `PageCache::drop_all()` between passes
-# does not decommit 1 MiB read buffers across 78 thread heaps and inject random minor-fault /
-# cross-socket TLB-shootdown `system_cpu_ms` swings into `cpu_s_per_gb`.
+# Cap `#[tokio::main]` NVMe binaries (`cold_reads`, `disk_restart`) to 16 dedicated cores (32 for
+# `tier_workload` so its 16 pinned `cold_point_4k_bypass` threads have headroom for background
+# cache workers) and disable `mimalloc` v2's 10 ms `MADV_DONTNEED` purge timer across benchmark
+# runs so post-fill / post-`PageCache::drop_all()` buffer decommits across thread heaps do not
+# inject minor-fault or `mmap_lock` TLB-shootdown spikes into `cpu_s_per_gb` or `disk_restart`.
 COLD_READS_MAX_CPUS = 16
-COLD_READS_EXTRA_ENV = {"MIMALLOC_PURGE_DELAY": "-1"}
+WORKLOAD_MAX_CPUS = 32
+BENCH_EXTRA_ENV = {"MIMALLOC_PURGE_DELAY": "-1"}
+COLD_READS_EXTRA_ENV = BENCH_EXTRA_ENV
 DIVAN_TIME_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(ns|µs|us|ms|s)\s*$")
 DIVAN_BRANCH_RE = re.compile(r"^(?P<prefix>[│\s]*)(?P<branch>[├╰]─)\s+(?P<rest>.*)$")
 
@@ -1455,10 +1458,16 @@ def cmd_run(args: argparse.Namespace) -> int:
                             bench_cpus=bench_cpus,
                             timeout_s=120,
                             log_path=log_path,
-                            extra_env={"T4_BENCH_DISK_DIR": str(s_dirs[0])},
+                            extra_env={**BENCH_EXTRA_ENV, "T4_BENCH_DISK_DIR": str(s_dirs[0])},
                         )
                 else:
-                    stdout, _ = run_cmd([str(exe), *divan_args], bench_cpus=bench_cpus, timeout_s=120, log_path=log_path)
+                    stdout, _ = run_cmd(
+                        [str(exe), *divan_args],
+                        bench_cpus=bench_cpus,
+                        timeout_s=120,
+                        log_path=log_path,
+                        extra_env=BENCH_EXTRA_ENV,
+                    )
                 parsed = parse_divan_output(bench_name, stdout)
                 if not parsed:
                     raise RuntimeError(f"failed to parse any divan results from {bench_name}")
@@ -1477,6 +1486,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if not args.keep_page_cache:
                     prepare_host_memory()
                 wl_json, wl_csv = out_dir / "tier_workload.json", out_dir / "tier_workload.csv"
+                wl_cpus = slice_cpu_list(args.bench_cpus, WORKLOAD_MAX_CPUS) if args.bench_cpus else None
                 with phase_temp_dirs(nvme_dirs, "t4-bench-workload-") as wl_dirs:
                     cmd = [str(wl_exe), *[arg for d in wl_dirs for arg in ("--dir", str(d))]]
                     if args.smoke:
@@ -1486,7 +1496,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                     if keep_temp_dirs:
                         cmd.append("--keep-files")
                     cmd += ["--out-csv", str(wl_csv), "--out-json", str(wl_json)]
-                    run_cmd(cmd, bench_cpus=args.bench_cpus, timeout_s=180, log_path=out_dir / "tier_workload.log")
+                    run_cmd(
+                        cmd,
+                        bench_cpus=wl_cpus,
+                        timeout_s=180,
+                        log_path=out_dir / "tier_workload.log",
+                        extra_env=BENCH_EXTRA_ENV,
+                    )
                     records.extend(parse_tier_workload_json(wl_json))
 
         if "nvme" in suites:
@@ -1574,7 +1590,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                         cmd.append("--churn")
                     if keep_temp_dirs and (restart_help is None or "--keep-files" in restart_help):
                         cmd.append("--keep-files")
-                    run_cmd(cmd, bench_cpus=args.bench_cpus, timeout_s=180, log_path=out_dir / f"disk_restart-{case_name}.log")
+                    run_cmd(
+                        cmd,
+                        bench_cpus=cold_cpus,
+                        timeout_s=180,
+                        log_path=out_dir / f"disk_restart-{case_name}.log",
+                        extra_env=BENCH_EXTRA_ENV,
+                    )
                     records.extend(parse_disk_restart_csv(restart_csv, case_name))
 
         total_seconds = time.monotonic() - started_all

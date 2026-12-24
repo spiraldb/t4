@@ -603,7 +603,7 @@ impl RestartRow {
     }
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 16)]
 async fn main() -> Result<(), Error> {
     let args = Args::parse();
     for dir in &args.dir {
