@@ -35,5 +35,6 @@ package(t4) & (
   | test(/^io::aligned_buf::tests::/)
   | test(/^io::backend_loop::teardown_tests::/)
   | test(/^io::io_task::tests::/)
+  | test(/^io::waker_relay::tests::miri_/)
 )
 """

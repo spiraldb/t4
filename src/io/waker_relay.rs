@@ -4,10 +4,63 @@ use std::task::Waker;
 #[cfg(test)]
 use crate::io::sync::Arc;
 #[cfg(test)]
-use crate::io::sync::atomic::AtomicBool;
+use crate::io::sync::atomic::{AtomicBool, AtomicUsize};
 use crate::io::sync::atomic::{AtomicU8, Ordering};
 use crate::io::sync::thread;
 use crate::io::sync::{Mutex, catch_foreign_unwind, mpsc};
+
+/// Wraps an internal `t4`-owned [`Waker`] (such as `ClientReads`'s `FuturesUnordered` session task
+/// waker, which only enqueues onto an internal lock-free MPSC list and rings `SessionWaker`'s
+/// nonblocking socketpair) so [`WakerRelay`] delivers it inline on the completing worker thread
+/// without hopping through the detached foreign-waker relay thread.
+#[cfg(any(unix, test))]
+mod inline_waker {
+    use std::mem::ManuallyDrop;
+    use std::sync::Arc;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    pub(super) fn wrap(inner: Waker) -> Waker {
+        let raw = Arc::into_raw(Arc::new(inner)).cast::<()>();
+        // SAFETY: `raw` comes from `Arc::into_raw(Arc<Waker>)`, and `vtable()` upholds
+        // `RawWakerVTable`'s ownership contract on that `Arc<Waker>` across threads.
+        unsafe { Waker::from_raw(RawWaker::new(raw, vtable())) }
+    }
+
+    #[inline]
+    pub(super) fn is_inline_safe(waker: &Waker) -> bool {
+        std::ptr::eq(waker.vtable(), vtable())
+    }
+
+    #[inline(never)]
+    fn vtable() -> &'static RawWakerVTable {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
+        &VTABLE
+    }
+
+    unsafe fn clone_raw(data: *const ()) -> RawWaker {
+        // SAFETY: `data` is a live `Arc<Waker>` pointer owned by the cloned `Waker`.
+        unsafe { Arc::increment_strong_count(data.cast::<Waker>()) };
+        RawWaker::new(data, vtable())
+    }
+
+    unsafe fn wake_raw(data: *const ()) {
+        // SAFETY: `wake` consumes the `Waker`'s owned `Arc<Waker>` reference.
+        let inner = unsafe { Arc::from_raw(data.cast::<Waker>()) };
+        inner.wake_by_ref();
+    }
+
+    unsafe fn wake_by_ref_raw(data: *const ()) {
+        // SAFETY: `data` remains borrowed for the duration of `wake_by_ref`.
+        let inner = ManuallyDrop::new(unsafe { Arc::from_raw(data.cast::<Waker>()) });
+        inner.wake_by_ref();
+    }
+
+    unsafe fn drop_raw(data: *const ()) {
+        // SAFETY: `drop` consumes the `Waker`'s owned `Arc<Waker>` reference.
+        drop(unsafe { Arc::from_raw(data.cast::<Waker>()) });
+    }
+}
 
 enum WakeItem {
     One(Waker),
@@ -45,6 +98,8 @@ pub(crate) struct WakerRelay {
     #[cfg(test)]
     fail_spawn: AtomicBool,
     #[cfg(test)]
+    relayed_count: AtomicUsize,
+    #[cfg(test)]
     exited: Arc<AtomicBool>,
 }
 
@@ -76,6 +131,8 @@ impl WakerRelay {
             channel: Mutex::default(),
             #[cfg(test)]
             fail_spawn: AtomicBool::new(false),
+            #[cfg(test)]
+            relayed_count: AtomicUsize::new(0),
             #[cfg(test)]
             exited: Arc::new(AtomicBool::new(false)),
         }
@@ -147,6 +204,8 @@ impl WakerRelay {
             item.deliver();
             return;
         }
+        #[cfg(test)]
+        self.relayed_count.fetch_add(1, Ordering::Relaxed);
         if let Some(item) = self.try_send(item)
             && matches!(self.try_start(), Ok(true))
         {
@@ -154,11 +213,41 @@ impl WakerRelay {
         }
     }
 
+    #[cfg(any(unix, test))]
+    pub(crate) fn inline_safe_waker(inner: Waker) -> Waker {
+        inline_waker::wrap(inner)
+    }
+
+    #[inline]
+    fn is_inline_safe(waker: &Waker) -> bool {
+        #[cfg(any(unix, test))]
+        {
+            inline_waker::is_inline_safe(waker)
+        }
+        #[cfg(not(any(unix, test)))]
+        {
+            let _ = waker;
+            false
+        }
+    }
+
     pub(crate) fn wake(&self, waker: Waker) {
+        if Self::is_inline_safe(&waker) {
+            waker.wake();
+            return;
+        }
         self.dispatch(WakeItem::One(waker));
     }
 
     pub(crate) fn wake_all(&self, mut wakers: Vec<Waker>) {
+        wakers.retain(|waker| {
+            if Self::is_inline_safe(waker) {
+                waker.wake_by_ref();
+                false
+            } else {
+                true
+            }
+        });
         match wakers.len() {
             0 => {}
             1 => self.dispatch(WakeItem::One(wakers.pop().expect("single waker"))),
@@ -210,6 +299,11 @@ impl WakerRelay {
         Arc::clone(&self.exited)
     }
 
+    #[cfg(test)]
+    pub(crate) fn relayed_count(&self) -> usize {
+        self.relayed_count.load(Ordering::Relaxed)
+    }
+
     #[cfg(all(loom, test, not(feature = "shuttle")))]
     fn started_for_loom() -> (Self, mpsc::Receiver<WakeItem>) {
         let (tx, rx) = mpsc::channel();
@@ -222,6 +316,7 @@ impl WakerRelay {
                 closed: false,
             }),
             fail_spawn: AtomicBool::new(false),
+            relayed_count: AtomicUsize::new(0),
             exited: Arc::new(AtomicBool::new(false)),
         };
         (relay, rx)
@@ -295,6 +390,38 @@ mod tests {
             })));
             assert!(inline_rx.try_recv().is_ok());
             inline.close();
+        });
+    }
+
+    #[test]
+    fn miri_inline_safe_waker_clone_wake_by_ref_wake_and_drop() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            struct Counter(AtomicUsize);
+
+            impl Wake for Counter {
+                fn wake(self: StdArc<Self>) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            let relay = WakerRelay::new("t4-unstarted-miri-relay");
+            let count = StdArc::new(Counter(AtomicUsize::new(0)));
+            let w1 = WakerRelay::inline_safe_waker(Waker::from(StdArc::clone(&count)));
+            let w2 = w1.clone();
+            let w3 = w2.clone();
+            w1.wake_by_ref();
+            drop(w1);
+
+            let worker = thread::spawn(move || {
+                w2.wake_by_ref();
+                w2.wake();
+            });
+            relay.wake_all(vec![w3.clone(), w3]);
+            worker.join().unwrap();
+
+            assert!(!relay.has_thread());
+            assert_eq!(relay.relayed_count(), 0);
+            assert_eq!(count.0.load(Ordering::Relaxed), 5);
         });
     }
 }

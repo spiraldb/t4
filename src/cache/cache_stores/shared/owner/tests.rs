@@ -1117,6 +1117,50 @@ fn cancelled_heap_read_keeps_budget_reserved_until_in_flight_disk_read_drops_mem
         reads.run(&mut cx);
         let _ = reads.take_outgoing().unwrap();
         assert_eq!(reads.heap_output_bytes(), 0);
+
+        // Verify that a warm disk hit served through `ClientReads` (`FuturesUnordered`) wakes the
+        // session task inline on `t4-io-worker` with zero dispatches through `t4-io-waker`.
+        let relayed_before = worker.relayed_read_wakes();
+        reads
+            .take(ClientFrame::StartRead {
+                call: 5,
+                read: 4,
+                path: bytes::Bytes::from_static(b"disk-file"),
+                e_tag: "v1".into(),
+                size: BLOCK_SIZE_U64,
+                range: 0..4096,
+                intent: None,
+                output: None,
+            })
+            .unwrap();
+        reads
+            .take(ClientFrame::Finish { call: 6, read: 4 })
+            .unwrap();
+        let mut served_4k = false;
+        while !served_4k {
+            reads.run(&mut cx);
+            for frame in reads.take_outgoing().unwrap() {
+                if let OwnerFrame::Served {
+                    call: 6,
+                    bytes: Some(bytes),
+                } = frame
+                {
+                    assert_eq!(bytes.len(), 4096);
+                    served_4k = true;
+                }
+            }
+            if !served_4k {
+                crate::io::sync::thread::yield_now();
+            }
+        }
+        assert_eq!(
+            worker.relayed_read_wakes(),
+            relayed_before,
+            "ClientReads disk reads must wake inline without hopping through t4-io-waker"
+        );
+        reads.take(ClientFrame::EndRead { read: 4 }).unwrap();
+        reads.run(&mut cx);
+        let _ = reads.take_outgoing().unwrap();
     });
 }
 

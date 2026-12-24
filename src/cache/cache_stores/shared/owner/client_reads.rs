@@ -29,6 +29,7 @@ use crate::cache::storage::{
     WaitDeadline,
 };
 use crate::io::error::Result;
+use crate::io::waker_relay::WakerRelay;
 
 pub(super) struct ClientReads<'c> {
     cache: &'c ObjectCache,
@@ -143,6 +144,7 @@ impl<'c> ClientReads<'c> {
                 let slot = Rc::new(RefCell::new(ReadTaskSlot {
                     future: Some(served.serve(start).boxed_local()),
                     waker: None,
+                    inline_waker: None,
                 }));
                 self.tasks.push(ReadTask(Rc::clone(&slot)));
                 let inbox = ReadInbox {
@@ -301,6 +303,7 @@ impl Drop for HeapOutputGuard {
 struct ReadTaskSlot<'c> {
     future: Option<LocalBoxFuture<'c, ()>>,
     waker: Option<Waker>,
+    inline_waker: Option<(Waker, Waker)>,
 }
 
 struct ReadTask<'c>(Rc<RefCell<ReadTaskSlot<'c>>>);
@@ -310,14 +313,34 @@ impl Future for ReadTask<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let mut slot = self.0.borrow_mut();
-        let Some(future) = slot.future.as_mut() else {
+        if slot.future.is_none() {
             slot.waker = None;
+            slot.inline_waker = None;
             return Poll::Ready(());
+        }
+        // Wrap `FuturesUnordered`'s child task waker as inline-safe so worker threads (`t4-io-worker`,
+        // `t4-disk-writer`, `t4-get-waker`) enqueue ready session tasks and ring `SessionWaker`
+        // directly without an extra foreign-waker relay thread hop.
+        let task_waker = match &slot.inline_waker {
+            Some((raw, wrapped)) if raw.will_wake(cx.waker()) => wrapped.clone(),
+            _ => {
+                let wrapped = WakerRelay::inline_safe_waker(cx.waker().clone());
+                slot.inline_waker = Some((cx.waker().clone(), wrapped.clone()));
+                wrapped
+            }
         };
-        match future.as_mut().poll(cx) {
+        let mut inner_cx = Context::from_waker(&task_waker);
+        let poll = slot
+            .future
+            .as_mut()
+            .expect("checked Some")
+            .as_mut()
+            .poll(&mut inner_cx);
+        match poll {
             Poll::Ready(()) => {
                 slot.future = None;
                 slot.waker = None;
+                slot.inline_waker = None;
                 Poll::Ready(())
             }
             Poll::Pending => {
@@ -407,6 +430,7 @@ impl ReadInbox<'_> {
         };
         let (future, waker) = {
             let mut slot = task.borrow_mut();
+            slot.inline_waker = None;
             (slot.future.take(), slot.waker.take())
         };
         drop(future);

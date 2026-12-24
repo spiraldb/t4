@@ -190,6 +190,11 @@ impl IoWorker {
             .pause_next()
     }
 
+    #[cfg(all(unix, test))]
+    pub(crate) fn relayed_read_wakes(&self) -> usize {
+        self.read_waker.relayed_count()
+    }
+
     #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
     fn start<D: IoDriver>(
         queue_depth: NonZeroU32,
