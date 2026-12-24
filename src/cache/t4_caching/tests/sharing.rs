@@ -1327,10 +1327,12 @@ fn a_size_probe_replays_other_paths_after_reconnect() {
         drop(first);
         wait_until(|| old.owner_gone(), "first owner disconnects");
         let next = build();
-        block_on(
-            next.cache_store()
-                .admit_written(b"changed", "v1", 64, &[file_bytes(64, 1)]),
-        );
+        block_on(next.cache_store().local_cache().unwrap().admit_written(
+            b"changed",
+            "v1",
+            64,
+            &[file_bytes(64, 1)],
+        ));
         put(inner.as_ref(), &path, &file_bytes(64, 2));
         block_on(client.head(&path)).unwrap();
         assert_eq!(client.unconfirmed_client_retirements(), 1);

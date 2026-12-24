@@ -180,7 +180,7 @@ impl Network {
         loop {
             match self
                 .gets
-                .turn(
+                .try_turn(
                     blocks.file(),
                     blocks.range(),
                     blocks.race(),
@@ -188,6 +188,7 @@ impl Network {
                     wait,
                 )
                 .await
+                .map_err(R::cache_error)?
             {
                 GetTurn::Send { place, joined } => return Ok(Some((place, joined))),
                 GetTurn::Joined(get) => match get.wait_bytes(wait).await {

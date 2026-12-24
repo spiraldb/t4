@@ -415,12 +415,8 @@ impl Tiers {
         if let Some(version) = self.paths.find(path, e_tag, size) {
             return Ok(version);
         }
-        let mut changes = self
-            .disk
-            .as_ref()
-            .and_then(|disk| disk.files.log())
-            .map(|log| log.changes());
-        let (version, named_here) = self.paths.name(path, e_tag, size);
+        let mut changes = self.log_changes();
+        let (version, named_here, _retired) = self.paths.name_for_write(path, e_tag, size);
         if named_here && let Some(log) = &mut changes {
             log.record_path(path, e_tag, version, &self.paths);
         }
@@ -441,9 +437,6 @@ impl Tiers {
         size: u64,
     ) -> std::result::Result<FileVersion, UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
-        if let Some(version) = self.paths.find(path, e_tag, size) {
-            return Ok(version);
-        }
         let mut changes = self.log_changes();
         let (version, named_here, mut retired) = self.paths.name_for_write(path, e_tag, size);
         if let Some(log) = &mut changes {
@@ -463,7 +456,11 @@ impl Tiers {
         let mut changes = self.log_changes();
         let mut retired = self.paths.forget(path, scope);
         if let Some(log) = &changes {
-            log.collect_path(path, scope, &mut retired);
+            log.collect_path_with(path, scope, |id| {
+                if !retired.contains(&id) {
+                    retired.push(id);
+                }
+            });
         }
         self.retire_versions_locked(&retired, changes.as_mut());
     }
@@ -488,7 +485,12 @@ impl Tiers {
         size: u64,
         ticket: Option<u64>,
     ) -> Option<FileVersion> {
-        let e_tag = PathTable::cacheable(path, Some(e_tag), size).ok()?;
+        let Ok(e_tag) = PathTable::cacheable(path, Some(e_tag), size) else {
+            if ticket.is_some() {
+                self.paths.cancel_write_admission(path);
+            }
+            return None;
+        };
         let mut changes = self.log_changes();
         let (version, mut retired) = self.paths.replace_for_write(path, e_tag, size, ticket)?;
         if let Some(log) = &mut changes {
@@ -509,14 +511,11 @@ impl Tiers {
         retired: &[FileVersionId],
         mut changes: Option<&mut super::persistence::LogChanges<'_>>,
     ) {
-        if retired.is_empty() {
-            return;
-        }
         for &id in retired {
             self.blocks
                 .remove_version_with(id, |block, location| match location {
                     Location::Memory(chunk) => {
-                        if let Some(held) = self.memory.pin_for_retire(chunk, block) {
+                        if let Some(held) = self.memory.read_from_table(chunk, block) {
                             held.unpublish();
                         }
                     }

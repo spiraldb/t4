@@ -577,20 +577,6 @@ impl LogChanges<'_> {
     /// FIFO eviction drops the lookup entry before its disk blocks leave the log. Both the
     /// latest queued `Path` and any older version still at the tail of `<log>` on disk are
     /// inspected so an unflushed provisional `Path` never hides a persisted version's blocks.
-    #[cfg(any(unix, feature = "object-store"))]
-    pub(in crate::cache::storage) fn collect_path(
-        &self,
-        path: &[u8],
-        scope: crate::cache::storage::PathRetirement<'_>,
-        retired: &mut Vec<FileVersionId>,
-    ) {
-        self.collect_path_with(path, scope, |id| {
-            if !retired.contains(&id) {
-                retired.push(id);
-            }
-        });
-    }
-
     pub(in crate::cache::storage) fn collect_path_with(
         &self,
         path: &[u8],
@@ -646,11 +632,11 @@ impl LogChanges<'_> {
             return true;
         };
         if append.state == AppendState::Sealed {
-            if !retired.is_empty() {
-                append.mark_failed(cache_files);
-                return false;
-            }
-            return true;
+            // `seal()` already cleared path metadata (`base_paths` / `logged_paths`), so even a
+            // FIFO-evicted path whose `retired` slice is empty may still reside in `<log>` on disk
+            // (`MC-39`). Any post-shutdown path retirement or write therefore invalidates `<log>`.
+            append.mark_failed(cache_files);
+            return false;
         }
         if append.accepts_entries() {
             let mut retired_known = false;
@@ -1171,8 +1157,15 @@ mod tests {
         let paths = PathTable::new();
         let mut changes = log.changes();
         let mut retired = Vec::new();
-        changes.collect_path(
-            b"a",
+        let collect = |changes: &LogChanges<'_>, scope, retired: &mut Vec<FileVersionId>| {
+            changes.collect_path_with(b"a", scope, |id| {
+                if !retired.contains(&id) {
+                    retired.push(id);
+                }
+            });
+        };
+        collect(
+            &changes,
             PathRetirement::ExceptVersion {
                 e_tag: "one",
                 size: 64,
@@ -1180,8 +1173,8 @@ mod tests {
             &mut retired,
         );
         assert!(retired.is_empty());
-        changes.collect_path(
-            b"a",
+        collect(
+            &changes,
             PathRetirement::ExceptVersion {
                 e_tag: "one",
                 size: 65,
@@ -1199,20 +1192,20 @@ mod tests {
         changes.path(b"a", "two", next);
         changes.add(BlockKey::new(next.id(), 0), chunk);
         retired.clear();
-        changes.collect_path(b"a", PathRetirement::OnlyETag("one"), &mut retired);
+        collect(&changes, PathRetirement::OnlyETag("one"), &mut retired);
         assert!(retired.is_empty());
-        changes.collect_path(b"a", PathRetirement::OnlyETag("two"), &mut retired);
+        collect(&changes, PathRetirement::OnlyETag("two"), &mut retired);
         assert_eq!(retired, [next.id()]);
         changes.free(next.id(), chunk);
         changes.retire_versions(&retired);
         changes.path(b"a", "three", last);
         retired.clear();
-        changes.collect_path(b"a", PathRetirement::All, &mut retired);
+        collect(&changes, PathRetirement::All, &mut retired);
         assert_eq!(retired, [last.id()]);
         changes.retire_versions(&retired);
         changes.flush_for_batch(&paths, &[]).unwrap();
         retired.clear();
-        changes.collect_path(b"a", PathRetirement::All, &mut retired);
+        collect(&changes, PathRetirement::All, &mut retired);
         assert!(retired.is_empty());
         assert!(!changes.knows_version(next.id()));
         assert!(!changes.knows_version(last.id()));

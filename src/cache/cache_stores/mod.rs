@@ -85,22 +85,6 @@ pub(super) trait CacheStore: Send + Sync {
             .try_read_memory(path, e_tag, size, range)
     }
 
-    /// Best-effort write-through admission for an object whose bytes are already committed
-    /// remotely. Multiprocess shared-mode clients treat this as a best-effort no-op in v1.
-    #[cfg(all(unix, test, feature = "object-store"))]
-    fn admit_written<'s>(
-        &'s self,
-        path: &'s [u8],
-        e_tag: &'s str,
-        size: u64,
-        pieces: &'s [Bytes],
-    ) -> BoxFuture<'s, ()> {
-        match self.local_cache() {
-            Some(cache) => Box::pin(cache.admit_written(path, e_tag, size, pieces)),
-            None => Box::pin(std::future::ready(())),
-        }
-    }
-
     #[cfg(feature = "object-store")]
     fn begin_write_admission(&self, path: &[u8]) -> Option<u64> {
         Some(self.local_cache()?.begin_write_admission(path))

@@ -110,6 +110,69 @@ impl StripeWord {
     }
 }
 
+#[cfg_attr(verus_only, verus_verify)]
+const UNSTRIPED_OWNER: u32 = 1 << 0;
+#[cfg_attr(verus_only, verus_verify)]
+const STRIPED_OWNER: u32 = 1 << 1;
+
+#[cfg_attr(verus_only, verus_verify)]
+struct TokenOwners;
+
+#[cfg_attr(verus_only, verus_verify)]
+impl TokenOwners {
+    #[cfg(verus_only)]
+    verus_impl! {
+        spec fn valid(w: u32) -> bool {
+            (w & !(UNSTRIPED_OWNER | STRIPED_OWNER)) == 0
+        }
+
+        spec fn holds_token(w: u32) -> bool {
+            w != 0
+        }
+
+        // Regardless of whether the unstriped slice or the striped generation releases first,
+        // clearing both bits from `UNSTRIPED_OWNER | STRIPED_OWNER` returns the shared budget
+        // token to `free_tokens` on the second clear and never on the first.
+        proof fn shared_token_conserved()
+            by (bit_vector)
+            ensures ({
+                let both = UNSTRIPED_OWNER | STRIPED_OWNER;
+                let after_u = both & !UNSTRIPED_OWNER;
+                let after_u_then_s = after_u & !STRIPED_OWNER;
+                let after_s = both & !STRIPED_OWNER;
+                let after_s_then_u = after_s & !UNSTRIPED_OWNER;
+                &&& both != UNSTRIPED_OWNER && after_u == STRIPED_OWNER && after_u_then_s == 0
+                &&& both != STRIPED_OWNER && after_s == UNSTRIPED_OWNER && after_s_then_u == 0
+            }),
+        {}
+    }
+
+    #[inline]
+    #[cfg_attr(verus_only, verus_spec(freed =>
+        requires Self::valid(prev), (prev & owner) != 0,
+            owner == UNSTRIPED_OWNER || owner == STRIPED_OWNER,
+        ensures
+            Self::valid(prev & !owner),
+            ((prev & !owner) & owner) == 0,
+            freed == (prev == owner),
+            freed <==> !Self::holds_token(prev & !owner),
+    ))]
+    fn releases_last(prev: u32, owner: u32) -> bool {
+        let freed = prev == owner;
+        #[cfg(verus_only)]
+        proof! {
+            assert(Self::valid(prev & !owner) && ((prev & !owner) & owner) == 0
+                && (freed <==> (prev & !owner) == 0)) by (bit_vector)
+                requires
+                    (prev & !(UNSTRIPED_OWNER | STRIPED_OWNER)) == 0,
+                    (prev & owner) != 0,
+                    owner == UNSTRIPED_OWNER || owner == STRIPED_OWNER,
+                    freed == (prev == owner);
+        }
+        freed
+    }
+}
+
 /// One 128-byte cache line of 32 per-chunk atomic hold words within a reader stripe.
 #[repr(align(128))]
 struct StripeWordBlock([AtomicU32; Self::WORDS]);
@@ -171,9 +234,6 @@ impl ChunkCtrl {
     const STRIPED: u32 = 2;
     const DRAINING: u32 = 3;
 
-    const UNSTRIPED_OWNER: u32 = 1 << 0;
-    const STRIPED_OWNER: u32 = 1 << 1;
-
     fn new() -> Self {
         Self {
             phase: AtomicU32::new(Self::UNSTRIPED),
@@ -218,8 +278,6 @@ impl CallerPins {
     #[cfg(not(all(loom, test)))]
     pub(super) const STRIPE_COUNT: usize = 32;
     pub(super) const UNSTRIPED_SLICE: u8 = u8::MAX;
-    const _STRIPE_MASK_FITS_U32: () = assert!(Self::STRIPE_COUNT <= u32::BITS as usize);
-    const _STRIPE_FITS_SENTINEL: () = assert!(Self::STRIPE_COUNT < Self::UNSTRIPED_SLICE as usize);
 
     pub(super) fn new(chunk_count: u32) -> Self {
         let reserved = (chunk_count / 8).max(1);
@@ -264,17 +322,32 @@ impl CallerPins {
     ///
     /// # Safety
     ///
-    /// `this` must point to a live `CallerPins` whose `chunk` currently has
-    /// `ChunkCtrl::UNSTRIPED_OWNER` set on `token_owners`.
+    /// `this` must point to a live `CallerPins` whose `chunk` currently has `UNSTRIPED_OWNER` set
+    /// on `token_owners`.
     #[inline]
     pub(super) unsafe fn release_unstriped_raw(this: *const Self, chunk: ChunkId) {
         let ctrl: *const ChunkCtrl = unsafe { &raw const (*this).ctrls[chunk.index() as usize] };
-        let prev = unsafe { &(*ctrl).token_owners }
-            .fetch_and(!ChunkCtrl::UNSTRIPED_OWNER, Ordering::AcqRel);
-        debug_assert_ne!(prev & ChunkCtrl::UNSTRIPED_OWNER, 0);
-        if prev == ChunkCtrl::UNSTRIPED_OWNER {
+        let prev = unsafe { &(*ctrl).token_owners }.fetch_and(!UNSTRIPED_OWNER, Ordering::AcqRel);
+        debug_assert_ne!(prev & UNSTRIPED_OWNER, 0);
+        if TokenOwners::releases_last(prev, UNSTRIPED_OWNER) {
             unsafe { &(*this).free_tokens }.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// Clears `STRIPED_OWNER` and resets `phase` back to `UNSTRIPED` once a chunk's enabled
+    /// stripes have finished draining, returning `true` when no concurrent `UNSTRIPED_OWNER` slice
+    /// still shares the chunk's budget token.
+    ///
+    /// # Safety
+    ///
+    /// `ctrl` must point to a live `ChunkCtrl` currently in `DRAINING` with `STRIPED_OWNER` set.
+    #[inline]
+    unsafe fn finish_striped_drain_raw(ctrl: *const ChunkCtrl) -> bool {
+        let prev_owners =
+            unsafe { &(*ctrl).token_owners }.fetch_and(!STRIPED_OWNER, Ordering::AcqRel);
+        debug_assert_ne!(prev_owners & STRIPED_OWNER, 0);
+        unsafe { &(*ctrl).phase }.store(ChunkCtrl::UNSTRIPED, Ordering::Release);
+        TokenOwners::releases_last(prev_owners, STRIPED_OWNER)
     }
 
     /// Fast path for `MemoryPool::read`: acquires a stripe-local hold on `chunk` for `block` with
@@ -403,11 +476,7 @@ impl CallerPins {
             // SAFETY: Winning the final drain token grants exclusive ownership of the chunk's
             // promotion keepalive until `PinnedMemorySlice::drop` decrements `Arc<PoolInner>`.
             on_unpin(chunk);
-            let prev_owners = unsafe { &(*ctrl).token_owners }
-                .fetch_and(!ChunkCtrl::STRIPED_OWNER, Ordering::AcqRel);
-            debug_assert_ne!(prev_owners & ChunkCtrl::STRIPED_OWNER, 0);
-            unsafe { &(*ctrl).phase }.store(ChunkCtrl::UNSTRIPED, Ordering::Release);
-            if prev_owners == ChunkCtrl::STRIPED_OWNER {
+            if unsafe { Self::finish_striped_drain_raw(ctrl) } {
                 unsafe { &(*this).free_tokens }.fetch_add(1, Ordering::Release);
             }
         }
@@ -491,6 +560,10 @@ impl CallerPins {
                         && self.free_tokens.load(Ordering::Acquire) == 0
                         && !self.has_idle_in_next_window(chunk)
                     {
+                        // Re-check with `Acquire` after observing `free_tokens == 0`: if a sibling
+                        // promoter concurrently consumed the last token for this same chunk, its
+                        // `UNSTRIPED -> ENABLING` transition happened-before the token CAS, so we
+                        // loop and join its stripe instead of returning `Exhausted`.
                         if ctrl.phase.load(Ordering::Acquire) != ChunkCtrl::UNSTRIPED
                             || ctrl.token_owners.load(Ordering::Acquire) != 0
                         {
@@ -519,16 +592,15 @@ impl CallerPins {
                         }
                         on_adopted(chunk);
                         ctrl.warmed.store(true, Ordering::Relaxed);
-                        ctrl.token_owners
-                            .store(ChunkCtrl::UNSTRIPED_OWNER, Ordering::Release);
+                        ctrl.token_owners.store(UNSTRIPED_OWNER, Ordering::Release);
                         ctrl.phase.store(ChunkCtrl::UNSTRIPED, Ordering::Release);
                         return PromoteOutcome::AdoptedUnstriped;
                     }
                     let shared_token = ctrl
                         .token_owners
                         .compare_exchange(
-                            ChunkCtrl::UNSTRIPED_OWNER,
-                            ChunkCtrl::UNSTRIPED_OWNER | ChunkCtrl::STRIPED_OWNER,
+                            UNSTRIPED_OWNER,
+                            UNSTRIPED_OWNER | STRIPED_OWNER,
                             Ordering::AcqRel,
                             Ordering::Acquire,
                         )
@@ -538,9 +610,8 @@ impl CallerPins {
                             ctrl.phase.store(ChunkCtrl::UNSTRIPED, Ordering::Release);
                             return PromoteOutcome::Exhausted;
                         }
-                        let prev_owners = ctrl
-                            .token_owners
-                            .fetch_or(ChunkCtrl::STRIPED_OWNER, Ordering::AcqRel);
+                        let prev_owners =
+                            ctrl.token_owners.fetch_or(STRIPED_OWNER, Ordering::AcqRel);
                         debug_assert_eq!(prev_owners, 0);
                     }
                     on_adopted(chunk);
@@ -572,12 +643,6 @@ impl CallerPins {
     pub(super) fn drain_chunk(&self, chunk: ChunkId, on_unpin: impl FnOnce(ChunkId)) {
         // Order the PUBLISHED clear before the phase load, even if it reads UNSTRIPED.
         crate::io::sync::atomic::fence(Ordering::SeqCst);
-        self.drain_chunk_after_fence(chunk, on_unpin);
-    }
-
-    /// Same as [`Self::drain_chunk`] when the caller has already executed a `SeqCst` fence after
-    /// clearing `ChunkTable::PUBLISHED` (`ChunkTable::unpublish` returning `true`).
-    pub(super) fn drain_chunk_after_fence(&self, chunk: ChunkId, on_unpin: impl FnOnce(ChunkId)) {
         let ctrl = &self.ctrls[chunk.index() as usize];
         loop {
             match ctrl.phase.load(Ordering::Acquire) {
@@ -596,12 +661,9 @@ impl CallerPins {
                     {
                         if self.disable_all_stripes(chunk, ctrl) {
                             on_unpin(chunk);
-                            let prev_owners = ctrl
-                                .token_owners
-                                .fetch_and(!ChunkCtrl::STRIPED_OWNER, Ordering::AcqRel);
-                            debug_assert_ne!(prev_owners & ChunkCtrl::STRIPED_OWNER, 0);
-                            ctrl.phase.store(ChunkCtrl::UNSTRIPED, Ordering::Release);
-                            if prev_owners == ChunkCtrl::STRIPED_OWNER {
+                            // SAFETY: `ctrl` was just transitioned to `DRAINING` with zero active
+                            // stripe readers, so `STRIPED_OWNER` is exclusively ours to clear.
+                            if unsafe { Self::finish_striped_drain_raw(ctrl) } {
                                 self.free_tokens.fetch_add(1, Ordering::Release);
                             }
                         }
@@ -716,12 +778,9 @@ impl CallerPins {
                 // Donor had 0 striped readers: release its physical ChunkTable hold first, then
                 // reuse its token directly unless a live unstriped slice still shares it.
                 on_unpin(candidate);
-                let prev_owners = ctrl
-                    .token_owners
-                    .fetch_and(!ChunkCtrl::STRIPED_OWNER, Ordering::AcqRel);
-                debug_assert_ne!(prev_owners & ChunkCtrl::STRIPED_OWNER, 0);
-                ctrl.phase.store(ChunkCtrl::UNSTRIPED, Ordering::Release);
-                if prev_owners == ChunkCtrl::STRIPED_OWNER {
+                // SAFETY: `candidate` was just transitioned to `DRAINING` with zero active stripe
+                // readers, so `STRIPED_OWNER` is exclusively ours to clear.
+                if unsafe { Self::finish_striped_drain_raw(ctrl) } {
                     return true;
                 }
             }
@@ -766,7 +825,7 @@ impl CallerPins {
     }
 
     fn appears_idle(&self, chunk: ChunkId, ctrl: &ChunkCtrl) -> bool {
-        if ctrl.token_owners.load(Ordering::Relaxed) & ChunkCtrl::UNSTRIPED_OWNER != 0 {
+        if ctrl.token_owners.load(Ordering::Relaxed) & UNSTRIPED_OWNER != 0 {
             return false;
         }
         let mut mask = ctrl.enabled_mask.load(Ordering::Relaxed);
@@ -802,7 +861,7 @@ impl CallerPins {
                 let unstriped = self.ctrls[chunk.index() as usize]
                     .token_owners
                     .load(Ordering::Acquire)
-                    & ChunkCtrl::UNSTRIPED_OWNER
+                    & UNSTRIPED_OWNER
                     != 0;
                 unstriped
                     || self.stripes.iter().any(|stripe| {
@@ -826,6 +885,9 @@ impl CallerPins {
         self.limit
     }
 }
+
+const _: () = assert!(CallerPins::STRIPE_COUNT <= u32::BITS as usize);
+const _: () = assert!(CallerPins::STRIPE_COUNT < CallerPins::UNSTRIPED_SLICE as usize);
 
 #[cfg(all(test, not(loom)))]
 mod tests {
@@ -1543,6 +1605,103 @@ mod loom_tests {
             assert_eq!(table_holds.load(LoomOrdering::Acquire), 0);
             assert_eq!(pins.free_tokens.load(Ordering::Acquire), pins.limit());
             assert_eq!(pins.ctrls[0].token_owners.load(Ordering::Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn loom_caller_pins_second_stripe_join_races_idle_reclaim() {
+        loom::model(|| {
+            // `chunk_count = 2` => `limit = 1`. Park chunk 0 idle on stripe 0 (`table_holds = 1`),
+            // then race a stripe-1 joiner on chunk 0 (`STRIPED -> ENABLING`) against chunk 1
+            // attempting `try_reclaim_idle_chunk`.
+            let pins = Arc::new(CallerPins::new(2));
+            pins.warm_for_test(ChunkId::new(0));
+            pins.warm_for_test(ChunkId::new(1));
+            let table_holds = Arc::new(LoomAtomicU32::new(1));
+
+            let PromoteOutcome::AdoptedAndStriped { stripe: s0 } = pins.try_promote_or_join(
+                ChunkId::new(0),
+                block(1),
+                0,
+                |_| true,
+                |_| {},
+                |_| {
+                    table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                },
+            ) else {
+                panic!("initial promotion must adopt");
+            };
+            pins.release_striped(s0, ChunkId::new(0), |_| {
+                table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+            });
+
+            // Thread A holds a fresh `ChunkPin` on chunk 0 (`+1`) and joins stripe 1.
+            table_holds.fetch_add(1, LoomOrdering::AcqRel);
+            let p_join = Arc::clone(&pins);
+            let h_join = Arc::clone(&table_holds);
+            let joiner = thread::spawn(move || {
+                match p_join.try_promote_or_join(
+                    ChunkId::new(0),
+                    block(1),
+                    1,
+                    |_| true,
+                    |_| {},
+                    |_| {
+                        h_join.fetch_sub(1, LoomOrdering::AcqRel);
+                    },
+                ) {
+                    PromoteOutcome::AdoptedAndStriped { stripe } => {
+                        p_join.release_striped(stripe, ChunkId::new(0), |_| {
+                            h_join.fetch_sub(1, LoomOrdering::AcqRel);
+                        });
+                    }
+                    PromoteOutcome::JoinedExisting { stripe } => {
+                        h_join.fetch_sub(1, LoomOrdering::AcqRel);
+                        p_join.release_striped(stripe, ChunkId::new(0), |_| {
+                            h_join.fetch_sub(1, LoomOrdering::AcqRel);
+                        });
+                    }
+                    PromoteOutcome::Exhausted => {
+                        h_join.fetch_sub(1, LoomOrdering::AcqRel);
+                    }
+                    PromoteOutcome::AdoptedUnstriped => unreachable!("chunk pre-warmed"),
+                }
+            });
+
+            // Thread B holds a `ChunkPin` on chunk 1 (`+1`) and tries to reclaim idle chunk 0.
+            table_holds.fetch_add(1, LoomOrdering::AcqRel);
+            match pins.try_promote_or_join(
+                ChunkId::new(1),
+                block(2),
+                0,
+                |_| true,
+                |_| {},
+                |_| {
+                    table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                },
+            ) {
+                PromoteOutcome::AdoptedAndStriped { stripe } => {
+                    pins.release_striped(stripe, ChunkId::new(1), |_| {
+                        table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                    });
+                }
+                PromoteOutcome::Exhausted => {
+                    table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                }
+                PromoteOutcome::AdoptedUnstriped | PromoteOutcome::JoinedExisting { .. } => {
+                    unreachable!()
+                }
+            }
+
+            joiner.join().unwrap();
+            for id in [0u32, 1] {
+                pins.drain_chunk(ChunkId::new(id), |_| {
+                    table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                });
+            }
+            assert_eq!(pins.pinned_chunks(), 0);
+            assert_eq!(table_holds.load(LoomOrdering::Acquire), 0);
+            assert_eq!(pins.free_tokens.load(Ordering::Acquire), pins.limit());
         });
     }
 }

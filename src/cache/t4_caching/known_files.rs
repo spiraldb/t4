@@ -621,13 +621,26 @@ impl KnownFiles {
         key: &[u8],
         entry: Option<KnownEntry>,
     ) -> Option<KnownEntry> {
-        let previous = match entry {
+        let retained_listed = match &entry {
+            Some(KnownEntry::Verified { listed, .. }) => listed.as_ref().map(Arc::as_ptr),
+            Some(KnownEntry::Listed(listed)) => Some(Arc::as_ptr(listed)),
+            None => None,
+        };
+        let mut previous = match entry {
             Some(entry) => self.metas.insert_observed(key, |obs| {
                 entry.set_live_observation(obs);
                 entry
             }),
             None => self.metas.remove(key),
         };
+        if let Some(KnownEntry::Verified { listed, .. }) = &mut previous
+            && retained_listed.is_some()
+            && listed.as_ref().map(Arc::as_ptr) == retained_listed
+        {
+            // Keep a promoted `listed` handle's fresh live observation intact across both
+            // `clear_live` below and `KnownEntry::drop` when `previous` drops after unlock.
+            *listed = None;
+        }
         if let Some(entry) = &previous {
             entry.clear_live();
         }
@@ -1336,6 +1349,103 @@ mod unit_tests {
                 known.get(&keep).is_none(),
                 "cold HEAD started before overflowed error must not install stale entry"
             );
+        });
+    }
+
+    #[test]
+    fn promoted_listed_retains_live_fast_path_across_compatible_refresh_and_oversized_etag_cancels_ticket()
+     {
+        use std::num::NonZeroU32;
+        use std::time::Duration;
+
+        use crate::cache::cache_stores::{InProcessCacheStore, TierSettings};
+        use crate::io::file_system::FileSystem;
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let mut tiers = TierSettings::new(
+                FileSystem::default(),
+                NonZeroU32::new(2).unwrap(),
+                Vec::new(),
+                None,
+                NonZeroU32::MIN,
+                false,
+                None,
+            );
+            let store: Arc<dyn CacheStore> =
+                Arc::new(InProcessCacheStore::open(&mut tiers).unwrap());
+            let known = KnownFiles::new(NonZeroUsize::new(8).unwrap(), Arc::downgrade(&store));
+
+            // 1. `CR-D-68`: `open_listed` handle promoted to `Verified`, then refreshed by a
+            //    listing/GET carrying the same `(e_tag, size)` with a newer `last_modified` must
+            //    retain `is_live_verified()` after `remember_slow` drops the displaced entry.
+            let path = Path::from("cr-d-68");
+            let listed = Arc::new(KnownFile::from(ObjectMeta {
+                location: path.clone(),
+                size: 512,
+                e_tag: Some("same-etag".into()),
+                last_modified: std::time::UNIX_EPOCH.into(),
+                version: None,
+            }));
+            let handle_file = known.remember_listed(Arc::clone(&listed));
+            assert!(!handle_file.is_live_verified());
+
+            let initial_verified = Arc::new(KnownFile::from(ObjectMeta {
+                location: path.clone(),
+                size: 512,
+                e_tag: Some("same-etag".into()),
+                last_modified: std::time::UNIX_EPOCH.into(),
+                version: None,
+            }));
+            let before1 = known.before(&path);
+            known.remember(&initial_verified, &before1);
+            assert!(
+                handle_file.is_live_verified(),
+                "listed handle must promote onto live L1 fast path"
+            );
+
+            let refreshed_verified = Arc::new(KnownFile::from(ObjectMeta {
+                location: path.clone(),
+                size: 512,
+                e_tag: Some("same-etag".into()),
+                last_modified: (std::time::UNIX_EPOCH + Duration::from_secs(60)).into(),
+                version: None,
+            }));
+            let before2 = known.before_listing();
+            known.remember(&refreshed_verified, &before2);
+            assert!(
+                handle_file.is_live_verified(),
+                "compatible metadata refresh must not clear promoted listed handle's live marker"
+            );
+
+            // 2. Oversized returned ETag during `finish_write_admission` must cancel the cache's
+            //    `ProvisionalVersions` ticket rather than leaking an active track across paths.
+            let oversized_etag = "x".repeat(crate::cache::storage::PathTable::MAX_ETAG_LEN + 1);
+            for idx in 0..3 {
+                let p = Path::from(format!("oversized-{idx}"));
+                let mut guard = known.begin_write_admission(&p);
+                let (ticket, cache_ticket) = guard.disarm();
+                assert!(
+                    known
+                        .finish_write_admission(
+                            &p,
+                            &store,
+                            ticket,
+                            cache_ticket,
+                            &oversized_etag,
+                            64,
+                        )
+                        .is_none()
+                );
+            }
+            let valid_path = Path::from("valid-after-oversized");
+            let mut guard = known.begin_write_admission(&valid_path);
+            let (ticket, cache_ticket) = guard.disarm();
+            assert!(
+                known
+                    .finish_write_admission(&valid_path, &store, ticket, cache_ticket, "ok-v1", 64)
+                    .is_some()
+            );
+            assert_eq!(known.active_admissions.load(Ordering::Acquire), 0);
         });
     }
 }

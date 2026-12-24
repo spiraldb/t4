@@ -40,7 +40,6 @@ struct RelayChannel {
 pub(crate) struct WakerRelay {
     thread_name: &'static str,
     inline: bool,
-    fallback_inline: bool,
     state: AtomicU8,
     channel: Mutex<RelayChannel>,
     #[cfg(test)]
@@ -55,27 +54,20 @@ impl WakerRelay {
     const CLOSED: u8 = 2;
 
     pub(crate) fn new(thread_name: &'static str) -> Self {
-        Self::build(thread_name, false, false)
-    }
-
-    /// Falls back to inline panic-isolated delivery if closed or unable to spawn/send so admitted
-    /// callers never lose a required turn notification.
-    pub(crate) fn new_with_inline_fallback(thread_name: &'static str) -> Self {
-        Self::build(thread_name, false, true)
+        Self::build(thread_name, false)
     }
 
     /// Delivers wakers inline with panic isolation (used in deterministic zero-thread simulation,
     /// Shuttle model checking, and standalone unit tests without a worker thread).
     #[cfg(any(test, feature = "shuttle", feature = "simulation"))]
     pub(crate) fn inline() -> Self {
-        Self::build("", true, true)
+        Self::build("", true)
     }
 
-    fn build(thread_name: &'static str, inline: bool, fallback_inline: bool) -> Self {
+    fn build(thread_name: &'static str, inline: bool) -> Self {
         Self {
             thread_name,
             inline,
-            fallback_inline,
             state: AtomicU8::new(if inline {
                 Self::STARTED
             } else {
@@ -152,19 +144,10 @@ impl WakerRelay {
             item.deliver();
             return;
         }
-        if let Some(item) = self.try_send(item) {
-            let unstarted = if matches!(self.try_start(), Ok(true)) {
-                self.try_send(item)
-            } else {
-                Some(item)
-            };
-            if let Some(item) = unstarted {
-                if self.fallback_inline {
-                    item.deliver();
-                } else {
-                    drop(item);
-                }
-            }
+        if let Some(item) = self.try_send(item)
+            && matches!(self.try_start(), Ok(true))
+        {
+            let _ = self.try_send(item);
         }
     }
 
@@ -223,12 +206,11 @@ impl WakerRelay {
     }
 
     #[cfg(all(loom, test, not(feature = "shuttle")))]
-    fn started_for_loom(fallback_inline: bool) -> (Self, mpsc::Receiver<WakeItem>) {
+    fn started_for_loom() -> (Self, mpsc::Receiver<WakeItem>) {
         let (tx, rx) = mpsc::channel();
         let relay = Self {
             thread_name: "t4-loom-relay",
             inline: false,
-            fallback_inline,
             state: AtomicU8::new(Self::STARTED),
             channel: Mutex::new(RelayChannel {
                 tx: Some(tx),
@@ -351,54 +333,35 @@ mod loom_tests {
     }
 
     #[test]
-    fn loom_wake_batch_or_inline_and_wake_racing_close_deliver_batch_once() {
+    fn loom_wake_batch_and_wake_racing_close_deliver_at_most_once() {
         loom::model(|| {
-            let (fallback_relay, rx1) = WakerRelay::started_for_loom(true);
-            let (drop_relay, rx2) = WakerRelay::started_for_loom(false);
-            let fallback_relay = StdArc::new(fallback_relay);
-            let drop_relay = StdArc::new(drop_relay);
+            let (relay, rx) = WakerRelay::started_for_loom();
+            let relay = StdArc::new(relay);
             let (b1_tracker, b1) = CountingWaker::new();
             let (b2_tracker, b2) = CountingWaker::new();
             let (single_tracker, single) = CountingWaker::new();
 
-            let producer_fallback = StdArc::clone(&fallback_relay);
-            let producer_drop = StdArc::clone(&drop_relay);
+            let producer_relay = StdArc::clone(&relay);
             let producer = loom_thread::spawn(move || {
-                producer_fallback.wake_all(vec![b1, b2]);
-                producer_drop.wake(single);
+                producer_relay.wake_all(vec![b1, b2]);
+                producer_relay.wake(single);
             });
 
-            let closer_fallback = StdArc::clone(&fallback_relay);
-            let closer_drop = StdArc::clone(&drop_relay);
+            let closer_relay = StdArc::clone(&relay);
             let closer = loom_thread::spawn(move || {
-                closer_fallback.close();
-                closer_drop.close();
+                closer_relay.close();
             });
 
             producer.join().unwrap();
             closer.join().unwrap();
 
-            while let Ok(item) = rx1.try_recv() {
-                item.deliver();
-            }
-            while let Ok(item) = rx2.try_recv() {
+            while let Ok(item) = rx.try_recv() {
                 item.deliver();
             }
 
-            assert_eq!(
-                b1_tracker.wakes(),
-                1,
-                "batch waker 1 must fire exactly once"
-            );
-            assert_eq!(
-                b2_tracker.wakes(),
-                1,
-                "batch waker 2 must fire exactly once"
-            );
-            assert!(
-                single_tracker.wakes() <= 1,
-                "single waker may fire once or drop after close"
-            );
+            assert!(b1_tracker.wakes() <= 1);
+            assert_eq!(b1_tracker.wakes(), b2_tracker.wakes());
+            assert!(single_tracker.wakes() <= 1);
             assert_eq!(StdArc::strong_count(&b1_tracker), 1);
             assert_eq!(StdArc::strong_count(&b2_tracker), 1);
             assert_eq!(StdArc::strong_count(&single_tracker), 1);
@@ -406,9 +369,9 @@ mod loom_tests {
     }
 
     #[test]
-    fn loom_wake_batch_or_inline_with_disconnected_channel_races_close() {
+    fn loom_wake_with_disconnected_channel_races_close_without_inline_call() {
         loom::model(|| {
-            let (relay, rx) = WakerRelay::started_for_loom(true);
+            let (relay, rx) = WakerRelay::started_for_loom();
             drop(rx);
             let relay = StdArc::new(relay);
             let (b1_tracker, b1) = CountingWaker::new();
@@ -427,8 +390,8 @@ mod loom_tests {
             producer.join().unwrap();
             closer.join().unwrap();
 
-            assert_eq!(b1_tracker.wakes(), 1);
-            assert_eq!(b2_tracker.wakes(), 1);
+            assert_eq!(b1_tracker.wakes(), 0);
+            assert_eq!(b2_tracker.wakes(), 0);
             assert_eq!(StdArc::strong_count(&b1_tracker), 1);
             assert_eq!(StdArc::strong_count(&b2_tracker), 1);
         });
@@ -437,31 +400,26 @@ mod loom_tests {
     #[test]
     fn loom_unstarted_spawn_failure_and_inline_relay_race_close() {
         loom::model(|| {
-            let fallback_relay = StdArc::new(WakerRelay::new_with_inline_fallback("t4-loom-fail"));
             let drop_relay = StdArc::new(WakerRelay::new("t4-loom-drop"));
-            fallback_relay.set_fail_spawn(true);
             drop_relay.set_fail_spawn(true);
             let (b1_tracker, b1) = CountingWaker::new();
             let (single_tracker, single) = CountingWaker::new();
 
-            let producer_fallback = StdArc::clone(&fallback_relay);
             let producer_drop = StdArc::clone(&drop_relay);
             let producer = loom_thread::spawn(move || {
-                producer_fallback.wake_all(vec![b1]);
+                producer_drop.wake_all(vec![b1]);
                 producer_drop.wake(single);
             });
 
-            let closer_fallback = StdArc::clone(&fallback_relay);
             let closer_drop = StdArc::clone(&drop_relay);
             let closer = loom_thread::spawn(move || {
-                closer_fallback.close();
                 closer_drop.close();
             });
 
             producer.join().unwrap();
             closer.join().unwrap();
 
-            assert_eq!(b1_tracker.wakes(), 1);
+            assert_eq!(b1_tracker.wakes(), 0);
             assert_eq!(single_tracker.wakes(), 0);
             assert_eq!(StdArc::strong_count(&b1_tracker), 1);
             assert_eq!(StdArc::strong_count(&single_tracker), 1);

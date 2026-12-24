@@ -94,13 +94,6 @@ impl RetiredVersions {
         }
     }
 
-    #[cfg(any(unix, test, feature = "object-store"))]
-    fn extend(&mut self, iter: impl IntoIterator<Item = FileVersionId>) {
-        for id in iter {
-            self.push(id);
-        }
-    }
-
     pub(in crate::cache::storage) fn as_slice(&self) -> &[FileVersionId] {
         if self.spill.is_empty() {
             &self.inline[..self.inline_len as usize]
@@ -146,6 +139,11 @@ impl FileEntry {
     fn is_version(&self, e_tag: &str, size: u64) -> bool {
         &*self.e_tag == e_tag && self.size == size
     }
+
+    #[inline]
+    fn is_live(&self, live_id: Option<FileVersionId>) -> bool {
+        !self.is_ram_only_compacted() || live_id == Some(self.id)
+    }
 }
 
 struct ProvisionalEntry {
@@ -157,6 +155,35 @@ struct ProvisionalEntry {
 struct AdmissionTrack {
     active: usize,
     latest_ticket: u64,
+}
+
+#[cfg(feature = "object-store")]
+impl AdmissionTrack {
+    fn cancel(&mut self) -> bool {
+        self.active -= 1;
+        self.active == 0
+    }
+
+    fn complete(
+        &mut self,
+        ticket: u64,
+        last_clear_all: u64,
+        next_ticket: &mut u64,
+    ) -> (bool, bool) {
+        let current = last_clear_all < ticket && self.latest_ticket == ticket;
+        self.active -= 1;
+        let empty = self.active == 0;
+        if !empty && !current {
+            *next_ticket += 1;
+            self.latest_ticket = *next_ticket;
+        }
+        (current, empty)
+    }
+
+    fn note_mutation(&mut self, next_ticket: &mut u64) {
+        *next_ticket += 1;
+        self.latest_ticket = *next_ticket;
+    }
 }
 
 /// Monotonic write-admission ticket tracker fencing in-flight write-through admissions against
@@ -221,18 +248,16 @@ impl AdmissionTickets {
         if let Some(track) = &mut self.single_track
             && self.single_key.as_slice() == path
         {
-            track.active -= 1;
-            if track.active == 0 {
+            if track.cancel() {
                 self.single_track = None;
                 self.trim_single_key();
             }
             return;
         }
-        if let Some(track) = self.spill.get_mut(path) {
-            track.active -= 1;
-            if track.active == 0 {
-                self.spill.remove(path);
-            }
+        if let Some(track) = self.spill.get_mut(path)
+            && track.cancel()
+        {
+            self.spill.remove(path);
         }
     }
 
@@ -240,27 +265,20 @@ impl AdmissionTickets {
         if let Some(track) = &mut self.single_track
             && self.single_key.as_slice() == path
         {
-            let current = self.last_clear_all < ticket && track.latest_ticket == ticket;
-            track.active -= 1;
-            if track.active == 0 {
+            let (current, empty) =
+                track.complete(ticket, self.last_clear_all, &mut self.next_ticket);
+            if empty {
                 self.single_track = None;
                 self.trim_single_key();
-            } else if !current {
-                self.next_ticket += 1;
-                track.latest_ticket = self.next_ticket;
             }
             return current;
         }
-        let mut current = false;
-        if let Some(track) = self.spill.get_mut(path) {
-            current = self.last_clear_all < ticket && track.latest_ticket == ticket;
-            track.active -= 1;
-            if track.active == 0 {
-                self.spill.remove(path);
-            } else if !current {
-                self.next_ticket += 1;
-                track.latest_ticket = self.next_ticket;
-            }
+        let Some(track) = self.spill.get_mut(path) else {
+            return false;
+        };
+        let (current, empty) = track.complete(ticket, self.last_clear_all, &mut self.next_ticket);
+        if empty {
+            self.spill.remove(path);
         }
         current
     }
@@ -269,15 +287,13 @@ impl AdmissionTickets {
         if let Some(track) = &mut self.single_track
             && self.single_key.as_slice() == path
         {
-            self.next_ticket += 1;
-            track.latest_ticket = self.next_ticket;
+            track.note_mutation(&mut self.next_ticket);
             return;
         }
         if !self.spill.is_empty()
             && let Some(track) = self.spill.get_mut(path)
         {
-            self.next_ticket += 1;
-            track.latest_ticket = self.next_ticket;
+            track.note_mutation(&mut self.next_ticket);
         }
     }
 
@@ -431,11 +447,11 @@ impl ProvisionalVersions {
         });
     }
 
-    fn forget_into(
+    fn forget_with(
         &mut self,
         path: &[u8],
         scope: PathRetirement<'_>,
-        retired: &mut RetiredVersions,
+        mut on_retired: impl FnMut(FileVersionId),
     ) {
         self.note_mutation(path);
         if self.entries.is_empty() {
@@ -444,31 +460,9 @@ impl ProvisionalVersions {
         #[cfg(any(unix, test, feature = "object-store"))]
         if matches!(scope, PathRetirement::All) {
             if let Some(entries) = self.entries.remove(path) {
-                retired.extend(entries.into_iter().map(|staged| staged.entry.id));
-            }
-            return;
-        }
-        self.update_path(path, |entries| {
-            entries.retain(|staged| {
-                let drop_it = scope.matches(&staged.entry);
-                if drop_it {
-                    retired.push(staged.entry.id);
+                for staged in entries {
+                    on_retired(staged.entry.id);
                 }
-                !drop_it
-            });
-        });
-    }
-
-    #[cfg(any(unix, test, feature = "object-store"))]
-    fn forget(&mut self, path: &[u8], scope: PathRetirement<'_>, retired: &mut Vec<FileVersionId>) {
-        self.note_mutation(path);
-        if self.entries.is_empty() {
-            return;
-        }
-        #[cfg(any(unix, test, feature = "object-store"))]
-        if matches!(scope, PathRetirement::All) {
-            if let Some(entries) = self.entries.remove(path) {
-                retired.extend(entries.into_iter().map(|staged| staged.entry.id));
             }
             return;
         }
@@ -476,7 +470,7 @@ impl ProvisionalVersions {
             entries.retain(|staged| {
                 let drop_it = scope.matches(&staged.entry);
                 if drop_it {
-                    retired.push(staged.entry.id);
+                    on_retired(staged.entry.id);
                 }
                 !drop_it
             });
@@ -581,29 +575,6 @@ impl PathTable {
         FileVersion::named(id, size)
     }
 
-    /// Names a new version of `path`; true if this call named it. A replaced or evicted version
-    /// leaves its blocks behind, for eviction to reclaim.
-    #[cfg(test)]
-    pub(in crate::cache) fn name(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-    ) -> (FileVersion, bool) {
-        assert!(
-            size <= FileVersion::MAX_SIZE,
-            "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
-        );
-        let mut provisional = self.lock_provisional();
-        let reused = provisional.take(path, |e| e.is_version(e_tag, size));
-        let (id, created) = self.publish_locked(path, e_tag, size, reused);
-        provisional.retire_before(path, id);
-        drop(provisional);
-        let version =
-            FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE");
-        (version, created)
-    }
-
     /// Names `path` at `(e_tag, size)` for a committed write, coalescing with any matching
     /// in-flight provisional read while returning superseded committed and provisional
     /// `FileVersionId`s so their blocks and disk log entries can be retired immediately.
@@ -626,8 +597,7 @@ impl PathTable {
         let (id, created) = self.paths.get_or_replace_with(
             path,
             |stored| {
-                let stored_is_live = !stored.is_ram_only_compacted() || live_id == Some(stored.id);
-                if stored.is_version(e_tag, size) && stored_is_live {
+                if stored.is_version(e_tag, size) && stored.is_live(live_id) {
                     Some((stored.id, false))
                 } else {
                     replaced = Some(stored.id);
@@ -648,11 +618,9 @@ impl PathTable {
         } else if let Some(unused_id) = reused_id {
             retired.push(unused_id);
         }
-        provisional.forget_into(
-            path,
-            PathRetirement::ExceptVersion { e_tag, size },
-            &mut retired,
-        );
+        provisional.forget_with(path, PathRetirement::ExceptVersion { e_tag, size }, |id| {
+            retired.push(id);
+        });
         drop(provisional);
         let version =
             FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE");
@@ -691,7 +659,7 @@ impl PathTable {
         {
             return None;
         }
-        provisional.forget_into(path, PathRetirement::All, &mut retired);
+        provisional.forget_with(path, PathRetirement::All, |id| retired.push(id));
         let id = self.take_fresh_id();
         let previous = self
             .paths
@@ -755,8 +723,7 @@ impl PathTable {
         let committed = self.paths.get_or_replace_with(
             path,
             |stored| {
-                let stored_is_live = !stored.is_ram_only_compacted() || live_id == Some(stored.id);
-                ((stored.is_version(e_tag, version.size()) && stored_is_live)
+                ((stored.is_version(e_tag, version.size()) && stored.is_live(live_id))
                     || stored.id > version.id())
                 .then_some(false)
             },
@@ -768,30 +735,6 @@ impl PathTable {
         }
         drop(provisional);
         committed
-    }
-
-    #[cfg(test)]
-    fn publish_locked(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        entry: Option<FileEntry>,
-    ) -> (FileVersionId, bool) {
-        let live_id = self.live_stored_id(path);
-        self.paths.get_or_replace_with(
-            path,
-            |stored| {
-                let stored_is_live = !stored.is_ram_only_compacted() || live_id == Some(stored.id);
-                (stored.is_version(e_tag, size) && stored_is_live).then_some((stored.id, false))
-            },
-            || {
-                let entry = entry
-                    .unwrap_or_else(|| FileEntry::new(self.take_fresh_id(), e_tag.into(), size));
-                let id = entry.id;
-                (entry, (id, true))
-            },
-        )
     }
 
     /// Drops a staged provisional handle that ended without committing (e.g. `412 Precondition` or
@@ -819,7 +762,7 @@ impl PathTable {
             PathRetirement::All => self.paths.remove(path),
             _ => self.paths.remove_if(path, |entry| scope.matches(entry)),
         };
-        provisional.forget(path, scope, &mut retired);
+        provisional.forget_with(path, scope, |id| retired.push(id));
         drop(provisional);
         if let Some(removed) = removed {
             retired.push(removed.id);
@@ -860,6 +803,17 @@ impl PathTable {
             Some(version) => version,
             None => self.name(path, e_tag, size).0,
         })
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache) fn name(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> (FileVersion, bool) {
+        let (version, created, _) = self.name_for_write(path, e_tag, size);
+        (version, created)
     }
 
     #[cfg(any(unix, feature = "object-store"))]
@@ -1262,8 +1216,9 @@ mod tests {
 
             let (early_e1, is_prov) = table.stage_read(b"e", "v1", 100).unwrap();
             assert!(is_prov);
-            let (named_e2, created) = table.name(b"e", "v2", 200);
+            let (named_e2, created, retired_e) = table.name_for_write(b"e", "v2", 200);
             assert!(created && named_e2.id() > early_e1.id());
+            assert_eq!(retired_e.as_slice(), &[early_e1.id()]);
             assert!(!table.commit_provisional(b"e", "v1", early_e1));
             assert_eq!(table.find(b"e", "v2", 200), Some(named_e2));
             assert_eq!(table.forget(b"e", PathRetirement::All), vec![named_e2.id()]);
@@ -1413,6 +1368,159 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn admission_tickets_match_reference_hashmap_across_spill_and_retired_versions_dedup_spill() {
+        #[derive(Default)]
+        struct RefTickets {
+            next: u64,
+            last_clear: u64,
+            map: HashMap<Box<[u8]>, (usize, u64)>,
+        }
+
+        impl RefTickets {
+            fn begin(&mut self, p: &[u8]) -> u64 {
+                self.next += 1;
+                let t = self.next;
+                match self.map.get_mut(p) {
+                    Some((active, latest)) => {
+                        *active += 1;
+                        *latest = t;
+                    }
+                    None => {
+                        self.map.insert(p.into(), (1, t));
+                    }
+                }
+                t
+            }
+
+            fn cancel(&mut self, p: &[u8]) {
+                if let Some((active, _)) = self.map.get_mut(p) {
+                    *active -= 1;
+                    if *active == 0 {
+                        self.map.remove(p);
+                    }
+                }
+            }
+
+            fn complete(&mut self, p: &[u8], t: u64) -> bool {
+                let mut ok = false;
+                if let Some((active, latest)) = self.map.get_mut(p) {
+                    ok = self.last_clear < t && *latest == t;
+                    *active -= 1;
+                    if *active == 0 {
+                        self.map.remove(p);
+                    } else if !ok {
+                        self.next += 1;
+                        *latest = self.next;
+                    }
+                }
+                ok
+            }
+
+            fn note_mutation(&mut self, p: &[u8]) {
+                if let Some((_, latest)) = self.map.get_mut(p) {
+                    self.next += 1;
+                    *latest = self.next;
+                }
+            }
+
+            fn note_clear_all(&mut self) {
+                self.next += 1;
+                self.last_clear = self.next;
+            }
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let paths: Vec<Vec<u8>> = [
+                b"a".as_slice(),
+                b"b",
+                b"c",
+                &vec![b'x'; AdmissionTickets::MAX_RETAINED_KEY_CAP + 64],
+            ]
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect();
+
+            let mut sut = AdmissionTickets::default();
+            let mut oracle = RefTickets::default();
+            let mut live: Vec<(usize, u64)> = Vec::new();
+            let mut state = 0xD1FF_A0B1_5EED_1234u64;
+            let mut next_u64 = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+
+            for _ in 0..600 {
+                match next_u64() % 5 {
+                    0 | 1 if live.len() < 16 => {
+                        let idx = (next_u64() as usize) % paths.len();
+                        let t_sut = sut.begin(&paths[idx]);
+                        let t_ref = oracle.begin(&paths[idx]);
+                        assert_eq!(t_sut, t_ref);
+                        live.push((idx, t_sut));
+                    }
+                    2 if !live.is_empty() => {
+                        let pick = (next_u64() as usize) % live.len();
+                        let (idx, _) = live.swap_remove(pick);
+                        sut.cancel(&paths[idx]);
+                        oracle.cancel(&paths[idx]);
+                    }
+                    3 if !live.is_empty() => {
+                        let pick = (next_u64() as usize) % live.len();
+                        let (idx, t) = live.swap_remove(pick);
+                        assert_eq!(
+                            sut.complete(&paths[idx], t),
+                            oracle.complete(&paths[idx], t)
+                        );
+                    }
+                    4 => {
+                        if next_u64() % 4 == 0 {
+                            sut.note_clear_all();
+                            oracle.note_clear_all();
+                        } else {
+                            let idx = (next_u64() as usize) % paths.len();
+                            sut.note_mutation(&paths[idx]);
+                            oracle.note_mutation(&paths[idx]);
+                        }
+                    }
+                    _ => {
+                        let idx = (next_u64() as usize) % paths.len();
+                        let t = sut.begin(&paths[idx]);
+                        assert_eq!(t, oracle.begin(&paths[idx]));
+                        live.push((idx, t));
+                    }
+                }
+                assert!(!(sut.single_track.is_some() && !sut.spill.is_empty()));
+            }
+            for (idx, t) in live {
+                assert_eq!(
+                    sut.complete(&paths[idx], t),
+                    oracle.complete(&paths[idx], t)
+                );
+            }
+            assert!(sut.single_track.is_none() && sut.spill.is_empty());
+            assert!(sut.single_key.capacity() <= AdmissionTickets::MAX_RETAINED_KEY_CAP);
+
+            // Also verify `RetiredVersions` inline (<= 2) -> heap spill (>= 3) + `push_unique`.
+            let mut retired = RetiredVersions::default();
+            for raw in [10u64, 20, 10, 30, 20, 40, 30] {
+                retired.push_unique(FileVersionId::new(raw));
+            }
+            assert_eq!(
+                retired.as_slice(),
+                &[
+                    FileVersionId::new(10),
+                    FileVersionId::new(20),
+                    FileVersionId::new(30),
+                    FileVersionId::new(40),
+                ]
+            );
         });
     }
 }

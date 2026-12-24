@@ -2,6 +2,7 @@ use bytes::Bytes;
 
 use crate::cache::policy::{Admit, BlockWrite};
 use crate::cache::storage::FileVersion;
+use crate::cache::storage::in_flight::FetchClaim;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 
 use super::ObjectCache;
@@ -84,6 +85,31 @@ impl ObjectCache {
             .await;
     }
 
+    fn claim_write_block(
+        &self,
+        path: &[u8],
+        version: FileVersion,
+        index: u32,
+    ) -> Option<(Admit, FetchClaim)> {
+        let key = BlockKey::new(version.id(), index);
+        if self.tiers.blocks.get(key).is_some() {
+            return None;
+        }
+        let admit = self
+            .tiers
+            .placement
+            .on_write(&BlockWrite::new(key, version.size(), path));
+        if matches!(admit, Admit::Discard | Admit::Bypass) {
+            return None;
+        }
+        let claim = self.in_flight.claim(key, admit).ok()?;
+        if let Some(cached) = self.tiers.blocks.get(key) {
+            claim.ended(Some(cached));
+            return None;
+        }
+        Some((admit, claim))
+    }
+
     async fn admit_written_version_checked(
         &self,
         path: &[u8],
@@ -99,24 +125,9 @@ impl ObjectCache {
             return;
         }
         if block_count == 1 {
-            let key = BlockKey::new(version.id(), 0);
-            if self.tiers.blocks.get(key).is_some() {
-                return;
-            }
-            let admit = self
-                .tiers
-                .placement
-                .on_write(&BlockWrite::new(key, size, path));
-            if matches!(admit, Admit::Discard | Admit::Bypass) {
-                return;
-            }
-            let Ok(claim) = self.in_flight.claim(key, admit) else {
+            let Some((admit, claim)) = self.claim_write_block(path, version, 0) else {
                 return;
             };
-            if let Some(cached) = self.tiers.blocks.get(key) {
-                claim.ended(Some(cached));
-                return;
-            }
             let mut fetched = FetchedBlocks::for_single_write(self, version, admit, claim);
             for piece in pieces {
                 if !piece.is_empty() && fetched.land(piece.clone()).await.is_err() {
@@ -137,32 +148,9 @@ impl ObjectCache {
             let mut scheduled = Vec::with_capacity((end_block - first) as usize);
             let mut any_due = false;
             for index in first..end_block {
-                let key = BlockKey::new(version.id(), index);
-                if self.tiers.blocks.get(key).is_some() {
-                    scheduled.push(None);
-                    continue;
-                }
-                let admit = self
-                    .tiers
-                    .placement
-                    .on_write(&BlockWrite::new(key, size, path));
-                if matches!(admit, Admit::Discard | Admit::Bypass) {
-                    scheduled.push(None);
-                    continue;
-                }
-                match self.in_flight.claim(key, admit) {
-                    Ok(claim) => match self.tiers.blocks.get(key) {
-                        Some(cached) => {
-                            claim.ended(Some(cached));
-                            scheduled.push(None);
-                        }
-                        None => {
-                            any_due = true;
-                            scheduled.push(Some((admit, claim)));
-                        }
-                    },
-                    Err(_in_flight) => scheduled.push(None),
-                }
+                let claimed = self.claim_write_block(path, version, index);
+                any_due |= claimed.is_some();
+                scheduled.push(claimed);
             }
 
             if !any_due {

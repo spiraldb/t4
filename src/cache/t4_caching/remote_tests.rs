@@ -1199,26 +1199,29 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
         assert_eq!(source.get_count(), 0);
     }
 
-    // Replacing a persisted version via `admit_committed` must durably retire the superseded
-    // version's disk blocks so FIFO path eviction before restart cannot resurrect old bytes.
+    // Replacing a persisted version via `admit_committed` (even when `v2` was already committed in
+    // memory by a prior read before `<log>` flushed) must durably retire `v1`'s disk blocks so
+    // neither an unscheduled crash nor FIFO path eviction before restart can resurrect `v1`.
     {
         let dir = tempfile::tempdir().unwrap();
         let disk_path = dir.path().join("retire-on-admit.cache");
+        let log_path = dir.path().join("retire-on-admit.log");
         let fallback_v1 = Bytes::from_static(b"remote-v1-fallback");
         let admitted_v1 = Bytes::from_static(b"cached-v1-stale!!!");
         let admitted_v2 = Bytes::from_static(b"cached-v2-fresh!!!");
-        let source = TestStorage::bytes(fallback_v1.clone());
-        let build = || {
+        let source = TestStorage::bytes(admitted_v2.clone());
+        let build = |admit: Admit| {
             RemoteCache::builder(source.clone())
                 .with_memory_capacity(mib)
                 .with_disk_file(&disk_path, 4 * mib)
+                .with_log_file(&log_path)
                 .with_max_tracked_paths(2)
-                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .with_placement_policy(move |sizes| FixedPlacementPolicy::new(sizes, admit))
                 .build()
                 .unwrap()
         };
         {
-            let cache = build();
+            let cache = build(Admit::Disk);
             let _ =
                 block_on(cache.admit_committed("target", Some("v1".into()), [admitted_v1.clone()]));
             cache
@@ -1227,32 +1230,55 @@ fn admit_committed_to_disk_and_spillover_persist_across_restart() {
                 .owned()
                 .unwrap()
                 .wait_for_disk_writes();
+            block_on(cache.shutdown()).unwrap();
+        }
+        // Confirm `v1` genuinely persisted to `<log>` and serves warm with zero remote GETs.
+        {
+            let warm = build(Admit::Memory);
+            let file_v1 = warm.open("target", Some("v1".into()), admitted_v1.len() as u64);
+            assert_eq!(
+                block_on(file_v1.read(0..admitted_v1.len() as u64, None)).unwrap(),
+                admitted_v1
+            );
+            assert_eq!(source.get_count(), 0, "persisted v1 must replay warm");
+
+            // Read `v2` into memory (committing `v2` into `PathTable` without flushing `<log>`),
+            // then call matching `admit_committed("target", Some("v2"))`: `resolve_for_write`
+            // must still retire `v1` from `<log>` and flush its `Free` immediately.
+            let file_v2 = warm.open("target", Some("v2".into()), admitted_v2.len() as u64);
+            assert_eq!(
+                block_on(file_v2.read(0..admitted_v2.len() as u64, None)).unwrap(),
+                admitted_v2
+            );
+            assert_eq!(source.get_count(), 1);
             let _ =
-                block_on(cache.admit_committed("target", Some("v2".into()), [admitted_v2.clone()]));
-            cache
-                .inner
-                .cache_store()
-                .owned()
-                .unwrap()
-                .wait_for_disk_writes();
-            // Overflow `max_tracked_paths = 2` so `target`'s `v2` path entry is FIFO-evicted.
+                block_on(warm.admit_committed("target", Some("v2".into()), [admitted_v2.clone()]));
+            // Overflow `max_tracked_paths = 2` and drop without `shutdown()` so only the eager
+            // `Free` flush prevents `<log>` from replaying `v1` on same-boot reopen.
             for filler in ["filler-a", "filler-b", "filler-c"] {
-                let _ = block_on(cache.admit_committed(
+                let _ = block_on(warm.admit_committed(
                     filler,
                     Some("v1".into()),
                     [Bytes::from_static(b"filler")],
                 ));
             }
-            block_on(cache.shutdown()).unwrap();
         }
-        let reopened = build();
+        let fallback_source = TestStorage::bytes(fallback_v1.clone());
+        let reopened = RemoteCache::builder(fallback_source.clone())
+            .with_memory_capacity(mib)
+            .with_disk_file(&disk_path, 4 * mib)
+            .with_log_file(&log_path)
+            .with_max_tracked_paths(2)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap();
         let reopened_v1 = reopened.open("target", Some("v1".into()), admitted_v1.len() as u64);
         assert_eq!(
             block_on(reopened_v1.read(0..fallback_v1.len() as u64, None)).unwrap(),
             fallback_v1,
-            "retired v1 disk blocks must not resurrect after v2 path entry FIFO-evicts"
+            "retired v1 disk blocks must not resurrect after matching admit_committed + FIFO eviction"
         );
-        assert_eq!(source.get_count(), 1);
+        assert_eq!(fallback_source.get_count(), 1);
     }
 }
 

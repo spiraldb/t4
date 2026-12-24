@@ -246,6 +246,15 @@ mod tests {
                 Some(memory(1))
             );
             assert_eq!(table.get(key(3, 0)), Some(disk(4)));
+
+            // Spill past `INLINE_KEYS` (8 blocks) on one version and confirm every block removes.
+            let v_many = FileVersionId::new(99);
+            for idx in 0..12u32 {
+                table.insert(BlockKey::new(v_many, idx), memory(idx));
+            }
+            let removed_many = table.remove_version(v_many);
+            assert_eq!(removed_many.len(), 12);
+            assert!(!table.has_version(v_many));
         });
     }
 }

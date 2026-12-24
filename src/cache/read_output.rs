@@ -990,27 +990,25 @@ impl ReadOutput {
     /// intermediate [`Arc`] or range-tracking allocations.
     pub(super) fn copy_slice(asked: Range<u64>, bytes: &[u8]) -> Result<Bytes> {
         let layout = OutputLayout::for_asked(asked.start, asked.end)?;
-        let (end, dst_offset) = match layout.checked_copy(asked.start, bytes.len()) {
-            Ok(copy) => copy,
-            Err(CopyError::OverflowsU64) => panic!("copy_slice range overflows u64"),
-            Err(CopyError::OutOfBounds { copy_end }) => {
-                panic!("{}..{copy_end} lie within the output", asked.start);
-            }
-        };
-        assert_eq!(end, asked.end, "copy_slice must cover the full asked range");
         let (at, len) = layout.asked_slice();
+        assert_eq!(
+            bytes.len(),
+            len,
+            "copy_slice length ({}) must match asked range ({len})",
+            bytes.len()
+        );
         if len == 0 {
             return Ok(Bytes::new());
         }
         let memory = OutputMemory::new(layout.alloc_len())?;
-        // SAFETY: `checked_copy` proves `dst_offset + bytes.len() <= alloc_len`, and `memory` is
-        // freshly allocated and uniquely owned here.
+        // SAFETY: `asked_slice` proves `at + len <= alloc_len`, and `memory` is freshly allocated
+        // and uniquely owned here.
         unsafe {
             memory
                 .ptr
-                .add(dst_offset)
+                .add(at)
                 .as_ptr()
-                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                .copy_from_nonoverlapping(bytes.as_ptr(), len);
         }
         Ok(Bytes::from_owner(FilledOutput { memory, at, len }))
     }

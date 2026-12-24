@@ -834,13 +834,13 @@ fn out_of_order_admit_written_never_serves_stale_bytes_for_winning_etag() {
         let etag_b = res_b.e_tag.as_deref().unwrap();
         assert_ne!(etag_a, etag_b);
 
-        block_on(store.cache_store().admit_written(
+        block_on(store.cache_store().local_cache().unwrap().admit_written(
             path.as_ref().as_bytes(),
             etag_b,
             data_b.len() as u64,
             std::slice::from_ref(&data_b),
         ));
-        block_on(store.cache_store().admit_written(
+        block_on(store.cache_store().local_cache().unwrap().admit_written(
             path.as_ref().as_bytes(),
             etag_a,
             data_a.len() as u64,
@@ -1231,11 +1231,12 @@ fn reconnect_before_barrier_replays_forgets_to_the_new_owner() {
             drop(first);
             wait_until(|| connection.owner_gone(), "old owner disconnects");
             let second = build();
-            block_on(
-                second
-                    .cache_store()
-                    .admit_written(b"path", "v1", 64, &[file_bytes(64, 101)]),
-            );
+            block_on(second.cache_store().local_cache().unwrap().admit_written(
+                b"path",
+                "v1",
+                64,
+                &[file_bytes(64, 101)],
+            ));
             assert_eq!(block_on(second.known_size(&Path::from("path"))), Some(64));
             send.send(second).unwrap();
         }));

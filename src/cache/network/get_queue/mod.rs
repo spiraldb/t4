@@ -58,7 +58,7 @@ impl GetQueue {
         let wakers = match is_simulated || cfg!(loom) {
             #[cfg(any(test, feature = "shuttle", feature = "simulation"))]
             true => WakerRelay::inline(),
-            _ => WakerRelay::new_with_inline_fallback("t4-get-waker"),
+            _ => WakerRelay::new("t4-get-waker"),
         };
         Self {
             most: most.get(),
@@ -73,6 +73,12 @@ impl GetQueue {
         self.state().snapshot_unfrozen()
     }
 
+    #[cfg(all(test, not(any(feature = "shuttle", loom))))]
+    fn set_fail_waker_spawn(&self, fail: bool) {
+        self.wakers.set_fail_spawn(fail);
+    }
+
+    #[cfg(test)]
     pub(super) async fn turn(
         self: &Arc<Self>,
         file: FileVersionKey,
@@ -81,18 +87,47 @@ impl GetQueue {
         allow_merge: bool,
         wait: Option<(Duration, &Sleep)>,
     ) -> GetTurn {
+        self.try_turn(file, bytes, requests, allow_merge, wait)
+            .await
+            .expect("test GetQueue waker relay starts")
+    }
+
+    pub(super) async fn try_turn(
+        self: &Arc<Self>,
+        file: FileVersionKey,
+        bytes: Range<u64>,
+        requests: NonZeroU8,
+        allow_merge: bool,
+        wait: Option<(Duration, &Sleep)>,
+    ) -> crate::Result<GetTurn> {
         debug_assert!(
             wait.is_none() || self.track_stalls,
             "wait timeout requires stall tracking on GetQueue"
         );
         let cost = (bytes.end - bytes.start) * u64::from(requests.get());
+        {
+            let mut state = self.state();
+            if state.waiting.is_empty() && state.has_room(cost, self.most) {
+                return Ok(GetTurn::Send {
+                    place: self.start_place(&mut state, cost),
+                    joined: JoinedParts::none(),
+                });
+            }
+        }
+        // Ensure `t4-get-waker` is running before parking a waiter so permit release never falls
+        // back to invoking a foreign waker inline on the permit-dropping thread (`CR-D-6`).
+        if !self.wakers.try_start().map_err(crate::Error::Io)? {
+            return Err(crate::Error::Io(std::io::Error::other(
+                "GET waker relay closed",
+            )));
+        }
         let waiting = {
             let mut state = self.state();
             if state.waiting.is_empty() && state.has_room(cost, self.most) {
-                return GetTurn::Send {
+                return Ok(GetTurn::Send {
                     place: self.start_place(&mut state, cost),
                     joined: JoinedParts::none(),
-                };
+                });
             }
             let merges = (allow_merge && requests == NonZeroU8::MIN && self.merged_up_to > 0)
                 .then_some((file, bytes));
@@ -104,7 +139,7 @@ impl GetQueue {
                 slot,
             }
         };
-        waiting.wait_for_turn(wait).await
+        Ok(waiting.wait_for_turn(wait).await)
     }
 
     fn start_place(self: &Arc<Self>, state: &mut QueueState, cost: u64) -> GetPlace {

@@ -44,11 +44,6 @@ impl PoolInner {
         self.caller_pins
             .drain_chunk(chunk, |c| self.release_striped_chunk(c));
     }
-
-    fn drain_chunk_after_unpublish_fence(self: &Arc<Self>, chunk: ChunkId) {
-        self.caller_pins
-            .drain_chunk_after_fence(chunk, |c| self.release_striped_chunk(c));
-    }
 }
 
 pub(in crate::cache) struct MemoryPool {
@@ -129,15 +124,11 @@ impl MemoryPool {
         self.read_from_table(chunk, block)
     }
 
-    pub(in crate::cache) fn pin_for_retire(
+    pub(in crate::cache) fn read_from_table(
         &self,
         chunk: ChunkId,
         block: BlockKey,
     ) -> Option<MemoryChunkReader<'_>> {
-        self.read_from_table(chunk, block)
-    }
-
-    fn read_from_table(&self, chunk: ChunkId, block: BlockKey) -> Option<MemoryChunkReader<'_>> {
         let inner = &self.inner;
         Some(MemoryChunkReader {
             inner,
@@ -402,11 +393,7 @@ impl MemoryChunkReader<'_> {
     pub(in crate::cache) fn unpublish(&self) -> bool {
         let chunk = self.chunk();
         let closed = self.inner.table.unpublish_pinned(chunk);
-        if closed {
-            self.inner.drain_chunk_after_unpublish_fence(chunk);
-        } else {
-            self.inner.drain_chunk(chunk);
-        }
+        self.inner.drain_chunk(chunk);
         closed
     }
 }
@@ -846,6 +833,79 @@ mod tests {
             drop(first);
             reader.join().unwrap();
             assert!(inner.upgrade().is_none());
+        });
+    }
+
+    #[cfg(all(loom, not(feature = "shuttle")))]
+    #[test]
+    fn loom_memory_pool_mixed_unstriped_and_striped_drop_after_pool_drop() {
+        loom::model(|| {
+            let pool = Arc::new(pool(2));
+            let block = BlockKey::new(FileVersionId::new(11), 0);
+            let mut writer = pool.allocate().unwrap();
+            writer.bytes_mut()[0] = 0x5C;
+            let reader = writer.publish(block);
+            let chunk = reader.chunk();
+            // First zero-copy slice adopts `UNSTRIPED_SLICE`; second promotes `chunk` to `STRIPED`
+            // while sharing the single budget token and holding separate `Arc<PoolInner>` shares.
+            let unstriped = reader.try_into_bytes(&pool, 0..1).ok().unwrap();
+            let striped = pool
+                .read(chunk, block)
+                .unwrap()
+                .try_into_bytes(&pool, 0..1)
+                .ok()
+                .unwrap();
+            let inner = Arc::downgrade(&pool.inner);
+            drop(pool);
+
+            let t = loom::thread::spawn(move || {
+                assert_eq!(&striped[..], &[0x5C]);
+                drop(striped);
+            });
+            assert_eq!(&unstriped[..], &[0x5C]);
+            drop(unstriped);
+            t.join().unwrap();
+            assert!(inner.upgrade().is_none());
+        });
+    }
+
+    #[cfg(all(loom, not(feature = "shuttle")))]
+    #[test]
+    fn loom_memory_pool_unstriped_drop_races_reallocate_and_repromote() {
+        loom::model(|| {
+            let pool = Arc::new(pool(2));
+            let block_a = BlockKey::new(FileVersionId::new(1), 0);
+            let block_b = BlockKey::new(FileVersionId::new(2), 0);
+
+            let mut writer = pool.allocate().unwrap();
+            writer.bytes_mut()[0] = 0x11;
+            let reader_a = writer.publish(block_a);
+            let chunk_a = reader_a.chunk();
+            let unstriped_a = reader_a.try_into_bytes(&pool, 0..1).ok().unwrap();
+            // Unpublish `chunk_a` so `unstriped_a` owns the last `ChunkTable` hold on `chunk_a`.
+            assert!(pool.pin_for_eviction(chunk_a).unwrap().unpublish());
+
+            // Consume the second physical chunk so reallocating `chunk_a` requires `unstriped_a`
+            // to release its `ChunkTable` hold first.
+            let _held_other = pool.allocate().unwrap();
+
+            let mover = Arc::clone(&pool);
+            let t = loom::thread::spawn(move || {
+                if let Some(mut reused) = mover.allocate() {
+                    assert_eq!(reused.lease.chunk(), chunk_a);
+                    reused.bytes_mut()[0] = 0x22;
+                    let reader_b = reused.publish(block_b);
+                    if let Ok(slice_b) = reader_b.try_into_bytes(&mover, 0..1) {
+                        assert_eq!(&slice_b[..], &[0x22]);
+                    }
+                }
+            });
+
+            assert_eq!(&unstriped_a[..], &[0x11]);
+            drop(unstriped_a);
+            t.join().unwrap();
+            drop(_held_other);
+            assert_eq!(pool.caller_pinned_chunks(), 0);
         });
     }
 

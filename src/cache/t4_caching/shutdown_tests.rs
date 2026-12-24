@@ -1062,3 +1062,66 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
     );
     block_on(reopened.shutdown()).unwrap();
 }
+
+#[cfg(feature = "object-store")]
+#[test]
+fn post_shutdown_mutation_after_fifo_eviction_invalidates_sealed_log_across_larger_reopen() {
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    use crate::T4Caching;
+
+    let mib = crate::cache::BLOCK_SIZE_U64;
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("mc39.cache");
+    let log_path = dir.path().join("mc39.log");
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+    let path_a = Path::from("mc39-a.bin");
+    let path_b = Path::from("mc39-b.bin");
+    let data_a = Bytes::from(vec![0xA1u8; mib as usize]);
+    let data_b = Bytes::from(vec![0xB2u8; mib as usize]);
+    block_on(inner.put(&path_a, data_a.clone().into())).unwrap();
+    block_on(inner.put(&path_b, data_b.clone().into())).unwrap();
+    let stale_meta_a = block_on(inner.head(&path_a)).unwrap();
+
+    let build = |max_paths: usize| {
+        T4Caching::builder(Arc::clone(&inner))
+            .with_memory_capacity(2 * mib)
+            .with_disk_file(&cache_path, 4 * mib)
+            .with_log_file(&log_path)
+            .with_max_tracked_paths(max_paths)
+            .with_direct_io(false)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap()
+    };
+
+    {
+        let store = build(1);
+        assert_eq!(
+            block_on(store.get_range(&path_a, 0..4096)).unwrap(),
+            data_a.slice(0..4096)
+        );
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        // Reading `path_b` with `max_tracked_paths = 1` FIFO-evicts `path_a` from `PathTable`
+        // while `path_a`'s `Add` record remains in `<log>`.
+        assert_eq!(
+            block_on(store.get_range(&path_b, 0..4096)).unwrap(),
+            data_b.slice(0..4096)
+        );
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        block_on(store.shutdown()).unwrap();
+        assert!(std::fs::metadata(&log_path).unwrap().len() > 0);
+
+        // Post-shutdown `delete(&path_a)` must still invalidate the sealed `<log>` (`MC-39`).
+        block_on(store.delete(&path_a)).unwrap();
+    }
+
+    let reopened = build(2);
+    assert_eq!(block_on(reopened.known_size(&path_a)), None);
+    let err = block_on(reopened.open_listed(stale_meta_a).read(0..4096, None))
+        .expect_err("deleted FIFO-evicted path must not replay from sealed log on larger reopen");
+    assert!(matches!(err, object_store::Error::NotFound { .. }));
+}
