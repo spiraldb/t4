@@ -291,8 +291,8 @@
                         passed += line + 0
                       }
                       END {
-                        if (!found || passed < 24) {
-                          printf "loom check: expected at least 24 passed tests, saw %d\n", passed > "/dev/stderr"
+                        if (!found || passed < 26) {
+                          printf "loom check: expected at least 26 passed tests, saw %d\n", passed > "/dev/stderr"
                           exit 1
                         }
                       }

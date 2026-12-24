@@ -79,7 +79,7 @@ In CI, `nix build -L .#proofs` runs `cargo verus focus` and enforces `errors == 
 
 Shuttle schedules threads under sequential consistency. To catch missing `Acquire`/`Release` edges and Store-Load reorderings, `t4` runs [Loom](https://github.com/tokio-rs/loom) on its core lock-free synchronization protocols. Under `cfg(all(loom, test))`, `src/io/sync.rs` swaps atomics, locks, and condvars to `loom::sync`:
 
-- `ChunkTable` and `ClockPolicy` (`src/cache/storage/chunks/chunk_table.rs`, `src/cache/policy/clock/mod.rs`): tests check concurrent publish, pin, unpublish, reallocation ownership and free-count accounting, and `ClockPolicy` victim visibility across retirement and refill.
+- `ChunkTable` and `ClockPolicy` (`src/cache/storage/chunks/chunk_table.rs`, `src/cache/policy/clock/mod.rs`): tests check concurrent publish, pin, unpublish, reallocation ownership and free-count accounting, unindex-then-pinned-evict retirement against stale refills and tier moves, and `ClockPolicy` victim visibility across retirement and refill.
 - `CallerPins` and `MemoryPool` (`src/cache/storage/memory/caller_pins.rs`, `src/cache/storage/memory/mod.rs`): tests check `UNSTRIPED -> STRIPED` promotion Dekker fences, single-winner stripe-drain release, bounded chunk reclamation, and raw-`Arc` `PoolInner` drop lifetime across speculative reads.
 - `SessionWaker` / `BellLatch` (`src/cache/cache_stores/shared/owner/session_waker.rs`): tests check the Store-Load wakeup protocol between single or dual producer threads and the owner session consumer.
 - `IoTask` and `WakerRelay` (`src/io/io_task.rs`, `src/io/waker_relay.rs`): tests check waker replacement, cancellation, disconnect delivery, and relay teardown races.
