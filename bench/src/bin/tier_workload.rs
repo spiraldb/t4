@@ -1848,72 +1848,81 @@ impl<'a> WorkloadRunner<'a> {
         );
         let groups = usize::try_from(distinct)? / per_reader;
         let per_group = (readers / groups).max(1);
-        let ready = Arc::new(Barrier::new(readers + 1));
-        let go = Arc::new(Barrier::new(readers + 1));
-        let workers: Vec<_> = (0..readers)
-            .map(|id| {
-                let (h, obj, r_bar, g_bar) = (
-                    Arc::clone(&handle),
-                    Arc::clone(&self.objects),
-                    Arc::clone(&ready),
-                    Arc::clone(&go),
-                );
-                let base_block = (((id / per_group) % groups) * per_reader) as u64;
-                tokio::spawn(async move {
-                    r_bar.wait().await;
-                    g_bar.wait().await;
-                    try_join_all((0..per_reader).map(|off| {
-                        let (h, obj) = (Arc::clone(&h), Arc::clone(&obj));
-                        let start = (base_block + off as u64) * BLOCK_BYTES;
-                        let range = start..start + BLOCK_BYTES;
-                        async move {
-                            Self::timed_read(
-                                &obj,
-                                &h.meta().location,
-                                range.clone(),
-                                h.read(range, None),
-                            )
-                            .await
-                        }
-                    }))
-                    .await
-                })
-            })
-            .collect();
-
-        ready.wait().await;
-        let window = MeasurementWindow::start(&counter, &[])?;
-        go.wait().await;
         let total_ops = (readers * per_reader) as u64;
-        let measured: Result<CaseResult, Error> = async {
-            let mut latencies = Vec::with_capacity(usize::try_from(total_ops)?);
-            for chunk in Self::drain_workers(workers).await? {
-                latencies.extend(chunk);
-            }
-            let (elapsed, counts, cpu) = window.finish();
-            if counts.gets() == 0
-                || counts.gets() >= distinct
-                || counts.get_bytes() != distinct * BLOCK_BYTES
-            {
-                return Err(format!(
-                    "net_coalesce_and_merge unexpected GETs={} bytes={}",
+        // Drive the simulated-network barrier release on a dedicated single-threaded runtime so
+        // 64-task wakeup ordering into `GetQueue` is deterministic across 96-core hosts instead
+        // of quantizing randomly between 20..22 merged sleep waves.
+        let objects = Arc::clone(&self.objects);
+        let handle_for_rt = Arc::clone(&handle);
+        let measured: Result<CaseResult, Error> = tokio::task::block_in_place(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                let ready = Arc::new(Barrier::new(readers + 1));
+                let go = Arc::new(Barrier::new(readers + 1));
+                let workers: Vec<_> = (0..readers)
+                    .map(|id| {
+                        let (h, obj, r_bar, g_bar) = (
+                            Arc::clone(&handle_for_rt),
+                            Arc::clone(&objects),
+                            Arc::clone(&ready),
+                            Arc::clone(&go),
+                        );
+                        let base_block = (((id / per_group) % groups) * per_reader) as u64;
+                        tokio::spawn(async move {
+                            r_bar.wait().await;
+                            g_bar.wait().await;
+                            try_join_all((0..per_reader).map(|off| {
+                                let (h, obj) = (Arc::clone(&h), Arc::clone(&obj));
+                                let start = (base_block + off as u64) * BLOCK_BYTES;
+                                let range = start..start + BLOCK_BYTES;
+                                async move {
+                                    Self::timed_read(
+                                        &obj,
+                                        &h.meta().location,
+                                        range.clone(),
+                                        h.read(range, None),
+                                    )
+                                    .await
+                                }
+                            }))
+                            .await
+                        })
+                    })
+                    .collect();
+
+                ready.wait().await;
+                let window = MeasurementWindow::start(&counter, &[])?;
+                go.wait().await;
+                let mut latencies = Vec::with_capacity(usize::try_from(total_ops)?);
+                for chunk in Self::drain_workers(workers).await? {
+                    latencies.extend(chunk);
+                }
+                let (elapsed, counts, cpu) = window.finish();
+                if counts.gets() == 0
+                    || counts.gets() >= distinct
+                    || counts.get_bytes() != distinct * BLOCK_BYTES
+                {
+                    return Err(format!(
+                        "net_coalesce_and_merge unexpected GETs={} bytes={}",
+                        counts.gets(),
+                        counts.get_bytes()
+                    )
+                    .into());
+                }
+                Ok(CaseResult::from_latencies(
+                    "net_coalesce_and_merge",
+                    total_ops,
+                    total_ops * BLOCK_BYTES,
+                    counts.get_bytes(),
                     counts.gets(),
-                    counts.get_bytes()
-                )
-                .into());
-            }
-            Ok(CaseResult::from_latencies(
-                "net_coalesce_and_merge",
-                total_ops,
-                total_ops * BLOCK_BYTES,
-                counts.get_bytes(),
-                counts.gets(),
-                elapsed,
-                latencies,
-                cpu,
-            ))
-        }
-        .await;
+                    elapsed,
+                    latencies,
+                    cpu,
+                ))
+            })
+        });
         drop(handle);
         drop(cache);
         scoped.finish(measured)
@@ -2130,7 +2139,7 @@ impl ReportWriter {
     }
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 16)]
 async fn main() -> Result<(), Error> {
     let args = Args::parse();
     for dir in &args.dir {
