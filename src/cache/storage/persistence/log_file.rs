@@ -277,7 +277,7 @@ impl PersistenceLog {
     /// `max_log_bytes.max(base_bytes)`, amortizing base-rewrite bytes against appended records.
     ///
     /// The disk writer compacts between batches. Retirement can also compact the log
-    /// while the writer is idle or mid-batch. Before publication, eviction checks
+    /// while the writer is idle. Before publication, eviction checks
     /// `knows_version` again under the append lock.
     pub(in crate::cache) fn compact_if_needed(&self, paths: &PathTable) -> io::Result<bool> {
         self.compact_if_needed_inner(paths, || {}, || {})
@@ -667,6 +667,10 @@ impl LogChanges<'_> {
     /// flushes pending `Free` records (whether queued now or during an earlier promotion/eviction)
     /// to the OS page cache so a same-boot crash never resurrects retired disk bytes.
     ///
+    /// When the flushed log reaches its compaction threshold, `can_compact_inline` is evaluated
+    /// lazily to either run compaction immediately (when the disk writer has no active or queued
+    /// work) or hand compaction off to `t4-disk-writer` at batch completion.
+    ///
     /// If `<log>` was already sealed by `shutdown().await`, retiring a live version invalidates the
     /// sealed log so post-shutdown retirements cannot resurrect on same-boot reopen. Returns
     /// `false` if the log entered `Failed` (so the caller closes disk chunk allocation).
@@ -675,6 +679,7 @@ impl LogChanges<'_> {
         retired: &[FileVersionId],
         paths: &PathTable,
         keep_new_id: Option<FileVersionId>,
+        can_compact_inline: impl FnOnce() -> bool,
     ) -> bool {
         let log = self.log;
         let cache_files = &log.cache_files;
@@ -711,7 +716,10 @@ impl LogChanges<'_> {
                 }
                 if append.write_pending(cache_files).is_ok() {
                     let paths_cap = log.paths_capacity.min(paths.capacity().get());
-                    if append.needs_compaction(log.max_log_bytes.get(), paths_cap) {
+                    if append.needs_compaction(log.max_log_bytes.get(), paths_cap)
+                        && can_compact_inline()
+                    {
+                        // Every error sets AppendState::Failed, which the return value reports.
                         let _ =
                             log.rebase_live_log_locked(append, paths, keep_new_id, || {}, || {});
                     }
@@ -1289,7 +1297,9 @@ mod tests {
         );
         assert_eq!(retired, [base.id()]);
         changes.free(base.id(), chunk);
-        changes.retire_versions(&retired, &paths, None);
+        changes.retire_versions(&retired, &paths, None, || {
+            unreachable!("compaction check must be lazy")
+        });
         assert!(!changes.knows_version(base.id()));
 
         // The first pending Path has an Add. The second only masks the first on replay.
@@ -1303,12 +1313,16 @@ mod tests {
         collect(&changes, PathRetirement::OnlyETag("two"), &mut retired);
         assert_eq!(retired, [next.id()]);
         changes.free(next.id(), chunk);
-        changes.retire_versions(&retired, &paths, None);
+        changes.retire_versions(&retired, &paths, None, || {
+            unreachable!("compaction check must be lazy")
+        });
         changes.path(b"a", "three", last);
         retired.clear();
         collect(&changes, PathRetirement::All, &mut retired);
         assert_eq!(retired, [last.id()]);
-        changes.retire_versions(&retired, &paths, None);
+        changes.retire_versions(&retired, &paths, None, || {
+            unreachable!("compaction check must be lazy")
+        });
         changes.flush_for_batch(&paths, &[]).unwrap();
         retired.clear();
         collect(&changes, PathRetirement::All, &mut retired);
@@ -1458,7 +1472,7 @@ mod tests {
     }
 
     impl Retirement {
-        fn check_compaction(self) {
+        fn check_compaction(self, writer_is_idle: bool) {
             use crate::cache::storage::PathRetirement;
 
             let dir = tempfile::tempdir().unwrap();
@@ -1515,10 +1529,19 @@ mod tests {
             };
             assert_eq!(retired.as_slice(), &[old.id()]);
             changes.free(old.id(), ChunkId::new(0));
-            assert!(changes.retire_versions(retired.as_slice(), &paths, new.map(|v| v.id())));
+            assert!(changes.retire_versions(
+                retired.as_slice(),
+                &paths,
+                new.map(|v| v.id()),
+                || writer_is_idle
+            ));
             let append = changes.append.as_ref().unwrap();
-            assert!(!append.needs_compaction(1, paths.capacity().get()));
-            assert!(append.logged_paths.is_empty());
+            assert!(!append.has_pending_frees);
+            assert_eq!(
+                append.needs_compaction(1, paths.capacity().get()),
+                !writer_is_idle
+            );
+            assert_eq!(append.logged_paths.is_empty(), writer_is_idle);
             assert_eq!(paths.find(b"a", "new", 64), new);
             assert!(changes.knows_version(other.id()));
             if let Some(version) = new {
@@ -1527,7 +1550,10 @@ mod tests {
                 changes.add(BlockKey::new(version.id(), 0), ChunkId::new(0));
                 changes.flush().unwrap();
             }
-            assert!(changes.append.as_ref().unwrap().logged_paths.len() <= 1);
+            assert!(
+                changes.append.as_ref().unwrap().logged_paths.len()
+                    <= if writer_is_idle { 1 } else { 2 }
+            );
             drop(changes);
             let bytes = fs.read(log.path()).unwrap();
             let replayed = DiskLog::replay_complete(&bytes, &log.layout, log.boot).unwrap();
@@ -1545,18 +1571,25 @@ mod tests {
     }
 
     #[test]
+    fn busy_writer_defers_compaction_but_flushes_frees() {
+        for mode in [Retirement::Forget, Retirement::Fresh, Retirement::Promoted] {
+            mode.check_compaction(false);
+        }
+    }
+
+    #[test]
     fn retirement_compacts_on_forget_path() {
-        Retirement::Forget.check_compaction();
+        Retirement::Forget.check_compaction(true);
     }
 
     #[test]
     fn retirement_compacts_on_fresh_overwrite() {
-        Retirement::Fresh.check_compaction();
+        Retirement::Fresh.check_compaction(true);
     }
 
     #[test]
     fn retirement_compacts_on_promoted_provisional_overwrite() {
-        Retirement::Promoted.check_compaction();
+        Retirement::Promoted.check_compaction(true);
     }
 
     #[test]
@@ -1598,7 +1631,11 @@ mod tests {
             retired.push_unique(id);
         });
         assert_eq!(retired.as_slice(), &[ram_only.id()]);
-        assert!(changes.retire_versions(retired.as_slice(), &paths, None));
+        assert!(
+            changes.retire_versions(retired.as_slice(), &paths, None, || {
+                unreachable!("sealed log must not check compaction")
+            })
+        );
         drop(changes);
         assert_eq!(
             log.replay()
@@ -1614,7 +1651,11 @@ mod tests {
         changes.collect_path_with(b"persisted", PathRetirement::All, |id| {
             retired.push_unique(id);
         });
-        assert!(!changes.retire_versions(retired.as_slice(), &paths, None));
+        assert!(
+            !changes.retire_versions(retired.as_slice(), &paths, None, || {
+                unreachable!("sealed log must not check compaction")
+            })
+        );
         drop(changes);
         assert!(log.replay().is_none());
     }

@@ -3027,6 +3027,292 @@ mod object_store_dst {
         assert!(sim.file_size("objects.log").unwrap() > base);
     }
 
+    #[cfg(feature = "__fuzz")]
+    #[test]
+    fn busy_writer_defers_retirement_compaction_until_batch_end() {
+        let sim = Simulation::manual(246);
+        let exec = LocalExecutor::new(sim.clone());
+        let inner = Arc::new(InMemory::new());
+        let queued = Path::from("queued");
+        let active = Path::from("active");
+        let spill = Path::from("spill");
+        let build = || {
+            T4Caching::builder(inner.clone())
+                .with_memory_capacity(BLOCK)
+                .with_disk_file("data", 4 * BLOCK)
+                .with_log_file("objects.log")
+                .with_max_log_bytes(1)
+                .with_write_through()
+                .with_simulation(&sim)
+                .build()
+                .unwrap()
+        };
+        let cache = build();
+        let put = |path: &Path| {
+            exec.drive(cache.put(path, Bytes::from_static(b"abc").into()))
+                .unwrap();
+        };
+        for path in [&queued, &active, &spill] {
+            put(path);
+            sim.run_until_idle();
+        }
+        // The first pair now resides on disk. The next put queues both the RAM victim
+        // and the new block. Its long path exceeds the minimum threshold (the base size).
+        let pressure = Path::from("p".repeat(512));
+        put(&pressure);
+        assert!(sim.has_pending_work());
+        assert_eq!(sim.pending_io_count(), 0);
+        let log_size = || sim.file_size("objects.log").unwrap();
+        let before = log_size();
+        exec.drive(cache.delete(&queued)).unwrap();
+        let first_free = log_size();
+        assert!(
+            first_free > before,
+            "queued batch: {before} -> {first_free}"
+        );
+
+        // The writer drains the queue. Both writes wait for the next I/O step.
+        assert!(sim.step());
+        assert_eq!(sim.pending_io_count(), 2);
+        let before = log_size();
+        exec.drive(cache.delete(&active)).unwrap();
+        let second_free = log_size();
+        assert!(
+            second_free > before,
+            "active batch: {before} -> {second_free}"
+        );
+        sim.run_until_idle();
+        assert!(log_size() < second_free);
+        sim.crash_process();
+        drop(cache);
+
+        let reopened = build();
+        assert_eq!(reopened.check_at_rest().unwrap().len(), 2);
+        assert_eq!(exec.drive(reopened.known_size(&queued)), None);
+        assert_eq!(exec.drive(reopened.known_size(&active)), None);
+        assert_eq!(exec.drive(reopened.known_size(&spill)), Some(3));
+        assert_eq!(exec.drive(reopened.known_size(&pressure)), Some(3));
+        exec.drive(reopened.shutdown()).unwrap();
+    }
+
+    #[cfg(feature = "__fuzz")]
+    #[test]
+    fn parked_partial_victim_batch_flushes_and_compacts_on_retirement() {
+        for manual in [true, false] {
+            let sim = if manual {
+                Simulation::manual(247)
+            } else {
+                Simulation::new(247)
+            };
+            let exec = LocalExecutor::new(sim.clone());
+            let inner = Arc::new(InMemory::new());
+            let build = || {
+                T4Caching::builder(inner.clone())
+                    .with_memory_capacity(16 * BLOCK)
+                    .with_disk_file("data", 40 * BLOCK)
+                    .with_log_file("objects.log")
+                    .with_max_log_bytes(1)
+                    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Memory))
+                    .with_simulation(&sim)
+                    .build()
+                    .unwrap()
+            };
+            let cache = build();
+            let disk_path = |index: usize| Path::from(format!("disk-{index:02}"));
+            let spill_probe = |index: usize| Path::from(format!("spill-{index:02}"));
+            let ram_path = |index: usize| Path::from(format!("ram-{index:02}-{}", "r".repeat(256)));
+            let admit = |path: &Path| {
+                exec.drive(inner.put(path, Bytes::from_static(b"abc").into()))
+                    .unwrap();
+                assert_eq!(
+                    exec.drive(cache.get_range(path, 0..3)).unwrap(),
+                    Bytes::from_static(b"abc")
+                );
+            };
+            // Fill 16 memory chunks, queue all 16 as victims, and flush that full batch to disk.
+            for index in 0..16 {
+                admit(&disk_path(index));
+            }
+            for index in 0..16 {
+                admit(&spill_probe(index));
+            }
+            if manual {
+                assert!(sim.has_pending_work());
+                sim.run_until_idle();
+            } else {
+                assert!(!sim.has_pending_work());
+            }
+
+            // Refill all 16 memory chunks, then trigger 8 evictions so 8 victims sit parked below
+            // the 16-block batch threshold while `spill_to_disk_when_memory_full()` is false.
+            for index in 0..16 {
+                admit(&ram_path(index));
+            }
+            for index in 16..24 {
+                admit(&ram_path(index));
+            }
+            assert!(!sim.has_pending_work());
+
+            let log_size = || sim.file_size("objects.log").unwrap();
+            let before = log_size();
+            let deleted = disk_path(0);
+            exec.drive(cache.delete(&deleted)).unwrap();
+            if manual {
+                let after_delete = log_size();
+                // Retirement defers inline compaction (preserving the 8 parked RAM victims) and
+                // wakes the partial batch so compaction completes as soon as the writer runs.
+                assert!(
+                    after_delete > before,
+                    "deferred inline compaction: {before} -> {after_delete}"
+                );
+                assert!(sim.has_pending_work());
+                sim.run_until_idle();
+                let compacted = log_size();
+                assert!(
+                    compacted < after_delete,
+                    "partial batch compacted log: {after_delete} -> {compacted}"
+                );
+            } else {
+                // Auto-stepping drains the woken partial batch after dropping the log lock.
+                assert!(!sim.has_pending_work());
+            }
+
+            sim.crash_process();
+            drop(cache);
+            let reopened = build();
+            // 15 surviving initial disk blocks + 8 flushed partial-batch victims = 23 disk blocks.
+            assert_eq!(reopened.check_at_rest().unwrap().len(), 23);
+            assert_eq!(exec.drive(reopened.known_size(&deleted)), None);
+            assert_eq!(exec.drive(reopened.known_size(&disk_path(1))), Some(3));
+            exec.drive(reopened.shutdown()).unwrap();
+        }
+    }
+
+    #[cfg(feature = "__fuzz")]
+    #[test]
+    fn idle_retirement_promotes_a_provisional_version_before_crash() {
+        // Two Paths and the first Add fit below 880 bytes. The last Add and Free cross it.
+        let target = "a".repeat(512);
+        let survivor = "b".repeat(256);
+        let old = Bytes::from_static(b"old");
+        let new = Bytes::from_static(b"new");
+        for fault in [None, Some(0), Some(9)] {
+            let sim = Simulation::manual(244);
+            let exec = LocalExecutor::new(sim.clone());
+            let source = StragglerSource::new(sim.clone(), new.clone(), &target);
+            let build = || {
+                RemoteCache::builder(source.clone())
+                    .with_memory_capacity(BLOCK)
+                    .with_disk_file("data", 4 * BLOCK)
+                    .with_log_file("objects.log")
+                    .with_max_log_bytes(880)
+                    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                    .with_simulation(&sim)
+                    .build()
+                    .unwrap()
+            };
+            let cache = build();
+            exec.drive(cache.admit_committed(&target, Some("old".into()), [old.clone()]));
+            sim.run_until_idle();
+            let file = cache.open(&target, Some("new".into()), 3);
+            let mut read = Box::pin(file.read(0..3, None));
+            // Stall the read so the survivor gets a later ID than the provisional version.
+            assert!(
+                read.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert_eq!(source.gets_started(), 1);
+            exec.drive(cache.admit_committed(&survivor, Some("live".into()), [old.clone()]));
+            sim.run_until_idle();
+            let before = sim.file_size("objects.log").unwrap();
+            assert!(before > 512);
+            match fault {
+                None => {}
+                Some(0) => sim.fail_next_log_append(io::ErrorKind::Other),
+                Some(bytes) => sim.tear_next_log_append(bytes),
+            }
+            // Release the claim before promotion so the sole admission can persist the block.
+            drop(read);
+            drop(file);
+            exec.drive(cache.admit_committed(&target, Some("new".into()), [new.clone()]));
+            let after = sim.file_size("objects.log").unwrap();
+            assert!(after < before, "{before} -> {after}");
+            assert_eq!(after == 0, fault.is_some());
+            if fault.is_none() {
+                // A different batch flushes the promoted block's Add before the crash.
+                sim.run_until_idle();
+                exec.drive(cache.admit_committed("flush", Some("v1".into()), [old.clone()]));
+                sim.run_until_idle();
+                cache.check_at_rest().unwrap();
+            }
+            sim.crash_process();
+            drop(cache);
+            let reopened = build();
+            assert_eq!(
+                reopened.check_at_rest().unwrap().len(),
+                if fault.is_none() { 2 } else { 0 }
+            );
+            if fault.is_none() {
+                let live = reopened.open(&survivor, Some("live".into()), 3);
+                let gets = source.gets_started();
+                assert_eq!(exec.drive(live.read(0..3, None)).unwrap(), old);
+                let promoted = reopened.open(&target, Some("new".into()), 3);
+                assert_eq!(exec.drive(promoted.read(0..3, None)).unwrap(), new);
+                assert_eq!(source.gets_started(), gets);
+            }
+            exec.drive(reopened.shutdown()).unwrap();
+        }
+    }
+
+    #[cfg(feature = "__fuzz")]
+    #[test]
+    fn idle_forget_compacts_before_crash() {
+        for tear in [false, true] {
+            let sim = Simulation::manual(245);
+            let exec = LocalExecutor::new(sim.clone());
+            let inner = Arc::new(InMemory::new());
+            let target = Path::from("a".repeat(512));
+            let survivor = Path::from("b".repeat(256));
+            let build = || {
+                T4Caching::builder(inner.clone())
+                    .with_memory_capacity(BLOCK)
+                    .with_disk_file("data", 4 * BLOCK)
+                    .with_log_file("objects.log")
+                    .with_max_log_bytes(880)
+                    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                    .with_simulation(&sim)
+                    .build()
+                    .unwrap()
+            };
+            let cache = build();
+            for path in [&target, &survivor] {
+                exec.drive(inner.put(path, Bytes::from_static(b"abc").into()))
+                    .unwrap();
+                exec.drive(cache.get_range(path, 0..3)).unwrap();
+                sim.run_until_idle();
+            }
+            let before = sim.file_size("objects.log").unwrap();
+            if tear {
+                sim.tear_next_log_append(9);
+            }
+            exec.drive(cache.delete(&target)).unwrap();
+            let after = sim.file_size("objects.log").unwrap();
+            assert!(after < before, "{before} -> {after}");
+            assert_eq!(after == 0, tear);
+            sim.crash_process();
+            drop(cache);
+            let reopened = build();
+            assert_eq!(reopened.check_at_rest().unwrap().len(), usize::from(!tear));
+            assert_eq!(exec.drive(reopened.known_size(&target)), None);
+            assert_eq!(
+                exec.drive(reopened.known_size(&survivor)),
+                (!tear).then_some(3)
+            );
+            exec.drive(reopened.shutdown()).unwrap();
+        }
+    }
+
     #[test]
     fn kill_after_overwrite_and_delete() {
         let results = [false, true].map(|delete| {
