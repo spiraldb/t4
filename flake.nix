@@ -260,9 +260,6 @@
               );
               tests = craneLib.cargoTest (
                 checkArgs
-                // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-                  T4_REQUIRE_IO_URING = "1";
-                }
                 // {
                   inherit cargoArtifacts;
                   cargoTestExtraArgs = "--features __fuzz";

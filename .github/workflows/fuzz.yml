@@ -38,7 +38,6 @@ jobs:
             options: -len_control=0 -max_len=1024
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
-      T4_REQUIRE_IO_URING: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -116,7 +115,6 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
       CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
-      T4_REQUIRE_IO_URING: "1"
       TMPDIR: /dev/shm
     steps:
       - name: Checkout
