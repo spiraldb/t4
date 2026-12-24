@@ -6,6 +6,7 @@ use crate::cache::storage::chunks::ChunkTier;
 use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
 use crate::cache::storage::index::{Location, PlannedBlock};
 use crate::cache::storage::memory::{MemoryChunkReader, MemoryChunkWriter};
+use crate::cache::storage::persistence::LogChanges;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::Result;
 
@@ -404,11 +405,18 @@ impl Tiers {
     /// Evicts the disk chunk pinned by `victim`, logging `Free` if this call closed it,
     /// and releases the reader pin.
     pub(super) fn evict_disk_reader(&self, victim: DiskChunkReader<'_>) -> bool {
-        let files = &self.disk().files;
-        let mut changes = files.log().map(|log| log.changes());
+        self.evict_disk_reader_locked(victim, self.log_changes().as_mut())
+    }
+
+    /// As `evict_disk_reader`, when the caller already holds the persistence log lock.
+    pub(super) fn evict_disk_reader_locked(
+        &self,
+        victim: DiskChunkReader<'_>,
+        changes: Option<&mut LogChanges<'_>>,
+    ) -> bool {
         let chunk = victim.chunk();
         let closed = victim.unpublish();
-        if closed && let Some(log) = &mut changes {
+        if closed && let Some(log) = changes {
             log.free(victim.block().file_version(), chunk);
         }
         self.forget_if_closed(closed, victim.block(), Location::Disk(chunk))

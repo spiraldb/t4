@@ -492,23 +492,28 @@ impl Tiers {
         publish: Option<(&[u8], &str, FileVersion)>,
     ) {
         for &id in retired {
-            self.blocks
-                .remove_version_with(id, |block, location| match location {
+            self.blocks.remove_version_with(id, |block, location| {
+                // Under Shuttle PCT, each yield demotes this thread so a concurrent stale
+                // reader can evict and refill `chunk` between `remove_version_with`'s unindex
+                // and our pin below (memory refill needs >= 3 demotions; disk needs >= 6).
+                for _ in 0..8 {
+                    crate::io::sync::cooperative_yield();
+                }
+                // Route through reader eviction so closing a refilled chunk removes its
+                // re-inserted `BlockTable` entry while the pin still prevents reuse.
+                match location {
                     Location::Memory(chunk) => {
                         if let Some(held) = self.memory.read_from_table(chunk, block) {
-                            held.unpublish();
+                            self.evict_memory_reader(held);
                         }
                     }
                     Location::Disk(chunk) => {
-                        if let Some(disk) = &self.disk
-                            && let Some(held) = disk.files.chunks().read(chunk, block)
-                            && held.unpublish()
-                            && let Some(log) = changes.as_mut()
-                        {
-                            log.free(id, chunk);
+                        if let Some(held) = self.disk().files.chunks().read(chunk, block) {
+                            self.evict_disk_reader_locked(held, changes.as_mut());
                         }
                     }
-                });
+                }
+            });
         }
         if let Some(log) = changes.as_mut() {
             // Compaction drops paths without disk blocks. Keep the new ID until record_path
