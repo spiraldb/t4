@@ -312,7 +312,10 @@ def validate_suite_completeness(
         )
 
 
-MICRO_BENCH_MAX_CPUS = {"cache_paths": 16, "shared_reads": 8}
+# `shared_reads` spawns up to 17 live threads (`HotFile`'s 3 caches + 4 Divan workers, and
+# `WarmDiskFile`'s 9 threads including 4 concurrent 100 µs `SpinWait` loops), so 8 CPUs forced
+# co-scheduling collisions across `SpinWait::BEFORE_SLEEP`.
+MICRO_BENCH_MAX_CPUS = {"cache_paths": 16, "shared_reads": 32}
 # Cap `cold_reads` (`#[tokio::main]`, single `IoWorker`) to 16 dedicated cores and disable
 # `mimalloc` v2's 10 ms `MADV_DONTNEED` purge timer so `PageCache::drop_all()` between passes
 # does not decommit 1 MiB read buffers across 78 thread heaps and inject random minor-fault /
