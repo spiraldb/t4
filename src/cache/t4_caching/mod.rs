@@ -516,40 +516,73 @@ impl<B> Cache<B> {
             // The GETs are polled first, so they are sent before the tier work is waited on; each
             // poll pass polls every remaining active fetch once so sibling invalidations in the
             // same turn run before any fetch error short-circuits remaining stalled GETs.
-            let mut fetches: Vec<_> = fetches
-                .into_iter()
-                .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
-                .collect();
-            let mut ended_res = None;
-            let ended = std::future::poll_fn(|cx| {
-                let mut first_err = None;
-                fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
-                    std::task::Poll::Ready(Ok(())) => false,
-                    std::task::Poll::Ready(Err(err)) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
+            let ended = match fetches.len() {
+                0 => ended.await,
+                1 => {
+                    let blocks = fetches.into_iter().next().expect("checked single fetch");
+                    let mut fetch = std::pin::pin!(self.network.fetch(reader, blocks));
+                    let mut fetch_done = false;
+                    let mut ended_res = None;
+                    std::future::poll_fn(|cx| {
+                        if !fetch_done {
+                            match fetch.as_mut().poll(cx) {
+                                std::task::Poll::Ready(Ok(())) => fetch_done = true,
+                                std::task::Poll::Ready(Err(err)) => {
+                                    return std::task::Poll::Ready(Err(err));
+                                }
+                                std::task::Poll::Pending => {}
+                            }
                         }
-                        false
-                    }
-                    std::task::Poll::Pending => true,
-                });
-                if let Some(err) = first_err {
-                    return std::task::Poll::Ready(Err(err));
+                        if ended_res.is_none()
+                            && let std::task::Poll::Ready(res) = ended.as_mut().poll(cx)
+                        {
+                            ended_res = Some(res);
+                        }
+                        if fetch_done && let Some(res) = ended_res.take() {
+                            std::task::Poll::Ready(Ok(res))
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await?
                 }
-                if ended_res.is_none()
-                    && let std::task::Poll::Ready(res) = ended.as_mut().poll(cx)
-                {
-                    ended_res = Some(res);
+                _ => {
+                    let mut fetches: Vec<_> = fetches
+                        .into_iter()
+                        .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
+                        .collect();
+                    let mut ended_res = None;
+                    std::future::poll_fn(|cx| {
+                        let mut first_err = None;
+                        fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
+                            std::task::Poll::Ready(Ok(())) => false,
+                            std::task::Poll::Ready(Err(err)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                false
+                            }
+                            std::task::Poll::Pending => true,
+                        });
+                        if let Some(err) = first_err {
+                            return std::task::Poll::Ready(Err(err));
+                        }
+                        if ended_res.is_none()
+                            && let std::task::Poll::Ready(res) = ended.as_mut().poll(cx)
+                        {
+                            ended_res = Some(res);
+                        }
+                        if fetches.is_empty()
+                            && let Some(res) = ended_res.take()
+                        {
+                            std::task::Poll::Ready(Ok(res))
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await?
                 }
-                if fetches.is_empty()
-                    && let Some(res) = ended_res.take()
-                {
-                    std::task::Poll::Ready(Ok(res))
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await?;
+            };
             match ended {
                 Ok(RoundEnd::Retry(next)) => round = next,
                 Ok(RoundEnd::Served(output)) => return Ok(output.into_bytes()),

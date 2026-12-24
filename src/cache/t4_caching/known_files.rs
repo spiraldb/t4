@@ -2,10 +2,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::mem::discriminant;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::{OnceLock, PoisonError, Weak};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use futures_util::stream::{BoxStream, StreamExt};
+use futures_util::future::BoxFuture;
+use futures_util::stream::{BoxStream, Stream, StreamExt};
 use object_store::path::Path;
 use object_store::{Attributes, GetOptions, GetResult, GetResultPayload, ObjectMeta, PutResult};
 #[cfg(verus_only)]
@@ -905,6 +908,19 @@ impl KnownFiles {
         answer
     }
 
+    pub(super) fn observe_file_stream(
+        self: &Arc<Self>,
+        file: &Arc<KnownFile>,
+        stream: BoxStream<'static, object_store::Result<Bytes>>,
+    ) -> ObservedByteStream {
+        ObservedByteStream {
+            stream,
+            known: Arc::clone(self),
+            target: ObservedTarget::File(Arc::clone(file)),
+            syncing: None,
+        }
+    }
+
     pub(super) fn observe_byte_stream(
         self: &Arc<Self>,
         location: Path,
@@ -914,22 +930,16 @@ impl KnownFiles {
         if conditions.version.is_some() {
             return stream;
         }
-        let known = Arc::clone(self);
-        stream
-            .then(move |item| {
-                let known = Arc::clone(&known);
-                let location = location.clone();
-                let conditions = conditions.clone();
-                async move {
-                    if let Err(ref error) = item
-                        && known.forget_on_error(&location, &conditions, error)
-                    {
-                        known.sync_forgets().await;
-                    }
-                    item
-                }
-            })
-            .boxed()
+        ObservedByteStream {
+            stream,
+            known: Arc::clone(self),
+            target: ObservedTarget::Request {
+                location,
+                conditions: Box::new(conditions),
+            },
+            syncing: None,
+        }
+        .boxed()
     }
 
     /// A missing path means that every path must retire.
@@ -991,6 +1001,75 @@ impl KnownFiles {
 impl fmt::Debug for KnownFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KnownFiles").finish_non_exhaustive()
+    }
+}
+
+enum ObservedTarget {
+    File(Arc<KnownFile>),
+    Request {
+        location: Path,
+        conditions: Box<GetOptions>,
+    },
+}
+
+impl ObservedTarget {
+    fn forget_on_error(&self, known: &KnownFiles, error: &object_store::Error) -> bool {
+        match self {
+            Self::File(file) => {
+                let meta = file.meta();
+                let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
+                known.forget_on_error(&meta.location, &conditions, error)
+            }
+            Self::Request {
+                location,
+                conditions,
+            } => known.forget_on_error(location, conditions, error),
+        }
+    }
+}
+
+/// Retires contradicted `KnownFiles` / `PathTable` entries when a streaming body yields an error,
+/// without allocating or boxing per chunk on the `Ok` path.
+pub(super) struct ObservedByteStream {
+    stream: BoxStream<'static, object_store::Result<Bytes>>,
+    known: Arc<KnownFiles>,
+    target: ObservedTarget,
+    syncing: Option<BoxFuture<'static, object_store::Error>>,
+}
+
+impl Stream for ObservedByteStream {
+    type Item = object_store::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        if let Some(syncing) = &mut this.syncing {
+            return syncing.as_mut().poll(cx).map(|error| {
+                this.syncing = None;
+                Some(Err(error))
+            });
+        }
+        match this.stream.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Err(error))) => {
+                if this.target.forget_on_error(&this.known, &error) {
+                    let known = Arc::clone(&this.known);
+                    let mut fut = Box::pin(async move {
+                        known.sync_forgets().await;
+                        error
+                    });
+                    if let Poll::Ready(error) = fut.as_mut().poll(cx) {
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    this.syncing = Some(fut);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Some(Err(error)))
+            }
+            other => other,
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.stream.size_hint()
     }
 }
 

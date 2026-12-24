@@ -15,7 +15,9 @@ use object_store::{
     coalesce_ranges,
 };
 
-use super::known_files::{ForgetOnDrop, InFlightDeletes, KnownFile, KnownFiles};
+use super::known_files::{
+    ForgetOnDrop, InFlightDeletes, KnownFile, KnownFiles, ObservedByteStream,
+};
 use super::write_staging::{MultipartStaging, WriteStagingBudget};
 use super::{Cache, CacheBuilder, FileHandle};
 use crate::cache::cache_stores::CacheStore;
@@ -1033,7 +1035,7 @@ impl ObjectRead<'_> {
 
 impl RangeReader for ObjectRead<'_> {
     type Error = object_store::Error;
-    type Body = BoxStream<'static, object_store::Result<Bytes>>;
+    type Body = ObservedByteStream;
 
     fn path(&self) -> &str {
         self.file.meta().location.as_ref()
@@ -1043,7 +1045,6 @@ impl RangeReader for ObjectRead<'_> {
         let known = &self.cache.inner.backend.known;
         let meta = self.file.meta();
         let before = known.before_for_file(self.file);
-        let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
         let options = GetOptions {
             range: Some(GetRange::Bounded(range.clone())),
             if_match: meta.e_tag.clone(),
@@ -1060,6 +1061,7 @@ impl RangeReader for ObjectRead<'_> {
         {
             Ok(answer) => answer,
             Err(error) => {
+                let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
                 if known.forget_on_error(&meta.location, &conditions, &error) {
                     known.sync_forgets().await;
                 }
@@ -1083,6 +1085,7 @@ impl RangeReader for ObjectRead<'_> {
                 )
                 .into(),
             };
+            let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
             if known.forget_on_error(&meta.location, &conditions, &error) {
                 known.sync_forgets().await;
             }
@@ -1092,7 +1095,7 @@ impl RangeReader for ObjectRead<'_> {
             // Its own readers take it from here, whatever becomes of the entry remembered.
             self.file.record_later_answer(&answer);
         }
-        Ok(known.observe_byte_stream(meta.location.clone(), conditions, answer.into_stream()))
+        Ok(known.observe_file_stream(self.file, answer.into_stream()))
     }
 
     fn cache_error(error: crate::io::error::Error) -> object_store::Error {
