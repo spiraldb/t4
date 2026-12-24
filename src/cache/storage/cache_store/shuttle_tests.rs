@@ -124,7 +124,8 @@ fn spawn_retire(cache: &Arc<ObjectCache>) -> thread::JoinHandle<()> {
     spawn(cache, |cache| {
         thread::yield_now();
         cache
-            .begin_admit_written(b"a", "v2", FILE_SIZE, None)
+            .tiers
+            .resolve_for_write(b"a", "v2", FILE_SIZE)
             .unwrap();
     })
 }
