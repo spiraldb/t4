@@ -218,6 +218,66 @@ fn a_clients_read_whose_owner_goes_mid_get_reads_from_its_store() {
 }
 
 #[test]
+fn a_clients_stalled_round_get_aborts_immediately_when_owner_disconnects() {
+    crate::io::test_schedule::TestSchedule::iterations(16, || {
+        for multi_fetch in [false, true] {
+            let dir = CacheDirectory::new();
+            let transport = crate::cache::cache_stores::TestTransport::default();
+            let path = Path::from("stalled_disconnect");
+            let len = if multi_fetch { 3 * MIB } else { MIB };
+            let data = file_bytes(len, 29);
+            let shared = |inner: &Arc<CountingStore>| sharing_builder(inner, &dir, &transport);
+            let (owner, _, owners_meta) = process(&path, &data, shared);
+            let (client, clients, clients_meta) = process(&path, &data, shared);
+
+            if multi_fetch {
+                // Warm the middle block on the owner so the client plans two disjoint round GETs
+                // (`0..MIB` and `2 * MIB..3 * MIB`), exercising the `Vec` multi-fetch path too.
+                assert_eq!(
+                    read_listed(&owner, &owners_meta, MIB..2 * MIB),
+                    data.slice(MIB as usize..2 * MIB as usize)
+                );
+                clients.stall_next_body(MIB as usize / 2);
+            }
+            clients.stall_next_body(MIB as usize / 2);
+
+            let expected_stalled = if multi_fetch { 2 } else { 1 };
+            let read = read_on_thread(client.clone(), clients_meta, 0..len);
+            wait_until(
+                || {
+                    clients.stalled.load(Ordering::Relaxed)
+                        && clients.gets_out_now() == expected_stalled
+                },
+                "the client's round GETs are active and stalled mid-body",
+            );
+
+            // Disconnect the owner without ever unblocking the stalled round GET streams:
+            // `read_through_slow` must drop them immediately and fall back to a fresh direct GET.
+            drop(owner);
+            assert_eq!(read.recv().unwrap(), data);
+            assert_eq!(
+                clients.gets_out_now(),
+                0,
+                "dead owner round's stalled GET streams must be dropped before read returns"
+            );
+            let asked = clients.take_asked();
+            if multi_fetch {
+                assert_eq!(
+                    asked,
+                    [
+                        bounded(0..MIB),
+                        bounded(2 * MIB..3 * MIB),
+                        bounded(0..3 * MIB),
+                    ]
+                );
+            } else {
+                assert_eq!(asked, [bounded(0..MIB), bounded(0..MIB)]);
+            }
+        }
+    });
+}
+
+#[test]
 fn a_clients_read_waiting_on_another_when_the_owner_goes_reads_from_its_store() {
     crate::io::test_schedule::TestSchedule::iterations(16, || {
         let dir = CacheDirectory::new();
@@ -362,8 +422,18 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         let open = clients.gate_next_get();
         let first = read_on_thread(client.clone(), b_meta.clone(), 0..2 * MIB);
         wait_until(|| clients.gets_out_now() == 1, "b's first blocks go out");
-        let third = read_on_thread(client.clone(), b_meta, 2 * MIB..3 * MIB);
-        wait_until(|| client.gets_waiting() == 1, "b's third block waits");
+        // Park `third` in `GetQueue` without re-polling across `drop(owner)` so its old-owner
+        // `WaitingGet` is still queued when `second` queues under the new local cache.
+        let third_file = client.open_listed(b_meta);
+        let mut third = Box::pin(third_file.read(2 * MIB..3 * MIB, None));
+        let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+        wait_until(
+            || {
+                assert!(third.as_mut().poll(&mut noop_cx).is_pending());
+                client.gets_waiting() == 1
+            },
+            "b's third block waits",
+        );
 
         drop(owner);
         dir.file_system.remove(&dir.log()).unwrap();
@@ -379,12 +449,12 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         wait_until(|| client.gets_waiting() == 2, "c's second block waits");
 
         drop(open);
+        assert_eq!(first.recv().unwrap(), b_data.slice(..2 * MIB as usize));
         assert_eq!(
             second.recv().unwrap(),
             c_data.slice(MIB as usize..2 * MIB as usize)
         );
-        assert_eq!(third.recv().unwrap(), b_data.slice(2 * MIB as usize..));
-        assert_eq!(first.recv().unwrap(), b_data.slice(..2 * MIB as usize));
+        assert_eq!(block_on(third).unwrap(), b_data.slice(2 * MIB as usize..));
     });
 }
 

@@ -54,14 +54,17 @@ impl FrameSocket {
 
     pub(in crate::cache::cache_stores::shared) fn new(stream: UnixStream) -> io::Result<Self> {
         #[cfg(target_vendor = "apple")]
-        {
-            rustix::net::sockopt::set_socket_nosigpipe(&stream, true)?;
-            stream.set_write_timeout(Some(Self::RECHECK))?;
-        }
-        Ok(Self {
+        rustix::net::sockopt::set_socket_nosigpipe(&stream, true).map_err(|err| match err {
+            rustix::io::Errno::INVAL => io::Error::from(io::ErrorKind::BrokenPipe),
+            other => other.into(),
+        })?;
+        let socket = Self {
             stream,
             io_timeout: Self::IO_TIMEOUT,
-        })
+        };
+        #[cfg(target_vendor = "apple")]
+        socket.set_write_timeout(Some(Self::RECHECK))?;
+        Ok(socket)
     }
 
     #[cfg(test)]
@@ -72,7 +75,7 @@ impl FrameSocket {
         self.io_timeout = timeout;
         #[cfg(target_vendor = "apple")]
         if timeout < Self::RECHECK {
-            self.stream.set_write_timeout(Some(timeout))?;
+            self.set_write_timeout(Some(timeout))?;
         }
         Ok(self)
     }
@@ -152,10 +155,25 @@ impl FrameSocket {
         }
     }
 
+    /// On Darwin, kernel `setsockopt` returns `EINVAL` once the peer has shut down or closed an
+    /// `AF_UNIX` stream, even while buffered bytes remain readable until `EOF`. Userspace
+    /// validation errors (such as `Some(Duration::ZERO)`) carry no OS errno and still fail.
+    #[cfg(target_vendor = "apple")]
+    fn ignore_peer_closed_inval(result: io::Result<()>) -> io::Result<()> {
+        match result {
+            Err(err)
+                if rustix::io::Errno::from_io_error(&err) == Some(rustix::io::Errno::INVAL) =>
+            {
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     /// Every clone's sends wait as long.
     #[cfg(target_vendor = "apple")]
     pub(super) fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.stream.set_write_timeout(timeout)
+        Self::ignore_peer_closed_inval(self.stream.set_write_timeout(timeout))
     }
 
     pub(super) fn spin_until_readable(&self) -> io::Result<()> {
@@ -189,7 +207,10 @@ impl FrameSocket {
         &self,
         timeout: Option<Duration>,
     ) -> io::Result<()> {
-        self.stream.set_read_timeout(timeout)
+        let result = self.stream.set_read_timeout(timeout);
+        #[cfg(target_vendor = "apple")]
+        let result = Self::ignore_peer_closed_inval(result);
+        result
     }
 
     pub(in crate::cache::cache_stores::shared) fn shut_down(&self) {

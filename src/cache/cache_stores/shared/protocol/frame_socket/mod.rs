@@ -693,6 +693,74 @@ mod tests {
 
     #[cfg(not(feature = "shuttle"))]
     #[test]
+    fn peer_closed_frame_socket_handles_timeouts_and_drains_buffered_frame() {
+        // 1. Pre-`new` peer close: Darwin rejects `SO_NOSIGPIPE` with `BrokenPipe` rather than
+        //    returning an un-armed socket; Linux uses per-send `MSG_NOSIGNAL` and fails on send.
+        let (peer, stream) = UnixStream::pair().unwrap();
+        drop(peer);
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(
+            FrameSocket::new(stream)
+                .err()
+                .expect("peer closed before FrameSocket::new")
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let socket = FrameSocket::new(stream).unwrap();
+            assert_eq!(
+                socket.send(b"gone").unwrap_err().kind(),
+                std::io::ErrorKind::BrokenPipe
+            );
+        }
+
+        // 2. Post-`new` peer close with an unread buffered frame: userspace `Duration::ZERO`
+        //    validation still fails with `InvalidInput`, valid timeout updates succeed even after
+        //    Darwin XNU disconnects `so_pcb`, sends fail with `BrokenPipe` (no `SIGPIPE`), and
+        //    buffered frames remain readable until `EOF`.
+        let (mut peer, stream) = UnixStream::pair().unwrap();
+        let socket = FrameSocket::new(stream).unwrap();
+        let mut encoded = Vec::from((5u64).to_le_bytes());
+        encoded.extend_from_slice(b"hello");
+        peer.write_all(&encoded).unwrap();
+        drop(peer);
+
+        assert_eq!(
+            socket
+                .set_read_timeout(Some(Duration::ZERO))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(
+            socket
+                .set_write_timeout(Some(Duration::ZERO))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        socket.set_read_timeout(Some(FrameSocket::RECHECK)).unwrap();
+        #[cfg(target_vendor = "apple")]
+        socket
+            .set_write_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let socket = socket.with_io_timeout(Duration::from_millis(20)).unwrap();
+        assert_eq!(
+            socket.send(b"gone").unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+
+        let mut frames = FrameReceiver::new(socket);
+        let body = frames.receive(FrameSocket::MOST_BYTES).unwrap().unwrap();
+        assert_eq!(&body[..], b"hello");
+        assert!(frames.receive(FrameSocket::MOST_BYTES).unwrap().is_none());
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
     fn writer_wakes_bulk_waiter_on_overflow_or_peer_close() {
         use std::sync::{Arc, mpsc};
         use std::task::{Context, Wake, Waker};
