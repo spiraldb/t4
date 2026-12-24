@@ -341,7 +341,7 @@ impl RemoteFile {
 
 impl RangeReader for RemoteFile {
     type Error = RemoteError;
-    type Body = RemoteByteStream;
+    type Body<'a> = RemoteByteStream;
 
     fn path(&self) -> &str {
         &self.path

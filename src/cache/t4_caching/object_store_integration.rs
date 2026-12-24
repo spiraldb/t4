@@ -16,7 +16,7 @@ use object_store::{
 };
 
 use super::known_files::{
-    ForgetOnDrop, InFlightDeletes, KnownFile, KnownFiles, ObservedByteStream,
+    ForgetOnDrop, InFlightDeletes, KnownFile, KnownFiles, ObservedFileStream,
 };
 use super::write_staging::{MultipartStaging, WriteStagingBudget};
 use super::{Cache, CacheBuilder, FileHandle};
@@ -1035,13 +1035,16 @@ impl ObjectRead<'_> {
 
 impl RangeReader for ObjectRead<'_> {
     type Error = object_store::Error;
-    type Body = ObservedByteStream;
+    type Body<'b>
+        = ObservedFileStream<'b>
+    where
+        Self: 'b;
 
     fn path(&self) -> &str {
         self.file.meta().location.as_ref()
     }
 
-    async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body> {
+    async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body<'_>> {
         let known = &self.cache.inner.backend.known;
         let meta = self.file.meta();
         let before = known.before_for_file(self.file);

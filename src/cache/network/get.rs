@@ -50,9 +50,9 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
 
     /// Only the waits race the late request: a piece dropped half landed would leave `landed`
     /// counting bytes the blocks never took.
-    async fn land_first<'a, R: RangeReader, Late>(
+    async fn land_first<'a, R: RangeReader + 'a, Late>(
         &mut self,
-        first: impl Future<Output = Result<(R::Body, IoReport<'a>), R::Error>>,
+        first: impl Future<Output = Result<(R::Body<'a>, IoReport<'a>), R::Error>>,
         mut late: Pin<&mut impl Future<Output = Late>>,
     ) -> Result<Either<IoReport<'a>, Late>, R::Error> {
         let (answer, report) = match select(pin!(first), late.as_mut()).await {
@@ -214,7 +214,7 @@ impl Network {
         path: &'a [u8],
         bytes: &Range<u64>,
         racer: u8,
-    ) -> impl Future<Output = Result<(R::Body, IoReport<'a>), R::Error>> + Send + 'a {
+    ) -> impl Future<Output = Result<(R::Body<'a>, IoReport<'a>), R::Error>> + Send + 'a {
         let get = Io::Get {
             path,
             bytes: bytes.clone(),
@@ -242,7 +242,7 @@ impl Network {
         path: &'a [u8],
         bytes: &Range<u64>,
         racers: NonZeroU8,
-    ) -> Result<(R::Body, IoReport<'a>), R::Error> {
+    ) -> Result<(R::Body<'a>, IoReport<'a>), R::Error> {
         if racers.get() == 1 {
             return self.start_racer(reader, path, bytes, 0).await;
         }

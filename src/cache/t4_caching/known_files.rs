@@ -908,15 +908,15 @@ impl KnownFiles {
         answer
     }
 
-    pub(super) fn observe_file_stream(
-        self: &Arc<Self>,
-        file: &Arc<KnownFile>,
+    pub(super) fn observe_file_stream<'a>(
+        &'a self,
+        file: &'a KnownFile,
         stream: BoxStream<'static, object_store::Result<Bytes>>,
-    ) -> ObservedByteStream {
-        ObservedByteStream {
+    ) -> ObservedFileStream<'a> {
+        ObservedFileStream {
             stream,
-            known: Arc::clone(self),
-            target: ObservedTarget::File(Arc::clone(file)),
+            known: self,
+            file,
             syncing: None,
         }
     }
@@ -930,16 +930,22 @@ impl KnownFiles {
         if conditions.version.is_some() {
             return stream;
         }
-        ObservedByteStream {
-            stream,
-            known: Arc::clone(self),
-            target: ObservedTarget::Request {
-                location,
-                conditions: Box::new(conditions),
-            },
-            syncing: None,
-        }
-        .boxed()
+        let known = Arc::clone(self);
+        stream
+            .then(move |item| {
+                let known = Arc::clone(&known);
+                let location = location.clone();
+                let conditions = conditions.clone();
+                async move {
+                    if let Err(ref error) = item
+                        && known.forget_on_error(&location, &conditions, error)
+                    {
+                        known.sync_forgets().await;
+                    }
+                    item
+                }
+            })
+            .boxed()
     }
 
     /// A missing path means that every path must retire.
@@ -1004,40 +1010,17 @@ impl fmt::Debug for KnownFiles {
     }
 }
 
-enum ObservedTarget {
-    File(Arc<KnownFile>),
-    Request {
-        location: Path,
-        conditions: Box<GetOptions>,
-    },
-}
-
-impl ObservedTarget {
-    fn forget_on_error(&self, known: &KnownFiles, error: &object_store::Error) -> bool {
-        match self {
-            Self::File(file) => {
-                let meta = file.meta();
-                let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
-                known.forget_on_error(&meta.location, &conditions, error)
-            }
-            Self::Request {
-                location,
-                conditions,
-            } => known.forget_on_error(location, conditions, error),
-        }
-    }
-}
-
 /// Retires contradicted `KnownFiles` / `PathTable` entries when a streaming body yields an error,
-/// without allocating or boxing per chunk on the `Ok` path.
-pub(super) struct ObservedByteStream {
+/// borrowing `&KnownFiles` and `&KnownFile` so concurrent readers neither allocate nor dirty
+/// shared `Arc` reference-count cache lines on the `Ok` path.
+pub(super) struct ObservedFileStream<'a> {
     stream: BoxStream<'static, object_store::Result<Bytes>>,
-    known: Arc<KnownFiles>,
-    target: ObservedTarget,
-    syncing: Option<BoxFuture<'static, object_store::Error>>,
+    known: &'a KnownFiles,
+    file: &'a KnownFile,
+    syncing: Option<BoxFuture<'a, object_store::Error>>,
 }
 
-impl Stream for ObservedByteStream {
+impl Stream for ObservedFileStream<'_> {
     type Item = object_store::Result<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -1050,8 +1033,13 @@ impl Stream for ObservedByteStream {
         }
         match this.stream.as_mut().poll_next(cx) {
             Poll::Ready(Some(Err(error))) => {
-                if this.target.forget_on_error(&this.known, &error) {
-                    let known = Arc::clone(&this.known);
+                let meta = this.file.meta();
+                let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
+                if this
+                    .known
+                    .forget_on_error(&meta.location, &conditions, &error)
+                {
+                    let known = this.known;
                     let mut fut = Box::pin(async move {
                         known.sync_forgets().await;
                         error

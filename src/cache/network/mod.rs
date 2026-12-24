@@ -80,21 +80,23 @@ pub type RemoteByteStream = futures_util::stream::BoxStream<'static, RemoteResul
 /// A single open file, with any per-request options bound by the adapter.
 pub(super) trait RangeReader: Sync {
     type Error: Send + 'static;
-    type Body: Stream<Item = Result<Bytes, Self::Error>> + Unpin + Send + 'static;
+    type Body<'a>: Stream<Item = Result<Bytes, Self::Error>> + Unpin + Send + 'a
+    where
+        Self: 'a;
 
     fn path(&self) -> &str;
     fn get(
         &self,
         range: Range<u64>,
-    ) -> impl Future<Output = Result<Self::Body, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Self::Body<'_>, Self::Error>> + Send;
     fn cache_error(error: crate::io::error::Error) -> Self::Error;
     fn wrong_length(message: String) -> Self::Error;
 
-    fn collect_range(
-        &self,
-        mut body: Self::Body,
+    fn collect_range<'a>(
+        &'a self,
+        mut body: Self::Body<'a>,
         range: Range<u64>,
-    ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send {
+    ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send + 'a {
         async move {
             let mut output = ReadOutput::new(range.clone()).map_err(Self::cache_error)?;
             let mut at = range.start;

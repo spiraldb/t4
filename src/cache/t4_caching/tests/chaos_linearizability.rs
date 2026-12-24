@@ -2460,14 +2460,27 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
         let client_wake_arm = client_wake_exec.clone();
         // Move the sole remaining `client` clone into `DroppableFutureSlot` so `slot_state.drop_now()`
         // inside `arm_on_wake` drops the last reference to `client`!
-        let (client_slot_fut, client_slot_state) = DroppableFutureSlot::new(Box::pin(async move {
-            client.get_range(&p_client_drop, 0..MIB).await
-        }));
+        let in_poll = Arc::new(AtomicBool::new(false));
+        let in_poll_bg = Arc::clone(&in_poll);
+        let (mut client_slot_fut, client_slot_state) =
+            DroppableFutureSlot::new(Box::pin(async move {
+                client.get_range(&p_client_drop, 0..MIB).await
+            }));
         assert!(weak_client_store.upgrade().is_some());
-        let client_drive_job = thread::spawn(move || client_wake_exec.drive(client_slot_fut));
+        let client_drive_job = thread::spawn(move || {
+            client_wake_exec.drive(poll_fn(|cx| {
+                in_poll_bg.store(true, Ordering::Release);
+                let poll = Pin::new(&mut client_slot_fut).poll(cx);
+                in_poll_bg.store(false, Ordering::Release);
+                poll
+            }))
+        });
         wait_until(
-            || owner.cache_store().owned().unwrap().waiting_reads() == 1,
-            "client read parked on owner in-flight claim",
+            || {
+                owner.cache_store().owned().unwrap().waiting_reads() == 1
+                    && !in_poll.load(Ordering::Acquire)
+            },
+            "client read parked on owner in-flight claim after WaitingCall spin",
         );
         {
             // Arm `on_wake` once `client` has completed `StartRead`/`TakeGets` and is parked on
