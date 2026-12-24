@@ -161,10 +161,10 @@ The nightly Shuttle job prints each seed before running the suite and repeats th
 T4_SHUTTLE_SEED=<seed> T4_SHUTTLE_BUDGET=8 cargo test --locked --features shuttle --lib <test>
 ```
 
-For a chaos failure, pair the printed workload seed with the encoded Shuttle schedule.
+`T4_SHUTTLE_REPLAY` replays both the schedule and the derived chaos workload seed; pass the printed `T4_CHAOS_WORKLOAD_SEEDS=<seed>` to explore that workload across other schedules.
 
 ```sh
-T4_CHAOS_WORKLOAD_SEEDS=<printed-seed> T4_SHUTTLE_REPLAY=<schedule> cargo test --locked --features shuttle --lib <test>
+T4_SHUTTLE_REPLAY=<schedule> cargo test --locked --features shuttle --lib <test>
 ```
 
 ## What these targets leave to others

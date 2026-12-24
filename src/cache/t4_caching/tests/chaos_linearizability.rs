@@ -1114,8 +1114,8 @@ impl ObjectStore for ChaosObjectStore {
     }
 }
 
-/// Drains background disk writes and validates `ObjectCache::check_at_rest` whenever compiled with
-/// `shuttle` or `__fuzz`.
+/// Drains background disk writes and any cancelled-read I/O holds still completing on `IoWorker`,
+/// then validates `ObjectCache::check_at_rest` whenever compiled with `shuttle` or `__fuzz`.
 struct AtRestCheck;
 
 impl AtRestCheck {
@@ -1124,16 +1124,43 @@ impl AtRestCheck {
         let owned = cache_store.owned().expect("active store owns the cache");
         owned.wait_for_disk_writes();
         #[cfg(any(feature = "shuttle", feature = "__fuzz"))]
-        owned.check_at_rest().unwrap();
+        Self::wait_until_at_rest(owned);
+    }
+
+    #[cfg(any(feature = "shuttle", feature = "__fuzz"))]
+    fn wait_until_at_rest(owned: &crate::cache::storage::ObjectCache) {
+        #[cfg(feature = "shuttle")]
+        const MAX_WAITS: usize = 1_000;
+        #[cfg(not(feature = "shuttle"))]
+        const MAX_WAITS: usize = 5_000;
+
+        for _ in 0..MAX_WAITS {
+            match owned.check_at_rest() {
+                Ok(_) => return,
+                // A read cancelled mid-flight (`cancel_after_polls`) leaves its `AlignedBuf`
+                // (`OwnedChunkHold`) in `BackendLoop` until the driver finishes the read.
+                Err(error) if error.ends_with(" is held") => {
+                    #[cfg(feature = "shuttle")]
+                    thread::yield_now();
+                    #[cfg(not(feature = "shuttle"))]
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("cache failed check_at_rest: {error}"),
+            }
+        }
+        owned
+            .check_at_rest()
+            .unwrap_or_else(|error| panic!("cache did not quiesce for check_at_rest: {error}"));
     }
 }
 
 /// Resolves chaos workload seeds from `T4_CHAOS_WORKLOAD_SEEDS` (comma-separated decimal/`0x` hex
-/// seeds or `<start>+<count>` range) or `T4_SHUTTLE_SEED` iterations while preserving the fast
-/// `0xC4A0_5000` default on PR and local runs.
+/// seeds or `<start>+<count>` range), deriving deterministic per-iteration seeds under Shuttle so
+/// `T4_SHUTTLE_REPLAY` reproduces the exact workload on both PR and nightly runs.
 struct ChaosSeedConfig;
 
 impl ChaosSeedConfig {
+    #[cfg(not(feature = "shuttle"))]
     const DEFAULT_SEED: u64 = 0xC4A0_5000;
     const SEEDS_ENV: &'static str = "T4_CHAOS_WORKLOAD_SEEDS";
 
@@ -1174,17 +1201,10 @@ impl ChaosSeedConfig {
         use shuttle::rand::RngCore;
         // Replay consumes the same draw even with an explicit workload seed.
         let draw = shuttle::rand::thread_rng().next_u64();
-        if let Some(seeds) = Self::explicit_seeds() {
-            return seeds[draw as usize % seeds.len()];
+        match Self::explicit_seeds() {
+            Some(seeds) => seeds[draw as usize % seeds.len()],
+            None => Self::mix(draw),
         }
-        if let Ok(raw) = std::env::var("T4_SHUTTLE_SEED") {
-            let _ = TestSchedule::parsed_seed(&raw);
-            return Self::mix(draw);
-        }
-        if std::env::var_os("T4_SHUTTLE_REPLAY").is_some() {
-            return Self::mix(draw);
-        }
-        Self::DEFAULT_SEED
     }
 
     fn mix(mut x: u64) -> u64 {

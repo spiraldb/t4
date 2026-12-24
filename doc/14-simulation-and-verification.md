@@ -147,7 +147,7 @@ See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed 
 - `log_base` tests persistence log base decoding and cache-state consistency.
 - `log_records` tests persistence log appended record replay, CRC32C checks, and torn-tail prefix recovery.
 - `shared_owner` (`RUSTFLAGS="--cfg t4_simulated"`) sends adversarial client frames against a live Shuttle-simulated owner and a well-behaved peer client.
-- `shared_mode` (`RUSTFLAGS="--cfg t4_simulated"`) runs multi-client shared-mode scripts under Shuttle PCT.
+- `shared_mode` (`RUSTFLAGS="--cfg t4_simulated"`) runs multi-client shared-mode scripts under Shuttle's seeded random scheduler.
 
 PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `.#workspace`. Nightly CI (`.github/workflows/fuzz.yml`, 10:00 UTC) fuzzes each of the 6 targets for 25 minutes with minimized cached corpora (`actions/cache`) and uploads failing inputs as artifacts.
 

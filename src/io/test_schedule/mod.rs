@@ -106,7 +106,7 @@ impl TestSchedule {
     }
 
     #[cfg(all(test, feature = "shuttle"))]
-    pub(crate) fn parsed_seed(seed: &str) -> u64 {
+    fn parsed_seed(seed: &str) -> u64 {
         let digits = seed.trim().trim_start_matches("0x");
         u64::from_str_radix(digits, 16)
             .unwrap_or_else(|_| panic!("T4_SHUTTLE_SEED={seed}: not hex"))

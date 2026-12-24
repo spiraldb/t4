@@ -241,6 +241,14 @@ impl DstSeedRange {
         }
     }
 
+    fn announce(seed: u64) {
+        eprintln!(
+            "simulation_dst: {}={seed:#x} {}=1",
+            Self::START_ENV,
+            Self::COUNT_ENV
+        );
+    }
+
     fn parse_env(name: &str) -> Option<u64> {
         let raw = std::env::var(name).ok()?;
         let trimmed = raw.trim();
@@ -1390,6 +1398,7 @@ fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
 
     let seeds = DstSeedRange::resolve(&SEEDS);
     for (idx, &seed) in seeds.iter().enumerate() {
+        DstSeedRange::announce(seed);
         let ops = ReplayTranscript::ops(seed, OPS_PER_SEED);
         let first = ReplayTranscript::run(seed, &ops, &entries);
         if idx < SEEDS.len() {
@@ -3230,6 +3239,7 @@ mod object_store_dst {
             (202, IoCompletionOrder::SeededRandom),
         ];
         for (seed, order) in DstSeedRange::resolve_with_orders(&DEFAULTS) {
+            DstSeedRange::announce(seed);
             ObjectScenario::run(seed, order);
         }
     }
@@ -4155,6 +4165,7 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
 
     let seeds = DstSeedRange::resolve(&SEEDS);
     for (idx, &seed) in seeds.iter().enumerate() {
+        DstSeedRange::announce(seed);
         let workload = TinyClockDstWorkload::new(seed);
         let first = workload.run(&entries);
         if idx == 0 {
