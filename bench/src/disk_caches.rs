@@ -73,6 +73,26 @@ impl Blocks {
         self.objects.bytes(&self.path, Self::range(index))
     }
 
+    pub fn sub_range(index: u64, read_bytes: u64) -> Range<u64> {
+        let clamped = read_bytes.clamp(1, Self::SIZE);
+        if clamped == Self::SIZE {
+            return Self::range(index);
+        }
+        let page_slots = (Self::SIZE - clamped) / 4096 + 1;
+        let sub_offset = (index.wrapping_mul(37) % page_slots) * 4096;
+        let start = index * Self::SIZE + sub_offset;
+        start..start + clamped
+    }
+
+    pub fn matches(&self, index: u64, read_bytes: u64, actual: &[u8]) -> bool {
+        self.objects.matches_range(
+            &self.path,
+            Self::sub_range(index, read_bytes),
+            actual,
+            index.is_multiple_of(97),
+        )
+    }
+
     fn range(index: u64) -> Range<u64> {
         index * Self::SIZE..(index + 1) * Self::SIZE
     }
@@ -164,28 +184,55 @@ impl DiskCache {
         .await?
     }
 
-    /// foyer reopens to empty its memory tier; the reference syncs so its pages stay cached clean.
+    /// Flushes async disk writers and reopens hybrid/logged tiers so zero blocks remain in RAM or
+    /// pending write queues when timed disk passes start.
     pub async fn settled(self) -> Result<Self, Error> {
         match self {
+            Self::T4(cache) => Ok(Self::T4(cache.reopened().await?)),
             #[cfg(feature = "query-bench")]
             Self::Foyer(cache) => Ok(Self::Foyer(cache.reopened().await?)),
             Self::PageCache(file) => {
                 file.file.sync_all()?;
                 Ok(Self::PageCache(file))
             }
+            #[cfg(feature = "query-bench")]
             other => Ok(other),
         }
     }
 
     pub async fn read(self: &Arc<Self>, index: u64) -> Result<Option<Bytes>, Error> {
+        self.read_sized(index, Blocks::SIZE).await
+    }
+
+    pub async fn read_sized(
+        self: &Arc<Self>,
+        index: u64,
+        read_bytes: u64,
+    ) -> Result<Option<Bytes>, Error> {
         match &**self {
-            Self::T4(cache) => cache.read(index).await.map(Some),
+            Self::T4(cache) => cache.read_sized(index, read_bytes).await.map(Some),
             #[cfg(feature = "query-bench")]
-            Self::Foyer(cache) => cache.read(index).await,
+            Self::Foyer(cache) => Ok(cache
+                .read(index)
+                .await?
+                .map(|b| Self::slice_sub(index, read_bytes, b))),
             #[cfg(feature = "query-bench")]
-            Self::Kismet(_) => self.read_blocking(index).await,
-            Self::PageCache(_) => self.read_blocking(index).await,
+            Self::Kismet(_) => Ok(self
+                .read_blocking(index)
+                .await?
+                .map(|b| Self::slice_sub(index, read_bytes, b))),
+            Self::PageCache(_) => Ok(self
+                .read_blocking(index)
+                .await?
+                .map(|b| Self::slice_sub(index, read_bytes, b))),
         }
+    }
+
+    fn slice_sub(index: u64, read_bytes: u64, block: Bytes) -> Bytes {
+        let range = Blocks::sub_range(index, read_bytes);
+        let rel_start = (range.start - index * Blocks::SIZE) as usize;
+        let rel_end = rel_start + (range.end - range.start) as usize;
+        block.slice(rel_start..rel_end)
     }
 
     async fn read_blocking(self: &Arc<Self>, index: u64) -> Result<Option<Bytes>, Error> {
@@ -203,6 +250,10 @@ impl DiskCache {
 pub struct T4Blocks {
     store: T4Caching,
     path: Path,
+    dirs: Vec<PathBuf>,
+    capacity: u64,
+    source: Arc<dyn ObjectStore>,
+    io_depth: Option<u32>,
 }
 
 impl T4Blocks {
@@ -216,17 +267,36 @@ impl T4Blocks {
         source: Arc<dyn ObjectStore>,
         io_depth: Option<u32>,
     ) -> Result<Self, Error> {
+        Self::open(
+            dirs.to_vec(),
+            capacity,
+            blocks.path.clone(),
+            source,
+            io_depth,
+        )
+    }
+
+    fn open(
+        dirs: Vec<PathBuf>,
+        capacity: u64,
+        path: Path,
+        source: Arc<dyn ObjectStore>,
+        io_depth: Option<u32>,
+    ) -> Result<Self, Error> {
         if dirs.is_empty() {
             return Err("at least one --dir is required".into());
         }
         let per_file_capacity = capacity
             .div_ceil(dirs.len() as u64)
             .next_multiple_of(Blocks::SIZE);
-        let mut builder = T4Caching::builder(source)
-            .with_memory_capacity(Self::MEMORY)
-            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk));
-        for dir in dirs {
+        for dir in &dirs {
             std::fs::create_dir_all(dir)?;
+        }
+        let mut builder = T4Caching::builder(Arc::clone(&source))
+            .with_memory_capacity(Self::MEMORY)
+            .with_log_file(dirs[0].join("t4.cache.log"))
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk));
+        for dir in &dirs {
             builder = builder.with_disk_file(dir.join("t4.cache"), per_file_capacity);
         }
         if let Some(depth) = io_depth {
@@ -235,14 +305,38 @@ impl T4Blocks {
         let store = builder.build()?;
         Ok(Self {
             store,
-            path: blocks.path.clone(),
+            path,
+            dirs,
+            capacity,
+            source,
+            io_depth,
         })
     }
 
+    async fn reopened(self) -> Result<Self, Error> {
+        self.store.shutdown().await?;
+        drop(self.store);
+        let reopened = Self::open(
+            self.dirs,
+            self.capacity,
+            self.path,
+            self.source,
+            self.io_depth,
+        )?;
+        // Warm `KnownFiles` with a single 1-byte disk hit before timed passes begin so pass 0
+        // measures pure disk hits with zero `HEAD` or `PendingDisk` carryover.
+        reopened.store.get_range(&reopened.path, 0..1).await?;
+        Ok(reopened)
+    }
+
     async fn read(&self, index: u64) -> Result<Bytes, Error> {
+        self.read_sized(index, Blocks::SIZE).await
+    }
+
+    async fn read_sized(&self, index: u64, read_bytes: u64) -> Result<Bytes, Error> {
         Ok(self
             .store
-            .get_range(&self.path, Blocks::range(index))
+            .get_range(&self.path, Blocks::sub_range(index, read_bytes))
             .await?)
     }
 }

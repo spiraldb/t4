@@ -1,5 +1,5 @@
 //! One file, hot in three caches in this process: an unshared one, and a shared one's owner and
-//! its client, built on the owner's file.
+//! its client, built on the owner's file (plus a disk-resident shared owner served to its client).
 //! The file leaves the store, so a read the cache didn't serve fails rather than times the store.
 
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use pollster::block_on;
+use t4::policy::{Admit, FixedPlacementPolicy};
 use t4::{FileHandle, T4Caching, T4CachingBuilder};
 
 #[cfg(feature = "mimalloc")]
@@ -21,11 +22,28 @@ fn main() {
     divan::main();
 }
 
-/// Within memory's chunks, so every block of the file stays there.
+/// Within memory's chunks for RAM cases, or disk's chunks for `WarmDiskFile`.
 const FILE_BYTES: u64 = 4 << 20;
 
 const READ_BYTES: [u64; 2] = [4 << 10, 1 << 20];
 const HOT_RAM_SAMPLE_SIZE: u32 = 16;
+const WARM_DISK_SAMPLE_SIZE: u32 = 8;
+
+struct BenchTempDir;
+
+impl BenchTempDir {
+    /// Uses `T4_BENCH_DISK_DIR` when provided by `run-suite.py` so disk-tier shared benchmarks
+    /// measure real local NVMe instead of `/tmp`, falling back to `tempfile::tempdir()`.
+    fn create() -> tempfile::TempDir {
+        if let Some(root) = std::env::var_os("T4_BENCH_DISK_DIR") {
+            let path = PathBuf::from(root);
+            if path.is_dir() {
+                return tempfile::tempdir_in(path).unwrap();
+            }
+        }
+        tempfile::tempdir().unwrap()
+    }
+}
 
 struct HotFile {
     _dir: tempfile::TempDir,
@@ -37,7 +55,7 @@ struct HotFile {
 
 impl HotFile {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = BenchTempDir::create();
         let store = Arc::new(InMemory::new());
         let path = Path::from("hot");
         let data: Bytes = (0..FILE_BYTES).map(|byte| (byte % 251) as u8).collect();
@@ -45,17 +63,10 @@ impl HotFile {
         let meta = block_on(store.head(&path)).unwrap();
 
         let shared_file = dir.path().join("t4.cache");
-        let plain = Self::builder(&store, dir.path().join("unshared.cache"))
-            .build()
-            .unwrap();
-        let owner = Self::builder(&store, shared_file.clone())
-            .with_multiprocess_sharing()
-            .build()
-            .unwrap();
-        let client = Self::builder(&store, shared_file)
-            .with_multiprocess_sharing()
-            .build()
-            .unwrap();
+        let plain =
+            Self::build_with_direct_fallback(&store, dir.path().join("unshared.cache"), false);
+        let owner = Self::build_with_direct_fallback(&store, shared_file.clone(), true);
+        let client = Self::build_with_direct_fallback(&store, shared_file, true);
         let unshared = plain.open_listed(meta.clone());
         let through_owner = owner.open_listed(meta.clone());
         block_on(unshared.read(0..FILE_BYTES, None)).unwrap();
@@ -70,21 +81,129 @@ impl HotFile {
         }
     }
 
-    fn builder(store: &Arc<InMemory>, cache_file: PathBuf) -> T4CachingBuilder {
-        T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
+    fn builder(store: &Arc<InMemory>, cache_file: PathBuf, shared: bool) -> T4CachingBuilder {
+        let builder = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(64 << 20)
-            .with_disk_file(cache_file, 64 << 20)
+            .with_disk_file(cache_file, 64 << 20);
+        if shared {
+            builder.with_multiprocess_sharing()
+        } else {
+            builder
+        }
+    }
+
+    fn build_with_direct_fallback(
+        store: &Arc<InMemory>,
+        cache_file: PathBuf,
+        shared: bool,
+    ) -> T4Caching {
+        match Self::builder(store, cache_file.clone(), shared).build() {
+            Ok(cache) => cache,
+            Err(_) => Self::builder(store, cache_file, shared)
+                .with_direct_io(false)
+                .build()
+                .unwrap(),
+        }
     }
 
     /// Drops the bytes inside the timed call: a client's read ends then, with a frame to its owner.
     fn read(file: &FileHandle, len: u64) {
         let bytes: Bytes = block_on(file.read(0..len, None)).unwrap();
         assert_eq!(bytes.len() as u64, len);
+        divan::black_box(bytes);
     }
 }
 
-// Pin sample_size=16 on the ~235 ns in-process hot-RAM reads so a first-sample fault or tick
-// cannot freeze Divan's auto-tuner at sample_size=1..8 (`--smoke` CLI flags still override).
+/// Shared-mode owner with every block persisted strictly on disk (`FixedPlacementPolicy(Admit::Disk)`,
+/// `DiskHit::Stay`, reopened after `shutdown()` so zero blocks sit in RAM or `PendingDisk`) served
+/// over `OwnerRegion` shared memory to a connected shared client.
+struct WarmDiskFile {
+    _dir: tempfile::TempDir,
+    _caches: [T4Caching; 2],
+    through_client: FileHandle,
+}
+
+impl WarmDiskFile {
+    fn new() -> Self {
+        let dir = BenchTempDir::create();
+        let store = Arc::new(InMemory::new());
+        let path = Path::from("warm-disk");
+        let data: Bytes = (0..FILE_BYTES).map(|byte| (byte % 251) as u8).collect();
+        block_on(store.put(&path, data.into())).unwrap();
+        let meta = block_on(store.head(&path)).unwrap();
+
+        let shared_file = dir.path().join("t4-disk.cache");
+        let log_file = dir.path().join("t4-disk.cache.log");
+        let direct_io = Self::probe_direct_io(&store, &shared_file, &log_file);
+
+        let initial_owner = Self::build_owner(&store, &shared_file, &log_file, direct_io);
+        let warm_handle = initial_owner.open_listed(meta.clone());
+        block_on(warm_handle.read(0..FILE_BYTES, None)).unwrap();
+        drop(warm_handle);
+        block_on(initial_owner.shutdown()).unwrap();
+        drop(initial_owner);
+        block_on(store.delete(&path)).unwrap();
+
+        let owner = Self::build_owner(&store, &shared_file, &log_file, direct_io);
+        let client = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(64 << 20)
+            .with_disk_file(shared_file, 64 << 20)
+            .with_log_file(log_file)
+            .with_direct_io(direct_io)
+            .with_multiprocess_sharing()
+            .build()
+            .unwrap();
+        let through_client = client.open_listed(meta);
+        // Verify client warm disk hit succeeds with backing store deleted before timing begins.
+        HotFile::read(&through_client, 4 << 10);
+
+        Self {
+            through_client,
+            _dir: dir,
+            _caches: [owner, client],
+        }
+    }
+
+    fn probe_direct_io(store: &Arc<InMemory>, cache_file: &PathBuf, log_file: &PathBuf) -> bool {
+        let probe = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(16 << 20)
+            .with_disk_file(cache_file, 64 << 20)
+            .with_log_file(log_file)
+            .build();
+        match probe {
+            Ok(cache) => {
+                block_on(cache.shutdown()).unwrap();
+                drop(cache);
+                let _ = std::fs::remove_file(cache_file);
+                let _ = std::fs::remove_file(log_file);
+                true
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(cache_file);
+                let _ = std::fs::remove_file(log_file);
+                false
+            }
+        }
+    }
+
+    fn build_owner(
+        store: &Arc<InMemory>,
+        cache_file: &PathBuf,
+        log_file: &PathBuf,
+        direct_io: bool,
+    ) -> T4Caching {
+        T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(64 << 20)
+            .with_disk_file(cache_file, 64 << 20)
+            .with_log_file(log_file)
+            .with_direct_io(direct_io)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .with_multiprocess_sharing()
+            .build()
+            .unwrap()
+    }
+}
+
 #[divan::bench(args = READ_BYTES, sample_size = HOT_RAM_SAMPLE_SIZE)]
 fn unshared_reads_hot(bencher: Bencher, len: u64) {
     let hot = HotFile::new();
@@ -107,4 +226,10 @@ fn client_reads_hot(bencher: Bencher, len: u64) {
 fn client_reads_hot_contended(bencher: Bencher, len: u64) {
     let hot = HotFile::new();
     bencher.bench(|| HotFile::read(&hot.through_client, len));
+}
+
+#[divan::bench(args = READ_BYTES, sample_size = WARM_DISK_SAMPLE_SIZE)]
+fn client_reads_warm_disk(bencher: Bencher, len: u64) {
+    let disk = WarmDiskFile::new();
+    bencher.bench_local(|| HotFile::read(&disk.through_client, len));
 }

@@ -1,4 +1,9 @@
 //! Computed bytes: terabytes need no drive or page cache, and every byte read can be checked.
+//!
+//! Period 0 (`0..64 MiB`) slices directly from a precomputed 64 MiB xorshift64* buffer with zero
+//! copying for large reads. Pages at or above 64 MiB (`page_index >= 16,384`) XOR a bijective
+//! non-zero 64-bit page marker into the first 8 bytes of each 4 KiB page so blocks or pages 64 MiB
+//! apart are never byte-identical while arbitrary range cuts agree byte-for-byte.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,7 +22,7 @@ use object_store::{
 
 pub struct SyntheticObjects {
     objects: BTreeMap<Path, SyntheticObject>,
-    /// Twice over, so a read up to [`Self::PATTERN_LEN`] is one slice wherever it starts.
+    /// Twice over, so a read up to [`Self::PATTERN_LEN`] inside period 0 is one slice.
     pattern: Bytes,
 }
 
@@ -28,6 +33,9 @@ struct SyntheticObject {
 
 impl SyntheticObjects {
     const PATTERN_LEN: u64 = 64 << 20;
+    const PAGE_BYTES: u64 = 4 << 10;
+    const STAMP_BYTES: u64 = 8;
+    const PAGES_PER_PATTERN: u64 = Self::PATTERN_LEN / Self::PAGE_BYTES;
     /// Point reads at or below 8 KiB return an owned copy instead of a refcounted slice of
     /// `self.pattern`, matching real HTTP/object-store buffers and avoiding cross-core atomic
     /// contention on `self.pattern`'s single shared refcount in multi-threaded cold-bypass runs.
@@ -65,18 +73,43 @@ impl SyntheticObjects {
     }
 
     /// Borrows the exact byte slice from `self.pattern` without touching its `Bytes` refcount
-    /// whenever `path` exists and `range` fits inside a single pattern period (`<= PATTERN_LEN`).
+    /// whenever `path` exists and `range` lies strictly within period 0 (`range.end <= PATTERN_LEN`).
     pub fn pattern_slice(&self, path: &Path, range: Range<u64>) -> Option<&[u8]> {
         let object = self.objects.get(path)?;
         self.object_slice(object, range)
     }
 
+    /// Verifies `actual` against `range` of `path` without allocating or copying a comparison buffer.
+    /// Checks every byte when `full` or `actual.len() <= 8192`, and otherwise checks three 64-byte
+    /// windows (`0`, `len / 2`, `len - 64`) spanning unique 4 KiB page markers.
+    pub fn matches_range(&self, path: &Path, range: Range<u64>, actual: &[u8], full: bool) -> bool {
+        let Some(object) = self.objects.get(path) else {
+            return false;
+        };
+        let Some(expected_len) = range.end.checked_sub(range.start) else {
+            return false;
+        };
+        if actual.len() as u64 != expected_len {
+            return false;
+        }
+        if actual.is_empty() {
+            return true;
+        }
+        if full || actual.len() <= 8192 {
+            return self.window_matches(object, range.start, actual);
+        }
+        let len = actual.len();
+        [0, len / 2, len - 64]
+            .into_iter()
+            .all(|at| self.window_matches(object, range.start + at as u64, &actual[at..at + 64]))
+    }
+
     fn object_slice(&self, object: &SyntheticObject, range: Range<u64>) -> Option<&[u8]> {
         let len = range.end.checked_sub(range.start)?;
-        if len > Self::PATTERN_LEN {
+        if range.end > Self::PATTERN_LEN || len > Self::PATTERN_LEN {
             return None;
         }
-        let start = (object.pattern_offset + (range.start % Self::PATTERN_LEN)) % Self::PATTERN_LEN;
+        let start = (object.pattern_offset + range.start) % Self::PATTERN_LEN;
         Some(&self.pattern[start as usize..(start + len) as usize])
     }
 
@@ -87,17 +120,89 @@ impl SyntheticObjects {
             }
             return self.pattern.slice_ref(slice);
         }
-        let len = range.end - range.start;
+        let len = usize::try_from(range.end - range.start).expect("range fits in usize");
         let start = (object.pattern_offset + (range.start % Self::PATTERN_LEN)) % Self::PATTERN_LEN;
-        let mut bytes = Vec::with_capacity(len as usize);
+        let mut bytes = Vec::with_capacity(len);
         let once = &self.pattern[..Self::PATTERN_LEN as usize];
         let mut at = start as usize;
-        while bytes.len() < len as usize {
-            let take = (once.len() - at).min(len as usize - bytes.len());
+        while bytes.len() < len {
+            let take = (once.len() - at).min(len - bytes.len());
             bytes.extend_from_slice(&once[at..at + take]);
             at = 0;
         }
+        Self::apply_period_markers(range.start, &mut bytes);
         bytes.into()
+    }
+
+    /// SplitMix64 bijective mixer: maps `0 -> 0` and every `NonZeroU64` to a unique `NonZeroU64`.
+    fn period_page_mask(page_index: u64) -> [u8; 8] {
+        if page_index < Self::PAGES_PER_PATTERN {
+            return [0u8; 8];
+        }
+        let mut z = page_index;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        z.to_le_bytes()
+    }
+
+    fn apply_period_markers(range_start: u64, buf: &mut [u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        let range_end = range_start + buf.len() as u64;
+        let first_page = (range_start / Self::PAGE_BYTES).max(Self::PAGES_PER_PATTERN);
+        let last_page = (range_end - 1) / Self::PAGE_BYTES;
+        for page_index in first_page..=last_page {
+            let stamp_start = page_index * Self::PAGE_BYTES;
+            let stamp_end = stamp_start + Self::STAMP_BYTES;
+            let overlap_start = range_start.max(stamp_start);
+            let overlap_end = range_end.min(stamp_end);
+            if overlap_start < overlap_end {
+                let mask = Self::period_page_mask(page_index);
+                for pos in overlap_start..overlap_end {
+                    let buf_idx = (pos - range_start) as usize;
+                    let mask_idx = (pos - stamp_start) as usize;
+                    buf[buf_idx] ^= mask[mask_idx];
+                }
+            }
+        }
+    }
+
+    fn window_matches(&self, object: &SyntheticObject, mut pos: u64, mut actual: &[u8]) -> bool {
+        if pos + actual.len() as u64 <= Self::PATTERN_LEN {
+            let pat_start = (object.pattern_offset + pos) % Self::PATTERN_LEN;
+            return actual == &self.pattern[pat_start as usize..pat_start as usize + actual.len()];
+        }
+        while !actual.is_empty() {
+            let page_index = pos / Self::PAGE_BYTES;
+            let in_page = pos % Self::PAGE_BYTES;
+            let page_rem = (Self::PAGE_BYTES - in_page) as usize;
+            let chunk_len = actual.len().min(page_rem);
+            let pat_start =
+                ((object.pattern_offset + (pos % Self::PATTERN_LEN)) % Self::PATTERN_LEN) as usize;
+            let pat_slice = &self.pattern[pat_start..pat_start + chunk_len];
+            let act_slice = &actual[..chunk_len];
+
+            if in_page < Self::STAMP_BYTES && page_index >= Self::PAGES_PER_PATTERN {
+                let mask = Self::period_page_mask(page_index);
+                let stamp_take = chunk_len.min((Self::STAMP_BYTES - in_page) as usize);
+                for i in 0..stamp_take {
+                    if act_slice[i] != (pat_slice[i] ^ mask[in_page as usize + i]) {
+                        return false;
+                    }
+                }
+                if act_slice[stamp_take..] != pat_slice[stamp_take..] {
+                    return false;
+                }
+            } else if act_slice != pat_slice {
+                return false;
+            }
+
+            pos += chunk_len as u64;
+            actual = &actual[chunk_len..];
+        }
+        true
     }
 
     /// FNV-1a, so an object's offset in the pattern is the same in every run.
@@ -261,7 +366,7 @@ mod tests {
         SyntheticObjects::new([(Path::from("a"), 3 * LEN), (Path::from("b"), 100)])
     }
 
-    /// The long read crosses the pattern's end twice.
+    /// The long read crosses the pattern's end twice, including mid-stamp splits (`LEN..LEN+3`).
     #[tokio::test]
     async fn reads_agree_however_they_are_cut() {
         let store = objects();
@@ -273,6 +378,36 @@ mod tests {
         }
         assert_eq!(whole, pieces);
         assert_eq!(whole, store.bytes(&path, 5..2 * LEN + 9));
+        assert!(store.matches_range(&path, 5..2 * LEN + 9, &whole, true));
+        assert!(store.matches_range(&path, 5..2 * LEN + 9, &whole, false));
+    }
+
+    #[tokio::test]
+    async fn blocks_and_pages_across_64_mib_periods_are_distinct() {
+        let store = objects();
+        let path = Path::from("a");
+        let b0 = store.get_range(&path, 0..(1 << 20)).await.unwrap();
+        let b64 = store.get_range(&path, LEN..LEN + (1 << 20)).await.unwrap();
+        let b128 = store
+            .get_range(&path, 2 * LEN..2 * LEN + (1 << 20))
+            .await
+            .unwrap();
+        assert_ne!(b0, b64, "blocks 64 MiB apart must not be identical");
+        assert_ne!(b64, b128, "blocks 64 MiB apart must not be identical");
+        assert_ne!(b0, b128, "blocks 128 MiB apart must not be identical");
+
+        // Spot-check (`full = false`) must reject a 64 MiB-aliased block substitution.
+        assert!(store.matches_range(&path, LEN..LEN + (1 << 20), &b64, false));
+        assert!(!store.matches_range(&path, LEN..LEN + (1 << 20), &b0, false));
+        assert!(!store.matches_range(&path, 0..(1 << 20), &b64, false));
+
+        // 4 KiB pages 64 MiB apart (both aligned and unaligned crossing a page boundary) also differ.
+        let p0 = store.bytes(&path, 0..4096);
+        let p64 = store.bytes(&path, LEN..LEN + 4096);
+        assert_ne!(p0, p64);
+        let u0 = store.bytes(&path, 137..137 + 4096);
+        let u64 = store.bytes(&path, LEN + 137..LEN + 137 + 4096);
+        assert_ne!(u0, u64);
     }
 
     #[tokio::test]
@@ -316,16 +451,23 @@ mod tests {
 
         for range in [
             137..137 + 4096,
-            LEN - 1024..LEN + 3072,
             0..SyntheticObjects::SMALL_COPY_MAX_BYTES,
             0..SyntheticObjects::SMALL_COPY_MAX_BYTES + 1,
-            5..5 + LEN,
+            0..LEN,
         ] {
             let borrowed = store.pattern_slice(&path, range.clone()).unwrap();
             let owned = store.get_range(&path, range.clone()).await.unwrap();
             assert_eq!(borrowed, owned.as_ref());
             assert_eq!(borrowed, store.bytes(&path, range.clone()).as_ref());
         }
+
+        // Ranges crossing into period >= 1 carry unique page markers and return None from pattern_slice.
+        assert!(store.pattern_slice(&path, LEN - 1024..LEN + 3072).is_none());
+        let crossing = store
+            .get_range(&path, LEN - 1024..LEN + 3072)
+            .await
+            .unwrap();
+        assert!(store.matches_range(&path, LEN - 1024..LEN + 3072, &crossing, true));
 
         let small = store.get_range(&path, 137..137 + 4096).await.unwrap();
         let small_slice = store.pattern_slice(&path, 137..137 + 4096).unwrap();
@@ -340,7 +482,7 @@ mod tests {
         assert_eq!(
             large.as_ptr(),
             large_slice.as_ptr(),
-            "reads above SMALL_COPY_MAX_BYTES must stay zero-copy slices of pattern"
+            "period-0 reads above SMALL_COPY_MAX_BYTES must stay zero-copy slices of pattern"
         );
 
         assert!(store.pattern_slice(&path, 0..LEN + 1).is_none());

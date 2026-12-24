@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Tunes a Linux bare-metal benchmark host (e.g. RunsOn c8gd.metal-24xl) for low-variance
-# measurements and mounts/discovers local NVMe instance-store drives for t4's disk tier.
+# Tunes a Linux bare-metal benchmark host (e.g. RunsOn c8gd.metal-24xl or i7i.48xlarge) for
+# low-variance measurements and mounts/discovers local NVMe instance-store drives for t4's disk tier.
 #
-# Requires verified EC2 NVMe instance-store drives by default (failing closed so CI disk
-# gates never silently benchmark /tmp). Pass --allow-tmp-fallback (or set
-# T4_BENCH_ALLOW_TMP_FALLBACK=true) only for local non-NVMe testing.
+# Requires verified EC2 NVMe instance-store drives and verified CPU/IRQ tuning by default (failing
+# closed so CI disk gates never silently benchmark /tmp or run under powersave clocks). Pass
+# --allow-tmp-fallback (or set T4_BENCH_ALLOW_TMP_FALLBACK=true) only for local non-NVMe testing.
 #
 # Writes /tmp/t4-benchmark.env with:
-#   HOUSEKEEPING_CPUS, BENCH_CPUS, IRQ_CPUS, T4_BENCH_NVME_DIRS, T4_BENCH_NVME_BACKED
+#   HOUSEKEEPING_CPUS, BENCH_CPUS, IRQ_CPUS, T4_BENCH_NVME_DIRS, T4_BENCH_NVME_BACKED,
+#   T4_BENCH_NVME_TOPOLOGY, T4_BENCH_RAW_NVME_COUNT, T4_BENCH_CPU_GOVERNOR,
+#   T4_BENCH_VERIFIED_IRQS, T4_BENCH_MANAGED_IRQS
 set -Eeuo pipefail
 
 SYSFS_ROOT="${T4_SETUP_SYSFS_ROOT:-/sys}"
@@ -37,6 +39,72 @@ expand_cpulist() {
             [[ "$part" =~ ^[0-9]+$ ]] || return 1
             echo "$part"
         fi
+    done
+}
+
+# Configure cpufreq policies to `performance` when exposed by the kernel and fail closed if a
+# policy refuses or clamps to another governor (unless ALLOW_TMP_FALLBACK=true).
+configure_and_verify_cpu_governor() {
+    local allow_fallback="${1:-false}"
+    local cpufreq_root="${SYSFS_ROOT}/devices/system/cpu"
+    sysfs_write "${cpufreq_root}/intel_pstate/no_turbo" 1
+    sysfs_write "${cpufreq_root}/cpufreq/boost" 0
+
+    local policies=("${cpufreq_root}"/cpufreq/policy*)
+    if [[ ! -d "${policies[0]:-}" ]]; then
+        T4_BENCH_CPU_GOVERNOR="firmware-fixed"
+    else
+        local policy gov_file avail_file avail current
+        local checked=0
+        for policy in "${policies[@]}"; do
+            [[ -d "$policy" ]] || continue
+            gov_file="${policy}/scaling_governor"
+            [[ -e "$gov_file" ]] || continue
+            checked=$((checked + 1))
+            avail_file="${policy}/scaling_available_governors"
+            if [[ -r "$avail_file" ]]; then
+                avail=" $(tr '\r\n' '  ' < "$avail_file") "
+                if [[ "$avail" != *" performance "* ]]; then
+                    if [[ "$allow_fallback" == "true" || "$allow_fallback" == "1" ]]; then
+                        T4_BENCH_CPU_GOVERNOR="fallback-unsupported"
+                        continue
+                    fi
+                    echo "setup-metal.sh: error: ${avail_file} does not offer 'performance' governor (${avail})" >&2
+                    return 1
+                fi
+            fi
+            if ! echo performance > "$gov_file" 2>/dev/null; then
+                if [[ "$allow_fallback" == "true" || "$allow_fallback" == "1" ]]; then
+                    T4_BENCH_CPU_GOVERNOR="fallback-unwritable"
+                    continue
+                fi
+                echo "setup-metal.sh: error: failed to write 'performance' to ${gov_file}" >&2
+                return 1
+            fi
+            current="$(tr -d '\r\n[:space:]' < "$gov_file" 2>/dev/null || true)"
+            if [[ "$current" != "performance" ]]; then
+                if [[ "$allow_fallback" == "true" || "$allow_fallback" == "1" ]]; then
+                    T4_BENCH_CPU_GOVERNOR="fallback-${current:-unknown}"
+                    continue
+                fi
+                echo "setup-metal.sh: error: ${gov_file} read back '${current}' instead of 'performance'" >&2
+                return 1
+            fi
+            sysfs_write "${policy}/energy_performance_preference" performance
+            sysfs_write "${policy}/scaling_min_freq" "$(cat "${policy}/scaling_max_freq" 2>/dev/null || true)"
+        done
+        if [[ "$checked" -eq 0 ]]; then
+            T4_BENCH_CPU_GOVERNOR="firmware-fixed"
+        else
+            T4_BENCH_CPU_GOVERNOR="${T4_BENCH_CPU_GOVERNOR:-performance}"
+        fi
+    fi
+
+    # Disable deeper cpuidle C-states (state1+) so core wake latency does not pollute QD=1 / tail runs.
+    local state_disable
+    for state_disable in "${cpufreq_root}"/cpu*/cpuidle/state[1-9]*/disable; do
+        [[ -w "$state_disable" ]] || continue
+        sysfs_write "$state_disable" 1
     done
 }
 
@@ -83,8 +151,6 @@ partition_cpus() {
             candidates+=("$(printf '%s\n' "$expanded" | sort -un | paste -sd, -)")
         fi
         if [[ ${#online_cpu_arr[@]} -gt 2 ]]; then
-            # On hosts with > 2 CPUs (e.g. wide SMT cores or missing topology files), fall back to
-            # dedicating the first online CPU to housekeeping/IRQs so bench and IRQ sets stay disjoint.
             candidates+=("${online_cpu_arr[0]}")
         fi
 
@@ -123,19 +189,14 @@ partition_cpus() {
 
     irq_cpu_arr=()
     if [[ ${#housekeeping_cpu_arr[@]} -ge 8 ]]; then
-        # Multi-NUMA (or wide housekeeping pool): keep all IRQs on HOUSEKEEPING_CPUS.
         irq_cpu_arr=("${housekeeping_cpu_arr[@]}")
     elif [[ ${#bench_cpu_arr[@]} -gt $MICRO_BENCH_MIN_CPUS ]]; then
-        # Single-NUMA host with spare higher cores beyond the 16 microbench cores:
-        # carve up to MAX_DEDICATED_IRQ_CPUS from the top of the bench pool so NIC/NVMe
-        # completions get dedicated cores while staying strictly off BENCH_CPUS.
         local spare=$(( ${#bench_cpu_arr[@]} - MICRO_BENCH_MIN_CPUS ))
         local irq_count=$(( spare < MAX_DEDICATED_IRQ_CPUS ? spare : MAX_DEDICATED_IRQ_CPUS ))
         local keep_bench=$(( ${#bench_cpu_arr[@]} - irq_count ))
         irq_cpu_arr=("${bench_cpu_arr[@]:keep_bench:irq_count}")
         bench_cpu_arr=("${bench_cpu_arr[@]:0:keep_bench}")
     else
-        # Small single-NUMA host: keep NIC/NVMe IRQs on HOUSEKEEPING_CPUS, off BENCH_CPUS.
         irq_cpu_arr=("${housekeeping_cpu_arr[@]}")
     fi
 
@@ -176,8 +237,6 @@ try:
     finally:
         os.close(fd)
 except OSError as exc:
-    # Linux 7.0 returns EPERM (older kernels EIO) on kernel-managed blk-mq NVMe vectors;
-    # setup-metal.sh runs strictly as EUID 0, whereas read-only file mode errors return EACCES.
     if exc.errno in (errno.EIO, errno.EPERM):
         sys.exit(2)
     sys.stderr.write(f"{exc}\n")
@@ -235,9 +294,6 @@ assign_and_verify_dedicated_irqs() {
         fi
         irq_idx=$((irq_idx + 1))
 
-        # Linux 7.0 returns EPERM (older kernels EIO) on kernel-managed vectors; on x86_64 APIC
-        # with CONFIG_GENERIC_PENDING_IRQ, smp_affinity_list updates synchronously while
-        # effective_affinity_list updates lazily on the next interrupt, so verify smp_affinity_list.
         irq_failed=0
         if [[ ! -r "$affinity_file" ]]; then
             echo "setup-metal.sh: error: ${affinity_file} is not readable for verification" >&2
@@ -271,6 +327,9 @@ assign_and_verify_dedicated_irqs() {
         echo "setup-metal.sh: error: ${failures} NIC/NVMe IRQ affinity assignment/verification failure(s) (${verified_irqs}/${enumerated_irqs} verified, ${managed_irqs} kernel-managed)" >&2
         return 1
     fi
+
+    T4_BENCH_VERIFIED_IRQS="$verified_irqs"
+    T4_BENCH_MANAGED_IRQS="$managed_irqs"
 
     local f
     for f in "${proc_irq}"/[0-9]*/smp_affinity_list; do
@@ -306,21 +365,10 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-# 1. Stabilize CPU clocks, disable deep C-states, and tune kernel VM/scheduler behavior.
-sysfs_write /sys/devices/system/cpu/intel_pstate/no_turbo 1
-sysfs_write /sys/devices/system/cpu/cpufreq/boost 0
-for policy in /sys/devices/system/cpu/cpufreq/policy*; do
-    [[ -d "$policy" ]] || continue
-    sysfs_write "$policy/scaling_governor" performance
-    sysfs_write "$policy/energy_performance_preference" performance
-    sysfs_write "$policy/scaling_min_freq" "$(cat "$policy/scaling_max_freq" 2>/dev/null || true)"
-done
-
-# Disable deeper cpuidle C-states (state1+) so core wake latency does not pollute QD=1 / tail runs.
-for state_disable in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
-    [[ -w "$state_disable" ]] || continue
-    sysfs_write "$state_disable" 1
-done
+# 1. Stabilize CPU clocks (failing closed if performance governor cannot be applied),
+# disable deep C-states, and tune kernel VM/scheduler behavior.
+T4_BENCH_CPU_GOVERNOR=""
+configure_and_verify_cpu_governor "$ALLOW_TMP_FALLBACK"
 
 sysctl -w vm.swappiness=0 >/dev/null || true
 swapoff -a 2>/dev/null || true
@@ -330,7 +378,6 @@ sysctl -w kernel.sched_autogroup_enabled=0 >/dev/null || true
 sysctl -w kernel.timer_migration=0 >/dev/null || true
 dmesg -n 1 || true
 
-# Stop noisy background services.
 for unit in \
     apparmor \
     ModemManager \
@@ -348,7 +395,6 @@ do
 done
 command -v aa-teardown >/dev/null 2>&1 && aa-teardown 2>/dev/null || true
 
-# Allow unlimited locked memory for io_uring rings.
 cat > /etc/security/limits.d/99-t4-benchmark.conf <<'EOF'
 * soft memlock unlimited
 * hard memlock unlimited
@@ -357,8 +403,9 @@ root hard memlock unlimited
 EOF
 
 # 2. Split CPUs between housekeeping, benchmarks, and NIC/NVMe MSI IRQs, then assign and
-# verify smp_affinity_list for every active NIC/NVMe IRQ (failing closed on any failure
-# or overlap with BENCH_CPUS).
+# verify smp_affinity_list for every active NIC/NVMe IRQ.
+T4_BENCH_VERIFIED_IRQS=0
+T4_BENCH_MANAGED_IRQS=0
 partition_cpus
 assign_and_verify_dedicated_irqs
 
@@ -368,7 +415,6 @@ if command -v python3 >/dev/null 2>&1; then
     sysfs_write /sys/devices/virtual/workqueue/cpumask "$wq_mask"
 fi
 
-# Keep background daemons and the runner agent on HOUSEKEEPING_CPUS.
 mkdir -p /etc/systemd/system.conf.d
 cat > /etc/systemd/system.conf.d/99-t4-benchmark.conf <<EOF
 [Manager]
@@ -380,7 +426,8 @@ for pid_dir in /proc/[0-9]*; do
 done
 
 # 3. Discover and mount local AWS NVMe instance-store drives at /mnt/t4/<n>
-# (or reuse an existing verified NVMe mount such as RunsOn's /mnt/ephemeral RAID0).
+# (or reuse an existing verified NVMe mount such as RunsOn's /mnt/ephemeral RAID0 without
+# disrupting live runner scratch storage).
 is_instance_nvme() {
     local disk="$1" model=""
     [[ -r "/sys/block/${disk}/device/model" ]] || return 1
@@ -388,8 +435,6 @@ is_instance_nvme() {
     [[ "$model" == "Amazon EC2 NVMe Instance Storage" ]]
 }
 
-# Verify a mounted block source (raw disk, partition, or md/dm array) is backed strictly
-# by Amazon EC2 NVMe Instance Storage disks.
 verify_instance_nvme_source() {
     local src="$1" kname pk base slave slave_name checked=0
     [[ -b "$src" ]] || return 1
@@ -410,8 +455,6 @@ verify_instance_nvme_source() {
     fi
 }
 
-# Find a safe non-system, non-container mountpoint backed strictly by this NVMe disk
-# (preferring RunsOn's /mnt/ephemeral over any other mount, and skipping docker/containerd).
 find_safe_disk_mount() {
     local disk="$1" node candidate mnt src first_safe=""
     local nodes=()
@@ -444,8 +487,8 @@ find_safe_disk_mount() {
 
 nvme_dirs=()
 nvme_backed="false"
+nvme_topology="tmp_fallback"
 
-# Collect all physical EC2 NVMe instance-store block devices.
 raw_nvmes=()
 for block_dir in /sys/block/nvme*; do
     [[ -d "$block_dir" ]] || continue
@@ -473,7 +516,6 @@ if [[ ${#raw_nvmes[@]} -gt 0 ]]; then
             continue
         fi
 
-        # Skip any disk that has partitions, holders (e.g. md/dm), or an excluded mount.
         if ! tree_lines="$(lsblk -nr -o KNAME "$dev" 2>/dev/null)" \
             || [[ "$(printf '%s\n' "$tree_lines" | awk 'NF' | wc -l)" -gt 1 ]] \
             || compgen -G "/sys/block/${disk}/holders/*" >/dev/null \
@@ -490,7 +532,6 @@ if [[ ${#raw_nvmes[@]} -gt 0 ]]; then
             if ! command -v mkfs.xfs >/dev/null 2>&1; then
                 apt-get update -qq && apt-get install -y -qq xfsprogs >/dev/null
             fi
-            # Omit -f so mkfs.xfs itself refuses to overwrite any existing filesystem or partition table.
             mkfs.xfs -K "$dev" >/dev/null
         elif [[ "$blkid_rc" -ne 0 ]]; then
             echo "setup-metal.sh: skipping ${dev} (blkid -p exit ${blkid_rc})" >&2
@@ -510,6 +551,13 @@ if [[ ${#raw_nvmes[@]} -gt 0 ]]; then
 
     if [[ ${#nvme_dirs[@]} -gt 0 ]]; then
         nvme_backed="true"
+        if [[ ${#nvme_dirs[@]} -ge 2 ]]; then
+            nvme_topology="independent"
+        elif [[ ${#raw_nvmes[@]} -ge 2 ]]; then
+            nvme_topology="raid0"
+        else
+            nvme_topology="single"
+        fi
     fi
 fi
 
@@ -520,6 +568,7 @@ if [[ ${#nvme_dirs[@]} -eq 0 ]]; then
         chmod 1777 /tmp/t4-bench-disk/0
         nvme_dirs=(/tmp/t4-bench-disk/0)
         nvme_backed="false"
+        nvme_topology="tmp_fallback"
     else
         echo "setup-metal.sh: error: no verified Amazon EC2 NVMe instance-store drives found (pass --allow-tmp-fallback or set T4_BENCH_ALLOW_TMP_FALLBACK=true for local non-NVMe testing)" >&2
         exit 1
@@ -533,6 +582,11 @@ BENCH_CPUS=$BENCH_CPUS
 IRQ_CPUS=$IRQ_CPUS
 T4_BENCH_NVME_DIRS=$T4_BENCH_NVME_DIRS
 T4_BENCH_NVME_BACKED=$nvme_backed
+T4_BENCH_NVME_TOPOLOGY=$nvme_topology
+T4_BENCH_RAW_NVME_COUNT=${#raw_nvmes[@]}
+T4_BENCH_CPU_GOVERNOR=$T4_BENCH_CPU_GOVERNOR
+T4_BENCH_VERIFIED_IRQS=$T4_BENCH_VERIFIED_IRQS
+T4_BENCH_MANAGED_IRQS=$T4_BENCH_MANAGED_IRQS
 EOF
 chmod 0644 /tmp/t4-benchmark.env
 
