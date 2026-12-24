@@ -68,8 +68,9 @@ pending disk writes and seal the log (`AppendState::Sealed`).
    `SIGKILL` or shared-owner takeover never resurrects retired disk blocks;
    cold writes and memory-only workloads emit no `Free` and issue no syscall.
    Failed writes and blocks already cached by a racing fetch emit no `Add` and
-   need no `Free`. `Tiers::resolve` queues `Path` entries under the same append
-   lock that `Add` entries take, so no `Add` can precede its `Path`.
+   need no `Free`. `Tiers::commit_provisional`, `Tiers::resolve_for_write`, and
+   `Tiers::resolve_fresh_write` queue `Path` entries under the same append lock
+   that `Add` entries take, so no `Add` can precede its `Path`.
 
 4. **Appends never call `fsync`.** After a process dies, the OS page cache
    retains appended log bytes, and completed direct-I/O chunk writes are

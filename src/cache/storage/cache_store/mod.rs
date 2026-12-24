@@ -249,8 +249,11 @@ impl ObjectCache {
         e_tag: Option<&str>,
         size: u64,
     ) -> std::result::Result<CacheableFile<'p>, UncacheableObject> {
-        let version = self.tiers.resolve(path, e_tag, size)?;
-        Ok(CacheableFile { path, version })
+        let (file, provisional) = self.resolve_provisional(path, e_tag, size)?;
+        if let Some(provisional) = provisional {
+            provisional.commit();
+        }
+        Ok(file)
     }
 
     /// Resolves `path` for a read without overwriting an existing committed version in `PathTable`
@@ -400,29 +403,6 @@ impl Tiers {
         self.disk
             .as_ref()
             .expect("a disk operation has a disk tier")
-    }
-
-    /// A new version's path is logged under the log's lock, which every add takes too: no add
-    /// can name a version before its path. A lookup that finds its version takes no lock.
-    #[cfg(all(test, any(unix, feature = "shuttle")))]
-    fn resolve(
-        &self,
-        path: &[u8],
-        e_tag: Option<&str>,
-        size: u64,
-    ) -> std::result::Result<FileVersion, UncacheableObject> {
-        let e_tag = PathTable::cacheable(path, e_tag, size)?;
-        if let Some(version) = self.paths.find(path, e_tag, size) {
-            return Ok(version);
-        }
-        let mut changes = self.log_changes();
-        let (version, naming, _retired) = self.paths.name_for_write(path, e_tag, size);
-        if naming.published_now()
-            && let Some(log) = &mut changes
-        {
-            log.record_path(path, e_tag, version, &self.paths);
-        }
-        Ok(version)
     }
 
     fn log_changes(&self) -> Option<super::persistence::LogChanges<'_>> {
