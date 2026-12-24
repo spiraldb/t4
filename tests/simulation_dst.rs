@@ -209,36 +209,35 @@ impl DstSeedRange {
     const COUNT_ENV: &'static str = "T4_DST_SEED_COUNT";
 
     fn resolve(default_seeds: &[u64]) -> Vec<u64> {
-        Self::resolve_range(default_seeds, |seed| seed)
-    }
-
-    #[cfg(feature = "object-store")]
-    fn resolve_with_orders(defaults: &[(u64, IoCompletionOrder)]) -> Vec<(u64, IoCompletionOrder)> {
-        Self::resolve_range(defaults, |seed| {
-            let order = if seed.is_multiple_of(4) {
-                IoCompletionOrder::Lifo
-            } else {
-                IoCompletionOrder::SeededRandom
-            };
-            (seed, order)
-        })
-    }
-
-    fn resolve_range<T: Clone>(defaults: &[T], entry: impl Fn(u64) -> T) -> Vec<T> {
         let start = Self::parse_env(Self::START_ENV);
         let count = Self::parse_env(Self::COUNT_ENV);
         match (start, count) {
-            (None, None) => defaults.to_vec(),
+            (None, None) => default_seeds.to_vec(),
             (start, count) => {
                 let start = start.unwrap_or(0);
-                let count = count.unwrap_or(defaults.len() as u64);
+                let count = count.unwrap_or(default_seeds.len() as u64);
                 assert!(count > 0, "{} must be > 0", Self::COUNT_ENV);
                 eprintln!("simulation_dst: seed_start={start:#x}, seed_count={count}");
                 (0..count)
-                    .map(|offset| entry(start.wrapping_add(offset)))
+                    .map(|offset| start.wrapping_add(offset))
                     .collect()
             }
         }
+    }
+
+    #[cfg(feature = "object-store")]
+    fn resolve_with_orders(default_seeds: &[u64]) -> Vec<(u64, IoCompletionOrder)> {
+        Self::resolve(default_seeds)
+            .into_iter()
+            .map(|seed| {
+                let order = if seed.is_multiple_of(4) {
+                    IoCompletionOrder::Lifo
+                } else {
+                    IoCompletionOrder::SeededRandom
+                };
+                (seed, order)
+            })
+            .collect()
     }
 
     fn announce(seed: u64) {
@@ -3234,10 +3233,7 @@ mod object_store_dst {
 
     #[test]
     fn seeded_object_store_faults_and_restarts() {
-        const DEFAULTS: [(u64, IoCompletionOrder); 2] = [
-            (101, IoCompletionOrder::Lifo),
-            (202, IoCompletionOrder::SeededRandom),
-        ];
+        const DEFAULTS: [u64; 2] = [100, 202];
         for (seed, order) in DstSeedRange::resolve_with_orders(&DEFAULTS) {
             DstSeedRange::announce(seed);
             ObjectScenario::run(seed, order);
