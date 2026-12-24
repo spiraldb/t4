@@ -58,6 +58,14 @@ jobs:
       - name: Run proof check
         run: nix build -L .#proofs
 
+      - name: Install pinned stable Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Check on pinned stable Rust
+        run: cargo check --locked -p t4 --all-targets
+
   # Runs on PRs, merge_group batches, and `push` to `main` so batched merges cannot break macOS.
   # Loom and Verus proofs are OS-independent and run in `ci` on Linux.
   macos:
@@ -84,6 +92,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
       - name: Run Clippy (default features)
         run: cargo clippy --locked -p t4 --tests -- -D warnings
       - name: Run Clippy (no default features)
@@ -99,9 +112,9 @@ jobs:
       - name: Run tests (no default features)
         run: cargo test --locked -p t4 --no-default-features
       - name: Run Simulation unit tests
-        run: cargo test --locked -p t4 --features simulation --lib
+        run: cargo test --locked -p t4 --features simulation,__fuzz --lib
       - name: Run Simulation DST tests
-        run: cargo test --locked -p t4 --features simulation --test simulation_dst
+        run: cargo test --locked -p t4 --features simulation,__fuzz --test simulation_dst
       - name: Run Shuttle tests
         run: cargo test --locked -p t4 --features shuttle --lib
 
@@ -148,24 +161,39 @@ jobs:
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          listed="$(nix develop .#miri -c cargo miri nextest list --color never --locked --package t4 --no-default-features --lib --config-file .github/miri-nextest.toml)"
-          echo "$listed"
-          clauses=0
-          while IFS= read -r pattern; do
-            clauses=$((clauses + 1))
-            if ! printf '%s\n' "$listed" | grep -Eq "(^|[[:space:]])${pattern#^}"; then
-              echo "::error::.github/miri-nextest.toml clause 'test(/$pattern/)' matched zero tests"
+          run_miri_profile() {
+            local profile="$1"
+            shift
+            local listed
+            listed="$(nix develop .#miri -c cargo miri nextest list --color never --locked --package t4 --no-default-features "$@" --lib --config-file .github/miri-nextest.toml --profile "$profile")"
+            echo "$listed"
+            local clauses=0
+            while IFS= read -r pattern; do
+              clauses=$((clauses + 1))
+              if ! printf '%s\n' "$listed" | grep -Eq "(^|[[:space:]])${pattern#^}"; then
+                echo "::error::.github/miri-nextest.toml [$profile] clause 'test(/$pattern/)' matched zero tests"
+                exit 1
+              fi
+            done < <(
+              awk -v section="[profile.$profile]" '
+                $0 == section { in_section = 1; next }
+                /^\[/ { in_section = 0 }
+                in_section { print }
+              ' .github/miri-nextest.toml | grep -oE 'test\(/[^/]+/\)' | sed -E 's|^test\(/(.+)/\)$|\1|'
+            )
+            if [ "$clauses" -eq 0 ]; then
+              echo "::error::.github/miri-nextest.toml [$profile] defines no test() filter clauses"
               exit 1
             fi
-          done < <(grep -oE 'test\(/[^/]+/\)' .github/miri-nextest.toml | sed -E 's|^test\(/(.+)/\)$|\1|')
-          if [ "$clauses" -eq 0 ]; then
-            echo "::error::.github/miri-nextest.toml defines no test() filter clauses"
-            exit 1
-          fi
-          nix develop .#miri -c cargo miri nextest run \
-            --locked --package t4 --no-default-features --lib \
-            --config-file .github/miri-nextest.toml \
-            --no-tests=fail
+            nix develop .#miri -c cargo miri nextest run \
+              --locked --package t4 --no-default-features "$@" --lib \
+              --config-file .github/miri-nextest.toml \
+              --profile "$profile" \
+              --no-tests=fail
+          }
+
+          run_miri_profile default
+          run_miri_profile simulation --features simulation
 
   # The only job that compiles bench, ephyra and fuzz. A new lockfile makes it build DataFusion and
   # Vortex, so it checks only when the PR changes a manifest, the lockfile, a crate's source,
@@ -277,3 +305,22 @@ jobs:
       - name: Fail unless every job passed or was skipped
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
+
+  report-main-failure:
+    needs: [required]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/report-ci-failure
+        with:
+          marker: "<!-- t4-main-ci-failure -->"

@@ -1,8 +1,11 @@
 //! The checked-in schedule corpus. Never draw scheduler seeds from entropy here: a seed comes
 //! from this file or from the caller, who prints it, so every failure replays.
-#[cfg(feature = "shuttle")]
+#[cfg(all(test, feature = "shuttle"))]
 use shuttle::scheduler::PctScheduler;
-#[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
+#[cfg(all(
+    feature = "shuttle",
+    any(t4_simulated, all(unix, test, feature = "object-store"))
+))]
 use shuttle::scheduler::RandomScheduler;
 #[cfg(all(test, feature = "shuttle"))]
 use shuttle::scheduler::{ReplayScheduler, Scheduler};
@@ -14,7 +17,7 @@ impl TestSchedule {
     const SEEDS: [u64; 2] = [0x57bf_0283, 0x0dc8_2a31];
     /// PCT finds every bug of this many ordering constraints with a known
     /// probability per iteration; random scheduling gives no such bound.
-    #[cfg(feature = "shuttle")]
+    #[cfg(all(test, feature = "shuttle"))]
     const PCT_DEPTH: usize = 3;
 
     #[cfg(test)]
@@ -43,15 +46,11 @@ impl TestSchedule {
     /// A fuzz input is one run from its own seed, so that it replays exactly.
     #[cfg(all(feature = "shuttle", t4_simulated))]
     pub(crate) fn fuzzed(seed: u64, test: impl Fn() + Send + Sync + 'static) {
-        shuttle::Runner::new(
-            PctScheduler::new_from_seed(seed, Self::PCT_DEPTH, 1),
-            Self::config(),
-        )
-        .run(test);
+        shuttle::Runner::new(RandomScheduler::new_from_seed(seed, 1), Self::config()).run(test);
     }
 
     /// Runs preserved random regression `default_seeds` on PRs while honoring `T4_SHUTTLE_REPLAY`,
-    /// `T4_SHUTTLE_SEED`, and `T4_SHUTTLE_BUDGET` overrides in weekly fresh-seed runs.
+    /// `T4_SHUTTLE_SEED`, and `T4_SHUTTLE_BUDGET` overrides in nightly fresh-seed runs.
     #[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
     pub(crate) fn check_with_default_seeds(
         default_seeds: &[u64],
@@ -65,7 +64,7 @@ impl TestSchedule {
     }
 
     /// `T4_SHUTTLE_SEED` (hex) replaces the corpus's seeds, and `T4_SHUTTLE_BUDGET` multiplies
-    /// the iterations: the weekly run's fresh seeds, at a higher budget.
+    /// the iterations: the nightly run's fresh seeds, at a higher budget.
     #[cfg(all(test, feature = "shuttle"))]
     pub(crate) fn iterations(iterations: usize, test: impl Fn() + Send + Sync + 'static) {
         Self::run_seeded(&Self::SEEDS, iterations, test, |seed, count| {

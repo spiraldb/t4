@@ -677,3 +677,31 @@ fn an_unanswered_finish_probe_closes_a_silent_connection() {
     assert!(pollster::block_on(finish).is_err());
     assert!(connection.owner_gone());
 }
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn dropping_connection_inside_poll_allows_reader_to_wake_failed_call() {
+    use crate::cache::test_waker::HostileExecutor;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (owner, socket) = FrameSocket::pair().unwrap();
+        let frames = FrameReceiver::new(socket.try_clone().unwrap());
+        let connection =
+            OwnerConnection::start(socket, frames, None, Arc::new(FetchRuns::default()), 1)
+                .unwrap();
+        let mut waiting = connection.calls.wait().unwrap();
+        waiting.disable_spin();
+
+        HostileExecutor::new().drive(async move {
+            std::future::poll_fn(|cx| {
+                assert!(Pin::new(&mut waiting).poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            // The reader acquires this task lock to wake `waiting` in `fail_all`.
+            owner.shut_down();
+            drop(connection);
+            assert!(waiting.await.is_err());
+        });
+    });
+}

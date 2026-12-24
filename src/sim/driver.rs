@@ -174,3 +174,166 @@ impl IoDriver for SimDriver {
         let _ = self.execute_at(0);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::num::NonZeroU32;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::io::aligned_buf::AlignedBuf;
+    use crate::io::file_system::FileSystem;
+    use crate::sim::Simulation;
+    use crate::{PAGE_SIZE, PAGE_SIZE_NZ_U32, PAGE_SIZE_U32, PAGE_SIZE_U64};
+
+    #[test]
+    fn raw_pointer_writes_short_transfers_sparse_reads_and_discard_are_sound() {
+        let sim = Simulation::manual(31);
+        let fs = FileSystem::from_sim(Arc::clone(sim.core().disk_arc()), Arc::clone(sim.core()));
+        let file = fs
+            .open_cache_file(Path::new("driver.cache"), true)
+            .unwrap()
+            .into_sim()
+            .unwrap();
+        let mut driver = SimDriver::new(Arc::clone(sim.core()), vec![file], 4);
+        assert!(driver.is_direct_io(0));
+        assert!(!driver.is_direct_io(9));
+        assert_eq!(driver.available_submission_slots(), 4);
+
+        let two_pages = NonZeroU32::new(2 * PAGE_SIZE_U32).unwrap();
+        let mut write_full = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        write_full.as_mut_slice().fill(0xA5);
+        let mut write_short = AlignedBuf::new_zeroed(two_pages).unwrap();
+        write_short.as_mut_slice()[..PAGE_SIZE].fill(0x3C);
+        write_short.as_mut_slice()[PAGE_SIZE..].fill(0x7E);
+
+        // Full write at page 2 (leaving pages 0..2 sparse) and short write at page 0.
+        driver
+            .push(SubmissionEntry::Write {
+                buf_ptr: write_full.as_ptr(),
+                buf_len: write_full.len_u32(),
+                at: FilePosition::new(0, 2 * PAGE_SIZE_U64),
+                user_data: 10,
+            })
+            .unwrap();
+        driver
+            .push(SubmissionEntry::Write {
+                buf_ptr: write_short.as_ptr(),
+                buf_len: write_short.len_u32(),
+                at: FilePosition::new(0, 0),
+                user_data: 11,
+            })
+            .unwrap();
+        assert_eq!(driver.available_submission_slots(), 2);
+
+        // Complete out-of-order: index 1 with a 1-page short write fault, then index 0 full write.
+        sim.short_write_next_chunk(PAGE_SIZE);
+        assert!(driver.execute_at(1));
+        assert!(driver.execute_at(0));
+        assert!(!driver.execute_at(0));
+
+        let c0 = driver.pop_completion().unwrap();
+        assert_eq!((c0.user_data, c0.result as usize), (11, PAGE_SIZE));
+        let c1 = driver.pop_completion().unwrap();
+        assert_eq!((c1.user_data, c1.result as usize), (10, PAGE_SIZE));
+        assert!(driver.pop_completion().is_none());
+
+        // Read 3 pages (`0..3*PAGE_SIZE`): page 0 written (`0x3C`), page 1 sparse hole (`0x00`),
+        // page 2 written (`0xA5`). Pre-fill destination with `0xFF` to verify sparse zeroing.
+        let three_pages = NonZeroU32::new(3 * PAGE_SIZE_U32).unwrap();
+        let mut read_buf = AlignedBuf::new_zeroed(three_pages).unwrap();
+        read_buf.as_mut_slice().fill(0xFF);
+        driver
+            .push(SubmissionEntry::Read {
+                buf_ptr: read_buf.as_mut_ptr(),
+                buf_len: read_buf.len_u32(),
+                at: FilePosition::new(0, 0),
+                user_data: 20,
+            })
+            .unwrap();
+        driver.wait_for_progress(None);
+        let c_read = driver.pop_completion().unwrap();
+        assert_eq!(
+            (c_read.user_data, c_read.result as usize),
+            (20, 3 * PAGE_SIZE)
+        );
+        assert!(read_buf.as_slice()[..PAGE_SIZE].iter().all(|&b| b == 0x3C));
+        assert!(
+            read_buf.as_slice()[PAGE_SIZE..2 * PAGE_SIZE]
+                .iter()
+                .all(|&b| b == 0x00)
+        );
+        assert!(
+            read_buf.as_slice()[2 * PAGE_SIZE..]
+                .iter()
+                .all(|&b| b == 0xA5)
+        );
+
+        // Capped short read + injected EIO + `discard_all` ordering.
+        let mut short_read_buf = AlignedBuf::new_zeroed(two_pages).unwrap();
+        short_read_buf.as_mut_slice().fill(0xEE);
+        sim.short_read_next_chunk(PAGE_SIZE);
+        driver
+            .push(SubmissionEntry::Read {
+                buf_ptr: short_read_buf.as_mut_ptr(),
+                buf_len: short_read_buf.len_u32(),
+                at: FilePosition::new(0, 2 * PAGE_SIZE_U64),
+                user_data: 21,
+            })
+            .unwrap();
+        assert!(driver.execute_at(0));
+        let c_short = driver.pop_completion().unwrap();
+        assert_eq!(
+            (c_short.user_data, c_short.result as usize),
+            (21, PAGE_SIZE)
+        );
+        assert!(
+            short_read_buf.as_slice()[..PAGE_SIZE]
+                .iter()
+                .all(|&b| b == 0xA5)
+        );
+        assert!(
+            short_read_buf.as_slice()[PAGE_SIZE..]
+                .iter()
+                .all(|&b| b == 0xEE)
+        );
+
+        sim.fail_next_chunk_read(io::ErrorKind::Other);
+        driver
+            .push(SubmissionEntry::Read {
+                buf_ptr: short_read_buf.as_mut_ptr(),
+                buf_len: PAGE_SIZE_U32,
+                at: FilePosition::new(0, 0),
+                user_data: 22,
+            })
+            .unwrap();
+        assert!(driver.execute_at(0));
+        assert!(driver.pop_completion().unwrap().result < 0);
+
+        driver
+            .push_with_seq(
+                SubmissionEntry::Write {
+                    buf_ptr: write_full.as_ptr(),
+                    buf_len: write_full.len_u32(),
+                    at: FilePosition::new(0, 0),
+                    user_data: 31,
+                },
+                9,
+            )
+            .unwrap();
+        driver
+            .push_with_seq(
+                SubmissionEntry::Write {
+                    buf_ptr: write_full.as_ptr(),
+                    buf_len: write_full.len_u32(),
+                    at: FilePosition::new(0, 0),
+                    user_data: 30,
+                },
+                4,
+            )
+            .unwrap();
+        assert_eq!(driver.discard_all(), vec![30, 31]);
+    }
+}

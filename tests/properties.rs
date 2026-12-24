@@ -48,6 +48,21 @@ enum SpillMode {
     Scripted,
 }
 
+struct PropertyBudget;
+
+impl PropertyBudget {
+    /// Honors `ARBTEST_BUDGET_MS` when set in the environment so scheduled runs can scale
+    /// property-test budgets, falling back to `default_ms` on PR and local runs.
+    fn ms(default_ms: u64) -> u64 {
+        match std::env::var("ARBTEST_BUDGET_MS") {
+            Ok(raw) => raw.trim().parse::<u64>().unwrap_or_else(|_| {
+                panic!("ARBTEST_BUDGET_MS={raw}: expected integer milliseconds")
+            }),
+            Err(_) => default_ms,
+        }
+    }
+}
+
 /// Shared scripted `PlacementPolicy` used by both `RemoteCache` and `T4Caching` property harnesses.
 struct ScriptedPlacement {
     sizes: TierSizes,
@@ -407,6 +422,37 @@ mod read_plan_properties {
         first_block: u32,
         sources: Vec<ModelBlockSource>,
         fallback_gets: Vec<ModelPlannedGet>,
+        raced_gets: Vec<ModelPlannedGet>,
+    }
+
+    impl ObservedLocatedRead {
+        fn assert_fetch_runs_valid(&self, bypassed: &[u32], expected_remote: &[u32]) {
+            let oracle =
+                ReadPlanOracle::new(self.file_size, self.first_block, self.sources.clone());
+            for (label, gets) in [
+                ("FetchRuns::default()", &self.fallback_gets),
+                ("FetchRuns::racing_footers(FOOTER_RACE)", &self.raced_gets),
+            ] {
+                assert!(
+                    oracle.accepts_bitmap(gets),
+                    "{label} violated ValidatedReadPlan for {oracle:?} (bypassed={bypassed:?}): {gets:?}"
+                );
+                let mut covered = Vec::new();
+                for get in gets {
+                    for block in get.blocks() {
+                        assert!(
+                            !bypassed.contains(&block),
+                            "{label} overlapped bypassed block {block}: {gets:?}"
+                        );
+                        covered.push(block);
+                    }
+                }
+                assert_eq!(
+                    covered, expected_remote,
+                    "{label} must cover every non-bypass remote block once without overlaps"
+                );
+            }
+        }
     }
 
     enum ReadPhase {
@@ -414,7 +460,7 @@ mod read_plan_properties {
             race: NonZeroU8,
         },
         Probe {
-            candidate: ReadPlan,
+            candidate: Option<ReadPlan>,
             observed: Option<ObservedLocatedRead>,
         },
     }
@@ -449,7 +495,7 @@ mod read_plan_properties {
             state.started_gets.clear();
         }
 
-        fn set_probe(&self, candidate: ReadPlan) {
+        fn set_probe(&self, candidate: Option<ReadPlan>) {
             let mut state = self.state.lock().unwrap();
             state.phase = ReadPhase::Probe {
                 candidate,
@@ -535,7 +581,13 @@ mod read_plan_properties {
                                 )
                             })
                             .collect();
-                        let fallback_gets = FetchRuns::default()
+                        let default_plan = FetchRuns::default().plan(read);
+                        let fallback_gets = default_plan
+                            .gets()
+                            .iter()
+                            .map(|g| ModelPlannedGet::new(g.blocks(), g.race()))
+                            .collect();
+                        let raced_gets = FetchRuns::racing_footers(FetchRuns::FOOTER_RACE)
                             .plan(read)
                             .gets()
                             .iter()
@@ -546,8 +598,9 @@ mod read_plan_properties {
                             first_block: blocks.start,
                             sources,
                             fallback_gets,
+                            raced_gets,
                         });
-                        candidate.clone()
+                        candidate.clone().unwrap_or(default_plan)
                     } else {
                         FetchRuns::default().plan(read)
                     }
@@ -721,7 +774,8 @@ mod read_plan_properties {
                     }
                 }
 
-                self.reads.set_probe(ControlledReads::to_t4_plan(candidate));
+                self.reads
+                    .set_probe(Some(ControlledReads::to_t4_plan(candidate)));
                 let mut probe = pin!(file.read(probe_range.clone(), None));
 
                 let actual_bytes = if holders.is_empty() {
@@ -880,6 +934,151 @@ mod read_plan_properties {
             probe,
         );
         assert!(!raced_too_few.accepted);
+    }
+
+    #[test]
+    fn arbtest_fetch_runs_plans_satisfy_validated_read_plan_and_skip_bypass() {
+        const SUFFIXES: [&str; 3] = [".bin", ".parquet", ".vortex"];
+        const INTENTS: [Option<ReadIntent>; 4] = [
+            None,
+            Some(ReadIntent::Latency),
+            Some(ReadIntent::Throughput),
+            Some(ReadIntent::Warm),
+        ];
+
+        let source = GateableSource::new();
+        let placement = ControlledPlacement::new();
+        let reads = ControlledReads::new();
+        let cache = RemoteCache::builder(source.clone())
+            .with_memory_capacity(16 * BLOCK_SIZE)
+            .with_placement_policy({
+                let placement = Arc::clone(&placement);
+                move |_sizes| PlacementAdapter { inner: placement }
+            })
+            .with_read_policy(ReadsAdapter {
+                inner: Arc::clone(&reads),
+            })
+            .build()
+            .expect("memory-only RemoteCache builds");
+        let mut case_id = 0u64;
+        let mut inspected = 0usize;
+
+        arbtest(|u| {
+            case_id += 1;
+            let total_blocks = u.int_in_range(1u32..=10)?;
+            let file_size =
+                u64::from(total_blocks - 1) * BLOCK_SIZE + u.int_in_range(1u64..=BLOCK_SIZE)?;
+            let start = u.int_in_range(0u64..=file_size - 1)?;
+            let end = u.int_in_range(start + 1..=file_size)?;
+            let suffix = SUFFIXES[u.choose_index(SUFFIXES.len())?];
+            let intent = INTENTS[u.choose_index(INTENTS.len())?];
+            let path = format!("fr-{case_id}{suffix}");
+
+            let first_block = (start / BLOCK_SIZE) as u32;
+            let last_block = ((end - 1) / BLOCK_SIZE) as u32;
+            let mut admits = Vec::new();
+            let mut memory_blocks = Vec::new();
+            let mut bypassed_blocks = Vec::new();
+            let mut remote_blocks = Vec::new();
+            let mut in_flight_blocks = Vec::new();
+
+            for block in first_block..=last_block {
+                match u.choose_index(4)? {
+                    0 => {
+                        admits.push((block, Admit::Memory));
+                        memory_blocks.push(block);
+                    }
+                    1 => {
+                        admits.push((block, Admit::Discard));
+                        remote_blocks.push(block);
+                    }
+                    2 => {
+                        admits.push((block, Admit::Bypass));
+                        bypassed_blocks.push(block);
+                    }
+                    _ => {
+                        let requests = NonZeroU8::new(u.int_in_range(1u8..=3)?).unwrap();
+                        admits.push((block, Admit::Discard));
+                        in_flight_blocks.push((block, requests));
+                    }
+                }
+            }
+
+            let content = ObjectContent::new(case_id, file_size);
+            source.register(path.clone(), content);
+            placement.configure_admits(path.as_bytes(), &admits);
+            let file = cache.open(path.clone(), Some("v1".into()), file_size);
+
+            block_on(async {
+                reads.set_setup(NonZeroU8::MIN);
+                for &block in &memory_blocks {
+                    let b_start = u64::from(block) * BLOCK_SIZE;
+                    let got = file.read(b_start..b_start + 1, None).await.unwrap();
+                    assert_eq!(got.as_ref(), &content.bytes(b_start..b_start + 1)[..]);
+                }
+
+                let mut holders: Vec<Pin<Box<dyn Future<Output = RemoteResult<Bytes>> + '_>>> =
+                    Vec::new();
+                if !in_flight_blocks.is_empty() {
+                    source.arm_gate(path.clone());
+                    let mut cx = Context::from_waker(Waker::noop());
+                    for &(block, race) in &in_flight_blocks {
+                        reads.set_setup(race);
+                        let b_start = u64::from(block) * BLOCK_SIZE;
+                        let mut fut = Box::pin(file.read(b_start..b_start + 1, None));
+                        assert!(fut.as_mut().poll(&mut cx).is_pending());
+                        holders.push(fut);
+                    }
+                }
+
+                reads.set_probe(None);
+                let mut probe = pin!(file.read(start..end, intent));
+                let got = if holders.is_empty() {
+                    probe.await.unwrap()
+                } else {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let first_poll = probe.as_mut().poll(&mut cx);
+                    source.release_gate();
+                    match first_poll {
+                        Poll::Ready(res) => {
+                            for holder in join_all(holders).await {
+                                holder.unwrap();
+                            }
+                            res.unwrap()
+                        }
+                        Poll::Pending => {
+                            let (res, holder_results) = join(probe, join_all(holders)).await;
+                            for holder in holder_results {
+                                holder.unwrap();
+                            }
+                            res.unwrap()
+                        }
+                    }
+                };
+                assert_eq!(got.as_ref(), &content.bytes(start..end)[..]);
+
+                let (observed, _) = reads.take_probe_result();
+                match observed {
+                    Some(obs) => {
+                        obs.assert_fetch_runs_valid(&bypassed_blocks, &remote_blocks);
+                        inspected += 1;
+                    }
+                    None => {
+                        assert!(remote_blocks.is_empty() && in_flight_blocks.is_empty());
+                    }
+                }
+            });
+
+            source.unregister(&path);
+            Ok(())
+        })
+        .budget_ms(PropertyBudget::ms(150))
+        .run();
+
+        assert!(
+            inspected > 0,
+            "expected arbtest to exercise FetchRuns::default().plan(&located)"
+        );
     }
 }
 
@@ -1548,7 +1747,7 @@ mod remote_cache_properties {
             completed += 1;
             Ok(())
         })
-        .budget_ms(250)
+        .budget_ms(PropertyBudget::ms(250))
         .size_min(128)
         .size_max(1024)
         .run();
@@ -2000,7 +2199,7 @@ mod remote_cache_properties {
             completed += 1;
             Ok(())
         })
-        .budget_ms(200)
+        .budget_ms(PropertyBudget::ms(200))
         .size_min(64)
         .size_max(512)
         .run();
@@ -2098,7 +2297,7 @@ mod t4_caching_properties {
             completed += 1;
             Ok(())
         })
-        .budget_ms(250)
+        .budget_ms(PropertyBudget::ms(250))
         .size_min(64)
         .size_max(1024)
         .run();

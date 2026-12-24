@@ -117,8 +117,8 @@ primitives use `all(feature = "shuttle", any(test, t4_simulated))` so
 `cargo clippy --all-features` still lints production code. Test-only helpers
 stay gated on `all(test, feature = "shuttle")`.
 
-Each fuzz input runs one PCT depth-3 schedule from a seed encoded in the
-input (`TestSchedule::fuzzed`), so every failure replays deterministically.
+`TestSchedule::fuzzed` runs one `RandomScheduler` schedule per input seed.
+PCT selects zero change points on its first iteration.
 
 ## Scripted multi-process scenarios
 
@@ -197,9 +197,9 @@ cover the Shuttle build in four CI jobs:
 - **`workspace` and `ci` jobs (Linux):** Clippy checks `--no-default-features
   --features shuttle`, and `workspace` compiles `t4-fuzz` with
   `--cfg t4_simulated`.
-- **Weekly `shuttle-fresh-seeds` (`.github/workflows/fuzz.yml`, Mondays):**
-  Runs `T4_SHUTTLE_BUDGET=8` on freshly drawn seeds for 50 minutes alongside
-  1-hour `shared_owner` and `shared_mode` fuzz runs.
+- **Nightly `shuttle-fresh-seeds` (`.github/workflows/fuzz.yml`):**
+  Runs `T4_SHUTTLE_BUDGET=8` on freshly drawn seeds for 25 minutes alongside
+  25-minute `shared_owner` and `shared_mode` fuzz runs and `dst-and-chaos-sweep`.
 
 For the full verification and CI matrix (Verus, Loom, Miri, `t4::sim`,
 `t4-models`, `t4-ephyra`, and fuzzing), see

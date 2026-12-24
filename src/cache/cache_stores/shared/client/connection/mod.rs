@@ -410,13 +410,7 @@ impl Drop for OwnerConnection {
     fn drop(&mut self) {
         // The sender, a field, stops its writer as it drops after.
         self.socket.shut_down();
-        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-        if let Some(reader) = self.reader.take()
-            && thread::current().id() != reader.thread().id()
-        {
-            let _ = reader.join();
-        }
-        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        // Detach the reader: it can wake a task whose executor lock the caller holds.
         let _ = self.reader.take();
     }
 }

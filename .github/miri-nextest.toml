@@ -38,3 +38,13 @@ package(t4) & (
   | test(/^io::waker_relay::tests::miri_/)
 )
 """
+
+# Pure-Rust simulated I/O driver and filesystem buffer/pointer unit tests
+# (`--no-default-features --features simulation --lib`).
+[profile.simulation]
+default-filter = """
+package(t4) & (
+    test(/^io::file_system::simulated::tests::/)
+  | test(/^sim::driver::tests::/)
+)
+"""

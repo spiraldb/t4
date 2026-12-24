@@ -116,7 +116,7 @@ impl FileSystem {
         Ok((self.file_identity(path)?, None))
     }
 
-    #[cfg(any(feature = "__fuzz", all(test, feature = "simulation")))]
+    #[cfg(any(all(unix, feature = "__fuzz"), all(test, feature = "simulation")))]
     pub(crate) fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let now = self.now();
         let mut disk = self.disk();
@@ -279,31 +279,51 @@ impl InMemoryDisk {
 
     #[cfg(feature = "simulation")]
     pub(crate) fn set_path_device(&mut self, path: &Path, device: u64) {
-        self.path_devices.insert(path.to_owned(), device);
-        if let Some(&inode_id) = self.names.get(path)
-            && self.inode(inode_id).data.allocated() == 0
-        {
-            self.inode_mut(inode_id).device = device;
-        }
+        let mut paths = self.path_devices.clone();
+        paths.insert(path.to_owned(), device);
+        self.update_inode_devices(&paths, &self.prefix_devices.clone());
+        self.path_devices = paths;
     }
 
     #[cfg(feature = "simulation")]
     pub(crate) fn set_prefix_device(&mut self, prefix: &str, device: u64) {
-        self.prefix_devices.insert(prefix.to_owned(), device);
-        let matches: Vec<u64> = self
-            .names
-            .iter()
-            .filter_map(|(path, &inode_id)| {
-                (Self::matches_prefix(path, prefix) && self.inode(inode_id).data.allocated() == 0)
-                    .then_some(inode_id)
-            })
-            .collect();
-        for inode_id in matches {
-            let resolved = self
-                .names
-                .iter()
-                .find_map(|(path, &id)| (id == inode_id).then(|| self.device_for_path(path)))
-                .unwrap_or(device);
+        let mut prefixes = self.prefix_devices.clone();
+        prefixes.insert(prefix.to_owned(), device);
+        self.update_inode_devices(&self.path_devices.clone(), &prefixes);
+        self.prefix_devices = prefixes;
+    }
+
+    #[cfg(feature = "simulation")]
+    fn update_inode_devices(
+        &mut self,
+        paths: &BTreeMap<PathBuf, u64>,
+        prefixes: &BTreeMap<String, u64>,
+    ) {
+        let mut updates = Vec::new();
+        for (path, &inode_id) in &self.names {
+            let resolved = Self::resolve_device(path, paths, prefixes);
+            let inode = self.inode(inode_id);
+            if inode.device == resolved {
+                continue;
+            }
+            if inode.opens > 0 {
+                panic!(
+                    "cannot reassign simulated device of open file '{}' ({} -> {resolved}); configure device mappings before opening files",
+                    path.display(),
+                    inode.device
+                );
+            }
+            if inode.data.allocated() > 0 {
+                panic!(
+                    "cannot reassign simulated device of non-empty file '{}' ({} -> {resolved}); configure device mappings before writing files",
+                    path.display(),
+                    inode.device
+                );
+            }
+            updates.push((inode_id, resolved));
+        }
+
+        for (inode_id, resolved) in updates {
             self.inode_mut(inode_id).device = resolved;
         }
     }
@@ -354,23 +374,33 @@ impl InMemoryDisk {
     fn device_for_path(&self, _path: &Path) -> u64 {
         #[cfg(feature = "simulation")]
         {
-            if let Some(&device) = self.path_devices.get(_path) {
+            Self::resolve_device(_path, &self.path_devices, &self.prefix_devices)
+        }
+        #[cfg(not(feature = "simulation"))]
+        Self::DEFAULT_DEVICE
+    }
+
+    #[cfg(feature = "simulation")]
+    fn resolve_device(
+        path: &Path,
+        paths: &BTreeMap<PathBuf, u64>,
+        prefixes: &BTreeMap<String, u64>,
+    ) -> u64 {
+        if let Some(&device) = paths.get(path) {
+            return device;
+        }
+        if path.extension().and_then(|ext| ext.to_str()) == Some("tmp") {
+            let stem = path.with_extension("");
+            if let Some(&device) = paths.get(&stem) {
                 return device;
             }
-            if _path.extension().and_then(|ext| ext.to_str()) == Some("tmp") {
-                let stem = _path.with_extension("");
-                if let Some(&device) = self.path_devices.get(&stem) {
-                    return device;
-                }
-            }
-            if let Some((_, &device)) = self
-                .prefix_devices
-                .iter()
-                .filter(|(prefix, _)| Self::matches_prefix(_path, prefix))
-                .max_by_key(|(prefix, _)| prefix.len())
-            {
-                return device;
-            }
+        }
+        if let Some((_, &device)) = prefixes
+            .iter()
+            .filter(|(prefix, _)| Self::matches_prefix(path, prefix))
+            .max_by_key(|(prefix, _)| prefix.len())
+        {
+            return device;
         }
         Self::DEFAULT_DEVICE
     }
@@ -1108,15 +1138,100 @@ mod tests {
         assert!(f2.write_at(&two_pages, 0).is_err());
         assert_eq!(sim.device_free_space(2), Some(PAGE_SIZE_U64));
 
-        // Reassigning an already-open empty file's device updates both its descriptor identity
-        // and its headroom queries immediately.
+        // Reassigning a closed empty file updates its device and headroom queries on reopen,
+        // and idempotently re-applying the existing device on open populated files succeeds.
         let moved = fs
             .open_cache_file(Path::new("drive0/movable.dat"), false)
             .unwrap();
         assert_eq!(moved.identity().unwrap().device(), 0);
         assert_eq!(moved.free_bytes().unwrap(), 0);
+        drop(moved);
         sim.set_path_device("drive0/movable.dat", 1);
+        let moved = fs
+            .open_cache_file(Path::new("drive0/movable.dat"), false)
+            .unwrap();
         assert_eq!(moved.identity().unwrap().device(), 1);
         assert_eq!(moved.free_bytes().unwrap(), 2 * PAGE_SIZE_U64);
+
+        sim.set_prefix_device("drive0/*", 0);
+        sim.set_path_device("drive1/special.dat", 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot reassign simulated device of open file")]
+    fn set_path_device_panics_when_reassigning_open_file() {
+        let sim = Simulation::new(74);
+        let fs = super::FileSystem::from_sim(
+            std::sync::Arc::clone(sim.core().disk_arc()),
+            std::sync::Arc::clone(sim.core()),
+        );
+        let _open = fs
+            .open_cache_file(Path::new("drive0/open.dat"), false)
+            .unwrap();
+        sim.set_path_device("drive0/open.dat", 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot reassign simulated device of open file")]
+    fn set_prefix_device_panics_when_reassigning_open_populated_file() {
+        let sim = Simulation::new(75);
+        sim.set_prefix_device("drive0/*", 0);
+        let fs = super::FileSystem::from_sim(
+            std::sync::Arc::clone(sim.core().disk_arc()),
+            std::sync::Arc::clone(sim.core()),
+        );
+        let open = fs
+            .open_cache_file(Path::new("drive0/cache.dat"), false)
+            .unwrap();
+        open.write_at(&vec![0xAA; PAGE_SIZE], 0).unwrap();
+        sim.set_prefix_device("drive0/*", 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot reassign simulated device of non-empty file")]
+    fn set_path_device_panics_when_reassigning_closed_populated_file() {
+        let sim = Simulation::new(76);
+        let fs = super::FileSystem::from_sim(
+            std::sync::Arc::clone(sim.core().disk_arc()),
+            std::sync::Arc::clone(sim.core()),
+        );
+        fs.write(Path::new("drive0/populated.dat"), &vec![0xBB; PAGE_SIZE])
+            .unwrap();
+        sim.set_path_device("drive0/populated.dat", 1);
+    }
+
+    #[test]
+    fn sparse_holes_unaligned_reads_read_all_and_direct_io_checks_are_sound() {
+        let sim = Simulation::new(73);
+        let fs = super::FileSystem::from_sim(
+            std::sync::Arc::clone(sim.core().disk_arc()),
+            std::sync::Arc::clone(sim.core()),
+        );
+        let file = fs.open_cache_file(Path::new("sparse.dat"), false).unwrap();
+
+        // Write 500 bytes across the boundary into page 2, leaving page 0 and page 1 unwritten.
+        let tail_offset = 2 * PAGE_SIZE_U64 - 128;
+        let payload: Vec<u8> = (0..500u16).map(|i| (i % 251) as u8 + 1).collect();
+        assert_eq!(file.write_at(&payload, tail_offset).unwrap(), payload.len());
+
+        // `fs.read` exercises `InodeData::read_all` into uninitialized `Vec` capacity across
+        // unwritten sparse pages (`write_bytes(0)`) and populated spans (`copy_nonoverlapping`).
+        let full = fs.read(Path::new("sparse.dat")).unwrap();
+        assert_eq!(full.len(), tail_offset as usize + payload.len());
+        assert!(full[..tail_offset as usize].iter().all(|&b| b == 0));
+        assert_eq!(&full[tail_offset as usize..], &payload[..]);
+
+        // Cross-page `read_at` spanning sparse hole + written data + EOF truncation.
+        let mut window = vec![0xCC; 1024];
+        let window_offset = tail_offset - 200;
+        let read = file.read_at(&mut window, window_offset).unwrap();
+        assert_eq!(read, 200 + payload.len());
+        assert!(window[..200].iter().all(|&b| b == 0));
+        assert_eq!(&window[200..200 + payload.len()], &payload[..]);
+        assert!(window[200 + payload.len()..].iter().all(|&b| b == 0xCC));
+
+        // Direct-I/O handle enforces 4 KiB page alignment on pointer, offset, and length.
+        let direct = fs.open_cache_file(Path::new("direct.dat"), true).unwrap();
+        assert!(direct.write_at(&[1u8; 64], 0).is_err());
     }
 }
