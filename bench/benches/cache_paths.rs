@@ -316,16 +316,23 @@ impl Drop for RemoteWarmFixture {
 /// Exhausts the `CallerPins` budget on a 4-chunk (4 MiB) memory pool by holding zero-copy `Bytes`
 /// on 3 distinct chunks, forcing single-block reads of the 4th resident chunk onto the
 /// `ReadOutput` page-aligned copy fallback.
+///
+/// Each pooled fixture keeps its own pre-faulted `ReadOutput` buffer parked across idle rounds and
+/// releases it to `mimalloc`'s thread-local LIFO cache only while its round is active, so all 32
+/// rounds rotate across 32 distinct `(source_chunk, dest_buffer)` physical-page pairings while
+/// preserving single-buffer L2 reuse within each round's timed loop.
 struct PinsExhaustedFixture {
     _pins: [Bytes; 3],
     hot: FileHandle,
+    len: u64,
+    parked_output: Mutex<Option<Bytes>>,
     _cache: T4Caching,
 }
 
 impl PinsExhaustedFixture {
     const UNPINNED_BLOCK_START: u64 = 3 * BLOCK_BYTES;
 
-    fn new() -> Self {
+    fn new(len: u64) -> Self {
         let store = Arc::new(InMemory::new());
         let hot_path = Path::from("hot");
         let data = WarmFixture::pattern_bytes(FILE_BYTES);
@@ -369,19 +376,30 @@ impl PinsExhaustedFixture {
             copy_c.as_ptr(),
             "async FileHandle::read on 4th chunk must allocate fresh ReadOutput copies"
         );
+        drop((copy_a, copy_b, copy_c));
 
-        Self {
+        let fixture = Self {
             _pins: pins,
             hot,
+            len,
+            parked_output: Mutex::new(None),
             _cache: cache,
-        }
+        };
+        let initial_output = fixture.read_unpinned_bytes(len);
+        *fixture.parked_output.lock().unwrap() = Some(initial_output);
+        fixture
     }
 
-    fn read_unpinned_block(&self, len: u64) {
+    #[inline]
+    fn read_unpinned_bytes(&self, len: u64) -> Bytes {
         let offset = Self::UNPINNED_BLOCK_START + WarmFixture::offset_for(len);
         let bytes = block_on(self.hot.read(offset..offset + len, None)).unwrap();
         WarmFixture::assert_aligned(&bytes, offset, len);
-        divan::black_box(bytes);
+        bytes
+    }
+
+    fn read_unpinned_block(&self, len: u64) {
+        divan::black_box(self.read_unpinned_bytes(len));
     }
 }
 
@@ -578,12 +596,37 @@ fn object_store_get_ranges_warm(bencher: Bencher) {
 /// index, low 58 bits live lease count) advances the fixture slot exactly once per round (whenever
 /// `live_leases` transitions `0 -> 1`), so all threads in every round hit the exact same fixture
 /// regardless of `--threads`, `--sample-size`, `--sample-count`, or `--smoke`.
-struct FixturePool<T> {
+trait RoundLifecycle {
+    #[inline]
+    fn enter_round(&self) {}
+
+    #[inline]
+    fn leave_round(&self) {}
+}
+
+impl RoundLifecycle for WarmFixture {}
+impl RoundLifecycle for RemoteWriteThroughFixture {}
+impl RoundLifecycle for T4WriteThroughFixture {}
+impl RoundLifecycle for DistinctBlocksFixture {}
+
+impl RoundLifecycle for PinsExhaustedFixture {
+    fn enter_round(&self) {
+        let parked = self.parked_output.lock().unwrap().take();
+        drop(parked);
+    }
+
+    fn leave_round(&self) {
+        let parked = self.read_unpinned_bytes(self.len);
+        *self.parked_output.lock().unwrap() = Some(parked);
+    }
+}
+
+struct FixturePool<T: RoundLifecycle> {
     fixtures: Vec<T>,
     state: AtomicU64,
 }
 
-impl<T> FixturePool<T> {
+impl<T: RoundLifecycle> FixturePool<T> {
     const SLOT_SHIFT: u32 = 58;
     const LIVE_MASK: u64 = (1u64 << Self::SLOT_SHIFT) - 1;
     const MAX_FIXTURES: usize = 1 << (64 - Self::SLOT_SHIFT);
@@ -622,9 +665,13 @@ impl<T> FixturePool<T> {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    let fixture = &self.fixtures[next_slot];
+                    if live == 0 {
+                        fixture.enter_round();
+                    }
                     return FixtureLease {
                         pool: self,
-                        fixture: &self.fixtures[next_slot],
+                        fixture,
                     };
                 }
                 Err(observed) => current = observed,
@@ -633,20 +680,23 @@ impl<T> FixturePool<T> {
     }
 }
 
-struct FixtureLease<'a, T> {
+struct FixtureLease<'a, T: RoundLifecycle> {
     pool: &'a FixturePool<T>,
     fixture: &'a T,
 }
 
-impl<T> FixtureLease<'_, T> {
+impl<T: RoundLifecycle> FixtureLease<'_, T> {
     fn fixture(&self) -> &T {
         self.fixture
     }
 }
 
-impl<T> Drop for FixtureLease<'_, T> {
+impl<T: RoundLifecycle> Drop for FixtureLease<'_, T> {
     fn drop(&mut self) {
-        self.pool.state.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.pool.state.fetch_sub(1, Ordering::AcqRel);
+        if (prev & FixturePool::<T>::LIVE_MASK) == 1 {
+            self.fixture.leave_round();
+        }
     }
 }
 
@@ -662,7 +712,7 @@ impl<T> Drop for FixtureLease<'_, T> {
     sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
 )]
 fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(PINS_EXHAUSTED_FIXTURES, PinsExhaustedFixture::new);
+    let pool = FixturePool::new(PINS_EXHAUSTED_FIXTURES, || PinsExhaustedFixture::new(len));
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
