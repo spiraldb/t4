@@ -55,7 +55,7 @@ impl FileSystem {
         Ok(disk.open(self, inode, true, direct_io))
     }
 
-    #[cfg(any(unix, all(test, any(feature = "object-store", feature = "shuttle"))))]
+    #[cfg(any(unix, all(test, feature = "shuttle")))]
     pub(crate) fn open_existing(&self, path: &Path, writable: bool) -> io::Result<OpenFile> {
         let mut disk = self.disk();
         let inode = disk.named(path)?;
