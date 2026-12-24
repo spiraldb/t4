@@ -155,6 +155,21 @@ impl FrameReceiver {
         Ok(Some(frame))
     }
 
+    /// Takes what the socket already holds and never waits, since a peer can stop reads but
+    /// keep its write half open. `most` bounds what a peer that keeps writing can add.
+    pub(in crate::cache::cache_stores::shared) fn fill_queued(&mut self, most: u64) {
+        let mut taken = 0;
+        while taken < most {
+            self.read.reserve(Self::READ_AHEAD);
+            match self.socket.read_queued_into(&mut self.read) {
+                Ok(0) => return,
+                Ok(read) => taken += read as u64,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    }
+
     pub(in crate::cache::cache_stores::shared) fn fill(&mut self) -> io::Result<bool> {
         // The buffer is taken back once the frames handed out from it drop.
         self.read.reserve(Self::READ_AHEAD);

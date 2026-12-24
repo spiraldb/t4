@@ -142,3 +142,65 @@ fn a_stopping_owner_never_hands_a_departing_sessions_claim_to_another_client() {
         );
     });
 }
+
+#[test]
+fn closing_client_trailing_forget_after_pending_reply_always_retires_path() {
+    use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
+
+    TestSchedule::iterations(32, || {
+        let cache = SessionPeer::cache();
+        let _ = cache.resolve(b"p1", Some("v1"), 4096).unwrap();
+        let _ = cache.resolve(b"p2", Some("v1"), 8192).unwrap();
+        let stopping = Shared::new(AtomicBool::new(false));
+        let (client_socket, owner_socket) = FrameSocket::pair().unwrap();
+
+        let owner_cache = Arc::clone(&cache);
+        let serving = thread::spawn(move || {
+            let session = ClientSession {
+                socket: Shared::new(owner_socket),
+                stopping,
+                cache: owner_cache,
+                first_file: FileIdentity::new(1, 1),
+            };
+            let mut frames = FrameReceiver::new(session.socket.try_clone().unwrap());
+            let result = session.serve_reads(&mut frames, None);
+            assert!(
+                result.is_ok()
+                    || matches!(
+                        result,
+                        Err(crate::io::error::Error::Io(ref e))
+                            if e.kind() == std::io::ErrorKind::BrokenPipe
+                    ),
+                "unexpected owner session result: {result:?}"
+            );
+            session.socket.shut_down();
+        });
+
+        let client = thread::spawn(move || {
+            client_socket
+                .send(
+                    &ClientFrame::KnownSize {
+                        call: 1,
+                        path: b"p1".as_slice().into(),
+                    }
+                    .encode(),
+                )
+                .unwrap();
+            client_socket
+                .send(
+                    &ClientFrame::ForgetPath {
+                        path: b"p1".as_slice().into(),
+                        scope: OwnedPathRetirement::All,
+                    }
+                    .encode(),
+                )
+                .unwrap();
+            drop(client_socket);
+        });
+
+        client.join().unwrap();
+        serving.join().unwrap();
+        assert_eq!(cache.known_size(b"p1"), None);
+        assert_eq!(cache.known_size(b"p2"), Some(8192));
+    });
+}

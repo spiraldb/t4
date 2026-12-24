@@ -163,6 +163,15 @@ pub(in crate::cache::cache_stores::shared) struct FrameSocket {
 impl FrameSocket {
     const FRAGMENT_STEPS: [usize; 6] = [3, 7, Self::CAPACITY, 1, 19, Self::CAPACITY];
 
+    /// Zero when the pipe holds nothing: a read here never parks.
+    pub(super) fn read_queued_into(&self, buffer: &mut bytes::BytesMut) -> io::Result<usize> {
+        let mut state = self.incoming.state.lock().unwrap();
+        let read = (buffer.capacity() - buffer.len()).min(state.bytes.len());
+        buffer.extend(state.bytes.drain(..read));
+        self.incoming.notify(&mut state);
+        Ok(read)
+    }
+
     pub(super) fn read_into(&self, buffer: &mut bytes::BytesMut) -> io::Result<usize> {
         let avail = (buffer.capacity() - buffer.len()).min(Self::CAPACITY);
         let limit = if self.coalesces_frames {
