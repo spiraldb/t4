@@ -149,6 +149,7 @@ impl HostileExecutor {
     /// sibling multi-executor workers so at most one `HostileExecutor` holds a poll-spanning lock
     /// at a time (preventing synthetic `ExecA -> ExecB -> ExecA` cross-executor waker cycles with
     /// zero `t4` locks involved, while still catching any `t4` lock -> `Waker` inversion).
+    #[cfg(feature = "object-store")]
     pub(in crate::cache) fn with_poll_lock(mut self, hold_across_poll: bool) -> Self {
         self.hold_across_poll = hold_across_poll;
         self
