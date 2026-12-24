@@ -15,9 +15,6 @@ impl ChunkTable {
     const PUBLISHED: u32 = 1 << 31;
     const ACTIVE: u32 = 1 << 30;
     const READERS: u32 = Self::ACTIVE - 1;
-    /// Pins stop 65,536 holders below the counter limit. This reserves space for
-    /// `allocate` and `add_holder`, which also increment the count.
-    const PIN_LIMIT: u32 = Self::READERS - (1 << 16);
     const FULL_CHUNK_LEN: NonZeroU32 =
         NonZeroU32::new(BLOCK_SIZE as u32).expect("a chunk has bytes");
 
@@ -85,10 +82,16 @@ impl ChunkTable {
 
     pub(in crate::cache::storage) fn allocate(&self) -> Option<ChunkLease<'_>> {
         let chunk = self.free_chunks().allocate()?;
-        // A free slot has no holders. Only publication permits new pins.
-        self.slot(chunk)
+        // Preserve any transient speculative `pin` count concurrently unwinding on this slot.
+        let prev = self
+            .slot(chunk)
             .state
-            .store(Self::ACTIVE | 1, Ordering::Relaxed);
+            .fetch_add(Self::ACTIVE | 1, Ordering::Relaxed);
+        assert_eq!(prev & !Self::READERS, 0, "{chunk:?} allocated while active");
+        assert!(
+            prev & Self::READERS < Self::READERS / 2,
+            "{chunk:?} has too many holders"
+        );
         Some(ChunkLease { table: self, chunk })
     }
 
@@ -104,22 +107,18 @@ impl ChunkTable {
     #[inline]
     pub(in crate::cache::storage) fn pin(&self, chunk: ChunkId) -> Option<ChunkPin<'_>> {
         let slot = self.slot_checked(chunk)?;
-        // Acquire observes the owner and bytes from publish. Check the count and
-        // increment it in one operation so concurrent pins cannot use the reserve.
-        let mut state = slot.state.load(Ordering::Relaxed);
-        loop {
-            if state & Self::PUBLISHED == 0 || state & Self::READERS >= Self::PIN_LIMIT {
-                return None;
-            }
-            match slot.state.compare_exchange_weak(
-                state,
-                state + 1,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(observed) => state = observed,
-            }
+        if slot.state.load(Ordering::Relaxed) & Self::PUBLISHED == 0 {
+            return None;
+        }
+        // Acquire synchronizes with `publish` to observe the owner, initialized length, and bytes.
+        let prev = slot.state.fetch_add(1, Ordering::Acquire);
+        assert!(
+            prev & Self::READERS < Self::READERS / 2,
+            "{chunk:?} has too many readers"
+        );
+        if prev & Self::PUBLISHED == 0 {
+            self.unpin_slot(chunk, slot);
+            return None;
         }
         Some(ChunkPin {
             table: self,
@@ -216,7 +215,11 @@ impl ChunkTable {
 
     #[inline]
     fn unpin(&self, chunk: ChunkId) {
-        let slot = self.slot(chunk);
+        self.unpin_slot(chunk, self.slot(chunk));
+    }
+
+    #[inline]
+    fn unpin_slot(&self, chunk: ChunkId, slot: &ChunkSlot) {
         // Release: this holder is done with the chunk before it is freed.
         // Acquire: if this call frees it, so is every other holder.
         let state = slot.state.fetch_sub(1, Ordering::AcqRel);
@@ -579,36 +582,6 @@ mod tests {
         let lease = table.allocate().unwrap();
         let _hold = lease.hold_owned(&other);
     }
-
-    #[test]
-    fn saturated_pins_leave_room_for_holders() {
-        let table = ChunkTable::new(1);
-        let published = table.allocate().unwrap().publish(block(7));
-        let chunk = published.chunk();
-        let slot = table.slot(chunk);
-        let flags = ChunkTable::PUBLISHED | ChunkTable::ACTIVE;
-        slot.state
-            .store(flags | (ChunkTable::PIN_LIMIT - 1), Ordering::Release);
-        let last = table.pin_block(chunk, block(7)).unwrap();
-        assert!(table.pin(chunk).is_none());
-        assert!(table.pin_block(chunk, block(7)).is_none());
-        assert_eq!(
-            slot.state.load(Ordering::Acquire),
-            flags | ChunkTable::PIN_LIMIT
-        );
-        table.add_holder(chunk);
-        assert_eq!(
-            slot.state.load(Ordering::Acquire),
-            flags | (ChunkTable::PIN_LIMIT + 1)
-        );
-        table.unpin(chunk);
-        drop(last);
-        drop(table.pin(chunk).unwrap());
-        slot.state.store(flags | 1, Ordering::Release);
-        assert!(published.unpublish());
-        drop(published);
-        assert_eq!(table.free_count(), 1);
-    }
 }
 
 #[cfg(all(loom, test, not(feature = "shuttle")))]
@@ -619,9 +592,139 @@ mod loom_tests {
 
     use super::*;
     use crate::cache::FileVersionId;
+    use crate::cache::storage::index::Location;
 
     fn block(file: u64) -> BlockKey {
         BlockKey::new(FileVersionId::new(file), 0)
+    }
+
+    // Single-key model of `BlockTable` + memory/disk `ChunkTable` mirroring the step order in
+    // `Tiers::retire_versions_locked`, `Tiers::evict_memory_reader`, `Tiers::cache_landed`, and
+    // `Tiers::write_disk_batch`.
+    //
+    // Model boundaries: `index` uses a `loom::sync::Mutex` (stronger than `BlockTable`'s
+    // latch-free reads; weak-memory fence ordering is checked separately by
+    // `loom_publish_unpublish_and_is_published_never_leaves_stale_index`), and `CallerPins`
+    // stripes plus the persistence-log lock (which only removes interleavings) are omitted.
+    struct TierIndexModel {
+        index: loom::sync::Mutex<Option<Location>>,
+        memory: ChunkTable,
+        disk: ChunkTable,
+    }
+
+    impl TierIndexModel {
+        fn source() -> Location {
+            Location::Memory(ChunkId::new(0))
+        }
+
+        fn with_published_memory_block() -> Arc<Self> {
+            let memory = ChunkTable::new(1);
+            drop(memory.allocate().unwrap().publish(block(1)));
+            Arc::new(Self {
+                index: loom::sync::Mutex::new(Some(Self::source())),
+                memory,
+                disk: ChunkTable::new(1),
+            })
+        }
+
+        fn insert_if_absent(&self, location: Location) -> bool {
+            let mut index = self.index.lock().unwrap();
+            if index.is_some() {
+                return false;
+            }
+            *index = Some(location);
+            true
+        }
+
+        fn replace_if(&self, from: Location, to: Location) -> bool {
+            let mut index = self.index.lock().unwrap();
+            if *index != Some(from) {
+                return false;
+            }
+            *index = Some(to);
+            true
+        }
+
+        fn remove_if(&self, location: Location) {
+            let mut index = self.index.lock().unwrap();
+            if *index == Some(location) {
+                *index = None;
+            }
+        }
+
+        fn remove_version_with(&self, evict: impl FnOnce(Location)) {
+            let removed = self.index.lock().unwrap().take();
+            if let Some(location) = removed {
+                evict(location);
+            }
+        }
+
+        fn evict(&self, location: Location) {
+            let (table, chunk) = match location {
+                Location::Memory(chunk) => (&self.memory, chunk),
+                Location::Disk(chunk) => (&self.disk, chunk),
+            };
+            if let Some(pin) = table.pin_block(chunk, block(1))
+                && pin.unpublish()
+            {
+                self.remove_if(location);
+            }
+        }
+
+        fn retire(cache: Arc<Self>) -> thread::JoinHandle<()> {
+            thread::spawn(move || cache.remove_version_with(|location| cache.evict(location)))
+        }
+    }
+
+    #[test]
+    fn loom_retire_unindex_then_pinned_evict_races_stale_refill() {
+        loom::model(|| {
+            let cache = TierIndexModel::with_published_memory_block();
+            let retirement = TierIndexModel::retire(cache.clone());
+            cache.evict(TierIndexModel::source());
+            if let Some(lease) = cache.memory.allocate() {
+                let pin = lease.publish(block(1));
+                assert!(cache.insert_if_absent(TierIndexModel::source()));
+                if !pin.is_published() {
+                    cache.remove_if(TierIndexModel::source());
+                }
+            }
+            retirement.join().unwrap();
+            let pin = cache.memory.pin(ChunkId::new(0));
+            assert_eq!(
+                *cache.index.lock().unwrap(),
+                pin.as_ref().map(|p| Location::Memory(p.chunk()))
+            );
+            if let Some(pin) = pin {
+                assert_eq!(pin.block(), block(1));
+            } else {
+                assert_eq!(cache.memory.free_count(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn loom_retire_unindex_prevents_concurrent_tier_move_survival() {
+        loom::model(|| {
+            let cache = TierIndexModel::with_published_memory_block();
+            let retirement = TierIndexModel::retire(cache.clone());
+            if let Some(source) = cache.memory.pin_block(ChunkId::new(0), block(1)) {
+                let destination = cache.disk.allocate().unwrap().publish(block(1));
+                let to = Location::Disk(destination.chunk());
+                if cache.replace_if(TierIndexModel::source(), to) {
+                    source.unpublish();
+                    if !destination.is_published() {
+                        cache.remove_if(to);
+                    }
+                } else {
+                    destination.unpublish();
+                }
+            }
+            retirement.join().unwrap();
+            assert_eq!(*cache.index.lock().unwrap(), None);
+            assert_eq!(cache.memory.free_count(), 1);
+            assert_eq!(cache.disk.free_count(), 1);
+        });
     }
 
     #[test]
