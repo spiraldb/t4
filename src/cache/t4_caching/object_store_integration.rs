@@ -1,7 +1,7 @@
 use std::fmt;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::{PoisonError, Weak};
+use std::sync::{OnceLock, PoisonError, Weak};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -403,11 +403,8 @@ impl T4Caching {
         if file.meta().e_tag.is_some()
             && let Ok(known) = Self::bounded_bytes_of(range.clone(), file.meta().size)
         {
-            let reader = ObjectRead {
-                cache: self,
-                file: &file,
-                extensions: &Extensions::new(),
-            };
+            let extensions = Extensions::new();
+            let reader = ObjectRead::new(self, &file, &extensions);
             match reader.read_cached(known).await {
                 Ok(Some(bytes)) => return Ok(bytes),
                 Ok(None) | Err(object_store::Error::Precondition { .. }) => {}
@@ -427,11 +424,7 @@ impl T4Caching {
     ) -> object_store::Result<Bytes> {
         let known = Self::bytes_of(&GetRange::Bounded(range), file.meta().size)?;
         let extensions = Extensions::new();
-        let reader = ObjectRead {
-            cache: self,
-            file,
-            extensions: &extensions,
-        };
+        let reader = ObjectRead::new(self, file, &extensions);
         if let Some(bytes) = reader.read_cached(known.clone()).await? {
             return Ok(bytes);
         }
@@ -696,14 +689,14 @@ impl ObjectStore for T4Caching {
             None => 0..file.meta().size,
         };
         if !is_listed || !range.is_empty() {
-            let reader = ObjectRead {
-                cache: self,
-                file: &file,
-                extensions: &options.extensions,
-            };
+            let fence_rejected_answer = OnceLock::new();
+            let reader = ObjectRead::new(self, &file, &options.extensions)
+                .with_fence_rejected_answer(&fence_rejected_answer);
             match reader.read_cached(range.clone()).await {
                 Ok(Some(bytes)) => {
-                    let told = if is_listed {
+                    let told = if let Some(answer) = fence_rejected_answer.into_inner() {
+                        answer
+                    } else if is_listed {
                         // Its caller opened it to ask the store nothing (`open_listed`).
                         self.inner.backend.known.refreshed(&file)
                     } else {
@@ -882,6 +875,9 @@ impl ObjectStore for T4Caching {
     ) -> object_store::Result<()> {
         let forget = ForgetOnDrop::new(&self.inner.backend.known, [to]);
         let result = self.inner.backend.inner.copy_opts(from, to, options).await;
+        if matches!(result, Err(object_store::Error::NotFound { .. })) {
+            self.inner.backend.known.forget_path(from);
+        }
         forget.complete_mutation(result).await
     }
 
@@ -976,12 +972,32 @@ impl MultipartUpload for ForgettingUpload {
 }
 
 pub(super) struct ObjectRead<'a> {
-    pub(super) cache: &'a T4Caching,
-    pub(super) file: &'a Arc<KnownFile>,
-    pub(super) extensions: &'a Extensions,
+    /// Only the current `get_opts` call can use an answer that the observation fence rejected.
+    fence_rejected_answer: Option<&'a OnceLock<Arc<KnownFile>>>,
+    cache: &'a T4Caching,
+    file: &'a Arc<KnownFile>,
+    extensions: &'a Extensions,
 }
 
-impl ObjectRead<'_> {
+impl<'a> ObjectRead<'a> {
+    pub(super) fn new(
+        cache: &'a T4Caching,
+        file: &'a Arc<KnownFile>,
+        extensions: &'a Extensions,
+    ) -> Self {
+        Self {
+            fence_rejected_answer: None,
+            cache,
+            file,
+            extensions,
+        }
+    }
+
+    fn with_fence_rejected_answer(mut self, slot: &'a OnceLock<Arc<KnownFile>>) -> Self {
+        self.fence_rejected_answer = Some(slot);
+        self
+    }
+
     /// `range` through the cache, or `None` if it can't serve the file: without an e_tag,
     /// uncacheable, or bypassed because `KnownFiles` already knows a different version.
     pub(super) async fn read_cached(
@@ -1071,7 +1087,7 @@ impl RangeReader for ObjectRead<'_> {
                 return Err(error);
             }
         };
-        known.remember_answer_for_file(self.file, &answer, &before);
+        let accepted = known.remember_answer_for_file(self.file, &answer, &before);
         let matches_bytes = KnownFile::answer_has_bytes_of(&answer, meta);
         if meta.e_tag.is_some() && (!matches_bytes || answer.range != range) {
             let error = object_store::Error::Precondition {
@@ -1095,8 +1111,11 @@ impl RangeReader for ObjectRead<'_> {
             return Err(error);
         }
         if matches_bytes {
-            // Its own readers take it from here, whatever becomes of the entry remembered.
-            self.file.record_later_answer(&answer);
+            if accepted {
+                self.file.record_later_answer(&answer);
+            } else if let Some(slot) = self.fence_rejected_answer {
+                slot.get_or_init(|| Arc::new(KnownFile::told_by(&meta.location, &answer)));
+            }
         }
         Ok(known.observe_file_stream(self.file, answer.into_stream()))
     }

@@ -508,6 +508,34 @@ fn a_condition_that_rules_out_the_version_kept_forgets_it() {
 }
 
 #[test]
+fn a_rejected_range_answer_cannot_supply_attributes_to_a_later_head() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let old = Version::new("1", Some("same"), "gzip", 1);
+        let new = Version::new("2", Some("same"), "zstd", 1);
+        let path = OneFileStore::path();
+        store.hold(Some(&old));
+        list(&cache);
+        let handle = block_on(cache.open(&path)).unwrap();
+
+        let meanwhile = cache.clone();
+        let behind = Arc::clone(&store);
+        let changed = new.clone();
+        store.once_answered(move || {
+            behind.hold(Some(&changed));
+            let options = GetOptions::new().with_if_match(Some("other"));
+            let result = block_on(meanwhile.get_opts(&OneFileStore::path(), options));
+            assert!(matches!(
+                result,
+                Err(object_store::Error::Precondition { .. })
+            ));
+        });
+        assert_eq!(block_on(handle.read(0..16, None)).unwrap()[0], 1);
+        assert_eq!(read(&cache, true), answer_of(&new, true));
+    });
+}
+
+#[test]
 fn a_read_opened_by_listing_tells_its_own_answer_after_one_kept_through_a_write() {
     TestSchedule::once(|| {
         let (dir, _, store) = cached();

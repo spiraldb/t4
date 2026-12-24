@@ -529,14 +529,14 @@ impl KnownFiles {
         file: &KnownFile,
         answer: &GetResult,
         before: &KnownBeforeSnapshot,
-    ) {
-        if self.active_admissions.load(Ordering::Acquire) == 0
+    ) -> bool {
+        if self.active_admissions.load(Ordering::SeqCst) == 0
             && file.is_live_verified()
             && file.already_captured_answer(answer)
         {
-            return;
+            return true;
         }
-        self.remember_answer(&file.meta.location, answer, before);
+        self.remember_answer(&file.meta.location, answer, before)
     }
 
     pub(super) fn remember_answer(
@@ -544,24 +544,24 @@ impl KnownFiles {
         location: &Path,
         answer: &GetResult,
         before: &KnownBeforeSnapshot,
-    ) {
+    ) -> bool {
         let key = Self::key(location);
-        if self.active_admissions.load(Ordering::Acquire) == 0
+        if self.active_admissions.load(Ordering::SeqCst) == 0
             && self.metas.read(key, |entry| {
                 entry.tells_nothing_new(|file| file.tells_as_much_as_answer(location, answer))
             }) == Some(true)
         {
-            return;
+            return true;
         }
         let told = Arc::new(KnownFile::told_by(location, answer));
-        self.remember_slow(&told, before);
+        self.remember_slow(&told, before)
     }
 
     /// A store answer can replace an unchanged slot or an unverified caller hint.
     /// The observation fence rejects late answers after a contradiction or eviction.
     pub(super) fn remember(&self, told: &Arc<KnownFile>, before: &KnownBeforeSnapshot) {
         let key = Self::key(&told.meta.location);
-        if self.active_admissions.load(Ordering::Acquire) == 0
+        if self.active_admissions.load(Ordering::SeqCst) == 0
             && self.metas.read(key, |entry| {
                 entry.tells_nothing_new(|file| file.tells_as_much(told))
             }) == Some(true)
@@ -571,7 +571,7 @@ impl KnownFiles {
         self.remember_slow(told, before);
     }
 
-    fn remember_slow(&self, told: &Arc<KnownFile>, before: &KnownBeforeSnapshot) {
+    fn remember_slow(&self, told: &Arc<KnownFile>, before: &KnownBeforeSnapshot) -> bool {
         let key = Self::key(&told.meta.location);
         let mut writes = self.lock_writes();
         writes.note_mutation(key);
@@ -603,7 +603,7 @@ impl KnownFiles {
         });
         let (slot_obs, kind, duplicate) = current.unwrap_or((0, SlotKind::Absent, false));
         if duplicate {
-            return;
+            return true;
         }
         let fence = ObservationFence {
             kind,
@@ -614,7 +614,7 @@ impl KnownFiles {
         };
         debug_assert!(fence.slot_obs <= fence.current_obs);
         if !fence.decides_to_keep(before) {
-            return;
+            return false;
         }
         let scope = told
             .meta
@@ -633,6 +633,7 @@ impl KnownFiles {
         let previous = self.change_meta(&writes, key, Some(entry));
         drop(writes);
         drop(previous);
+        true
     }
 
     /// Clear the live bit under the write lock. The caller can drop the entry after unlock.
@@ -691,7 +692,7 @@ impl KnownFiles {
             .cache_store
             .upgrade()
             .and_then(|store| store.begin_write_admission(key).map(|ct| (store, ct)));
-        self.active_admissions.fetch_add(1, Ordering::AcqRel);
+        self.active_admissions.fetch_add(1, Ordering::SeqCst);
         drop(writes);
         WriteAdmissionGuard {
             known: self,
@@ -730,7 +731,7 @@ impl KnownFiles {
             self.retire_cache_paths(Some((key, PathRetirement::All)));
         }
         self.epoch.fetch_add(1, Ordering::Release);
-        self.active_admissions.fetch_sub(1, Ordering::Release);
+        self.active_admissions.fetch_sub(1, Ordering::SeqCst);
         drop(writes);
         drop(removed);
         version
@@ -848,18 +849,12 @@ impl KnownFiles {
         .flatten();
         let retirement = match error {
             Precondition { .. } => {
-                Some(single_if_match.map_or(PathRetirement::All, PathRetirement::OnlyETag))
+                single_if_match.map_or(PathRetirement::All, PathRetirement::OnlyETag)
             }
             NotModified { .. } => {
-                if let Some(matching_tag) = single_if_none_match {
-                    Some(PathRetirement::ExceptETag(matching_tag))
-                } else if conditions.if_none_match.is_some() {
-                    Some(PathRetirement::All)
-                } else {
-                    None
-                }
+                single_if_none_match.map_or(PathRetirement::All, PathRetirement::ExceptETag)
             }
-            _ => Some(PathRetirement::All),
+            _ => PathRetirement::All,
         };
         let key = Self::key(location);
         let mut writes = self.lock_writes();
@@ -871,13 +866,11 @@ impl KnownFiles {
         });
         let (metas_action, scope) = match kept_state.as_ref() {
             Some((false, is_verified, entry_tag)) => {
-                let except_kept = || {
+                // A timestamp alone cannot verify the ETag of a caller hint.
+                let scope = if *is_verified {
                     entry_tag
                         .as_deref()
                         .map_or(PathRetirement::All, PathRetirement::ExceptETag)
-                };
-                let scope = if *is_verified {
-                    Some(except_kept())
                 } else {
                     retirement
                 };
@@ -888,16 +881,12 @@ impl KnownFiles {
                     scope,
                 )
             }
-            Some((true, _, _)) | None => (
-                MetasMutation::Remove,
-                Some(retirement.unwrap_or(PathRetirement::All)),
-            ),
+            Some((true, _, _)) | None => (MetasMutation::Remove, retirement),
         };
-        let retired = scope.is_some();
-        let removed = self.apply_path_invalidation(&mut writes, key, metas_action, scope);
+        let removed = self.apply_path_invalidation(&mut writes, key, metas_action, Some(scope));
         drop(writes);
         drop(removed);
-        retired
+        true
     }
 
     pub(super) fn observe_answer_stream(
@@ -1200,7 +1189,7 @@ impl Drop for WriteAdmissionGuard<'_> {
             store.cancel_write_admission(self.key);
         }
         let mut writes = self.known.lock_writes();
-        self.known.active_admissions.fetch_sub(1, Ordering::AcqRel);
+        self.known.active_admissions.fetch_sub(1, Ordering::SeqCst);
         writes.cancel(self.key);
     }
 }
@@ -1522,7 +1511,7 @@ mod unit_tests {
                     .finish_write_admission(&valid_path, &store, ticket, cache_ticket, "ok-v1", 64)
                     .is_some()
             );
-            assert_eq!(known.active_admissions.load(Ordering::Acquire), 0);
+            assert_eq!(known.active_admissions.load(Ordering::SeqCst), 0);
         });
     }
 
@@ -1680,7 +1669,7 @@ mod shuttle_unit_tests {
                 let reader_v1 = Arc::clone(&v1);
                 let reader_path = path.clone();
                 let reader = shuttle::thread::spawn(move || {
-                    if reader_known.active_admissions.load(Ordering::Acquire) == 0 {
+                    if reader_known.active_admissions.load(Ordering::SeqCst) == 0 {
                         assert!(
                             !reader_v1.is_live_verified(),
                             "zero admissions must imply retirement of v1"
