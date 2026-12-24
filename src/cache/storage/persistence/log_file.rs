@@ -577,11 +577,25 @@ impl LogChanges<'_> {
     /// FIFO eviction drops the lookup entry before its disk blocks leave the log. Both the
     /// latest queued `Path` and any older version still at the tail of `<log>` on disk are
     /// inspected so an unflushed provisional `Path` never hides a persisted version's blocks.
+    #[cfg(any(unix, test, feature = "object-store"))]
     pub(in crate::cache::storage) fn collect_path(
         &self,
         path: &[u8],
         scope: crate::cache::storage::PathRetirement<'_>,
         retired: &mut Vec<FileVersionId>,
+    ) {
+        self.collect_path_with(path, scope, |id| {
+            if !retired.contains(&id) {
+                retired.push(id);
+            }
+        });
+    }
+
+    pub(in crate::cache::storage) fn collect_path_with(
+        &self,
+        path: &[u8],
+        scope: crate::cache::storage::PathRetirement<'_>,
+        mut on_match: impl FnMut(FileVersionId),
     ) {
         let Some(append) = self.append.as_ref() else {
             return;
@@ -597,11 +611,8 @@ impl LogChanges<'_> {
             })
             .or_else(|| append.base_paths.get(path));
         for (version, tag) in queued.into_iter().chain(on_disk) {
-            if scope.matches_meta(tag, version.size())
-                && self.knows_version(version.id())
-                && !retired.contains(&version.id())
-            {
-                retired.push(version.id());
+            if scope.matches_meta(tag, version.size()) && self.knows_version(version.id()) {
+                on_match(version.id());
             }
         }
     }
