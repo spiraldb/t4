@@ -6,6 +6,55 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+
+use crate::Error;
+
+pub struct PageCache;
+
+impl PageCache {
+    /// Syncs first: `drop_caches` drops only clean pages.
+    pub fn drop_all() -> Result<(), Error> {
+        Command::new("sync").status()?;
+        fs::write("/proc/sys/vm/drop_caches", "3")
+            .map_err(|error| format!("dropping the page cache (run as root): {error}"))?;
+        Ok(())
+    }
+}
+
+pub struct ProcessCpuClock;
+
+impl ProcessCpuClock {
+    /// High-resolution process CPU time (user + system) via `CLOCK_PROCESS_CPUTIME_ID` / `getrusage`,
+    /// avoiding 10 ms `/proc/self/stat` tick quantization and `/proc` open syscalls inside timed windows.
+    pub fn sample() -> Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid stack `timespec` written by `clock_gettime`.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+        }
+        // SAFETY: `usage` is zeroed stack storage populated by `getrusage`.
+        let usage = unsafe {
+            let mut u = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, u.as_mut_ptr()) != 0 {
+                return Duration::ZERO;
+            }
+            u.assume_init()
+        };
+        let to_dur = |tv: libc::timeval| {
+            if tv.tv_sec < 0 || tv.tv_usec < 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(tv.tv_sec as u64) + Duration::from_micros(tv.tv_usec as u64)
+            }
+        };
+        to_dur(usage.ru_utime) + to_dur(usage.ru_stime)
+    }
+}
 
 pub struct HostProbe {
     drives: Vec<(u64, u64)>,

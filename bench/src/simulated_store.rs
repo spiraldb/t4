@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -16,12 +18,12 @@ use object_store::{
 use tokio::time::{Instant, sleep_until};
 
 #[derive(Clone, Copy, Debug)]
-struct StragglerSchedule {
+struct PeriodicDelay {
     every_n: NonZeroU64,
     extra_delay: Duration,
 }
 
-impl StragglerSchedule {
+impl PeriodicDelay {
     fn delay_for(self, request_number: u64) -> Duration {
         if request_number.is_multiple_of(self.every_n.get()) {
             self.extra_delay
@@ -39,7 +41,8 @@ pub struct NetworkModel {
     stream_bandwidth: u64,
     link_bandwidth: u64,
     piece_bytes: Option<NonZeroUsize>,
-    straggler: Option<StragglerSchedule>,
+    tail_delay: Option<PeriodicDelay>,
+    straggler: Option<PeriodicDelay>,
 }
 
 impl NetworkModel {
@@ -53,6 +56,7 @@ impl NetworkModel {
             stream_bandwidth,
             link_bandwidth,
             piece_bytes: None,
+            tail_delay: None,
             straggler: None,
         }
     }
@@ -64,20 +68,39 @@ impl NetworkModel {
         self
     }
 
-    /// Adds `extra_delay` before delivering every `every_n`-th non-HEAD GET response.
+    /// Adds a minor deterministic tail delay to every `every_n`-th non-straggler primary GET so
+    /// adaptive quantile policies (`RaceStragglers::at(0.90)`) learn a trigger separated from the
+    /// median timer-wheel tick without shifting `p50`.
     #[must_use]
-    pub fn with_straggler_every(mut self, every_n: NonZeroU64, extra_delay: Duration) -> Self {
-        self.straggler = Some(StragglerSchedule {
+    pub fn with_tail_delay(mut self, every_n: NonZeroU64, extra_delay: Duration) -> Self {
+        self.tail_delay = Some(PeriodicDelay {
             every_n,
             extra_delay,
         });
         self
     }
 
-    fn straggler_delay(&self, request_number: u64) -> Duration {
-        self.straggler.map_or(Duration::ZERO, |schedule| {
+    /// Adds `extra_delay` before delivering every `every_n`-th non-HEAD primary GET response.
+    #[must_use]
+    pub fn with_straggler_every(mut self, every_n: NonZeroU64, extra_delay: Duration) -> Self {
+        self.straggler = Some(PeriodicDelay {
+            every_n,
+            extra_delay,
+        });
+        self
+    }
+
+    fn extra_delay(&self, request_number: u64) -> (Duration, bool) {
+        if let Some(straggler) = self.straggler {
+            let delay = straggler.delay_for(request_number);
+            if !delay.is_zero() {
+                return (delay, true);
+            }
+        }
+        let tail = self.tail_delay.map_or(Duration::ZERO, |schedule| {
             schedule.delay_for(request_number)
-        })
+        });
+        (tail, false)
     }
 
     fn transfer(bytes: u64, bandwidth: u64) -> Duration {
@@ -94,6 +117,24 @@ pub struct SimulatedStore {
     link_free_at: Mutex<Instant>,
     late_responses: AtomicU64,
     get_requests: AtomicU64,
+    in_flight_stragglers: Mutex<HashSet<(Path, Range<u64>)>>,
+}
+
+struct InFlightStragglerGuard<'a> {
+    store: &'a SimulatedStore,
+    key: Option<(Path, Range<u64>)>,
+}
+
+impl Drop for InFlightStragglerGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.store
+                .in_flight_stragglers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+        }
+    }
 }
 
 impl SimulatedStore {
@@ -104,6 +145,7 @@ impl SimulatedStore {
             link_free_at: Mutex::new(Instant::now()),
             late_responses: AtomicU64::new(0),
             get_requests: AtomicU64::new(0),
+            in_flight_stragglers: Mutex::new(HashSet::new()),
         }
     }
 
@@ -182,17 +224,45 @@ impl ObjectStore for SimulatedStore {
             result.extensions.clone(),
         );
         // A HEAD's answer has no body: it takes no turn on the link.
+        let mut _straggler_guard = None;
         let (bytes, arrival) = if head {
             (Bytes::new(), issued + self.network.first_byte)
         } else {
-            let request_number = self.get_requests.fetch_add(1, Ordering::Relaxed) + 1;
             let bytes = result.bytes().await?;
+            let is_hedged_retry = self.network.straggler.is_some() && {
+                let active = self
+                    .in_flight_stragglers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                active.contains(&(location.clone(), range.clone()))
+            };
+            let extra = if is_hedged_retry {
+                Duration::ZERO
+            } else {
+                let request_number = self.get_requests.fetch_add(1, Ordering::Relaxed) + 1;
+                let (delay, is_straggler) = self.network.extra_delay(request_number);
+                if is_straggler {
+                    let key = (location.clone(), range.clone());
+                    let inserted = self
+                        .in_flight_stragglers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key.clone());
+                    if inserted {
+                        _straggler_guard = Some(InFlightStragglerGuard {
+                            store: self,
+                            key: Some(key),
+                        });
+                    }
+                }
+                delay
+            };
             // Remote server straggler stalls delay delivery without holding the NIC link.
-            let arrival = self.arrival(issued, bytes.len() as u64)
-                + self.network.straggler_delay(request_number);
+            let arrival = self.arrival(issued, bytes.len() as u64) + extra;
             (bytes, arrival)
         };
         self.arrive_at(arrival).await;
+        drop(_straggler_guard);
         Ok(GetResult {
             payload: GetResultPayload::Stream(self.body_stream(bytes)),
             meta,
@@ -417,5 +487,53 @@ mod tests {
         assert_eq!(straggler_elapsed, Duration::from_millis(61));
         assert_eq!(racer_elapsed, Duration::from_millis(11));
         assert_eq!(store.late_responses(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedged_retry_of_in_flight_straggler_hits_healthy_replica_without_shifting_cadence() {
+        let store = two_objects_with(|network| {
+            network
+                .with_tail_delay(NonZeroU64::new(3).unwrap(), Duration::from_millis(4))
+                .with_straggler_every(NonZeroU64::new(2).unwrap(), Duration::from_millis(50))
+        })
+        .await;
+        let path = Path::from("a");
+
+        // Primary #1: normal (11 ms).
+        let start = Instant::now();
+        store.get_range(&path, 0..MB / 10).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(11));
+
+        // Primary #2 is a straggler (61 ms). A hedged retry on the same range while #2 is still
+        // in flight must hit a healthy replica (11 ms, not a second 61 ms straggler) and leave
+        // primary #3 as the tail-delayed request (15 ms) and primary #4 as the next straggler.
+        let primary = async {
+            let s = Instant::now();
+            store.get_range(&path, MB..(MB + MB / 10)).await.unwrap();
+            s.elapsed()
+        };
+        let hedged = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let s = Instant::now();
+            store.get_range(&path, MB..(MB + MB / 10)).await.unwrap();
+            s.elapsed()
+        };
+        let (primary_elapsed, hedged_elapsed) = tokio::join!(primary, hedged);
+        assert_eq!(primary_elapsed, Duration::from_millis(61));
+        assert_eq!(hedged_elapsed, Duration::from_millis(11));
+
+        let start3 = Instant::now();
+        store
+            .get_range(&path, 2 * MB..(2 * MB + MB / 10))
+            .await
+            .unwrap();
+        assert_eq!(start3.elapsed(), Duration::from_millis(15));
+
+        let start4 = Instant::now();
+        store
+            .get_range(&path, 3 * MB..(3 * MB + MB / 10))
+            .await
+            .unwrap();
+        assert_eq!(start4.elapsed(), Duration::from_millis(61));
     }
 }

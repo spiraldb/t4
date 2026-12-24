@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use t4_bench::Error;
 use t4_bench::disk_caches::{Blocks, DiskCache, DiskCacheKind};
-use t4_bench::host_counters::{HostCounters, HostProbe};
+use t4_bench::host_counters::{HostCounters, HostProbe, PageCache, ProcessCpuClock};
 use t4_bench::request_cost::{CountedStore, RequestCounter};
 
 #[cfg(feature = "mimalloc")]
@@ -33,7 +33,10 @@ struct Args {
     /// The 1 MiB blocks the cache holds and each pass reads: 128 GiB unless set.
     #[arg(long, default_value_t = 128 << 10)]
     blocks: u64,
-    /// Reads in flight at once.
+    /// Bytes read per block during each timed pass (`1..=1048576`; 4096 for QD=1 point reads).
+    #[arg(long, default_value_t = Blocks::SIZE)]
+    read_bytes: u64,
+    /// Reads in flight at once (1 for QD=1 disk latency, 128 for saturated throughput).
     #[arg(long, default_value_t = 128)]
     in_flight: usize,
     /// The io_uring depth of t4 and tuned foyer; each's default (64) unless set.
@@ -90,7 +93,6 @@ impl DriveRequests {
         Ok(Self { devices })
     }
 
-    /// Linux's encoding of a device number.
     fn device_numbers(dev: u64) -> (u64, u64) {
         let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
         let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
@@ -164,18 +166,6 @@ impl DriveSample {
     }
 }
 
-struct PageCache;
-
-impl PageCache {
-    /// Syncs first: drop_caches drops only clean pages.
-    fn drop_all() -> Result<(), Error> {
-        std::process::Command::new("sync").status()?;
-        std::fs::write("/proc/sys/vm/drop_caches", "3")
-            .map_err(|error| format!("dropping the page cache (run as root): {error}"))?;
-        Ok(())
-    }
-}
-
 struct ReadOrder;
 
 impl ReadOrder {
@@ -197,37 +187,52 @@ impl ReadOrder {
 struct PassReport {
     pass: u64,
     elapsed: Duration,
+    cpu_elapsed: Duration,
+    read_bytes: u64,
     bytes: u64,
     moved: Option<HostCounters>,
     requests: Option<DriveSample>,
     source_gets: u64,
     misses: u64,
     wrong: u64,
-    /// Sorted, as `percentile` and `over` need.
-    latencies_us: Vec<u64>,
+    /// Sorted nanosecond latencies (including `drop(bytes)`, excluding byte-comparison checks).
+    latencies_ns: Vec<u64>,
 }
 
 impl PassReport {
     const CSV_COLUMNS: &str = "variant,cache,pass,blocks,in_flight,io_depth,seconds,gb_per_s,source_gets,misses,wrong,\
                                p50_us,p99_us,max_us,over_10ms,over_100ms,drive_requests,mean_request_kib,mean_in_flight";
+    const EXTRA_CSV_COLUMNS: &str = "read_bytes,p50_ns,mean_ns,cpu_seconds";
 
-    fn percentile(&self, fraction: f64) -> u64 {
-        let last = self.latencies_us.len().saturating_sub(1);
-        self.latencies_us
+    fn percentile_ns(&self, fraction: f64) -> u64 {
+        let last = self.latencies_ns.len().saturating_sub(1);
+        self.latencies_ns
             .get((last as f64 * fraction).round() as usize)
             .copied()
             .unwrap_or(0)
     }
 
-    fn over(&self, micros: u64) -> usize {
-        self.latencies_us.len()
+    fn mean_ns(&self) -> f64 {
+        if self.latencies_ns.is_empty() {
+            return 0.0;
+        }
+        let total: u128 = self.latencies_ns.iter().map(|&ns| u128::from(ns)).sum();
+        total as f64 / self.latencies_ns.len() as f64
+    }
+
+    fn over_ns(&self, threshold_ns: u64) -> usize {
+        self.latencies_ns.len()
             - self
-                .latencies_us
-                .partition_point(|&latency| latency <= micros)
+                .latencies_ns
+                .partition_point(|&latency| latency <= threshold_ns)
     }
 
     fn gb_per_second(&self) -> f64 {
-        self.bytes as f64 / 1e9 / self.elapsed.as_secs_f64()
+        self.bytes as f64 / 1e9 / self.elapsed.as_secs_f64().max(f64::MIN_POSITIVE)
+    }
+
+    fn cpu_seconds(&self) -> f64 {
+        self.cpu_elapsed.as_secs_f64().max(1e-9)
     }
 
     fn mean_request_kib(&self) -> Option<f64> {
@@ -259,32 +264,35 @@ impl PassReport {
             ),
             _ => (String::new(), String::new(), String::new()),
         };
+        let p50_ns = self.percentile_ns(0.5);
+        let p99_ns = self.percentile_ns(0.99);
+        let max_ns = self.percentile_ns(1.0);
         format!(
-            "{variant},{cache:?},{},{},{in_flight},{io_depth},{:.3},{:.2},{},{},{},{},{},{},{},{},{requests},{mean_kib},{drive_in_flight},{}",
+            "{variant},{cache:?},{},{},{in_flight},{io_depth},{:.6},{:.4},{},{},{},{:.3},{:.3},{:.3},{},{},{requests},{mean_kib},{drive_in_flight},{},{},{p50_ns},{:.1},{:.6}",
             self.pass,
-            self.latencies_us.len(),
+            self.latencies_ns.len(),
             self.elapsed.as_secs_f64(),
             self.gb_per_second(),
             self.source_gets,
             self.misses,
             self.wrong,
-            self.percentile(0.5),
-            self.percentile(0.99),
-            self.percentile(1.0),
-            self.over(10_000),
-            self.over(100_000),
+            p50_ns as f64 / 1e3,
+            p99_ns as f64 / 1e3,
+            max_ns as f64 / 1e3,
+            self.over_ns(10_000_000),
+            self.over_ns(100_000_000),
             HostCounters::csv_fields(self.moved.as_ref()),
+            self.read_bytes,
+            self.mean_ns(),
+            self.cpu_seconds(),
         )
     }
 
     fn summary(&self) -> String {
-        let cpu = self.moved.as_ref().map_or(String::from("-"), |moved| {
-            let seconds = (moved.user_cpu_ms() + moved.system_cpu_ms()) as f64 / 1e3;
-            format!(
-                "{seconds:.1} CPU s ({:.3} s/GB), drives read {:.1} GB",
-                seconds / (self.bytes as f64 / 1e9),
-                moved.drive_read() as f64 / 1e9
-            )
+        let cpu_s = self.cpu_seconds();
+        let gb = (self.bytes as f64 / 1e9).max(1e-9);
+        let drive_str = self.moved.as_ref().map_or(String::new(), |moved| {
+            format!(", drives read {:.1} GB", moved.drive_read() as f64 / 1e9)
         });
         let requests = self
             .mean_request_kib()
@@ -293,13 +301,15 @@ impl PassReport {
                 format!(", {kib:.0} KiB a drive request, {in_flight:.0} in flight")
             });
         format!(
-            "pass {}: {:.2} GB/s in {:.1} s; p50 {} us, p99 {} us, max {} us; {cpu}{requests}; source GETs {}, misses {}, wrong {}",
+            "pass {}: {:.2} GB/s in {:.2} s; p50 {:.1} us, p99 {:.1} us, max {:.1} us; {:.3} CPU s ({:.3} s/GB){drive_str}{requests}; source GETs {}, misses {}, wrong {}",
             self.pass,
             self.gb_per_second(),
             self.elapsed.as_secs_f64(),
-            self.percentile(0.5),
-            self.percentile(0.99),
-            self.percentile(1.0),
+            self.percentile_ns(0.5) as f64 / 1e3,
+            self.percentile_ns(0.99) as f64 / 1e3,
+            self.percentile_ns(1.0) as f64 / 1e3,
+            cpu_s,
+            cpu_s / gb,
             self.source_gets,
             self.misses,
             self.wrong,
@@ -311,14 +321,23 @@ struct ColdReads {
     cache: Arc<DiskCache>,
     blocks: Arc<Blocks>,
     in_flight: usize,
+    read_bytes: u64,
 }
 
 impl ColdReads {
+    const MIN_PARALLEL_FILL: usize = 64;
+
+    fn nanos(duration: Duration) -> u64 {
+        u64::try_from(duration.as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+
     async fn fill(&self) -> Result<Duration, Error> {
         let at_once = if self.cache.fills_serially() {
             1
         } else {
-            self.in_flight
+            self.in_flight.max(Self::MIN_PARALLEL_FILL)
         };
         let order = Arc::new((0..self.blocks.count()).collect::<Vec<_>>());
         let start = Instant::now();
@@ -329,38 +348,37 @@ impl ColdReads {
         Ok(start.elapsed())
     }
 
-    /// Spot-checks the bytes, all of every 97th block, so checking costs little next to the read.
+    /// Times `read_sized` + `drop(bytes)` per block while checking byte integrity outside the
+    /// per-read stopwatch (spot-checking 3 windows per block and full-checking every 97th block).
     async fn pass(&self, order: Arc<Vec<u64>>) -> Result<(Vec<u64>, u64, u64), Error> {
+        let read_bytes = self.read_bytes;
         let results = self
-            .each_block(order, self.in_flight, |cache, blocks, index| async move {
-                let start = Instant::now();
-                let read = cache.read(index).await?;
-                let latency = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-                Ok(match read {
-                    None => (latency, true, false),
-                    Some(bytes) => (latency, false, !Self::bytes_match(&blocks, index, &bytes)),
-                })
-            })
+            .each_block(
+                order,
+                self.in_flight,
+                move |cache, blocks, index| async move {
+                    let start = Instant::now();
+                    let read = cache.read_sized(index, read_bytes).await?;
+                    let read_elapsed = start.elapsed();
+                    Ok(match read {
+                        None => (Self::nanos(read_elapsed), true, false),
+                        Some(bytes) => {
+                            let wrong = !blocks.matches(index, read_bytes, &bytes);
+                            let drop_start = Instant::now();
+                            std::hint::black_box(bytes.as_ref());
+                            drop(bytes);
+                            let total = read_elapsed + drop_start.elapsed();
+                            (Self::nanos(total), false, wrong)
+                        }
+                    })
+                },
+            )
             .await?;
         let misses = results.iter().filter(|(_, missed, _)| *missed).count() as u64;
         let wrong = results.iter().filter(|(_, _, wrong)| *wrong).count() as u64;
         let mut latencies: Vec<u64> = results.into_iter().map(|(latency, _, _)| latency).collect();
         latencies.sort_unstable();
         Ok((latencies, misses, wrong))
-    }
-
-    fn bytes_match(blocks: &Blocks, index: u64, bytes: &[u8]) -> bool {
-        let expected = blocks.bytes(index);
-        if bytes.len() != expected.len() {
-            return false;
-        }
-        if index.is_multiple_of(97) {
-            return bytes == &expected[..];
-        }
-        let len = bytes.len();
-        [0, len / 2, len - 64]
-            .iter()
-            .all(|&at| bytes[at..at + 64] == expected[at..at + 64])
     }
 
     async fn each_block<F, Fut>(
@@ -373,8 +391,11 @@ impl ColdReads {
         F: Fn(Arc<DiskCache>, Arc<Blocks>, u64) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<(u64, bool, bool), Error>> + Send,
     {
+        let worker_count = at_once
+            .min(usize::try_from(order.len() as u64).unwrap_or(at_once))
+            .max(1);
         let next = Arc::new(AtomicUsize::new(0));
-        let workers: Vec<_> = (0..at_once)
+        let workers: Vec<_> = (0..worker_count)
             .map(|_| {
                 let (cache, blocks, order, next, visit) = (
                     Arc::clone(&self.cache),
@@ -403,6 +424,17 @@ impl ColdReads {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args = Args::parse();
+    if args.read_bytes == 0 || args.read_bytes > Blocks::SIZE {
+        return Err(format!(
+            "--read-bytes must be in 1..={}, got {}",
+            Blocks::SIZE,
+            args.read_bytes
+        )
+        .into());
+    }
+    if args.in_flight == 0 {
+        return Err("--in-flight must be >= 1".into());
+    }
     for dir in &args.dir {
         std::fs::create_dir_all(dir)?;
     }
@@ -415,6 +447,7 @@ async fn main() -> Result<(), Error> {
         cache: Arc::new(cache),
         blocks: Arc::clone(&blocks),
         in_flight: args.in_flight,
+        read_bytes: args.read_bytes,
     };
     let fill = reads.fill().await?;
     eprintln!(
@@ -422,7 +455,7 @@ async fn main() -> Result<(), Error> {
         args.cache,
         args.blocks,
         fill.as_secs_f64(),
-        (args.blocks * Blocks::SIZE) as f64 / 1e9 / fill.as_secs_f64()
+        (args.blocks * Blocks::SIZE) as f64 / 1e9 / fill.as_secs_f64().max(f64::MIN_POSITIVE)
     );
     let cache = Arc::into_inner(reads.cache).expect("no read holds the cache between passes");
     reads.cache = Arc::new(cache.settled().await?);
@@ -436,9 +469,10 @@ async fn main() -> Result<(), Error> {
     let mut out = BufWriter::new(File::create(&args.out)?);
     writeln!(
         out,
-        "{},{}",
+        "{},{},{}",
         PassReport::CSV_COLUMNS,
-        HostCounters::CSV_COLUMNS
+        HostCounters::CSV_COLUMNS,
+        PassReport::EXTRA_CSV_COLUMNS
     )?;
     for pass in 0..args.passes {
         if !args.keep_page_cache && !reads.cache.reads_memory() {
@@ -450,9 +484,11 @@ async fn main() -> Result<(), Error> {
         ));
         let (gets_before, counters_before) = (source.counts().gets(), probe.sample());
         let requests_before = drive_requests.sample();
+        let cpu_before = ProcessCpuClock::sample();
         let start = Instant::now();
-        let (latencies_us, misses, wrong) = reads.pass(order).await?;
+        let (latencies_ns, misses, wrong) = reads.pass(order).await?;
         let elapsed = start.elapsed();
+        let cpu_elapsed = ProcessCpuClock::sample().saturating_sub(cpu_before);
         let requests = drive_requests
             .sample()
             .zip(requests_before)
@@ -464,13 +500,15 @@ async fn main() -> Result<(), Error> {
         let report = PassReport {
             pass,
             elapsed,
-            bytes: (latencies_us.len() as u64 - misses) * Blocks::SIZE,
+            cpu_elapsed,
+            read_bytes: args.read_bytes,
+            bytes: (latencies_ns.len() as u64 - misses) * args.read_bytes,
             moved,
             requests,
             source_gets: source.counts().gets() - gets_before,
             misses,
             wrong,
-            latencies_us,
+            latencies_ns,
         };
         eprintln!("{variant} {}", report.summary());
         writeln!(
@@ -490,17 +528,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_accepts_single_and_repeated_dirs() {
+    fn cli_accepts_single_repeated_dirs_and_read_bytes() {
         let single = Args::parse_from([
             "cold_reads",
             "--cache",
             "t4",
             "--dir",
             "/tmp/a",
+            "--read-bytes",
+            "4096",
+            "--in-flight",
+            "1",
             "--out",
             "/tmp/out.csv",
         ]);
         assert_eq!(single.dir, vec![PathBuf::from("/tmp/a")]);
+        assert_eq!(single.read_bytes, 4096);
+        assert_eq!(single.in_flight, 1);
 
         let multi = Args::parse_from([
             "cold_reads",
@@ -523,12 +567,11 @@ mod tests {
                 PathBuf::from("/tmp/c"),
             ]
         );
+        assert_eq!(multi.read_bytes, Blocks::SIZE);
 
         let help = Args::command().render_help().to_string();
-        assert!(
-            help.contains("repeatable"),
-            "--help should advertise repeatable --dir: {help}"
-        );
+        assert!(help.contains("repeatable"));
+        assert!(help.contains("--read-bytes"));
     }
 
     #[test]
