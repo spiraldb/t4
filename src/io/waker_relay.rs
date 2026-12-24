@@ -117,8 +117,11 @@ impl WakerRelay {
         thread::Builder::new()
             .name(self.thread_name.into())
             .spawn(move || {
-                while let Ok(item) = rx.recv() {
-                    item.deliver();
+                while let Ok(first) = rx.recv() {
+                    first.deliver();
+                    while let Ok(more) = rx.try_recv() {
+                        more.deliver();
+                    }
                 }
                 #[cfg(test)]
                 exited.store(true, Ordering::Release);
@@ -155,9 +158,11 @@ impl WakerRelay {
         self.dispatch(WakeItem::One(waker));
     }
 
-    pub(crate) fn wake_all(&self, wakers: Vec<Waker>) {
-        if !wakers.is_empty() {
-            self.dispatch(WakeItem::Batch(wakers));
+    pub(crate) fn wake_all(&self, mut wakers: Vec<Waker>) {
+        match wakers.len() {
+            0 => {}
+            1 => self.dispatch(WakeItem::One(wakers.pop().expect("single waker"))),
+            _ => self.dispatch(WakeItem::Batch(wakers)),
         }
     }
 

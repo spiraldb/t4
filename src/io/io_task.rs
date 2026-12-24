@@ -6,6 +6,7 @@ use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::io::sync::mpsc;
 use crate::io::sync::{Arc, Mutex, catch_foreign_unwind, cooperative_yield};
+#[cfg(all(loom, test, not(feature = "shuttle")))]
 use crate::io::waker_relay::WakerRelay;
 
 pub(crate) type PendingReadCompletion = PendingCompletion<(AlignedBuf, usize)>;
@@ -24,6 +25,12 @@ impl<T> PendingCompletion<T> {
         if let Some(completion) = self.0.take() {
             completion.complete(result);
         }
+    }
+
+    pub(super) fn complete_taking_waker(mut self, result: Result<T>) -> Option<Waker> {
+        self.0
+            .take()
+            .and_then(|completion| completion.complete_taking_waker(result))
     }
 }
 
@@ -70,7 +77,6 @@ pub(crate) struct PageWrite {
 
 pub(crate) struct TaskCompletion<T> {
     inner: Mutex<TaskCompletionState<T>>,
-    relay: Option<Arc<WakerRelay>>,
 }
 
 enum TaskCompletionState<T> {
@@ -80,27 +86,20 @@ enum TaskCompletionState<T> {
 }
 
 impl<T> TaskCompletion<T> {
-    #[cfg(any(unix, test))]
     pub(crate) fn new() -> Self {
-        Self::with_relay(None)
-    }
-
-    pub(crate) fn with_relay(relay: Option<Arc<WakerRelay>>) -> Self {
         Self {
             inner: Mutex::new(TaskCompletionState::Pending(None)),
-            relay,
         }
     }
 
     pub(crate) fn ready(result: Result<T>) -> Self {
         Self {
             inner: Mutex::new(TaskCompletionState::Ready(result)),
-            relay: None,
         }
     }
 
-    pub(crate) fn complete(&self, result: Result<T>) {
-        let waker = match std::mem::replace(
+    pub(super) fn complete_taking_waker(&self, result: Result<T>) -> Option<Waker> {
+        match std::mem::replace(
             &mut *self
                 .inner
                 .lock()
@@ -112,16 +111,14 @@ impl<T> TaskCompletion<T> {
             TaskCompletionState::Consumed => {
                 panic!("task completion completed after result was consumed")
             }
-        };
-        if let Some(waker) = waker {
-            match &self.relay {
-                Some(relay) => relay.wake(waker),
-                None => {
-                    // A panicking foreign `Waker` (or panic-payload destructor) must not unwind the
-                    // completing worker thread.
-                    catch_foreign_unwind(|| waker.wake());
-                }
-            }
+        }
+    }
+
+    pub(crate) fn complete(&self, result: Result<T>) {
+        if let Some(waker) = self.complete_taking_waker(result) {
+            // A panicking foreign `Waker` (or panic-payload destructor) must not unwind the
+            // completing worker thread.
+            catch_foreign_unwind(|| waker.wake());
         }
     }
 
@@ -149,7 +146,33 @@ impl<T> TaskCompletion<T> {
     }
 
     pub(crate) fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T>> {
-        // Clone before acquiring `self.inner` so custom `RawWaker` vtables cannot deadlock.
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .expect("task completion mutex poisoned while polling");
+            match &mut *inner {
+                TaskCompletionState::Ready(_) => {
+                    let TaskCompletionState::Ready(result) =
+                        std::mem::replace(&mut *inner, TaskCompletionState::Consumed)
+                    else {
+                        unreachable!("state changed while polling completion");
+                    };
+                    return Poll::Ready(result);
+                }
+                TaskCompletionState::Pending(Some(existing)) if existing.will_wake(cx.waker()) => {
+                    drop(inner);
+                    cooperative_yield();
+                    return Poll::Pending;
+                }
+                TaskCompletionState::Pending(_) => {}
+                TaskCompletionState::Consumed => {
+                    drop(inner);
+                    panic!("task completion polled after result consumed");
+                }
+            }
+        }
+        // Clone outside `self.inner` so custom `RawWaker` vtables cannot deadlock.
         let new_waker = cx.waker().clone();
         let (poll, dropped_waker) = {
             let mut inner = self
@@ -231,6 +254,24 @@ impl WorkerRequest {
         }
     }
 
+    pub(super) fn fail_taking_read_waker(self, err: Error) -> Option<Waker> {
+        match self {
+            Self::Read {
+                buf, completion, ..
+            } => {
+                drop(buf);
+                completion.complete_taking_waker(Err(err))
+            }
+            Self::Write {
+                writes, completion, ..
+            } => {
+                drop(writes);
+                completion.complete(Err(err));
+                None
+            }
+        }
+    }
+
     #[cfg(feature = "simulation")]
     fn set_submission_seq(&mut self, seq: u64) {
         match self {
@@ -279,11 +320,10 @@ impl<T> WorkerTask<T> {
 
     fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
-        relay: Option<Arc<WakerRelay>>,
         #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
         make_request: impl FnOnce(PendingCompletion<T>) -> WorkerRequest,
     ) -> Result<Self> {
-        let completion = Arc::new(TaskCompletion::with_relay(relay));
+        let completion = Arc::new(TaskCompletion::new());
         make_request(PendingCompletion::new(Arc::clone(&completion))).send(
             tx,
             #[cfg(feature = "simulation")]
@@ -338,7 +378,6 @@ impl FileReadTask {
     ) -> Result<Self> {
         Self::submit(
             &tx,
-            None,
             #[cfg(feature = "simulation")]
             None,
             buf,
@@ -348,14 +387,12 @@ impl FileReadTask {
 
     pub(crate) fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
-        relay: Option<Arc<WakerRelay>>,
         #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
         buf: AlignedBuf,
         at: FilePosition,
     ) -> Result<Self> {
         Ok(Self(WorkerTask::submit(
             tx,
-            relay,
             #[cfg(feature = "simulation")]
             sim,
             |completion| WorkerRequest::Read {
@@ -392,7 +429,6 @@ impl FileWriteTask {
     ) -> Result<Self> {
         Ok(Self(WorkerTask::submit(
             tx,
-            None,
             #[cfg(feature = "simulation")]
             sim,
             |completion| WorkerRequest::Write {
@@ -634,7 +670,7 @@ mod loom_tests {
     fn loom_poll_and_cancel_race_complete_with_relay() {
         loom::model(|| {
             let relay = Arc::new(WakerRelay::inline());
-            let completion = Arc::new(TaskCompletion::<usize>::with_relay(Some(relay)));
+            let completion = Arc::new(TaskCompletion::<usize>::new());
             let (tracker, waker) = CountingWaker::new();
 
             let caller_completion = Arc::clone(&completion);
@@ -650,7 +686,9 @@ mod loom_tests {
 
             let worker_completion = Arc::clone(&completion);
             let worker = thread::spawn(move || {
-                worker_completion.complete(Ok(77));
+                if let Some(waker) = worker_completion.complete_taking_waker(Ok(77)) {
+                    relay.wake(waker);
+                }
             });
 
             let observed = caller.join().unwrap();

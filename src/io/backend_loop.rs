@@ -1,8 +1,11 @@
 use std::collections::{HashMap, VecDeque};
+use std::task::Waker;
 
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
+use crate::io::sync::Arc;
 use crate::io::sync::mpsc;
+use crate::io::waker_relay::WakerRelay;
 
 use super::io_task::{
     FilePosition, PageWrite, PendingReadCompletion, PendingWriteCompletion, WorkerRequest,
@@ -97,6 +100,18 @@ impl DeferredCompletion {
             DeferredCompletionKind::RequestError(request, err) => request.fail(err),
         }
     }
+
+    fn complete_taking_read_waker(self) -> Option<Waker> {
+        match self.0 {
+            DeferredCompletionKind::Inflight(request) => request.complete_taking_read_waker(),
+            DeferredCompletionKind::InflightError(request, err) => {
+                request.complete_with_error_taking_read_waker(err)
+            }
+            DeferredCompletionKind::RequestError(request, err) => {
+                request.fail_taking_read_waker(err)
+            }
+        }
+    }
 }
 
 type RequestId = u32;
@@ -187,6 +202,47 @@ impl InflightRequest {
             InflightRequestKind::Write { pages, completion } => {
                 drop(pages);
                 completion.complete(Err(err));
+            }
+        }
+    }
+
+    fn complete_taking_read_waker(self) -> Option<Waker> {
+        match self.kind {
+            InflightRequestKind::Read {
+                buf,
+                done,
+                completion,
+                ..
+            } => match self.error {
+                Some(err) => {
+                    drop(buf);
+                    completion.complete_taking_waker(Err(err))
+                }
+                None => completion.complete_taking_waker(Ok((buf, done))),
+            },
+            InflightRequestKind::Write { pages, completion } => {
+                drop(pages);
+                match self.error {
+                    Some(err) => completion.complete(Err(err)),
+                    None => completion.complete(Ok(())),
+                }
+                None
+            }
+        }
+    }
+
+    fn complete_with_error_taking_read_waker(self, err: Error) -> Option<Waker> {
+        match self.kind {
+            InflightRequestKind::Read {
+                buf, completion, ..
+            } => {
+                drop(buf);
+                completion.complete_taking_waker(Err(err))
+            }
+            InflightRequestKind::Write { pages, completion } => {
+                drop(pages);
+                completion.complete(Err(err));
+                None
             }
         }
     }
@@ -376,9 +432,11 @@ pub(crate) struct BackendLoop<D: IoDriver> {
     pending_resubmits: VecDeque<(RequestId, usize)>,
     inflight_requests: HashMap<RequestId, InflightRequest>,
     deferred: Vec<DeferredCompletion>,
+    ready_read_wakers: Vec<Waker>,
+    read_waker: Option<Arc<WakerRelay>>,
     next_request_id: RequestId,
     #[cfg(all(unix, test))]
-    read_gate: Option<crate::io::sync::Arc<ReadGate>>,
+    read_gate: Option<Arc<ReadGate>>,
 }
 
 impl<D: IoDriver> BackendLoop<D> {
@@ -392,10 +450,17 @@ impl<D: IoDriver> BackendLoop<D> {
             pending_resubmits: VecDeque::new(),
             inflight_requests: HashMap::new(),
             deferred: Vec::new(),
+            ready_read_wakers: Vec::new(),
+            read_waker: None,
             next_request_id: 0,
             #[cfg(all(unix, test))]
             read_gate: None,
         }
+    }
+
+    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+    pub(crate) fn set_read_waker(&mut self, relay: Arc<WakerRelay>) {
+        self.read_waker = Some(relay);
     }
 
     const fn encode_user_data(request_id: RequestId, op_index: usize) -> u64 {
@@ -428,13 +493,37 @@ impl<D: IoDriver> BackendLoop<D> {
     }
 
     fn flush_completions(&mut self) {
-        for completion in std::mem::take(&mut self.deferred) {
-            completion.complete();
+        if self.deferred.is_empty() {
+            return;
+        }
+        if self.read_waker.is_some() {
+            for completion in self.deferred.drain(..) {
+                if let Some(waker) = completion.complete_taking_read_waker() {
+                    self.ready_read_wakers.push(waker);
+                }
+            }
+            if let Some(relay) = &self.read_waker {
+                match self.ready_read_wakers.len() {
+                    0 => {}
+                    1 => relay.wake(self.ready_read_wakers.pop().expect("single ready waker")),
+                    n => {
+                        let batch = std::mem::replace(
+                            &mut self.ready_read_wakers,
+                            Vec::with_capacity(n.min(self.queue_depth)),
+                        );
+                        relay.wake_all(batch);
+                    }
+                }
+            }
+        } else {
+            for completion in self.deferred.drain(..) {
+                completion.complete();
+            }
         }
     }
 
     #[cfg(all(unix, test))]
-    pub(crate) fn set_read_gate(&mut self, gate: crate::io::sync::Arc<ReadGate>) {
+    pub(crate) fn set_read_gate(&mut self, gate: Arc<ReadGate>) {
         self.read_gate = Some(gate);
     }
 
@@ -831,6 +920,10 @@ impl<D: IoDriver> BackendLoop<D> {
     }
 
     fn fail_remaining(&mut self, msg: &str) {
+        self.fail_remaining_with(|| Error::worker_failed(msg));
+    }
+
+    fn fail_remaining_with(&mut self, make_err: impl Fn() -> Error) {
         self.pending_resubmits.clear();
         let inflight: Vec<_> = self
             .inflight_requests
@@ -843,13 +936,13 @@ impl<D: IoDriver> BackendLoop<D> {
             queued.push(request);
         }
         for request in inflight {
-            self.defer_inflight_error(request, Error::worker_failed(msg));
+            self.defer_inflight_error(request, make_err());
         }
         if let Some(request) = pending {
-            self.defer_request_error(request, Error::worker_failed(msg));
+            self.defer_request_error(request, make_err());
         }
         for request in queued {
-            self.defer_request_error(request, Error::worker_failed(msg));
+            self.defer_request_error(request, make_err());
         }
     }
 
@@ -958,10 +1051,14 @@ impl BackendLoop<crate::sim::SimDriver> {
 
 impl<D: IoDriver> Drop for BackendLoop<D> {
     fn drop(&mut self) {
-        // Drain kernel-taken DMA operations first; remaining `pending_request`, unsubmitted
-        // `inflight_requests`, and any queued `receiver` items then drop their `PendingCompletion`
-        // guards and report disconnection automatically.
+        // Drain kernel-taken DMA operations first; when `read_waker` is configured, fail any
+        // remaining unsubmitted or queued requests through `flush_completions` so foreign read
+        // wakers never execute inline on `t4-io-worker` during teardown.
         self.drain_submitted();
+        if self.read_waker.is_some() {
+            self.fail_remaining_with(Error::worker_disconnected);
+            self.flush_completions();
+        }
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         {
             let queued: Vec<_> = std::iter::from_fn(|| self.receiver.try_recv().ok()).collect();

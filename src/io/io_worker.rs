@@ -222,8 +222,8 @@ impl IoWorker {
                 // completions first, `_close_waker` detaches the relay channel next, and
                 // `worker_unlock` releases file locks last.
                 let _unlock = worker_unlock;
+                let backend_waker = Arc::clone(&worker_waker);
                 let _close_waker = CloseRelayOnDrop(worker_waker);
-                #[cfg_attr(not(all(unix, test)), allow(unused_mut))]
                 let mut backend = match backend(rx) {
                     Ok(backend) => {
                         let _ = init_tx.send(Ok(()));
@@ -234,6 +234,7 @@ impl IoWorker {
                         return;
                     }
                 };
+                backend.set_read_waker(backend_waker);
                 #[cfg(all(unix, test))]
                 backend.set_read_gate(worker_read_gate);
                 backend.run();
@@ -276,7 +277,6 @@ impl IoWorker {
         }
         FileReadTask::submit(
             &self.tx,
-            Some(Arc::clone(&self.read_waker)),
             #[cfg(feature = "simulation")]
             self.sim.clone(),
             buf,
