@@ -4,7 +4,7 @@ Recorded release reference baselines:
 - `v0.3.2` (`c781563`): RunsOn spot `c8gd.metal-24xl` (ARM64 Graviton4, 96 vCPU, 188.3 GiB RAM, 3×1.9 TB local NVMe RAID0 at `/mnt/ephemeral`, kernel `7.0.0-1021-aws`, `extras=s3-cache+real-fsync`).
 - `v0.4.0-rc` (`ababf10`): AWS bare-metal `i7i.48xlarge` (x86_64 Intel Xeon Platinum 8559C, 192 vCPU, 1488.1 GiB RAM, 12×3.75 TB local NVMe at `/mnt/t4/{0..11}/t4-bench`, kernel `7.0.0-1021-aws`).
 
-Paired CI runs (`pull_request` with the `benchmark` label, `merge_group`, and scheduled `main` runs) compare `base` and `head` directly on the same bare-metal host rather than gating against checked-in rolling daily JSON snapshots. The release snapshots below are retained as historical references.
+Paired CI runs (`pull_request` with the `benchmark` label, `merge_group`, and scheduled `main` runs) compare `base` and `head` directly on the same bare-metal host rather than gating against checked-in rolling daily JSON snapshots. Scheduled `main` runs also compare `HEAD` against the latest `v*` release tag (`anchor_ref=latest-release`) on the same host to guard against cumulative multi-PR drift. The release snapshots below are retained as historical references.
 
 Compare any run against a checked-in reference (on matching hardware/topology) with:
 

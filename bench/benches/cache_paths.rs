@@ -3,18 +3,25 @@
 //! contention) and cold point-read bypass (`Admit::Bypass` vs `Admit::Discard`) measured with
 //! divan.
 
+use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use divan::Bencher;
 use divan::counter::BytesCount;
-use futures_util::stream;
+use futures_util::future::ready;
+use futures_util::stream::{self, BoxStream, StreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use pollster::block_on;
 use t4::policy::{Admit, FixedPlacementPolicy};
 use t4::{
@@ -56,6 +63,13 @@ const CONTENDED_ROUNDS_PER_FIXTURE: usize = 1;
 const CONTENDED_SAMPLE_SIZE: u32 = 1024;
 const CONTENDED_SAMPLE_COUNT: u32 =
     (CONTENDED_FIXTURES * CONTENDED_ROUNDS_PER_FIXTURE * CONTENDED_MAX_THREADS) as u32;
+const DISTINCT_FIXTURES: usize = 8;
+const DISTINCT_BLOCKS: u64 = CONTENDED_MAX_THREADS as u64;
+const DISTINCT_SAMPLE_COUNT: u32 = (DISTINCT_FIXTURES * CONTENDED_MAX_THREADS) as u32;
+const KNOWN_FILES_POPULATION: usize = 64_536;
+const KNOWN_FILES_TRACKED_CAP: usize = 65_536;
+const KNOWN_FILES_OBJECT_BYTES: u64 = 64;
+const KNOWN_FILES_STRIDE: usize = 7_919;
 
 struct WarmFixture {
     _dir: tempfile::TempDir,
@@ -149,6 +163,26 @@ impl WarmFixture {
         let bytes = block_on(self.cache.get_range(&self.hot_path, offset..offset + len)).unwrap();
         Self::assert_aligned(&bytes, offset, len);
         divan::black_box(bytes);
+    }
+
+    fn get_ranges_hot(&self) {
+        let ranges = [
+            UNALIGNED_OFFSET..UNALIGNED_OFFSET + (4 << 10),
+            (16 << 10)..(20 << 10),
+            (2 * BLOCK_BYTES + UNALIGNED_OFFSET)..(2 * BLOCK_BYTES + UNALIGNED_OFFSET + (4 << 10)),
+            (2 * BLOCK_BYTES + (16 << 10))..(2 * BLOCK_BYTES + (20 << 10)),
+        ];
+        let slices = block_on(ObjectStore::get_ranges(
+            &self.cache,
+            &self.hot_path,
+            &ranges,
+        ))
+        .unwrap();
+        assert_eq!(slices.len(), ranges.len());
+        for (bytes, range) in slices.iter().zip(&ranges) {
+            Self::assert_aligned(bytes, range.start, range.end - range.start);
+        }
+        divan::black_box(slices);
     }
 }
 
@@ -525,6 +559,14 @@ fn object_store_get_range_warm(bencher: Bencher, len: u64) {
         .bench_local(|| fixture.get_range_hot(len));
 }
 
+#[divan::bench(sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+fn object_store_get_ranges_warm(bencher: Bencher) {
+    let fixture = WarmFixture::new();
+    bencher
+        .counter(BytesCount::new(4u64 * (4 << 10)))
+        .bench_local(|| fixture.get_ranges_hot());
+}
+
 /// Keeps `count` live fixtures simultaneously so `mimalloc` assigns distinct heap/physical pages
 /// (and CMN-700 HN-F slices on Graviton4) across fixtures, and rotates away from single-fixture
 /// L2 cache-capacity cliffs (such as 1 MiB -> 1 MiB copies sitting at Neoverse V2's 2 MiB L2).
@@ -804,4 +846,269 @@ fn t4_caching_write_through_put_read(bencher: Bencher, len: u64) {
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
         .bench_local_refs(|lease| lease.fixture().put_and_read());
+}
+
+/// Warms `DISTINCT_BLOCKS` (16) independent 1 MiB blocks in memory so 16 concurrent threads each
+/// read their own disjoint chunk, exercising `0 -> 1 -> 0` `CallerPins` contention and adjacent
+/// chunk-slot cache-line sharing without same-block refcount overlap.
+struct DistinctBlocksFixture {
+    _cache: T4Caching,
+    hot: FileHandle,
+}
+
+impl DistinctBlocksFixture {
+    const TOTAL_BYTES: u64 = DISTINCT_BLOCKS * BLOCK_BYTES;
+    const CAPACITY_BYTES: u64 = 2 * Self::TOTAL_BYTES;
+
+    fn new() -> Self {
+        let store = Arc::new(InMemory::new());
+        let hot_path = Path::from("distinct-hot");
+        let data = WarmFixture::pattern_bytes(Self::TOTAL_BYTES);
+        block_on(store.put(&hot_path, data.into())).unwrap();
+        let meta = block_on(store.head(&hot_path)).unwrap();
+
+        let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(Self::CAPACITY_BYTES)
+            .build()
+            .unwrap();
+        let hot = cache.open_listed(meta);
+        block_on(hot.read(0..Self::TOTAL_BYTES, None)).unwrap();
+        block_on(store.delete(&hot_path)).unwrap();
+
+        for slot in 0..DISTINCT_BLOCKS {
+            let start = slot * BLOCK_BYTES;
+            assert!(hot.try_read_memory(start..start + 64).is_some());
+        }
+        Self { _cache: cache, hot }
+    }
+
+    fn try_read_slot(&self, slot: usize, len: u64) {
+        let block_start = (slot as u64 % DISTINCT_BLOCKS) * BLOCK_BYTES;
+        let offset = block_start + WarmFixture::offset_for(len);
+        let bytes = self.hot.try_read_memory(offset..offset + len).unwrap();
+        WarmFixture::assert_aligned(&bytes, offset, len);
+        divan::black_box(bytes);
+    }
+}
+
+struct ThreadSlotMap {
+    slots: Mutex<HashMap<ThreadId, usize>>,
+}
+
+impl ThreadSlotMap {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn slot_for_current_thread(&self) -> usize {
+        let id = std::thread::current().id();
+        let mut guard = self.slots.lock().unwrap();
+        let next = guard.len();
+        *guard.entry(id).or_insert(next % CONTENDED_MAX_THREADS)
+    }
+}
+
+#[divan::bench(
+    threads = [1, CONTENDED_MAX_THREADS],
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = DISTINCT_SAMPLE_COUNT,
+    sample_size = CONTENDED_SAMPLE_SIZE,
+)]
+fn distinct_try_read_memory_hit(bencher: Bencher, len: u64) {
+    let pool = FixturePool::new(DISTINCT_FIXTURES, DistinctBlocksFixture::new);
+    let thread_slots = ThreadSlotMap::new();
+    bencher
+        .counter(BytesCount::new(len))
+        .with_inputs(|| (pool.acquire(), thread_slots.slot_for_current_thread()))
+        .bench_refs(|(lease, slot)| lease.fixture().try_read_slot(*slot, len));
+}
+
+struct FastIndexedStore {
+    payload: Bytes,
+    sealed: AtomicBool,
+}
+
+impl FastIndexedStore {
+    fn new(len: u64) -> Self {
+        Self {
+            payload: WarmFixture::pattern_bytes(len),
+            sealed: AtomicBool::new(false),
+        }
+    }
+
+    fn seal(&self) {
+        self.sealed.store(true, Ordering::Release);
+    }
+
+    fn meta_for(&self, location: &Path) -> ObjectMeta {
+        ObjectMeta {
+            location: location.clone(),
+            last_modified: DateTime::<Utc>::default(),
+            size: self.payload.len() as u64,
+            e_tag: Some("etag-64k".to_owned()),
+            version: None,
+        }
+    }
+
+    fn unsupported<T>() -> object_store::Result<T> {
+        Err(object_store::Error::NotSupported {
+            source: "FastIndexedStore is read-only".into(),
+        })
+    }
+}
+
+impl std::fmt::Debug for FastIndexedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastIndexedStore").finish()
+    }
+}
+
+impl std::fmt::Display for FastIndexedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FastIndexedStore")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for FastIndexedStore {
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if self.sealed.load(Ordering::Acquire) {
+            return Err(object_store::Error::Generic {
+                store: "FastIndexedStore",
+                source: "unexpected backing store request after 64k index population".into(),
+            });
+        }
+        let meta = self.meta_for(location);
+        options.check_preconditions(&meta)?;
+        let range = match &options.range {
+            Some(r) => r
+                .as_range(meta.size)
+                .map_err(|s| object_store::Error::Generic {
+                    store: "FastIndexedStore",
+                    source: Box::new(s),
+                })?,
+            None => 0..meta.size,
+        };
+        let bytes = if options.head {
+            Bytes::new()
+        } else {
+            self.payload.slice(range.start as usize..range.end as usize)
+        };
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(stream::once(ready(Ok(bytes))).boxed()),
+            meta,
+            range,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        })
+    }
+
+    async fn put_opts(
+        &self,
+        _: &Path,
+        _: PutPayload,
+        _: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        Self::unsupported()
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _: &Path,
+        _: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        Self::unsupported()
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations.map(|_| Self::unsupported()).boxed()
+    }
+
+    fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        stream::empty().boxed()
+    }
+
+    async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+        Self::unsupported()
+    }
+
+    async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+        Self::unsupported()
+    }
+}
+
+/// Populates `64,536` distinct paths into `T4Caching`'s `KnownFiles` and `PathTable`
+/// (`BoundedPathMap` at 98.5% of the `65,536` default tracked-path cap) and benchmarks index lookup
+/// across all `64,536` entries.
+struct KnownFilesScaleFixture {
+    cache: T4Caching,
+    paths: Vec<Path>,
+    cursor: AtomicUsize,
+}
+
+impl KnownFilesScaleFixture {
+    fn new() -> Self {
+        let store = Arc::new(FastIndexedStore::new(KNOWN_FILES_OBJECT_BYTES));
+        let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(64 << 20)
+            .with_max_tracked_paths(KNOWN_FILES_TRACKED_CAP)
+            .build()
+            .unwrap();
+        let paths: Vec<Path> = (0..KNOWN_FILES_POPULATION)
+            .map(|idx| Path::from(format!("index-scale/part-{idx:05}.parquet")))
+            .collect();
+        block_on(async {
+            stream::iter(paths.iter())
+                .for_each_concurrent(64, |path| async {
+                    let bytes = cache
+                        .get_range(path, 0..KNOWN_FILES_OBJECT_BYTES)
+                        .await
+                        .unwrap();
+                    assert_eq!(bytes.len() as u64, KNOWN_FILES_OBJECT_BYTES);
+                })
+                .await;
+        });
+        store.seal();
+        assert_eq!(
+            block_on(cache.known_size(&paths[0])),
+            Some(KNOWN_FILES_OBJECT_BYTES),
+            "oldest of 64,536 populated paths must remain resident below 65,536 cap"
+        );
+        assert_eq!(
+            block_on(cache.known_size(&paths[KNOWN_FILES_POPULATION - 1])),
+            Some(KNOWN_FILES_OBJECT_BYTES),
+        );
+        Self {
+            cache,
+            paths,
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    fn next_index(&self) -> usize {
+        self.cursor.fetch_add(KNOWN_FILES_STRIDE, Ordering::Relaxed) % self.paths.len()
+    }
+
+    fn lookup_at(&self, index: usize) {
+        let size = block_on(self.cache.known_size(&self.paths[index]));
+        assert_eq!(size, Some(KNOWN_FILES_OBJECT_BYTES));
+        divan::black_box(size);
+    }
+}
+
+#[divan::bench(sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+fn known_files_lookup_64k(bencher: Bencher) {
+    let fixture = KnownFilesScaleFixture::new();
+    bencher
+        .with_inputs(|| fixture.next_index())
+        .bench_local_refs(|index| fixture.lookup_at(*index));
 }
