@@ -129,11 +129,14 @@ impl From<ObjectMeta> for KnownFile {
 }
 
 enum KnownEntry {
-    /// Store-verified metadata (`HEAD`, `LIST`, or `GET` response) with any promoted `open_listed`
-    /// handle sharing the same bytes.
+    /// Store-verified metadata (`HEAD`, `LIST`, or `GET` response).
     Verified {
         file: Arc<KnownFile>,
+        /// An earlier matching `open_listed` or former `Verified` file whose `verified_obs`
+        /// stays live across refreshes with the same `(e_tag, size)`.
         listed: Option<Arc<KnownFile>>,
+        /// Set on insertion or access; cleared during periodic FIFO sweep before eviction.
+        live: bool,
     },
     /// Caller-supplied metadata from `open_listed`: satisfies HEAD-free `If-Match` reads on
     /// unwritten paths while requiring `HEAD` for ordinary `open`, `head`, and unconditional
@@ -144,13 +147,13 @@ enum KnownEntry {
 impl KnownEntry {
     fn live_files(&self) -> Option<(Arc<KnownFile>, Option<Arc<KnownFile>>)> {
         match self {
-            Self::Verified { file, listed } => Some((Arc::clone(file), listed.clone())),
+            Self::Verified { file, listed, .. } => Some((Arc::clone(file), listed.clone())),
             Self::Listed(_) => None,
         }
     }
 
     fn set_live_observation(&self, observed_gen: u64) {
-        if let Self::Verified { file, listed } = self {
+        if let Self::Verified { file, listed, .. } = self {
             file.verified_obs.store(observed_gen, Ordering::Release);
             if let Some(listed) = listed {
                 listed.verified_obs.store(observed_gen, Ordering::Release);
@@ -162,8 +165,20 @@ impl KnownEntry {
         matches!(self, Self::Verified { file, .. } if matches(file))
     }
 
-    fn clear_live(&self) {
-        self.set_live_observation(0);
+    /// Clears `verified_obs` once on any file not carried forward into the replacement entry.
+    fn clear_displaced(&mut self, retained: Option<*const KnownFile>) {
+        if let Self::Verified { file, listed, live } = self
+            && std::mem::replace(live, false)
+        {
+            if Some(Arc::as_ptr(file)) != retained {
+                file.verified_obs.store(0, Ordering::Release);
+            }
+            if let Some(listed) = listed
+                && Some(Arc::as_ptr(listed)) != retained
+            {
+                listed.verified_obs.store(0, Ordering::Release);
+            }
+        }
     }
 
     fn file(&self) -> &Arc<KnownFile> {
@@ -179,7 +194,7 @@ impl KnownEntry {
 
 impl Drop for KnownEntry {
     fn drop(&mut self) {
-        self.clear_live();
+        self.clear_displaced(None);
     }
 }
 
@@ -560,19 +575,21 @@ impl KnownFiles {
         let key = Self::key(&told.meta.location);
         let mut writes = self.lock_writes();
         writes.note_mutation(key);
+        let mut installed_file = None;
         let mut promoted_listed = None;
         let current = self.metas.read_with_observation(key, |obs, entry| {
             let kind = match entry {
-                KnownEntry::Verified { listed, .. } => {
-                    if let Some(listed) = listed
-                        && told.has_bytes_of(&listed.meta)
-                    {
-                        promoted_listed = Some(Arc::clone(listed));
+                KnownEntry::Verified { file, listed, .. } => {
+                    let candidate = listed.as_ref().unwrap_or(file);
+                    if told.has_bytes_of(&candidate.meta) {
+                        promoted_listed = Some(Arc::clone(candidate));
                     }
                     SlotKind::Verified
                 }
                 KnownEntry::Listed(listed) => {
-                    if told.has_bytes_of(&listed.meta) {
+                    if listed.tells_as_much(told) {
+                        installed_file = Some(Arc::clone(listed));
+                    } else if told.has_bytes_of(&listed.meta) {
                         promoted_listed = Some(Arc::clone(listed));
                     }
                     SlotKind::Listed
@@ -609,8 +626,9 @@ impl KnownFiles {
             });
         self.retire_cache_paths(Some((key, scope)));
         let entry = KnownEntry::Verified {
-            file: Arc::clone(told),
+            file: installed_file.unwrap_or_else(|| Arc::clone(told)),
             listed: promoted_listed,
+            live: true,
         };
         let previous = self.change_meta(&writes, key, Some(entry));
         drop(writes);
@@ -636,16 +654,8 @@ impl KnownFiles {
             }),
             None => self.metas.remove(key),
         };
-        if let Some(KnownEntry::Verified { listed, .. }) = &mut previous
-            && retained_listed.is_some()
-            && listed.as_ref().map(Arc::as_ptr) == retained_listed
-        {
-            // Keep a promoted `listed` handle's fresh live observation intact across both
-            // `clear_live` below and `KnownEntry::drop` when `previous` drops after unlock.
-            *listed = None;
-        }
-        if let Some(entry) = &previous {
-            entry.clear_live();
+        if let Some(entry) = &mut previous {
+            entry.clear_displaced(retained_listed);
         }
         previous
     }
@@ -1513,6 +1523,83 @@ mod unit_tests {
                     .is_some()
             );
             assert_eq!(known.active_admissions.load(Ordering::Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn open_listed_retains_live_verified_across_get_opts_attributes_upgrade() {
+        use futures_util::stream;
+        use object_store::{Attribute, AttributeValue, Extensions};
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let known = KnownFiles::with_capacity(NonZeroUsize::new(8).unwrap());
+
+            for listed_first in [false, true] {
+                let path = Path::from(if listed_first {
+                    "listed-before-list"
+                } else {
+                    "list-before-open-listed"
+                });
+                let meta = ObjectMeta {
+                    location: path.clone(),
+                    size: 256,
+                    e_tag: Some("etag-v1".into()),
+                    last_modified: std::time::UNIX_EPOCH.into(),
+                    version: None,
+                };
+
+                let before_handle = listed_first
+                    .then(|| known.remember_listed(Arc::new(KnownFile::from(meta.clone()))));
+                if let Some(handle) = &before_handle {
+                    assert!(!handle.is_live_verified());
+                }
+
+                // Store `list` installs `Verified` metadata without `Attributes`.
+                let before_list = known.before_listing();
+                known.remember(&Arc::new(KnownFile::from(meta.clone())), &before_list);
+
+                // `open_listed` after `list` receives the live `Verified` entry.
+                let after_handle = known.remember_listed(Arc::new(KnownFile::from(meta.clone())));
+                assert!(after_handle.is_live_verified());
+                if let Some(handle) = &before_handle {
+                    assert!(handle.is_live_verified());
+                }
+
+                // Another caller's `get_opts` / `HEAD` upgrades the entry with `Attributes`.
+                let mut attributes = Attributes::new();
+                attributes.insert(
+                    Attribute::ContentType,
+                    AttributeValue::from("application/octet-stream"),
+                );
+                let answer = GetResult {
+                    payload: GetResultPayload::Stream(Box::pin(stream::empty())),
+                    meta: meta.clone(),
+                    range: 0..meta.size,
+                    attributes: attributes.clone(),
+                    extensions: Extensions::default(),
+                };
+                let before_get = known.before(&path);
+                known.remember_answer(&path, &answer, &before_get);
+
+                assert_eq!(known.get(&path).unwrap().attributes(), Some(&attributes));
+                assert!(
+                    after_handle.is_live_verified(),
+                    "open_listed handle must retain live verified_obs across Attributes upgrade (listed_first={listed_first})"
+                );
+                if let Some(handle) = &before_handle {
+                    assert!(
+                        handle.is_live_verified(),
+                        "pre-list open_listed handle must retain live verified_obs across Attributes upgrade"
+                    );
+                }
+
+                // Invalidation still clears `verified_obs` on both the upgraded entry and `listed`.
+                known.forget_path(&path);
+                assert!(!after_handle.is_live_verified());
+                if let Some(handle) = &before_handle {
+                    assert!(!handle.is_live_verified());
+                }
+            }
         });
     }
 }

@@ -209,7 +209,9 @@ pub(super) trait ReadRound<'s>: Send {
 
 pub(super) struct RoundFetches<'s> {
     pub(super) fetches: Vec<Box<dyn CacheStoreFetch<'s> + 's>>,
-    /// Done once the fetches and the round's reads from the tiers are.
+    /// Success waits for the fetches and tier reads. Any error immediately aborts this
+    /// read's in-flight GETs for the round. A shared owner can disconnect, or an
+    /// in-process disk page read can fail.
     pub(super) ended: BoxFuture<'s, Result<BoxedRoundEnd<'s>>>,
 }
 

@@ -2,6 +2,7 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use super::BLOCK_SIZE_U64;
@@ -10,7 +11,8 @@ use super::ChunkId;
 #[cfg(unix)]
 use super::cache_stores::SharedCacheStore;
 use super::cache_stores::{
-    CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches, TierSettings,
+    BoxedRoundEnd, CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches,
+    TierSettings,
 };
 use super::network::{Network, RangeReader, Sleep};
 #[cfg(all(feature = "__fuzz", feature = "object-store"))]
@@ -510,7 +512,7 @@ impl<B> Cache<B> {
             return Ok(None);
         };
         loop {
-            let Ok(RoundFetches { fetches, mut ended }) = round.plan_gets().await else {
+            let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {
                 return Ok(None);
             };
             // The GETs are polled first, so they are sent before the tier work is waited on; each
@@ -521,28 +523,13 @@ impl<B> Cache<B> {
                 1 => {
                     let blocks = fetches.into_iter().next().expect("checked single fetch");
                     let mut fetch = std::pin::pin!(self.network.fetch(reader, blocks));
-                    let mut fetch_done = false;
-                    let mut ended_res = None;
-                    std::future::poll_fn(|cx| {
-                        if !fetch_done {
-                            match fetch.as_mut().poll(cx) {
-                                std::task::Poll::Ready(Ok(())) => fetch_done = true,
-                                std::task::Poll::Ready(Err(err)) => {
-                                    return std::task::Poll::Ready(Err(err));
-                                }
-                                std::task::Poll::Pending => {}
-                            }
+                    let mut done = false;
+                    Self::drive_round_fetches(ended, |cx| {
+                        if !done && let Poll::Ready(res) = fetch.as_mut().poll(cx) {
+                            res?;
+                            done = true;
                         }
-                        if ended_res.is_none()
-                            && let std::task::Poll::Ready(res) = ended.as_mut().poll(cx)
-                        {
-                            ended_res = Some(res);
-                        }
-                        if fetch_done && let Some(res) = ended_res.take() {
-                            std::task::Poll::Ready(Ok(res))
-                        } else {
-                            std::task::Poll::Pending
-                        }
+                        Ok(done)
                     })
                     .await?
                 }
@@ -551,34 +538,17 @@ impl<B> Cache<B> {
                         .into_iter()
                         .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
                         .collect();
-                    let mut ended_res = None;
-                    std::future::poll_fn(|cx| {
+                    Self::drive_round_fetches(ended, |cx| {
                         let mut first_err = None;
                         fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
-                            std::task::Poll::Ready(Ok(())) => false,
-                            std::task::Poll::Ready(Err(err)) => {
-                                if first_err.is_none() {
-                                    first_err = Some(err);
-                                }
+                            Poll::Ready(Ok(())) => false,
+                            Poll::Ready(Err(err)) => {
+                                first_err.get_or_insert(err);
                                 false
                             }
-                            std::task::Poll::Pending => true,
+                            Poll::Pending => true,
                         });
-                        if let Some(err) = first_err {
-                            return std::task::Poll::Ready(Err(err));
-                        }
-                        if ended_res.is_none()
-                            && let std::task::Poll::Ready(res) = ended.as_mut().poll(cx)
-                        {
-                            ended_res = Some(res);
-                        }
-                        if fetches.is_empty()
-                            && let Some(res) = ended_res.take()
-                        {
-                            std::task::Poll::Ready(Ok(res))
-                        } else {
-                            std::task::Poll::Pending
-                        }
+                        first_err.map_or(Ok(fetches.is_empty()), Err)
                     })
                     .await?
                 }
@@ -589,6 +559,30 @@ impl<B> Cache<B> {
                 Err(_) => return Ok(None),
             }
         }
+    }
+
+    async fn drive_round_fetches<'s, E>(
+        mut ended: BoxFuture<'s, crate::Result<BoxedRoundEnd<'s>>>,
+        mut poll_fetches: impl FnMut(&mut Context<'_>) -> Result<bool, E>,
+    ) -> Result<crate::Result<BoxedRoundEnd<'s>>, E> {
+        let mut ended_ok = None;
+        std::future::poll_fn(|cx| {
+            let fetches_done = poll_fetches(cx)?;
+            if ended_ok.is_none() {
+                match ended.as_mut().poll(cx) {
+                    Poll::Ready(Ok(end)) => ended_ok = Some(end),
+                    // Any `ended` error immediately aborts this read's in-flight GETs for the round.
+                    // A shared owner can disconnect, or an in-process disk page read can fail.
+                    Poll::Ready(Err(err)) => return Poll::Ready(Ok(Err(err))),
+                    Poll::Pending => {}
+                }
+            }
+            match ended_ok.take_if(|_| fetches_done) {
+                Some(end) => Poll::Ready(Ok(Ok(end))),
+                None => Poll::Pending,
+            }
+        })
+        .await
     }
 
     #[cfg(all(feature = "__fuzz", feature = "object-store"))]
