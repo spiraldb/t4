@@ -182,12 +182,21 @@ impl Simulation {
     }
 
     /// Assigns an exact simulated file `path` to filesystem `device` (default `0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `path` is already open or has allocated bytes on a different simulated device.
     pub fn set_path_device(&self, path: impl AsRef<Path>, device: u64) {
         self.core.disk().set_path_device(path.as_ref(), device);
     }
 
     /// Assigns simulated files matching `prefix` (such as `"drive1/*"` or `"drive1/"`) to
     /// filesystem `device` (default `0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any matching file is already open or has allocated bytes on a different simulated
+    /// device.
     pub fn set_prefix_device(&self, prefix: impl AsRef<str>, device: u64) {
         self.core.disk().set_prefix_device(prefix.as_ref(), device);
     }

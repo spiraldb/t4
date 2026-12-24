@@ -2,8 +2,9 @@ name: Fuzz
 
 on:
   schedule:
-    # Mondays at 10:00 UTC: 2 AM Pacific, 3 AM in summer.
-    - cron: "0 10 * * 1"
+    # Nightly at 10:00 UTC (2 AM PST / 3 AM PDT) so corpora refresh daily inside GitHub Actions'
+    # 7-day cache eviction window.
+    - cron: "0 10 * * *"
   workflow_dispatch:
 
 permissions:
@@ -15,8 +16,11 @@ env:
 
 jobs:
   fuzz:
+    permissions:
+      contents: read
+      actions: write
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -42,25 +46,59 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
 
-      - name: Cache fuzz corpus
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Prepare corpus directory
+        run: mkdir -p fuzz/corpus/${{ matrix.target }}
+
+      - name: Restore fuzz corpus
+        id: restore-corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: fuzz-corpus-${{ runner.os }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            fuzz-corpus-${{ matrix.target }}-
+            fuzz-corpus-${{ runner.os }}-${{ matrix.target }}-
 
       - name: Build
         run: nix develop -c cargo fuzz build ${{ matrix.target }}
 
       # One process: a restart first runs its whole corpus again, which in time
       # takes all of a short run.
-      - name: Fuzz for an hour
+      - name: Fuzz for 25 minutes
         env:
           TMPDIR: /dev/shm
         run: >-
           nix develop -c cargo fuzz run ${{ matrix.target }} --
-          -max_total_time=3600 -timeout=10 -rss_limit_mb=8192 ${{ matrix.options }}
+          -max_total_time=1500 -timeout=10 -rss_limit_mb=8192 ${{ matrix.options }}
+
+      - name: Minimize fuzz corpus
+        env:
+          TMPDIR: /dev/shm
+        run: >-
+          nix develop -c cargo fuzz cmin ${{ matrix.target }} --
+          -timeout=10 -rss_limit_mb=8192 ${{ matrix.options }}
+
+      - name: Save fuzz corpus
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ runner.os }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Remove older corpora after a successful save
+        if: always() && steps.restore-corpus.outputs.cache-matched-key != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: fuzz-corpus-${{ runner.os }}-${{ matrix.target }}-
+        run: |
+          key="${PREFIX}${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          caches="$(gh cache list --ref "$GITHUB_REF" --key "$PREFIX" --limit 100 --json id,key,createdAt)"
+          jq -r --arg key "$key" '
+            (.[] | select(.key == $key) | .createdAt) as $saved
+            | .[] | select(.key != $key and .createdAt < $saved) | .id
+          ' <<<"$caches" | while read -r id; do
+            gh cache delete "$id" || true
+          done
 
       - name: Keep the failing input
         if: failure()
@@ -70,11 +108,57 @@ jobs:
           path: fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore
 
-  # The PR gate runs two fixed seeds; this runs fresh ones, eight times the iterations. A seed is
-  # drawn here, never in the tests, so a failure names the seed that replays it.
+  # Release-with-debug-assertions extended DST seed sweep, scaled property budgets, and multi-seed
+  # chaos linearizability workloads.
+  dst-and-chaos-sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+      T4_REQUIRE_IO_URING: "1"
+      TMPDIR: /dev/shm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+
+      - name: Build DST, property, and chaos harnesses
+        run: |
+          nix develop -c cargo test --locked --release -p t4 --features simulation,__fuzz --test simulation_dst --no-run
+          nix develop -c cargo test --locked --release -p t4 --features __fuzz --test properties --lib --no-run
+
+      - name: Run 256-seed simulation DST sweep
+        run: |
+          dst_seed=0x$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
+          echo "T4_DST_SEED_START=$dst_seed T4_DST_SEED_COUNT=256"
+          if ! T4_DST_SEED_START="$dst_seed" T4_DST_SEED_COUNT=256 \
+            nix develop -c cargo test --locked --release -p t4 --features simulation,__fuzz --test simulation_dst; then
+            echo "::error::simulation_dst failed on T4_DST_SEED_START=$dst_seed T4_DST_SEED_COUNT=256"
+            exit 1
+          fi
+
+      - name: Run extended property-test sweep
+        env:
+          ARBTEST_BUDGET_MS: "30000"
+        run: nix develop -c cargo test --locked --release -p t4 --features __fuzz --test properties
+
+      - name: Run 32-seed chaos linearizability sweep
+        run: |
+          chaos_seed=0x$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
+          echo "T4_CHAOS_WORKLOAD_SEEDS=${chaos_seed}+32"
+          if ! T4_CHAOS_WORKLOAD_SEEDS="${chaos_seed}+32" \
+            nix develop -c cargo test --locked --release -p t4 --features __fuzz --lib cache::t4_caching::tests::chaos_linearizability::chaos_multi_actor_linearizability; then
+            echo "::error::chaos_linearizability failed on T4_CHAOS_WORKLOAD_SEEDS=${chaos_seed}+32"
+            exit 1
+          fi
+
+  # Nightly runs use fresh seeds at eight times the PR budget.
   shuttle-fresh-seeds:
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -85,16 +169,15 @@ jobs:
       - name: Build
         run: nix develop -c cargo test --locked --features shuttle --lib --no-run
 
-      # A run of the suite takes minutes at this budget: room for the last to finish.
-      - name: Every shuttle test on fresh seeds for 50 minutes
+      - name: Seeded shuttle tests on fresh seeds for 25 minutes
         run: |
           nix develop -c bash -c '
-            end=$((SECONDS + 3000))
+            end=$((SECONDS + 1500))
             while [ "$SECONDS" -lt "$end" ]; do
               seed=0x$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
               echo "T4_SHUTTLE_SEED=$seed"
               if ! T4_SHUTTLE_SEED=$seed T4_SHUTTLE_BUDGET=8 \
-                cargo test --locked --features shuttle --lib; then
+                cargo test --locked --features shuttle --lib -- --skip shuttle_unit_tests::; then
                 echo "::error::shuttle failed on T4_SHUTTLE_SEED=$seed T4_SHUTTLE_BUDGET=8"
                 exit 1
               fi
@@ -104,7 +187,7 @@ jobs:
   # that failed, and the seed is printed first in case the process dies.
   ephyra-fresh-seed:
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -115,72 +198,44 @@ jobs:
       - name: Build
         run: nix develop -c cargo test --locked -p t4-ephyra --no-run
 
-      - name: Every ephyra test on a fresh seed for 50 minutes
+      - name: Every ephyra test on a fresh seed for 25 minutes
         env:
           TMPDIR: /dev/shm
           EPHYRA_TESTS: 1000000000
-          EPHYRA_BUDGET_MS: 3000000
+          EPHYRA_BUDGET_MS: 1500000
           EPHYRA_FAILURES: 10
         run: |
           export EPHYRA_SEED=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
           echo "EPHYRA_SEED=$EPHYRA_SEED"
           nix develop -c cargo test --locked -p t4-ephyra
 
+      - name: Upload ephyra regressions
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ephyra-regressions
+          path: |
+            .ephyra/regressions
+            ephyra/.ephyra/regressions
+          if-no-files-found: ignore
+
   report-failure:
     needs:
       - fuzz
+      - dst-and-chaos-sweep
       - shuttle-fresh-seeds
       - ephyra-fresh-seed
     if: >-
-      always() &&
-      (needs.fuzz.result == 'failure' ||
-       needs.shuttle-fresh-seeds.result == 'failure' ||
-       needs.ephyra-fresh-seed.result == 'failure')
+      !cancelled() &&
+      contains(needs.*.result, 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       actions: read
       issues: write
     steps:
-      - name: Open or update weekly fuzz failure issue
-        if: failure() || needs.fuzz.result == 'failure' || needs.shuttle-fresh-seeds.result == 'failure' || needs.ephyra-fresh-seed.result == 'failure'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -Eeuo pipefail
-
-          MARKER="<!-- t4-weekly-fuzz-failure -->"
-          SHORT_SHA="${SHA:0:12}"
-
-          jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100")"
-          failed_jobs="$(jq -r '
-            [.jobs[]? | select(.conclusion == "failure" or .conclusion == "timed_out")
-             | "- [\(.name)](\(.html_url)) (`\(.conclusion)`)"]
-            | join("\n")
-          ' <<<"$jobs_json")"
-          if [[ -z "$failed_jobs" ]]; then
-            failed_jobs="- Workflow run failed: ${RUN_URL}"
-          fi
-
-          body="$(printf '%s\nWeekly `Fuzz` workflow run [%s](%s) failed on `%s`:\n\n%s\n' \
-            "$MARKER" "$RUN_ID" "$RUN_URL" "$SHORT_SHA" "$failed_jobs")"
-
-          open_issues="$(gh api "repos/${REPO}/issues?state=open&per_page=100")"
-          existing_number="$(jq -r --arg marker "$MARKER" '
-            [.[] | select((.pull_request == null) and ((.body // "") | contains($marker))) | .number]
-            | first // empty
-          ' <<<"$open_issues")"
-
-          if [[ -n "$existing_number" ]]; then
-            gh issue comment "$existing_number" --repo "$REPO" --body "$body"
-          else
-            gh issue create \
-              --repo "$REPO" \
-              --title "Weekly fuzz / fresh-seed failure on ${SHORT_SHA}" \
-              --body "$body"
-          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/report-ci-failure
+        with:
+          marker: "<!-- t4-weekly-fuzz-failure -->"

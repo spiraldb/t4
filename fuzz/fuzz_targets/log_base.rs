@@ -18,8 +18,7 @@ fuzz_target!(|input: Input| {
                 .collect(),
         ),
     };
-    let dir = tempfile::tempdir().unwrap();
-    base.check(dir.path());
+    base.check_in(|| tempfile::tempdir().unwrap());
 });
 
 #[derive(Debug)]

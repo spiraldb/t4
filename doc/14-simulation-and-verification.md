@@ -9,11 +9,11 @@
 | **Verus** | Arithmetic, range, bitmap, plan-validation, and log-replay invariants | `cargo verus focus --features verus` | PR, `merge_group`, push to `main` (`.#proofs`) |
 | **Loom** | Weak-memory atomic orderings in `ChunkTable`, `CallerPins`, `MemoryPool`, `BellLatch`, `IoTask`, and `WakerRelay` | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib loom` | PR, `merge_group`, push to `main` (`.#loom`) |
 | **Miri** | Undefined behavior, aliasing, and alignment in pure-Rust unit tests | CI-only (see [Miri](#undefined-behavior-checking-miri)) | PR, `merge_group`, push to `main` (`miri` job) |
-| **Shuttle** | Multi-threaded races and deadlocks under Probabilistic Concurrency Testing (PCT) schedules (`12-seeded-concurrency-tests.md`) | `cargo test --locked --features shuttle` | PR and push to `main` (Linux + macOS). `merge_group` (Linux). Weekly fresh seeds |
-| **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__fuzz --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows) |
-| **Properties (`t4-models` + `arbtest`)** | Reference-model equivalence, at-rest/kill invariants, compaction, write-through | `cargo test --locked --features __fuzz --lib --test properties` | PR, `merge_group`, push to `main` (`.#tests`) |
-| **Transparency (`t4-ephyra`)** | Shrunk `ObjectStore` transparency tests (conditional reads, `HEAD`, listings) | `cargo test --locked -p t4-ephyra` | PR, `merge_group`, push to `main` (fixed seed). Weekly fresh seed |
-| **Fuzzing (`t4-fuzz`)** | Coverage-guided fuzzing across 6 targets (cache, log, frames, shared mode) | `TMPDIR=/dev/shm cargo fuzz run <target> -- -timeout=10` | PR compile check (`.#workspace`). Weekly 1-hour run per target |
+| **Shuttle** | Multi-threaded races and deadlocks under Probabilistic Concurrency Testing (PCT) schedules (`12-seeded-concurrency-tests.md`) | `cargo test --locked --features shuttle` | PR and push to `main` (Linux + macOS). `merge_group` (Linux). Nightly fresh seeds |
+| **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__fuzz --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows). Nightly 256-seed sweep |
+| **Properties (`t4-models` + `arbtest`)** | Reference-model equivalence, at-rest/kill invariants, compaction, write-through | `cargo test --locked --features __fuzz --lib --test properties` | PR, `merge_group`, push to `main` (`.#tests`). Nightly 30 s budget + chaos sweep |
+| **Transparency (`t4-ephyra`)** | Shrunk `ObjectStore` transparency tests (conditional reads, `HEAD`, listings) | `cargo test --locked -p t4-ephyra` | PR, `merge_group`, push to `main` (fixed seed). Nightly fresh seed |
+| **Fuzzing (`t4-fuzz`)** | Coverage-guided fuzzing across 6 targets (cache, log, frames, shared mode) | `TMPDIR=/dev/shm cargo fuzz run <target> -- -timeout=10` | PR compile check (`.#workspace`). Nightly 25-minute run per target |
 
 ## Deterministic simulation engine (`t4::sim`)
 
@@ -108,7 +108,7 @@ Multi-threaded cache, network, policy, I/O-worker, and shared-mode tests run und
 cargo test --locked --features shuttle
 ```
 
-See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed replay (`T4_SHUTTLE_REPLAY`), simulated OS boundaries, and real-OS test coverage. Weekly CI (`fuzz.yml`) runs `shuttle-fresh-seeds` for 50 minutes on fresh random seeds at `T4_SHUTTLE_BUDGET=8`.
+See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed replay (`T4_SHUTTLE_REPLAY`), simulated OS boundaries, and real-OS test coverage. Nightly CI (`fuzz.yml`) runs `shuttle-fresh-seeds` for 25 minutes on fresh random seeds at `T4_SHUTTLE_BUDGET=8`.
 
 ## Model-based equivalence, property testing, and fuzzing
 
@@ -136,7 +136,7 @@ See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed 
 `ephyra/tests/store_transparency.rs` (`ephyra/README.md`) tests `T4Caching` against the underlying store across `ObjectStore` operations (`get`, `get_opts` conditional reads, `get_ranges`, `head`, `list`, `put`, `delete`, `copy`, `rename`, `open_listed`, and restarts). Every operation must return the same result, including errors.
 
 - PR gate: `.#workspace` runs `EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargo test --locked --offline --package t4-ephyra`.
-- Weekly CI: `fuzz.yml` runs `ephyra-fresh-seed` for 50 minutes on a fresh random seed.
+- Nightly CI: `fuzz.yml` runs `ephyra-fresh-seed` for 25 minutes on a fresh random seed and uploads regression artifacts on failure.
 
 ### Coverage-guided fuzzing (`t4-fuzz`)
 
@@ -149,7 +149,7 @@ See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed 
 - `shared_owner` (`RUSTFLAGS="--cfg t4_simulated"`) sends adversarial client frames against a live Shuttle-simulated owner and a well-behaved peer client.
 - `shared_mode` (`RUSTFLAGS="--cfg t4_simulated"`) runs multi-client shared-mode scripts under Shuttle PCT.
 
-PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `.#workspace`. Weekly CI (`.github/workflows/fuzz.yml`, Mondays 10:00 UTC) fuzzes each of the 6 targets for 1 hour with cached corpora (`actions/cache`) and uploads failing inputs as artifacts.
+PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `.#workspace`. Nightly CI (`.github/workflows/fuzz.yml`, 10:00 UTC) fuzzes each of the 6 targets for 25 minutes with minimized cached corpora (`actions/cache`) and uploads failing inputs as artifacts.
 
 ## CI and benchmark gates
 
@@ -162,7 +162,7 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
   - `workspace` is path-filtered on PR and `merge_group`, and always runs on push to `main`. It builds `.#workspace` (workspace check, `t4-fuzz` simulated check, fixed-seed `t4-ephyra`) and `.#bench-smoke` (Python harness unit tests plus dev-profile smoke runs of `tier_workload`, `cold_reads`, and `disk_restart`).
   - `nix-store` warms Nix build caches on push to `main`.
   - `required` is the single branch-ruleset gate aggregating all jobs above.
-- `.github/workflows/fuzz.yml` runs Mondays at 10:00 UTC (and on `workflow_dispatch`) for the 6 libFuzzer targets, `shuttle-fresh-seeds`, and `ephyra-fresh-seed`.
+- `.github/workflows/fuzz.yml` runs nightly at 10:00 UTC (and on `workflow_dispatch`) for the 6 libFuzzer targets, `dst-and-chaos-sweep`, `shuttle-fresh-seeds`, and `ephyra-fresh-seed`, reporting failures through `.github/actions/report-ci-failure`.
 - `.github/workflows/benchmarks.yml` and `.github/workflows/benchmarks-trigger.yml` manage paired bare-metal benchmarks:
   - The workflows run on RunsOn `c8gd.metal-24xl` (ARM64 Graviton4 with local NVMe RAID0) for `benchmark`-labeled internal PRs, benchmark-relevant `merge_group` batches, and daily `main` runs (`benchmarks-trigger.yml`).
   - Each run compares base and head symmetrically on the same host in a single pass and reports through the stable `benchmarks-required` check target. It gates primary latency (`p50`), throughput (`gb_per_s`, `durable_gb_per_s`, `throughput`), and restart (`build_ms`, `log_replay_ms`) metrics across `micro`, `workloads`, and `nvme` (including single-file `t4` and 3-file `t4-striped`), failing closed on regressions beyond the 10% threshold (subject to 5.0 ns, 0.25 ms, and 0.003 s/GB noise floors, plus 0.5 ms `p50` / 1.2 ms `p99` Tokio timer-wheel quantization floors on `net_straggler_raced`), on missing benchmarks, or when no gated metric is compared. Tail-latency (`p99_ns`, `p99_us`) and one-shot teardown (`drop_ms`, `shutdown_ms`) metrics are reported informationally except `net_straggler_raced` (`p99_ns`), which is gated alongside `compaction_path_churn` (`gb_per_s` and `durable_gb_per_s`).

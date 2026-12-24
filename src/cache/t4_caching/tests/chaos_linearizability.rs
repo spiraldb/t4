@@ -1128,9 +1128,93 @@ impl AtRestCheck {
     }
 }
 
+/// Resolves chaos workload seeds from `T4_CHAOS_WORKLOAD_SEEDS` (comma-separated decimal/`0x` hex
+/// seeds or `<start>+<count>` range) or `T4_SHUTTLE_SEED` iterations while preserving the fast
+/// `0xC4A0_5000` default on PR and local runs.
+struct ChaosSeedConfig;
+
+impl ChaosSeedConfig {
+    const DEFAULT_SEED: u64 = 0xC4A0_5000;
+    const SEEDS_ENV: &'static str = "T4_CHAOS_WORKLOAD_SEEDS";
+
+    fn explicit_seeds() -> Option<Vec<u64>> {
+        let raw = std::env::var(Self::SEEDS_ENV).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let seeds: Vec<u64> = if let Some((start_str, count_str)) = trimmed.split_once('+') {
+            let start = Self::parse_u64(start_str, &raw);
+            let count = count_str.trim().parse::<u64>().unwrap_or_else(|_| {
+                panic!(
+                    "{}={raw}: expected integer count after '+'",
+                    Self::SEEDS_ENV
+                )
+            });
+            assert!(count > 0, "{} count must be > 0", Self::SEEDS_ENV);
+            (0..count)
+                .map(|offset| Self::mix(start.wrapping_add(offset)))
+                .collect()
+        } else {
+            trimmed
+                .split(',')
+                .map(|part| Self::parse_u64(part, &raw))
+                .collect()
+        };
+        assert!(
+            !seeds.is_empty(),
+            "{}={raw}: must name at least one seed",
+            Self::SEEDS_ENV
+        );
+        Some(seeds)
+    }
+
+    #[cfg(feature = "shuttle")]
+    fn shuttle_seed() -> u64 {
+        use shuttle::rand::RngCore;
+        // Replay consumes the same draw even with an explicit workload seed.
+        let draw = shuttle::rand::thread_rng().next_u64();
+        if let Some(seeds) = Self::explicit_seeds() {
+            return seeds[draw as usize % seeds.len()];
+        }
+        if let Ok(raw) = std::env::var("T4_SHUTTLE_SEED") {
+            let _ = TestSchedule::parsed_seed(&raw);
+            return Self::mix(draw);
+        }
+        if std::env::var_os("T4_SHUTTLE_REPLAY").is_some() {
+            return Self::mix(draw);
+        }
+        Self::DEFAULT_SEED
+    }
+
+    fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    fn parse_u64(token: &str, full: &str) -> u64 {
+        let trimmed = token.trim();
+        let parsed = if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            u64::from_str_radix(hex, 16)
+        } else {
+            trimmed.parse::<u64>()
+        };
+        parsed.unwrap_or_else(|_| {
+            panic!(
+                "chaos workload seed '{trimmed}' (from '{full}'): expected decimal or 0x hex u64"
+            )
+        })
+    }
+}
+
 /// Multi-actor workload runner executing mixed `T4Caching` operations and mid-poll cancellations
 /// under `HostileExecutor` while validating `LinearizabilityOracle` invariants.
 struct ChaosWorkload {
+    seed: u64,
     chaos: Arc<ChaosObjectStore>,
     oracle: Arc<LinearizabilityOracle>,
 }
@@ -1141,7 +1225,11 @@ impl ChaosWorkload {
     fn new(seed: u64, catalog: Arc<VersionCatalog>) -> Self {
         let oracle = LinearizabilityOracle::new(catalog);
         let chaos = ChaosObjectStore::with_oracle(seed, Arc::clone(&oracle));
-        Self { chaos, oracle }
+        Self {
+            seed,
+            chaos,
+            oracle,
+        }
     }
 
     fn seed_initial_files(&self) {
@@ -1170,6 +1258,8 @@ impl ChaosWorkload {
         self.seed_initial_files();
         let store = self.base_builder(&dir).build().unwrap();
 
+        let seed = self.seed;
+        let hostile_worker = (seed as usize) % Self::NUM_WORKERS;
         let mut handles = Vec::with_capacity(Self::NUM_WORKERS);
         for worker_id in 0..Self::NUM_WORKERS {
             let actor = store.clone();
@@ -1178,8 +1268,8 @@ impl ChaosWorkload {
             handles.push(thread::spawn(move || {
                 let runner = ChaosWorker {
                     worker_id,
-                    rng: ChaosRng::new(0xA100 + worker_id as u64),
-                    exec: HostileExecutor::new(),
+                    rng: ChaosRng::new(seed.wrapping_add(1 + worker_id as u64)),
+                    exec: HostileExecutor::new().with_poll_lock(worker_id == hostile_worker),
                     chaos,
                     oracle,
                 };
@@ -1217,6 +1307,8 @@ impl ChaosWorkload {
         let owner_slot = Arc::new(Mutex::new(Some(owner)));
         let takeover_step = steps_per_worker / 2;
 
+        let seed = self.seed;
+        let hostile_worker = (seed as usize) % Self::NUM_WORKERS;
         let mut handles = Vec::with_capacity(Self::NUM_WORKERS);
         for worker_id in 0..Self::NUM_WORKERS {
             let owner_slot = Arc::clone(&owner_slot);
@@ -1226,8 +1318,8 @@ impl ChaosWorkload {
             handles.push(thread::spawn(move || {
                 let runner = ChaosWorker {
                     worker_id,
-                    rng: ChaosRng::new(0xB200 + worker_id as u64),
-                    exec: HostileExecutor::new(),
+                    rng: ChaosRng::new(seed.wrapping_add(1 + worker_id as u64)),
+                    exec: HostileExecutor::new().with_poll_lock(worker_id == hostile_worker),
                     chaos,
                     oracle,
                 };
@@ -1537,10 +1629,20 @@ impl ChaosWorker {
             // 2: `get_range` (including ranges crossing 1 MiB when file is multi-block)
             2 => {
                 let (floor_bytes, _) = self.oracle.floors(actor_id, path_idx);
-                let range = if self.rng.chance(1, 2) {
-                    64..2048
-                } else {
-                    0..4096
+                let range = match self.rng.below(4) {
+                    0 => 64..2048,
+                    // Valid on all catalog sizes (>= 8 KiB) and crosses 1 MiB on multi-block versions.
+                    2 => (8 * 1024 - 512)..(MIB + 512),
+                    // Tight unaligned span straddling the exact 1 MiB block boundary on multi-block versions.
+                    3 if self
+                        .oracle
+                        .current_expected(path_idx)
+                        .0
+                        .is_some_and(|bytes| bytes.len() as u64 >= MIB + 512) =>
+                    {
+                        (MIB - 512)..(MIB + 512)
+                    }
+                    _ => 0..4096,
                 };
                 let expected_range = range.clone();
                 let res = self.exec.drive(store.get_range(&path, range));
@@ -2028,42 +2130,34 @@ fn chaos_proxy_contract_violations_and_mid_stream_errors_never_poison_cache() {
     });
 }
 
+impl ChaosWorkload {
+    fn run_scenarios(run: fn(&Self, usize)) {
+        let catalog = VersionCatalog::build();
+        let scenario = move |seed, steps| {
+            eprintln!("chaos workload: T4_CHAOS_WORKLOAD_SEEDS={seed:#x}");
+            run(&Self::new(seed, Arc::clone(&catalog)), steps);
+        };
+        #[cfg(feature = "shuttle")]
+        TestSchedule::iterations(16, move || scenario(ChaosSeedConfig::shuttle_seed(), 6));
+        #[cfg(not(feature = "shuttle"))]
+        TestSchedule::once(move || {
+            for seed in ChaosSeedConfig::explicit_seeds()
+                .unwrap_or_else(|| vec![ChaosSeedConfig::DEFAULT_SEED])
+            {
+                scenario(seed, 18);
+            }
+        });
+    }
+}
+
 #[test]
 fn chaos_multi_actor_linearizability_in_process() {
-    let catalog = VersionCatalog::build();
-    let run_iteration = {
-        let catalog = Arc::clone(&catalog);
-        move || {
-            let workload = ChaosWorkload::new(0xC4A0_5000, Arc::clone(&catalog));
-            #[cfg(feature = "shuttle")]
-            workload.run_in_process_scenario(6);
-            #[cfg(not(feature = "shuttle"))]
-            workload.run_in_process_scenario(18);
-        }
-    };
-    #[cfg(feature = "shuttle")]
-    TestSchedule::iterations(16, run_iteration);
-    #[cfg(not(feature = "shuttle"))]
-    TestSchedule::once(run_iteration);
+    ChaosWorkload::run_scenarios(ChaosWorkload::run_in_process_scenario);
 }
 
 #[test]
 fn chaos_multi_actor_linearizability_shared_takeover() {
-    let catalog = VersionCatalog::build();
-    let run_iteration = {
-        let catalog = Arc::clone(&catalog);
-        move || {
-            let workload = ChaosWorkload::new(0xC4A0_5000 ^ 0x55AA, Arc::clone(&catalog));
-            #[cfg(feature = "shuttle")]
-            workload.run_shared_takeover_scenario(6);
-            #[cfg(not(feature = "shuttle"))]
-            workload.run_shared_takeover_scenario(18);
-        }
-    };
-    #[cfg(feature = "shuttle")]
-    TestSchedule::iterations(16, run_iteration);
-    #[cfg(not(feature = "shuttle"))]
-    TestSchedule::once(run_iteration);
+    ChaosWorkload::run_scenarios(ChaosWorkload::run_shared_takeover_scenario);
 }
 
 #[test]

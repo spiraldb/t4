@@ -95,6 +95,7 @@ impl ReentrantWaker {
 #[derive(Clone)]
 pub(in crate::cache) struct HostileExecutor {
     core: Arc<HostileCore>,
+    hold_across_poll: bool,
 }
 
 struct HostileCore {
@@ -140,7 +141,17 @@ impl HostileExecutor {
                 #[cfg(not(feature = "shuttle"))]
                 timeout: Self::DEFAULT_TIMEOUT,
             }),
+            hold_across_poll: true,
         }
+    }
+
+    /// Disables holding the waker-acquired task lock across `Future::poll` and `Future::drop` on
+    /// sibling multi-executor workers so at most one `HostileExecutor` holds a poll-spanning lock
+    /// at a time (preventing synthetic `ExecA -> ExecB -> ExecA` cross-executor waker cycles with
+    /// zero `t4` locks involved, while still catching any `t4` lock -> `Waker` inversion).
+    pub(in crate::cache) fn with_poll_lock(mut self, hold_across_poll: bool) -> Self {
+        self.hold_across_poll = hold_across_poll;
+        self
     }
 
     pub(in crate::cache) fn arm_on_wake(&self, hook: impl FnOnce() + Send + 'static) {
@@ -153,11 +164,13 @@ impl HostileExecutor {
 
         let mut pinned = Some(Box::pin(fut));
         loop {
-            let task_guard = self.core.acquire_task_lock(
-                "HostileExecutor::drive(poll)",
-                #[cfg(not(feature = "shuttle"))]
-                Some(deadline),
-            );
+            let task_guard = self.hold_across_poll.then(|| {
+                self.core.acquire_task_lock(
+                    "HostileExecutor::drive(poll)",
+                    #[cfg(not(feature = "shuttle"))]
+                    Some(deadline),
+                )
+            });
             self.core.clear_notified();
             let waker = self.core.new_waker();
             let poll = {
@@ -200,11 +213,13 @@ impl HostileExecutor {
 
         let mut pinned = Some(Box::pin(fut));
         if max_polls == 0 {
-            let task_guard = self.core.acquire_task_lock(
-                "HostileExecutor::cancel_after_polls(0)",
-                #[cfg(not(feature = "shuttle"))]
-                Some(deadline),
-            );
+            let task_guard = self.hold_across_poll.then(|| {
+                self.core.acquire_task_lock(
+                    "HostileExecutor::cancel_after_polls(0)",
+                    #[cfg(not(feature = "shuttle"))]
+                    Some(deadline),
+                )
+            });
             drop(pinned.take());
             drop(task_guard);
             self.core.assert_no_timeout();
@@ -212,11 +227,13 @@ impl HostileExecutor {
         }
 
         for poll_index in 0..max_polls {
-            let task_guard = self.core.acquire_task_lock(
-                "HostileExecutor::cancel_after_polls",
-                #[cfg(not(feature = "shuttle"))]
-                Some(deadline),
-            );
+            let task_guard = self.hold_across_poll.then(|| {
+                self.core.acquire_task_lock(
+                    "HostileExecutor::cancel_after_polls",
+                    #[cfg(not(feature = "shuttle"))]
+                    Some(deadline),
+                )
+            });
             self.core.clear_notified();
             let waker = self.core.new_waker();
             let poll = {

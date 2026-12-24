@@ -190,7 +190,7 @@ impl FuzzedSession {
         {
             let mut config = shuttle::Config::new();
             config.stack_size = 512 * 1024;
-            let scheduler = shuttle::scheduler::PctScheduler::new_from_seed(session.seed, 3, 1);
+            let scheduler = shuttle::scheduler::RandomScheduler::new_from_seed(session.seed, 1);
             shuttle::Runner::new(scheduler, config).run(move || session.run());
         }
     }

@@ -1,0 +1,65 @@
+name: Report CI failure
+description: Create or update the issue for this workflow.
+inputs:
+  marker:
+    description: Stable issue marker for this workflow.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        MARKER: ${{ inputs.marker }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        SHA: ${{ github.sha }}
+      run: |
+        set -Eeuo pipefail
+
+        LABEL="ci-failure"
+        SHORT_SHA="${SHA:0:12}"
+
+        jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100")"
+        failed_jobs="$(jq -rs '
+          [
+            .[].jobs[]?
+            | select(.name != "required" and (.conclusion == "failure" or .conclusion == "timed_out"))
+            | ([.steps[]? | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")) as $steps
+            | if ($steps | length) > 0 then
+                "- [\(.name)](\(.html_url)) (`\(.conclusion)` in `\($steps)`)"
+              else
+                "- [\(.name)](\(.html_url)) (`\(.conclusion)`)"
+              end
+          ]
+          | join("\n")
+        ' <<<"$jobs_json")"
+        if [[ -z "$failed_jobs" ]]; then
+          exit 0
+        fi
+
+        body="$(printf '%s\n`%s` run [%s](%s) failed (`%s`):\n\n%s\n' \
+          "$MARKER" "$GITHUB_WORKFLOW" "$RUN_ID" "$RUN_URL" "$SHORT_SHA" "$failed_jobs")"
+
+        gh label create "$LABEL" \
+          --repo "$REPO" \
+          --color "d73a4a" \
+          --description "Automated CI failure report" \
+          --force >/dev/null 2>&1 || true
+
+        open_issues="$(gh api --paginate "repos/${REPO}/issues?state=open&per_page=100")"
+        existing_number="$(jq -rs --arg marker "$MARKER" '
+          [.[][] | select((.pull_request == null) and ((.body // "") | contains($marker))) | .number]
+          | first // empty
+        ' <<<"$open_issues")"
+
+        if [[ -n "$existing_number" ]]; then
+          gh issue comment "$existing_number" --repo "$REPO" --body "$body"
+        else
+          gh issue create \
+            --repo "$REPO" \
+            --label "$LABEL" \
+            --title "$GITHUB_WORKFLOW failure on ${SHORT_SHA}" \
+            --body "$body"
+        fi

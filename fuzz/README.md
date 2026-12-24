@@ -1,11 +1,11 @@
 # t4 fuzzing
 
-Six libFuzzer targets run for one hour every Monday in `.github/workflows/fuzz.yml`. The workflow restores and saves each target's corpus across runs through `actions/cache`. It also runs weekly Shuttle tests on fresh seeds (`shuttle-fresh-seeds`) and weekly ephyra tests on a fresh seed (`ephyra-fresh-seed`). See [ephyra/README.md](../ephyra/README.md) for ephyra details.
+Six libFuzzer targets run nightly for 25 minutes in `.github/workflows/fuzz.yml`. The workflow restores, minimizes (`cargo fuzz cmin`), and saves each target's corpus across runs through `actions/cache/restore` and `actions/cache/save`. It also runs nightly release-with-debug-assertions DST/property/chaos sweeps (`dst-and-chaos-sweep`), seeded Shuttle tests on fresh seeds (`shuttle-fresh-seeds`), and ephyra tests on a fresh seed (`ephyra-fresh-seed`). See [ephyra/README.md](../ephyra/README.md) for ephyra details.
 
 | Target | Scope | Extra flags |
 | --- | --- | --- |
 | `cache_equivalence` | `T4Caching` end-to-end operations, restarts, and scripted policies | None (`TMPDIR=/dev/shm` recommended) |
-| `shared_mode` | Shared-mode owner and clients under Shuttle PCT schedules | `RUSTFLAGS="--cfg t4_simulated"` |
+| `shared_mode` | Shared-mode owner and clients under Shuttle random schedules | `RUSTFLAGS="--cfg t4_simulated"` |
 | `frames` | Shared-mode wire frame decode/encode round-trip | None |
 | `log_base` | Persistence log base parser and cache reload consistency | None |
 | `log_records` | Persistence log appended record parser and replay consistency | None |
@@ -38,7 +38,7 @@ The kernel can reject a cache build due to temporary thread or `io_uring` ring e
 
 ## `shared_mode`
 
-`shared_mode` runs one shared-mode owner and one to three clients in one process over the simulated socket, clock, and in-memory disk (`doc/12-seeded-concurrency-tests.md`), driven by `src/cache/t4_caching/shared_scenario/`. Each fuzz input supplies an operation script and a Shuttle seed. The target executes the single PCT schedule selected by that seed so every input replays deterministically.
+`shared_mode` runs one shared-mode owner and one to three clients in one process over the simulated socket, clock, and in-memory disk (`doc/12-seeded-concurrency-tests.md`), driven by `src/cache/t4_caching/shared_scenario/`. Each fuzz input supplies an operation script and a Shuttle seed. The target executes the single random schedule selected by that seed so every input replays deterministically.
 
 Each script step targets any process and exercises:
 
@@ -88,7 +88,7 @@ All processes use an in-memory disk owned by the current input run, so this targ
 
 `shared_owner` tests a shared-mode owner serving two clients at once (`doc/11-shared-mode.md`). One is a misbehaving client whose frames come from the fuzz input, and the other is a well-behaved `T4Caching` client built for sharing. The misbehaving client models an older, buggy, or mid-frame-killed peer process.
 
-The owner and both clients run on Shuttle over the modeled socket, shared-memory region, and in-memory disk (`doc/12-seeded-concurrency-tests.md`). Each input selects a PCT seed so every run replays deterministically. Both `T4Caching` and `ClientRegion` use the production implementations. The owner holds 2 blocks in memory and 3 on disk.
+The owner and both clients run on Shuttle over the modeled socket, shared-memory region, and in-memory disk (`doc/12-seeded-concurrency-tests.md`). Each input selects a random schedule seed so every run replays deterministically. Both `T4Caching` and `ClientRegion` use the production implementations. The owner holds 2 blocks in memory and 3 on disk.
 
 The misbehaving client starts with a valid hello, a hello with another protocol version, a read-only descriptor, or arbitrary bytes. It then sends malformed traffic and well-formed frames in illegal protocol states:
 
@@ -137,7 +137,7 @@ RUSTFLAGS="--cfg t4_simulated" cargo fuzz run shared_mode -- -timeout=10 -len_co
 
 `-len_control=0` lets libFuzzer explore long scripts from the start rather than beginning under 20 bytes.
 
-On macOS, AddressSanitizer's memory grows across scenarios and exceeds libFuzzer's 2 GiB limit within 30 seconds for `log_base` and 30 minutes for `cache_equivalence`. Passing `-s none` disables ASan and keeps memory below 100 MiB for long macOS runs. On Linux, growth is much slower: over one hour, `log_base` reached 1.2 GiB, `cache_equivalence` reached 500 MiB, and `frames` leveled off at 690 MiB. The Monday CI workflow sets `-rss_limit_mb=8192`.
+On macOS, AddressSanitizer's memory grows across scenarios and exceeds libFuzzer's 2 GiB limit within 30 seconds for `log_base` and 30 minutes for `cache_equivalence`. Passing `-s none` disables ASan and keeps memory below 100 MiB for long macOS runs. On Linux, growth is much slower: over one hour, `log_base` reached 1.2 GiB, `cache_equivalence` reached 500 MiB, and `frames` leveled off at 690 MiB. The nightly CI workflow sets `-rss_limit_mb=8192`.
 
 ```bash
 TMPDIR=/dev/shm cargo fuzz run cache_equivalence -- -timeout=10 -jobs=8 -workers=8
@@ -145,7 +145,7 @@ TMPDIR=/dev/shm cargo fuzz run cache_equivalence -- -timeout=10 -jobs=8 -workers
 
 ## Replay a failure
 
-A failing run prints the reproducer input. On a Monday CI run, download the failing artifact from `fuzz-<target>`:
+A failing run prints the reproducer input. On a nightly CI run, download the failing artifact from `fuzz-<target>`:
 
 ```bash
 gh run download <run id> -n fuzz-<target> -D fuzz/artifacts/<target>
@@ -155,15 +155,21 @@ cargo fuzz run <target> fuzz/artifacts/<target>/<file>
 
 The second command prints the decoded input, and the third replays it. For `shared_owner` and `shared_mode`, prefix both commands with `RUSTFLAGS="--cfg t4_simulated"` so the input's seed replays the exact same Shuttle schedule.
 
-The weekly Shuttle job prints each seed before running the suite and repeats the failing seed in its error message. Replay a failure with the same seed and budget:
+The nightly Shuttle job prints each seed before running the suite and repeats the failing seed in its error message. Replay a failure with the same seed and budget:
 
 ```bash
 T4_SHUTTLE_SEED=<seed> T4_SHUTTLE_BUDGET=8 cargo test --locked --features shuttle --lib <test>
 ```
 
+For a chaos failure, pair the printed workload seed with the encoded Shuttle schedule.
+
+```sh
+T4_CHAOS_WORKLOAD_SEEDS=<printed-seed> T4_SHUTTLE_REPLAY=<schedule> cargo test --locked --features shuttle --lib <test>
+```
+
 ## What these targets leave to others
 
-- **Thread interleavings**: The Shuttle suite (`cargo test --locked --features shuttle`) covers thread interleavings. `cache_equivalence` runs concurrent reads on a single thread. `shared_owner` and `shared_mode` run one PCT schedule per fuzz input.
+- **Thread interleavings**: The Shuttle suite (`cargo test --locked --features shuttle`) covers thread interleavings. `cache_equivalence` runs concurrent reads on a single thread. `shared_owner` and `shared_mode` run one random Shuttle schedule per fuzz input.
 - **Canceled writes**: The in-memory store in `cache_equivalence` commits writes on the first poll. The unit test `a_write_given_up_on_after_it_lands_is_read_back` covers canceled writes.
 - **Fault injection and recovery**: `tests/simulation_dst.rs` covers disk and log fault injection, torn appends, and crash or reboot recovery using `t4::sim::Simulation` over `InMemoryDisk` (`doc/14-simulation-and-verification.md`). `bench/` exercises real direct I/O on physical NVMe drives.
 - **Real OS multiprocess sharing**: The process and adapter tests cover cross-process `SIGKILL` recovery, real Unix sockets, and real shared memory (`doc/12-seeded-concurrency-tests.md`, "Real-OS coverage retained").
