@@ -58,7 +58,7 @@ impl ObjectCache {
         if !Self::pieces_match_size(pieces, size) {
             return;
         }
-        let Ok(version) = self.tiers.resolve(path, Some(e_tag), size) else {
+        let Ok(version) = self.tiers.resolve_for_write(path, e_tag, size) else {
             return;
         };
         if pieces.is_empty() {

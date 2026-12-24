@@ -11,16 +11,20 @@ use crate::cache::storage::persistence::VersionOnDisk;
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
-#[cfg(any(unix, test, feature = "object-store"))]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::cache) enum PathRetirement<'a> {
+    #[cfg(any(unix, test, feature = "object-store"))]
     All,
+    #[cfg(any(unix, test, feature = "object-store"))]
     OnlyETag(&'a str),
+    #[cfg(any(unix, test, feature = "object-store"))]
     ExceptETag(&'a str),
-    ExceptVersion { e_tag: &'a str, size: u64 },
+    ExceptVersion {
+        e_tag: &'a str,
+        size: u64,
+    },
 }
 
-#[cfg(any(unix, test, feature = "object-store"))]
 impl PathRetirement<'_> {
     fn matches(self, entry: &FileEntry) -> bool {
         self.matches_meta(&entry.e_tag, entry.size)
@@ -28,8 +32,11 @@ impl PathRetirement<'_> {
 
     pub(in crate::cache::storage) fn matches_meta(self, tag: &str, bytes: u64) -> bool {
         match self {
+            #[cfg(any(unix, test, feature = "object-store"))]
             Self::All => true,
+            #[cfg(any(unix, test, feature = "object-store"))]
             Self::OnlyETag(e_tag) => tag == e_tag,
+            #[cfg(any(unix, test, feature = "object-store"))]
             Self::ExceptETag(e_tag) => tag != e_tag,
             Self::ExceptVersion { e_tag, size } => tag != e_tag || bytes != size,
         }
@@ -276,12 +283,12 @@ impl ProvisionalVersions {
         });
     }
 
-    #[cfg(any(unix, test, feature = "object-store"))]
     fn forget(&mut self, path: &[u8], scope: PathRetirement<'_>, retired: &mut Vec<FileVersionId>) {
         self.note_mutation(path);
         if self.entries.is_empty() {
             return;
         }
+        #[cfg(any(unix, test, feature = "object-store"))]
         if matches!(scope, PathRetirement::All) {
             if let Some(entries) = self.entries.remove(path) {
                 retired.extend(entries.into_iter().map(|staged| staged.entry.id));
@@ -399,6 +406,7 @@ impl PathTable {
 
     /// Names a new version of `path`; true if this call named it. A replaced or evicted version
     /// leaves its blocks behind, for eviction to reclaim.
+    #[cfg(test)]
     pub(in crate::cache) fn name(
         &self,
         path: &[u8],
@@ -417,6 +425,61 @@ impl PathTable {
         let version =
             FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE");
         (version, created)
+    }
+
+    /// Names `path` at `(e_tag, size)` for a committed write, coalescing with any matching
+    /// in-flight provisional read while returning superseded committed and provisional
+    /// `FileVersionId`s so their blocks and disk log entries can be retired immediately.
+    pub(in crate::cache) fn name_for_write(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> (FileVersion, bool, Vec<FileVersionId>) {
+        assert!(
+            size <= FileVersion::MAX_SIZE,
+            "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
+        );
+        let mut retired = Vec::new();
+        let mut provisional = self.lock_provisional();
+        let reused = provisional.take(path, |e| e.is_version(e_tag, size));
+        let reused_id = reused.as_ref().map(|e| e.id);
+        let mut replaced = None;
+        let live_id = self.live_stored_id(path);
+        let (id, created) = self.paths.get_or_replace_with(
+            path,
+            |stored| {
+                let stored_is_live = !stored.is_ram_only_compacted() || live_id == Some(stored.id);
+                if stored.is_version(e_tag, size) && stored_is_live {
+                    Some((stored.id, false))
+                } else {
+                    replaced = Some(stored.id);
+                    None
+                }
+            },
+            || {
+                let entry = reused
+                    .unwrap_or_else(|| FileEntry::new(self.take_fresh_id(), e_tag.into(), size));
+                let id = entry.id;
+                (entry, (id, true))
+            },
+        );
+        if created {
+            if let Some(old_id) = replaced {
+                retired.push(old_id);
+            }
+        } else if let Some(unused_id) = reused_id {
+            retired.push(unused_id);
+        }
+        provisional.forget(
+            path,
+            PathRetirement::ExceptVersion { e_tag, size },
+            &mut retired,
+        );
+        drop(provisional);
+        let version =
+            FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE");
+        (version, created, retired)
     }
 
     #[cfg(feature = "object-store")]
@@ -530,6 +593,7 @@ impl PathTable {
         committed
     }
 
+    #[cfg(test)]
     fn publish_locked(
         &self,
         path: &[u8],

@@ -90,7 +90,6 @@ impl BlockTable {
             .is_some()
     }
 
-    #[cfg(any(unix, test, feature = "object-store"))]
     pub(in crate::cache) fn remove_version(&self, id: FileVersionId) -> Vec<(BlockKey, Location)> {
         cooperative_yield();
         let range =

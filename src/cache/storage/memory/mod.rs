@@ -646,6 +646,37 @@ mod tests {
         (pool, chunk, block, bytes)
     }
 
+    fn enable_stripe(pool: &Arc<MemoryPool>, chunk: ChunkId, block: BlockKey, stripe: usize) {
+        let inner = &pool.inner;
+        let pin = inner
+            .table
+            .pin_block(chunk, block)
+            .expect("chunk remains published during setup");
+        let outcome = inner.caller_pins.try_promote_or_join(
+            chunk,
+            block,
+            stripe,
+            |c| inner.table.is_published(c),
+            |_| unsafe { Arc::increment_strong_count(Arc::as_ptr(inner)) },
+            |c| inner.release_striped_chunk(c),
+        );
+        match outcome {
+            PromoteOutcome::AdoptedAndStriped { stripe: s } => {
+                std::mem::forget(pin);
+                inner
+                    .caller_pins
+                    .release_striped(s, chunk, |c| inner.release_striped_chunk(c));
+            }
+            PromoteOutcome::JoinedExisting { stripe: s } => {
+                drop(pin);
+                inner
+                    .caller_pins
+                    .release_striped(s, chunk, |c| inner.release_striped_chunk(c));
+            }
+            PromoteOutcome::Exhausted => panic!("stripe setup join must succeed"),
+        }
+    }
+
     // Resume a reader that saw STRIPE_ENABLED before a possible eviction.
     fn read_after_probe(
         pool: &Arc<MemoryPool>,
@@ -676,6 +707,8 @@ mod tests {
     fn two_stripes_keep_one_share_until_the_last_slice_drops() {
         crate::io::test_schedule::TestSchedule::once(|| {
             let (pool, chunk, block, initial) = striped_chunk();
+            enable_stripe(&pool, chunk, block, 0);
+            enable_stripe(&pool, chunk, block, 1);
             let inner = Arc::downgrade(&pool.inner);
             let first = read_after_probe(&pool, chunk, block, 0).unwrap();
             let second = read_after_probe(&pool, chunk, block, 1).unwrap();
@@ -700,6 +733,8 @@ mod tests {
     fn concurrent_two_stripe_slice_drop_after_pool_drop() {
         crate::io::test_schedule::TestSchedule::check(|| {
             let (pool, chunk, block, initial) = striped_chunk();
+            enable_stripe(&pool, chunk, block, 0);
+            enable_stripe(&pool, chunk, block, 1);
             let first = read_after_probe(&pool, chunk, block, 0).unwrap();
             let second = read_after_probe(&pool, chunk, block, 1).unwrap();
             drop(initial);
@@ -750,6 +785,7 @@ mod tests {
     fn loom_memory_pool_two_stripes_finish_after_pool_drop() {
         loom::model(|| {
             let (pool, chunk, block, first) = striped_chunk();
+            enable_stripe(&pool, chunk, block, 1);
             let inner = Arc::downgrade(&pool.inner);
             let second = read_after_probe(&pool, chunk, block, 1).unwrap();
             drop(pool);

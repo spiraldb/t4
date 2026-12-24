@@ -159,6 +159,7 @@ impl ReaderStripe {
 struct ChunkCtrl {
     phase: AtomicU32,
     pending_drains: AtomicU32,
+    enabled_mask: AtomicU32,
     cached_block: AtomicU64,
 }
 
@@ -172,6 +173,7 @@ impl ChunkCtrl {
         Self {
             phase: AtomicU32::new(Self::UNSTRIPED),
             pending_drains: AtomicU32::new(0),
+            enabled_mask: AtomicU32::new(0),
             cached_block: AtomicU64::new(0),
         }
     }
@@ -204,6 +206,7 @@ impl CallerPins {
     pub(super) const STRIPE_COUNT: usize = 2;
     #[cfg(not(all(loom, test)))]
     pub(super) const STRIPE_COUNT: usize = 32;
+    const _STRIPE_MASK_FITS_U32: () = assert!(Self::STRIPE_COUNT <= u32::BITS as usize);
 
     pub(super) fn new(chunk_count: u32) -> Self {
         let reserved = (chunk_count / 8).max(1);
@@ -381,18 +384,57 @@ impl CallerPins {
         if self.limit == 0 {
             return PromoteOutcome::Exhausted;
         }
+        let bit = 1u32 << stripe_idx;
         let ctrl = &self.ctrls[chunk.index() as usize];
         loop {
             match ctrl.phase.load(Ordering::Acquire) {
                 ChunkCtrl::STRIPED => {
-                    if let Some(stripe) =
-                        self.try_acquire_striped_on(stripe_idx, chunk, block, |_| true, &on_unpin)
-                    {
-                        return PromoteOutcome::JoinedExisting { stripe };
+                    if ctrl.enabled_mask.load(Ordering::Acquire) & bit != 0 {
+                        if let Some(stripe) = self.try_acquire_striped_on(
+                            stripe_idx,
+                            chunk,
+                            block,
+                            |_| true,
+                            &on_unpin,
+                        ) {
+                            return PromoteOutcome::JoinedExisting { stripe };
+                        }
+                        if ctrl.phase.load(Ordering::Acquire) == ChunkCtrl::DRAINING {
+                            return PromoteOutcome::Exhausted;
+                        }
+                        continue;
                     }
-                    if ctrl.phase.load(Ordering::Acquire) == ChunkCtrl::DRAINING {
+                    if ctrl
+                        .phase
+                        .compare_exchange(
+                            ChunkCtrl::STRIPED,
+                            ChunkCtrl::ENABLING,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if ctrl.cached_block.load(Ordering::Relaxed) != block.packed()
+                        || !is_published(chunk)
+                    {
+                        ctrl.phase.store(ChunkCtrl::STRIPED, Ordering::Release);
                         return PromoteOutcome::Exhausted;
                     }
+                    let mask = ctrl.enabled_mask.load(Ordering::Relaxed);
+                    if mask & bit == 0 {
+                        let prev = self.stripes[stripe_idx]
+                            .word(chunk)
+                            .fetch_add(STRIPE_ENABLED | 1, Ordering::Release);
+                        debug_assert_eq!(prev & (STRIPE_ENABLED | STRIPE_DRAINING), 0);
+                        ctrl.enabled_mask.store(mask | bit, Ordering::Release);
+                        ctrl.phase.store(ChunkCtrl::STRIPED, Ordering::Release);
+                        return PromoteOutcome::JoinedExisting {
+                            stripe: stripe_idx as u8,
+                        };
+                    }
+                    ctrl.phase.store(ChunkCtrl::STRIPED, Ordering::Release);
                 }
                 ChunkCtrl::ENABLING => {
                     Self::yield_while_enabling();
@@ -420,15 +462,11 @@ impl CallerPins {
                     on_adopted(chunk);
                     ctrl.cached_block.store(block.packed(), Ordering::Relaxed);
                     ctrl.pending_drains.store(0, Ordering::Relaxed);
-                    for (idx, stripe) in self.stripes.iter().enumerate() {
-                        let add = if idx == stripe_idx {
-                            STRIPE_ENABLED | 1
-                        } else {
-                            STRIPE_ENABLED
-                        };
-                        let prev = stripe.word(chunk).fetch_add(add, Ordering::Release);
-                        debug_assert_eq!(prev & (STRIPE_ENABLED | STRIPE_DRAINING), 0);
-                    }
+                    let prev = self.stripes[stripe_idx]
+                        .word(chunk)
+                        .fetch_add(STRIPE_ENABLED | 1, Ordering::Release);
+                    debug_assert_eq!(prev & (STRIPE_ENABLED | STRIPE_DRAINING), 0);
+                    ctrl.enabled_mask.store(bit, Ordering::Release);
                     ctrl.phase.store(ChunkCtrl::STRIPED, Ordering::Release);
                     crate::io::sync::atomic::fence(Ordering::SeqCst);
                     // Paired with the fence in drain_chunk. Either eviction sees
@@ -479,15 +517,18 @@ impl CallerPins {
         }
     }
 
-    /// Transitions every stripe of `chunk` out of `STRIPE_ENABLED`. Returns `true` if all stripes
-    /// already had zero active holds so the caller is responsible for unpinning and freeing the
-    /// token immediately.
+    /// Transitions every enabled stripe of `chunk` out of `STRIPE_ENABLED`. Returns `true` if all
+    /// enabled stripes already had zero active holds so the caller is responsible for unpinning and
+    /// freeing the token immediately.
     fn disable_all_stripes(&self, chunk: ChunkId, ctrl: &ChunkCtrl) -> bool {
-        // Keep one token until every stripe is disabled. Each successful transition
+        // Keep one token until every enabled stripe is disabled. Each successful transition
         // to a nonzero word transfers one additional token to its last holder.
+        let mut mask = ctrl.enabled_mask.swap(0, Ordering::Acquire);
         ctrl.pending_drains.store(1, Ordering::Relaxed);
-        for stripe in &self.stripes {
-            let word = stripe.word(chunk);
+        while mask != 0 {
+            let stripe_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let word = self.stripes[stripe_idx].word(chunk);
             let mut cur = word.load(Ordering::Relaxed);
             loop {
                 debug_assert_ne!(cur & STRIPE_ENABLED, 0);
@@ -555,7 +596,7 @@ impl CallerPins {
             if ctrl.phase.load(Ordering::Acquire) != ChunkCtrl::STRIPED {
                 continue;
             }
-            if !self.appears_idle(candidate) {
+            if !self.appears_idle(candidate, ctrl) {
                 continue;
             }
             if ctrl
@@ -583,10 +624,18 @@ impl CallerPins {
         self.try_take_free_token()
     }
 
-    fn appears_idle(&self, chunk: ChunkId) -> bool {
-        self.stripes
-            .iter()
-            .all(|stripe| (stripe.word(chunk).load(Ordering::Relaxed) & STRIPE_COUNT_MASK) == 0)
+    fn appears_idle(&self, chunk: ChunkId, ctrl: &ChunkCtrl) -> bool {
+        let mut mask = ctrl.enabled_mask.load(Ordering::Acquire);
+        while mask != 0 {
+            let stripe_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if (self.stripes[stripe_idx].word(chunk).load(Ordering::Relaxed) & STRIPE_COUNT_MASK)
+                != 0
+            {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -854,24 +903,28 @@ mod loom_tests {
             let table_holds = Arc::new(LoomAtomicU32::new(1));
             let payload = Arc::new(UnsafeCell::new(77u64));
 
-            // Pre-promote chunk 0 into STRIPED mode on stripe 0, then release the initial reader
-            // so chunk 0 sits parked in STRIPED mode holding 1 shared table hold.
-            match pins.try_promote_or_join(
-                ChunkId::new(0),
-                block(1),
-                0,
-                |_| published.load(LoomOrdering::Acquire),
-                |_| {},
-                |_| {
-                    table_holds.fetch_sub(1, LoomOrdering::AcqRel);
-                },
-            ) {
-                PromoteOutcome::AdoptedAndStriped { stripe } => {
-                    pins.release_striped(stripe, ChunkId::new(0), |_| {
+            // Pre-promote chunk 0 into STRIPED mode on stripe 0 and join stripe 1, then release
+            // both initial readers so chunk 0 sits parked with both stripes enabled.
+            for expected_stripe in [0usize, 1] {
+                match pins.try_promote_or_join(
+                    ChunkId::new(0),
+                    block(1),
+                    expected_stripe,
+                    |_| published.load(LoomOrdering::Acquire),
+                    |_| {},
+                    |_| {
                         table_holds.fetch_sub(1, LoomOrdering::AcqRel);
-                    });
+                    },
+                ) {
+                    PromoteOutcome::AdoptedAndStriped { stripe }
+                    | PromoteOutcome::JoinedExisting { stripe } => {
+                        assert_eq!(usize::from(stripe), expected_stripe);
+                        pins.release_striped(stripe, ChunkId::new(0), |_| {
+                            table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                        });
+                    }
+                    PromoteOutcome::Exhausted => panic!("setup promotion/join must succeed"),
                 }
-                _ => panic!("initial promotion must adopt"),
             }
             assert_eq!(table_holds.load(LoomOrdering::Acquire), 1);
 
@@ -1074,6 +1127,82 @@ mod loom_tests {
                 table_holds.fetch_sub(1, LoomOrdering::AcqRel);
             });
             assert_eq!(table_holds.load(LoomOrdering::Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn loom_caller_pins_second_stripe_join_races_eviction_drain() {
+        loom::model(|| {
+            let pins = Arc::new(CallerPins::new(2));
+            let published = Arc::new(AtomicBool::new(true));
+            let table_holds = Arc::new(LoomAtomicU32::new(2)); // 1 shared + 1 joiner ChunkPin
+            let payload = Arc::new(UnsafeCell::new(77u64));
+
+            let PromoteOutcome::AdoptedAndStriped { stripe } = pins.try_promote_or_join(
+                ChunkId::new(0),
+                block(1),
+                0,
+                |_| published.load(LoomOrdering::Acquire),
+                |_| {},
+                |_| {
+                    table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                },
+            ) else {
+                panic!("initial promotion on stripe 0 must adopt");
+            };
+            pins.release_striped(stripe, ChunkId::new(0), |_| {
+                table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+            });
+
+            let e_pins = Arc::clone(&pins);
+            let e_pub = Arc::clone(&published);
+            let e_holds = Arc::clone(&table_holds);
+            let e_payload = Arc::clone(&payload);
+            let evictor = thread::spawn(move || {
+                e_pub.store(false, LoomOrdering::Release);
+                e_pins.drain_chunk(ChunkId::new(0), |_| {
+                    e_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                });
+                if e_holds.load(LoomOrdering::Acquire) == 0 {
+                    e_payload.with_mut(|ptr| unsafe { *ptr = 99 });
+                }
+            });
+
+            match pins.try_promote_or_join(
+                ChunkId::new(0),
+                block(1),
+                1,
+                |_| published.load(LoomOrdering::Acquire),
+                |_| {},
+                |_| {
+                    table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                },
+            ) {
+                PromoteOutcome::AdoptedAndStriped { stripe } => {
+                    let val = payload.with(|ptr| unsafe { *ptr });
+                    assert_eq!(val, 77);
+                    pins.release_striped(stripe, ChunkId::new(0), |_| {
+                        table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                    });
+                }
+                PromoteOutcome::JoinedExisting { stripe } => {
+                    table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                    let val = payload.with(|ptr| unsafe { *ptr });
+                    assert_eq!(val, 77);
+                    pins.release_striped(stripe, ChunkId::new(0), |_| {
+                        table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                    });
+                }
+                PromoteOutcome::Exhausted => {
+                    let val = payload.with(|ptr| unsafe { *ptr });
+                    assert_eq!(val, 77);
+                    table_holds.fetch_sub(1, LoomOrdering::AcqRel);
+                }
+            }
+
+            evictor.join().unwrap();
+            assert_eq!(table_holds.load(LoomOrdering::Acquire), 0);
+            assert_eq!(pins.pinned_chunks(), 0);
         });
     }
 }

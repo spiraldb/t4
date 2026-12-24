@@ -6,11 +6,10 @@ use std::time::Duration;
 
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
-use super::index::{BlockTable, FileVersion, PathTable, PlannedBlock, UncacheableObject};
-#[cfg(any(unix, feature = "object-store"))]
-use super::index::{Location, PathRetirement};
+use super::index::{
+    BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, UncacheableObject,
+};
 use super::memory::MemoryPool;
-#[cfg(any(unix, feature = "object-store"))]
 use crate::cache::FileVersionId;
 use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
 #[cfg(unix)]
@@ -405,6 +404,7 @@ impl Tiers {
 
     /// A new version's path is logged under the log's lock, which every add takes too: no add
     /// can name a version before its path. A lookup that finds its version takes no lock.
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
     fn resolve(
         &self,
         path: &[u8],
@@ -432,6 +432,32 @@ impl Tiers {
             .as_ref()
             .and_then(|disk| disk.files.log())
             .map(|log| log.changes())
+    }
+
+    pub(super) fn resolve_for_write(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> std::result::Result<FileVersion, UncacheableObject> {
+        let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
+        if let Some(version) = self.paths.find(path, e_tag, size) {
+            return Ok(version);
+        }
+        let mut changes = self.log_changes();
+        let (version, named_here, mut retired) = self.paths.name_for_write(path, e_tag, size);
+        if let Some(log) = &mut changes {
+            log.collect_path(
+                path,
+                PathRetirement::ExceptVersion { e_tag, size },
+                &mut retired,
+            );
+            if named_here {
+                log.record_path(path, e_tag, version, &self.paths);
+            }
+        }
+        self.retire_versions_locked(&retired, changes.as_mut());
+        Ok(version)
     }
 
     #[cfg(any(unix, feature = "object-store"))]
@@ -478,7 +504,6 @@ impl Tiers {
     /// Reclaims cached memory and disk chunks for retired `FileVersionId`s and records `Free`
     /// entries in the persistence log so clean shutdown/restart drops retired versions without
     /// changing `DiskLog::FORMAT`.
-    #[cfg(any(unix, feature = "object-store"))]
     fn retire_versions_locked(
         &self,
         retired: &[FileVersionId],
