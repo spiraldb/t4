@@ -11,7 +11,7 @@ use crate::io::error::Result;
 use crate::io::sync::atomic::Ordering;
 #[cfg(test)]
 use crate::io::sync::mpsc;
-use crate::io::sync::thread::{self, Thread, ThreadId};
+use crate::io::sync::thread::{self, JoinHandle, Thread};
 use crate::io::sync::{Arc, Condvar, Mutex, catch_foreign_unwind};
 use crate::io::waker_relay::WakerRelay;
 
@@ -82,6 +82,8 @@ struct DiskQueue {
     /// Landings waiting for room in the queue; removed on future cancellation.
     waiting_landings: WakerSlots,
     shutdown_wakers: WakerSlots,
+    // An inline callback can need a lock that the caller holds.
+    running_shutdown_wakers: bool,
 }
 
 pub(super) enum PendingWrite {
@@ -386,13 +388,16 @@ impl PendingDisk {
         self.changed.notify_all();
     }
 
-    fn stop_and_wait_for_writer_finished(&self) -> bool {
+    fn stop_and_wait_for_writer_finished(&self) -> WriterExit {
         let mut queue = self.queue.lock().unwrap();
         queue.request_stop();
         self.changed.notify_all();
         loop {
             if let Some(panicked) = queue.lifecycle.finished_panicked() {
-                return panicked;
+                return WriterExit {
+                    panicked,
+                    can_join: !queue.running_shutdown_wakers,
+                };
             }
             queue = self.changed.wait(queue).unwrap();
         }
@@ -418,10 +423,15 @@ impl PendingDisk {
             } else {
                 WriterLifecycle::Finished
             };
+            let wakers = queue.shutdown_wakers.take_all();
+            queue.running_shutdown_wakers = !wakers.is_empty();
             self.changed.notify_all();
-            queue.shutdown_wakers.take_all()
+            wakers
         };
-        WakerRelay::wake_inline(shutdown_wakers);
+        if !shutdown_wakers.is_empty() {
+            WakerRelay::wake_inline(shutdown_wakers);
+            self.queue.lock().unwrap().running_shutdown_wakers = false;
+        }
     }
 
     fn take_abandoned_on_panic(&self) -> Vec<PendingWrite> {
@@ -506,6 +516,11 @@ impl PendingDisk {
     }
 }
 
+struct WriterExit {
+    panicked: bool,
+    can_join: bool,
+}
+
 pub(super) struct DiskWriter {
     tiers: Arc<Tiers>,
     mode: DiskWriterMode,
@@ -520,7 +535,7 @@ pub(super) enum StopDisposition {
 }
 
 enum DiskWriterMode {
-    Threaded(ThreadId),
+    Threaded(Option<JoinHandle<()>>),
     #[cfg(feature = "simulation")]
     Simulated {
         sim: crate::sim::Simulation,
@@ -529,16 +544,46 @@ enum DiskWriterMode {
     },
 }
 
+impl Drop for DiskWriter {
+    /// Best-effort thread join after [`ObjectCache::drop`] seals or invalidates the disk tier.
+    ///
+    /// Joining is skipped when `Drop` runs on `t4-disk-writer` itself, on `t4-io-worker` (which
+    /// must remain unblocked to complete an in-flight batch), or while inline `shutdown_wakers`
+    /// are still returning (preventing lock inversion if a waker awaits a caller-held lock).
+    /// When joined, `Drop` waits for thread exit including any thread-local destructors installed
+    /// on `t4-disk-writer` by `PlacementPolicy` or shutdown wakers.
+    fn drop(&mut self) {
+        let Some(worker) = self.take_worker() else {
+            return;
+        };
+        let disk = self.tiers.disk();
+        if worker.thread().id() == thread::current().id() || disk.files.is_io_worker_thread() {
+            disk.pending.mark_stopping();
+            return;
+        }
+        if disk.pending.stop_and_wait_for_writer_finished().can_join {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl DiskWriter {
+    fn take_worker(&mut self) -> Option<JoinHandle<()>> {
+        match &mut self.mode {
+            DiskWriterMode::Threaded(worker) => worker.take(),
+            #[cfg(feature = "simulation")]
+            DiskWriterMode::Simulated { .. } => None,
+        }
+    }
+
     pub(super) fn start(tiers: Arc<Tiers>) -> std::io::Result<Self> {
         let writing = Arc::clone(&tiers);
         let thread = thread::Builder::new()
             .name("t4-disk-writer".into())
             .spawn(move || Tiers::run_writer_thread(writing))?;
-        let writer_thread = thread.thread().id();
         Ok(Self {
             tiers,
-            mode: DiskWriterMode::Threaded(writer_thread),
+            mode: DiskWriterMode::Threaded(Some(thread)),
         })
     }
 
@@ -577,7 +622,9 @@ impl DiskWriter {
     pub(super) fn stop(&self) -> StopDisposition {
         let pending = &self.tiers.disk().pending;
         let panicked = match &self.mode {
-            DiskWriterMode::Threaded(writer_thread) if thread::current().id() == *writer_thread => {
+            DiskWriterMode::Threaded(Some(worker))
+                if thread::current().id() == worker.thread().id() =>
+            {
                 // A shutdown waker can drop the cache after the guard publishes completion.
                 // An earlier callback must leave the files open for the remaining batches.
                 let mut queue = pending.queue.lock().unwrap();
@@ -588,8 +635,7 @@ impl DiskWriter {
                 };
                 panicked
             }
-            // A join can deadlock if a shutdown waker needs a lock that the caller holds.
-            DiskWriterMode::Threaded(_) => pending.stop_and_wait_for_writer_finished(),
+            DiskWriterMode::Threaded(_) => pending.stop_and_wait_for_writer_finished().panicked,
             #[cfg(feature = "simulation")]
             DiskWriterMode::Simulated { sim, writer_id, .. } => {
                 // Only explicit shutdown drains a simulated writer; Drop abandons unflushed
@@ -895,6 +941,237 @@ mod tests {
     use super::*;
     use crate::cache::FileVersionId;
     use crate::cache::read_output::ReadOutput;
+
+    #[cfg(feature = "shuttle")]
+    fn active_writer() -> DiskWriter {
+        use super::super::test_policy::TestPolicy;
+        use crate::cache::storage::{CacheFiles, DiskFile, ObjectCache};
+        use crate::io::file_system::FileSystem;
+
+        let disk = CacheFiles::open(
+            &FileSystem::default(),
+            &[DiskFile::new(
+                "cache".into(),
+                2 * crate::cache::BLOCK_SIZE_U64,
+            )],
+            None,
+            NonZeroU32::MIN,
+            true,
+        )
+        .unwrap();
+        let mut cache =
+            ObjectCache::new(NonZeroU32::MIN, disk, Arc::new(TestPolicy::new())).unwrap();
+        cache.writer.take().unwrap()
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn caller_drop_joins_past_writer_completion() {
+        crate::io::test_schedule::TestSchedule::check(|| {
+            let mut writer = active_writer();
+            let worker = writer.take_worker().unwrap();
+            let (exited, observed) = mpsc::channel();
+            // Separate the terminal queue state from thread exit.
+            writer.mode = DiskWriterMode::Threaded(Some(thread::spawn(move || {
+                worker.join().unwrap();
+                thread::yield_now();
+                exited.send(()).unwrap();
+            })));
+            drop(writer);
+            observed.try_recv().expect("drop must join the worker");
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn shutdown_waker_can_drop_writer_inline() {
+        struct DropWriter(Mutex<Option<DiskWriter>>, mpsc::Sender<()>);
+        impl Wake for DropWriter {
+            fn wake(self: std::sync::Arc<Self>) {
+                drop(self.0.lock().unwrap().take());
+                self.1.send(()).unwrap();
+            }
+        }
+        crate::io::test_schedule::TestSchedule::check(|| {
+            let writer = active_writer();
+            let pending = Arc::clone(&writer.tiers.disk().pending);
+            let (done, observed) = mpsc::channel();
+            let wake = Waker::from(std::sync::Arc::new(DropWriter(
+                Mutex::new(Some(writer)),
+                done,
+            )));
+            let mut wait = pin!(pending.wait_for_writer_finished());
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(&wake))
+                    .is_pending()
+            );
+            pending.mark_stopping();
+            observed.recv().unwrap();
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn caller_drop_under_lock_needed_by_active_shutdown_waker_skips_join() {
+        struct LockOnWake {
+            entered: mpsc::Sender<()>,
+            go: Mutex<mpsc::Receiver<()>>,
+            caller_lock: Arc<Mutex<()>>,
+            done: mpsc::Sender<()>,
+        }
+
+        impl Wake for LockOnWake {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.entered.send(()).unwrap();
+                self.go.lock().unwrap().recv().unwrap();
+                drop(self.caller_lock.lock().unwrap());
+                self.done.send(()).unwrap();
+            }
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let writer = active_writer();
+            let pending = Arc::clone(&writer.tiers.disk().pending);
+            let caller_lock = Arc::new(Mutex::new(()));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let wake = Waker::from(std::sync::Arc::new(LockOnWake {
+                entered: entered_tx,
+                go: Mutex::new(go_rx),
+                caller_lock: Arc::clone(&caller_lock),
+                done: done_tx,
+            }));
+            let mut wait = pin!(pending.wait_for_writer_finished());
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(&wake))
+                    .is_pending()
+            );
+            pending.mark_stopping();
+            entered_rx.recv().unwrap();
+
+            let held = caller_lock.lock().unwrap();
+            go_tx.send(()).unwrap();
+            // Without `running_shutdown_wakers`, `worker.join()` here deadlocks against `LockOnWake`.
+            drop(writer);
+            drop(held);
+            done_rx.recv().unwrap();
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn dropping_final_cache_on_io_worker_with_inflight_batch_detaches_writer() {
+        use super::super::test_policy::TestPolicy;
+        use crate::cache::storage::{CacheFiles, DiskFile, ObjectCache};
+        use crate::io::aligned_buf::AlignedBuf;
+        use crate::io::file_system::FileSystem;
+
+        struct DropCacheOnIoWorker {
+            cache: Mutex<Option<Arc<ObjectCache>>>,
+            dropped_on_io_worker: mpsc::Sender<bool>,
+        }
+
+        impl Wake for DropCacheOnIoWorker {
+            fn wake(self: std::sync::Arc<Self>) {
+                let Some(cache) = self.cache.lock().unwrap().take() else {
+                    return;
+                };
+                let on_io_worker = cache.tiers.disk().files.is_io_worker_thread();
+                drop(cache);
+                let _ = self.dropped_on_io_worker.send(on_io_worker);
+            }
+        }
+
+        crate::io::test_schedule::TestSchedule::check(|| {
+            let disk = CacheFiles::open(
+                &FileSystem::default(),
+                &[DiskFile::new(
+                    "cache".into(),
+                    4 * crate::cache::BLOCK_SIZE_U64,
+                )],
+                None,
+                NonZeroU32::MIN,
+                false,
+            )
+            .unwrap();
+            let cache = Arc::new(
+                ObjectCache::new(NonZeroU32::MIN, disk, Arc::new(TestPolicy::new())).unwrap(),
+            );
+            let pending = Arc::clone(&cache.tiers.disk().pending);
+
+            // Seed block 0 on disk so `read_into` returns a `'static` (`+ use<>`) `IoWorker` read.
+            let _ = cache
+                .resolve(b"inflight", Some("v1"), 3 * crate::cache::BLOCK_SIZE_U64)
+                .unwrap();
+            assert!(shuttle::future::block_on(pending.enqueue_landed(landed_block(0))).is_ok());
+            cache.wait_for_disk_writes();
+            let block0 = BlockKey::new(FileVersionId::new(1), 0);
+            let disk_chunk = match cache.tiers.blocks.get(block0) {
+                Some(crate::cache::storage::index::Location::Disk(chunk)) => chunk,
+                other => panic!("expected seed block on disk, got {other:?}"),
+            };
+
+            let mut read_fut = {
+                let reader = cache
+                    .tiers
+                    .disk()
+                    .files
+                    .chunks()
+                    .read(disk_chunk, block0)
+                    .unwrap();
+                Box::pin(
+                    cache
+                        .tiers
+                        .disk()
+                        .files
+                        .read_into(
+                            &reader,
+                            0,
+                            AlignedBuf::new_zeroed(crate::PAGE_SIZE_NZ_U32).unwrap(),
+                        )
+                        .unwrap(),
+                )
+            };
+
+            // Wrap in `inline_safe_waker` so `t4-io-worker` invokes `wake` inline on itself.
+            let (done_tx, done_rx) = mpsc::channel();
+            let waker = WakerRelay::inline_safe_waker(Waker::from(std::sync::Arc::new(
+                DropCacheOnIoWorker {
+                    cache: Mutex::new(Some(Arc::clone(&cache))),
+                    dropped_on_io_worker: done_tx,
+                },
+            )));
+            assert!(
+                read_fut
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending(),
+                "SimulatedDriver completes reads inside wait_for_progress"
+            );
+            drop(waker);
+
+            // Queue two landed blocks (`queue_depth = 1` -> `max_batch = 1`) so `t4-disk-writer`
+            // has work requiring `t4-io-worker` when `DropCacheOnIoWorker` drops the last handle.
+            for idx in [1, 2] {
+                assert!(
+                    shuttle::future::block_on(pending.enqueue_landed(landed_block(idx))).is_ok()
+                );
+            }
+            drop(cache);
+
+            assert!(
+                done_rx.recv().unwrap(),
+                "inline-safe read waker must drop final ObjectCache on t4-io-worker"
+            );
+            drop(read_fut);
+            assert!(!shuttle::future::block_on(
+                pending.wait_for_writer_finished()
+            ));
+        });
+    }
 
     fn landed_block(index: u32) -> LandedBlock {
         let key = BlockKey::new(FileVersionId::new(1), index);
