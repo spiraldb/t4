@@ -930,6 +930,8 @@ out.write_text(
                 restart_wraps,
                 ["2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"] * 3,
             )
+            self.assertEqual(run_suite.workload_tokio_workers("16-93"), 16)
+            self.assertEqual(run_suite.workload_tokio_workers("2-7"), 6)
 
             history = json.loads(rec_file.read_text(encoding="utf-8"))
             self.assertEqual(set(history), {"t4", "t4-striped", "t4-qd1-4k", "t4-qd1-1m"})

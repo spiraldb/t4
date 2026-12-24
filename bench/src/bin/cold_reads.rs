@@ -421,7 +421,7 @@ impl ColdReads {
     }
 }
 
-#[tokio::main(worker_threads = 16)]
+#[tokio::main]
 async fn main() -> Result<(), Error> {
     let args = Args::parse();
     if args.read_bytes == 0 || args.read_bytes > Blocks::SIZE {
