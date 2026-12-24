@@ -419,7 +419,7 @@ impl Tiers {
         size: u64,
     ) -> std::result::Result<(FileVersion, bool), UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
-        let mut changes = self.log_changes();
+        let changes = self.log_changes();
         let (outcome, retired) = self.paths.name_for_write(path, e_tag, size);
         let scope = if outcome.is_ok() {
             PathRetirement::ExceptVersion { e_tag, size }
@@ -431,28 +431,28 @@ impl Tiers {
             Ok((version, naming)) if naming.published_now() => Some((path, e_tag, version)),
             _ => None,
         };
-        self.retire_versions_locked(retired.as_slice(), &mut changes, publish);
+        self.retire_versions_locked(retired.as_slice(), changes, publish);
         outcome.map(|(version, naming)| (version, naming.has_fresh_id()))
     }
 
     #[cfg(any(unix, feature = "object-store"))]
     fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
-        let mut changes = self.log_changes();
+        let changes = self.log_changes();
         let retired = self
             .paths
             .forget(path, scope)
             .with_logged(changes.as_ref(), path, scope);
-        self.retire_versions_locked(retired.as_slice(), &mut changes, None);
+        self.retire_versions_locked(retired.as_slice(), changes, None);
     }
 
     #[cfg(any(unix, feature = "object-store"))]
     fn forget_all_paths(&self) {
-        let mut changes = self.log_changes();
+        let changes = self.log_changes();
         let mut retired = self.paths.clear();
         if let Some(log) = &changes {
             log.collect_all(&mut retired);
         }
-        self.retire_versions_locked(&retired, &mut changes, None);
+        self.retire_versions_locked(&retired, changes, None);
     }
 
     /// Publishes a newly completed write under a fresh `FileVersionId` in place (retiring all
@@ -471,24 +471,25 @@ impl Tiers {
             }
             return None;
         };
-        let mut changes = self.log_changes();
+        let changes = self.log_changes();
         let (version, retired) = self.paths.replace_for_write(path, e_tag, size, ticket)?;
         let retired = retired.with_logged(changes.as_ref(), path, PathRetirement::All);
         self.retire_versions_locked(
             retired.as_slice(),
-            &mut changes,
+            changes,
             version.map(|v| (path, e_tag, v)),
         );
         version
     }
 
-    /// Reclaims cached memory and disk chunks for retired `FileVersionId`s and records `Free`
+    /// Reclaims cached memory and disk chunks for retired `FileVersionId`s, records `Free`
     /// entries in the persistence log so clean shutdown/restart drops retired versions without
-    /// changing `DiskLog::FORMAT`.
+    /// changing `DiskLog::FORMAT`, and releases `changes` before stepping any woken simulated
+    /// partial victim batch.
     fn retire_versions_locked(
         &self,
         retired: &[FileVersionId],
-        changes: &mut Option<super::persistence::LogChanges<'_>>,
+        mut changes: Option<super::persistence::LogChanges<'_>>,
         publish: Option<(&[u8], &str, FileVersion)>,
     ) {
         for &id in retired {
@@ -515,19 +516,36 @@ impl Tiers {
                 }
             });
         }
-        if let Some(log) = changes.as_mut() {
+        let mut woke_parked_batch = false;
+        if let Some(disk) = &self.disk
+            && let Some(log) = changes.as_mut()
+        {
             // Compaction drops paths without disk blocks. Keep the new ID until record_path
             // queues it after compaction, under the same lock as the first Add.
             if !log.retire_versions(
                 retired,
                 &self.paths,
                 publish.map(|(_, _, version)| version.id()),
-            ) && let Some(disk) = &self.disk
-            {
+                || match disk.pending.hand_off_compaction() {
+                    disk_writer::CompactionHandOff::Inline => true,
+                    disk_writer::CompactionHandOff::Deferred => false,
+                    disk_writer::CompactionHandOff::WokeParkedBatch => {
+                        woke_parked_batch = true;
+                        false
+                    }
+                },
+            ) {
                 disk.files.chunks().close();
             }
             if let Some((path, e_tag, version)) = publish {
                 log.record_path(path, e_tag, version, &self.paths);
+            }
+        }
+        drop(changes);
+        if woke_parked_batch {
+            #[cfg(feature = "simulation")]
+            if let Some(disk) = &self.disk {
+                disk.pending.auto_step_if_enabled();
             }
         }
     }

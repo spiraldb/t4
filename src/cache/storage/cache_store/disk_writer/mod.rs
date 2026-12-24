@@ -75,8 +75,8 @@ impl WriterLifecycle {
 struct DiskQueue {
     blocks: Vec<PendingWrite>,
     active: bool,
-    #[cfg(any(test, feature = "__fuzz"))]
     flush_partial: bool,
+    compact_after_batch: bool,
     finalize_on_exit: bool,
     lifecycle: WriterLifecycle,
     /// Landings waiting for room in the queue; removed on future cancellation.
@@ -144,7 +144,6 @@ impl DiskQueue {
             let most = if drain { max_batch } else { batch_size };
             let size = self.blocks.len().min(most);
             let blocks = self.blocks.drain(..size).collect();
-            #[cfg(any(test, feature = "__fuzz"))]
             if self.blocks.is_empty() {
                 self.flush_partial = false;
             }
@@ -154,11 +153,8 @@ impl DiskQueue {
     }
 
     fn needs_partial_batch(&self) -> bool {
-        #[cfg(any(test, feature = "__fuzz"))]
-        if self.flush_partial && !self.blocks.is_empty() {
-            return true;
-        }
-        self.blocks.iter().any(PendingWrite::is_landed)
+        (self.flush_partial && !self.blocks.is_empty())
+            || self.blocks.iter().any(PendingWrite::is_landed)
     }
 
     #[cfg(feature = "simulation")]
@@ -177,6 +173,15 @@ pub(super) enum VictimEnqueue {
     Queued,
     Full,
     Closed,
+}
+
+pub(super) enum CompactionHandOff {
+    /// No batch is active or runnable; the caller should compact `<log>` inline.
+    Inline,
+    /// An active or stopping batch will compact `<log>` before going idle.
+    Deferred,
+    /// A parked partial victim batch was woken to flush and compact `<log>`.
+    WokeParkedBatch,
 }
 
 impl PendingDisk {
@@ -348,7 +353,8 @@ impl PendingDisk {
     }
 
     /// A landed block goes at once, with whatever else waits: reads find it meanwhile, but a kill
-    /// loses it. Victims wait for a full batch, or for the writer to stop: a drop writes all.
+    /// loses it. Victims wait for a full batch, a compaction hand-off, or for the writer to stop:
+    /// a drop writes all.
     fn take_batch(&self) -> Option<Vec<PendingWrite>> {
         let mut queue = self.queue.lock().unwrap();
         loop {
@@ -478,12 +484,45 @@ impl PendingDisk {
         panicked
     }
 
-    fn completed(&self) {
+    /// Hands a pending log compaction to `t4-disk-writer` whenever a batch is active or queued,
+    /// waking any parked partial victim batch so deferred compaction always completes in bounded
+    /// time. Returns [`CompactionHandOff::Inline`] only when the writer has neither an active
+    /// batch nor runnable queued blocks.
+    pub(super) fn hand_off_compaction(&self) -> CompactionHandOff {
         let mut queue = self.queue.lock().unwrap();
-        queue.active = false;
-        self.changed.notify_all();
+        if matches!(
+            queue.lifecycle,
+            WriterLifecycle::Finished | WriterLifecycle::Panicked
+        ) {
+            return CompactionHandOff::Inline;
+        }
+        if queue.active {
+            queue.compact_after_batch = true;
+            return CompactionHandOff::Deferred;
+        }
+        if queue.blocks.is_empty() {
+            return CompactionHandOff::Inline;
+        }
+        if queue.lifecycle == WriterLifecycle::Running && !queue.flush_partial {
+            queue.flush_partial = true;
+            self.changed.notify_all();
+            return CompactionHandOff::WokeParkedBatch;
+        }
+        CompactionHandOff::Deferred
     }
 
+    fn completed(&self) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if std::mem::take(&mut queue.compact_after_batch) {
+            return false;
+        }
+        queue.active = false;
+        self.changed.notify_all();
+        true
+    }
+
+    /// Flushes any parked partial victim batch and blocks until no batch is active or queued (or
+    /// the writer has terminated).
     #[cfg(any(all(unix, test), all(test, feature = "shuttle"), feature = "__fuzz"))]
     pub(in crate::cache) fn wait_for_idle(&self) {
         {
@@ -724,7 +763,9 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
         match flush.as_mut().poll(&mut context) {
             Poll::Ready(()) => {
                 self.active_batch = None;
-                self.tiers.disk().pending.completed();
+                while !self.tiers.disk().pending.completed() {
+                    self.tiers.compact_log_if_needed();
+                }
                 true
             }
             Poll::Pending => true,
@@ -805,7 +846,9 @@ impl Tiers {
                     Poll::Pending => thread::park(),
                 }
             }
-            pending.completed();
+            while !pending.completed() {
+                self.compact_log_if_needed();
+            }
         }
     }
 
