@@ -3,7 +3,8 @@
 //! The file leaves the store, so a read the cache didn't serve fails rather than times the store.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -25,8 +26,9 @@ fn main() {
 
 /// Within memory's chunks for RAM cases.
 const FILE_BYTES: u64 = 4 << 20;
-/// 24 contiguous 1 MiB blocks so each 24-iteration Divan sample spans all 3 physical NVMe drives
-/// evenly (8 blocks per drive) across power-of-two `md` RAID-0 stripe sizes (`4 KiB..8 MiB`).
+/// 24 logical 1 MiB blocks rotated across every 24-iteration Divan sample.
+/// Pre-writing the active `PAGE_SIZE + 24 MiB` prefix sequentially asks delayed allocation for one
+/// contiguous extent so 3-drive `md` RAID-0 stripes (`4 KiB..8 MiB` chunks) balance `8 + 8 + 8`.
 const WARM_DISK_BLOCKS: u64 = 24;
 const WARM_DISK_BYTES: u64 = WARM_DISK_BLOCKS << 20;
 
@@ -143,6 +145,7 @@ impl WarmDiskFile {
         let shared_file = dir.path().join("t4-disk.cache");
         let log_file = dir.path().join("t4-disk.cache.log");
         let direct_io = Self::probe_direct_io(&store, &shared_file, &log_file);
+        Self::prewrite_disk_prefix(&shared_file);
 
         let initial_owner = Self::build_owner(&store, &shared_file, &log_file, direct_io);
         let warm_handle = initial_owner.open_listed(meta.clone());
@@ -185,6 +188,13 @@ impl WarmDiskFile {
         let bytes: Bytes = block_on(self.through_client.read(start..start + len, None)).unwrap();
         assert_eq!(bytes.len() as u64, len);
         divan::black_box(bytes);
+    }
+
+    fn prewrite_disk_prefix(cache_file: &FsPath) {
+        let mut file = std::fs::File::create(cache_file).unwrap();
+        let zeros = vec![0_u8; t4::PAGE_SIZE + WARM_DISK_BYTES as usize];
+        file.write_all(&zeros).unwrap();
+        file.sync_all().unwrap();
     }
 
     fn probe_direct_io(store: &Arc<InMemory>, cache_file: &PathBuf, log_file: &PathBuf) -> bool {

@@ -318,13 +318,12 @@ def validate_suite_completeness(
 MICRO_BENCH_MAX_CPUS = {"cache_paths": 16, "shared_reads": 32}
 # Cap `#[tokio::main]` NVMe binaries (`cold_reads`, `disk_restart`) to 16 dedicated cores (32 for
 # `tier_workload` so its 16 pinned `cold_point_4k_bypass` threads have headroom for background
-# cache workers) and disable `mimalloc` v2's 10 ms `MADV_DONTNEED` purge timer across benchmark
-# runs so post-fill / post-`PageCache::drop_all()` buffer decommits across thread heaps do not
-# inject minor-fault or `mmap_lock` TLB-shootdown spikes into `cpu_s_per_gb` or `disk_restart`.
-COLD_READS_MAX_CPUS = 16
+# cache workers) and disable `mimalloc` v3's background `MADV_DONTNEED` purge timer (default
+# 1,000 ms) across benchmark runs so post-fill / post-`PageCache::drop_all()` buffer decommits do
+# not inject minor-fault or `mmap_lock` TLB-shootdown spikes into `cpu_s_per_gb` or `disk_restart`.
+NVME_SUITE_MAX_CPUS = 16
 WORKLOAD_MAX_CPUS = 32
 BENCH_EXTRA_ENV = {"MIMALLOC_PURGE_DELAY": "-1"}
-COLD_READS_EXTRA_ENV = BENCH_EXTRA_ENV
 DIVAN_TIME_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(ns|µs|us|ms|s)\s*$")
 DIVAN_BRANCH_RE = re.compile(r"^(?P<prefix>[│\s]*)(?P<branch>[├╰]─)\s+(?P<rest>.*)$")
 
@@ -1510,7 +1509,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 prepare_host_memory()
             cold_exe = find_executable(target_dir, "cold_reads")
             cold_help = binary_help_text(cold_exe) if args.allow_missing else None
-            cold_cpus = slice_cpu_list(args.bench_cpus, COLD_READS_MAX_CPUS) if args.bench_cpus else None
+            nvme_cpus = slice_cpu_list(args.bench_cpus, NVME_SUITE_MAX_CPUS) if args.bench_cpus else None
             for case in build_cold_read_cases(smoke=bool(args.smoke), include_competitors=bool(args.include_competitors)):
                 if cold_help is not None:
                     if case.striped and "repeatable" not in cold_help:
@@ -1547,10 +1546,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                         cmd.append("--keep-page-cache")
                     run_cmd(
                         cmd,
-                        bench_cpus=cold_cpus,
+                        bench_cpus=nvme_cpus,
                         timeout_s=300,
                         log_path=out_dir / f"cold_reads-{case.label}.log",
-                        extra_env=COLD_READS_EXTRA_ENV,
+                        extra_env=BENCH_EXTRA_ENV,
                     )
                     records.extend(parse_cold_reads_csv(cold_csv, case.label, latency_primary=case.latency_primary))
 
@@ -1592,7 +1591,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         cmd.append("--keep-files")
                     run_cmd(
                         cmd,
-                        bench_cpus=cold_cpus,
+                        bench_cpus=nvme_cpus,
                         timeout_s=180,
                         log_path=out_dir / f"disk_restart-{case_name}.log",
                         extra_env=BENCH_EXTRA_ENV,
