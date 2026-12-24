@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::ops::Range;
@@ -147,7 +147,7 @@ impl VersionCatalog {
         &self.versions[path_idx][catalog_ver]
     }
 
-    fn decode_catalog_version(&self, path_idx: usize, range_start: u64, slice: &[u8]) -> usize {
+    fn decode_catalog_version(&self, path_idx: usize, range_start: u64, slice: &[u8]) -> PayloadId {
         assert!(
             slice.len() >= 16,
             "chaos read slices are >= 16 bytes so an aligned 8-byte word is always covered"
@@ -156,15 +156,19 @@ impl VersionCatalog {
         let word = &slice[align_pad..align_pad + 8];
         let decoded_path = usize::from(word[0]);
         let decoded_ver = usize::from(u16::from_le_bytes([word[1], word[2]]));
-        assert_eq!(
-            decoded_path, path_idx,
-            "cross-path byte contamination at offset {range_start}: expected path {path_idx}, got {decoded_path}"
+        assert!(
+            decoded_path < Self::NUM_PATHS,
+            "invalid source path for {path_idx}"
         );
         assert!(
             (1..=Self::MAX_VERSIONS).contains(&decoded_ver),
             "corrupted catalog version tag {decoded_ver} at offset {range_start} for path {path_idx}"
         );
-        decoded_ver
+        // Copies preserve the source word. The destination history must include this payload.
+        PayloadId {
+            path_idx: decoded_path,
+            version: decoded_ver,
+        }
     }
 
     fn verify_slice(
@@ -172,10 +176,10 @@ impl VersionCatalog {
         path_idx: usize,
         requested_range: Option<Range<u64>>,
         actual: &[u8],
-    ) -> usize {
+    ) -> PayloadId {
         let range_start = requested_range.as_ref().map_or(0, |r| r.start);
         let catalog_ver = self.decode_catalog_version(path_idx, range_start, actual);
-        let expected_full = self.payload(path_idx, catalog_ver);
+        let expected_full = self.payload(catalog_ver.path_idx, catalog_ver.version);
         let start = usize::try_from(range_start).expect("offset fits usize");
         let expected_end = match requested_range {
             Some(req) => usize::try_from(req.end)
@@ -187,19 +191,19 @@ impl VersionCatalog {
         assert_eq!(
             actual.len(),
             expected_len,
-            "truncated or oversized slice on path {path_idx} catalog_ver {catalog_ver}: got {} bytes, expected {expected_len}",
+            "truncated or oversized slice on path {path_idx} catalog_ver {catalog_ver:?}: got {} bytes, expected {expected_len}",
             actual.len()
         );
         let end = start + actual.len();
         assert_eq!(
             actual,
             &expected_full[start..end],
-            "torn or corrupted bytes in {start}..{end} for path {path_idx} catalog_ver {catalog_ver}"
+            "torn or corrupted bytes in {start}..{end} for path {path_idx} catalog_ver {catalog_ver:?}"
         );
         catalog_ver
     }
 
-    fn verify_ranges(&self, path_idx: usize, ranges: &[Range<u64>], slices: &[Bytes]) -> usize {
+    fn verify_ranges(&self, path_idx: usize, ranges: &[Range<u64>], slices: &[Bytes]) -> PayloadId {
         assert_eq!(ranges.len(), slices.len());
         let mut common_ver = None;
         for (req, slice) in ranges.iter().zip(slices) {
@@ -207,7 +211,7 @@ impl VersionCatalog {
             if let Some(first_ver) = common_ver {
                 assert_eq!(
                     ver, first_ver,
-                    "get_ranges mixed catalog versions {first_ver} and {ver} on path {path_idx}"
+                    "get_ranges mixed catalog versions {first_ver:?} and {ver:?} on path {path_idx}"
                 );
             } else {
                 common_ver = Some(ver);
@@ -221,24 +225,32 @@ impl VersionCatalog {
 enum MutationOrigin {
     LocalCache,
     ExternalBehind,
+    Rollback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PayloadId {
+    path_idx: usize,
+    version: usize,
 }
 
 #[derive(Clone, Debug)]
 struct VersionRecord {
-    catalog_ver: usize,
+    payload: PayloadId,
     meta: ObjectMeta,
+    attributes: Attributes,
 }
 
 #[derive(Default)]
 struct PathHistory {
     latest_seq: u64,
+    active_steps: usize,
+    contended: bool,
+    last_get_seq: Option<u64>,
     current_seq: Option<u64>,
     last_origin: Option<MutationOrigin>,
     next_catalog_ver: usize,
     by_seq: BTreeMap<u64, VersionRecord>,
-    seq_by_etag: HashMap<String, u64>,
-    seq_by_catalog_ver: HashMap<usize, u64>,
-    observed_metas: Vec<ObjectMeta>,
     retired_below_byte_seq: u64,
     retired_below_meta_seq: [u64; LinearizabilityOracle::MAX_ACTORS],
 }
@@ -274,7 +286,7 @@ impl LinearizabilityOracle {
         hist.next_catalog_ver = (hist.next_catalog_ver % VersionCatalog::MAX_VERSIONS) + 1;
         let catalog_ver = hist.next_catalog_ver;
         drop(hist);
-        let bytes = self.catalog.payload(path_idx, catalog_ver).clone();
+        let bytes = self.catalog().payload(path_idx, catalog_ver).clone();
         (catalog_ver, bytes)
     }
 
@@ -298,43 +310,53 @@ impl LinearizabilityOracle {
             hist.retired_below_meta_seq[actor_id].max(retired_floor);
     }
 
-    fn note_condition(&self, actor: usize, idx: usize, tag: &str, rejected: bool) {
+    fn note_missing_source(&self, actor: usize, idx: usize, before: u64) {
         let mut hist = self.lock_path(idx);
-        let seq = hist.seq_by_etag[tag];
-        let floor = &mut hist.retired_below_meta_seq[actor];
-        // A 304 identifies the matching version. A 412 excludes just one tag.
-        // It advances the floor only if it rules out the oldest possible version.
-        if !rejected || seq == (*floor).max(1) {
-            *floor = (*floor).max(seq + u64::from(rejected));
+        // A gap in the version history denotes a delete. Use the first possible
+        // one because another delete can race the response.
+        let deleted = (before..=hist.latest_seq)
+            .find(|seq| !hist.by_seq.contains_key(seq))
+            .expect("copy returned NotFound for a source that always existed");
+        hist.retired_below_meta_seq[actor] = hist.retired_below_meta_seq[actor].max(deleted);
+        hist.retired_below_byte_seq = hist.retired_below_byte_seq.max(deleted);
+    }
+
+    fn note_condition(&self, actor: usize, idx: usize, options: &GetOptions) {
+        let mut hist = self.lock_path(idx);
+        // A 304 proves only an upper bound on time. Keep every compatible
+        // verified revision, including earlier versions with the same ETag.
+        let floor = hist.retired_below_meta_seq[actor];
+        if let Some((&seq, _)) = hist
+            .by_seq
+            .range(floor..)
+            .find(|(_, record)| options.check_preconditions(&record.meta).is_err())
+        {
+            hist.retired_below_meta_seq[actor] = seq;
         }
     }
 
-    fn record_store_put(
-        &self,
-        path_idx: usize,
-        meta: ObjectMeta,
-        payload_sample: &[u8],
-        origin: MutationOrigin,
-    ) {
-        let catalog_ver = if payload_sample.len() >= 16 {
-            self.catalog
-                .decode_catalog_version(path_idx, 0, payload_sample)
-        } else {
-            0
-        };
+    fn current(&self, idx: usize) -> Option<VersionRecord> {
+        let hist = self.lock_path(idx);
+        hist.current_seq.map(|seq| hist.by_seq[&seq].clone())
+    }
+
+    fn apply_revision_to_listing(&self, meta: &mut ObjectMeta) {
+        if let Some(idx) = self.catalog().path_index(&meta.location) {
+            *meta = self.current(idx).unwrap().meta;
+        }
+    }
+
+    fn record_store_put(&self, path_idx: usize, mut record: VersionRecord, origin: MutationOrigin) {
         let mut hist = self.lock_path(path_idx);
         hist.latest_seq += 1;
         let seq = hist.latest_seq;
+        if origin != MutationOrigin::Rollback {
+            record.meta.last_modified = (std::time::UNIX_EPOCH + Duration::from_secs(seq)).into();
+            record.meta.version = Some(seq.to_string());
+        }
         hist.current_seq = Some(seq);
         hist.last_origin = Some(origin);
-        if let Some(ref e_tag) = meta.e_tag {
-            hist.seq_by_etag.insert(e_tag.clone(), seq);
-        }
-        if catalog_ver != 0 {
-            hist.seq_by_catalog_ver.insert(catalog_ver, seq);
-        }
-        hist.observed_metas.push(meta.clone());
-        hist.by_seq.insert(seq, VersionRecord { catalog_ver, meta });
+        hist.by_seq.insert(seq, record);
     }
 
     fn record_store_delete(&self, path_idx: usize, origin: MutationOrigin) {
@@ -346,13 +368,13 @@ impl LinearizabilityOracle {
 
     fn pick_known_meta(&self, path_idx: usize, pick_latest: bool) -> ObjectMeta {
         let hist = self.lock_path(path_idx);
-        if pick_latest {
-            hist.observed_metas.last()
+        let (_, record) = if pick_latest {
+            hist.by_seq.last_key_value()
         } else {
-            hist.observed_metas.first()
+            hist.by_seq.first_key_value()
         }
-        .expect("each path starts with a known version")
-        .clone()
+        .expect("each path starts with a known version");
+        record.meta.clone()
     }
 
     fn verify_read_bytes(
@@ -364,32 +386,35 @@ impl LinearizabilityOracle {
         floor_byte_seq: u64,
         context: &str,
     ) {
-        let catalog_ver = self.catalog.verify_slice(path_idx, requested_range, bytes);
-        let (seq, etag_seq) = {
-            let hist = self.lock_path(path_idx);
-            let seq = *hist
-                .seq_by_catalog_ver
-                .get(&catalog_ver)
-                .expect("catalog version was recorded on put");
-            let etag_seq = expected_etag.map(|tag| {
-                *hist
-                    .seq_by_etag
-                    .get(tag)
-                    .expect("returned e_tag must match a recorded put")
-            });
-            (seq, etag_seq)
-        };
-        if let Some(etag_seq) = etag_seq {
-            let hist = self.lock_path(path_idx);
-            let expected_ver = hist.by_seq[&etag_seq].catalog_ver;
-            assert_eq!(
-                catalog_ver, expected_ver,
-                "{context}: GetResult meta e_tag version {expected_ver} disagreed with body catalog_ver {catalog_ver}"
-            );
-        }
+        let catalog_ver = self
+            .catalog()
+            .verify_slice(path_idx, requested_range, bytes);
+        self.verify_payload(
+            path_idx,
+            catalog_ver,
+            expected_etag,
+            floor_byte_seq,
+            context,
+        );
+    }
+
+    fn verify_payload(
+        &self,
+        idx: usize,
+        version: PayloadId,
+        tag: Option<&str>,
+        floor: u64,
+        context: &str,
+    ) {
         assert!(
-            seq >= floor_byte_seq,
-            "{context}: stale retired version observed on path {path_idx}: got seq {seq} (catalog_ver {catalog_ver}), floor was {floor_byte_seq}"
+            self.lock_path(idx)
+                .by_seq
+                .range(floor..)
+                .any(|(_, record)| {
+                    record.payload == version
+                        && tag.is_none_or(|tag| record.meta.e_tag.as_deref() == Some(tag))
+                }),
+            "{context}: no matching payload {version:?} for {tag:?} on path {idx} at or after {floor}"
         );
     }
 
@@ -401,40 +426,59 @@ impl LinearizabilityOracle {
         floor_byte_seq: u64,
         context: &str,
     ) {
-        let catalog_ver = self.catalog.verify_ranges(path_idx, ranges, slices);
-        let seq = {
-            let hist = self.lock_path(path_idx);
-            *hist
-                .seq_by_catalog_ver
-                .get(&catalog_ver)
-                .expect("catalog version was recorded on put")
-        };
-        assert!(
-            seq >= floor_byte_seq,
-            "{context}: stale retired version in get_ranges on path {path_idx}: got seq {seq}, floor was {floor_byte_seq}"
-        );
+        let catalog_ver = self.catalog().verify_ranges(path_idx, ranges, slices);
+        self.verify_payload(path_idx, catalog_ver, None, floor_byte_seq, context);
     }
 
-    fn verify_meta(&self, path_idx: usize, meta: &ObjectMeta, floor_meta_seq: u64, context: &str) {
-        let Some(ref e_tag) = meta.e_tag else {
+    fn verify_meta(&self, idx: usize, meta: &ObjectMeta, floor: u64, context: &str) -> Attributes {
+        self.lock_path(idx)
+            .by_seq
+            .range(floor..)
+            .rev()
+            .find(|(_, record)| &record.meta == meta)
+            .unwrap_or_else(|| {
+                panic!("{context}: stale or unknown {meta:?} on path {idx} with floor {floor}")
+            })
+            .1
+            .attributes
+            .clone()
+    }
+
+    fn enter_step(&self, idx: usize) {
+        let mut history = self.lock_path(idx);
+        history.contended = history.active_steps != 0;
+        history.active_steps += 1;
+    }
+
+    fn leave_step(&self, idx: usize) {
+        self.lock_path(idx).active_steps -= 1;
+    }
+
+    fn note_store_get(&self, idx: usize) {
+        let mut history = self.lock_path(idx);
+        history.last_get_seq = history.current_seq;
+    }
+
+    fn observed_uncontended_get(&self, idx: usize, seq: u64) -> bool {
+        let history = self.lock_path(idx);
+        !history.contended && history.last_get_seq == Some(seq)
+    }
+
+    fn is_sole_active_step(&self, idx: usize) -> bool {
+        self.lock_path(idx).active_steps == 1
+    }
+
+    fn verify_answer(&self, idx: usize, answer: &GetResult, floor: u64, allow_empty: bool) {
+        let expected = self.verify_meta(idx, &answer.meta, floor, "get_opts");
+        // An If-Match body read can use a caller hint (`open_listed`) before any attribute
+        // observation; regressions where a `Verified` If-Match body read drops its attribute
+        // HEAD are covered by `attributes_and_bytes_are_of_one_version_when_the_file_changed_behind_the_cache`.
+        if allow_empty && answer.attributes.is_empty() {
             return;
-        };
-        let (seq, expected_size) = {
-            let hist = self.lock_path(path_idx);
-            let seq = *hist
-                .seq_by_etag
-                .get(e_tag)
-                .expect("returned e_tag must match a version written to ChaosObjectStore");
-            let rec = hist.by_seq.get(&seq).expect("recorded seq exists");
-            (seq, rec.meta.size)
-        };
+        }
         assert_eq!(
-            meta.size, expected_size,
-            "{context}: ObjectMeta size mismatch for e_tag {e_tag}"
-        );
-        assert!(
-            seq >= floor_meta_seq,
-            "{context}: stale retired metadata observed on path {path_idx}: got seq {seq} (e_tag {e_tag}), floor was {floor_meta_seq}"
+            answer.attributes, expected,
+            "wrong attributes on path {idx}"
         );
     }
 
@@ -443,7 +487,9 @@ impl LinearizabilityOracle {
         let was_local = hist.last_origin == Some(MutationOrigin::LocalCache);
         let bytes = hist.current_seq.map(|seq| {
             let rec = hist.by_seq.get(&seq).expect("current seq recorded");
-            self.catalog.payload(path_idx, rec.catalog_ver).clone()
+            self.catalog()
+                .payload(rec.payload.path_idx, rec.payload.version)
+                .clone()
         });
         (bytes, was_local)
     }
@@ -686,6 +732,33 @@ impl ChaosObjectStore {
             .meta
     }
 
+    // Only metadata changes between revisions with the same InMemory ETag.
+    fn rollback(&self, idx: usize, original: VersionRecord) -> Option<u64> {
+        let _io = self.lock_backing();
+        let oracle = self.oracle.as_ref().unwrap();
+        let current = oracle.current(idx)?;
+        if current.meta.e_tag != original.meta.e_tag || current.meta == original.meta {
+            return None;
+        }
+        assert_eq!(current.payload, original.payload);
+        oracle.record_store_put(idx, original, MutationOrigin::Rollback);
+        Some(oracle.highest_seq(idx))
+    }
+
+    fn change_encoding(&self, idx: usize) {
+        let _io = self.lock_backing();
+        let oracle = self.oracle.as_ref().unwrap();
+        if let Some(mut record) = oracle.current(idx) {
+            let gzip = Attributes::from_iter([(Attribute::ContentEncoding, "gzip")]);
+            record.attributes = if record.attributes == gzip {
+                Attributes::from_iter([(Attribute::ContentEncoding, "zstd")])
+            } else {
+                gzip
+            };
+            oracle.record_store_put(idx, record, MutationOrigin::ExternalBehind);
+        }
+    }
+
     fn apply_put_inner(
         &self,
         location: &Path,
@@ -712,13 +785,23 @@ impl ChaosObjectStore {
         if let Some(ref oracle) = self.oracle
             && let Some(path_idx) = oracle.catalog().path_index(location)
         {
-            let meta = self
+            let answer = self
                 .inner
                 .get_opts(location, GetOptions::new().with_head(true))
                 .now_or_never()
-                .expect("InMemory head is immediate")?
-                .meta;
-            oracle.record_store_put(path_idx, meta, &sample, origin);
+                .expect("InMemory head is immediate")?;
+            let catalog_ver = oracle
+                .catalog()
+                .decode_catalog_version(path_idx, 0, &sample);
+            oracle.record_store_put(
+                path_idx,
+                VersionRecord {
+                    payload: catalog_ver,
+                    meta: answer.meta,
+                    attributes: answer.attributes,
+                },
+                origin,
+            );
         }
         Ok(put_res)
     }
@@ -941,10 +1024,31 @@ impl ObjectStore for ChaosObjectStore {
             use futures_util::FutureExt;
 
             let _io = self.lock_backing();
-            self.inner
+            // InMemory owns the bytes and ETag. The workload supplies a logical clock
+            // and metadata revisions that do not change either of them.
+            let mut options = options;
+            let revision = self.oracle.as_ref().and_then(|oracle| {
+                let idx = oracle.catalog().path_index(location)?;
+                Some((oracle, idx, oracle.current(idx)?))
+            });
+            if let Some((_, _, record)) = &revision {
+                options.check_preconditions(&record.meta)?;
+                options.if_modified_since = None;
+                options.if_unmodified_since = None;
+            }
+            let mut answer = self
+                .inner
                 .get_opts(location, options)
                 .now_or_never()
-                .expect("InMemory get_opts is immediate")?
+                .expect("InMemory get_opts is immediate")?;
+            if let Some((oracle, idx, record)) = revision {
+                if !head {
+                    oracle.note_store_get(idx);
+                }
+                answer.meta = record.meta;
+                answer.attributes = record.attributes;
+            }
+            answer
         };
 
         if chaos {
@@ -1052,6 +1156,7 @@ impl ObjectStore for ChaosObjectStore {
         let prefix_owned = prefix.cloned();
         let inner = self.inner.clone();
         let backing_io = Arc::clone(&self.backing_io);
+        let oracle = self.oracle.clone();
         stream::once(async move {
             if entry_polls > 0 {
                 ChaosYield::polls(entry_polls).await;
@@ -1062,6 +1167,12 @@ impl ObjectStore for ChaosObjectStore {
                 let _io = backing_io.lock().unwrap_or_else(PoisonError::into_inner);
                 inner
                     .list(prefix_owned.as_ref())
+                    .map_ok(|mut meta| {
+                        if let Some(oracle) = &oracle {
+                            oracle.apply_revision_to_listing(&mut meta);
+                        }
+                        meta
+                    })
                     .collect::<Vec<_>>()
                     .now_or_never()
                     .expect("InMemory list is immediate")
@@ -1087,10 +1198,17 @@ impl ObjectStore for ChaosObjectStore {
             use futures_util::FutureExt;
 
             let _io = self.lock_backing();
-            self.inner
+            let mut listed = self
+                .inner
                 .list_with_delimiter(prefix)
                 .now_or_never()
-                .expect("InMemory list_with_delimiter is immediate")?
+                .expect("InMemory list_with_delimiter is immediate")?;
+            if let Some(oracle) = &self.oracle {
+                for meta in &mut listed.objects {
+                    oracle.apply_revision_to_listing(meta);
+                }
+            }
+            listed
         };
         if chaos {
             ChaosYield::polls(self.rng.below(3)).await;
@@ -1104,13 +1222,35 @@ impl ObjectStore for ChaosObjectStore {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        use futures_util::FutureExt;
+        let chaos = self.chaos_enabled.load(Ordering::Acquire);
+        if chaos {
+            ChaosYield::polls(self.rng.below(2)).await;
+        }
+        let res = {
+            use futures_util::FutureExt;
 
-        let _io = self.lock_backing();
-        self.inner
-            .copy_opts(from, to, options)
-            .now_or_never()
-            .expect("InMemory copy_opts is immediate")
+            let _io = self.lock_backing();
+            self.inner
+                .copy_opts(from, to, options)
+                .now_or_never()
+                .expect("InMemory copy_opts is immediate")?;
+            if let Some(oracle) = &self.oracle {
+                let mut record = oracle
+                    .current(oracle.catalog().path_index(from).unwrap())
+                    .unwrap();
+                record.meta = self.inner.head(to).now_or_never().unwrap()?;
+                oracle.record_store_put(
+                    oracle.catalog().path_index(to).unwrap(),
+                    record,
+                    MutationOrigin::LocalCache,
+                );
+            }
+            Ok(())
+        };
+        if chaos {
+            ChaosYield::polls(self.rng.below(2)).await;
+        }
+        res
     }
 }
 
@@ -1286,7 +1426,8 @@ impl ChaosWorkload {
             let chaos = Arc::clone(&self.chaos);
             let oracle = Arc::clone(&self.oracle);
             handles.push(thread::spawn(move || {
-                let runner = ChaosWorker {
+                let mut runner = ChaosWorker {
+                    retained: None,
                     worker_id,
                     rng: ChaosRng::new(seed.wrapping_add(1 + worker_id as u64)),
                     exec: HostileExecutor::new().with_poll_lock(worker_id == hostile_worker),
@@ -1336,7 +1477,8 @@ impl ChaosWorkload {
             let chaos = Arc::clone(&self.chaos);
             let oracle = Arc::clone(&self.oracle);
             handles.push(thread::spawn(move || {
-                let runner = ChaosWorker {
+                let mut runner = ChaosWorker {
+                    retained: None,
                     worker_id,
                     rng: ChaosRng::new(seed.wrapping_add(1 + worker_id as u64)),
                     exec: HostileExecutor::new().with_poll_lock(worker_id == hostile_worker),
@@ -1345,6 +1487,9 @@ impl ChaosWorkload {
                 };
                 for step in 0..steps_per_worker {
                     if worker_id == 0 && step == takeover_step {
+                        // Drop any retained handle first so its `Arc<T4Caching>` does not keep the
+                        // outgoing owner instance alive across shared-cache takeover.
+                        runner.retained = None;
                         let dropped_owner = owner_slot
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -1408,8 +1553,15 @@ impl ChaosWorkload {
 
         let verifier = HostileExecutor::new();
 
-        // Stage A: Before any external-mutation revalidation, every path whose latest store
-        // mutation was a local `cache.put` or `cache.delete` must ALREADY match the backing store.
+        let read_current = |idx| {
+            let path = self.oracle.catalog().path(idx);
+            let answer = verifier.drive(store.get(path)).unwrap();
+            self.oracle
+                .verify_answer(idx, &answer, self.oracle.highest_seq(idx), false);
+            verifier.drive(answer.bytes()).unwrap()
+        };
+
+        // Local writes, copies and deletes must agree with the store before revalidation.
         for path_idx in 0..VersionCatalog::NUM_PATHS {
             let path = self.oracle.catalog().path(path_idx);
             let (expected, latest_was_local) = self.oracle.current_expected(path_idx);
@@ -1418,14 +1570,10 @@ impl ChaosWorkload {
             }
             match expected {
                 Some(expected_bytes) => {
-                    let got = verifier
-                        .drive(async { store.get(path).await?.bytes().await })
-                        .unwrap_or_else(|err| {
-                            panic!("local put path {path} failed post-chaos read: {err}")
-                        });
                     assert_eq!(
-                        got, expected_bytes,
-                        "local put path {path} diverged from backing store"
+                        read_current(path_idx),
+                        expected_bytes,
+                        "local mutation on {path}"
                     );
                 }
                 None => {
@@ -1465,9 +1613,7 @@ impl ChaosWorkload {
 
             match backing {
                 Some(expected_bytes) => {
-                    let full = verifier
-                        .drive(async { store.get(path).await?.bytes().await })
-                        .unwrap_or_else(|err| panic!("final get({path}) failed: {err}"));
+                    let full = read_current(path_idx);
                     assert_eq!(full, expected_bytes, "final full read mismatch on {path}");
 
                     let sub_end = (expected_bytes.len() as u64).min(4096);
@@ -1496,7 +1642,21 @@ impl ChaosWorkload {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Condition {
+    Match,
+    NoneMatch,
+    ModifiedSince,
+}
+
+struct RetainedRead {
+    idx: usize,
+    handle: FileHandle,
+    original: VersionRecord,
+}
+
 struct ChaosWorker {
+    retained: Option<RetainedRead>,
     worker_id: usize,
     rng: ChaosRng,
     exec: HostileExecutor,
@@ -1512,23 +1672,26 @@ impl ChaosWorker {
         idx: usize,
         candidate: ObjectMeta,
         head: bool,
-        if_match: bool,
-    ) {
+        condition: Condition,
+    ) -> bool {
         let path = self.oracle.catalog().path(idx);
         let (bytes_floor, meta_floor) = self.oracle.floors(actor, idx);
         let tag = candidate.e_tag.unwrap();
+        let if_match = condition == Condition::Match;
         let opts = GetOptions {
             head,
             if_match: if_match.then(|| tag.clone()),
-            if_none_match: (!if_match).then(|| tag.clone()),
+            if_none_match: (condition == Condition::NoneMatch).then(|| tag.clone()),
+            if_modified_since: (condition == Condition::ModifiedSince)
+                .then_some(candidate.last_modified),
             range: (!head).then_some(GetRange::Bounded(0..1024)),
             ..Default::default()
         };
-        match self.exec.drive(store.get_opts(path, opts)) {
+        match self.exec.drive(store.get_opts(path, opts.clone())) {
             Ok(answer) => {
-                assert_eq!(answer.meta.e_tag.as_ref() == Some(&tag), if_match);
+                opts.check_preconditions(&answer.meta).unwrap();
                 self.oracle
-                    .verify_meta(idx, &answer.meta, meta_floor, "conditional metadata");
+                    .verify_answer(idx, &answer, meta_floor, if_match && !head);
                 if !head {
                     let expected_etag = answer.meta.e_tag.clone();
                     match self.exec.drive(answer.bytes()) {
@@ -1545,16 +1708,18 @@ impl ChaosWorker {
                 }
             }
             Err(object_store::Error::NotModified { .. }) if !if_match => {
-                self.oracle.note_condition(actor, idx, &tag, false);
+                self.oracle.note_condition(actor, idx, &opts);
+                return true;
             }
             Err(object_store::Error::Precondition { .. }) if if_match => {
-                self.oracle.note_condition(actor, idx, &tag, true);
+                self.oracle.note_condition(actor, idx, &opts);
             }
             Err(err) => Self::assert_allowed_transient_error(err),
         }
+        false
     }
 
-    fn read_listed(&self, handle: &FileHandle, idx: usize, floor: u64) {
+    fn read_handle(&self, handle: &FileHandle, idx: usize, floor: u64) -> bool {
         let check = |bytes: &Bytes| {
             self.oracle.verify_read_bytes(
                 idx,
@@ -1562,15 +1727,7 @@ impl ChaosWorker {
                 handle.meta().e_tag.as_deref(),
                 bytes,
                 floor,
-                "open_listed",
-            );
-            // A verified entry can supersede the caller's hint. Check the actual handle.
-            let hist = self.oracle.lock_path(idx);
-            let seq = hist.seq_by_etag[handle.meta().e_tag.as_ref().unwrap()];
-            let version = hist.by_seq[&seq].catalog_ver;
-            assert_eq!(
-                bytes,
-                &self.oracle.catalog().payload(idx, version).slice(..512)
+                "handle read",
             );
         };
         if let Some(bytes) = handle.try_read_memory(0..512) {
@@ -1578,54 +1735,196 @@ impl ChaosWorker {
         }
         match self.exec.drive(handle.read(0..512, None)) {
             Ok(bytes) => check(&bytes),
-            Err(err) => Self::assert_allowed_transient_error(err),
+            Err(err) => {
+                Self::assert_allowed_transient_error(err);
+                return false;
+            }
         }
         if let Some(bytes) = handle.try_read_memory(0..512) {
             check(&bytes);
         }
+        true
     }
 
-    fn execute_step(&self, store: &T4Caching, actor_id: usize, step: usize) {
+    /// Exercises `copy` / `copy_if_not_exists`, probing both destination invalidation and
+    /// missing-source retirement before and after the operation.
+    fn copy(&self, store: &T4Caching, actor: usize, from: usize, to: usize) {
+        let catalog = self.oracle.catalog();
+        self.head(store, actor, to);
+        let before = self.oracle.highest_seq(to);
+        let source = catalog.path(from);
+        let destination = catalog.path(to);
+        if self.rng.chance(1, 2) {
+            self.head(store, actor, from);
+            self.chaos.delete_behind(source);
+        }
+        let source_before = self.oracle.highest_seq(from);
+        let create = self.rng.chance(1, 2);
+        let result = if create {
+            self.exec
+                .drive(store.copy_if_not_exists(source, destination))
+        } else {
+            self.exec.drive(store.copy(source, destination))
+        };
+        match result {
+            Ok(()) => self.oracle.note_completed_local_mutation(actor, to, before),
+            Err(object_store::Error::NotFound { .. }) => {
+                self.oracle.note_missing_source(actor, from, source_before);
+            }
+            Err(object_store::Error::AlreadyExists { .. }) if create => {}
+            Err(error) => Self::assert_allowed_transient_error(error),
+        }
+        self.head(store, actor, from);
+        self.head(store, actor, to);
+    }
+
+    fn head(&self, store: &T4Caching, actor: usize, idx: usize) {
+        let floor = self.oracle.floors(actor, idx).1;
+        match self.exec.drive(store.head(self.oracle.catalog().path(idx))) {
+            Ok(meta) => {
+                self.oracle.verify_meta(idx, &meta, floor, "chaos head");
+            }
+            Err(error) => Self::assert_allowed_transient_error(error),
+        }
+    }
+
+    /// Captures an `OpenCachedFile` handle on `A`, then shifts the live `KnownFiles` slot to `B`
+    /// with the same `(e_tag, size)` and a different `ContentEncoding`.
+    fn retain(&mut self, store: &T4Caching, actor: usize, idx: usize) {
+        let path = self.oracle.catalog().path(idx);
+        let (_, payload) = self.oracle.allocate_next_payload(idx);
+        self.chaos.write_behind(path, payload);
+        let Some(original) = self.oracle.current(idx) else {
+            return;
+        };
+        self.conditional_read(
+            store,
+            actor,
+            idx,
+            original.meta.clone(),
+            true,
+            Condition::Match,
+        );
+        match self.exec.drive(store.open(path)) {
+            Ok(handle) if handle.meta() == &original.meta => {
+                self.retained = Some(RetainedRead {
+                    idx,
+                    handle,
+                    original: original.clone(),
+                });
+                self.chaos.change_encoding(idx);
+                self.conditional_read(store, actor, idx, original.meta, true, Condition::Match);
+            }
+            Ok(_) => {}
+            Err(error) => Self::assert_allowed_transient_error(error),
+        }
+    }
+
+    /// Rolls attributes back to `A`, reads through the retained handle, and verifies a follow-up
+    /// `HEAD` observes the rolled-back attributes once an uncontended inner-store `GET` completed.
+    fn resume(&self, store: &T4Caching, actor: usize, retained: RetainedRead) {
+        let RetainedRead {
+            idx,
+            handle,
+            original,
+        } = retained;
+        let path = self.oracle.catalog().path(idx);
+        let rollback = self.chaos.rollback(idx, original);
+        let (bytes, meta) = self.oracle.floors(actor, idx);
+        let success = self.read_handle(&handle, idx, bytes);
+        // A warm handle can return cached bytes without a new observation.
+        let floor = rollback
+            .filter(|&seq| success && self.oracle.observed_uncontended_get(idx, seq))
+            .unwrap_or(meta);
+        match self
+            .exec
+            .drive(store.get_opts(path, GetOptions::new().with_head(true)))
+        {
+            Ok(answer) => self.oracle.verify_answer(idx, &answer, floor, false),
+            Err(error) => Self::assert_allowed_transient_error(error),
+        }
+    }
+
+    /// Exercises `If-Modified-Since` 304 retirement when warm payload bytes survive `KnownFiles`
+    /// FIFO eviction and an unverified caller hint supplies the newest ETag.
+    fn timestamp_read(&self, store: &T4Caching, actor: usize, idx: usize) {
+        let catalog = self.oracle.catalog();
+        let path = catalog.path(idx);
+        // Warm a fresh version before metadata eviction. A caller can also supply an older hint.
+        let (_, warm) = self.oracle.allocate_next_payload(idx);
+        self.chaos.write_behind(path, warm);
+        let warm_meta = self.oracle.pick_known_meta(idx, true);
+        self.conditional_read(store, actor, idx, warm_meta.clone(), true, Condition::Match);
+        let hint = self.oracle.pick_known_meta(idx, self.rng.chance(1, 2));
+        let warm_handle = store.open_listed(warm_meta);
+        self.read_handle(&warm_handle, idx, self.oracle.floors(actor, idx).0);
+        // Other paths can evict metadata while the payload stays warm.
+        for offset in 1..VersionCatalog::NUM_PATHS {
+            let other = (idx + offset) % VersionCatalog::NUM_PATHS;
+            store.open_listed(self.oracle.pick_known_meta(other, true));
+        }
+        let handle = store.open_listed(hint.clone());
+        let (_, payload) = self.oracle.allocate_next_payload(idx);
+        self.chaos.write_behind(path, payload);
+        let before = self.oracle.highest_seq(idx);
+        let latest = self.oracle.pick_known_meta(idx, true);
+        // White-box check: once the external overwrite completes with no overlapping step on
+        // `idx`, `can_read_cache(&latest)` is true only when `latest` has NOT been installed as
+        // `Verified` (a caller hint alone cannot verify it), so a timestamp-only 304 must retire
+        // any older cached version.
+        let lacks_verified_latest =
+            self.oracle.is_sole_active_step(idx) && store.can_read_cache(&latest);
+        let rejected =
+            self.conditional_read(store, actor, idx, latest, false, Condition::ModifiedSince);
+        // A verified entry can preserve its own bytes on a timestamp-only 304.
+        let floor = if rejected && lacks_verified_latest {
+            before
+        } else {
+            self.oracle.floors(actor, idx).0
+        };
+        self.read_handle(&warm_handle, idx, floor);
+        self.read_handle(&handle, idx, floor);
+        self.conditional_read(store, actor, idx, hint, false, Condition::Match);
+    }
+
+    fn execute_step(&mut self, store: &T4Caching, actor_id: usize, step: usize) {
         // Start on one path so even short schedules race a cold HEAD and LIST
         // against caller hints and conditional responses. Other workers then mix in writes.
         let (path_idx, op) = match (step, self.worker_id) {
             (0, 0) => (0, 5),
             (0, 1) => (0, 4),
-            (0, 2) => {
-                let (_, payload) = self.oracle.allocate_next_payload(0);
-                self.chaos
-                    .write_behind(self.oracle.catalog().path(0), payload);
-                let first = self.oracle.pick_known_meta(0, false);
-                let latest = self.oracle.pick_known_meta(0, true);
-                for (head, hint) in [(true, &latest), (false, &first)] {
-                    let (floor, _) = self.oracle.floors(actor_id, 0);
-                    let handle = store.open_listed(hint.clone());
-                    self.conditional_read(store, actor_id, 0, first.clone(), head, true);
-                    self.conditional_read(store, actor_id, 0, latest.clone(), head, false);
-                    self.read_listed(&handle, 0, floor);
-                }
-                (0, 4)
+            (0, 2) => (0, 17),
+            _ if self.retained.is_some() && self.rng.chance(3, 4) => {
+                (self.retained.as_ref().unwrap().idx, 18)
             }
             _ => (
                 (self.rng.below(VersionCatalog::NUM_PATHS) + step) % VersionCatalog::NUM_PATHS,
-                self.rng.below(13),
+                self.rng.below(17),
             ),
         };
         let path = self.oracle.catalog().path(path_idx).clone();
 
+        // A racing observation can fence a GET or keep a verified ETag on a 304.
+        // Track overlap without serialization. Lists and copies can affect other paths.
+        let touched = || {
+            (0..VersionCatalog::NUM_PATHS)
+                .filter(|&idx| idx == path_idx || matches!(op, 5 | 12 | 13))
+        };
+        for idx in touched() {
+            self.oracle.enter_step(idx);
+        }
         match op {
             // 0: Full `get`
             0 => {
                 let (floor_bytes, floor_meta) = self.oracle.floors(actor_id, path_idx);
                 let res = self.exec.drive(async {
                     let ans = store.get(&path).await?;
+                    self.oracle.verify_answer(path_idx, &ans, floor_meta, false);
                     let meta = ans.meta.clone();
                     let bytes = ans.bytes().await?;
                     Ok::<_, object_store::Error>((meta, bytes))
                 });
                 if let Ok((meta, bytes)) = res {
-                    self.oracle
-                        .verify_meta(path_idx, &meta, floor_meta, "chaos get meta");
                     self.oracle.verify_read_bytes(
                         path_idx,
                         None,
@@ -1638,14 +1937,20 @@ impl ChaosWorker {
                     Self::assert_allowed_transient_error(res.unwrap_err());
                 }
             }
-            1 => self.conditional_read(
-                store,
-                actor_id,
-                path_idx,
-                self.oracle.pick_known_meta(path_idx, self.rng.chance(1, 2)),
-                self.rng.chance(1, 2),
-                self.rng.chance(1, 2),
-            ),
+            1 => {
+                self.conditional_read(
+                    store,
+                    actor_id,
+                    path_idx,
+                    self.oracle.pick_known_meta(path_idx, self.rng.chance(1, 2)),
+                    self.rng.chance(1, 2),
+                    [
+                        Condition::Match,
+                        Condition::NoneMatch,
+                        Condition::ModifiedSince,
+                    ][self.rng.below(3)],
+                );
+            }
             // 2: `get_range` (including ranges crossing 1 MiB when file is multi-block)
             2 => {
                 let (floor_bytes, _) = self.oracle.floors(actor_id, path_idx);
@@ -1698,17 +2003,7 @@ impl ChaosWorker {
                     Err(err) => Self::assert_allowed_transient_error(err),
                 }
             }
-            // 4: `head`
-            4 => {
-                let (_, floor_meta) = self.oracle.floors(actor_id, path_idx);
-                match self.exec.drive(store.head(&path)) {
-                    Ok(meta) => {
-                        self.oracle
-                            .verify_meta(path_idx, &meta, floor_meta, "chaos head");
-                    }
-                    Err(err) => Self::assert_allowed_transient_error(err),
-                }
-            }
+            4 => self.head(store, actor_id, path_idx),
             // 5: `list` (and occasionally `list_with_delimiter`)
             5 => {
                 let floors: [u64; VersionCatalog::NUM_PATHS] =
@@ -1774,7 +2069,7 @@ impl ChaosWorker {
             7 => {
                 let (floor, _) = self.oracle.floors(actor_id, path_idx);
                 let hint = self.oracle.pick_known_meta(path_idx, self.rng.chance(1, 2));
-                self.read_listed(&store.open_listed(hint), path_idx, floor);
+                self.read_handle(&store.open_listed(hint), path_idx, floor);
             }
             // 8: Local `store.put` (with attributes half the time)
             8 => {
@@ -1839,7 +2134,51 @@ impl ChaosWorker {
                         .cancel_after_polls(store.list(None).try_collect::<Vec<_>>(), polls);
                 }
             }
+            13 => {
+                let to = (path_idx + 1 + self.rng.below(VersionCatalog::NUM_PATHS - 1))
+                    % VersionCatalog::NUM_PATHS;
+                self.copy(store, actor_id, path_idx, to);
+            }
+            14 => self.retain(store, actor_id, path_idx),
+            15 => self.timestamp_read(store, actor_id, path_idx),
+            16 => self.chaos.change_encoding(path_idx),
+            17 => {
+                let (_, payload) = self.oracle.allocate_next_payload(0);
+                self.chaos
+                    .write_behind(self.oracle.catalog().path(0), payload);
+                let first = self.oracle.pick_known_meta(0, false);
+                let latest = self.oracle.pick_known_meta(0, true);
+                for (head, hint) in [(true, &latest), (false, &first)] {
+                    let (floor, _) = self.oracle.floors(actor_id, 0);
+                    let handle = store.open_listed(hint.clone());
+                    self.conditional_read(
+                        store,
+                        actor_id,
+                        0,
+                        first.clone(),
+                        head,
+                        Condition::Match,
+                    );
+                    self.conditional_read(
+                        store,
+                        actor_id,
+                        0,
+                        latest.clone(),
+                        head,
+                        Condition::NoneMatch,
+                    );
+                    self.read_handle(&handle, 0, floor);
+                }
+                self.head(store, actor_id, path_idx);
+            }
+            18 => {
+                let retained = self.retained.take().unwrap();
+                self.resume(store, actor_id, retained);
+            }
             _ => unreachable!(),
+        }
+        for idx in touched() {
+            self.oracle.leave_step(idx);
         }
     }
 
@@ -2093,7 +2432,13 @@ fn chaos_proxy_contract_violations_and_mid_stream_errors_never_poison_cache() {
                 .drive(async { store.get(&path).await?.bytes().await })
                 .expect("fault-free read after proxy errors must succeed");
             assert_eq!(clean_v1, v1);
-            assert_eq!(catalog.decode_catalog_version(0, 0, &clean_v1), 1);
+            assert_eq!(
+                catalog.decode_catalog_version(0, 0, &clean_v1),
+                PayloadId {
+                    path_idx: 0,
+                    version: 1
+                }
+            );
             AtRestCheck::verify(&store);
 
             // 5. Mid-`get_ranges` ETag change across sub-ranges:
@@ -2164,7 +2509,7 @@ impl ChaosWorkload {
             for seed in ChaosSeedConfig::explicit_seeds()
                 .unwrap_or_else(|| vec![ChaosSeedConfig::DEFAULT_SEED])
             {
-                scenario(seed, 18);
+                scenario(seed, 64);
             }
         });
     }
