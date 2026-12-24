@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::*;
 use crate::cache::storage::disk::CacheFileOwner;
 use crate::cache::storage::persistence::{CommittedLogPrefixes, PersistenceLog};
@@ -306,6 +308,91 @@ fn paths_can_arrive_out_of_id_order_but_ids_never_repeat() {
     assert_eq!(replayed.versions()[0].blocks(), &[(0, ChunkId::new(1))]);
 }
 
+/// Naive independent transition oracle for `DiskLog::replay` (`LogBase`).
+///
+/// Tracks the latest version ID assigned to each path, each chunk's `(version_id, block_index)`
+/// owner, and the `next_id` high-water mark directly without calling production `DiskLog::replay`.
+struct ReferenceReplayModel {
+    next_id: u64,
+    versions: BTreeMap<u64, (Box<str>, FileVersion)>,
+    latest_path: BTreeMap<Box<[u8]>, u64>,
+    chunks: BTreeMap<u32, (u64, u32)>,
+}
+
+impl ReferenceReplayModel {
+    fn from_base(base: &LogBase) -> Self {
+        let mut versions = BTreeMap::new();
+        let mut latest_path = BTreeMap::new();
+        let mut chunks = BTreeMap::new();
+        for entry in base.versions() {
+            let id = entry.version().id().get();
+            let path: Box<[u8]> = entry.path().into();
+            versions.insert(id, (entry.e_tag().into(), entry.version()));
+            latest_path.insert(path, id);
+            for &(index, chunk) in entry.blocks() {
+                chunks.insert(chunk.index(), (id, index));
+            }
+        }
+        Self {
+            next_id: base.next_id(),
+            versions,
+            latest_path,
+            chunks,
+        }
+    }
+
+    fn apply(&mut self, entry: &LogEntry) {
+        match entry {
+            LogEntry::Path(version) => {
+                let id = version.version().id().get();
+                self.next_id = self.next_id.max(id + 1);
+                let path: Box<[u8]> = version.path().into();
+                self.versions
+                    .insert(id, (version.e_tag().into(), version.version()));
+                self.latest_path.insert(path, id);
+            }
+            LogEntry::Add {
+                version,
+                index,
+                chunk,
+            } => {
+                self.chunks.insert(*chunk, (*version, *index));
+            }
+            LogEntry::Free(chunk) => {
+                self.chunks.remove(chunk);
+            }
+        }
+    }
+
+    fn expected_base(&self) -> LogBase {
+        let versions = self
+            .latest_path
+            .iter()
+            .filter_map(|(path, &latest_id)| {
+                let mut blocks: Vec<(u32, ChunkId)> = self
+                    .chunks
+                    .iter()
+                    .filter_map(|(&chunk, &(ver, block))| {
+                        (ver == latest_id).then_some((block, ChunkId::new(chunk)))
+                    })
+                    .collect();
+                if blocks.is_empty() {
+                    return None;
+                }
+                blocks.sort_unstable_by_key(|&(block, _)| block);
+                let (e_tag, file_version) = &self.versions[&latest_id];
+                Some(VersionOnDisk::new(
+                    path.clone(),
+                    e_tag.clone(),
+                    *file_version,
+                    blocks,
+                ))
+            })
+            .collect();
+        LogBase::new(self.next_id, versions)
+    }
+}
+
 struct GeneratedLog {
     bytes: Vec<u8>,
     prefixes: CommittedLogPrefixes,
@@ -314,13 +401,34 @@ struct GeneratedLog {
 impl GeneratedLog {
     const CHUNKS: usize = 4;
 
+    fn pick_unused_id(
+        minimum_new_id: u64,
+        high_water: u64,
+        used_ids: &BTreeSet<u64>,
+        u: &mut arbtest::arbitrary::Unstructured<'_>,
+    ) -> arbtest::arbitrary::Result<u64> {
+        let window_end = high_water.saturating_add(3);
+        let unused: Vec<u64> = (minimum_new_id..=window_end)
+            .filter(|id| !used_ids.contains(id))
+            .collect();
+        Ok(unused[u.choose_index(unused.len())?])
+    }
+
     fn generate(
         fixture: &LogFixture,
         u: &mut arbtest::arbitrary::Unstructured<'_>,
     ) -> arbtest::arbitrary::Result<Self> {
+        let sample = LogFixture::sample_base();
+        let minimum_new_id = sample.next_id();
+        let mut model = ReferenceReplayModel::from_base(&sample);
         let mut bytes = fixture.base();
-        let mut prefixes = CommittedLogPrefixes::new(bytes.len(), Some(LogFixture::sample_base()));
-        let mut next_id = 3u64;
+        assert_eq!(
+            fixture.replay(&bytes).as_ref(),
+            Some(&model.expected_base())
+        );
+        let mut prefixes = CommittedLogPrefixes::new(bytes.len(), Some(model.expected_base()));
+
+        let mut used_ids: BTreeSet<u64> = BTreeSet::from([1]);
         let mut versions: Vec<(u64, u32)> = vec![(1, 2)];
         let mut chunks: [Option<(u64, u32)>; Self::CHUNKS] = [Some((1, 0)), None, None, None];
         let paths: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
@@ -332,8 +440,8 @@ impl GeneratedLog {
             for _ in 0..entry_count {
                 let entry = match u.int_in_range(0..=2)? {
                     0 => {
-                        let id = next_id + u.int_in_range(0..=2)?;
-                        next_id = id + 1;
+                        let id = Self::pick_unused_id(minimum_new_id, model.next_id, &used_ids, u)?;
+                        used_ids.insert(id);
                         let blocks = u.int_in_range(1..=3)?;
                         let path = paths[u.int_in_range(0..=paths.len() - 1)?];
                         versions.push((id, blocks));
@@ -370,8 +478,9 @@ impl GeneratedLog {
                                 chunk: chunk as u32,
                             }
                         } else {
-                            let id = next_id;
-                            next_id += 1;
+                            let id =
+                                Self::pick_unused_id(minimum_new_id, model.next_id, &used_ids, u)?;
+                            used_ids.insert(id);
                             versions.push((id, 1));
                             LogFixture::path(id, b"fallback")
                         }
@@ -387,20 +496,36 @@ impl GeneratedLog {
                             chunks[chunk] = None;
                             LogEntry::Free(chunk as u32)
                         } else {
-                            let id = next_id;
-                            next_id += 1;
+                            let id =
+                                Self::pick_unused_id(minimum_new_id, model.next_id, &used_ids, u)?;
+                            used_ids.insert(id);
                             versions.push((id, 1));
                             LogFixture::path(id, b"fallback")
                         }
                     }
                 };
+                model.apply(&entry);
                 entries.push(entry);
             }
             bytes.extend(DiskLog::record(&entries));
-            let state = fixture
+            let expected = model.expected_base();
+            let replayed = fixture
                 .replay(&bytes)
                 .expect("generated valid multi-record log must replay");
-            prefixes.push_valid(bytes.len(), state);
+            assert_eq!(
+                replayed, expected,
+                "DiskLog::replay disagreed with independent ReferenceReplayModel"
+            );
+            assert_eq!(
+                LogBase::decode(
+                    &replayed.encode(fixture.file.layout()),
+                    fixture.file.layout()
+                )
+                .as_ref(),
+                Some(&expected),
+                "compacted LogBase round-trip disagreed with ReferenceReplayModel"
+            );
+            prefixes.push_valid(bytes.len(), expected);
         }
 
         Ok(Self { bytes, prefixes })

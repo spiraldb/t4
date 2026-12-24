@@ -43,29 +43,37 @@ impl FileSystem {
                 return Err(io::Error::last_os_error().into());
             }
         }
-        Ok(OpenFile(file))
+        Ok(OpenFile { file, direct_io })
     }
 
+    #[cfg(unix)]
     pub(crate) fn open_existing(&self, path: &Path, writable: bool) -> io::Result<OpenFile> {
         let file = File::options().read(true).write(writable).open(path)?;
-        Ok(OpenFile(file))
+        Ok(OpenFile {
+            file,
+            direct_io: false,
+        })
     }
 
-    /// Creates or truncates `path`, writes `bytes`, and returns a read-append handle to that
-    /// exact inode so it stays readable for compaction and appendable across `rename`.
+    /// Unlinks any existing entry at `path`, creates a fresh regular file with `create_new(true)`
+    /// (never following symlinks), writes `bytes`, and returns a read-append handle to that exact
+    /// inode so it stays readable for compaction and appendable across `rename`.
     pub(crate) fn write_and_open_read_append(
         &self,
         path: &Path,
         bytes: &[u8],
     ) -> io::Result<OpenFile> {
+        let _ = std::fs::remove_file(path);
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
-            .create(true)
+            .create_new(true)
             .open(path)?;
-        file.set_len(0)?;
         file.write_all(bytes)?;
-        Ok(OpenFile(file))
+        Ok(OpenFile {
+            file,
+            direct_io: false,
+        })
     }
 
     pub(crate) fn resolve_path(&self, path: &Path) -> io::Result<PathBuf> {
@@ -84,6 +92,44 @@ impl FileSystem {
 
     #[cfg(not(unix))]
     pub(crate) fn file_identity(&self, _path: &Path) -> io::Result<FileIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Follows symlinks at `path` via `stat(2)` without opening a file descriptor.
+    #[cfg(unix)]
+    pub(crate) fn followed_file_identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        let meta = std::fs::metadata(path)?;
+        Ok(FileIdentity::new(meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn followed_file_identity(&self, _path: &Path) -> io::Result<FileIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns `(entry_identity, followed_target_identity_if_symlink)` without opening `path`.
+    #[cfg(unix)]
+    pub(crate) fn path_identities(
+        &self,
+        path: &Path,
+    ) -> io::Result<(FileIdentity, Option<FileIdentity>)> {
+        let meta = std::fs::symlink_metadata(path)?;
+        let entry = FileIdentity::new(meta.dev(), meta.ino());
+        let target = if meta.file_type().is_symlink() {
+            self.followed_file_identity(path)
+                .ok()
+                .filter(|&id| id != entry)
+        } else {
+            None
+        };
+        Ok((entry, target))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn path_identities(
+        &self,
+        _path: &Path,
+    ) -> io::Result<(FileIdentity, Option<FileIdentity>)> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
@@ -156,13 +202,21 @@ impl FileSystem {
 }
 
 #[derive(Debug)]
-pub struct OpenFile(File);
+pub(crate) struct OpenFile {
+    file: File,
+    direct_io: bool,
+}
 
 impl OpenFile {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn is_direct_io(&self) -> bool {
+        self.direct_io
+    }
+
     /// `flock`, not `fcntl`: record locks don't conflict within a process and drop on any close.
     /// A `try_clone` shares it: it is held until every clone closes.
     pub(crate) fn try_lock(&self) -> Result<()> {
-        self.0.try_lock().map_err(|error| match error {
+        self.file.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => Error::Busy,
             TryLockError::Error(error) => Error::Io(error),
         })
@@ -170,61 +224,64 @@ impl OpenFile {
 
     #[cfg(unix)]
     pub(crate) fn unlock(&self) -> io::Result<()> {
-        self.0.unlock()
+        self.file.unlock()
     }
 
     pub(crate) fn size(&self) -> io::Result<u64> {
-        Ok(self.0.metadata()?.len())
+        Ok(self.file.metadata()?.len())
     }
 
     /// Sized, never allocated: the drive gives the file room as blocks are written.
     pub(crate) fn set_size(&self, size: u64) -> io::Result<()> {
-        self.0.set_len(size)
+        self.file.set_len(size)
     }
 
     #[cfg(unix)]
     pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
-        let meta = self.0.metadata()?;
+        let meta = self.file.metadata()?;
         Ok(FileIdentity::new(meta.dev(), meta.ino()))
     }
 
     /// `None` on file systems that keep no creation time.
     pub(crate) fn created(&self) -> Option<Duration> {
-        let created = self.0.metadata().ok()?.created().ok()?;
+        let created = self.file.metadata().ok()?.created().ok()?;
         created.duration_since(UNIX_EPOCH).ok()
     }
 
     /// Under `O_DIRECT`, a page-aligned buffer at a page-aligned offset.
     #[cfg(unix)]
     pub(crate) fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        self.0.read_at(buf, offset)
+        self.file.read_at(buf, offset)
     }
 
     /// Under `O_DIRECT`, page-aligned bytes at a page-aligned offset.
     #[cfg(unix)]
     pub(crate) fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
-        self.0.write_at(bytes, offset)
+        self.file.write_at(bytes, offset)
     }
 
     /// On a file opened to append.
     pub(crate) fn append(&self, bytes: &[u8]) -> io::Result<()> {
-        (&self.0).write_all(bytes)
+        (&self.file).write_all(bytes)
     }
 
     /// What the file's drive has free for a writer that isn't root.
     #[cfg(unix)]
     pub(crate) fn free_bytes(&self) -> io::Result<u64> {
-        let room = rustix::fs::fstatvfs(&self.0)?;
+        let room = rustix::fs::fstatvfs(&self.file)?;
         Ok(room.f_bavail.saturating_mul(room.f_frsize))
     }
 
     pub(crate) fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self(self.0.try_clone()?))
+        Ok(Self {
+            file: self.file.try_clone()?,
+            direct_io: self.direct_io,
+        })
     }
 
     #[cfg(unix)]
     pub(crate) fn is_writable(&self) -> io::Result<bool> {
-        let access = rustix::fs::fcntl_getfl(&self.0)?;
+        let access = rustix::fs::fcntl_getfl(&self.file)?;
         Ok(access & OFlags::RWMODE == OFlags::RDWR)
     }
 }
@@ -250,19 +307,47 @@ impl OpenFile {
 
 impl From<File> for OpenFile {
     fn from(file: File) -> Self {
-        Self(file)
-    }
-}
-
-impl From<OpenFile> for File {
-    fn from(file: OpenFile) -> Self {
-        file.0
+        Self {
+            file,
+            direct_io: false,
+        }
     }
 }
 
 #[cfg(unix)]
 impl AsFd for OpenFile {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
+        self.file.as_fd()
+    }
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::FileSystem;
+
+    #[test]
+    fn write_and_open_read_append_unlinks_symlink_instead_of_following_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        let tmp_log = dir.path().join("t4.log.tmp");
+        std::fs::write(&victim, b"untouched-victim").unwrap();
+        symlink(&victim, &tmp_log).unwrap();
+
+        let fs = FileSystem::default();
+        let handle = fs
+            .write_and_open_read_append(&tmp_log, b"compacted-base")
+            .unwrap();
+        handle.append(b"+tail").unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched-victim");
+        assert!(
+            !std::fs::symlink_metadata(&tmp_log)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&tmp_log).unwrap(), b"compacted-base+tail");
     }
 }

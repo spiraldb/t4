@@ -4,7 +4,7 @@
 //! fuzz targets (`fuzz/`) and property tests (`tests/properties.rs`) share one oracle and one
 //! set of scenario generators.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU8;
 use std::ops::Range;
@@ -17,6 +17,25 @@ pub const BLOCK_SIZE: u64 = 1 << 20;
 
 /// Page alignment granularity in bytes (4 KiB), matching `t4`'s page-offset invariant.
 pub const PAGE_SIZE: u64 = 4096;
+
+/// Verifies `t4`'s 4 KiB page-offset zero-copy pointer alignment contract on non-empty slices.
+pub struct PageAlignment;
+
+impl PageAlignment {
+    pub fn assert_offset(bytes: &[u8], file_offset: u64, context: &str) {
+        if bytes.is_empty() {
+            return;
+        }
+        let ptr_mod = bytes.as_ptr() as u64 % PAGE_SIZE;
+        let offset_mod = file_offset % PAGE_SIZE;
+        assert_eq!(
+            ptr_mod,
+            offset_mod,
+            "{context}: pointer {:p} (mod 4 KiB = {ptr_mod}) disagrees with file offset {file_offset} (mod 4 KiB = {offset_mod})",
+            bytes.as_ptr(),
+        );
+    }
+}
 
 /// Deterministic content identity and byte length for an object version.
 ///
@@ -333,25 +352,38 @@ impl<'a> Arbitrary<'a> for ReadRequest {
 ///
 /// Parameterized by the byte buffer `B` (defaulting to `Vec<u8>`) so callers such as fuzz and
 /// property harnesses can store zero-copy `Bytes` directly without releasing caller pins early.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ReadOutcome<B = Vec<u8>> {
     Bytes { range: Range<u64>, bytes: B },
-    Failed,
+    NotFound,
+    InvalidRange,
+    Precondition,
+    Other,
 }
 
 impl ReadOutcome<Vec<u8>> {
-    /// Convenience constructor for a failed read outcome with the default buffer type.
-    pub const fn failed() -> Self {
-        Self::Failed
+    /// Convenience constructor for a missing-object outcome with the default buffer type.
+    pub const fn not_found() -> Self {
+        Self::NotFound
+    }
+
+    /// Convenience constructor for an invalid-range outcome with the default buffer type.
+    pub const fn invalid_range() -> Self {
+        Self::InvalidRange
+    }
+
+    /// Convenience constructor for a precondition-failure outcome with the default buffer type.
+    pub const fn precondition() -> Self {
+        Self::Precondition
     }
 
     /// Computes the exact expected outcome when reading `range` from `content`.
     pub fn of(content: Option<ObjectContent>, range: &ByteRange) -> Self {
         let Some(content) = content else {
-            return Self::Failed;
+            return Self::NotFound;
         };
         let Some(resolved) = range.resolve(content.size()) else {
-            return Self::Failed;
+            return Self::InvalidRange;
         };
         Self::Bytes {
             bytes: content.bytes(resolved.clone()),
@@ -365,10 +397,10 @@ impl<B: AsRef<[u8]>> ReadOutcome<B> {
     /// expected bytes when the range or success/failure status already disagrees.
     pub fn matches(&self, content: Option<ObjectContent>, range: &ByteRange) -> bool {
         let Some(content) = content else {
-            return matches!(self, Self::Failed);
+            return matches!(self, Self::NotFound);
         };
         match (self, range.resolve(content.size())) {
-            (Self::Failed, None) => true,
+            (Self::InvalidRange, None) => true,
             (
                 Self::Bytes {
                     range: actual_range,
@@ -392,7 +424,10 @@ impl<B: AsRef<[u8]>> fmt::Debug for ReadOutcome<B> {
                     .field("head", &&slice[..slice.len().min(16)])
                     .finish()
             }
-            Self::Failed => f.write_str("Failed"),
+            Self::NotFound => f.write_str("NotFound"),
+            Self::InvalidRange => f.write_str("InvalidRange"),
+            Self::Precondition => f.write_str("Precondition"),
+            Self::Other => f.write_str("Other"),
         }
     }
 }
@@ -550,10 +585,8 @@ impl TierConfig {
             None
         };
         let (max_tracked_paths, active_files) = if u.arbitrary()? {
-            (
-                Some(u.int_in_range(1..=4)?),
-                u.int_in_range(6..=FileName::COUNT)?,
-            )
+            let cap = u.int_in_range(1..=3)?;
+            (Some(cap), u.int_in_range(3.max(cap + 1)..=5)?)
         } else {
             (None, FileName::DEFAULT_ACTIVE_COUNT)
         };
@@ -750,10 +783,18 @@ impl StaleVersion {
 pub struct FileState {
     current: Option<ObjectContent>,
     current_etag: Option<String>,
+    /// Whether `current` may have been observed and cached by `KnownFiles` in the active cache
+    /// instance. Only observed versions become `stale` when overwritten behind the cache's back.
+    observed_by_cache: bool,
     /// Versions (with their optional ETags) overwritten behind the cache's back since the cache
     /// last forgot this path or witnessed a newer version: an un-invalidated `KnownFiles` entry
     /// may still serve them.
     stale: Vec<StaleVersion>,
+    /// Every `(e_tag, size)` ever bound on this logical file.
+    known_versions: HashSet<(String, u64)>,
+    /// Versions `(e_tag, size)` retired by a local adapter mutation (`put`, `delete`, `copy`,
+    /// `rename`) since the last cache restart and not subsequently re-established in the store.
+    locally_retired: HashSet<(String, u64)>,
 }
 
 impl FileState {
@@ -765,8 +806,27 @@ impl FileState {
         self.current_etag.as_deref()
     }
 
+    pub fn is_observed_by_cache(&self) -> bool {
+        self.observed_by_cache
+    }
+
+    pub fn is_locally_retired(&self, e_tag: &str, size: u64) -> bool {
+        self.locally_retired.contains(&(e_tag.to_owned(), size))
+    }
+
     pub fn stale(&self) -> &[StaleVersion] {
         &self.stale
+    }
+
+    fn forget_cached(&mut self) {
+        self.stale.clear();
+        self.observed_by_cache = false;
+    }
+
+    fn retire_local(&mut self) {
+        self.forget_cached();
+        self.locally_retired
+            .extend(self.known_versions.iter().cloned());
     }
 
     pub fn stale_etags(&self) -> impl Iterator<Item = &str> + '_ {
@@ -839,26 +899,36 @@ impl ReferenceStore {
     }
 
     /// Records a write performed through `T4Caching`: invalidates all stale versions and ETags
-    /// for `file`.
+    /// for `file` and marks prior versions as locally retired until re-established.
     pub fn write_through(&mut self, file: FileName, content: Option<ObjectContent>) {
         let state = &mut self.files[file.index()];
+        state.retire_local();
         state.current = content;
         state.current_etag = None;
-        state.stale.clear();
     }
 
     /// Records a write performed directly against the backing store behind `T4Caching`'s back:
-    /// the overwritten version and ETag remain readable until the cache forgets the path,
-    /// witnesses a newer version, or restarts.
+    /// an already-observed version remains readable until the cache forgets the path, witnesses
+    /// a newer version, or restarts, whereas an unobserved version was never cached in `KnownFiles`.
     pub fn write_behind(&mut self, file: FileName, content: Option<ObjectContent>) {
         let state = &mut self.files[file.index()];
+        let was_observed = std::mem::replace(&mut state.observed_by_cache, false);
         let overwritten = std::mem::replace(&mut state.current, content);
         let overwritten_etag = state.current_etag.take();
-        if let Some(content) = overwritten {
+        if was_observed && let Some(content) = overwritten {
             state.stale.push(StaleVersion {
                 content,
                 e_tag: overwritten_etag,
             });
+        }
+    }
+
+    /// Marks `file`'s current version (if any) as potentially observed in `KnownFiles` (for
+    /// example after a partial/cancelled read or an ambiguous `get_range`).
+    pub fn mark_observed(&mut self, file: FileName) {
+        let state = &mut self.files[file.index()];
+        if state.current.is_some() {
+            state.observed_by_cache = true;
         }
     }
 
@@ -872,6 +942,7 @@ impl ReferenceStore {
         let state = &mut self.files[file.index()];
         if state.current_etag.as_deref() == Some(observed_etag) {
             state.stale.clear();
+            state.observed_by_cache = true;
         } else if let Some(pos) = state
             .stale
             .iter()
@@ -888,34 +959,49 @@ impl ReferenceStore {
         let state = &mut self.files[file.index()];
         if state.current.is_none() {
             state.stale.clear();
+            state.observed_by_cache = false;
         }
     }
 
     /// Retires stale versions when a path-based read without returned metadata (such as
-    /// `get_range`) returns bytes that unambiguously witness `current` and could not have been
-    /// answered by any stale version.
+    /// `get_range`) either returns bytes that unambiguously witness `current` or fails with
+    /// `InvalidRange` on a range crossing every stale version's EOF.
     pub fn observe_unambiguous_path_read<B: AsRef<[u8]>>(
         &mut self,
         request: &ReadRequest,
         outcome: &ReadOutcome<B>,
     ) {
-        if !matches!(outcome, ReadOutcome::Bytes { .. }) {
-            return;
-        }
         let state = &mut self.files[request.file().index()];
-        if let Some(current) = state.current
-            && outcome.matches(Some(current), request.range())
-            && !state.stale.iter().any(|stale| {
-                !request.range().crosses_eof(stale.content.size())
-                    && outcome.matches(Some(stale.content), request.range())
-            })
-        {
-            state.stale.clear();
+        let Some(current) = state.current else {
+            return;
+        };
+        state.observed_by_cache = true;
+        match outcome {
+            ReadOutcome::Bytes { .. } => {
+                if outcome.matches(Some(current), request.range())
+                    && !state.stale.iter().any(|stale| {
+                        !request.range().crosses_eof(stale.content.size())
+                            && outcome.matches(Some(stale.content), request.range())
+                    })
+                {
+                    state.stale.clear();
+                }
+            }
+            ReadOutcome::InvalidRange
+                if outcome.matches(Some(current), request.range())
+                    && state
+                        .stale
+                        .iter()
+                        .all(|stale| request.range().crosses_eof(stale.content.size())) =>
+            {
+                state.stale.clear();
+            }
+            _ => {}
         }
     }
 
-    fn forget_stale(&mut self, file: FileName) {
-        self.files[file.index()].stale.clear();
+    fn forget_local(&mut self, file: FileName) {
+        self.files[file.index()].forget_cached();
     }
 
     /// Applies an adapter `copy(from, to)` and reports whether `succeeded` matches the model.
@@ -928,7 +1014,7 @@ impl ReferenceStore {
         if let Some(content) = source {
             self.write_through(to, Some(content));
         } else {
-            self.forget_stale(to);
+            self.forget_local(to);
         }
         succeeded == expected_ok
     }
@@ -943,27 +1029,37 @@ impl ReferenceStore {
             self.write_through(to, Some(content));
             self.write_through(from, None);
         } else {
-            self.forget_stale(to);
-            self.forget_stale(from);
+            self.forget_local(to);
+            self.forget_local(from);
         }
         succeeded == expected_ok
     }
 
-    /// Records a cache restart or rebuild: clears stale versions and ETags for every path because
-    /// a fresh `KnownFiles` must consult the backing store.
+    /// Records a cache restart or rebuild: clears stale versions, cache observations, and local
+    /// retirements for every path because a fresh `KnownFiles` starts empty.
     pub fn restart(&mut self) {
         for state in &mut self.files {
             state.stale.clear();
+            state.observed_by_cache = false;
+            state.locally_retired.clear();
         }
     }
 
     /// Associates the backing store's `e_tag` with `file`'s currently committed version.
+    ///
+    /// If `(e_tag, size)` was previously retired by a local mutation and is now re-established in
+    /// the backing store, clears its local retirement entry.
     pub fn bind_current_etag(&mut self, file: FileName, e_tag: impl Into<String>) {
         let e_tag = e_tag.into();
         if let Some(content) = self.files[file.index()].current {
             self.versions
                 .insert((file.path_str(), e_tag.clone()), content);
-            self.files[file.index()].current_etag = Some(e_tag);
+            let state = &mut self.files[file.index()];
+            state.known_versions.insert((e_tag.clone(), content.size()));
+            state
+                .locally_retired
+                .remove(&(e_tag.clone(), content.size()));
+            state.current_etag = Some(e_tag);
         }
     }
 
@@ -1031,9 +1127,13 @@ impl ReferenceStore {
     /// Returns whether `outcome` is an allowed answer for a read through a `FileHandle` pinned to
     /// `(file, e_tag)`.
     ///
-    /// A pinned handle may never return bytes from a different version. When `e_tag` is still the
-    /// current version in the backing store, reads must match that version exactly; after an
-    /// overwrite or delete, reads may either return the pinned version's cached bytes or fail.
+    /// A pinned handle may never return bytes from a different version. Out-of-bounds or inverted
+    /// ranges fail with `InvalidRange` against the pinned version's size. When `e_tag` was retired
+    /// by a local adapter mutation and not re-established in the backing store, cached hits are
+    /// rejected and the read must fail with `Precondition` or `NotFound`. When `e_tag` is still
+    /// current in the backing store, valid ranges must match that version's bytes; after an
+    /// external overwrite or delete, valid ranges may either return the pinned version's cached
+    /// bytes or fail with `Precondition` / `NotFound`.
     pub fn allows_pinned_read<B: AsRef<[u8]>>(
         &self,
         file: FileName,
@@ -1044,18 +1144,27 @@ impl ReferenceStore {
         let Some(pinned) = self.version(&file.path_str(), e_tag) else {
             return false;
         };
+        if range.resolve(pinned.size()).is_none() {
+            return matches!(outcome, ReadOutcome::InvalidRange);
+        }
+        let state = self.file(file);
+        if state.is_locally_retired(e_tag, pinned.size()) {
+            return matches!(outcome, ReadOutcome::Precondition | ReadOutcome::NotFound);
+        }
         if outcome.matches(Some(pinned), range) {
             return true;
         }
-        let still_current = self.file(file).current_etag() == Some(e_tag);
-        !still_current && matches!(outcome, ReadOutcome::Failed)
+        let still_current = state.current_etag() == Some(e_tag)
+            && state.current().map(ObjectContent::size) == Some(pinned.size());
+        !still_current && matches!(outcome, ReadOutcome::Precondition | ReadOutcome::NotFound)
     }
 
     /// Returns whether `bytes` is an allowed result of `FileHandle::try_read_memory` on a handle
     /// pinned to `(file, e_tag)`.
     ///
-    /// `None` is always allowed (miss, evicted, or invalid range); `Some(bytes)` must match the
-    /// clamped non-empty range of the pinned version exactly.
+    /// `None` is always allowed (miss, evicted, locally retired, or invalid range); `Some(bytes)`
+    /// is rejected if `(e_tag, size)` was locally retired and not re-established, and otherwise
+    /// must match the clamped non-empty range of the pinned version.
     pub fn allows_pinned_memory_hit(
         &self,
         file: FileName,
@@ -1069,6 +1178,9 @@ impl ReferenceStore {
         let Some(pinned) = self.version(&file.path_str(), e_tag) else {
             return false;
         };
+        if self.file(file).is_locally_retired(e_tag, pinned.size()) {
+            return false;
+        }
         let Some(resolved) = ByteRange::Bounded(range).resolve(pinned.size()) else {
             return false;
         };
@@ -1457,40 +1569,54 @@ mod tests {
         let f0 = FileName::new(0);
         let req = ReadRequest::new(f0, ByteRange::Full);
 
-        // Initially missing: only Failed is allowed.
-        assert!(store.allows_path_read(&req, &ReadOutcome::failed()));
+        // Initially missing: only NotFound is allowed (never InvalidRange, Precondition, or Other).
+        assert!(store.allows_path_read(&req, &ReadOutcome::not_found()));
+        assert!(!store.allows_path_read(&req, &ReadOutcome::invalid_range()));
+        assert!(!store.allows_path_read(&req, &ReadOutcome::<Vec<u8>>::Other));
         assert!(store.allows_head_size(f0, None));
 
-        // Adapter write v1.
+        // Adapter write v0 overwritten behind the cache's back BEFORE any cache observation:
+        // v0 was never cached in KnownFiles, so v0 must NOT enter `stale`!
+        let v0 = store.next_content(FileSize::new(48));
+        store.write_through(f0, Some(v0));
+        store.bind_current_etag(f0, "e0");
+        let out_v0 = ReadOutcome::of(Some(v0), &ByteRange::Full);
+
         let v1 = store.next_content(FileSize::new(64));
-        store.write_through(f0, Some(v1));
+        store.write_behind(f0, Some(v1));
         store.bind_current_etag(f0, "e1");
         let out_v1 = ReadOutcome::of(Some(v1), &ByteRange::Full);
+        assert!(
+            !store.allows_path_read(&req, &out_v0),
+            "unobserved v0 must not satisfy a subsequent path read"
+        );
         assert!(store.allows_path_read(&req, &out_v1));
-        assert!(!store.allows_path_read(&req, &ReadOutcome::failed()));
+        assert!(!store.allows_path_read(&req, &ReadOutcome::not_found()));
 
-        // External write v2 behind cache's back: BOTH v1 (stale) and v2 (current) allowed.
+        // Once the cache observes v1, external write v2 behind cache's back leaves BOTH v1 (stale)
+        // and v2 (current) allowed.
+        store.observe_refresh(f0, "e1");
         let v2 = store.next_content(FileSize::new(128));
         store.write_behind(f0, Some(v2));
         store.bind_current_etag(f0, "e2");
         let out_v2 = ReadOutcome::of(Some(v2), &ByteRange::Full);
         assert!(store.allows_path_read(&req, &out_v1));
         assert!(store.allows_path_read(&req, &out_v2));
-        assert!(!store.allows_path_read(&req, &ReadOutcome::failed()));
+        assert!(!store.allows_path_read(&req, &ReadOutcome::not_found()));
         assert!(store.allows_head_size(f0, Some(64)));
         assert!(store.allows_head_size(f0, Some(128)));
 
-        // External delete: v1, v2 (stale) and Failed (current None) are all allowed.
+        // Observe v2, then external delete: v2 (stale) and NotFound (current None) are allowed.
+        store.observe_refresh(f0, "e2");
         store.write_behind(f0, None);
-        assert!(store.allows_path_read(&req, &out_v1));
         assert!(store.allows_path_read(&req, &out_v2));
-        assert!(store.allows_path_read(&req, &ReadOutcome::failed()));
+        assert!(store.allows_path_read(&req, &ReadOutcome::not_found()));
 
-        // Restart clears all stale versions: only Failed remains allowed.
+        // Restart clears all stale versions and resets observation: only NotFound remains allowed.
         store.restart();
         assert!(!store.allows_path_read(&req, &out_v1));
         assert!(!store.allows_path_read(&req, &out_v2));
-        assert!(store.allows_path_read(&req, &ReadOutcome::failed()));
+        assert!(store.allows_path_read(&req, &ReadOutcome::not_found()));
 
         // Adapter write v3 followed by adapter delete clears stale immediately.
         let v3 = store.next_content(FileSize::new(32));
@@ -1500,7 +1626,7 @@ mod tests {
         assert!(store.allows_path_read(&req, &out_v3));
         store.write_through(f0, None);
         assert!(!store.allows_path_read(&req, &out_v3));
-        assert!(store.allows_path_read(&req, &ReadOutcome::failed()));
+        assert!(store.allows_path_read(&req, &ReadOutcome::not_found()));
     }
 
     #[test]
@@ -1512,34 +1638,54 @@ mod tests {
         let v1 = store.next_content(FileSize::new(64));
         store.write_through(f0, Some(v1));
         store.bind_current_etag(f0, "e1");
+        store.observe_refresh(f0, "e1");
 
         let out_v1 = ReadOutcome::of(Some(v1), &range);
         assert!(store.allows_opened_etag(f0, "e1"));
         assert!(store.allows_pinned_read(f0, "e1", &range, &out_v1));
         // While e1 is still current, a pinned handle must NOT fail on a valid range.
-        assert!(!store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::failed()));
+        assert!(!store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::precondition()));
+        assert!(!store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::not_found()));
         assert!(store.allows_pinned_memory_hit(f0, "e1", 4..20, Some(&v1.bytes(4..20))));
         assert!(store.allows_pinned_memory_hit(f0, "e1", 4..20, None));
         assert!(!store.allows_pinned_memory_hit(f0, "e1", 100..120, Some(&[])));
 
-        // Overwrite behind cache's back with v2.
+        // Overwrite behind cache's back with v2: handle pinned to e1 may serve cached v1 OR fail
+        // with Precondition/NotFound (never Other or v2).
         let v2 = store.next_content(FileSize::new(64));
         store.write_behind(f0, Some(v2));
         store.bind_current_etag(f0, "e2");
         let out_v2 = ReadOutcome::of(Some(v2), &range);
 
-        // Handle pinned to e1 may serve cached v1 OR fail, but NEVER v2!
         assert!(store.allows_pinned_read(f0, "e1", &range, &out_v1));
-        assert!(store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::failed()));
+        assert!(store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::precondition()));
+        assert!(!store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::<Vec<u8>>::Other));
         assert!(!store.allows_pinned_read(f0, "e1", &range, &out_v2));
         assert!(!store.allows_pinned_memory_hit(f0, "e1", 4..20, Some(&v2.bytes(4..20))));
 
         // Handle pinned to e2 must serve v2 exactly.
         assert!(store.allows_pinned_read(f0, "e2", &range, &out_v2));
         assert!(!store.allows_pinned_read(f0, "e2", &range, &out_v1));
-        assert!(!store.allows_pinned_read(f0, "e2", &range, &ReadOutcome::failed()));
+        assert!(!store.allows_pinned_read(f0, "e2", &range, &ReadOutcome::precondition()));
 
-        // Kill-recovery version lookup preserves both committed versions.
+        // Local adapter delete retires BOTH e1 and e2: stale hits must be rejected unless
+        // that exact `(e_tag, size)` is later re-established in the backing store.
+        store.write_through(f0, None);
+        assert!(!store.allows_pinned_read(f0, "e1", &range, &out_v1));
+        assert!(!store.allows_pinned_read(f0, "e2", &range, &out_v2));
+        assert!(store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::not_found()));
+        assert!(store.allows_pinned_read(f0, "e2", &range, &ReadOutcome::precondition()));
+        assert!(!store.allows_pinned_memory_hit(f0, "e1", 4..20, Some(&v1.bytes(4..20))));
+        assert!(!store.allows_pinned_memory_hit(f0, "e2", 4..20, Some(&v2.bytes(4..20))));
+
+        // Re-establishing `(e1, 64)` in the backing store un-retires `(e1, 64)` while keeping e2 retired.
+        store.write_behind(f0, Some(v1));
+        store.bind_current_etag(f0, "e1");
+        assert!(store.allows_pinned_read(f0, "e1", &range, &out_v1));
+        assert!(store.allows_pinned_memory_hit(f0, "e1", 4..20, Some(&v1.bytes(4..20))));
+        assert!(!store.allows_pinned_read(f0, "e2", &range, &out_v2));
+
+        // Kill-recovery version lookup preserves committed versions.
         assert_eq!(
             store.expected_version_bytes(b"file-0", "e1", 64, 4..20),
             Some(v1.bytes(4..20))
@@ -1563,6 +1709,8 @@ mod tests {
         // Copy from missing source fails and clears target stale state.
         let v_old = store.next_content(FileSize::new(10));
         store.write_through(f1, Some(v_old));
+        store.bind_current_etag(f1, "old");
+        store.observe_refresh(f1, "old");
         let v_new = store.next_content(FileSize::new(20));
         store.write_behind(f1, Some(v_new));
         assert!(!store.file(f1).stale().is_empty());
@@ -1594,14 +1742,20 @@ mod tests {
         // First copy(src, dst) binds dst's first ETag to `content`.
         assert!(store.apply_copy(src, dst, true));
         store.bind_current_etag(dst, "dst-e1");
+        store.observe_refresh(dst, "dst-e1");
         assert!(store.allows_opened_etag(dst, "dst-e1"));
-        assert!(!store.allows_pinned_read(dst, "dst-e1", &range, &ReadOutcome::<Vec<u8>>::Failed));
+        assert!(!store.allows_pinned_read(
+            dst,
+            "dst-e1",
+            &range,
+            &ReadOutcome::<Vec<u8>>::Precondition
+        ));
 
-        // Second copy(src, dst) produces a fresh ETag for the same ObjectContent, invalidating
-        // `dst-e1` for newly opened handles while allowing an already-pinned `dst-e1` handle to
-        // either serve cached bytes or fail.
+        // Second copy(src, dst) is a local adapter mutation producing a fresh ETag for the same
+        // ObjectContent, retiring `dst-e1` locally so stale pinned hits on `dst-e1` are rejected.
         assert!(store.apply_copy(src, dst, true));
         store.bind_current_etag(dst, "dst-e2");
+        store.observe_refresh(dst, "dst-e2");
         assert!(!store.allows_opened_etag(dst, "dst-e1"));
         assert!(store.allows_opened_etag(dst, "dst-e2"));
 
@@ -1610,18 +1764,29 @@ mod tests {
             range: 0..16,
             bytes: expected_bytes.as_slice(),
         };
-        assert!(store.allows_pinned_read(dst, "dst-e1", &range, &borrowed_outcome));
-        assert!(store.allows_pinned_read(dst, "dst-e1", &range, &ReadOutcome::<&[u8]>::Failed));
+        assert!(!store.allows_pinned_read(dst, "dst-e1", &range, &borrowed_outcome));
+        assert!(store.allows_pinned_read(
+            dst,
+            "dst-e1",
+            &range,
+            &ReadOutcome::<&[u8]>::Precondition
+        ));
         assert!(store.allows_pinned_read(dst, "dst-e2", &range, &borrowed_outcome));
-        assert!(!store.allows_pinned_read(dst, "dst-e2", &range, &ReadOutcome::<&[u8]>::Failed));
+        assert!(!store.allows_pinned_read(
+            dst,
+            "dst-e2",
+            &range,
+            &ReadOutcome::<&[u8]>::Precondition
+        ));
 
-        // External overwrite behind cache's back with the same content keeps `dst-e2` in
-        // `stale_etags` until restart.
+        // External overwrite behind cache's back with the same content keeps observed `dst-e2` in
+        // `stale_etags` (and permits pinned hits on `dst-e2`) until restart.
         store.write_behind(dst, Some(content));
         store.bind_current_etag(dst, "dst-e3");
         assert!(!store.allows_opened_etag(dst, "dst-e1"));
         assert!(store.allows_opened_etag(dst, "dst-e2"));
         assert!(store.allows_opened_etag(dst, "dst-e3"));
+        assert!(store.allows_pinned_read(dst, "dst-e2", &range, &borrowed_outcome));
 
         store.restart();
         assert!(!store.allows_opened_etag(dst, "dst-e2"));
@@ -1635,14 +1800,16 @@ mod tests {
         let full = ReadRequest::new(f0, ByteRange::Full);
         let range = ByteRange::Bounded(4..20);
 
-        // Adapter write V1 -> external writes V2 and V3.
+        // Adapter write V1 (observed) -> external writes V2 (observed) and V3.
         let v1 = store.next_content(FileSize::new(64));
         store.write_through(f0, Some(v1));
         store.bind_current_etag(f0, "e1");
+        store.observe_refresh(f0, "e1");
 
         let v2 = store.next_content(FileSize::new(96));
         store.write_behind(f0, Some(v2));
         store.bind_current_etag(f0, "e2");
+        store.mark_observed(f0);
 
         let v3 = store.next_content(FileSize::new(128));
         store.write_behind(f0, Some(v3));
@@ -1678,11 +1845,11 @@ mod tests {
         assert!(store.allows_head_size(f0, Some(128)));
         assert!(store.allows_opened_etag(f0, "e3"));
 
-        // Previously opened pinned V1 handle remains valid for cached V1 bytes or failure, never V3.
+        // Previously opened pinned V1 handle remains valid for cached V1 bytes or Precondition, never V3.
         let pin_v1 = ReadOutcome::of(Some(v1), &range);
         let pin_v3 = ReadOutcome::of(Some(v3), &range);
         assert!(store.allows_pinned_read(f0, "e1", &range, &pin_v1));
-        assert!(store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::failed()));
+        assert!(store.allows_pinned_read(f0, "e1", &range, &ReadOutcome::precondition()));
         assert!(!store.allows_pinned_read(f0, "e1", &range, &pin_v3));
         assert!(store.allows_pinned_memory_hit(f0, "e1", 4..20, Some(&v1.bytes(4..20))));
         assert_eq!(
@@ -1715,9 +1882,9 @@ mod tests {
         assert!(!store.allows_path_read(&full, &out_v5));
         assert!(!store.allows_head_size(f0, Some(160)));
         assert!(!store.allows_opened_etag(f0, "e5"));
-        assert!(store.allows_path_read(&full, &ReadOutcome::failed()));
+        assert!(store.allows_path_read(&full, &ReadOutcome::not_found()));
         assert!(store.allows_pinned_read(f0, "e5", &range, &ReadOutcome::of(Some(v5), &range)));
-        assert!(store.allows_pinned_read(f0, "e5", &range, &ReadOutcome::failed()));
+        assert!(store.allows_pinned_read(f0, "e5", &range, &ReadOutcome::not_found()));
     }
 
     #[test]
@@ -1725,10 +1892,11 @@ mod tests {
         let mut store = ReferenceStore::new();
         let f0 = FileName::new(0);
 
-        // Adapter writes v1 (100 bytes), then external writer grows the object to v2 (500 bytes).
+        // Adapter writes v1 (100 bytes), observed by cache, then external writer grows to v2 (500 bytes).
         let v1 = store.next_content(FileSize::new(100));
         store.write_through(f0, Some(v1));
         store.bind_current_etag(f0, "e1");
+        store.observe_refresh(f0, "e1");
 
         let v2 = store.next_content(FileSize::new(500));
         store.write_behind(f0, Some(v2));
@@ -1740,7 +1908,7 @@ mod tests {
         let stale_clamped = ReadOutcome::of(Some(v1), &crossing);
         let fresh_crossing = ReadOutcome::of(Some(v2), &crossing);
         assert!(!store.allows_path_read(&req_crossing, &stale_clamped));
-        assert!(!store.allows_path_read(&req_crossing, &ReadOutcome::failed()));
+        assert!(!store.allows_path_read(&req_crossing, &ReadOutcome::invalid_range()));
         assert!(store.allows_path_read(&req_crossing, &fresh_crossing));
 
         // Exceeding both v1 and v2 (10..600): clamps to current v2[10..500], never stale v1[10..100].
@@ -1749,10 +1917,10 @@ mod tests {
         assert!(!store.allows_path_read(&req_past_both, &ReadOutcome::of(Some(v1), &past_both)));
         assert!(store.allows_path_read(&req_past_both, &ReadOutcome::of(Some(v2), &past_both)));
 
-        // Starting at/past v1's EOF (100..200, Offset(100)): stale out-of-bounds Failed is forbidden.
+        // Starting at/past v1's EOF (100..200, Offset(100)): stale out-of-bounds InvalidRange is forbidden.
         for range in [ByteRange::Bounded(100..200), ByteRange::Offset(100)] {
             let req = ReadRequest::new(f0, range.clone());
-            assert!(!store.allows_path_read(&req, &ReadOutcome::failed()));
+            assert!(!store.allows_path_read(&req, &ReadOutcome::invalid_range()));
             assert!(store.allows_path_read(&req, &ReadOutcome::of(Some(v2), &range)));
         }
 
@@ -1771,7 +1939,7 @@ mod tests {
             assert!(store.allows_path_read(&req, &ReadOutcome::of(Some(v2), &range)));
         }
 
-        // Empty/inverted ranges still fail against current.
+        // Empty/inverted ranges fail with InvalidRange against current (never NotFound or Other).
         for range in [
             ByteRange::Bounded(50..50),
             ByteRange::Bounded(Range {
@@ -1780,13 +1948,15 @@ mod tests {
             }),
         ] {
             let req = ReadRequest::new(f0, range);
-            assert!(store.allows_path_read(&req, &ReadOutcome::failed()));
+            assert!(store.allows_path_read(&req, &ReadOutcome::invalid_range()));
+            assert!(!store.allows_path_read(&req, &ReadOutcome::not_found()));
+            assert!(!store.allows_path_read(&req, &ReadOutcome::<Vec<u8>>::Other));
         }
 
-        // Pinned FileHandle / If-Match("e1") reads still clamp to v1's 100-byte length (or fail)
-        // and never observe v2.
+        // Pinned FileHandle / If-Match("e1") reads still clamp to v1's 100-byte length (or Precondition)
+        // and fail with InvalidRange on ranges starting past v1's 100-byte EOF.
         assert!(store.allows_pinned_read(f0, "e1", &crossing, &stale_clamped));
-        assert!(store.allows_pinned_read(f0, "e1", &crossing, &ReadOutcome::failed()));
+        assert!(store.allows_pinned_read(f0, "e1", &crossing, &ReadOutcome::precondition()));
         assert!(!store.allows_pinned_read(f0, "e1", &crossing, &fresh_crossing));
         assert!(store.allows_pinned_memory_hit(f0, "e1", 10..200, Some(&v1.bytes(10..100))));
         assert!(!store.allows_pinned_memory_hit(f0, "e1", 10..200, Some(&v2.bytes(10..200))));
@@ -1794,7 +1964,13 @@ mod tests {
             f0,
             "e1",
             &ByteRange::Bounded(100..200),
-            &ReadOutcome::failed()
+            &ReadOutcome::invalid_range()
+        ));
+        assert!(!store.allows_pinned_read(
+            f0,
+            "e1",
+            &ByteRange::Bounded(100..200),
+            &ReadOutcome::precondition()
         ));
         assert!(!store.allows_pinned_read(
             f0,
@@ -1803,27 +1979,36 @@ mod tests {
             &ReadOutcome::of(Some(v2), &ByteRange::Bounded(100..200))
         ));
 
-        // After external delete (100 -> 500 -> None), crossing 100 forbids stale v1[10..100] while
-        // still allowing stale v2[10..200] and Failed; crossing 500 allows only Failed.
+        // Observe v2, then external delete (100 -> 500 -> None): crossing 100 forbids stale
+        // v1[10..100] while still allowing stale v2[10..200] and NotFound; crossing 500 allows only NotFound.
+        store.mark_observed(f0);
         store.write_behind(f0, None);
         assert!(!store.allows_path_read(&req_crossing, &stale_clamped));
         assert!(store.allows_path_read(&req_crossing, &fresh_crossing));
-        assert!(store.allows_path_read(&req_crossing, &ReadOutcome::failed()));
+        assert!(store.allows_path_read(&req_crossing, &ReadOutcome::not_found()));
         assert!(!store.allows_path_read(&req_past_both, &ReadOutcome::of(Some(v1), &past_both)));
         assert!(!store.allows_path_read(&req_past_both, &ReadOutcome::of(Some(v2), &past_both)));
-        assert!(store.allows_path_read(&req_past_both, &ReadOutcome::failed()));
+        assert!(store.allows_path_read(&req_past_both, &ReadOutcome::not_found()));
 
         // Crossing-EOF read on a same-content external overwrite still forces a refresh and
-        // therefore unambiguously retires the stale version.
+        // therefore unambiguously retires the stale version — both for Bytes and InvalidRange!
         let mut same = ReferenceStore::new();
         let c1 = same.next_content(FileSize::new(100));
         same.write_through(f0, Some(c1));
         same.bind_current_etag(f0, "s1");
+        same.observe_refresh(f0, "s1");
         same.write_behind(f0, Some(c1));
         same.bind_current_etag(f0, "s2");
         assert!(!same.file(f0).stale().is_empty());
         let crossing_same = ReadRequest::new(f0, ByteRange::Bounded(10..200));
         same.observe_unambiguous_path_read(&crossing_same, &ReadOutcome::of(Some(c1), &crossing));
+        assert!(same.file(f0).stale().is_empty());
+
+        same.write_behind(f0, Some(c1));
+        same.bind_current_etag(f0, "s3");
+        assert!(!same.file(f0).stale().is_empty());
+        let oob_same = ReadRequest::new(f0, ByteRange::Bounded(150..200));
+        same.observe_unambiguous_path_read(&oob_same, &ReadOutcome::invalid_range());
         assert!(same.file(f0).stale().is_empty());
     }
 
@@ -1937,8 +2122,9 @@ mod tests {
                 saw_default_log = true;
             }
             if let Some(cap) = config.max_tracked_paths() {
-                assert!((1..=4).contains(&cap));
-                assert!((6..=FileName::COUNT).contains(&config.active_file_count()));
+                assert!((1..=3).contains(&cap));
+                assert!((3..=5).contains(&config.active_file_count()));
+                assert!(config.active_file_count() > cap);
                 saw_bounded_paths = true;
             } else {
                 assert_eq!(config.active_file_count(), FileName::DEFAULT_ACTIVE_COUNT);

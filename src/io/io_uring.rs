@@ -1,10 +1,9 @@
-use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 
 use io_uring::{EnterFlags, IoUring, opcode, squeue, types};
 
-use crate::io::common::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
 use crate::io::file_system::OpenFile;
 use crate::io::io_task::{FilePosition, WorkerRequest};
@@ -12,16 +11,26 @@ use crate::io::sync::mpsc;
 
 pub(crate) struct UringDriver {
     ring: IoUring,
-    files: Box<[File]>,
-    /// Pushed but not reaped, capped by the SQ size so completions fit the CQ without overflowing.
+    files: Box<[OpenFile]>,
+    /// True when every file uses `O_DIRECT` (regular block-backed cache files, never pipes),
+    /// permitting saturated backpressure waits to coalesce completions (`min_complete > 1`).
+    all_direct_io: bool,
+    /// Requested queue depth cap (`ring.submission().capacity()` rounds up to a power of two).
+    queue_depth: usize,
+    /// Pushed but not reaped, capped by `queue_depth` and SQ size so completions fit the CQ.
     in_flight: usize,
 }
 
 impl UringDriver {
-    fn new(files: Vec<File>, queue_depth: u32) -> Result<Self> {
+    fn new(files: Vec<OpenFile>, queue_depth: u32) -> Result<Self> {
+        let ring = Self::build_ring(queue_depth)?;
+        let sq_capacity = ring.params().sq_entries() as usize;
+        let all_direct_io = !files.is_empty() && files.iter().all(OpenFile::is_direct_io);
         Ok(Self {
-            ring: Self::build_ring(queue_depth)?,
+            ring,
             files: files.into_boxed_slice(),
+            all_direct_io,
+            queue_depth: (queue_depth as usize).min(sq_capacity),
             in_flight: 0,
         })
     }
@@ -72,7 +81,7 @@ impl UringDriver {
             .ok_or(Error::InvalidArgument(
                 "an I/O names a file the worker hasn't",
             ))?;
-        Ok(types::Fd(file.as_raw_fd()))
+        Ok(types::Fd(file.as_fd().as_raw_fd()))
     }
 
     fn build_sqe(&self, entry: SubmissionEntry) -> Result<squeue::Entry> {
@@ -123,10 +132,22 @@ impl UringDriver {
 
 impl IoDriver for UringDriver {
     fn available_submission_slots(&mut self) -> usize {
-        self.ring.submission().capacity() - self.in_flight
+        self.queue_depth.saturating_sub(self.in_flight)
+    }
+
+    fn is_direct_io(&self, file_index: u32) -> bool {
+        self.files
+            .get(file_index as usize)
+            .is_some_and(OpenFile::is_direct_io)
     }
 
     fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
+        if self.available_submission_slots() == 0 {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "submission queue is full",
+            )));
+        }
         let sqe = self.build_sqe(entry)?;
         let mut sq = self.ring.submission();
         // SAFETY: `BackendLoop` keeps each operation's `InflightRequest` (and its `AlignedBuf` /
@@ -181,15 +202,37 @@ impl IoDriver for UringDriver {
         })
     }
 
-    /// Busy-waits while kernel I/O is actively in flight: flushes deferred task work when pending,
-    /// else hints the CPU spin loop.
-    ///
-    /// Cost model: `BackendLoop::run` parks the dedicated I/O worker thread on `receiver.recv()`
-    /// whenever `inflight_requests` is empty (so an idle worker burns zero CPU), and only calls
-    /// `wait_for_progress` while NVMe/kernel I/O is actively in flight. Spinning during active
-    /// in-flight windows avoids futex/interrupt wakeup latency per batch while keeping
-    /// the submission and completion rings hot on the single issuer core.
-    fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+    /// Busy-waits while kernel I/O is actively in flight and the worker can still accept new
+    /// requests (`request_rx.is_some()`): flushes deferred task work when pending, else hints the
+    /// CPU spin loop. When `request_rx.is_none()` (queue-full backpressure or teardown drain) and
+    /// kernel-submitted operations are in flight, blocks in the kernel via `io_uring_enter`
+    /// (`to_submit = 0, GETEVENTS`) instead of spinning a CPU core at 100%, coalescing up to 8
+    /// completions on saturated `O_DIRECT` rings so completions, waker relays, and refills batch.
+    fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+        let unsubmitted = self.unsubmitted();
+        if request_rx.is_none() && self.in_flight > unsubmitted {
+            if self.ring.completion().is_empty() {
+                let kernel_in_flight = self.in_flight - unsubmitted;
+                let min_complete = if self.all_direct_io {
+                    (kernel_in_flight / 8).clamp(1, 8) as u32
+                } else {
+                    1
+                };
+                // SAFETY: `to_submit = 0` never submits unsubmitted SQEs queued in the SQ ring;
+                // `min_complete <= kernel_in_flight` with `GETEVENTS` runs deferred task work and
+                // parks in the kernel until `min_complete` already-submitted operations complete
+                // (or a signal interrupts the wait).
+                let _ = unsafe {
+                    self.ring.submitter().enter::<libc::sigset_t>(
+                        0,
+                        min_complete,
+                        EnterFlags::GETEVENTS.bits(),
+                        None,
+                    )
+                };
+            }
+            return;
+        }
         if !self.flush_taskrun() {
             std::hint::spin_loop();
         }
@@ -201,19 +244,21 @@ pub(crate) fn new_backend(
     queue_depth: u32,
     rx: mpsc::Receiver<WorkerRequest>,
 ) -> Result<BackendLoop<UringDriver>> {
-    let driver = UringDriver::new(files.into_iter().map(File::from).collect(), queue_depth)?;
+    let driver = UringDriver::new(files, queue_depth)?;
     Ok(BackendLoop::new(queue_depth as usize, rx, driver))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
     use crate::PAGE_SIZE_NZ_U32;
     use crate::io::aligned_buf::AlignedBuf;
 
     #[test]
     fn a_slot_frees_once_its_completion_is_reaped() {
-        let mut driver = UringDriver::new(vec![tempfile::tempfile().unwrap()], 1).unwrap();
+        let mut driver = UringDriver::new(vec![tempfile::tempfile().unwrap().into()], 1).unwrap();
         let mut buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
         let read = SubmissionEntry::Read {
             buf_ptr: buf.as_mut_ptr(),
@@ -232,15 +277,23 @@ mod tests {
     }
 
     #[test]
+    fn non_power_of_two_queue_depth_caps_available_slots_below_rounded_ring_capacity() {
+        let mut driver = UringDriver::new(vec![tempfile::tempfile().unwrap().into()], 65).unwrap();
+        assert!(driver.ring.submission().capacity() >= 128);
+        assert_eq!(driver.available_submission_slots(), 65);
+    }
+
+    #[test]
     fn writes_in_a_batch_submit_independently_across_files() {
         let first_file = tempfile::NamedTempFile::new().unwrap();
         let second_file = tempfile::NamedTempFile::new().unwrap();
-        let read_only = File::open(first_file.path()).unwrap();
+        let read_only = File::open(first_file.path()).unwrap().into();
         let read_write = File::options()
             .read(true)
             .write(true)
             .open(second_file.path())
-            .unwrap();
+            .unwrap()
+            .into();
         let mut driver = UringDriver::new(vec![read_only, read_write], 4).unwrap();
         let mut first = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
         first.as_mut_slice()[..5].copy_from_slice(b"first");
@@ -308,8 +361,11 @@ mod tests {
         // SAFETY: `pipe(2)` returned two owned file descriptors.
         let mut write_end = unsafe { File::from_raw_fd(fds[1]) };
 
-        let mut driver =
-            UringDriver::new(vec![read_end, tempfile::tempfile().unwrap()], 4).unwrap();
+        let mut driver = UringDriver::new(
+            vec![read_end.into(), tempfile::tempfile().unwrap().into()],
+            4,
+        )
+        .unwrap();
         let mut first = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
         let mut second = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
 
@@ -427,7 +483,7 @@ mod tests {
         file.try_lock().unwrap();
         let headroom_clone = file.try_clone().unwrap();
 
-        let driver = UringDriver::new(vec![file.into()], 4).unwrap();
+        let driver = UringDriver::new(vec![file], 4).unwrap();
         drop(driver);
 
         let probe = fs.open_existing(&path, true).unwrap();

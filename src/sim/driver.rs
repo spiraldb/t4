@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::SimCore;
-use super::faults::ChunkReadFault;
-use crate::io::common::{CompletionEvent, IoDriver, SubmissionEntry};
+use super::faults::{ChunkReadFault, ChunkWriteFault};
+use crate::io::backend_loop::{CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
 use crate::io::file_system::SimOpenFile;
 use crate::io::io_task::{FilePosition, WorkerRequest};
@@ -84,12 +84,32 @@ impl SimDriver {
                 }
                 CompletionEvent::encode_io_result(done)
             }
-            SubmissionEntry::Write { .. } => {
-                if let Some(kind) = self.core.faults().take_chunk_write() {
-                    return -CompletionEvent::raw_os_error(kind);
-                }
-                // SAFETY: `BackendLoop` owns the write buffer until this completion is reaped.
-                let done = unsafe { entry.execute_in_memory(file, None) };
+            SubmissionEntry::Write {
+                buf_ptr,
+                buf_len,
+                at,
+                ..
+            } => {
+                let done = match self.core.faults().take_chunk_write() {
+                    Some(ChunkWriteFault::Error(kind)) => {
+                        return -CompletionEvent::raw_os_error(kind);
+                    }
+                    Some(ChunkWriteFault::ShortWrite(max_bytes)) => {
+                        // SAFETY: `BackendLoop` owns the write buffer until this completion is reaped.
+                        unsafe {
+                            file.write_at_ptr_capped(
+                                buf_ptr,
+                                buf_len as usize,
+                                at.offset(),
+                                max_bytes,
+                            )
+                        }
+                    }
+                    None => {
+                        // SAFETY: `BackendLoop` owns the write buffer until this completion is reaped.
+                        unsafe { entry.execute_in_memory(file, None) }
+                    }
+                };
                 if let Ok(n) = done {
                     self.core.faults().record_chunk_write(n);
                 }
@@ -110,6 +130,12 @@ impl SimDriver {
 impl IoDriver for SimDriver {
     fn available_submission_slots(&mut self) -> usize {
         self.queue_depth.saturating_sub(self.inflight.len())
+    }
+
+    fn is_direct_io(&self, file_index: u32) -> bool {
+        self.files
+            .get(file_index as usize)
+            .is_some_and(SimOpenFile::is_direct_io)
     }
 
     fn push(&mut self, entry: SubmissionEntry) -> Result<()> {

@@ -68,7 +68,9 @@ impl ReadPolicy for RaceStragglers {
     }
 
     fn on_io(&self, event: &IoEvent<'_>) {
-        if let (Io::Get { .. }, IoPhase::Finished { after, .. }) = (event.io(), event.phase()) {
+        if let (Io::Get { .. }, IoPhase::Finished { bytes, after }) = (event.io(), event.phase())
+            && bytes <= FetchRuns::NORMAL_GET_MOST
+        {
             let learned = self
                 .heard
                 .lock()
@@ -181,6 +183,26 @@ mod tests {
                 policy.on_io(&finished(10));
             }
             assert_eq!(policy.trigger(), Duration::from_millis(10));
+
+            let oversized = IoEvent::new(
+                Io::Get {
+                    path: b"bulk",
+                    bytes: 0..FetchRuns::NORMAL_GET_MOST + BLOCK_SIZE_U64,
+                    racer: 0,
+                },
+                IoPhase::Finished {
+                    bytes: FetchRuns::NORMAL_GET_MOST + BLOCK_SIZE_U64,
+                    after: Duration::from_secs(30),
+                },
+            );
+            for _ in 0..RaceStragglers::HEARD {
+                policy.on_io(&oversized);
+            }
+            assert_eq!(
+                policy.trigger(),
+                Duration::from_millis(10),
+                "unsplit bulk GETs past NORMAL_GET_MOST must not poison straggler trigger"
+            );
         });
     }
 }

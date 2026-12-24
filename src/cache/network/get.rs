@@ -1,8 +1,8 @@
+use crate::io::sync::atomic::{AtomicU64, Ordering};
 use std::future::Future;
 use std::num::NonZeroU8;
 use std::ops::Range;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::Network;
@@ -11,7 +11,6 @@ use super::get_queue::{GetPlace, GetTurn, JoinedOutcome, JoinedParts};
 use crate::cache::cache_stores::CacheStoreFetch;
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::Io;
-use crate::cache::read_output::ReadOutput;
 use crate::io::time::Clock;
 use bytes::Bytes;
 use futures_util::future::{Either, FutureExt, pending, select, select_ok};
@@ -51,14 +50,12 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
 
     /// Only the waits race the late request: a piece dropped half landed would leave `landed`
     /// counting bytes the blocks never took.
-    async fn land_first<'a, R: RangeReader, Late>(
+    async fn land_first<'a, R: RangeReader + 'a, Late>(
         &mut self,
-        reader: &R,
-        first: impl Future<Output = Result<(R::Body, IoReport<'a>), R::Error>>,
+        first: impl Future<Output = Result<(R::Body<'a>, IoReport<'a>), R::Error>>,
         mut late: Pin<&mut impl Future<Output = Late>>,
-        len: u64,
     ) -> Result<Either<IoReport<'a>, Late>, R::Error> {
-        let (answer, mut report) = match select(pin!(first), late.as_mut()).await {
+        let (answer, report) = match select(pin!(first), late.as_mut()).await {
             Either::Left((first, _)) => first?,
             Either::Right((late, _)) => return Ok(Either::Right(late)),
         };
@@ -68,19 +65,13 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
                 match select(pieces.try_next(), late.as_mut()).await {
                     Either::Left((Ok(Some(piece)), _)) => self.land::<R>(piece).await?,
                     Either::Left((Ok(None), _)) => return Ok(None),
-                    Either::Left((Err(error), _)) => {
-                        reader.stream_failed(&error);
-                        return Err(error);
-                    }
+                    Either::Left((Err(error), _)) => return Err(error),
                     Either::Right((late, _)) => return Ok(Some(late)),
                 }
             }
         };
         match received.await {
-            Ok(None) => {
-                report.finished(len);
-                Ok(Either::Left(report))
-            }
+            Ok(None) => Ok(Either::Left(report)),
             Ok(Some(late)) => Ok(Either::Right(late)),
             Err(error) => {
                 report.failed();
@@ -140,11 +131,9 @@ impl Network {
             }
         };
         let first = self.first_answer(reader, path, &bytes, racers);
-        let report = match body
-            .land_first::<R, _>(reader, first, pin!(late), bytes.end - bytes.start)
-            .await?
-        {
-            Either::Left(report) => report,
+        let expected_len = bytes.end - bytes.start;
+        let (mut report, finish_first) = match body.land_first::<R, _>(first, pin!(late)).await? {
+            Either::Left(report) => (report, true),
             // The first request may have landed more since the late one asked.
             Either::Right((from, rest, report)) => {
                 let skip = bytes
@@ -160,13 +149,24 @@ impl Network {
                         ))
                     })?;
                 body.land::<R>(rest.slice(skip..)).await?;
-                report
+                (report, false)
             }
         };
-        let (blocks, landing) = body.into_parts();
+        let (blocks, mut landing) = body.into_parts();
+        let received_at = self.clock.now();
         // The cap is on bytes in flight: give the place back before caching the blocks.
         drop(place);
-        blocks.finish().await.map_err(R::cache_error)?;
+        let finish_started = self.clock.now();
+        if let Err(error) = blocks.finish().await.map_err(R::cache_error) {
+            if finish_first {
+                report.failed();
+            }
+            return Err(error);
+        }
+        landing += self.clock.now().saturating_sub(finish_started);
+        if finish_first {
+            report.finished_at(expected_len, received_at);
+        }
         report.landed(landing, waited);
         Ok(())
     }
@@ -180,7 +180,7 @@ impl Network {
         loop {
             match self
                 .gets
-                .turn(
+                .try_turn(
                     blocks.file(),
                     blocks.range(),
                     blocks.race(),
@@ -188,6 +188,7 @@ impl Network {
                     wait,
                 )
                 .await
+                .map_err(R::cache_error)?
             {
                 GetTurn::Send { place, joined } => return Ok(Some((place, joined))),
                 GetTurn::Joined(get) => match get.wait_bytes(wait).await {
@@ -213,7 +214,7 @@ impl Network {
         path: &'a [u8],
         bytes: &Range<u64>,
         racer: u8,
-    ) -> impl Future<Output = Result<(R::Body, IoReport<'a>), R::Error>> + Send + 'a {
+    ) -> impl Future<Output = Result<(R::Body<'a>, IoReport<'a>), R::Error>> + Send + 'a {
         let get = Io::Get {
             path,
             bytes: bytes.clone(),
@@ -228,7 +229,6 @@ impl Network {
                     Ok((answer, report))
                 }
                 Err(error) => {
-                    reader.failed(&error);
                     report.failed();
                     Err(error)
                 }
@@ -242,7 +242,7 @@ impl Network {
         path: &'a [u8],
         bytes: &Range<u64>,
         racers: NonZeroU8,
-    ) -> Result<(R::Body, IoReport<'a>), R::Error> {
+    ) -> Result<(R::Body<'a>, IoReport<'a>), R::Error> {
         if racers.get() == 1 {
             return self.start_racer(reader, path, bytes, 0).await;
         }
@@ -272,21 +272,19 @@ impl Network {
         let mut report = IoReport::start_at(&*self.reads, get, sent, &self.clock);
         let answer = match reader.get(rest.clone()).await {
             Ok(answer) => answer,
-            Err(error) => {
-                reader.failed(&error);
+            Err(_) => {
                 report.failed();
                 return None;
             }
         };
         report.answered();
         let expected = rest.end - rest.start;
-        match ReadOutput::collect_range(reader, answer, rest.clone()).await {
+        match reader.collect_range(answer, rest.clone()).await {
             Ok(body) => {
                 report.finished(expected);
                 Some((rest.start, body, report))
             }
-            Err(error) => {
-                reader.failed(&error);
+            Err(_) => {
                 report.failed();
                 None
             }

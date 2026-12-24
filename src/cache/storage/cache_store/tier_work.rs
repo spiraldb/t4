@@ -295,22 +295,13 @@ impl<'c> TierWork<'c> {
         let waits = std::mem::take(&mut self.waits);
         let page_reads =
             Self::page_reads_done(&self.cache.tiers, std::mem::take(&mut self.page_reads));
-        let (pages_read, waited) = match self.cache.in_flight_wait_timeout.zip(wait_timer) {
-            None => {
-                let ends = join_all(waits.into_iter().map(|(block, fetch)| async move {
-                    let end = fetch.ended().await;
-                    (block, end)
-                }));
-                join(page_reads, ends).await
-            }
-            Some((timeout, timer)) => {
-                let ends = self
-                    .cache
-                    .in_flight
-                    .wait_all(waits, timeout, timer, &self.cache.clock);
-                join(page_reads, ends).await
-            }
-        };
+        let ended = self.cache.in_flight.wait_batch(
+            waits,
+            self.cache.in_flight_wait_timeout,
+            wait_timer,
+            &self.cache.clock,
+        );
+        let (pages_read, waited) = join(page_reads, ended).await;
         pages_read?;
         let mut retry = Vec::new();
         for (block, end) in waited {

@@ -35,7 +35,7 @@ impl CacheInspector for FuzzInspector {
 }
 
 fuzz_target!(|scenario: Scenario| {
-    let options = EquivalenceOptions::new(IoUringFallback::Skip, false);
+    let options = EquivalenceOptions::new(IoUringFallback::Skip, true);
     if let Some(mut harness) = EquivalenceHarness::<FuzzInspector>::new(&scenario, options) {
         block_on(harness.run(scenario.operations()));
     }

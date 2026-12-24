@@ -17,6 +17,8 @@ pub(in crate::cache) use frame_socket::Transport;
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 pub(super) use frame_socket::simulated::Listener;
 pub(super) use frame_socket::{FrameReceiver, FrameSender, FrameSocket};
+#[cfg(any(test, feature = "object-store"))]
+pub(super) use frames::OwnedPathRetirement;
 pub(super) use frames::{
     ClientFrame, FetchSpec, FrameReader, MAX_OPEN_READS, MOST_READ_BYTES, NextStep, OwnerFrame,
     PROTOCOL_VERSION,

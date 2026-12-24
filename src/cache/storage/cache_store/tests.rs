@@ -56,7 +56,7 @@ fn read_through(
         let fetched = &data[fetch.start as usize..fetch.end as usize];
         block_on(cache.take_fetched(&mut read, fetch.clone(), fetched)).unwrap();
     }
-    cache.tiers.disk().pending.wait_for_idle();
+    cache.wait_for_disk_writes();
     (read.into_bytes().unwrap().to_vec(), fetches)
 }
 
@@ -1013,11 +1013,13 @@ fn warm_multi_chunk_and_mixed_tier_reads_preserve_alignment() {
         // Warm all three blocks in RAM and read across block boundaries with unaligned offsets.
         read_through(&cache, &file, &data, 0..size);
         for range in [4097..2 * MIB + 13, MIB - 17..3 * MIB + 500, 137..MIB + 1] {
-            assert!(
-                cache
-                    .try_read_resident_block(b"multi", "v1", size, range.clone(), None)
-                    .is_none(),
-                "multi-block reads fall through to PartialRead"
+            let fast = cache
+                .try_read_resident_block(b"multi", "v1", size, range.clone(), None)
+                .expect("multi-block warm RAM hits assemble directly via ReadOutput");
+            assert_eq!(fast, data[range.start as usize..range.end as usize]);
+            assert_eq!(
+                fast.as_ptr() as u64 % crate::PAGE_SIZE_U64,
+                range.start % crate::PAGE_SIZE_U64
             );
             let read =
                 block_on(cache.read(&file, range.clone(), None, &FetchRuns::default())).unwrap();
@@ -1160,7 +1162,7 @@ fn a_batched_memory_tier_scan_lands_overflow_on_disk_without_dropping() {
 }
 
 #[test]
-fn a_memory_admitted_block_goes_uncached_when_memory_is_full_and_drive_lacks_headroom() {
+fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_drive_lacks_headroom() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let file_system = FileSystem::default();
         let disk_file = DiskFile::new("cache".into(), 2 * MIB);
@@ -1189,8 +1191,8 @@ fn a_memory_admitted_block_goes_uncached_when_memory_is_full_and_drive_lacks_hea
         let (out, fetches) = read_through(&cache, &file, &data, MIB..2 * MIB);
         assert_eq!(fetches, [MIB..2 * MIB]);
         assert_eq!(out, data[MIB as usize..]);
-        assert_eq!(location(&cache, &file, 1), None, "not cached");
-        assert_eq!(memory_chunk(&cache, &file, 0), in_memory);
+        assert_eq!(location(&cache, &file, 0), None, "victim dropped cleanly");
+        assert_eq!(memory_chunk(&cache, &file, 1), in_memory);
         assert_eq!(
             cache.tiers.disk().files.chunks().free_count(),
             2,
@@ -1201,7 +1203,7 @@ fn a_memory_admitted_block_goes_uncached_when_memory_is_full_and_drive_lacks_hea
 }
 
 #[test]
-fn a_memory_admitted_block_goes_uncached_when_memory_is_full_and_disk_is_closed() {
+fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_disk_is_closed() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let disk = CacheFiles::in_memory(NonZeroU32::new(8).unwrap(), NonZeroU32::MIN, 2).unwrap();
         let policy = Arc::new(ClockPolicy::new(
@@ -1221,8 +1223,8 @@ fn a_memory_admitted_block_goes_uncached_when_memory_is_full_and_disk_is_closed(
         let (out, fetches) = read_through(&cache, &file, &data, MIB..2 * MIB);
         assert_eq!(fetches, [MIB..2 * MIB]);
         assert_eq!(out, data[MIB as usize..]);
-        assert_eq!(location(&cache, &file, 1), None, "not cached");
-        assert_eq!(memory_chunk(&cache, &file, 0), in_memory);
+        assert_eq!(location(&cache, &file, 0), None, "victim dropped cleanly");
+        assert_eq!(memory_chunk(&cache, &file, 1), in_memory);
         assert_eq!(
             cache.tiers.disk().files.chunks().free_count(),
             2,
@@ -2149,7 +2151,7 @@ fn online_compaction_failure_closes_disk_writes_gracefully() {
         assert!(fetches.is_empty(), "memory tier keeps serving hits");
         assert_eq!(out, post_fail_data);
 
-        assert!(cache.tiers.disk().files.log().unwrap().replay().is_some());
+        assert!(cache.tiers.disk().files.log().unwrap().replay().is_none());
         cache.check_at_rest().unwrap();
     });
 }
@@ -2180,5 +2182,45 @@ fn consecutive_failed_data_writes_still_trigger_online_compaction() {
             "expected online compaction across failed data writes, got {log_len} bytes"
         );
         assert!(cache.tiers.disk().files.log().unwrap().replay().is_some());
+    });
+}
+
+#[cfg(feature = "object-store")]
+#[test]
+fn retired_reader_pinned_chunk_does_not_abort_memory_eviction_rounds() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let two = NonZeroU32::new(2).unwrap();
+        let policy = Arc::new(ClockPolicy::new(two, None));
+        let cache = ObjectCache::new(two, None, policy).unwrap();
+
+        let data_a = vec![0x41u8; MIB as usize];
+        let data_b = vec![0x42u8; MIB as usize];
+        let data_c = vec![0x43u8; MIB as usize];
+        let file_a = cache.resolve(b"a", Some("v1"), MIB).unwrap();
+        let file_b = cache.resolve(b"b", Some("v1"), MIB).unwrap();
+        let file_c = cache.resolve(b"c", Some("v1"), MIB).unwrap();
+
+        assert_eq!(read_through(&cache, &file_a, &data_a, 0..MIB).0, data_a);
+        assert_eq!(read_through(&cache, &file_b, &data_b, 0..MIB).0, data_b);
+
+        // Pin `a`'s memory chunk via zero-copy `try_read_memory` (`CallerPins` reserves 1 of 2
+        // chunks) and retire `a` via `forget_path`: `chunk 0` becomes `!PUBLISHED` while still
+        // reader-held (`READERS >= 1`) and still `occupied = 1` in `Clock`.
+        let held_a = cache
+            .try_read_memory(b"a", "v1", MIB, 0..4096)
+            .expect("zero-copy memory hit on a");
+        cache.forget_path(b"a", super::super::index::PathRetirement::All);
+
+        // Admitting `c` sweeps `chunk 0` on round 0 (`pin_for_eviction == None`) and must
+        // continue to round 1 to evict unpinned `b` (`chunk 1`) so `c` is cached in memory.
+        assert_eq!(read_through(&cache, &file_c, &data_c, 0..MIB).0, data_c);
+        assert_eq!(location(&cache, &file_b, 0), None, "b evicted on round 1");
+        assert!(
+            location(&cache, &file_c, 0).is_some(),
+            "c admitted in memory"
+        );
+        assert_eq!(&held_a[..], &data_a[..4096]);
+        drop(held_a);
+        cache.check_at_rest().unwrap();
     });
 }

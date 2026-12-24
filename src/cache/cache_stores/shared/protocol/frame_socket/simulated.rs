@@ -19,6 +19,8 @@ pub(crate) struct Transport {
     clock: crate::io::time::Clock,
     listeners: Arc<Mutex<Vec<ListenerRegistration>>>,
     loses_wakeups: bool,
+    region_bytes: Option<u64>,
+    coalesces_frames: bool,
 }
 impl Transport {
     #[cfg(feature = "object-store")]
@@ -32,6 +34,25 @@ impl Transport {
     #[cfg(feature = "object-store")]
     pub(crate) fn losing_shutdown_wakeups(mut self) -> Self {
         self.loses_wakeups = true;
+        self
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(crate) fn with_region_bytes(mut self, bytes: u64) -> Self {
+        self.region_bytes = Some(bytes);
+        self
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn region_bytes(&self) -> Option<u64> {
+        self.region_bytes
+    }
+
+    /// Alternates sub-header / mid-frame partial reads with yield-then-drain bursts so
+    /// `FrameReceiver` exercises partial-frame assembly and coalesced `[EndRead, StartRead]`
+    /// batches in a single `fill()`.
+    #[cfg(feature = "object-store")]
+    pub(crate) fn coalescing_frames(mut self) -> Self {
+        self.coalesces_frames = true;
         self
     }
 
@@ -59,7 +80,11 @@ impl Transport {
             .iter()
             .find(|listener| listener.file == file)
             .ok_or(io::ErrorKind::ConnectionRefused)?;
-        let (client, owner) = FrameSocket::pair_on(self.clock.clone(), self.loses_wakeups)?;
+        let (client, owner) = FrameSocket::pair_on(
+            self.clock.clone(),
+            self.loses_wakeups,
+            self.coalesces_frames,
+        )?;
         listener
             .connections
             .send(owner)
@@ -105,6 +130,7 @@ struct PipeState {
     session: Option<thread::Thread>,
     readers: Vec<thread::Thread>,
     descriptors: Option<(OpenFile, Option<RegionDescriptor>)>,
+    read_steps: usize,
 }
 impl Pipe {
     fn notify(&self, state: &mut PipeState) {
@@ -132,10 +158,30 @@ pub(in crate::cache::cache_stores::shared) struct FrameSocket {
     clock: crate::io::time::Clock,
     timeout: Arc<Mutex<Option<Duration>>>,
     loses_wakeups: bool,
+    coalesces_frames: bool,
 }
 impl FrameSocket {
+    const FRAGMENT_STEPS: [usize; 6] = [3, 7, Self::CAPACITY, 1, 19, Self::CAPACITY];
+
     pub(super) fn read_into(&self, buffer: &mut bytes::BytesMut) -> io::Result<usize> {
-        let mut bytes = vec![0; (buffer.capacity() - buffer.len()).min(Self::CAPACITY)];
+        let avail = (buffer.capacity() - buffer.len()).min(Self::CAPACITY);
+        let limit = if self.coalesces_frames {
+            let step = {
+                let mut state = self.incoming.state.lock().unwrap();
+                let step = Self::FRAGMENT_STEPS[state.read_steps % Self::FRAGMENT_STEPS.len()];
+                state.read_steps = state.read_steps.wrapping_add(1);
+                step
+            };
+            if step == Self::CAPACITY {
+                // Let back-to-back peer frames (e.g. `EndRead` followed immediately by
+                // `StartRead` + `Finish`) land in the pipe before draining the burst.
+                thread::yield_now();
+            }
+            avail.min(step)
+        } else {
+            avail
+        };
+        let mut bytes = vec![0; limit];
         let read = (&*self).read(&mut bytes)?;
         buffer.extend_from_slice(&bytes[..read]);
         Ok(read)
@@ -155,9 +201,13 @@ impl FrameSocket {
     }
     #[cfg(test)]
     pub(in crate::cache::cache_stores::shared) fn pair() -> io::Result<(Self, Self)> {
-        Self::pair_on(Default::default(), false)
+        Self::pair_on(Default::default(), false, false)
     }
-    fn pair_on(clock: crate::io::time::Clock, loses_wakeups: bool) -> io::Result<(Self, Self)> {
+    fn pair_on(
+        clock: crate::io::time::Clock,
+        loses_wakeups: bool,
+        coalesces_frames: bool,
+    ) -> io::Result<(Self, Self)> {
         let (a, b) = (Arc::new(Pipe::default()), Arc::new(Pipe::default()));
         Ok((
             Self {
@@ -167,6 +217,7 @@ impl FrameSocket {
                 clock: clock.clone(),
                 timeout: Arc::new(Mutex::new(None)),
                 loses_wakeups,
+                coalesces_frames,
             },
             Self {
                 incoming: b,
@@ -175,6 +226,7 @@ impl FrameSocket {
                 clock: clock.clone(),
                 timeout: Arc::new(Mutex::new(None)),
                 loses_wakeups,
+                coalesces_frames,
             },
         ))
     }
@@ -254,10 +306,11 @@ impl FrameSocket {
         // On another core, the peer woken runs at once: before the shutter's next step.
         thread::yield_now();
     }
-    pub(in crate::cache::cache_stores::shared) fn ready(&self) -> bool {
+    pub(in crate::cache::cache_stores::shared) fn ready(&self, poll_incoming: bool) -> bool {
         let mut state = self.incoming.state.lock().unwrap();
         state.session = Some(thread::current());
-        !state.bytes.is_empty() || self.closed_for_me(&state, Some(Self::RECHECK))
+        (poll_incoming && !state.bytes.is_empty())
+            || self.closed_for_me(&state, Some(Self::RECHECK))
     }
 
     /// Shuttle wakes a parked thread spuriously, which would show it a shutdown whose wakeup

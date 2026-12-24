@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::CacheFileOwner;
 use super::disk_chunks::{DiskChunkReader, DiskChunks};
@@ -9,9 +9,7 @@ use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::storage::persistence::{LogBase, PersistenceLog};
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
-#[cfg(unix)]
-use crate::io::file_system::FileIdentity;
-use crate::io::file_system::{FileSystem, OpenFile};
+use crate::io::file_system::{FileIdentity, FileSystem, OpenFile};
 use crate::io::io_task::PageWrite;
 use crate::io::io_worker::IoWorker;
 use crate::io::sync::Arc;
@@ -89,15 +87,27 @@ impl CacheFiles {
                 "the disk tier needs from 1 to 2^32 - 1 files",
             ))?;
         let smallest = files.iter().map(|file| file.capacity).min().unwrap_or(0);
-        let chunks_per_file =
-            (smallest / BLOCK_SIZE_U64).clamp(1, u64::from(u32::MAX / count)) as u32;
+        if smallest < BLOCK_SIZE_U64 {
+            return Err(Error::InvalidArgument(
+                "each disk cache file must hold at least one 1 MiB block",
+            ));
+        }
+        let chunks_per_file = (smallest / BLOCK_SIZE_U64).min(u64::from(u32::MAX / count)) as u32;
+        if let Some(log_path) = log_file {
+            Self::verify_no_log_path_collision(file_system, files, log_path)?;
+        }
         let len = Self::expected_file_len(chunks_per_file);
         let mut opened = Vec::with_capacity(files.len());
+        let mut opened_ids = Vec::with_capacity(files.len());
         let mut leading_owners = Vec::with_capacity(files.len());
         for file in files {
-            let (file, owner) = Self::open_file(file_system, &file.path, len, direct_io)?;
+            let (file, id, owner) = Self::open_file(file_system, &file.path, len, direct_io)?;
             opened.push(file);
+            opened_ids.push(id);
             leading_owners.push(owner);
+        }
+        if let Some(log_path) = log_file {
+            Self::verify_no_opened_log_collision(file_system, &opened_ids, log_path)?;
         }
         let open_log = |owners: &[CacheFileOwner]| match log_file {
             Some(path) => {
@@ -131,7 +141,10 @@ impl CacheFiles {
             log.rebase(kept.as_ref())?;
         }
         #[cfg(unix)]
-        let first_file = opened[0].identity()?;
+        let first_file = match opened_ids[0] {
+            Some(id) => id,
+            None => opened[0].identity()?,
+        };
         let headroom = DriveHeadroom::of(&opened)?;
         let mut files = Self::on(IoWorker::new(queue_depth, opened)?, count, chunks_per_file)?;
         #[cfg(unix)]
@@ -213,7 +226,7 @@ impl CacheFiles {
     }
 
     #[cfg(all(unix, test, not(feature = "shuttle")))]
-    pub(in crate::cache) fn pausing_next_read(&self) -> crate::io::common::ReadPause {
+    pub(in crate::cache) fn pausing_next_read(&self) -> crate::io::backend_loop::ReadPause {
         self.io.pausing_next_read()
     }
 
@@ -297,31 +310,31 @@ impl CacheFiles {
         path: &Path,
         size: u64,
         direct_io: bool,
-    ) -> Result<(OpenFile, Option<CacheFileOwner>)> {
+    ) -> Result<(OpenFile, Option<FileIdentity>, Option<CacheFileOwner>)> {
         let file = file_system.open_cache_file(path, direct_io)?;
         file.try_lock()?;
-        Self::verify_opened_identity(file_system, path, &file)?;
+        let identity = Self::verify_opened_identity(file_system, path, &file)?;
         let owner = if file.size()? >= size {
             CacheFileOwner::of(&file)?
         } else {
             None
         };
-        Ok((file, owner))
+        Ok((file, identity, owner))
     }
 
     fn verify_opened_identity(
         file_system: &FileSystem,
         path: &Path,
         opened: &OpenFile,
-    ) -> Result<()> {
+    ) -> Result<Option<FileIdentity>> {
         let expected = match opened.identity() {
             Ok(id) => id,
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let current = match file_system.open_existing(path, false)?.identity() {
+        let current = match file_system.followed_file_identity(path) {
             Ok(id) => id,
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(Some(expected)),
             Err(err) => return Err(err.into()),
         };
         if current != expected {
@@ -330,6 +343,92 @@ impl CacheFiles {
                 "cache file was replaced during open",
             )
             .into());
+        }
+        Ok(Some(expected))
+    }
+
+    fn log_temp_path(log_path: &Path) -> PathBuf {
+        let mut tmp = log_path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        PathBuf::from(tmp)
+    }
+
+    fn strip_cur_dir(path: &Path) -> PathBuf {
+        path.components()
+            .filter(|component| !matches!(component, Component::CurDir))
+            .collect()
+    }
+
+    fn collect_existing_identities(
+        file_system: &FileSystem,
+        path: &Path,
+        out: &mut Vec<FileIdentity>,
+    ) {
+        if let Ok((entry, target)) = file_system.path_identities(path) {
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+            if let Some(target) = target
+                && !out.contains(&target)
+            {
+                out.push(target);
+            }
+        }
+    }
+
+    fn reserved_log_identities(file_system: &FileSystem, log_path: &Path) -> Vec<FileIdentity> {
+        let tmp_path = Self::log_temp_path(log_path);
+        let mut reserved = Vec::new();
+        Self::collect_existing_identities(file_system, log_path, &mut reserved);
+        Self::collect_existing_identities(file_system, &tmp_path, &mut reserved);
+        reserved
+    }
+
+    fn verify_no_log_path_collision(
+        file_system: &FileSystem,
+        files: &[DiskFile],
+        log_path: &Path,
+    ) -> Result<()> {
+        let resolved_log = Self::strip_cur_dir(&file_system.resolve_path(log_path)?);
+        let resolved_tmp = Self::log_temp_path(&resolved_log);
+        let reserved_ids = Self::reserved_log_identities(file_system, log_path);
+        let mut candidate_ids = Vec::new();
+
+        for file in files {
+            let resolved_file = Self::strip_cur_dir(&file_system.resolve_path(&file.path)?);
+            if resolved_file == resolved_log || resolved_file == resolved_tmp {
+                return Err(Error::InvalidArgument(
+                    "cache file path must not match persistence log or temporary log path",
+                ));
+            }
+            if !reserved_ids.is_empty() {
+                candidate_ids.clear();
+                Self::collect_existing_identities(file_system, &file.path, &mut candidate_ids);
+                if candidate_ids.iter().any(|id| reserved_ids.contains(id)) {
+                    return Err(Error::InvalidArgument(
+                        "cache file must not alias persistence log or temporary log file",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_no_opened_log_collision(
+        file_system: &FileSystem,
+        opened_ids: &[Option<FileIdentity>],
+        log_path: &Path,
+    ) -> Result<()> {
+        let reserved_ids = Self::reserved_log_identities(file_system, log_path);
+        if reserved_ids.is_empty() {
+            return Ok(());
+        }
+        for id in opened_ids.iter().flatten() {
+            if reserved_ids.contains(id) {
+                return Err(Error::InvalidArgument(
+                    "cache file must not alias persistence log or temporary log file",
+                ));
+            }
         }
         Ok(())
     }
@@ -373,5 +472,91 @@ mod tests {
             err,
             Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
         ));
+    }
+
+    #[test]
+    fn open_rejects_sub_block_capacities_and_log_or_temp_log_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FileSystem::default();
+        let qd = NonZeroU32::new(4).unwrap();
+
+        // 1. Capacities smaller than 1 MiB (0 usable chunks) fail with InvalidArgument without
+        //    creating files on disk.
+        for tiny in [0, 1, crate::PAGE_SIZE_U64, BLOCK_SIZE_U64 - 1] {
+            let tiny_path = dir.path().join(format!("tiny-{tiny}.cache"));
+            let err = CacheFiles::open(
+                &fs,
+                &[DiskFile::new(tiny_path.clone(), tiny)],
+                None,
+                qd,
+                false,
+            )
+            .err()
+            .expect("sub-1MiB disk capacity must fail");
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+            assert!(!tiny_path.exists());
+        }
+
+        // 2. Direct, `./`-normalized, hardlink, existing symlink, and dangling symlink collisions
+        //    with `<log>` and `<log>.tmp` are all rejected with InvalidArgument.
+        let log_path = dir.path().join("cache.log");
+        let tmp_path = dir.path().join("cache.log.tmp");
+
+        for colliding in [
+            log_path.clone(),
+            tmp_path.clone(),
+            dir.path().join("./cache.log"),
+            dir.path().join("./cache.log.tmp"),
+        ] {
+            let err = CacheFiles::open(
+                &fs,
+                &[DiskFile::new(colliding, BLOCK_SIZE_U64)],
+                Some(&log_path),
+                qd,
+                false,
+            )
+            .err()
+            .expect("log path collision must fail");
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        }
+        assert!(!log_path.exists() && !tmp_path.exists());
+
+        // Dangling symlink pointing to not-yet-created `<log>` or `<log>.tmp`.
+        let dangling_to_log = dir.path().join("dangling-log.cache");
+        std::os::unix::fs::symlink(&log_path, &dangling_to_log).unwrap();
+        let err = CacheFiles::open(
+            &fs,
+            &[DiskFile::new(dangling_to_log, BLOCK_SIZE_U64)],
+            Some(&log_path),
+            qd,
+            false,
+        )
+        .err()
+        .expect("dangling symlink to log must fail");
+        assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        let _ = std::fs::remove_file(&log_path);
+
+        // Existing `<log>` and `<log>.tmp` aliased via hardlink or symlink preserve contents.
+        std::fs::write(&log_path, b"keep-log").unwrap();
+        std::fs::write(&tmp_path, b"keep-tmp").unwrap();
+        let hardlink_log = dir.path().join("hardlink-log.cache");
+        let symlink_tmp = dir.path().join("symlink-tmp.cache");
+        std::fs::hard_link(&log_path, &hardlink_log).unwrap();
+        std::os::unix::fs::symlink(&tmp_path, &symlink_tmp).unwrap();
+
+        for alias in [hardlink_log, symlink_tmp] {
+            let err = CacheFiles::open(
+                &fs,
+                &[DiskFile::new(alias, BLOCK_SIZE_U64)],
+                Some(&log_path),
+                qd,
+                false,
+            )
+            .err()
+            .expect("aliased log/tmp collision must fail");
+            assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+        }
+        assert_eq!(std::fs::read(&log_path).unwrap(), b"keep-log");
+        assert_eq!(std::fs::read(&tmp_path).unwrap(), b"keep-tmp");
     }
 }

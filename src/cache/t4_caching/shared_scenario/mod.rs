@@ -27,6 +27,7 @@ pub struct SharedScenario {
 #[derive(Clone, Debug)]
 pub struct SharedSettings {
     processes: usize,
+    max_tracked_paths: Option<usize>,
     memory_blocks: u64,
     disk_blocks: u64,
     /// The GETs' bytes in flight, so that more wait in the queue.
@@ -34,6 +35,8 @@ pub struct SharedSettings {
     /// Every fetched block to disk, so the owner serves its clients from disk.
     on_disk: bool,
     loses_wakeups: bool,
+    region_bytes: Option<u64>,
+    coalesces_frames: bool,
 }
 
 /// Each aimed at a process by its index, of a file by its index, both taken modulo their count; a
@@ -65,6 +68,16 @@ pub enum SharedOperation {
     WriteBehind {
         file: usize,
         size: Option<u64>,
+    },
+    /// A put or delete through the process also retires its cached metadata.
+    Write {
+        process: usize,
+        file: usize,
+        size: Option<u64>,
+    },
+    Forget {
+        process: usize,
+        file: usize,
     },
     /// The owner's files go to the next to try them.
     Drop {
@@ -146,12 +159,20 @@ impl SharedSettings {
     pub fn new(processes: usize) -> Self {
         Self {
             processes: processes.clamp(1, 4),
+            max_tracked_paths: None,
             memory_blocks: 1,
             disk_blocks: 1,
             network_blocks: 1,
             on_disk: false,
             loses_wakeups: false,
+            region_bytes: None,
+            coalesces_frames: false,
         }
+    }
+
+    pub fn with_max_tracked_paths(mut self, paths: usize) -> Self {
+        self.max_tracked_paths = Some(paths.max(1));
+        self
     }
 
     pub fn with_tiers(mut self, memory_blocks: u64, disk_blocks: u64) -> Self {
@@ -174,6 +195,32 @@ impl SharedSettings {
     pub fn losing_wakeups(mut self) -> Self {
         self.loses_wakeups = true;
         self
+    }
+
+    /// Overrides each simulated client's shared region capacity (`ClientRegion::BYTES` by default)
+    /// so smaller regions exercise overflow onto chunked inline `Land` and heap-output frames.
+    pub fn with_region_bytes(mut self, bytes: u64) -> Self {
+        assert!(
+            bytes > 0 && bytes.is_multiple_of(crate::PAGE_SIZE_U64),
+            "simulated region size {bytes} must be non-zero and page-aligned"
+        );
+        self.region_bytes = Some(bytes);
+        self
+    }
+
+    /// Splits simulated socket reads across sub-header/mid-frame boundaries and coalesces
+    /// back-to-back queued frames into single bursts.
+    pub fn coalescing_frames(mut self) -> Self {
+        self.coalesces_frames = true;
+        self
+    }
+
+    pub(super) fn region_bytes(&self) -> Option<u64> {
+        self.region_bytes
+    }
+
+    pub(super) fn coalesces_frames(&self) -> bool {
+        self.coalesces_frames
     }
 
     /// Blocks the placement policy keeps in one tier: fetched no more than that, none was evicted
@@ -200,18 +247,56 @@ impl ScenarioRead {
         self.range.as_ref()
     }
 
+    fn is_invalid_get_range(error: &(dyn std::error::Error + 'static)) -> bool {
+        fn has_cause<T: std::error::Error + 'static>(
+            _: &T,
+            mut current: Option<&(dyn std::error::Error + 'static)>,
+        ) -> bool {
+            while let Some(source) = current {
+                if source.is::<T>() {
+                    return true;
+                }
+                current = source.source();
+            }
+            false
+        }
+        let invalid = std::ops::Range { start: 1, end: 0 };
+        has_cause(
+            &GetRange::Bounded(invalid).is_valid().unwrap_err(),
+            Some(error),
+        )
+    }
+
+    fn classify_error(error: &object_store::Error) -> Answer {
+        match error {
+            object_store::Error::NotFound { .. } => Answer::NotFound,
+            object_store::Error::Generic { source, .. }
+                if Self::is_invalid_get_range(&**source) =>
+            {
+                Answer::InvalidRange
+            }
+            _ => Answer::Other,
+        }
+    }
+
     async fn answer(&self, store: &dyn ObjectStore) -> Answer {
         let options = GetOptions {
             range: self.range.clone(),
             ..GetOptions::default()
         };
-        let Ok(got) = store.get_opts(&Remote::path(self.file()), options).await else {
-            return Answer::Failed;
+        let got = match store.get_opts(&Remote::path(self.file()), options).await {
+            Ok(got) => got,
+            Err(error) => return Self::classify_error(&error),
         };
+        let e_tag = got.meta.e_tag.clone();
         let range = got.range.clone();
         match got.bytes().await {
-            Ok(bytes) => Answer::Bytes { range, bytes },
-            Err(_) => Answer::Failed,
+            Ok(bytes) => Answer::Bytes {
+                range,
+                bytes,
+                e_tag,
+            },
+            Err(error) => Self::classify_error(&error),
         }
     }
 }

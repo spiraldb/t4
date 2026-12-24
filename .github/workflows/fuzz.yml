@@ -34,6 +34,7 @@ jobs:
             options: -len_control=0 -max_len=1024
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      T4_REQUIRE_IO_URING: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -124,3 +125,62 @@ jobs:
           export EPHYRA_SEED=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
           echo "EPHYRA_SEED=$EPHYRA_SEED"
           nix develop -c cargo test --locked -p t4-ephyra
+
+  report-failure:
+    needs:
+      - fuzz
+      - shuttle-fresh-seeds
+      - ephyra-fresh-seed
+    if: >-
+      always() &&
+      (needs.fuzz.result == 'failure' ||
+       needs.shuttle-fresh-seeds.result == 'failure' ||
+       needs.ephyra-fresh-seed.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Open or update weekly fuzz failure issue
+        if: failure() || needs.fuzz.result == 'failure' || needs.shuttle-fresh-seeds.result == 'failure' || needs.ephyra-fresh-seed.result == 'failure'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -Eeuo pipefail
+
+          MARKER="<!-- t4-weekly-fuzz-failure -->"
+          SHORT_SHA="${SHA:0:12}"
+
+          jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100")"
+          failed_jobs="$(jq -r '
+            [.jobs[]? | select(.conclusion == "failure" or .conclusion == "timed_out")
+             | "- [\(.name)](\(.html_url)) (`\(.conclusion)`)"]
+            | join("\n")
+          ' <<<"$jobs_json")"
+          if [[ -z "$failed_jobs" ]]; then
+            failed_jobs="- Workflow run failed: ${RUN_URL}"
+          fi
+
+          body="$(printf '%s\nWeekly `Fuzz` workflow run [%s](%s) failed on `%s`:\n\n%s\n' \
+            "$MARKER" "$RUN_ID" "$RUN_URL" "$SHORT_SHA" "$failed_jobs")"
+
+          open_issues="$(gh api "repos/${REPO}/issues?state=open&per_page=100")"
+          existing_number="$(jq -r --arg marker "$MARKER" '
+            [.[] | select((.pull_request == null) and ((.body // "") | contains($marker))) | .number]
+            | first // empty
+          ' <<<"$open_issues")"
+
+          if [[ -n "$existing_number" ]]; then
+            gh issue comment "$existing_number" --repo "$REPO" --body "$body"
+          else
+            gh issue create \
+              --repo "$REPO" \
+              --title "Weekly fuzz / fresh-seed failure on ${SHORT_SHA}" \
+              --body "$body"
+          fi

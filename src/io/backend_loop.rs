@@ -1,21 +1,35 @@
 use std::collections::{HashMap, VecDeque};
+use std::task::Waker;
 
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
+use crate::io::sync::Arc;
 use crate::io::sync::mpsc;
+use crate::io::waker_relay::WakerRelay;
 
 use super::io_task::{
     FilePosition, PageWrite, PendingReadCompletion, PendingWriteCompletion, WorkerRequest,
 };
 
-fn worker_failed_error(message: impl Into<String>) -> Error {
-    Error::Io(std::io::Error::other(message.into()))
+impl Error {
+    fn worker_failed(message: impl Into<String>) -> Self {
+        Self::Io(std::io::Error::other(message.into()))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CompletionEvent {
     pub(crate) user_data: u64,
     pub(crate) result: i32,
+}
+
+impl CompletionEvent {
+    fn decode_result(self) -> Result<usize> {
+        if self.result < 0 {
+            return Err(Error::Io(std::io::Error::from_raw_os_error(-self.result)));
+        }
+        Ok(self.result as usize)
+    }
 }
 
 #[cfg(any(
@@ -70,24 +84,14 @@ impl CompletionEvent {
     }
 }
 
-fn decode_cqe_result(result: i32) -> Result<usize> {
-    if result < 0 {
-        return Err(Error::Io(std::io::Error::from_raw_os_error(-result)));
-    }
-    Ok(result as usize)
-}
-
-#[cfg(feature = "simulation")]
 pub(crate) struct DeferredCompletion(DeferredCompletionKind);
 
-#[cfg(feature = "simulation")]
 enum DeferredCompletionKind {
     Inflight(InflightRequest),
     InflightError(InflightRequest, Error),
     RequestError(WorkerRequest, Error),
 }
 
-#[cfg(feature = "simulation")]
 impl DeferredCompletion {
     pub(crate) fn complete(self) {
         match self.0 {
@@ -96,46 +100,16 @@ impl DeferredCompletion {
             DeferredCompletionKind::RequestError(request, err) => request.fail(err),
         }
     }
-}
 
-enum CompletionSink<'a> {
-    Immediate(std::marker::PhantomData<&'a ()>),
-    #[cfg(feature = "simulation")]
-    Deferred(&'a mut Vec<DeferredCompletion>),
-}
-
-impl CompletionSink<'_> {
-    fn immediate() -> Self {
-        Self::Immediate(std::marker::PhantomData)
-    }
-
-    fn complete_inflight(&mut self, request: InflightRequest) {
-        match self {
-            Self::Immediate(_) => request.complete(),
-            #[cfg(feature = "simulation")]
-            Self::Deferred(out) => out.push(DeferredCompletion(DeferredCompletionKind::Inflight(
-                request,
-            ))),
-        }
-    }
-
-    fn fail_inflight(&mut self, request: InflightRequest, err: Error) {
-        match self {
-            Self::Immediate(_) => request.complete_with_error(err),
-            #[cfg(feature = "simulation")]
-            Self::Deferred(out) => out.push(DeferredCompletion(
-                DeferredCompletionKind::InflightError(request, err),
-            )),
-        }
-    }
-
-    fn fail_request(&mut self, request: WorkerRequest, err: Error) {
-        match self {
-            Self::Immediate(_) => request.fail(err),
-            #[cfg(feature = "simulation")]
-            Self::Deferred(out) => out.push(DeferredCompletion(
-                DeferredCompletionKind::RequestError(request, err),
-            )),
+    fn complete_taking_read_waker(self) -> Option<Waker> {
+        match self.0 {
+            DeferredCompletionKind::Inflight(request) => request.complete_taking_read_waker(),
+            DeferredCompletionKind::InflightError(request, err) => {
+                request.complete_with_error_taking_read_waker(err)
+            }
+            DeferredCompletionKind::RequestError(request, err) => {
+                request.fail_taking_read_waker(err)
+            }
         }
     }
 }
@@ -162,12 +136,7 @@ enum InflightRequestKind {
 }
 
 impl InflightRequest {
-    fn submission_entry(
-        &mut self,
-        request_id: RequestId,
-        op_index: usize,
-    ) -> Option<SubmissionEntry> {
-        let user_data = encode_user_data(request_id, op_index);
+    fn submission_entry(&mut self, op_index: usize, user_data: u64) -> Option<SubmissionEntry> {
         match &mut self.kind {
             InflightRequestKind::Read { buf, at, done, .. } => {
                 debug_assert_eq!(op_index, 0, "read request should only have op 0");
@@ -236,14 +205,47 @@ impl InflightRequest {
             }
         }
     }
-}
 
-fn encode_user_data(request_id: RequestId, op_index: usize) -> u64 {
-    ((request_id as u64) << 32) | (op_index as u32 as u64)
-}
+    fn complete_taking_read_waker(self) -> Option<Waker> {
+        match self.kind {
+            InflightRequestKind::Read {
+                buf,
+                done,
+                completion,
+                ..
+            } => match self.error {
+                Some(err) => {
+                    drop(buf);
+                    completion.complete_taking_waker(Err(err))
+                }
+                None => completion.complete_taking_waker(Ok((buf, done))),
+            },
+            InflightRequestKind::Write { pages, completion } => {
+                drop(pages);
+                match self.error {
+                    Some(err) => completion.complete(Err(err)),
+                    None => completion.complete(Ok(())),
+                }
+                None
+            }
+        }
+    }
 
-fn decode_user_data(user_data: u64) -> (RequestId, usize) {
-    ((user_data >> 32) as RequestId, user_data as u32 as usize)
+    fn complete_with_error_taking_read_waker(self, err: Error) -> Option<Waker> {
+        match self.kind {
+            InflightRequestKind::Read {
+                buf, completion, ..
+            } => {
+                drop(buf);
+                completion.complete_taking_waker(Err(err))
+            }
+            InflightRequestKind::Write { pages, completion } => {
+                drop(pages);
+                completion.complete(Err(err));
+                None
+            }
+        }
+    }
 }
 
 pub(crate) enum SubmissionEntry {
@@ -261,6 +263,23 @@ pub(crate) enum SubmissionEntry {
     },
 }
 
+impl SubmissionEntry {
+    #[cfg_attr(
+        all(
+            feature = "io-uring",
+            target_os = "linux",
+            not(feature = "simulation"),
+            not(all(feature = "shuttle", any(test, t4_simulated)))
+        ),
+        allow(dead_code)
+    )]
+    pub(crate) fn user_data(&self) -> u64 {
+        match *self {
+            Self::Read { user_data, .. } | Self::Write { user_data, .. } => user_data,
+        }
+    }
+}
+
 #[cfg(any(
     feature = "simulation",
     all(feature = "shuttle", any(test, t4_simulated))
@@ -269,12 +288,6 @@ impl SubmissionEntry {
     pub(crate) fn position(&self) -> FilePosition {
         match *self {
             Self::Read { at, .. } | Self::Write { at, .. } => at,
-        }
-    }
-
-    pub(crate) fn user_data(&self) -> u64 {
-        match *self {
-            Self::Read { user_data, .. } | Self::Write { user_data, .. } => user_data,
         }
     }
 
@@ -323,10 +336,15 @@ impl SubmissionEntry {
     }
 }
 
+// SAFETY: `BackendLoop` keeps the backing `AlignedBuf` / `OutputMemory` pages exclusively valid
+// for the transfer's direction and drains every submitted operation before dropping its buffer.
 unsafe impl Send for SubmissionEntry {}
 
 pub(crate) trait IoDriver {
     fn available_submission_slots(&mut self) -> usize;
+    fn is_direct_io(&self, _file_index: u32) -> bool {
+        false
+    }
     fn push(&mut self, entry: SubmissionEntry) -> Result<()>;
     #[cfg(feature = "simulation")]
     fn push_with_seq(&mut self, entry: SubmissionEntry, _submission_seq: u64) -> Result<()> {
@@ -413,9 +431,12 @@ pub(crate) struct BackendLoop<D: IoDriver> {
     pending_request: Option<WorkerRequest>,
     pending_resubmits: VecDeque<(RequestId, usize)>,
     inflight_requests: HashMap<RequestId, InflightRequest>,
+    deferred: Vec<DeferredCompletion>,
+    ready_read_wakers: Vec<Waker>,
+    read_waker: Option<Arc<WakerRelay>>,
     next_request_id: RequestId,
     #[cfg(all(unix, test))]
-    read_gate: Option<crate::io::sync::Arc<ReadGate>>,
+    read_gate: Option<Arc<ReadGate>>,
 }
 
 impl<D: IoDriver> BackendLoop<D> {
@@ -428,24 +449,95 @@ impl<D: IoDriver> BackendLoop<D> {
             pending_request: None,
             pending_resubmits: VecDeque::new(),
             inflight_requests: HashMap::new(),
+            deferred: Vec::new(),
+            ready_read_wakers: Vec::new(),
+            read_waker: None,
             next_request_id: 0,
             #[cfg(all(unix, test))]
             read_gate: None,
         }
     }
 
+    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+    pub(crate) fn set_read_waker(&mut self, relay: Arc<WakerRelay>) {
+        self.read_waker = Some(relay);
+    }
+
+    const fn encode_user_data(request_id: RequestId, op_index: usize) -> u64 {
+        ((request_id as u64) << 32) | (op_index as u32 as u64)
+    }
+
+    const fn decode_user_data(user_data: u64) -> (RequestId, usize) {
+        ((user_data >> 32) as RequestId, user_data as u32 as usize)
+    }
+
+    fn defer_inflight(&mut self, request: InflightRequest) {
+        self.deferred
+            .push(DeferredCompletion(DeferredCompletionKind::Inflight(
+                request,
+            )));
+    }
+
+    fn defer_inflight_error(&mut self, request: InflightRequest, err: Error) {
+        self.deferred
+            .push(DeferredCompletion(DeferredCompletionKind::InflightError(
+                request, err,
+            )));
+    }
+
+    fn defer_request_error(&mut self, request: WorkerRequest, err: Error) {
+        self.deferred
+            .push(DeferredCompletion(DeferredCompletionKind::RequestError(
+                request, err,
+            )));
+    }
+
+    fn flush_completions(&mut self) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        if self.read_waker.is_some() {
+            for completion in self.deferred.drain(..) {
+                if let Some(waker) = completion.complete_taking_read_waker() {
+                    self.ready_read_wakers.push(waker);
+                }
+            }
+            if let Some(relay) = &self.read_waker {
+                match self.ready_read_wakers.len() {
+                    0 => {}
+                    1 => relay.wake(self.ready_read_wakers.pop().expect("single ready waker")),
+                    n => {
+                        let batch = std::mem::replace(
+                            &mut self.ready_read_wakers,
+                            Vec::with_capacity(n.min(self.queue_depth)),
+                        );
+                        relay.wake_all(batch);
+                    }
+                }
+            }
+        } else {
+            for completion in self.deferred.drain(..) {
+                completion.complete();
+            }
+        }
+    }
+
     #[cfg(all(unix, test))]
-    pub(crate) fn set_read_gate(&mut self, gate: crate::io::sync::Arc<ReadGate>) {
+    pub(crate) fn set_read_gate(&mut self, gate: Arc<ReadGate>) {
         self.read_gate = Some(gate);
     }
 
     #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
     pub(crate) fn run(mut self) {
         loop {
-            self.poll_completions();
+            self.poll_completions(true);
+            self.flush_completions();
 
-            if let Err(err) = self.submit_requests() {
+            let submit_res = self.submit_requests();
+            self.flush_completions();
+            if let Err(err) = submit_res {
                 self.fail_all(err);
+                self.flush_completions();
                 return;
             }
             if self.receiver_disconnected && self.pending_request.is_none() {
@@ -493,19 +585,21 @@ impl<D: IoDriver> BackendLoop<D> {
 
     #[cfg(feature = "simulation")]
     pub(crate) fn intake_submissions(&mut self, deferred: &mut Vec<DeferredCompletion>) -> usize {
-        let mut sink = CompletionSink::Deferred(deferred);
-        match self.submit_requests_with(&mut sink) {
+        let popped = match self.submit_requests() {
             Ok(popped) => popped,
             Err(err) => {
-                self.fail_all_with(err, &mut sink);
+                self.fail_all(err);
                 0
             }
-        }
+        };
+        deferred.append(&mut self.deferred);
+        popped
     }
 
     #[cfg(feature = "simulation")]
     pub(crate) fn poll_ready_completions(&mut self, deferred: &mut Vec<DeferredCompletion>) {
-        self.poll_completions_with(&mut CompletionSink::Deferred(deferred));
+        self.poll_completions(true);
+        deferred.append(&mut self.deferred);
     }
 
     /// The loop returns only after this, so no buffer the kernel still fills is freed, no caller
@@ -514,30 +608,28 @@ impl<D: IoDriver> BackendLoop<D> {
     fn finish_in_flight(&mut self) {
         while !self.inflight_requests.is_empty() {
             self.driver.wait_for_progress(None);
-            self.poll_completions();
-            if let Err(err) = self.submit_resubmits(&mut CompletionSink::immediate()) {
+            self.poll_completions(true);
+            self.flush_completions();
+            let resubmit_res = self.submit_resubmits();
+            self.flush_completions();
+            if let Err(err) = resubmit_res {
                 self.fail_all(err);
+                self.flush_completions();
                 return;
             }
         }
     }
 
     #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
-    fn submit_requests(&mut self) -> Result<()> {
-        self.submit_requests_with(&mut CompletionSink::immediate())
-            .map(|_| ())
-    }
-
-    #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
-    fn submit_resubmits(&mut self, sink: &mut CompletionSink<'_>) -> Result<()> {
-        if self.push_pending_resubmits(sink) {
+    fn submit_resubmits(&mut self) -> Result<()> {
+        if self.push_pending_resubmits() {
             self.driver.submit()?;
         }
         Ok(())
     }
 
     /// Pushes queued partial-transfer tails back to the driver while submission slots remain.
-    fn push_pending_resubmits(&mut self, sink: &mut CompletionSink<'_>) -> bool {
+    fn push_pending_resubmits(&mut self) -> bool {
         let mut submitted_any = false;
         while let Some(&(request_id, op_index)) = self.pending_resubmits.front() {
             let Some(request) = self.inflight_requests.get_mut(&request_id) else {
@@ -546,26 +638,27 @@ impl<D: IoDriver> BackendLoop<D> {
             };
             if request.error.is_some() {
                 self.pending_resubmits.pop_front();
-                self.finish_op(request_id, None, sink);
+                self.finish_op(request_id, None);
                 continue;
             }
             if self.driver.available_submission_slots() == 0 {
                 break;
             }
             self.pending_resubmits.pop_front();
+            let user_data = Self::encode_user_data(request_id, op_index);
             let entry = request
-                .submission_entry(request_id, op_index)
+                .submission_entry(op_index, user_data)
                 .expect("resubmit op missing from inflight request");
             match self.driver.push(entry) {
                 Ok(()) => submitted_any = true,
-                Err(err) => self.finish_op(request_id, Some(err), sink),
+                Err(err) => self.finish_op(request_id, Some(err)),
             }
         }
         submitted_any
     }
 
-    fn submit_requests_with(&mut self, sink: &mut CompletionSink<'_>) -> Result<usize> {
-        let mut submitted_any = self.push_pending_resubmits(sink);
+    fn submit_requests(&mut self) -> Result<usize> {
+        let mut submitted_any = self.push_pending_resubmits();
         let mut popped_ops = 0usize;
 
         while self.pending_resubmits.is_empty() {
@@ -587,7 +680,7 @@ impl<D: IoDriver> BackendLoop<D> {
             let op_count = request.op_count();
             assert!(op_count > 0, "request has no operations");
             if op_count > self.queue_depth {
-                sink.fail_request(
+                self.defer_request_error(
                     request,
                     Error::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -603,7 +696,7 @@ impl<D: IoDriver> BackendLoop<D> {
                 self.pending_request = Some(request);
                 break;
             }
-            if self.submit_request(request, sink)? {
+            if self.submit_request(request)? {
                 submitted_any = true;
             }
         }
@@ -615,11 +708,7 @@ impl<D: IoDriver> BackendLoop<D> {
         Ok(popped_ops)
     }
 
-    fn submit_request(
-        &mut self,
-        request: WorkerRequest,
-        sink: &mut CompletionSink<'_>,
-    ) -> Result<bool> {
+    fn submit_request(&mut self, request: WorkerRequest) -> Result<bool> {
         let request_id = self.allocate_request_id();
         match request {
             WorkerRequest::Read {
@@ -644,12 +733,13 @@ impl<D: IoDriver> BackendLoop<D> {
                 );
 
                 let push_result = {
+                    let user_data = Self::encode_user_data(request_id, 0);
                     let request = self
                         .inflight_requests
                         .get_mut(&request_id)
                         .expect("read request missing after insert");
                     let entry = request
-                        .submission_entry(request_id, 0)
+                        .submission_entry(0, user_data)
                         .expect("read entry missing while submitting");
                     #[cfg(feature = "simulation")]
                     {
@@ -660,7 +750,7 @@ impl<D: IoDriver> BackendLoop<D> {
                         self.driver.push(entry)
                     }
                 };
-                self.finish_single_submit(request_id, push_result, sink)
+                self.finish_single_submit(request_id, push_result)
             }
             WorkerRequest::Write {
                 writes,
@@ -682,12 +772,13 @@ impl<D: IoDriver> BackendLoop<D> {
                 let mut submitted_pages = 0;
                 for index in 0..page_count {
                     let push_result = {
+                        let user_data = Self::encode_user_data(request_id, index);
                         let request = self
                             .inflight_requests
                             .get_mut(&request_id)
                             .expect("write request missing after insert");
                         let entry = request
-                            .submission_entry(request_id, index)
+                            .submission_entry(index, user_data)
                             .expect("write page missing while submitting");
                         #[cfg(feature = "simulation")]
                         {
@@ -707,7 +798,7 @@ impl<D: IoDriver> BackendLoop<D> {
                     match push_result {
                         Ok(()) => submitted_pages += 1,
                         Err(err) => {
-                            self.handle_write_submit_error(request_id, submitted_pages, err, sink);
+                            self.handle_write_submit_error(request_id, submitted_pages, err);
                             return Ok(submitted_pages > 0);
                         }
                     }
@@ -718,40 +809,32 @@ impl<D: IoDriver> BackendLoop<D> {
         }
     }
 
-    #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
-    fn poll_completions(&mut self) {
-        self.poll_completions_with(&mut CompletionSink::immediate());
-    }
-
-    fn poll_completions_with(&mut self, sink: &mut CompletionSink<'_>) {
-        self.poll_completions_inner(sink, true);
-    }
-
-    fn poll_completions_inner(&mut self, sink: &mut CompletionSink<'_>, allow_resubmit: bool) {
+    fn poll_completions(&mut self, allow_resubmit: bool) {
         while let Some(cqe) = self.driver.pop_completion() {
-            let (request_id, op_index) = decode_user_data(cqe.user_data);
+            let (request_id, op_index) = Self::decode_user_data(cqe.user_data);
 
             let Some(request) = self.inflight_requests.get_mut(&request_id) else {
                 debug_assert!(false, "missing inflight request for cqe {}", cqe.user_data);
                 continue;
             };
 
-            let (done_ref, expected, is_write) = match &mut request.kind {
-                InflightRequestKind::Read { buf, done, .. } => {
+            let (done_ref, expected, at, is_write) = match &mut request.kind {
+                InflightRequestKind::Read { buf, at, done, .. } => {
                     debug_assert_eq!(op_index, 0, "read request should only have op 0");
-                    (done, buf.len(), false)
+                    (done, buf.len(), *at, false)
                 }
                 InflightRequestKind::Write { pages, .. } => {
                     let Some((page, done)) = pages.get_mut(op_index) else {
                         debug_assert!(false, "write page index out of range: {}", op_index);
                         continue;
                     };
-                    (done, page.buf.len(), true)
+                    (done, page.buf.len(), page.at, true)
                 }
             };
+            let direct_io = self.driver.is_direct_io(at.file());
 
             let remaining = expected - *done_ref;
-            let op_error = match decode_cqe_result(cqe.result) {
+            let op_error = match cqe.decode_result() {
                 Ok(0) if is_write => Some(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     format!("short write: expected {expected}, got {}", *done_ref),
@@ -764,34 +847,44 @@ impl<D: IoDriver> BackendLoop<D> {
                 Ok(n) => {
                     *done_ref += n;
                     if *done_ref < expected {
-                        if allow_resubmit && request.error.is_none() {
+                        let aligned_for_direct_resume = !direct_io
+                            || ((*done_ref).is_multiple_of(crate::PAGE_SIZE)
+                                && (expected - *done_ref).is_multiple_of(crate::PAGE_SIZE)
+                                && (at.offset() + *done_ref as u64)
+                                    .is_multiple_of(crate::PAGE_SIZE_U64));
+                        if !aligned_for_direct_resume {
+                            if is_write {
+                                Some(Error::Io(std::io::Error::new(
+                                    std::io::ErrorKind::WriteZero,
+                                    format!("short write: expected {expected}, got {}", *done_ref),
+                                )))
+                            } else {
+                                None
+                            }
+                        } else if allow_resubmit && request.error.is_none() {
                             self.pending_resubmits.push_back((request_id, op_index));
                             continue;
-                        }
-                        Some(if is_write {
-                            Error::Io(std::io::Error::new(
-                                std::io::ErrorKind::WriteZero,
-                                format!("short write: expected {expected}, got {}", *done_ref),
-                            ))
                         } else {
-                            worker_failed_error("io worker stopped mid-read")
-                        })
+                            Some(if is_write {
+                                Error::Io(std::io::Error::new(
+                                    std::io::ErrorKind::WriteZero,
+                                    format!("short write: expected {expected}, got {}", *done_ref),
+                                ))
+                            } else {
+                                Error::worker_failed("io worker stopped mid-read")
+                            })
+                        }
                     } else {
                         None
                     }
                 }
                 Err(err) => Some(err),
             };
-            self.finish_op(request_id, op_error, sink);
+            self.finish_op(request_id, op_error);
         }
     }
 
-    fn finish_op(
-        &mut self,
-        request_id: RequestId,
-        err: Option<Error>,
-        sink: &mut CompletionSink<'_>,
-    ) {
+    fn finish_op(&mut self, request_id: RequestId, err: Option<Error>) {
         let Some(request) = self.inflight_requests.get_mut(&request_id) else {
             return;
         };
@@ -814,24 +907,23 @@ impl<D: IoDriver> BackendLoop<D> {
             {
                 gate.wait_if_paused();
             }
-            sink.complete_inflight(request);
+            self.defer_inflight(request);
         }
     }
 
     /// Waits for the operations the kernel took first: they still use their buffers. Only the
     /// untaken ones, which nothing will fill, fail at once.
-    #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
     fn fail_all(&mut self, err: Error) {
-        self.fail_all_with(err, &mut CompletionSink::immediate());
-    }
-
-    fn fail_all_with(&mut self, err: Error, sink: &mut CompletionSink<'_>) {
         let msg = format!("io worker failed: {err}");
-        self.drain_submitted_with(sink);
-        self.fail_remaining_with(&msg, sink);
+        self.drain_submitted_deferred();
+        self.fail_remaining(&msg);
     }
 
-    fn fail_remaining_with(&mut self, msg: &str, sink: &mut CompletionSink<'_>) {
+    fn fail_remaining(&mut self, msg: &str) {
+        self.fail_remaining_with(|| Error::worker_failed(msg));
+    }
+
+    fn fail_remaining_with(&mut self, make_err: impl Fn() -> Error) {
         self.pending_resubmits.clear();
         let inflight: Vec<_> = self
             .inflight_requests
@@ -844,30 +936,31 @@ impl<D: IoDriver> BackendLoop<D> {
             queued.push(request);
         }
         for request in inflight {
-            sink.fail_inflight(request, worker_failed_error(msg));
+            self.defer_inflight_error(request, make_err());
         }
         if let Some(request) = pending {
-            sink.fail_request(request, worker_failed_error(msg));
+            self.defer_request_error(request, make_err());
         }
         for request in queued {
-            sink.fail_request(request, worker_failed_error(msg));
+            self.defer_request_error(request, make_err());
         }
     }
 
     /// Waits for every kernel-taken operation so `inflight_requests` never drops `AlignedBuf` /
     /// `OutputMemory` pages while kernel DMA still accesses them.
     fn drain_submitted(&mut self) {
-        self.drain_submitted_with(&mut CompletionSink::immediate());
+        self.drain_submitted_deferred();
+        self.flush_completions();
     }
 
-    fn drain_submitted_with(&mut self, sink: &mut CompletionSink<'_>) {
+    fn drain_submitted_deferred(&mut self) {
         if self.inflight_requests.is_empty() {
             return;
         }
         let untaken = self.driver.unsubmitted();
         while self.driver_operations_in_flight() > untaken {
             self.driver.wait_for_progress(None);
-            self.poll_completions_inner(sink, false);
+            self.poll_completions(false);
         }
     }
 
@@ -888,7 +981,6 @@ impl<D: IoDriver> BackendLoop<D> {
         &mut self,
         request_id: RequestId,
         push_result: Result<()>,
-        sink: &mut CompletionSink<'_>,
     ) -> Result<bool> {
         match push_result {
             Ok(()) => Ok(true),
@@ -897,7 +989,7 @@ impl<D: IoDriver> BackendLoop<D> {
                     .inflight_requests
                     .remove(&request_id)
                     .expect("request missing after failed submit");
-                sink.fail_inflight(request, err);
+                self.defer_inflight_error(request, err);
                 Ok(false)
             }
         }
@@ -908,14 +1000,13 @@ impl<D: IoDriver> BackendLoop<D> {
         request_id: RequestId,
         submitted_pages: usize,
         err: Error,
-        sink: &mut CompletionSink<'_>,
     ) {
         if submitted_pages == 0 {
             let request = self
                 .inflight_requests
                 .remove(&request_id)
                 .expect("write request missing after failed first submit");
-            sink.fail_inflight(request, err);
+            self.defer_inflight_error(request, err);
             return;
         }
 
@@ -946,24 +1037,28 @@ impl BackendLoop<crate::sim::SimDriver> {
     /// invoking wakers or dropping buffers yet.
     pub(crate) fn abort_all(&mut self, err: Error, deferred: &mut Vec<DeferredCompletion>) {
         let msg = format!("io worker aborted: {err}");
-        let mut sink = CompletionSink::Deferred(deferred);
         self.pending_resubmits.clear();
         for user_data in self.driver.discard_all() {
-            let (request_id, _) = decode_user_data(user_data);
+            let (request_id, _) = Self::decode_user_data(user_data);
             if let Some(request) = self.inflight_requests.remove(&request_id) {
-                sink.fail_inflight(request, worker_failed_error(&msg));
+                self.defer_inflight_error(request, Error::worker_failed(&msg));
             }
         }
-        self.fail_remaining_with(&msg, &mut sink);
+        self.fail_remaining(&msg);
+        deferred.append(&mut self.deferred);
     }
 }
 
 impl<D: IoDriver> Drop for BackendLoop<D> {
     fn drop(&mut self) {
-        // Drain kernel-taken DMA operations first; remaining `pending_request`, unsubmitted
-        // `inflight_requests`, and any queued `receiver` items then drop their `PendingCompletion`
-        // guards and report disconnection automatically.
+        // Drain kernel-taken DMA operations first; when `read_waker` is configured, fail any
+        // remaining unsubmitted or queued requests through `flush_completions` so foreign read
+        // wakers never execute inline on `t4-io-worker` during teardown.
         self.drain_submitted();
+        if self.read_waker.is_some() {
+            self.fail_remaining_with(Error::worker_disconnected);
+            self.flush_completions();
+        }
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         {
             let queued: Vec<_> = std::iter::from_fn(|| self.receiver.try_recv().ok()).collect();

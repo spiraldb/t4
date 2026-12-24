@@ -99,6 +99,13 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      `CallerPins`.
    - **`admit_written` (write-through):** The owner admits written bytes
      locally. Clients treat `admit_written` as a best-effort no-op.
+   - **`forget_path` and `forget_all_paths`:** The owner retires matching
+     entries from its local `PathTable` directly. Connected clients send
+     `ClientFrame::ForgetPath` (with `All`, `OnlyETag`, `ExceptETag`, or
+     `ExceptVersion` retirement scopes) and `ClientFrame::ForgetAllPaths` so
+     client-side writes, deletes, and conditional-read invalidations retire
+     stale mappings on the owner in wire order ahead of subsequent `KnownSize`
+     or `StartRead` calls.
    - **`Admit::Bypass`:** Shared mode supports `Admit::Bypass`. Cold asked
      blocks with `Admit::Bypass` issue exact-range GETs without claiming
      shared `InFlight` slots.
@@ -124,13 +131,18 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    region.**
    - **Framing and incremental buffering:** Each frame carries an 8-byte
      little-endian length prefix followed by the payload
-     (`shared/protocol/frames/`), bounded by `FrameSocket::MOST_BYTES`.
+     (`shared/protocol/frames/`). Incoming owner frames are bounded by
+     `FrameSocket::MOST_BYTES` (2 GiB, for fallback inline read outputs), while
+     the owner caps incoming client frames in `ClientSession::serve_reads` at
+     `4 MiB` (`MOST_CLIENT_FRAME_BYTES`) and per-session queued read-inbox
+     frames at `4,096` frames / `32 MiB` (`MAX_QUEUED_INBOX_BYTES`).
      Requests carry monotonic call numbers and complete out of order.
      `FrameReceiver` allocates `64 KiB` (`READ_AHEAD`) initially and grows
-     incrementally as bytes arrive rather than pre-allocating declared lengths
-     up to 2 GiB. On client disconnect or a reader-thread panic,
-     `OwnerFramesShutdown` runs on drop to call `calls.fail_all()` and
-     `frames.shut_down()` unwind-safely.
+     incrementally as bytes arrive rather than pre-allocating declared lengths.
+     On client disconnect, RPC silence past `OwnerConnection::CALL_TIMEOUT`
+     (`30 s` with zero owner socket byte progress while a call awaits the
+     owner), or a reader-thread panic, `OwnerFramesShutdown` runs on drop to
+     call `calls.fail_all()` and `frames.shut_down()` unwind-safely.
    - **Read protocol:**
      - `StartRead` (path, `e_tag`, size, range, intent, optional output span)
        returns `Started` (a file version plus `NextStep::Plan(LocatedRun)` or
@@ -138,14 +150,28 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      - `TakeGets` sends the client's `ReadPlan` and returns `Next` with the
        planned fetches.
      - `Land` and `LandStaged` stream fetched bytes, and `Abandon` reports a
-       failed GET (none expect a reply). `Commit` settles a GET and returns
-       `Committed`.
+       failed GET (none expect a reply). When the shared region is unavailable
+       or full, `ClientFetch::land` chunks inline `Land` payloads into pieces
+       of at most `1 MiB` (`BLOCK_SIZE`) with sender queue backpressure so
+       large inline streams never trip `FrameSender::MAX_QUEUED_BYTES`
+       (`32 MiB`). `Commit` settles a GET and returns `Committed`.
      - `Finish` pipelines with `StartRead` (or follows `Retry`) and returns
        once tier work and fetches settle: either `Retry` for the next round
        or `Served` / `ServedInSpan`.
-     - `EndRead` returns `Ended` after the owner drops the read task and all
-       buffers referencing its spans.
+     - `EndRead` synchronously drops any still-live read task on the owner
+       (releasing unshared heap output reservations and claims immediately in
+       wire order before later frames in the same batch) and returns `Ended`
+       once all buffers referencing the read's spans drop.
      - `KnownSize` queries the owner's cached file size for a path.
+     - `ForgetPath` and `ForgetAllPaths` retire matching entries (or all
+       entries) in the owner's `PathTable` and persistence log in wire order
+       after flushing any earlier unpolled `StartRead`s from the same batch.
+       `SharedCacheStore` keeps an RPC-confirmed, coalescing client retirement
+       outbox (up to `with_max_tracked_paths`, degrading to `ForgetAllPaths` on
+       overflow), draining entries once an RPC on the same FIFO connection
+       confirms the owner processed them and replaying any unconfirmed entries
+       at the head of a newly connected `OwnerConnection` or takeover
+       `ObjectCache` before publishing it.
      - `Failed` reports a cache error, so the client reads from the remote
        store instead.
      - Reads over 1 GiB (`MOST_READ_BYTES`) bypass shared mode on the client,
@@ -175,9 +201,12 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    - **Read outputs in spans:** `StartRead` names a page-aligned output span.
      The owner wraps it in `ReadOutput` (`OwnerRegion::output`), populates
      drive and memory hits into the span, and replies `ServedInSpan`. The
-     client returns `Bytes` backed by the span. The span returns to
-     `FreeSpans` after the caller drops those `Bytes` and the owner confirms
-     `Ended`.
+     client coordinates the output span via a shared `Arc<RegionSpan>` held by
+     both the returned `Bytes` and `LentSpans` (registered on `ReadNumber`
+     drop). Dropping `Bytes` early therefore never returns or hole-punches the
+     span before `OwnerFrame::Ended` arrives, and the span returns to
+     `FreeSpans` only once *both* the caller drops those `Bytes` and the owner
+     confirms `Ended`.
    - **Staged fetches in spans:** The client copies incoming GET chunks into
      a staging span and sends `LandStaged`. The owner validates the span and
      remaining byte length. It copies out of the peer-writable `MAP_SHARED`
@@ -189,8 +218,9 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
    - **Unended spans on disconnect:** A client releases lent spans only upon
      receiving `Ended`. If the connection closes before `Ended`, the owner
      may still read or write those spans. `LentSpans` therefore marks them
-     `leave_to_owner` instead of reusing or hole-punching them. Their memory
-     reclaims once both processes unmap the region.
+     `leave_to_owner` atomically instead of reusing or hole-punching them
+     (even if a caller still holds `Bytes` over an output span and drops it
+     later). Their memory reclaims once both processes unmap the region.
    - **The owner reads no metadata from shared memory.** All protocol
      metadata travels in socket frames. A client mutating its own mapping can
      corrupt only its own read outputs or blocks it stages, matching the
@@ -215,19 +245,26 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      owner. On transient refusal (owner starting or shutting down), it
      retries `flock` and `connect` every `10 ms` up to `CacheBuilder::OWNER_WAIT`
      (`10 s`) before returning `Error::Busy`.
-   - **Handshake (`PROTOCOL_VERSION = 5`):** Both sides apply a 5-second read
+   - **Handshake (`PROTOCOL_VERSION = 7`):** Both sides apply a 5-second read
      timeout (`Hello::WAIT`) during the handshake. The client sends a
      fixed-size `Hello` frame (`Hello::FRAME_BYTES`) plus `SCM_RIGHTS`
      descriptors for its open read-write handle on the first cache file and
-     (optionally) its region. The owner sets `CLOEXEC` (`MSG_CMSG_CLOEXEC` on
-     Linux, or `fcntl` right after receive on macOS). It checks the cache
-     file identity (`fstat`) and write access (`F_GETFL`), then replies with
-     `Welcome { version, region }`.
+     (optionally) its region. On Linux, the owner receives `SCM_RIGHTS`
+     descriptors atomically with `MSG_CMSG_CLOEXEC`. macOS (Darwin XNU) lacks
+     `MSG_CMSG_CLOEXEC` on `recvmsg`, so the owner applies `FD_CLOEXEC` via
+     `fcntl` immediately after `recvmsg`; embedders that spawn subprocesses
+     concurrently on macOS should close non-standard descriptors in child
+     processes (for example via `POSIX_SPAWN_CLOEXEC_DEFAULT` or closing
+     descriptors `>= 3` before `exec`) so a child forked during that narrow
+     receive-to-`fcntl` window does not retain a session descriptor across
+     `exec`. The owner then checks the cache file identity (`fstat`) and write
+     access (`F_GETFL`), and replies with `Welcome { version, region }`.
 
      `Hello` and `Welcome` stay wire-stable across protocol versions so
      mismatched peers learn each other's version and fail with `Error::Busy`
-     instead of waiting 10 seconds. Version 5 rejects version 4 peers because
-     version 4 clients released lent spans prematurely on disconnect. The
+     instead of waiting 10 seconds. Version 7 rejects earlier peers (version 5
+     closed premature disconnect span release, version 6 refined read caps, and
+     version 7 adds `ForgetPath` / `ForgetAllPaths` path retirement). The
      owner's tier settings and placement policy govern the cache while it
      lives. A client's tier settings apply only if it later takes over
      ownership.
@@ -377,7 +414,7 @@ baseline.
 | `src/cache/cache_stores/shared/spin_wait.rs` | `SpinWait::BEFORE_SLEEP` (100 µs spin before sleep) |
 | `src/cache/cache_stores/shared/owner/` | `OwnerListener`, `Acceptor` (peer UID check, `MAX_LIVE_SESSIONS`), `ClientSession`, `client_reads.rs`, `session_waker.rs`, `simulated_waker.rs` |
 | `src/cache/cache_stores/shared/client/` | `OwnerConnection`, `WaitingCall`, `LentSpans`, `OwnerFramesShutdown`, `read.rs`, `fetch.rs` |
-| `src/cache/cache_stores/shared/protocol/frames/` | Wire framing (`PROTOCOL_VERSION = 5`) and validation |
+| `src/cache/cache_stores/shared/protocol/frames/` | Wire framing (`PROTOCOL_VERSION = 7`) and validation |
 | `src/cache/cache_stores/shared/protocol/frame_socket/` | `FrameSocket` (Unix and simulated), `FrameReceiver`, `FrameSender` |
 | `src/cache/cache_stores/shared/protocol/address.rs`, `simulated_address.rs` | Owner socket addressing and peer UID verification (`admit_peer`) |
 | `src/cache/cache_stores/shared/protocol/handshake.rs` | `Hello`, `SCM_RIGHTS` descriptor passing, `CLOEXEC`, and admission checks |

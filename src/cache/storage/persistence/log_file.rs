@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -35,8 +36,14 @@ impl PersistenceLog {
         opened: &[OpenFile],
         chunks_per_file: u32,
     ) -> io::Result<Option<Self>> {
-        let boot = BootId::current(file_system).ok();
-        Self::at_in_boot(file_system, path, opened, chunks_per_file, boot)
+        Self::open(
+            file_system,
+            path,
+            opened,
+            None,
+            chunks_per_file,
+            BootId::current(file_system).ok(),
+        )
     }
 
     pub(in crate::cache) fn at_with_owners(
@@ -46,14 +53,13 @@ impl PersistenceLog {
         owners: &[CacheFileOwner],
         chunks_per_file: u32,
     ) -> io::Result<Option<Self>> {
-        let boot = BootId::current(file_system).ok();
-        Self::at_in_boot_with_owners(
+        Self::open(
             file_system,
             path,
             opened,
             Some(owners),
             chunks_per_file,
-            boot,
+            BootId::current(file_system).ok(),
         )
     }
 
@@ -65,9 +71,7 @@ impl PersistenceLog {
         self.paths_capacity = paths_capacity;
     }
 
-    /// With no boot id, nothing could tell a log of another boot, and without a file's creation
-    /// time or owner nothing could tell it from another: no log, and none left behind.
-    #[cfg(any(all(unix, test, not(feature = "shuttle")), feature = "__fuzz"))]
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(super) fn at_in_boot(
         file_system: &FileSystem,
         path: &Path,
@@ -75,12 +79,12 @@ impl PersistenceLog {
         chunks_per_file: u32,
         boot: Option<BootId>,
     ) -> io::Result<Option<Self>> {
-        Self::at_in_boot_with_owners(file_system, path, opened, None, chunks_per_file, boot)
+        Self::open(file_system, path, opened, None, chunks_per_file, boot)
     }
 
     /// With no boot id, nothing could tell a log of another boot, and without a file's creation
     /// time or owner nothing could tell it from another: no log, and none left behind.
-    fn at_in_boot_with_owners(
+    fn open(
         file_system: &FileSystem,
         path: &Path,
         opened: &[OpenFile],
@@ -197,8 +201,9 @@ impl PersistenceLog {
         Ok((file?, encoded.len() as u64))
     }
 
-    fn known_versions_of(base: &LogBase) -> HashSet<u64> {
-        let mut versions = HashSet::with_capacity(base.versions().len());
+    fn known_versions_of(base: &LogBase) -> VersionIdSet {
+        let mut versions =
+            VersionIdSet::with_capacity_and_hasher(base.versions().len(), Default::default());
         for version in base.versions() {
             versions.insert(version.version().id().get());
         }
@@ -225,9 +230,8 @@ impl PersistenceLog {
     }
 
     fn fail_damaged_log(&self, append: &mut LogAppend, message: &'static str) -> io::Error {
-        let _ = append.file.set_size(0);
         CacheFileOwner::clear_leading_owners(&self.cache_files);
-        append.mark_failed();
+        append.mark_failed(&self.cache_files);
         io::Error::new(io::ErrorKind::InvalidData, message)
     }
 
@@ -240,6 +244,7 @@ impl PersistenceLog {
     pub(in crate::cache) fn changes(&self) -> LogChanges<'_> {
         LogChanges {
             append: self.append.lock().unwrap(),
+            cache_files: &self.cache_files,
             paths_capacity: self.paths_capacity,
         }
     }
@@ -324,7 +329,7 @@ impl PersistenceLog {
         after_rename: impl FnOnce(),
     ) -> io::Result<()> {
         append.prune_unreferenced_pending(paths, &[]);
-        append.write_pending()?;
+        append.write_pending(&self.cache_files)?;
         let Some(expected_bytes) = append.base_bytes.checked_add(append.appended_bytes) else {
             return Err(self.fail_damaged_log(append, "the persistence log byte length overflowed"));
         };
@@ -337,7 +342,7 @@ impl PersistenceLog {
                 ));
             }
             Err(error) => {
-                append.mark_failed();
+                append.mark_failed(&self.cache_files);
                 return Err(error);
             }
         };
@@ -351,7 +356,7 @@ impl PersistenceLog {
         let open_identity = match append.file.identity() {
             Ok(id) => id,
             Err(error) => {
-                append.mark_failed();
+                append.mark_failed(&self.cache_files);
                 return Err(error);
             }
         };
@@ -364,7 +369,7 @@ impl PersistenceLog {
                     return Err(self.fail_damaged_log(append, message));
                 }
                 Err(BaseWriteError::Io(error)) => {
-                    append.mark_failed();
+                    append.mark_failed(&self.cache_files);
                     return Err(error);
                 }
             };
@@ -383,18 +388,14 @@ impl PersistenceLog {
     pub(super) fn flush_pending_chunked(&self, max_body_bytes: usize) -> io::Result<()> {
         match self.changes().append.as_mut() {
             Some(append) if !append.state.is_closed_cleanly() => {
-                append.write_pending_chunked(max_body_bytes)
+                append.write_pending_chunked(max_body_bytes, &self.cache_files)
             }
             _ => Ok(()),
         }
     }
 
-    /// Appends what the last batch left pending and seals the log so post-shutdown reads
-    /// cannot enqueue or append further records.
-    ///
-    /// Safety invariant: callers (`ObjectCache::shutdown` and `Drop`) close the disk chunk table
-    /// before calling `finish_and_seal`, so no new disk chunks can be allocated after sealing and
-    /// dropped post-seal `Free` records cannot cause stale block resurrection.
+    /// Appends the last batch and rejects later entries. The caller closes the chunk table
+    /// first so the writer cannot reuse a chunk after the log seals.
     pub(in crate::cache) fn finish_and_seal(&self) -> io::Result<()> {
         let mut guard = self.append.lock().unwrap();
         let Some(append) = guard.as_mut() else {
@@ -403,7 +404,7 @@ impl PersistenceLog {
         if append.state.is_closed_cleanly() {
             return Ok(());
         }
-        append.write_pending()?;
+        append.write_pending(&self.cache_files)?;
         append.seal();
         Ok(())
     }
@@ -414,7 +415,19 @@ impl PersistenceLog {
         if let Some(append) = self.append.lock().unwrap().as_mut()
             && !matches!(append.state, AppendState::Sealed | AppendState::Failed)
         {
-            append.mark_failed();
+            append.mark_failed(&self.cache_files);
+        }
+    }
+
+    /// Discards unflushed in-memory entries while keeping already-committed `<log>` records intact
+    /// (used when dropping a simulated cache without `shutdown().await`, modeling abrupt process
+    /// exit per `doc/13-persistence.md` decision 6).
+    #[cfg(feature = "simulation")]
+    pub(in crate::cache::storage) fn abandon_unflushed(&self) {
+        if let Some(append) = self.append.lock().unwrap().as_mut()
+            && !matches!(append.state, AppendState::Sealed | AppendState::Failed)
+        {
+            append.seal();
         }
     }
 
@@ -445,6 +458,7 @@ impl PersistenceLog {
 
 pub(in crate::cache) struct LogChanges<'a> {
     append: MutexGuard<'a, Option<LogAppend>>,
+    cache_files: &'a [OpenFile],
     paths_capacity: usize,
 }
 
@@ -466,16 +480,14 @@ impl BaseWriteError {
 
 impl LogChanges<'_> {
     /// Before any chunk the pending frees name is written again.
-    #[cfg(any(
-        all(unix, any(test, feature = "__fuzz")),
-        all(test, feature = "shuttle")
-    ))]
-    pub(in crate::cache) fn flush(&mut self) -> io::Result<()> {
+    #[cfg(any(all(test, any(unix, feature = "shuttle")), feature = "__fuzz"))]
+    pub(in crate::cache::storage) fn flush(&mut self) -> io::Result<()> {
+        let cache_files = self.cache_files;
         let append = self
             .append
             .as_mut()
             .expect("the log was rebased before writes");
-        append.write_pending()
+        append.write_pending(cache_files)
     }
 
     /// Prunes evicted unreferenced path entries not in `batch_versions` before flushing pending
@@ -485,6 +497,7 @@ impl LogChanges<'_> {
         paths: &PathTable,
         batch_versions: &[u64],
     ) -> io::Result<()> {
+        let cache_files = self.cache_files;
         let append = self
             .append
             .as_mut()
@@ -498,7 +511,7 @@ impl LogChanges<'_> {
         if has_non_batch_path {
             append.prune_unreferenced_pending(paths, batch_versions);
         }
-        append.write_pending()
+        append.write_pending(cache_files)
     }
 
     pub(in crate::cache) fn knows_version(&self, version: FileVersionId) -> bool {
@@ -507,14 +520,12 @@ impl LogChanges<'_> {
         })
     }
 
-    #[cfg(any(all(unix, test, not(feature = "shuttle")), feature = "__fuzz"))]
+    #[cfg(all(unix, test, not(feature = "shuttle")))]
     pub(in crate::cache) fn path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
         if let Some(append) = self.append.as_mut()
             && append.accepts_entries()
         {
-            append.known_versions.insert(version.id().get());
-            let named = VersionOnDisk::new(path.into(), e_tag.into(), version, Vec::new());
-            append.pending.push(LogEntry::Path(named));
+            append.queue_path(path, e_tag, version);
         }
     }
 
@@ -533,9 +544,7 @@ impl LogChanges<'_> {
         if !append.accepts_entries() {
             return;
         }
-        append.known_versions.insert(version.id().get());
-        let named = VersionOnDisk::new(path.into(), e_tag.into(), version, Vec::new());
-        append.pending.push(LogEntry::Path(named));
+        append.queue_path(path, e_tag, version);
         let cap = self.paths_capacity.min(paths.capacity().get());
         if append.pending.len() >= append.next_prune_len(cap) {
             append.prune_unreferenced_pending(paths, &[]);
@@ -555,15 +564,101 @@ impl LogChanges<'_> {
         }
     }
 
-    /// The index stopped naming `chunk`, under this lock, so each chunk is freed once.
-    /// Chunks of versions omitted by online compaction need no `Free` record.
+    /// Records a pending `Free` for `chunk` when `version` is still tracked in the log.
+    /// Versions that compaction already omitted need no record.
     pub(in crate::cache) fn free(&mut self, version: FileVersionId, chunk: ChunkId) {
         if let Some(append) = self.append.as_mut()
             && append.accepts_entries()
             && append.known_versions.contains(&version.get())
         {
             append.pending.push(LogEntry::Free(chunk.index()));
+            append.has_pending_frees = true;
         }
+    }
+
+    /// FIFO eviction drops the lookup entry before its disk blocks leave the log. Both the
+    /// latest queued `Path` and any older version still at the tail of `<log>` on disk are
+    /// inspected so an unflushed provisional `Path` never hides a persisted version's blocks.
+    pub(in crate::cache::storage) fn collect_path_with(
+        &self,
+        path: &[u8],
+        scope: crate::cache::storage::PathRetirement<'_>,
+        mut on_match: impl FnMut(FileVersionId),
+    ) {
+        let Some(append) = self.append.as_ref() else {
+            return;
+        };
+        if append.state == AppendState::Failed {
+            return;
+        }
+        let logged = append.logged_paths.get(path);
+        let queued = logged.map(|entry| (entry.latest.version, entry.latest.e_tag.as_ref()));
+        let on_disk = logged
+            .and_then(|entry| {
+                entry
+                    .flushed
+                    .as_ref()
+                    .map(|stamp| (stamp.version, stamp.e_tag.as_ref()))
+            })
+            .or_else(|| append.base_paths.get(path));
+        for (version, tag) in queued.into_iter().chain(on_disk) {
+            if scope.matches_meta(tag, version.size())
+                && append.known_versions.contains(&version.id().get())
+            {
+                on_match(version.id());
+            }
+        }
+    }
+
+    #[cfg(any(unix, feature = "object-store"))]
+    pub(in crate::cache::storage) fn collect_all(&self, retired: &mut Vec<FileVersionId>) {
+        if let Some(append) = self.append.as_ref() {
+            retired.extend(
+                append
+                    .known_versions
+                    .iter()
+                    .copied()
+                    .map(FileVersionId::new),
+            );
+            retired.sort_unstable();
+            retired.dedup();
+        }
+    }
+
+    /// Removes retired `FileVersionId`s from `known_versions` after their disk chunks have been
+    /// freed under this lock so late in-flight disk writes discard pre-retirement blocks, and
+    /// flushes pending `Free` records (whether queued now or during an earlier promotion/eviction)
+    /// to the OS page cache so a same-boot crash never resurrects retired disk bytes.
+    ///
+    /// If `<log>` was already sealed by `shutdown().await`, retiring a live version invalidates the
+    /// sealed log so post-shutdown retirements cannot resurrect on same-boot reopen. Returns
+    /// `false` if the log entered `Failed` (so the caller closes disk chunk allocation).
+    pub(in crate::cache) fn retire_versions(&mut self, retired: &[FileVersionId]) -> bool {
+        let cache_files = self.cache_files;
+        let Some(append) = self.append.as_mut() else {
+            return true;
+        };
+        if append.state == AppendState::Sealed {
+            // `seal()` retains persisted path metadata (`known_versions`, `base_paths`, and
+            // `logged_paths`), so `collect_path_with` reports any persisted version matching the
+            // retired path — even after `BoundedPathMap` FIFO eviction (`MC-39`) — while leaving
+            // `<log>` intact across uncached post-shutdown metadata reads.
+            if retired.is_empty() {
+                return true;
+            }
+            append.mark_failed(cache_files);
+            return false;
+        }
+        if append.accepts_entries() {
+            let mut retired_known = false;
+            for id in retired {
+                retired_known |= append.known_versions.remove(&id.get());
+            }
+            if retired_known && append.has_pending_frees {
+                let _ = append.write_pending(cache_files);
+            }
+        }
+        append.state != AppendState::Failed
     }
 
     #[cfg(feature = "__fuzz")]
@@ -572,6 +667,7 @@ impl LogChanges<'_> {
             && append.accepts_entries()
         {
             append.pending.push(LogEntry::Free(chunk.index()));
+            append.has_pending_frees = true;
         }
     }
 }
@@ -582,43 +678,71 @@ impl LogChanges<'_> {
 #[derive(Default)]
 struct BasePaths {
     bytes: Vec<u8>,
-    ends: Vec<usize>,
+    entries: Vec<BasePath>,
+}
+
+struct BasePath {
+    start: usize,
+    path_end: usize,
+    tag_end: usize,
+    version: FileVersion,
 }
 
 impl BasePaths {
     fn from_base(base: &LogBase) -> Self {
-        let total_bytes: usize = base.versions().iter().map(|v| v.path().len()).sum();
+        let total_bytes = base
+            .versions()
+            .iter()
+            .map(|v| v.path().len() + v.e_tag().len())
+            .sum();
         let mut bytes = Vec::with_capacity(total_bytes);
-        let mut ends = Vec::with_capacity(base.versions().len());
+        let mut entries = Vec::with_capacity(base.versions().len());
         for version in base.versions() {
+            let start = bytes.len();
             bytes.extend_from_slice(version.path());
-            ends.push(bytes.len());
+            let path_end = bytes.len();
+            bytes.extend_from_slice(version.e_tag().as_bytes());
+            entries.push(BasePath {
+                start,
+                path_end,
+                tag_end: bytes.len(),
+                version: version.version(),
+            });
         }
-        Self { bytes, ends }
+        Self { bytes, entries }
     }
 
     fn len(&self) -> usize {
-        self.ends.len()
+        self.entries.len()
     }
 
-    fn slice(&self, index: usize) -> &[u8] {
-        let start = index.checked_sub(1).map_or(0, |prev| self.ends[prev]);
-        &self.bytes[start..self.ends[index]]
+    fn get(&self, path: &[u8]) -> Option<(FileVersion, &str)> {
+        let index = self
+            .entries
+            .binary_search_by(|entry| self.bytes[entry.start..entry.path_end].cmp(path))
+            .ok()?;
+        let entry = &self.entries[index];
+        let tag = std::str::from_utf8(&self.bytes[entry.path_end..entry.tag_end])
+            .expect("base ETag came from str");
+        Some((entry.version, tag))
     }
 
     fn contains(&self, path: &[u8]) -> bool {
-        let mut lo = 0;
-        let mut hi = self.ends.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match self.slice(mid).cmp(path) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => return true,
-            }
-        }
-        false
+        self.get(path).is_some()
     }
+}
+
+#[derive(Clone)]
+struct PathStamp {
+    version: FileVersion,
+    e_tag: Box<str>,
+}
+
+/// The latest Path can still be in memory. Retaining `flushed` alongside `latest` prevents an
+/// unflushed provisional Path from hiding an earlier disk-persisted version during retirement.
+struct LoggedPath {
+    latest: PathStamp,
+    flushed: Option<PathStamp>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -640,18 +764,51 @@ impl AppendState {
     }
 }
 
+/// Fast splitmix64 mixer for internal `FileVersionId` sets (`known_versions`), avoiding
+/// per-entry `RandomState` + SipHash-1-3 overhead during `LogAppend::from_base` on startup
+/// and online compaction.
+#[derive(Default)]
+struct VersionIdHasher(u64);
+
+impl Hasher for VersionIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &byte in bytes {
+            h = (h ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        let mut x = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = x ^ (x >> 31);
+    }
+}
+
+type VersionIdSet = HashSet<u64, BuildHasherDefault<VersionIdHasher>>;
+
 struct LogAppend {
     file: OpenFile,
     pending: Vec<LogEntry>,
+    has_pending_frees: bool,
     retained_after_prune: usize,
     #[cfg(all(unix, test, not(feature = "shuttle")))]
     prune_scans: usize,
     base_bytes: u64,
     appended_bytes: u64,
     flushed_versions: usize,
-    known_versions: HashSet<u64>,
+    known_versions: VersionIdSet,
     base_paths: BasePaths,
-    logged_paths: HashSet<Box<[u8]>>,
+    logged_paths: HashMap<Box<[u8]>, LoggedPath>,
     state: AppendState,
 }
 
@@ -670,6 +827,7 @@ impl LogAppend {
         Self {
             file,
             pending: Vec::new(),
+            has_pending_frees: false,
             retained_after_prune: 0,
             #[cfg(all(unix, test, not(feature = "shuttle")))]
             prune_scans: 0,
@@ -678,7 +836,7 @@ impl LogAppend {
             flushed_versions,
             known_versions,
             base_paths,
-            logged_paths: HashSet::new(),
+            logged_paths: HashMap::new(),
             state: AppendState::Active,
         }
     }
@@ -687,8 +845,31 @@ impl LogAppend {
         self.state.accepts_entries()
     }
 
+    fn queue_path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
+        self.known_versions.insert(version.id().get());
+        let flushed = self
+            .logged_paths
+            .get(path)
+            .and_then(|entry| entry.flushed.clone());
+        self.logged_paths.insert(
+            path.into(),
+            LoggedPath {
+                latest: PathStamp {
+                    version,
+                    e_tag: e_tag.into(),
+                },
+                flushed,
+            },
+        );
+        let named = VersionOnDisk::new(path.into(), e_tag.into(), version, Vec::new());
+        self.pending.push(LogEntry::Path(named));
+    }
+
     fn is_logged_path(&self, path: &[u8]) -> bool {
-        self.logged_paths.contains(path) || self.base_paths.contains(path)
+        self.logged_paths
+            .get(path)
+            .is_some_and(|entry| entry.flushed.is_some())
+            || self.base_paths.contains(path)
     }
 
     fn pending_allowance(paths_capacity: usize) -> usize {
@@ -766,16 +947,37 @@ impl LogAppend {
                 }
             }
         }
+        let mut kept_latest: HashSet<&[u8]> = HashSet::new();
         for (index, entry) in self.pending.iter().enumerate().rev() {
             if let LogEntry::Path(version) = entry {
-                if surviving_paths.remove(version.path()) {
-                    keep_flags[index] = true;
-                } else if !keep_flags[index] {
-                    self.known_versions.remove(&version.version().id().get());
+                let path = version.path();
+                if surviving_paths.contains(path) {
+                    if kept_latest.insert(path) {
+                        keep_flags[index] = true;
+                    }
+                } else {
+                    self.logged_paths.remove(path);
                 }
             }
         }
-        drop(surviving_paths);
+        let kept_versions: HashSet<u64> = self
+            .pending
+            .iter()
+            .zip(&keep_flags)
+            .filter_map(|(entry, &keep)| match entry {
+                LogEntry::Path(v) if keep => Some(v.version().id().get()),
+                _ => None,
+            })
+            .collect();
+        for (entry, &keep) in self.pending.iter().zip(&keep_flags) {
+            if let LogEntry::Path(v) = entry
+                && !keep
+                && !kept_versions.contains(&v.version().id().get())
+            {
+                self.known_versions.remove(&v.version().id().get());
+            }
+        }
+        drop((surviving_paths, kept_latest));
         let mut iter = keep_flags.into_iter();
         self.pending.retain(|_| iter.next().unwrap_or(true));
         self.retained_after_prune = self.pending.len();
@@ -783,6 +985,7 @@ impl LogAppend {
 
     fn clear_metadata(&mut self) {
         let _ = std::mem::take(&mut self.pending);
+        self.has_pending_frees = false;
         self.retained_after_prune = 0;
         self.flushed_versions = 0;
         let _ = std::mem::take(&mut self.known_versions);
@@ -792,21 +995,33 @@ impl LogAppend {
 
     fn seal(&mut self) {
         self.state = AppendState::Sealed;
-        self.clear_metadata();
+        let _ = std::mem::take(&mut self.pending);
+        self.has_pending_frees = false;
+        self.retained_after_prune = 0;
     }
 
-    fn mark_failed(&mut self) {
+    fn mark_failed(&mut self, cache_files: &[OpenFile]) {
+        // Later mutations cannot record frees. Invalidate the prefix through the open
+        // descriptor because another file can now occupy the same path; if truncating the log
+        // descriptor fails, clear the leading cache-file owner stamps so replay starts cold.
+        if self.file.set_size(0).is_err() {
+            CacheFileOwner::clear_leading_owners(cache_files);
+        }
         self.state = AppendState::Failed;
         self.clear_metadata();
     }
 
     const MAX_RECORD_BODY_BYTES: usize = 16 << 20;
 
-    fn write_pending(&mut self) -> io::Result<()> {
-        self.write_pending_chunked(Self::MAX_RECORD_BODY_BYTES)
+    fn write_pending(&mut self, cache_files: &[OpenFile]) -> io::Result<()> {
+        self.write_pending_chunked(Self::MAX_RECORD_BODY_BYTES, cache_files)
     }
 
-    fn write_pending_chunked(&mut self, max_body_bytes: usize) -> io::Result<()> {
+    fn write_pending_chunked(
+        &mut self,
+        max_body_bytes: usize,
+        cache_files: &[OpenFile],
+    ) -> io::Result<()> {
         if self.state == AppendState::Failed {
             return Err(io::Error::other(
                 "the persistence log failed; disk writes are closed",
@@ -820,7 +1035,7 @@ impl LogAppend {
         while start < self.pending.len() {
             let first_len = self.pending[start].encoded_len();
             if first_len > max_body_bytes {
-                self.mark_failed();
+                self.mark_failed(cache_files);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "persistence log entry exceeds maximum record body size",
@@ -842,14 +1057,18 @@ impl LogAppend {
             let slice = &self.pending[start..end];
             let record = DiskLog::record(slice);
             if let Err(error) = self.file.append(&record) {
-                self.mark_failed();
+                self.mark_failed(cache_files);
                 return Err(error);
             }
             for entry in slice {
                 if let LogEntry::Path(version) = entry {
-                    if !self.base_paths.contains(version.path()) {
-                        self.logged_paths.insert(version.path().into());
-                    }
+                    self.logged_paths
+                        .get_mut(version.path())
+                        .expect("queued Path")
+                        .flushed = Some(PathStamp {
+                        version: version.version(),
+                        e_tag: version.e_tag().into(),
+                    });
                     self.flushed_versions = self.flushed_versions.saturating_add(1);
                 }
             }
@@ -857,6 +1076,7 @@ impl LogAppend {
             start = end;
         }
         self.pending.clear();
+        self.has_pending_frees = false;
         self.retained_after_prune = 0;
         Ok(())
     }
@@ -955,6 +1175,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoped_retirement_tracks_base_and_pending_versions_through_pruning() {
+        use crate::cache::storage::PathRetirement;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FileSystem::default();
+        let files = [fs
+            .open_cache_file(&dir.path().join("cache"), false)
+            .unwrap()];
+        CacheFileOwner::new([7; 16]).claim(&files).unwrap();
+        let log = PersistenceLog::at(&fs, &dir.path().join("log"), &files, 4)
+            .unwrap()
+            .unwrap();
+        let base = FileVersion::named(FileVersionId::new(0), 64).unwrap();
+        let chunk = ChunkId::new(0);
+        log.rebase(Some(&LogBase::new(
+            1,
+            vec![VersionOnDisk::new(
+                b"a".as_slice().into(),
+                "one".into(),
+                base,
+                vec![(0, chunk)],
+            )],
+        )))
+        .unwrap();
+        let paths = PathTable::new();
+        let mut changes = log.changes();
+        let mut retired = Vec::new();
+        let collect = |changes: &LogChanges<'_>, scope, retired: &mut Vec<FileVersionId>| {
+            changes.collect_path_with(b"a", scope, |id| {
+                if !retired.contains(&id) {
+                    retired.push(id);
+                }
+            });
+        };
+        collect(
+            &changes,
+            PathRetirement::ExceptVersion {
+                e_tag: "one",
+                size: 64,
+            },
+            &mut retired,
+        );
+        assert!(retired.is_empty());
+        collect(
+            &changes,
+            PathRetirement::ExceptVersion {
+                e_tag: "one",
+                size: 65,
+            },
+            &mut retired,
+        );
+        assert_eq!(retired, [base.id()]);
+        changes.free(base.id(), chunk);
+        changes.retire_versions(&retired);
+        assert!(!changes.knows_version(base.id()));
+
+        // The first pending Path has an Add. The second only masks the first on replay.
+        let next = FileVersion::named(FileVersionId::new(1), 64).unwrap();
+        let last = FileVersion::named(FileVersionId::new(2), 64).unwrap();
+        changes.path(b"a", "two", next);
+        changes.add(BlockKey::new(next.id(), 0), chunk);
+        retired.clear();
+        collect(&changes, PathRetirement::OnlyETag("one"), &mut retired);
+        assert!(retired.is_empty());
+        collect(&changes, PathRetirement::OnlyETag("two"), &mut retired);
+        assert_eq!(retired, [next.id()]);
+        changes.free(next.id(), chunk);
+        changes.retire_versions(&retired);
+        changes.path(b"a", "three", last);
+        retired.clear();
+        collect(&changes, PathRetirement::All, &mut retired);
+        assert_eq!(retired, [last.id()]);
+        changes.retire_versions(&retired);
+        changes.flush_for_batch(&paths, &[]).unwrap();
+        retired.clear();
+        collect(&changes, PathRetirement::All, &mut retired);
+        assert!(retired.is_empty());
+        assert!(!changes.knows_version(next.id()));
+        assert!(!changes.knows_version(last.id()));
+        drop(changes);
+        assert_eq!(log.replay(), Some(LogBase::new(3, Vec::new())));
+    }
+
+    #[test]
     fn a_failed_append_never_appends_past_the_doubtful_record() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("log");
@@ -964,9 +1268,9 @@ mod tests {
         let mut append =
             LogAppend::from_base(file_system.open_existing(&path, false).unwrap(), 0, &empty);
         append.pending.push(LogEntry::Free(0));
-        assert!(append.write_pending().is_err());
+        assert!(append.write_pending(&[]).is_err());
         append.file = file_system.write_and_open_read_append(&path, &[]).unwrap();
-        assert!(append.write_pending().is_err());
+        assert!(append.write_pending(&[]).is_err());
         assert!(file_system.read(&path).unwrap().is_empty());
     }
 
@@ -1011,34 +1315,37 @@ mod tests {
         // draining `base_paths` into `logged_paths`.
         let paths = PathTable::new();
         let v3 = FileVersion::named(FileVersionId::new(3), 64).unwrap();
-        append.known_versions.insert(v3.id().get());
-        append.pending.push(LogEntry::Path(VersionOnDisk::new(
-            b"base/m".as_slice().into(),
-            "e3".into(),
-            v3,
-            Vec::new(),
-        )));
+        append.queue_path(b"base/m", "e3", v3);
         append.prune_unreferenced_pending(&paths, &[]);
-        assert!(append.logged_paths.is_empty());
+        assert_eq!(append.logged_paths.len(), 1);
         assert!(append.is_logged_path(b"base/m"));
         assert_eq!(append.pending.len(), 1);
 
-        // Both `seal` and `mark_failed` clear every collection via `clear_metadata`.
-        append.logged_paths.insert(b"extra".as_slice().into());
+        // `seal` drops unflushed `pending` entries while retaining persisted path metadata so
+        // post-shutdown retirements can distinguish persisted paths (`MC-39`) from uncached reads.
+        append.queue_path(b"extra", "e3", v3);
         append.seal();
         assert!(append.state == AppendState::Sealed);
         assert!(append.pending.is_empty());
+        assert!(!append.has_pending_frees);
         assert_eq!(append.retained_after_prune, 0);
-        assert_eq!(append.flushed_versions, 0);
-        assert!(append.known_versions.is_empty());
-        assert_eq!(append.base_paths.len(), 0);
-        assert!(append.base_paths.bytes.is_empty());
-        assert!(append.logged_paths.is_empty());
+        assert!(!append.known_versions.is_empty());
+        assert_eq!(append.base_paths.len(), 3);
+        assert_eq!(append.logged_paths.len(), 2);
 
         let mut failed =
             LogAppend::from_base(file_system.open_existing(&path, false).unwrap(), 0, &base);
-        failed.logged_paths.insert(b"extra".as_slice().into());
-        failed.mark_failed();
+        let cache_path = directory.path().join("fallback_owner.dat");
+        let cache_file = file_system.open_cache_file(&cache_path, false).unwrap();
+        CacheFileOwner::new([0x55; 16])
+            .claim(std::slice::from_ref(&cache_file))
+            .unwrap();
+        assert!(CacheFileOwner::of(&cache_file).unwrap().is_some());
+        failed.queue_path(b"extra", "e3", v3);
+        // `failed.file` was opened read-only (`writable = false`), so `set_size(0)` fails and
+        // `mark_failed` falls back to clearing the leading cache-file owner stamp.
+        failed.mark_failed(std::slice::from_ref(&cache_file));
+        assert!(CacheFileOwner::of(&cache_file).unwrap().is_none());
         assert!(
             failed.state == AppendState::Failed
                 && failed.flushed_versions == 0

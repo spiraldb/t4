@@ -20,10 +20,10 @@ use t4::policy::{
     Admit, BlockKey, BlockRead, BlockWrite, ChunkId, DiskHit, IoEvent, LocatedRead, MemoryVictim,
     PlacementPolicy, PlannedGet, ReadPlan, ReadPolicy, Tier, TierSizes, VictimAction,
 };
-use t4::{FileHandle, PAGE_SIZE_U64, T4Caching, T4CachingBuilder};
+use t4::{FileHandle, T4Caching, T4CachingBuilder};
 use t4_models::{
-    BLOCK_SIZE, ByteRange, ByteScript, FileName, ObjectContent, Op, PAGE_SIZE, PolicyChoice,
-    ReadOutcome, ReadRequest, ReadsChoice, ReferenceStore, Scenario, TierConfig,
+    BLOCK_SIZE, ByteRange, ByteScript, FileName, ObjectContent, Op, PAGE_SIZE, PageAlignment,
+    PolicyChoice, ReadOutcome, ReadRequest, ReadsChoice, ReferenceStore, Scenario, TierConfig,
 };
 
 #[cfg(unix)]
@@ -121,9 +121,42 @@ impl StoreAdapter {
         }
     }
 
+    fn is_invalid_get_range(error: &(dyn std::error::Error + 'static)) -> bool {
+        fn has_cause<T: std::error::Error + 'static>(
+            _: &T,
+            mut current: Option<&(dyn std::error::Error + 'static)>,
+        ) -> bool {
+            while let Some(source) = current {
+                if source.is::<T>() {
+                    return true;
+                }
+                current = source.source();
+            }
+            false
+        }
+        let invalid = Range { start: 1, end: 0 };
+        has_cause(
+            &GetRange::Bounded(invalid).is_valid().unwrap_err(),
+            Some(error),
+        )
+    }
+
+    fn classify_error(error: &object_store::Error) -> ReadOutcome<Bytes> {
+        match error {
+            object_store::Error::NotFound { .. } => ReadOutcome::NotFound,
+            object_store::Error::Precondition { .. } => ReadOutcome::Precondition,
+            object_store::Error::Generic { source, .. }
+                if Self::is_invalid_get_range(&**source) =>
+            {
+                ReadOutcome::InvalidRange
+            }
+            _ => ReadOutcome::Other,
+        }
+    }
+
     fn failed_read(error: &object_store::Error) -> PathReadResult {
         PathReadResult {
-            outcome: ReadOutcome::Failed,
+            outcome: Self::classify_error(error),
             observed_etag: None,
             not_found: matches!(error, object_store::Error::NotFound { .. }),
         }
@@ -519,6 +552,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 if let Some(result) = completed {
                     self.check_answer(read, &result);
                     self.retire_after_read(read, &result);
+                } else {
+                    self.model.mark_observed(read.file());
                 }
             }
             Op::Restart { ref on } | Op::Kill { ref on } => {
@@ -575,7 +610,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         if self.model.file(read.file()).stale().is_empty()
             && let ReadOutcome::Bytes { range, bytes } = &result.outcome
         {
-            Self::assert_page_offset(bytes, range.start, "T4Caching path read");
+            PageAlignment::assert_offset(bytes, range.start, "T4Caching path read");
         }
     }
 
@@ -588,20 +623,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             self.model
                 .observe_unambiguous_path_read(read, &result.outcome);
         }
-    }
-
-    fn assert_page_offset(bytes: &Bytes, file_offset: u64, context: &str) {
-        if bytes.is_empty() {
-            return;
-        }
-        assert_eq!(
-            bytes.as_ptr() as u64 % PAGE_SIZE_U64,
-            file_offset % PAGE_SIZE_U64,
-            "{context}: pointer {:p} (mod 4 KiB = {}) disagrees with file offset {file_offset} (mod 4 KiB = {})",
-            bytes.as_ptr(),
-            bytes.as_ptr() as u64 % PAGE_SIZE_U64,
-            file_offset % PAGE_SIZE_U64,
-        );
     }
 
     /// The harness's own check, so any other failure is the cache's.
@@ -643,9 +664,29 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 }
             }
 
-            let listed: Vec<_> = self.store.list(None).try_collect().await.unwrap();
+            let listed: Vec<_> = self.cache().list(None).try_collect().await.unwrap();
+            let mut listed_files = BTreeSet::new();
             for meta in listed {
                 if let Some(file) = FileName::from_path_str(meta.location.as_ref()) {
+                    assert!(
+                        listed_files.insert(file),
+                        "duplicate listed entry for {file:?}"
+                    );
+                    let expected = self
+                        .model
+                        .file(file)
+                        .current()
+                        .expect("listed file must exist in model");
+                    assert_eq!(
+                        meta.size,
+                        expected.size(),
+                        "listed size mismatch for {file:?}"
+                    );
+                    assert_eq!(
+                        meta.e_tag.as_deref(),
+                        self.model.file(file).current_etag(),
+                        "listed ETag mismatch for {file:?}"
+                    );
                     let handle = self.cache().open_listed(meta);
                     let e_tag = handle.meta().e_tag.clone().expect("listed object has ETag");
                     assert!(
@@ -653,7 +694,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                         "open_listed returned unexpected ETag {e_tag} for {file:?}"
                     );
                     self.model.observe_refresh(file, &e_tag);
-                    if self.pinned.len() >= 4 {
+                    // Keep a handle for each file across a full FIFO sweep.
+                    if self.pinned.len() >= self.config.active_file_count().max(4) {
                         self.pinned.remove(0);
                     }
                     self.pinned.push(PinnedHandle {
@@ -663,6 +705,15 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     });
                 }
             }
+            let expected_live: BTreeSet<FileName> = self
+                .model
+                .files()
+                .filter_map(|(file, state)| state.current().map(|_| file))
+                .collect();
+            assert_eq!(
+                listed_files, expected_live,
+                "T4Caching::list file set mismatch"
+            );
         }
 
         let probe_range = match operation {
@@ -688,7 +739,11 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 pinned.e_tag
             );
             if let Some(ref bytes) = mem_hit {
-                Self::assert_page_offset(bytes, probe_range.start, "FileHandle::try_read_memory");
+                PageAlignment::assert_offset(
+                    bytes,
+                    probe_range.start,
+                    "FileHandle::try_read_memory",
+                );
             }
 
             let outcome = match pinned.handle.read(probe_range.clone(), None).await {
@@ -699,7 +754,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                         bytes,
                     }
                 }
-                Err(_) => ReadOutcome::Failed,
+                Err(ref error) => StoreAdapter::classify_error(error),
             };
             assert!(
                 self.model.allows_pinned_read(
@@ -713,7 +768,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 pinned.e_tag
             );
             if let ReadOutcome::Bytes { bytes, .. } = &outcome {
-                Self::assert_page_offset(bytes, probe_range.start, "FileHandle::read");
+                PageAlignment::assert_offset(bytes, probe_range.start, "FileHandle::read");
+                if self.model.file(pinned.file).current_etag() == Some(pinned.e_tag.as_str()) {
+                    self.model.observe_refresh(pinned.file, &pinned.e_tag);
+                }
             }
         }
     }

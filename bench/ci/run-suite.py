@@ -312,7 +312,16 @@ def validate_suite_completeness(
         )
 
 
-MICRO_BENCH_MAX_CPUS = {"cache_paths": 16, "shared_reads": 8}
+# `shared_reads` spawns up to 17 live threads (`HotFile`'s 3 caches + 4 Divan workers, and
+# `WarmDiskFile`'s 9 threads including 4 concurrent 100 µs `SpinWait` loops), so 8 CPUs forced
+# co-scheduling collisions across `SpinWait::BEFORE_SLEEP`.
+MICRO_BENCH_MAX_CPUS = {"cache_paths": 16, "shared_reads": 32}
+# Cap `cold_reads` (`#[tokio::main]`, single `IoWorker`) to 16 dedicated cores and disable
+# `mimalloc` v2's 10 ms `MADV_DONTNEED` purge timer so `PageCache::drop_all()` between passes
+# does not decommit 1 MiB read buffers across 78 thread heaps and inject random minor-fault /
+# cross-socket TLB-shootdown `system_cpu_ms` swings into `cpu_s_per_gb`.
+COLD_READS_MAX_CPUS = 16
+COLD_READS_EXTRA_ENV = {"MIMALLOC_PURGE_DELAY": "-1"}
 DIVAN_TIME_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(ns|µs|us|ms|s)\s*$")
 DIVAN_BRANCH_RE = re.compile(r"^(?P<prefix>[│\s]*)(?P<branch>[├╰]─)\s+(?P<rest>.*)$")
 
@@ -1485,6 +1494,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 prepare_host_memory()
             cold_exe = find_executable(target_dir, "cold_reads")
             cold_help = binary_help_text(cold_exe) if args.allow_missing else None
+            cold_cpus = slice_cpu_list(args.bench_cpus, COLD_READS_MAX_CPUS) if args.bench_cpus else None
             for case in build_cold_read_cases(smoke=bool(args.smoke), include_competitors=bool(args.include_competitors)):
                 if cold_help is not None:
                     if case.striped and "repeatable" not in cold_help:
@@ -1519,7 +1529,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                         cmd += ["--read-bytes", str(case.read_bytes)]
                     if args.keep_page_cache:
                         cmd.append("--keep-page-cache")
-                    run_cmd(cmd, bench_cpus=args.bench_cpus, timeout_s=300, log_path=out_dir / f"cold_reads-{case.label}.log")
+                    run_cmd(
+                        cmd,
+                        bench_cpus=cold_cpus,
+                        timeout_s=300,
+                        log_path=out_dir / f"cold_reads-{case.label}.log",
+                        extra_env=COLD_READS_EXTRA_ENV,
+                    )
                     records.extend(parse_cold_reads_csv(cold_csv, case.label, latency_primary=case.latency_primary))
 
             restart_exe = find_executable(target_dir, "disk_restart")

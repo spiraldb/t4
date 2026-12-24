@@ -69,13 +69,68 @@ impl Wake for TaskMutexWaker {
 }
 
 type EvictGate = Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>;
+type RemoteReadHook = Box<dyn Fn(&BlockRead<'_>) -> Option<Admit> + Send + Sync>;
+type AdmitHook = Box<dyn Fn(Tier, ChunkId, crate::cache::BlockKey) + Send + Sync>;
+type EvictHook = Box<dyn Fn(usize) + Send + Sync>;
 
-struct GatedDiskEvict {
-    inner: FixedPlacementPolicy,
-    gate: EvictGate,
+/// Reusable passthrough [`PlacementPolicy`] wrapper for shutdown and writer-panic tests.
+struct HookedPlacement<P> {
+    inner: P,
+    on_remote_read: Option<RemoteReadHook>,
+    on_admit: Option<AdmitHook>,
+    on_disk_evict: Option<EvictHook>,
+    force_spill: bool,
 }
 
-impl PlacementPolicy for GatedDiskEvict {
+impl<P: PlacementPolicy> HookedPlacement<P> {
+    fn new(inner: P) -> Self {
+        Self {
+            inner,
+            on_remote_read: None,
+            on_admit: None,
+            on_disk_evict: None,
+            force_spill: false,
+        }
+    }
+
+    fn with_remote_read(
+        mut self,
+        hook: impl Fn(&BlockRead<'_>) -> Option<Admit> + Send + Sync + 'static,
+    ) -> Self {
+        self.on_remote_read = Some(Box::new(hook));
+        self
+    }
+
+    fn with_on_admit(
+        mut self,
+        hook: impl Fn(Tier, ChunkId, crate::cache::BlockKey) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_admit = Some(Box::new(hook));
+        self
+    }
+
+    fn with_disk_evict(mut self, hook: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        self.on_disk_evict = Some(Box::new(hook));
+        self
+    }
+
+    fn with_evict_gate(self, gate: EvictGate) -> Self {
+        self.with_disk_evict(move |_| {
+            let maybe_gate = gate.lock().unwrap().take();
+            if let Some((entered_tx, release_rx)) = maybe_gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+        })
+    }
+
+    fn forcing_spill(mut self) -> Self {
+        self.force_spill = true;
+        self
+    }
+}
+
+impl<P: PlacementPolicy> PlacementPolicy for HookedPlacement<P> {
     fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
         self.inner.on_memory_hit(chunk, read);
     }
@@ -83,23 +138,32 @@ impl PlacementPolicy for GatedDiskEvict {
         self.inner.on_disk_hit(chunk, read)
     }
     fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-        self.inner.on_remote_read(read)
+        self.on_remote_read
+            .as_ref()
+            .and_then(|hook| hook(read))
+            .unwrap_or_else(|| self.inner.on_remote_read(read))
     }
     fn on_admit(&self, tier: Tier, chunk: ChunkId, block: crate::cache::BlockKey) {
+        if let Some(hook) = &self.on_admit {
+            hook(tier, chunk, block);
+        }
         self.inner.on_admit(tier, chunk, block);
     }
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
         self.inner.pick_memory_victims(count)
     }
     fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
-        let maybe_gate = self.gate.lock().unwrap().take();
-        if let Some((entered_tx, release_rx)) = maybe_gate {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv();
+        if let Some(hook) = &self.on_disk_evict {
+            hook(count);
         }
         self.inner.pick_disk_victims(count)
     }
+    fn spill_to_disk_when_memory_full(&self) -> bool {
+        self.force_spill || self.inner.spill_to_disk_when_memory_full()
+    }
 }
+
+struct GatedDiskEvict;
 
 impl GatedDiskEvict {
     /// Polls a single-poll `UniformSource` read to `Ready`, enqueuing `key` into `DiskQueue`
@@ -161,9 +225,9 @@ impl GatedDiskEvict {
             .with_log_file(&log_path)
             .with_queue_depth(1)
             .with_direct_io(false)
-            .with_placement_policy(move |sizes| Self {
-                inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
-                gate: Arc::clone(&gate_for_policy),
+            .with_placement_policy(move |sizes| {
+                HookedPlacement::new(FixedPlacementPolicy::new(sizes, Admit::Disk))
+                    .with_evict_gate(Arc::clone(&gate_for_policy))
             })
             .build()
             .unwrap();
@@ -483,41 +547,6 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
-    struct PanickingDiskPolicy {
-        inner: FixedPlacementPolicy,
-        gate: EvictGate,
-        panic_on_disk_admit: Arc<AtomicBool>,
-    }
-
-    impl PlacementPolicy for PanickingDiskPolicy {
-        fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
-            self.inner.on_memory_hit(chunk, read);
-        }
-        fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
-            self.inner.on_disk_hit(chunk, read)
-        }
-        fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-            self.inner.on_remote_read(read)
-        }
-        fn on_admit(&self, tier: Tier, chunk: ChunkId, block: crate::cache::BlockKey) {
-            if tier == Tier::Disk && self.panic_on_disk_admit.load(Ordering::Acquire) {
-                panic!("injected disk on_admit panic");
-            }
-            self.inner.on_admit(tier, chunk, block);
-        }
-        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
-            self.inner.pick_memory_victims(count)
-        }
-        fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
-            let maybe_gate = self.gate.lock().unwrap().take();
-            if let Some((entered_tx, release_rx)) = maybe_gate {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv();
-            }
-            self.inner.pick_disk_victims(count)
-        }
-    }
-
     let mib = crate::cache::BLOCK_SIZE_U64;
     let dir = tempfile::tempdir().unwrap();
     let data = Bytes::from(vec![0x6Bu8; mib as usize]);
@@ -537,10 +566,15 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             .with_log_file(dir.path().join("panic-async.log"))
             .with_queue_depth(1)
             .with_direct_io(false)
-            .with_placement_policy(move |sizes| PanickingDiskPolicy {
-                inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
-                gate: Arc::clone(&gate_for_policy),
-                panic_on_disk_admit: Arc::clone(&panic_for_policy),
+            .with_placement_policy(move |sizes| {
+                let panic_flag = Arc::clone(&panic_for_policy);
+                HookedPlacement::new(FixedPlacementPolicy::new(sizes, Admit::Disk))
+                    .with_evict_gate(Arc::clone(&gate_for_policy))
+                    .with_on_admit(move |tier, _, _| {
+                        if tier == Tier::Disk && panic_flag.load(Ordering::Acquire) {
+                            panic!("injected disk on_admit panic");
+                        }
+                    })
             })
             .build()
             .unwrap();
@@ -702,10 +736,15 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
             .with_disk_file(dir.path().join("panic-sync.cache"), mib)
             .with_log_file(&sync_log_path)
             .with_direct_io(false)
-            .with_placement_policy(move |sizes| PanickingDiskPolicy {
-                inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
-                gate: Arc::new(Mutex::new(None)),
-                panic_on_disk_admit: Arc::clone(&panic_for_policy),
+            .with_placement_policy(move |sizes| {
+                let panic_flag = Arc::clone(&panic_for_policy);
+                HookedPlacement::new(FixedPlacementPolicy::new(sizes, Admit::Disk)).with_on_admit(
+                    move |tier, _, _| {
+                        if tier == Tier::Disk && panic_flag.load(Ordering::Acquire) {
+                            panic!("injected disk on_admit panic");
+                        }
+                    },
+                )
             })
             .build()
             .unwrap();
@@ -761,64 +800,6 @@ fn threaded_os_writer_panic_unblocks_waiting_read_shutdown_and_drop() {
 fn disk_writer_panic_returns_memory_victims_to_policy_without_double_panic() {
     use std::sync::atomic::AtomicBool;
 
-    struct ArmedPolicy {
-        clock: crate::cache::policy::ClockPolicy,
-        panic_evict: Arc<AtomicBool>,
-        panic_readmit: Arc<AtomicBool>,
-    }
-
-    impl crate::cache::policy::PlacementPolicy for ArmedPolicy {
-        fn on_memory_hit(
-            &self,
-            chunk: crate::cache::ChunkId,
-            read: &crate::cache::policy::BlockRead<'_>,
-        ) {
-            self.clock.on_memory_hit(chunk, read);
-        }
-        fn on_disk_hit(
-            &self,
-            chunk: crate::cache::ChunkId,
-            read: &crate::cache::policy::BlockRead<'_>,
-        ) -> crate::cache::policy::DiskHit {
-            self.clock.on_disk_hit(chunk, read)
-        }
-        fn on_remote_read(
-            &self,
-            read: &crate::cache::policy::BlockRead<'_>,
-        ) -> crate::cache::policy::Admit {
-            if read.path() == b"a" {
-                Admit::Disk
-            } else {
-                self.clock.on_remote_read(read)
-            }
-        }
-        fn on_admit(
-            &self,
-            tier: crate::cache::policy::Tier,
-            chunk: crate::cache::ChunkId,
-            block: crate::cache::BlockKey,
-        ) {
-            if tier == crate::cache::policy::Tier::Memory
-                && self.panic_readmit.swap(false, Ordering::AcqRel)
-            {
-                panic!("injected memory re-admit panic before policy records chunk");
-            }
-            self.clock.on_admit(tier, chunk, block);
-        }
-        fn pick_memory_victims(&self, count: usize) -> Vec<crate::cache::policy::MemoryVictim> {
-            self.clock.pick_memory_victims(count)
-        }
-        fn pick_disk_victims(&self, count: usize) -> Vec<crate::cache::ChunkId> {
-            if self.panic_evict.swap(false, Ordering::AcqRel) {
-                panic!("injected disk eviction panic");
-            }
-            self.clock.pick_disk_victims(count)
-        }
-        fn spill_to_disk_when_memory_full(&self) -> bool {
-            true
-        }
-    }
-
     let mib = crate::cache::BLOCK_SIZE_U64;
     let dir = tempfile::tempdir().unwrap();
     let data = Bytes::from(vec![0x99u8; mib as usize]);
@@ -833,13 +814,25 @@ fn disk_writer_panic_returns_memory_victims_to_policy_without_double_panic() {
             .with_memory_capacity(mib)
             .with_disk_file(dir.path().join(format!("armed-{panic_readmit}.cache")), mib)
             .with_direct_io(false)
-            .with_placement_policy(move |sizes| ArmedPolicy {
-                clock: crate::cache::policy::ClockPolicy::new(
+            .with_placement_policy(move |sizes| {
+                let pe = Arc::clone(&pe);
+                let pr = Arc::clone(&pr);
+                HookedPlacement::new(crate::cache::policy::ClockPolicy::new(
                     sizes.memory_chunks(),
                     sizes.disk_chunks(),
-                ),
-                panic_evict: pe,
-                panic_readmit: pr,
+                ))
+                .with_remote_read(|read| (read.path() == b"a").then_some(Admit::Disk))
+                .with_on_admit(move |tier, _, _| {
+                    if tier == Tier::Memory && pr.swap(false, Ordering::AcqRel) {
+                        panic!("injected memory re-admit panic before policy records chunk");
+                    }
+                })
+                .with_disk_evict(move |_| {
+                    if pe.swap(false, Ordering::AcqRel) {
+                        panic!("injected disk eviction panic");
+                    }
+                })
+                .forcing_spill()
             })
             .build()
             .unwrap();
@@ -977,32 +970,8 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         .with_log_file(&log_path)
         .with_direct_io(false)
         .with_placement_policy(|sizes| {
-            struct SplitPolicy(FixedPlacementPolicy);
-            impl PlacementPolicy for SplitPolicy {
-                fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
-                    self.0.on_memory_hit(chunk, read);
-                }
-                fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
-                    self.0.on_disk_hit(chunk, read)
-                }
-                fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-                    if read.path() == b"disk-file" {
-                        Admit::Disk
-                    } else {
-                        Admit::Memory
-                    }
-                }
-                fn on_admit(&self, tier: Tier, chunk: ChunkId, block: crate::cache::BlockKey) {
-                    self.0.on_admit(tier, chunk, block);
-                }
-                fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
-                    self.0.pick_memory_victims(count)
-                }
-                fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
-                    self.0.pick_disk_victims(count)
-                }
-            }
-            SplitPolicy(FixedPlacementPolicy::new(sizes, Admit::Memory))
+            HookedPlacement::new(FixedPlacementPolicy::new(sizes, Admit::Memory))
+                .with_remote_read(|read| (read.path() == b"disk-file").then_some(Admit::Disk))
         })
         .build()
         .unwrap();
@@ -1091,5 +1060,135 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         gets_before_reopen_hit,
         "warm-reopened disk hit must trigger 0 remote fetches"
     );
+    block_on(reopened.shutdown()).unwrap();
+}
+
+#[cfg(feature = "object-store")]
+#[test]
+fn post_shutdown_mutation_after_fifo_eviction_invalidates_sealed_log_across_larger_reopen() {
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    use crate::T4Caching;
+
+    let mib = crate::cache::BLOCK_SIZE_U64;
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("mc39.cache");
+    let log_path = dir.path().join("mc39.log");
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+    let path_a = Path::from("mc39-a.bin");
+    let path_b = Path::from("mc39-b.bin");
+    let data_a = Bytes::from(vec![0xA1u8; mib as usize]);
+    let data_b = Bytes::from(vec![0xB2u8; mib as usize]);
+    block_on(inner.put(&path_a, data_a.clone().into())).unwrap();
+    block_on(inner.put(&path_b, data_b.clone().into())).unwrap();
+    let stale_meta_a = block_on(inner.head(&path_a)).unwrap();
+
+    let build = |max_paths: usize| {
+        T4Caching::builder(Arc::clone(&inner))
+            .with_memory_capacity(2 * mib)
+            .with_disk_file(&cache_path, 4 * mib)
+            .with_log_file(&log_path)
+            .with_max_tracked_paths(max_paths)
+            .with_direct_io(false)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap()
+    };
+
+    {
+        let store = build(1);
+        assert_eq!(
+            block_on(store.get_range(&path_a, 0..4096)).unwrap(),
+            data_a.slice(0..4096)
+        );
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        // Reading `path_b` with `max_tracked_paths = 1` FIFO-evicts `path_a` from `PathTable`
+        // while `path_a`'s `Add` record remains in `<log>`.
+        assert_eq!(
+            block_on(store.get_range(&path_b, 0..4096)).unwrap(),
+            data_b.slice(0..4096)
+        );
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        block_on(store.shutdown()).unwrap();
+        assert!(std::fs::metadata(&log_path).unwrap().len() > 0);
+
+        // Post-shutdown `delete(&path_a)` must still invalidate the sealed `<log>` (`MC-39`).
+        block_on(store.delete(&path_a)).unwrap();
+    }
+
+    let reopened = build(2);
+    assert_eq!(block_on(reopened.known_size(&path_a)), None);
+    let err = block_on(reopened.open_listed(stale_meta_a).read(0..4096, None))
+        .expect_err("deleted FIFO-evicted path must not replay from sealed log on larger reopen");
+    assert!(matches!(err, object_store::Error::NotFound { .. }));
+}
+
+#[cfg(feature = "object-store")]
+#[test]
+fn post_shutdown_uncached_object_store_reads_preserve_sealed_log_and_idempotency() {
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    use crate::T4Caching;
+
+    let mib = crate::cache::BLOCK_SIZE_U64;
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("sealed-idempotent.cache");
+    let log_path = dir.path().join("sealed-idempotent.log");
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+    let cached_path = Path::from("cached-a.bin");
+    let uncached_path = Path::from("uncached-b.bin");
+    let missing_path = Path::from("missing-c.bin");
+    let data_a = Bytes::from(vec![0x5Au8; mib as usize]);
+    let data_b = Bytes::from(vec![0x6Bu8; 4096]);
+    block_on(inner.put(&cached_path, data_a.clone().into())).unwrap();
+    block_on(inner.put(&uncached_path, data_b.clone().into())).unwrap();
+
+    let build = || {
+        T4Caching::builder(Arc::clone(&inner))
+            .with_memory_capacity(2 * mib)
+            .with_disk_file(&cache_path, 4 * mib)
+            .with_log_file(&log_path)
+            .with_direct_io(false)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap()
+    };
+
+    let sealed_log_bytes = {
+        let store = build();
+        assert_eq!(
+            block_on(store.get_range(&cached_path, 0..4096)).unwrap(),
+            data_a.slice(0..4096)
+        );
+        store.cache_store().owned().unwrap().wait_for_disk_writes();
+        block_on(store.shutdown()).unwrap();
+        let bytes_before = std::fs::read(&log_path).unwrap();
+        assert!(!bytes_before.is_empty());
+
+        // Post-shutdown metadata probes and reads on uncached or missing paths must not truncate
+        // the sealed `<log>` or break `shutdown()` idempotency.
+        assert_eq!(block_on(store.head(&uncached_path)).unwrap().size, 4096);
+        assert!(matches!(
+            block_on(store.head(&missing_path)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert_eq!(
+            block_on(store.get_range(&uncached_path, 0..4096)).unwrap(),
+            data_b
+        );
+        block_on(store.shutdown()).unwrap();
+        bytes_before
+    };
+
+    assert_eq!(std::fs::read(&log_path).unwrap(), sealed_log_bytes);
+    block_on(inner.delete(&cached_path)).unwrap();
+    let reopened = build();
+    assert_eq!(block_on(reopened.known_size(&cached_path)), Some(mib));
     block_on(reopened.shutdown()).unwrap();
 }

@@ -9,11 +9,6 @@ use super::FileVersionId;
 use super::policy::{ReadIntent, ReadPolicy};
 #[cfg(feature = "object-store")]
 use super::storage::FileVersion;
-#[cfg(any(
-    all(test, not(feature = "shuttle")),
-    all(unix, test, feature = "object-store"),
-    all(feature = "__fuzz", feature = "object-store")
-))]
 use super::storage::ObjectCache;
 use crate::io::error::Result;
 
@@ -50,16 +45,23 @@ use shared::OwnerConnection;
 pub(super) use shared::SharedCacheStore;
 
 pub(super) trait CacheStore: Send + Sync {
+    /// The local `ObjectCache` when this process owns it directly (`Some` in-process and on the
+    /// shared-mode owner; `None` on shared-mode clients).
+    fn local_cache(&self) -> Option<&ObjectCache> {
+        None
+    }
+
     /// Fast path for a read already resident in a single local memory chunk: no round, no futures, no copy.
     fn try_read_resident_block(
         &self,
-        _path: &[u8],
-        _e_tag: &str,
-        _size: u64,
-        _range: Range<u64>,
-        _intent: Option<ReadIntent>,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
     ) -> Option<Bytes> {
-        None
+        self.local_cache()?
+            .try_read_resident_block(path, e_tag, size, range, intent)
     }
 
     fn start_read<'s>(
@@ -78,26 +80,35 @@ pub(super) trait CacheStore: Send + Sync {
         e_tag: &str,
         size: u64,
         range: Range<u64>,
-    ) -> Option<Bytes>;
-
-    /// Best-effort write-through admission for an object whose bytes are already committed
-    /// remotely. Multiprocess shared-mode clients treat this as a best-effort no-op in v1.
-    fn admit_written<'s>(
-        &'s self,
-        _path: &'s [u8],
-        _e_tag: &'s str,
-        _size: u64,
-        _pieces: &'s [Bytes],
-    ) -> BoxFuture<'s, ()> {
-        Box::pin(std::future::ready(()))
+    ) -> Option<Bytes> {
+        self.local_cache()?
+            .try_read_memory(path, e_tag, size, range)
     }
 
-    /// Resolves and publishes `path` in the local `PathTable` (queueing `LogEntry::Path` in memory
-    /// with zero disk I/O) before block admission begins. Returns `None` if uncacheable or not a
-    /// local owner.
     #[cfg(feature = "object-store")]
-    fn begin_admit_written(&self, _path: &[u8], _e_tag: &str, _size: u64) -> Option<FileVersion> {
-        None
+    fn begin_write_admission(&self, path: &[u8]) -> Option<u64> {
+        Some(self.local_cache()?.begin_write_admission(path))
+    }
+
+    #[cfg(feature = "object-store")]
+    fn cancel_write_admission(&self, path: &[u8]) {
+        if let Some(cache) = self.local_cache() {
+            cache.cancel_write_admission(path);
+        }
+    }
+
+    /// Resolves and publishes `path` in the local `PathTable` when `ticket` remains unrevoked
+    /// before block admission begins. Returns `None` if revoked, uncacheable, or not a local owner.
+    #[cfg(feature = "object-store")]
+    fn begin_admit_written(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        ticket: Option<u64>,
+    ) -> Option<FileVersion> {
+        self.local_cache()?
+            .begin_admit_written(path, e_tag, size, ticket)
     }
 
     /// Admits committed bytes directly under a pre-resolved `version` without touching
@@ -105,11 +116,14 @@ pub(super) trait CacheStore: Send + Sync {
     #[cfg(feature = "object-store")]
     fn admit_written_version<'s>(
         &'s self,
-        _path: &'s [u8],
-        _version: FileVersion,
-        _pieces: &'s [Bytes],
+        path: &'s [u8],
+        version: FileVersion,
+        pieces: &'s [Bytes],
     ) -> BoxFuture<'s, ()> {
-        Box::pin(std::future::ready(()))
+        match self.local_cache() {
+            Some(cache) => Box::pin(cache.admit_written_version(path, version, pieces)),
+            None => Box::pin(std::future::ready(())),
+        }
     }
 
     #[cfg(feature = "object-store")]
@@ -120,22 +134,31 @@ pub(super) trait CacheStore: Send + Sync {
     /// clients).
     #[cfg(feature = "object-store")]
     fn is_local_owner(&self) -> bool {
-        true
+        self.local_cache().is_some()
     }
 
-    /// Next version id to be allocated by the local `PathTable`, or `None` on shared-mode clients.
+    /// Retires matching entries for `path` from `PathTable` (locally or on the shared-mode owner).
     #[cfg(feature = "object-store")]
-    fn next_version_id(&self) -> Option<u64> {
-        None
+    fn forget_path(&self, path: &[u8], scope: crate::cache::storage::PathRetirement<'_>) {
+        if let Some(cache) = self.local_cache() {
+            cache.forget_path(path, scope);
+        }
     }
 
-    /// Retires matching entries for `path` from the local `PathTable`.
+    /// Retires every entry in `PathTable` (locally or on the shared-mode owner).
     #[cfg(feature = "object-store")]
-    fn forget_path(&self, _path: &[u8], _scope: crate::cache::storage::PathRetirement<'_>) {}
+    fn forget_all_paths(&self) {
+        if let Some(cache) = self.local_cache() {
+            cache.forget_all_paths();
+        }
+    }
 
-    /// Retires every entry in the local `PathTable`.
+    /// Waits for any queued one-way client path retirements to be applied by the live shared-mode
+    /// owner (reconnecting and replaying first if the prior owner connection dropped).
     #[cfg(feature = "object-store")]
-    fn forget_all_paths(&self) {}
+    fn sync_forgets(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 
     fn shutdown(&self) -> BoxFuture<'_, Result<()>>;
 
@@ -145,7 +168,12 @@ pub(super) trait CacheStore: Send + Sync {
         all(feature = "__fuzz", feature = "object-store")
     ))]
     fn owned(&self) -> Option<&ObjectCache> {
-        None
+        self.local_cache()
+    }
+
+    #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
+    fn unconfirmed_retirements(&self) -> usize {
+        0
     }
 
     #[cfg(all(

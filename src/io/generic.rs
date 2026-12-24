@@ -1,24 +1,21 @@
-use std::fs::File;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Select, Sender, unbounded};
 
-use crate::io::common::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
 use crate::io::file_system::OpenFile;
-use crate::io::io_task::{WorkerRequest, worker_disconnected_error};
-use crate::io::sync::mpsc;
+use crate::io::io_task::WorkerRequest;
+use crate::io::sync::{catch_foreign_unwind, mpsc};
 
 struct IoJob {
-    files: Arc<[File]>,
+    files: Arc<[OpenFile]>,
     entry: SubmissionEntry,
 }
 
-unsafe impl Send for IoJob {}
-
 pub(crate) struct GenericIoDriver {
-    files: Arc<[File]>,
+    files: Arc<[OpenFile]>,
     queue_size: usize,
     inflight: usize,
     // Before `_pool`, so it drops first: the threads see the channel close before the join.
@@ -28,7 +25,7 @@ pub(crate) struct GenericIoDriver {
 }
 
 impl GenericIoDriver {
-    fn new(files: Vec<File>, queue_size: usize) -> Result<Self> {
+    fn new(files: Vec<OpenFile>, queue_size: usize) -> Result<Self> {
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())?
             .min(queue_size.max(1));
@@ -40,7 +37,7 @@ impl GenericIoDriver {
     }
 
     fn with_spawner(
-        files: Vec<File>,
+        files: Vec<OpenFile>,
         queue_size: usize,
         num_threads: usize,
         mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
@@ -53,7 +50,7 @@ impl GenericIoDriver {
         for _ in 0..num_threads {
             let job_rx = job_rx.clone();
             let completion_tx = completion_tx.clone();
-            match spawn(Box::new(move || worker_loop(job_rx, completion_tx))) {
+            match spawn(Box::new(move || IoJob::run_worker(job_rx, completion_tx))) {
                 Ok(handle) => pool.0.push(handle),
                 Err(err) => {
                     drop(job_tx);
@@ -91,6 +88,12 @@ impl IoDriver for GenericIoDriver {
         self.queue_size.saturating_sub(self.inflight)
     }
 
+    fn is_direct_io(&self, file_index: u32) -> bool {
+        self.files
+            .get(file_index as usize)
+            .is_some_and(OpenFile::is_direct_io)
+    }
+
     fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
         if self.inflight >= self.queue_size {
             return Err(Error::Io(std::io::Error::new(
@@ -104,7 +107,7 @@ impl IoDriver for GenericIoDriver {
         };
         self.job_tx
             .send(job)
-            .map_err(|_| worker_disconnected_error())?;
+            .map_err(|_| Error::worker_disconnected())?;
         self.inflight += 1;
         Ok(())
     }
@@ -137,10 +140,21 @@ impl IoDriver for GenericIoDriver {
     }
 }
 
-fn worker_loop(job_rx: Receiver<IoJob>, completion_tx: Sender<CompletionEvent>) {
-    while let Ok(job) = job_rx.recv() {
-        if completion_tx.send(job.entry.execute(&job.files)).is_err() {
-            return;
+impl IoJob {
+    fn execute_with(&self, run: impl FnOnce(&Self) -> CompletionEvent) -> CompletionEvent {
+        let user_data = self.entry.user_data();
+        catch_foreign_unwind(|| run(self)).unwrap_or(CompletionEvent {
+            user_data,
+            result: -libc::EIO,
+        })
+    }
+
+    fn run_worker(job_rx: Receiver<Self>, completion_tx: Sender<CompletionEvent>) {
+        while let Ok(job) = job_rx.recv() {
+            let event = job.execute_with(|job| job.entry.execute(&job.files));
+            if completion_tx.send(event).is_err() {
+                return;
+            }
         }
     }
 }
@@ -151,7 +165,7 @@ pub(crate) fn new_backend(
     rx: mpsc::Receiver<WorkerRequest>,
 ) -> Result<BackendLoop<GenericIoDriver>> {
     let queue_depth = queue_depth as usize;
-    let driver = GenericIoDriver::new(files.into_iter().map(File::from).collect(), queue_depth)?;
+    let driver = GenericIoDriver::new(files, queue_depth)?;
     Ok(BackendLoop::new(queue_depth, rx, driver))
 }
 
@@ -165,8 +179,11 @@ mod tests {
     fn pool_spawn_failure_joins_started_threads_and_returns_os_error() {
         let exited = Arc::new(AtomicUsize::new(0));
         let mut attempts = 0usize;
-        let Err(err) =
-            GenericIoDriver::with_spawner(vec![tempfile::tempfile().unwrap()], 4, 4, |work| {
+        let Err(err) = GenericIoDriver::with_spawner(
+            vec![tempfile::tempfile().unwrap().into()],
+            4,
+            4,
+            |work| {
                 attempts += 1;
                 if attempts == 3 {
                     return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
@@ -178,11 +195,27 @@ mod tests {
                         work();
                         exited.fetch_add(1, Ordering::AcqRel);
                     })
-            })
-        else {
+            },
+        ) else {
             panic!("third pool thread refusal must fail driver creation");
         };
         assert!(matches!(err, Error::Io(ref e) if e.raw_os_error() == Some(libc::EAGAIN)));
         assert_eq!(exited.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn panicking_pool_job_returns_eio_completion_instead_of_dropping_inflight_cqe() {
+        let job = IoJob {
+            files: Vec::<OpenFile>::new().into(),
+            entry: SubmissionEntry::Read {
+                buf_ptr: std::ptr::null_mut(),
+                buf_len: 0,
+                at: crate::io::io_task::FilePosition::new(0, 0),
+                user_data: 0xDEAD_BEEF,
+            },
+        };
+        let event = job.execute_with(|_| panic!("unexpected pool worker panic"));
+        assert_eq!(event.user_data, 0xDEAD_BEEF);
+        assert_eq!(event.result, -libc::EIO);
     }
 }

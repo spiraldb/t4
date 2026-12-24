@@ -17,7 +17,7 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
-use super::model::{Content, Version};
+use super::model::{Content, Model, Version};
 use crate::cache::BLOCK_SIZE_U64;
 use crate::io::sync::{Arc, Mutex};
 
@@ -26,7 +26,7 @@ pub(super) struct Remote {
     store: InMemory,
     /// Each version put, by e-tag, with its file.
     versions: Mutex<BTreeMap<String, (usize, Version)>>,
-    fetched: Mutex<BTreeMap<(Content, u64), u32>>,
+    fetched: Mutex<BTreeMap<(String, u64), u32>>,
 }
 
 impl Remote {
@@ -34,13 +34,19 @@ impl Remote {
         Path::from(format!("file-{file}"))
     }
 
-    pub(super) async fn write(&self, file: usize, version: Option<Version>) {
+    pub(super) async fn write(
+        &self,
+        store: Option<&dyn ObjectStore>,
+        file: usize,
+        version: Option<Version>,
+    ) {
+        let store = store.unwrap_or(&self.store);
         let path = Self::path(file);
         let Some(version) = version else {
-            self.store.delete(&path).await.unwrap();
+            store.delete(&path).await.unwrap();
             return;
         };
-        let put = self.store.put(&path, version.bytes().clone().into()).await;
+        let put = store.put(&path, version.bytes().clone().into()).await;
         let e_tag = put.unwrap().e_tag.expect("the memory store tags every put");
         self.versions.lock().unwrap().insert(e_tag, (file, version));
     }
@@ -68,23 +74,39 @@ impl Remote {
 
     /// How many fetches returned each block of each version: a cache's GETs carry `If-Match`, the
     /// script's own reads none.
-    pub(super) fn fetched(&self) -> BTreeMap<(Content, u64), u32> {
-        self.fetched.lock().unwrap().clone()
+    pub(super) fn fetched(&self) -> (usize, BTreeMap<(Content, u64), u32>) {
+        // A concurrent GET can see a put before its caller records the ETag.
+        // Resolve the tags only once all calls return.
+        let versions = self.versions.lock().unwrap();
+        let mut files = [false; Model::FILES];
+        let fetched = self
+            .fetched
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|((tag, block), count)| {
+                let (file, version) = &versions[tag];
+                files[*file] = true;
+                ((version.content(), *block), *count)
+            })
+            .collect();
+        (files.into_iter().filter(|seen| *seen).count(), fetched)
+    }
+
+    pub(super) fn content_of_etag(&self, file: usize, e_tag: &str) -> Option<Content> {
+        let versions = self.versions.lock().unwrap();
+        let (stored_file, version) = versions.get(e_tag)?;
+        (*stored_file == file).then(|| version.content())
     }
 
     fn count_fetch(&self, options: &GetOptions, got: &GetResult) {
         let Some(e_tag) = &options.if_match else {
             return;
         };
-        let content = (self.versions.lock().unwrap())
-            .get(e_tag)
-            .expect("an e_tag of a put")
-            .1
-            .content();
         let blocks = got.range.start / BLOCK_SIZE_U64..got.range.end.div_ceil(BLOCK_SIZE_U64);
         let mut fetched = self.fetched.lock().unwrap();
         for block in blocks {
-            *fetched.entry((content, block)).or_default() += 1;
+            *fetched.entry((e_tag.clone(), block)).or_default() += 1;
         }
     }
 }

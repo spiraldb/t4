@@ -6,54 +6,82 @@ use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::io::sync::mpsc;
 use crate::io::sync::{Arc, Mutex, catch_foreign_unwind, cooperative_yield};
+use crate::io::waker_relay::WakerRelay;
 
 pub(crate) type PendingReadCompletion = PendingCompletion<(AlignedBuf, usize)>;
 pub(crate) type PendingWriteCompletion = PendingCompletion<()>;
 
 /// Ensures every request accepted onto the worker channel completes even if the worker unwinds or
-/// drops its receiver concurrently with `Sender::send`.
-pub(crate) struct PendingCompletion<T>(Option<Arc<TaskCompletion<T>>>);
+/// drops its receiver concurrently with `Sender::send`, routing orphaned read wakers through
+/// [`WakerRelay`] so foreign wakers never execute inline on `t4-io-worker`.
+pub(crate) struct PendingCompletion<T> {
+    completion: Option<Arc<TaskCompletion<T>>>,
+    relay: Option<Arc<WakerRelay>>,
+}
 
 impl<T> PendingCompletion<T> {
-    fn new(completion: Arc<TaskCompletion<T>>) -> Self {
-        Self(Some(completion))
+    fn new(completion: Arc<TaskCompletion<T>>, relay: Option<Arc<WakerRelay>>) -> Self {
+        Self {
+            completion: Some(completion),
+            relay,
+        }
     }
 
     pub(super) fn complete(mut self, result: Result<T>) {
-        if let Some(completion) = self.0.take() {
-            completion.complete(result);
+        if let Some(completion) = self.completion.take() {
+            if let Some(relay) = self.relay.take() {
+                if let Some(waker) = completion.complete_taking_waker(result) {
+                    relay.wake(waker);
+                }
+            } else {
+                completion.complete(result);
+            }
         }
+    }
+
+    pub(super) fn complete_taking_waker(mut self, result: Result<T>) -> Option<Waker> {
+        self.relay = None;
+        self.completion
+            .take()
+            .and_then(|completion| completion.complete_taking_waker(result))
     }
 }
 
 impl<T> Drop for PendingCompletion<T> {
     fn drop(&mut self) {
-        if let Some(completion) = self.0.take() {
-            completion.complete(Err(worker_disconnected_error()));
+        if let Some(completion) = self.completion.take() {
+            let err = Err(Error::worker_disconnected());
+            if let Some(relay) = self.relay.take() {
+                if let Some(waker) = completion.complete_taking_waker(err) {
+                    relay.wake(waker);
+                }
+            } else {
+                completion.complete(err);
+            }
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FilePosition {
+pub(crate) struct FilePosition {
     file: u32,
     offset: u64,
 }
 
 impl FilePosition {
-    pub fn new(file: u32, offset: u64) -> Self {
+    pub(crate) fn new(file: u32, offset: u64) -> Self {
         Self { file, offset }
     }
 
-    pub fn file(self) -> u32 {
+    pub(crate) fn file(self) -> u32 {
         self.file
     }
 
-    pub fn offset(self) -> u64 {
+    pub(crate) fn offset(self) -> u64 {
         self.offset
     }
 
-    pub fn advanced(self, bytes: u64) -> Self {
+    pub(crate) fn advanced(self, bytes: u64) -> Self {
         Self {
             file: self.file,
             offset: self.offset + bytes,
@@ -62,9 +90,9 @@ impl FilePosition {
 }
 
 #[derive(Debug)]
-pub struct PageWrite {
-    pub buf: AlignedBuf,
-    pub at: FilePosition,
+pub(crate) struct PageWrite {
+    pub(crate) buf: AlignedBuf,
+    pub(crate) at: FilePosition,
 }
 
 pub(crate) struct TaskCompletion<T> {
@@ -90,8 +118,8 @@ impl<T> TaskCompletion<T> {
         }
     }
 
-    pub(crate) fn complete(&self, result: Result<T>) {
-        let waker = match std::mem::replace(
+    pub(super) fn complete_taking_waker(&self, result: Result<T>) -> Option<Waker> {
+        match std::mem::replace(
             &mut *self
                 .inner
                 .lock()
@@ -103,10 +131,13 @@ impl<T> TaskCompletion<T> {
             TaskCompletionState::Consumed => {
                 panic!("task completion completed after result was consumed")
             }
-        };
-        if let Some(waker) = waker {
+        }
+    }
+
+    pub(crate) fn complete(&self, result: Result<T>) {
+        if let Some(waker) = self.complete_taking_waker(result) {
             // A panicking foreign `Waker` (or panic-payload destructor) must not unwind the
-            // dedicated I/O worker while other kernel operations are still in flight.
+            // completing worker thread.
             catch_foreign_unwind(|| waker.wake());
         }
     }
@@ -135,7 +166,28 @@ impl<T> TaskCompletion<T> {
     }
 
     pub(crate) fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T>> {
-        // Clone before acquiring `self.inner` so custom `RawWaker` vtables cannot deadlock.
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .expect("task completion mutex poisoned while polling");
+            match &mut *inner {
+                TaskCompletionState::Ready(_) => {
+                    let TaskCompletionState::Ready(result) =
+                        std::mem::replace(&mut *inner, TaskCompletionState::Consumed)
+                    else {
+                        unreachable!("state changed while polling completion");
+                    };
+                    return Poll::Ready(result);
+                }
+                TaskCompletionState::Pending(_) => {}
+                TaskCompletionState::Consumed => {
+                    drop(inner);
+                    panic!("task completion polled after result consumed");
+                }
+            }
+        }
+        // Clone outside `self.inner` so custom `RawWaker` vtables cannot deadlock.
         let new_waker = cx.waker().clone();
         let (poll, dropped_waker) = {
             let mut inner = self
@@ -167,11 +219,13 @@ impl<T> TaskCompletion<T> {
     }
 }
 
-pub(crate) fn worker_disconnected_error() -> Error {
-    Error::Io(std::io::Error::new(
-        std::io::ErrorKind::BrokenPipe,
-        "io worker thread is not running",
-    ))
+impl Error {
+    pub(crate) fn worker_disconnected() -> Self {
+        Self::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "io worker thread is not running",
+        ))
+    }
 }
 
 pub(crate) enum WorkerRequest {
@@ -215,6 +269,24 @@ impl WorkerRequest {
         }
     }
 
+    pub(super) fn fail_taking_read_waker(self, err: Error) -> Option<Waker> {
+        match self {
+            Self::Read {
+                buf, completion, ..
+            } => {
+                drop(buf);
+                completion.complete_taking_waker(Err(err))
+            }
+            Self::Write {
+                writes, completion, ..
+            } => {
+                drop(writes);
+                completion.complete(Err(err));
+                None
+            }
+        }
+    }
+
     #[cfg(feature = "simulation")]
     fn set_submission_seq(&mut self, seq: u64) {
         match self {
@@ -237,7 +309,7 @@ impl WorkerRequest {
         }
         #[cfg(not(feature = "simulation"))]
         let _ = &mut self;
-        tx.send(self).map_err(|_| worker_disconnected_error())?;
+        tx.send(self).map_err(|_| Error::worker_disconnected())?;
         #[cfg(feature = "simulation")]
         if let Some(sim) = sim {
             sim.on_send(op_count);
@@ -263,11 +335,12 @@ impl<T> WorkerTask<T> {
 
     fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
+        relay: Option<Arc<WakerRelay>>,
         #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
         make_request: impl FnOnce(PendingCompletion<T>) -> WorkerRequest,
     ) -> Result<Self> {
         let completion = Arc::new(TaskCompletion::new());
-        make_request(PendingCompletion::new(Arc::clone(&completion))).send(
+        make_request(PendingCompletion::new(Arc::clone(&completion), relay)).send(
             tx,
             #[cfg(feature = "simulation")]
             sim.as_ref(),
@@ -309,7 +382,7 @@ impl<T> Drop for WorkerTask<T> {
     }
 }
 
-pub struct FileReadTask(WorkerTask<(AlignedBuf, usize)>);
+pub(crate) struct FileReadTask(WorkerTask<(AlignedBuf, usize)>);
 
 impl FileReadTask {
     /// Sends now, not on first poll, so the channel's order is the callers' order.
@@ -321,6 +394,7 @@ impl FileReadTask {
     ) -> Result<Self> {
         Self::submit(
             &tx,
+            None,
             #[cfg(feature = "simulation")]
             None,
             buf,
@@ -330,12 +404,14 @@ impl FileReadTask {
 
     pub(crate) fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
+        relay: Option<Arc<WakerRelay>>,
         #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
         buf: AlignedBuf,
         at: FilePosition,
     ) -> Result<Self> {
         Ok(Self(WorkerTask::submit(
             tx,
+            relay,
             #[cfg(feature = "simulation")]
             sim,
             |completion| WorkerRequest::Read {
@@ -357,7 +433,7 @@ impl Future for FileReadTask {
     }
 }
 
-pub struct FileWriteTask(WorkerTask<()>);
+pub(crate) struct FileWriteTask(WorkerTask<()>);
 
 impl FileWriteTask {
     pub(crate) fn ready(result: Result<()>) -> Self {
@@ -372,6 +448,7 @@ impl FileWriteTask {
     ) -> Result<Self> {
         Ok(Self(WorkerTask::submit(
             tx,
+            None,
             #[cfg(feature = "simulation")]
             sim,
             |completion| WorkerRequest::Write {
@@ -515,6 +592,188 @@ mod tests {
                 ready_completion.poll_result(&mut Context::from_waker(Waker::noop())),
                 Poll::Ready(Ok(99))
             ));
+        });
+    }
+}
+
+#[cfg(all(loom, test, not(feature = "shuttle")))]
+mod loom_tests {
+    use std::io::ErrorKind;
+    use std::sync::Arc as StdArc;
+    use std::task::Wake;
+
+    use loom::sync::atomic::{AtomicUsize, Ordering};
+    use loom::thread;
+
+    use super::*;
+
+    struct CountingWaker {
+        wakes: AtomicUsize,
+    }
+
+    impl CountingWaker {
+        fn new() -> (StdArc<Self>, Waker) {
+            let tracker = StdArc::new(Self {
+                wakes: AtomicUsize::new(0),
+            });
+            let waker = Waker::from(StdArc::clone(&tracker));
+            (tracker, waker)
+        }
+
+        fn wakes(&self) -> usize {
+            self.wakes.load(Ordering::Acquire)
+        }
+    }
+
+    impl Wake for CountingWaker {
+        fn wake(self: StdArc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &StdArc<Self>) {
+            self.wakes.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn loom_poll_waker_replacement_races_complete_without_lost_wakeup() {
+        loom::model(|| {
+            let completion = Arc::new(TaskCompletion::<usize>::new());
+            let (tracker_1, waker_1) = CountingWaker::new();
+            let (tracker_2, waker_2) = CountingWaker::new();
+
+            let poller_completion = Arc::clone(&completion);
+            let poller = thread::spawn(move || {
+                match poller_completion.poll_result(&mut Context::from_waker(&waker_1)) {
+                    Poll::Ready(res) => Some(res.expect("expected Ok result")),
+                    Poll::Pending => {
+                        match poller_completion.poll_result(&mut Context::from_waker(&waker_2)) {
+                            Poll::Ready(res) => Some(res.expect("expected Ok result")),
+                            Poll::Pending => None,
+                        }
+                    }
+                }
+            });
+
+            let completer_completion = Arc::clone(&completion);
+            let completer = thread::spawn(move || {
+                PendingCompletion::new(completer_completion, None).complete(Ok(42));
+            });
+
+            let observed = poller.join().unwrap();
+            completer.join().unwrap();
+
+            let wakes_1 = tracker_1.wakes();
+            let wakes_2 = tracker_2.wakes();
+            assert!(wakes_1 + wakes_2 <= 1, "at most one waker may fire");
+
+            match observed {
+                Some(value) => assert_eq!(value, 42),
+                None => {
+                    assert_eq!(wakes_1, 0, "replaced waker must not fire after second poll");
+                    assert_eq!(
+                        wakes_2, 1,
+                        "final Pending poll must receive wakeup from racing complete()"
+                    );
+                    let final_poll =
+                        completion.poll_result(&mut Context::from_waker(Waker::noop()));
+                    assert!(matches!(final_poll, Poll::Ready(Ok(42))));
+                }
+            }
+
+            assert_eq!(StdArc::strong_count(&tracker_1), 1);
+            assert_eq!(StdArc::strong_count(&tracker_2), 1);
+        });
+    }
+
+    #[test]
+    fn loom_poll_and_cancel_race_complete_with_relay() {
+        loom::model(|| {
+            let relay = Arc::new(WakerRelay::inline());
+            let completion = Arc::new(TaskCompletion::<usize>::new());
+            let (tracker, waker) = CountingWaker::new();
+
+            let caller_completion = Arc::clone(&completion);
+            let caller = thread::spawn(move || {
+                match caller_completion.poll_result(&mut Context::from_waker(&waker)) {
+                    Poll::Ready(res) => Some(res.expect("expected Ok result")),
+                    Poll::Pending => {
+                        caller_completion.cancel();
+                        None
+                    }
+                }
+            });
+
+            let worker_completion = Arc::clone(&completion);
+            let worker = thread::spawn(move || {
+                if let Some(waker) = worker_completion.complete_taking_waker(Ok(77)) {
+                    relay.wake(waker);
+                }
+            });
+
+            let observed = caller.join().unwrap();
+            worker.join().unwrap();
+
+            match observed {
+                Some(value) => {
+                    assert_eq!(value, 77);
+                    assert_eq!(tracker.wakes(), 0);
+                }
+                None => {
+                    assert!(tracker.wakes() <= 1);
+                    let final_poll =
+                        completion.poll_result(&mut Context::from_waker(Waker::noop()));
+                    assert!(matches!(final_poll, Poll::Ready(Ok(77))));
+                }
+            }
+            assert_eq!(StdArc::strong_count(&tracker), 1);
+        });
+    }
+
+    #[test]
+    fn loom_pending_completion_drop_delivers_disconnect_without_lost_wakeup() {
+        loom::model(|| {
+            let completion = Arc::new(TaskCompletion::<usize>::new());
+            let (tracker, waker) = CountingWaker::new();
+
+            let caller_completion = Arc::clone(&completion);
+            let caller = thread::spawn(move || {
+                caller_completion.poll_result(&mut Context::from_waker(&waker))
+            });
+
+            let pending = PendingCompletion::new(
+                Arc::clone(&completion),
+                Some(Arc::new(WakerRelay::inline())),
+            );
+            let worker = thread::spawn(move || {
+                drop(pending);
+            });
+
+            let first_poll = caller.join().unwrap();
+            worker.join().unwrap();
+
+            let result = match first_poll {
+                Poll::Ready(res) => {
+                    assert_eq!(tracker.wakes(), 0);
+                    res
+                }
+                Poll::Pending => {
+                    assert_eq!(
+                        tracker.wakes(),
+                        1,
+                        "PendingCompletion::drop must wake registered waiter"
+                    );
+                    match completion.poll_result(&mut Context::from_waker(Waker::noop())) {
+                        Poll::Ready(res) => res,
+                        Poll::Pending => panic!("completion remained Pending after drop"),
+                    }
+                }
+            };
+            assert!(matches!(
+                result,
+                Err(Error::Io(ref err)) if err.kind() == ErrorKind::BrokenPipe
+            ));
+            assert_eq!(StdArc::strong_count(&tracker), 1);
         });
     }
 }

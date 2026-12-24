@@ -2,8 +2,10 @@
 //! from this file or from the caller, who prints it, so every failure replays.
 #[cfg(feature = "shuttle")]
 use shuttle::scheduler::PctScheduler;
+#[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
+use shuttle::scheduler::RandomScheduler;
 #[cfg(all(test, feature = "shuttle"))]
-use shuttle::scheduler::ReplayScheduler;
+use shuttle::scheduler::{ReplayScheduler, Scheduler};
 
 pub(crate) struct TestSchedule;
 
@@ -48,10 +50,40 @@ impl TestSchedule {
         .run(test);
     }
 
+    /// Runs preserved random regression `default_seeds` on PRs while honoring `T4_SHUTTLE_REPLAY`,
+    /// `T4_SHUTTLE_SEED`, and `T4_SHUTTLE_BUDGET` overrides in weekly fresh-seed runs.
+    #[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
+    pub(crate) fn check_with_default_seeds(
+        default_seeds: &[u64],
+        iterations: usize,
+        test: impl Fn() + Send + Sync + 'static,
+    ) {
+        Self::run_seeded(default_seeds, iterations, test, |seed, count| {
+            eprintln!("shuttle: random seed={seed:#x}, iterations={count}");
+            RandomScheduler::new_from_seed(seed, count)
+        });
+    }
+
     /// `T4_SHUTTLE_SEED` (hex) replaces the corpus's seeds, and `T4_SHUTTLE_BUDGET` multiplies
     /// the iterations: the weekly run's fresh seeds, at a higher budget.
     #[cfg(all(test, feature = "shuttle"))]
     pub(crate) fn iterations(iterations: usize, test: impl Fn() + Send + Sync + 'static) {
+        Self::run_seeded(&Self::SEEDS, iterations, test, |seed, count| {
+            eprintln!(
+                "shuttle: pct seed={seed:#x}, depth={}, iterations={count}",
+                Self::PCT_DEPTH
+            );
+            PctScheduler::new_from_seed(seed, Self::PCT_DEPTH, count)
+        });
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
+    fn run_seeded<S: Scheduler + 'static>(
+        default_seeds: &[u64],
+        iterations: usize,
+        test: impl Fn() + Send + Sync + 'static,
+        mut make_scheduler: impl FnMut(u64, usize) -> S,
+    ) {
         if let Ok(schedule) = std::env::var("T4_SHUTTLE_REPLAY") {
             shuttle::Runner::new(ReplayScheduler::new_from_encoded(&schedule), Self::config())
                 .run(test);
@@ -59,7 +91,7 @@ impl TestSchedule {
         }
         let seeds = match std::env::var("T4_SHUTTLE_SEED") {
             Ok(seed) => vec![Self::parsed_seed(&seed)],
-            Err(_) => Self::SEEDS.to_vec(),
+            Err(_) => default_seeds.to_vec(),
         };
         let budget = std::env::var("T4_SHUTTLE_BUDGET").map_or(1, |budget| {
             (budget.trim().parse())
@@ -68,16 +100,9 @@ impl TestSchedule {
         let iterations = iterations * budget;
         let test = std::sync::Arc::new(test);
         for seed in seeds {
-            eprintln!(
-                "shuttle: pct seed={seed:#x}, depth={}, iterations={iterations}",
-                Self::PCT_DEPTH
-            );
             let test = std::sync::Arc::clone(&test);
-            shuttle::Runner::new(
-                PctScheduler::new_from_seed(seed, Self::PCT_DEPTH, iterations),
-                Self::config(),
-            )
-            .run(move || test());
+            shuttle::Runner::new(make_scheduler(seed, iterations), Self::config())
+                .run(move || test());
         }
     }
 

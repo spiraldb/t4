@@ -54,6 +54,12 @@ pub(crate) enum ChunkReadFault {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) enum ChunkWriteFault {
+    Error(io::ErrorKind),
+    ShortWrite(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum LogAppendFault {
     Error(io::ErrorKind),
     Tear(usize),
@@ -62,7 +68,7 @@ pub(crate) enum LogAppendFault {
 #[derive(Debug, Default)]
 pub(crate) struct FaultQueue {
     chunk_reads: VecDeque<ChunkReadFault>,
-    chunk_writes: VecDeque<io::ErrorKind>,
+    chunk_writes: VecDeque<ChunkWriteFault>,
     log_appends: VecDeque<LogAppendFault>,
     stats: SimIoStats,
 }
@@ -80,13 +86,13 @@ impl FaultQueue {
         fault
     }
 
-    pub(crate) fn push_chunk_write(&mut self, kind: io::ErrorKind) {
-        self.chunk_writes.push_back(kind);
+    pub(crate) fn push_chunk_write(&mut self, fault: ChunkWriteFault) {
+        self.chunk_writes.push_back(fault);
     }
 
-    pub(crate) fn take_chunk_write(&mut self) -> Option<io::ErrorKind> {
+    pub(crate) fn take_chunk_write(&mut self) -> Option<ChunkWriteFault> {
         let fault = self.chunk_writes.pop_front();
-        if fault.is_some() {
+        if matches!(fault, Some(ChunkWriteFault::Error(_))) {
             self.record_chunk_write(0);
         }
         fault

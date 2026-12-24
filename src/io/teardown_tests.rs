@@ -773,6 +773,7 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
 
     struct PartialDriver {
         queue_depth: usize,
+        direct_io: bool,
         storage: Vec<u8>,
         read_caps: VecDeque<usize>,
         write_caps: VecDeque<usize>,
@@ -783,6 +784,9 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
     impl IoDriver for PartialDriver {
         fn available_submission_slots(&mut self) -> usize {
             self.queue_depth.saturating_sub(self.inflight.len())
+        }
+        fn is_direct_io(&self, _file_index: u32) -> bool {
+            self.direct_io
         }
         fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
             self.inflight.push_back(entry);
@@ -809,6 +813,11 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
                     user_data,
                 } => {
                     let cap = self.read_caps.pop_front().unwrap_or(buf_len as usize);
+                    assert_ne!(
+                        cap,
+                        usize::MAX,
+                        "unexpected resubmit after unaligned short read"
+                    );
                     let off = at.offset() as usize;
                     let n = (buf_len as usize)
                         .min(cap)
@@ -832,6 +841,11 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
                     user_data,
                 } => {
                     let cap = self.write_caps.pop_front().unwrap_or(buf_len as usize);
+                    assert_ne!(
+                        cap,
+                        usize::MAX,
+                        "unexpected resubmit after unaligned direct short write"
+                    );
                     let off = at.offset() as usize;
                     let n = (buf_len as usize).min(cap);
                     if n > 0 {
@@ -851,7 +865,10 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
     }
 
     crate::io::test_schedule::TestSchedule::once(|| {
-        let payload: Vec<u8> = (0..4096usize).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        let two_pages = std::num::NonZeroU32::new(2 * crate::PAGE_SIZE_U32).unwrap();
+        let payload: Vec<u8> = (0..(2 * crate::PAGE_SIZE))
+            .map(|i| ((i * 13 + 7) % 251) as u8)
+            .collect();
         let noop = &mut Context::from_waker(Waker::noop());
         let submit_write = |tx: &mpsc::Sender<WorkerRequest>, buf: AlignedBuf, off: u64| {
             FileWriteTask::submit(
@@ -866,14 +883,15 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
             .unwrap()
         };
 
-        // 1. Multi-step partial write + read (queue depth 1, completing during `finish_in_flight`).
+        // 1. Buffered mode (`direct_io: false`): multi-step unaligned partial write and unaligned
+        //    partial read both resume to completion (queue depth 1, completing in `finish_in_flight`).
         let (tx, rx) = mpsc::channel();
-        let mut wbuf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        let mut wbuf = AlignedBuf::new_zeroed(two_pages).unwrap();
         wbuf.as_mut_slice().copy_from_slice(&payload);
         let mut write = submit_write(&tx, wbuf, 0);
         let mut read = FileReadTask::new(
             tx,
-            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            AlignedBuf::new_zeroed(two_pages).unwrap(),
             FilePosition::new(0, 0),
         )
         .unwrap();
@@ -882,8 +900,9 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
             rx,
             PartialDriver {
                 queue_depth: 1,
+                direct_io: false,
                 storage: Vec::new(),
-                read_caps: VecDeque::from([137, 2000]),
+                read_caps: VecDeque::from([137, 1000]),
                 write_caps: VecDeque::from([1000, 1500]),
                 inflight: VecDeque::new(),
                 completed: VecDeque::new(),
@@ -899,36 +918,57 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
         };
         assert_eq!((n, rbuf.as_slice()), (payload.len(), payload.as_slice()));
 
-        // 2. Partial read hitting 0-byte EOF returns bytes read so far; 0-byte write fails WriteZero.
+        // 2. Direct-I/O mode (`direct_io: true`): page-aligned partial read hitting 0-byte EOF
+        //    returns bytes read so far; unaligned short read completes immediately without
+        //    resubmitting an unaligned O_DIRECT tail; unaligned short write fails WriteZero
+        //    immediately without resubmitting an unaligned O_DIRECT tail.
         let (tx, rx) = mpsc::channel();
-        let mut eof_read = FileReadTask::new(
+        let mut aligned_eof_read = FileReadTask::new(
+            tx.clone(),
+            AlignedBuf::new_zeroed(two_pages).unwrap(),
+            FilePosition::new(0, 0),
+        )
+        .unwrap();
+        let mut unaligned_short_read = FileReadTask::new(
             tx.clone(),
             AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
             FilePosition::new(0, 0),
         )
         .unwrap();
-        let mut zero_write =
-            submit_write(&tx, AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(), 4096);
+        let mut short_direct_write =
+            submit_write(&tx, AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(), 8192);
         drop(tx);
         BackendLoop::new(
             4,
             rx,
             PartialDriver {
                 queue_depth: 4,
-                storage: payload[..500].to_vec(),
-                read_caps: VecDeque::from([200, 150, 0]),
-                write_caps: VecDeque::from([300, 0]),
+                direct_io: true,
+                storage: payload[..crate::PAGE_SIZE].to_vec(),
+                // Initial batch submits `aligned_eof_read` (gets 4096) and `unaligned_short_read`
+                // (gets 137 and completes immediately without resubmitting); next round resubmits
+                // only `aligned_eof_read` (gets 0 at exact page EOF). If either unaligned op
+                // resubmitted, it would hit the trailing `usize::MAX` poison cap.
+                read_caps: VecDeque::from([crate::PAGE_SIZE, 137, 0, usize::MAX]),
+                write_caps: VecDeque::from([300, usize::MAX]),
                 inflight: VecDeque::new(),
                 completed: VecDeque::new(),
             },
         )
         .run();
-        let Poll::Ready(Ok((ebuf, en))) = Pin::new(&mut eof_read).poll(noop) else {
-            panic!("eof read failed")
+        let Poll::Ready(Ok((ebuf, en))) = Pin::new(&mut aligned_eof_read).poll(noop) else {
+            panic!("aligned eof read failed")
         };
-        assert_eq!((en, &ebuf.as_slice()[..350]), (350, &payload[..350]));
+        assert_eq!(
+            (en, &ebuf.as_slice()[..crate::PAGE_SIZE]),
+            (crate::PAGE_SIZE, &payload[..crate::PAGE_SIZE])
+        );
+        let Poll::Ready(Ok((ubuf, un))) = Pin::new(&mut unaligned_short_read).poll(noop) else {
+            panic!("unaligned short read failed")
+        };
+        assert_eq!((un, &ubuf.as_slice()[..137]), (137, &payload[..137]));
         assert!(matches!(
-            Pin::new(&mut zero_write).poll(noop),
+            Pin::new(&mut short_direct_write).poll(noop),
             Poll::Ready(Err(Error::Io(err))) if err.kind() == std::io::ErrorKind::WriteZero
         ));
     });

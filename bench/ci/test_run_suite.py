@@ -900,18 +900,31 @@ out.write_text(
                     str(out_dir),
                     "--suite",
                     "nvme",
+                    "--bench-cpus",
+                    "2-79",
                     "--nvme-backed",
                     "--commit",
                     "cafebabe00",
                 ]
             )
+            seen_wraps: list[tuple[str, str | None]] = []
+
+            def record_wrap(c: list[str], cpus: str | None) -> list[str]:
+                seen_wraps.append((Path(c[0]).name, cpus))
+                return list(c)
+
             with (
                 mock.patch.dict(os.environ, {"RECORD_COLD_DIRS": str(rec_file)}),
-                mock.patch.object(run_suite, "wrap_command", side_effect=lambda c, _: list(c)),
+                mock.patch.object(run_suite, "wrap_command", side_effect=record_wrap),
                 mock.patch.object(run_suite, "prepare_host_memory", return_value=[]) as prep_mock,
             ):
                 self.assertEqual(run_suite.cmd_run(args), 0)
             prep_mock.assert_called_once()
+            cold_wraps = [cpus for exe, cpus in seen_wraps if exe == "cold_reads"]
+            self.assertEqual(
+                cold_wraps,
+                ["2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"] * 4,
+            )
 
             history = json.loads(rec_file.read_text(encoding="utf-8"))
             self.assertEqual(set(history), {"t4", "t4-striped", "t4-qd1-4k", "t4-qd1-1m"})

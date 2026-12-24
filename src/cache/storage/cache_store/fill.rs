@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 
-use crate::PAGE_SIZE_U32;
 use crate::cache::policy::{Admit, Tier};
 use crate::cache::read_output::{OutputFill, ReadOutput};
 use crate::cache::storage::in_flight::FetchClaim;
@@ -37,26 +36,27 @@ impl ObjectCache {
             blocks: planned,
             ..
         } = read.fetches.remove(at);
-        let mut blocks = Vec::with_capacity(planned.len());
-        for (index, FetchBlockPlan { fate, claim }) in (first..).zip(planned) {
-            let (landing, output) = match fate {
-                BlockFate::Asked(admit) => (
-                    Landing::Due(admit),
-                    read.lend_for_block(read.version.block_range(index))?,
-                ),
-                BlockFate::Widened(admit) => (Landing::Due(admit), None),
-                BlockFate::Bypass => (
-                    Landing::Nowhere,
-                    read.lend_for_block(read.version.block_range(index))?,
-                ),
-                BlockFate::Dropped => (Landing::Nowhere, None),
-            };
-            blocks.push(FetchedBlock {
+        let blocks = if planned.len() == 1 {
+            let FetchBlockPlan { fate, claim } =
+                planned.into_iter().next().expect("single planned block");
+            let (landing, output) = Self::plan_landing(read, first, fate)?;
+            FetchedBlockSlots::Single([FetchedBlock {
                 landing,
                 output,
                 claim,
-            });
-        }
+            }])
+        } else {
+            let mut blocks = Vec::with_capacity(planned.len());
+            for (index, FetchBlockPlan { fate, claim }) in (first..).zip(planned) {
+                let (landing, output) = Self::plan_landing(read, index, fate)?;
+                blocks.push(FetchedBlock {
+                    landing,
+                    output,
+                    claim,
+                });
+            }
+            FetchedBlockSlots::Many(blocks)
+        };
         Ok(FetchedBlocks {
             cache: self,
             version: read.version,
@@ -68,6 +68,26 @@ impl ObjectCache {
             first,
             blocks,
         })
+    }
+
+    fn plan_landing(
+        read: &mut PartialRead,
+        index: u32,
+        fate: BlockFate,
+    ) -> Result<(Landing<'static>, Option<FetchedOutput>)> {
+        let (landing, output) = match fate {
+            BlockFate::Asked(admit) => (
+                Landing::Due(admit),
+                read.lend_for_block(read.version.block_range(index))?,
+            ),
+            BlockFate::Widened(admit) => (Landing::Due(admit), None),
+            BlockFate::Bypass => (
+                Landing::Nowhere,
+                read.lend_for_block(read.version.block_range(index))?,
+            ),
+            BlockFate::Dropped => (Landing::Nowhere, None),
+        };
+        Ok((landing, output))
     }
 
     #[cfg(all(test, feature = "shuttle"))]
@@ -85,7 +105,8 @@ impl ObjectCache {
     /// A block bound for disk lands in pages of its own, outside the memory tier: every fetch
     /// in flight lands its blocks however small the tier. A memory-admitted block whose tier is
     /// still full after eviction falls back to disk when the placement policy allows spillover
-    /// and disk can take a block, or passes its bytes to waiting reads when there is no disk tier.
+    /// and disk can take a block; whenever neither tier can cache a non-`Bypass` block, its bytes
+    /// are passed directly to all concurrent `InFlight` waiters via `Landing::Passing`.
     fn landing(&self, key: BlockKey, admit: Admit, len: usize) -> Landing<'_> {
         if self.tiers.blocks.get(key).is_some() {
             return Landing::Nowhere;
@@ -96,36 +117,34 @@ impl ObjectCache {
         };
         match admit {
             Admit::Memory => {
-                let pages = u32::try_from(len.next_multiple_of(PAGE_SIZE_U32 as usize))
+                let actual_len = u32::try_from(len)
                     .ok()
                     .and_then(NonZeroU32::new)
                     .expect("a block is a chunk's bytes or fewer, one or more");
                 match self.tiers.allocate_memory() {
                     Some(writer) => {
-                        let (chunk, lent) = writer.lend_for_read(&self.tiers.memory, pages);
+                        let (chunk, lent) = writer.lend_for_read(&self.tiers.memory, actual_len);
                         Landing::Memory { chunk, lent }
                     }
-                    None if self.tiers.disk.is_none() => Landing::Passing(Passing::new(len)),
                     None if self.tiers.placement.spill_to_disk_when_memory_full() => {
-                        self.disk_landing(len)
+                        self.disk_landing_or_passing(len)
                     }
-                    None => Landing::Nowhere,
+                    None => Landing::Passing(Passing::new(len)),
                 }
             }
-            Admit::Disk => self.disk_landing(len),
+            Admit::Disk => self.disk_landing_or_passing(len),
             Admit::Discard => Landing::Passing(Passing::new(len)),
             Admit::Bypass => Landing::Nowhere,
         }
     }
 
-    fn disk_landing(&self, len: usize) -> Landing<'_> {
-        if !self.tiers.takes_disk_block() {
-            return Landing::Nowhere;
+    fn disk_landing_or_passing(&self, len: usize) -> Landing<'_> {
+        if self.tiers.takes_disk_block()
+            && let Ok(pages) = ReadOutput::new_zeroed_padding(0..len as u64)
+        {
+            return Landing::Disk(pages);
         }
-        match ReadOutput::new_zeroed_padding(0..len as u64) {
-            Ok(pages) => Landing::Disk(pages),
-            Err(_) => Landing::Nowhere,
-        }
+        Landing::Passing(Passing::new(len))
     }
 
     /// Ends its fetch once written; reads find it meanwhile, and the queue's room paces the
@@ -171,7 +190,34 @@ pub(in crate::cache) struct FetchedBlocks<'c> {
     late: Option<Duration>,
     received: u64,
     first: u32,
-    blocks: Vec<FetchedBlock<'c>>,
+    blocks: FetchedBlockSlots<'c>,
+}
+
+enum FetchedBlockSlots<'c> {
+    Single([FetchedBlock<'c>; 1]),
+    Many(Vec<FetchedBlock<'c>>),
+}
+
+impl<'c> std::ops::Index<usize> for FetchedBlockSlots<'c> {
+    type Output = FetchedBlock<'c>;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        match self {
+            Self::Single(one) => &one[index],
+            Self::Many(many) => &many[index],
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for FetchedBlockSlots<'_> {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        match self {
+            Self::Single(one) => &mut one[index],
+            Self::Many(many) => &mut many[index],
+        }
+    }
 }
 
 struct FetchedBlock<'c> {
@@ -295,9 +341,34 @@ impl FetchedBlocks<'_> {
 }
 
 impl<'c> FetchedBlocks<'c> {
+    pub(super) fn for_single_write(
+        cache: &'c ObjectCache,
+        version: FileVersion,
+        admit: Admit,
+        claim: FetchClaim,
+    ) -> Self {
+        Self {
+            cache,
+            version,
+            provisional: None,
+            range: 0..version.size(),
+            race: NonZeroU8::MIN,
+            late: None,
+            received: 0,
+            first: 0,
+            blocks: FetchedBlockSlots::Single([FetchedBlock {
+                landing: Landing::Due(admit),
+                output: None,
+                claim: Some(claim),
+            }]),
+        }
+    }
+
     pub(super) fn for_write(
         cache: &'c ObjectCache,
         version: FileVersion,
+        first: u32,
+        range: Range<u64>,
         blocks: Vec<Option<(Admit, FetchClaim)>>,
     ) -> Self {
         let blocks = blocks
@@ -319,12 +390,12 @@ impl<'c> FetchedBlocks<'c> {
             cache,
             version,
             provisional: None,
-            range: 0..version.size(),
+            range,
             race: NonZeroU8::MIN,
             late: None,
             received: 0,
-            first: 0,
-            blocks,
+            first,
+            blocks: FetchedBlockSlots::Many(blocks),
         }
     }
 }

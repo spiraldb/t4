@@ -7,10 +7,10 @@
 | Layer | Target / bug class | Local command | CI schedule |
 | --- | --- | --- | --- |
 | **Verus** | Arithmetic, range, bitmap, plan-validation, and log-replay invariants | `cargo verus focus --features verus` | PR, `merge_group`, push to `main` (`.#proofs`) |
-| **Loom** | Weak-memory atomic orderings in `ChunkTable` and `BellLatch` | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib loom` | PR, `merge_group`, push to `main` (`.#loom`) |
+| **Loom** | Weak-memory atomic orderings in `ChunkTable`, `CallerPins`, `MemoryPool`, `BellLatch`, `IoTask`, and `WakerRelay` | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib loom` | PR, `merge_group`, push to `main` (`.#loom`) |
 | **Miri** | Undefined behavior, aliasing, and alignment in pure-Rust unit tests | CI-only (see [Miri](#undefined-behavior-checking-miri)) | PR, `merge_group`, push to `main` (`miri` job) |
 | **Shuttle** | Multi-threaded races and deadlocks under Probabilistic Concurrency Testing (PCT) schedules (`12-seeded-concurrency-tests.md`) | `cargo test --locked --features shuttle` | PR and push to `main` (Linux + macOS). `merge_group` (Linux). Weekly fresh seeds |
-| **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows) |
+| **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__fuzz --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows) |
 | **Properties (`t4-models` + `arbtest`)** | Reference-model equivalence, at-rest/kill invariants, compaction, write-through | `cargo test --locked --features __fuzz --lib --test properties` | PR, `merge_group`, push to `main` (`.#tests`) |
 | **Transparency (`t4-ephyra`)** | Shrunk `ObjectStore` transparency tests (conditional reads, `HEAD`, listings) | `cargo test --locked -p t4-ephyra` | PR, `merge_group`, push to `main` (fixed seed). Weekly fresh seed |
 | **Fuzzing (`t4-fuzz`)** | Coverage-guided fuzzing across 6 targets (cache, log, frames, shared mode) | `TMPDIR=/dev/shm cargo fuzz run <target> -- -timeout=10` | PR compile check (`.#workspace`). Weekly 1-hour run per target |
@@ -56,7 +56,7 @@ Enabling `--features simulation` exposes `t4::sim` (`src/sim/`). Pass a `&Simula
 
 ## Formal verification (Verus)
 
-Verus proves safety and structural invariants across 10 modules under `src/cache/` (plus `PAGE_SIZE`, `PAGE_SIZE_U32`, and `PAGE_SIZE_U64` in `src/lib.rs`):
+Verus proves safety and structural invariants across 12 modules under `src/cache/` (plus `PAGE_SIZE`, `PAGE_SIZE_U32`, and `PAGE_SIZE_U64` in `src/lib.rs`):
 
 - `src/cache/mod.rs` — `BlockKey` and `FileVersionId` encoding and ordering.
 - `src/cache/page_align.rs` — 4 KiB alignment checks and rounding.
@@ -67,18 +67,22 @@ Verus proves safety and structural invariants across 10 modules under `src/cache
 - `src/cache/policy/read.rs` — `ReadPlan` checks (sorted, non-empty, disjoint `GET` requests, coverage, race caps).
 - `src/cache/storage/disk/disk_chunks.rs` — striped disk offsets and `u64` overflow safety.
 - `src/cache/storage/chunks/free_chunks.rs` — free-chunk bitmap allocation, deallocation, and count invariant.
+- `src/cache/storage/memory/caller_pins.rs` — `StripeWord` striped caller-pin drain single-winner release protocol.
 - `src/cache/storage/persistence/log/mod.rs` — replay `next_id` monotonicity, chunk bounds, and unique block placement.
+- `src/cache/t4_caching/known_files.rs` — `ObservationFence` epoch/retirement non-regression for cold and listed metadata probes.
 
 Proofs compile only when Verus sets `cfg(verus_only)` alongside `--features verus`. Run `cargo verus focus --features verus` to prove `t4` alone, or `cargo verus verify --features verus` to prove dependencies with Verus metadata such as `bbtree`.
 
-In CI, `nix build -L .#proofs` runs `cargo verus focus` and enforces `errors == 0` and `verified >= 96`. Keep `vstd` in `Cargo.toml` (`=0.0.0-2026-11-01-0251`), `bbtree` (`0.2.2`), and `verusVersion` in `flake.nix` (`0.2026.11.02.8bf68ee`) in sync whenever upgrading Verus.
+In CI, `nix build -L .#proofs` runs `cargo verus focus` and enforces `errors == 0` and `verified >= 122`. Keep `vstd` in `Cargo.toml` (`=0.0.0-2026-11-01-0251`), `bbtree` (`0.2.2`), and `verusVersion` in `flake.nix` (`0.2026.11.02.8bf68ee`) in sync whenever upgrading Verus.
 
 ## Weak-memory model checking (Loom)
 
 Shuttle schedules threads under sequential consistency. To catch missing `Acquire`/`Release` edges and Store-Load reorderings, `t4` runs [Loom](https://github.com/tokio-rs/loom) on its core lock-free synchronization protocols. Under `cfg(all(loom, test))`, `src/io/sync.rs` swaps atomics, locks, and condvars to `loom::sync`:
 
-- `ChunkTable` (`src/cache/storage/chunks/chunk_table.rs`): tests check concurrent publish, pin, unpublish, and reallocation ownership and free-count accounting.
+- `ChunkTable` and `ClockPolicy` (`src/cache/storage/chunks/chunk_table.rs`, `src/cache/policy/clock/mod.rs`): tests check concurrent publish, pin, unpublish, reallocation ownership and free-count accounting, and `ClockPolicy` victim visibility across retirement and refill.
+- `CallerPins` and `MemoryPool` (`src/cache/storage/memory/caller_pins.rs`, `src/cache/storage/memory/mod.rs`): tests check `UNSTRIPED -> STRIPED` promotion Dekker fences, single-winner stripe-drain release, bounded chunk reclamation, and raw-`Arc` `PoolInner` drop lifetime across speculative reads.
 - `SessionWaker` / `BellLatch` (`src/cache/cache_stores/shared/owner/session_waker.rs`): tests check the Store-Load wakeup protocol between single or dual producer threads and the owner session consumer.
+- `IoTask` and `WakerRelay` (`src/io/io_task.rs`, `src/io/waker_relay.rs`): tests check waker replacement, cancellation, disconnect delivery, and relay teardown races.
 
 Run locally:
 
@@ -92,7 +96,7 @@ CI runs `nix build -L .#loom` (Clippy with `-D warnings` plus the Loom test suit
 
 Miri runs in CI only. `.github/workflows/rust-ci.yml` runs Miri via `nix develop .#miri -c cargo miri nextest run --locked --package t4 --no-default-features --lib --config-file .github/miri-nextest.toml --no-tests=fail`.
 
-- Test selection: `.github/miri-nextest.toml` defines 21 `test(/.../)` filter clauses targeting pure-Rust unit tests (excluding Linux `io_uring`, `madvise`, sockets, shared-memory `mmap` pools, clocks, and filesystem syscalls). Do not annotate tests with `#[cfg_attr(miri, ignore)]`. Add a filter clause to `.github/miri-nextest.toml` to run a test under Miri.
+- Test selection: `.github/miri-nextest.toml` defines `test(/.../)` filter clauses targeting pure-Rust unit tests (excluding Linux `io_uring`, `madvise`, sockets, shared-memory `mmap` pools, clocks, and filesystem syscalls). Do not annotate tests with `#[cfg_attr(miri, ignore)]`. Add a filter clause to `.github/miri-nextest.toml` to run a test under Miri.
 - Zero-match CI guard: before running Miri, the `miri` CI job lists tests and fails if any filter clause in `.github/miri-nextest.toml` matches zero tests.
 - Miri allocation path: under `cfg(miri)`, `PoolMemory` (`src/cache/storage/memory/mod.rs`) allocates 2 MiB-aligned zeroed buffers via `std::alloc::alloc_zeroed` / `dealloc` instead of `mmap` or `VirtualAlloc`, and skips Linux `madvise`.
 
@@ -161,7 +165,7 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 - `.github/workflows/fuzz.yml` runs Mondays at 10:00 UTC (and on `workflow_dispatch`) for the 6 libFuzzer targets, `shuttle-fresh-seeds`, and `ephyra-fresh-seed`.
 - `.github/workflows/benchmarks.yml` and `.github/workflows/benchmarks-trigger.yml` manage paired bare-metal benchmarks:
   - The workflows run on RunsOn `c8gd.metal-24xl` (ARM64 Graviton4 with local NVMe RAID0) for `benchmark`-labeled internal PRs, benchmark-relevant `merge_group` batches, and daily `main` runs (`benchmarks-trigger.yml`).
-  - Each run compares base and head symmetrically on the same host in a single pass. It fails closed on regressions beyond the 10% threshold (subject to 5.0 ns and 0.25 ms noise floors), on missing benchmarks, or when no gated metric is compared. Gated metrics include `net_straggler_raced` (`p99_ns`) and `compaction_path_churn` (`durable_gb_per_s`).
+  - Each run compares base and head symmetrically on the same host in a single pass and reports through the stable `benchmarks-required` check target. It gates primary latency (`p50`), throughput (`gb_per_s`, `durable_gb_per_s`, `throughput`), and restart (`build_ms`, `log_replay_ms`) metrics across `micro`, `workloads`, and `nvme` (including single-file `t4` and 3-file `t4-striped`), failing closed on regressions beyond the 10% threshold (subject to 5.0 ns, 0.25 ms, and 0.003 s/GB noise floors, plus 0.5 ms `p50` / 1.2 ms `p99` Tokio timer-wheel quantization floors on `net_straggler_raced`), on missing benchmarks, or when no gated metric is compared. Tail-latency (`p99_ns`, `p99_us`) and one-shot teardown (`drop_ms`, `shutdown_ms`) metrics are reported informationally except `net_straggler_raced` (`p99_ns`), which is gated alongside `compaction_path_churn` (`gb_per_s` and `durable_gb_per_s`).
   - The retained `v0.3.2` snapshot (`bench/baselines/c781563-v0.3.2.json`, `bench/baselines/README.md`) records the release reference; checked-in `main` snapshots track informational drift.
 
 ## Code map
@@ -176,6 +180,6 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 - `tests/properties.rs` — `arbtest` property tests and deterministic regression seeds.
 - `ephyra/tests/store_transparency.rs` — `t4-ephyra` `ObjectStore` transparency suite.
 - `fuzz/fuzz_targets/` — libFuzzer targets (`cache_equivalence`, `frames`, `log_base`, `log_records`, `shared_owner`, `shared_mode`).
-- `.github/miri-nextest.toml` — Miri test filter list (21 clauses).
+- `.github/miri-nextest.toml` — Miri test filter list.
 - `.github/workflows/rust-ci.yml`, `fuzz.yml`, `benchmarks.yml`, `benchmarks-trigger.yml` — CI verification and benchmark workflows.
 - `flake.nix` — Nix derivations for `.#fmt`, `.#clippy`, `.#tests`, `.#loom`, `.#proofs`, `.#shuttle`, `.#workspace`, `.#bench-smoke`, and `.#miri`.

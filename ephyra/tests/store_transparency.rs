@@ -4,42 +4,47 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::ops::Range;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use ephyra::{Arbitrary, Gen, GenExt, Source, any, gens};
 use futures_util::TryStreamExt;
-use futures_util::stream::BoxStream;
+use futures_util::stream::{self, BoxStream};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     Attribute, Attributes, CopyMode, CopyOptions, Error, GetOptions, GetRange, GetResult,
-    ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, RenameTargetMode,
-    UpdateVersion,
+    GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    RenameTargetMode, UpdateVersion, UploadPart,
 };
 use pollster::block_on;
-use t4::{FileHandle, PAGE_SIZE_U64, T4Caching};
-use t4_models::{BLOCK_SIZE, ObjectContent, PAGE_SIZE};
+use t4::{FileHandle, T4Caching};
+use t4_models::{BLOCK_SIZE, ObjectContent, PAGE_SIZE, PageAlignment};
 
-/// Two names, so that calls collide. The first's directory begins the second's, but is no prefix of
-/// its path.
+/// Two siblings and a similar directory name exercise prefix and capacity limits.
 #[derive(Arbitrary, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ObjectName {
     First,
     Second,
+    Third,
 }
 
 impl ObjectName {
-    const ALL: [Self; 2] = [Self::First, Self::Second];
+    const ALL: [Self; 3] = [Self::First, Self::Second, Self::Third];
 
     fn from_path(path: &Path) -> Option<Self> {
         match path.as_ref() {
             "table/part-0" => Some(Self::First),
             "table2/part-0" => Some(Self::Second),
+            "table/part-1" => Some(Self::Third),
             _ => None,
         }
     }
@@ -48,6 +53,7 @@ impl ObjectName {
         Path::from(match self {
             Self::First => "table/part-0",
             Self::Second => "table2/part-0",
+            Self::Third => "table/part-1",
         })
     }
 }
@@ -210,18 +216,57 @@ enum Write {
 }
 
 #[derive(Arbitrary, Clone, Debug)]
+enum CancelTarget {
+    Get {
+        name: ObjectName,
+        range: ReadRange,
+        #[ephyra(gen = gens::bool_with(0.2))]
+        head: bool,
+        condition: Option<ReadCondition>,
+    },
+    GetRanges {
+        name: ObjectName,
+        #[ephyra(gen = gens::vec(any::<ByteSpan>()).len(1..=4))]
+        spans: Vec<ByteSpan>,
+    },
+    Put {
+        name: ObjectName,
+        size: ByteCount,
+        mode: WriteMode,
+    },
+    PutMultipart {
+        name: ObjectName,
+        #[ephyra(gen = gens::vec(any::<ByteCount>()).len(1..=3))]
+        parts: Vec<ByteCount>,
+    },
+}
+
+#[derive(Arbitrary, Clone, Debug)]
+struct CancelOp {
+    target: CancelTarget,
+    #[ephyra(gen = gens::int(0u8..=3))]
+    polls: u8,
+}
+
+#[derive(Arbitrary, Clone, Debug)]
 enum Step {
     Read(Read),
     Write(Write),
-    /// Drops the cache and builds it again on the same files.
-    Restart,
+    Cancel(CancelOp),
+    /// Shuts down or drops the cache and builds it again on the same files.
+    Restart {
+        graceful_shutdown: bool,
+    },
 }
 
 impl Step {
     fn sequence() -> impl Gen<Value = Vec<Self>> {
-        let step = |g: &mut Source| match g.index(10) {
-            0 => Self::Restart,
-            1..=3 => Self::Write(g.draw(&any())),
+        let step = |g: &mut Source| match g.index(12) {
+            0 => Self::Restart {
+                graceful_shutdown: g.draw(&any()),
+            },
+            1 => Self::Cancel(g.draw(&any())),
+            2..=4 => Self::Write(g.draw(&any())),
             _ => Self::Read(g.draw(&any())),
         };
         gens::vec(step.with_shrink(|step: &Self, visit| any::<Self>().shrink(step, visit)))
@@ -264,14 +309,22 @@ impl CacheShape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecordedErrorKind {
     NotFound,
-    PreconditionOrNotModified,
+    Precondition,
+    NotModified,
 }
 
 #[derive(Clone, Debug)]
 struct RecordedGet {
     path: Path,
+    options: GetOptions,
     observed_etag: Option<String>,
     error_kind: Option<RecordedErrorKind>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CancelWriteProgress {
+    entered: bool,
+    committed: bool,
 }
 
 /// Records each object that a get or a HEAD asks for, along with its observed ETag or
@@ -280,6 +333,75 @@ struct RecordedGet {
 struct RecordedStore {
     memory: InMemory,
     gets: Mutex<Vec<RecordedGet>>,
+    cancel_mode: AtomicBool,
+    cancel_write: Arc<Mutex<CancelWriteProgress>>,
+}
+
+impl RecordedStore {
+    fn begin_cancel(&self) {
+        *self.cancel_write.lock().unwrap() = CancelWriteProgress::default();
+        self.cancel_mode.store(true, Ordering::Release);
+    }
+
+    fn end_cancel(&self) -> CancelWriteProgress {
+        self.cancel_mode.store(false, Ordering::Release);
+        std::mem::take(&mut *self.cancel_write.lock().unwrap())
+    }
+
+    fn is_cancel_mode(&self) -> bool {
+        self.cancel_mode.load(Ordering::Acquire)
+    }
+
+    fn mark_write_entered(&self) {
+        self.cancel_write.lock().unwrap().entered = true;
+    }
+
+    fn mark_write_committed(&self) {
+        self.cancel_write.lock().unwrap().committed = true;
+    }
+
+    async fn yield_once() {
+        let mut yielded = false;
+        std::future::poll_fn(move |cx| {
+            if yielded {
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
+#[derive(Debug)]
+struct CancellingMultipartUpload {
+    inner: Box<dyn MultipartUpload>,
+    cancel_write: Arc<Mutex<CancelWriteProgress>>,
+}
+
+#[async_trait]
+impl MultipartUpload for CancellingMultipartUpload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        let part = self.inner.put_part(data);
+        Box::pin(async move {
+            RecordedStore::yield_once().await;
+            part.await
+        })
+    }
+
+    async fn complete(&mut self) -> object_store::Result<PutResult> {
+        self.cancel_write.lock().unwrap().entered = true;
+        RecordedStore::yield_once().await;
+        let result = self.inner.complete().await;
+        self.cancel_write.lock().unwrap().committed = true;
+        result
+    }
+
+    async fn abort(&mut self) -> object_store::Result<()> {
+        self.inner.abort().await
+    }
 }
 
 impl fmt::Display for RecordedStore {
@@ -296,7 +418,16 @@ impl ObjectStore for RecordedStore {
         content: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.memory.put_opts(path, content, options).await
+        let cancel_mode = self.is_cancel_mode();
+        if cancel_mode {
+            self.mark_write_entered();
+            Self::yield_once().await;
+        }
+        let result = self.memory.put_opts(path, content, options).await;
+        if cancel_mode {
+            self.mark_write_committed();
+        }
+        result
     }
 
     async fn put_multipart_opts(
@@ -304,24 +435,72 @@ impl ObjectStore for RecordedStore {
         path: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.memory.put_multipart_opts(path, options).await
+        let inner = self.memory.put_multipart_opts(path, options).await?;
+        if self.is_cancel_mode() {
+            Ok(Box::new(CancellingMultipartUpload {
+                inner,
+                cancel_write: Arc::clone(&self.cancel_write),
+            }))
+        } else {
+            Ok(inner)
+        }
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        let cancel_mode = self.is_cancel_mode();
+        if cancel_mode {
+            Self::yield_once().await;
+        }
+        let recorded_options = options.clone();
+        let head = options.head;
         let result = self.memory.get_opts(path, options).await;
         let observed_etag = result.as_ref().ok().and_then(|res| res.meta.e_tag.clone());
         let error_kind = match &result {
             Err(Error::NotFound { .. }) => Some(RecordedErrorKind::NotFound),
-            Err(Error::NotModified { .. } | Error::Precondition { .. }) => {
-                Some(RecordedErrorKind::PreconditionOrNotModified)
-            }
+            Err(Error::Precondition { .. }) => Some(RecordedErrorKind::Precondition),
+            Err(Error::NotModified { .. }) => Some(RecordedErrorKind::NotModified),
             _ => None,
         };
         self.gets.lock().unwrap().push(RecordedGet {
             path: path.clone(),
+            options: recorded_options,
             observed_etag,
             error_kind,
         });
+        if cancel_mode
+            && !head
+            && let Ok(res) = result
+        {
+            let meta = res.meta.clone();
+            let range = res.range.clone();
+            let attributes = res.attributes.clone();
+            let extensions = res.extensions.clone();
+            let bytes = res.bytes().await?;
+            let mid = bytes.len() / 2;
+            let first = bytes.slice(..mid);
+            let second = bytes.slice(mid..);
+            let payload = stream::unfold(0u8, move |stage| {
+                let first = first.clone();
+                let second = second.clone();
+                async move {
+                    match stage {
+                        0 => Some((Ok(first), 1)),
+                        1 => {
+                            Self::yield_once().await;
+                            Some((Ok(second), 2))
+                        }
+                        _ => None,
+                    }
+                }
+            });
+            return Ok(GetResult {
+                payload: GetResultPayload::Stream(Box::pin(payload)),
+                meta,
+                range,
+                attributes,
+                extensions,
+            });
+        }
         result
     }
 
@@ -511,30 +690,46 @@ impl MetadataProvenance {
     }
 
     /// Replays `KnownFiles::remember` with `before_listing` across each listed object in stream
-    /// order: `keeps_told` skips already-`Verified` paths and checks
-    /// `max_evicted_generation <= before_generation` before inserting each `Absent`/`Listed` path.
+    /// order: skips already-`Verified` paths of the same ETag, updates existing entries in place
+    /// when `observed_gen <= before_generation`, and inserts absent paths while
+    /// `max_evicted_generation <= before_generation`.
     fn observe_listing(&mut self, objects: &[ObjectMeta]) {
         let before_generation = self.current_generation;
         for meta in objects {
             let Some(e_tag) = meta.e_tag.clone() else {
                 continue;
             };
-            if matches!(
-                self.entries
-                    .get(&meta.location)
-                    .map(|entry| &entry.provenance),
-                Some(ObjectProvenance::Verified(_))
-            ) {
-                continue;
-            }
-            if self.max_evicted_generation > before_generation {
-                continue;
+            match self.entries.get(&meta.location) {
+                Some(entry) => {
+                    if matches!(
+                        &entry.provenance,
+                        ObjectProvenance::Verified(existing)
+                            if Some(existing.as_str()) == meta.e_tag.as_deref()
+                    ) {
+                        continue;
+                    }
+                    if entry.observed_gen > before_generation {
+                        continue;
+                    }
+                }
+                None => {
+                    if self.max_evicted_generation > before_generation {
+                        continue;
+                    }
+                }
             }
             self.insert_with_attrs(
                 meta.location.clone(),
                 ObjectProvenance::Verified(e_tag),
                 false,
             );
+        }
+    }
+
+    fn bump_observation(&mut self, name: ObjectName) {
+        if let Some(existing) = self.entries.get_mut(&name.path()) {
+            self.current_generation = self.current_generation.wrapping_add(1);
+            existing.observed_gen = self.current_generation;
         }
     }
 
@@ -561,8 +756,9 @@ struct CachedStore {
     cache: Option<T4Caching>,
     /// The version each object had before its last write.
     superseded: HashMap<ObjectName, ObjectMeta>,
-    /// Versions retired by a local mutation in the current cache instance (cleared on restart).
-    retired_since_rebuild: HashSet<(ObjectName, String)>,
+    /// Versions retired by a local mutation; preserved across clean restarts (`shutdown` and
+    /// `Drop`), which drain pending writes and seal the persistence log.
+    retired_versions: HashSet<(ObjectName, String)>,
     /// Committed bytes for every `(name, e_tag)` observed so retained handles are verified
     /// against their exact pinned version.
     versions: HashMap<(ObjectName, String), Bytes>,
@@ -601,7 +797,7 @@ impl CachedStore {
             reference,
             cache,
             superseded: HashMap::new(),
-            retired_since_rebuild: HashSet::new(),
+            retired_versions: HashSet::new(),
             versions,
             provenance,
             retained_handles: Vec::new(),
@@ -611,6 +807,19 @@ impl CachedStore {
 
     fn cache(&self) -> &T4Caching {
         self.cache.as_ref().expect("a cache, but while rebuilt")
+    }
+
+    fn assert_at_rest(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.cache().check_at_rest() {
+                Ok(_) => return,
+                Err(error) if Instant::now() > deadline => {
+                    panic!("cache failed check_at_rest: {error}");
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
     }
 
     async fn stored(&self, name: ObjectName) -> Option<ObjectMeta> {
@@ -633,11 +842,15 @@ impl CachedStore {
         match step {
             Step::Read(read) => self.compare(read).await,
             Step::Write(write) => self.write(write).await,
-            Step::Restart => {
-                // Fresh `KnownFiles` starts empty after restart.
-                self.superseded.clear();
+            Step::Cancel(cancel) => self.cancel(cancel).await,
+            Step::Restart { graceful_shutdown } => {
+                self.assert_at_rest();
+                if *graceful_shutdown {
+                    self.cache().shutdown().await.unwrap();
+                }
+                // Fresh `KnownFiles` starts empty after restart, while retired versions and
+                // superseded metadata remain invalid across clean restarts.
                 self.provenance.clear();
-                self.retired_since_rebuild.clear();
                 // Drop retained handles before `self.cache = None` so disk locks release.
                 self.retained_handles.clear();
                 self.cache = None;
@@ -665,9 +878,36 @@ impl CachedStore {
             } else if let Some(kind) = event.error_kind {
                 match kind {
                     RecordedErrorKind::NotFound => self.provenance.invalidate(name),
-                    RecordedErrorKind::PreconditionOrNotModified => {
-                        let current_etag = self.stored(name).await.and_then(|meta| meta.e_tag);
-                        if self.provenance.e_tag(name) != current_etag.as_deref() {
+                    RecordedErrorKind::Precondition | RecordedErrorKind::NotModified => {
+                        let kept_meta = match self.provenance.e_tag(name) {
+                            Some(tag) => {
+                                let stored = self.stored(name).await;
+                                if stored.as_ref().and_then(|m| m.e_tag.as_deref()) == Some(tag) {
+                                    stored
+                                } else {
+                                    self.superseded
+                                        .get(&name)
+                                        .filter(|m| m.e_tag.as_deref() == Some(tag))
+                                        .cloned()
+                                }
+                            }
+                            None => None,
+                        };
+                        let compatible = kept_meta.is_some_and(|meta| {
+                            matches!(
+                                (kind, event.options.check_preconditions(&meta)),
+                                (
+                                    RecordedErrorKind::Precondition,
+                                    Err(Error::Precondition { .. })
+                                ) | (
+                                    RecordedErrorKind::NotModified,
+                                    Err(Error::NotModified { .. })
+                                )
+                            )
+                        });
+                        if compatible {
+                            self.provenance.bump_observation(name);
+                        } else {
                             self.provenance.invalidate(name);
                         }
                     }
@@ -867,6 +1107,156 @@ impl CachedStore {
                 Self::both_succeed(expected, answered);
             }
         }
+        self.finish_write_accounting(before).await;
+    }
+
+    fn poll_n_times<F: Future>(future: F, polls: u8) -> Option<F::Output> {
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..polls {
+            if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    async fn cancel(&mut self, cancel: &CancelOp) {
+        match cancel.target {
+            CancelTarget::Get {
+                name,
+                range,
+                head,
+                condition,
+            } => {
+                let options = GetOptions {
+                    range: range.into(),
+                    head,
+                    ..self.conditional(name, condition).await
+                };
+                self.store.gets.lock().unwrap().clear();
+                self.store.begin_cancel();
+                {
+                    let cache = self.cache();
+                    let path = name.path();
+                    let _ = Self::poll_n_times(
+                        async move {
+                            let res = cache.get_opts(&path, options).await?;
+                            if !head {
+                                let _ = res.bytes().await?;
+                            }
+                            Ok::<_, Error>(())
+                        },
+                        cancel.polls,
+                    );
+                }
+                let _ = self.store.end_cancel();
+                self.apply_recorded_gets().await;
+            }
+            CancelTarget::GetRanges { name, ref spans } => {
+                let ranges: Vec<Range<u64>> = spans.iter().map(|&span| span.into()).collect();
+                self.store.gets.lock().unwrap().clear();
+                self.store.begin_cancel();
+                {
+                    let cache = self.cache();
+                    let path = name.path();
+                    let _ = Self::poll_n_times(cache.get_ranges(&path, &ranges), cancel.polls);
+                }
+                let _ = self.store.end_cancel();
+                self.apply_recorded_gets().await;
+            }
+            CancelTarget::Put { name, size, mode } => {
+                let mut before = Vec::new();
+                for obj in ObjectName::ALL {
+                    before.push((obj, self.stored(obj).await));
+                }
+                let content = self.next_content(size);
+                let options = PutOptions {
+                    mode: self.put_mode(name, mode).await,
+                    attributes: Self::attributes(self.contents_written),
+                    ..PutOptions::default()
+                };
+                self.store.begin_cancel();
+                {
+                    let cache = self.cache();
+                    let path = name.path();
+                    let payload: PutPayload = content.clone().into();
+                    let opts = options.clone();
+                    let _ = Self::poll_n_times(cache.put_opts(&path, payload, opts), cancel.polls);
+                }
+                let progress = self.store.end_cancel();
+                if progress.committed {
+                    let _ = self
+                        .reference
+                        .put_opts(&name.path(), content.into(), options)
+                        .await;
+                    self.provenance.invalidate(name);
+                    self.finish_write_accounting(before).await;
+                } else {
+                    if progress.entered {
+                        self.provenance.invalidate(name);
+                    }
+                    self.assert_backing_matches_reference().await;
+                }
+            }
+            CancelTarget::PutMultipart { name, ref parts } => {
+                let mut before = Vec::new();
+                for obj in ObjectName::ALL {
+                    before.push((obj, self.stored(obj).await));
+                }
+                let options = PutMultipartOptions {
+                    attributes: Self::attributes(self.contents_written + 1),
+                    ..PutMultipartOptions::default()
+                };
+                let part_contents: Vec<Bytes> =
+                    parts.iter().map(|&part| self.next_content(part)).collect();
+                self.store.begin_cancel();
+                {
+                    let cache = self.cache();
+                    let path = name.path();
+                    let opts = options.clone();
+                    let pieces = part_contents.clone();
+                    let _ = Self::poll_n_times(
+                        async move {
+                            let mut upload = cache.put_multipart_opts(&path, opts).await?;
+                            for piece in pieces {
+                                upload.put_part(piece.into()).await?;
+                            }
+                            upload.complete().await
+                        },
+                        cancel.polls,
+                    );
+                }
+                let progress = self.store.end_cancel();
+                if progress.committed {
+                    let mut expected_upload = self
+                        .reference
+                        .put_multipart_opts(&name.path(), options)
+                        .await
+                        .expect("reference multipart upload starts");
+                    for piece in part_contents {
+                        expected_upload
+                            .put_part(piece.into())
+                            .await
+                            .expect("reference multipart part succeeds");
+                    }
+                    expected_upload
+                        .complete()
+                        .await
+                        .expect("reference multipart completes");
+                    self.provenance.invalidate(name);
+                    self.finish_write_accounting(before).await;
+                } else {
+                    if progress.entered {
+                        self.provenance.invalidate(name);
+                    }
+                    self.assert_backing_matches_reference().await;
+                }
+            }
+        }
+    }
+
+    async fn finish_write_accounting(&mut self, before: Vec<(ObjectName, Option<ObjectMeta>)>) {
         self.assert_backing_matches_reference().await;
         for (name, meta) in before {
             let after = self.stored(name).await;
@@ -878,8 +1268,7 @@ impl CachedStore {
                     && after.as_ref().map(|m| (m.e_tag.as_deref(), m.size))
                         != Some((Some(old_etag), old_meta.size))
                 {
-                    self.retired_since_rebuild
-                        .insert((name, old_etag.to_owned()));
+                    self.retired_versions.insert((name, old_etag.to_owned()));
                 }
                 self.superseded.insert(name, old_meta);
             }
@@ -929,9 +1318,7 @@ impl CachedStore {
             .get(&(name, e_tag.to_owned()))
             .expect("handle version recorded");
         let resolved = GetRange::Bounded(range.clone()).as_range(expected_all.len() as u64);
-        let retired = self
-            .retired_since_rebuild
-            .contains(&(name, e_tag.to_owned()));
+        let retired = self.retired_versions.contains(&(name, e_tag.to_owned()));
         let hit = handle.try_read_memory(range);
         match (resolved, hit) {
             (Err(_), None) | (Ok(_), None) => {}
@@ -950,7 +1337,7 @@ impl CachedStore {
             (Ok(resolved), Some(got)) => {
                 let expected = expected_all.slice(resolved.start as usize..resolved.end as usize);
                 Self::assert_same_bytes(&got, &expected);
-                Self::assert_page_offset(&got, resolved.start, "FileHandle::try_read_memory");
+                PageAlignment::assert_offset(&got, resolved.start, "FileHandle::try_read_memory");
             }
         }
     }
@@ -970,7 +1357,7 @@ impl CachedStore {
             .expect("retained handle version recorded")
             .clone();
         let resolved = GetRange::Bounded(range.clone()).as_range(expected_all.len() as u64);
-        let retired = self.retired_since_rebuild.contains(&(name, e_tag.clone()));
+        let retired = self.retired_versions.contains(&(name, e_tag.clone()));
         self.store.gets.lock().unwrap().clear();
         let result = self.retained_handles[index].handle.read(range, None).await;
         self.apply_recorded_gets().await;
@@ -998,7 +1385,7 @@ impl CachedStore {
             (Ok(resolved), Ok(got)) => {
                 let expected = expected_all.slice(resolved.start as usize..resolved.end as usize);
                 Self::assert_same_bytes(&got, &expected);
-                Self::assert_page_offset(&got, resolved.start, "FileHandle::read");
+                PageAlignment::assert_offset(&got, resolved.start, "FileHandle::read");
             }
             (Ok(_), Err(error)) if retired || !still_current => {
                 assert!(
@@ -1010,20 +1397,6 @@ impl CachedStore {
                 panic!("current FileHandle::read failed for ({name:?}, {e_tag}): {error:?}");
             }
         }
-    }
-
-    fn assert_page_offset(bytes: &Bytes, file_offset: u64, context: &str) {
-        if bytes.is_empty() {
-            return;
-        }
-        assert_eq!(
-            bytes.as_ptr() as u64 % PAGE_SIZE_U64,
-            file_offset % PAGE_SIZE_U64,
-            "{context}: pointer {:p} (mod 4 KiB = {}) disagrees with file offset {file_offset} (mod 4 KiB = {})",
-            bytes.as_ptr(),
-            bytes.as_ptr() as u64 % PAGE_SIZE_U64,
-            file_offset % PAGE_SIZE_U64,
-        );
     }
 
     async fn put_mode(&self, name: ObjectName, mode: WriteMode) -> PutMode {
@@ -1210,6 +1583,7 @@ fn the_cache_answers_as_the_store(shape: CacheShape, steps: Vec<Step>) {
             cached.apply(step).await;
         }
     });
+    cached.assert_at_rest();
 }
 
 #[test]
@@ -1501,5 +1875,113 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
                 });
             }
         }
+    }
+}
+
+#[test]
+fn retired_versions_stay_retired_across_graceful_and_drop_restarts_and_cancellations() {
+    for graceful_shutdown in [true, false] {
+        let shape = CacheShape {
+            memory_blocks: 2,
+            disk_blocks: Some(4),
+            write_through_limit: Some(64 << 20),
+            max_tracked_paths: Some(2),
+        };
+        let mut cached = CachedStore::new(shape);
+        let size = ByteCount {
+            blocks: 1,
+            extra: 100,
+        };
+
+        block_on(async {
+            // Warm V0 into memory and disk, then overwrite with V1 and delete Second.
+            cached
+                .apply(&Step::Read(Read::Get {
+                    name: ObjectName::First,
+                    range: ReadRange::Whole,
+                    head: false,
+                    condition: None,
+                }))
+                .await;
+            cached
+                .apply(&Step::Read(Read::Get {
+                    name: ObjectName::Second,
+                    range: ReadRange::Whole,
+                    head: false,
+                    condition: None,
+                }))
+                .await;
+            cached
+                .apply(&Step::Write(Write::Put {
+                    name: ObjectName::First,
+                    size,
+                    mode: WriteMode::Overwrite,
+                }))
+                .await;
+            cached
+                .apply(&Step::Write(Write::Delete {
+                    name: ObjectName::Second,
+                }))
+                .await;
+
+            // Exercise mid-poll cancellations on reads and writes before restart.
+            for polls in 0..=3 {
+                cached
+                    .apply(&Step::Cancel(CancelOp {
+                        target: CancelTarget::Get {
+                            name: ObjectName::First,
+                            range: ReadRange::Whole,
+                            head: false,
+                            condition: None,
+                        },
+                        polls,
+                    }))
+                    .await;
+                cached
+                    .apply(&Step::Cancel(CancelOp {
+                        target: CancelTarget::PutMultipart {
+                            name: ObjectName::First,
+                            parts: vec![ByteCount {
+                                blocks: 0,
+                                extra: PAGE_SIZE,
+                            }],
+                        },
+                        polls,
+                    }))
+                    .await;
+            }
+
+            // Restart (both `shutdown().await` and `Drop`) and verify superseded pre-restart
+            // versions (First V0, Second V0, and First V1 retired when polls=3 committed) remain
+            // in `retired_versions` and never resurrect from persistence replay.
+            cached.apply(&Step::Restart { graceful_shutdown }).await;
+            assert_eq!(cached.retired_versions.len(), 3);
+            for name in ObjectName::ALL {
+                cached
+                    .apply(&Step::Read(Read::OpenListed {
+                        name,
+                        superseded: true,
+                    }))
+                    .await;
+            }
+            for slot in 0..2 {
+                cached
+                    .apply(&Step::Read(Read::ExerciseHandle {
+                        slot,
+                        span: ByteSpan {
+                            start: ByteCount {
+                                blocks: 0,
+                                extra: 0,
+                            },
+                            len: ByteCount {
+                                blocks: 0,
+                                extra: 100,
+                            },
+                        },
+                    }))
+                    .await;
+            }
+        });
+        cached.assert_at_rest();
     }
 }

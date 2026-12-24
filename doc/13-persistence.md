@@ -59,9 +59,16 @@ pending disk writes and seal the log (`AppendState::Sealed`).
       per batch.
 
    This ordering guarantees that the log names a chunk only after its data
-   write completes and emits `Free` before any chunk is overwritten. Failed
-   writes and blocks already cached by a racing fetch emit no `Add` and need
-   no `Free`. `Tiers::resolve` queues `Path` entries under the same append
+   write completes and emits `Free` before any chunk is overwritten. When a
+   local mutation (`put`, `delete`, `forget_path`, or `replace_for_write`)
+   retires a version tracked by the log while `Free` records are pending
+   (whether freed at retirement or during an earlier promotion or disk
+   eviction), `PersistenceLog` flushes pending `Free` records to the OS page
+   cache (`write_pending()`, without `fsync`) before returning, so a same-boot
+   `SIGKILL` or shared-owner takeover never resurrects retired disk blocks;
+   cold writes and memory-only workloads emit no `Free` and issue no syscall.
+   Failed writes and blocks already cached by a racing fetch emit no `Add` and
+   need no `Free`. `Tiers::resolve` queues `Path` entries under the same append
    lock that `Add` entries take, so no `Add` can precede its `Path`.
 
 4. **Appends never call `fsync`.** After a process dies, the OS page cache
@@ -88,11 +95,16 @@ pending disk writes and seal the log (`AppendState::Sealed`).
    - **`shutdown().await`:** `shutdown().await` drains `DiskWriter`, closes
      disk chunk allocation, and flushes and seals `PersistenceLog`
      (`AppendState::Sealed`). Reads after shutdown append no records, and the
-     subsequent `Drop` is a no-op on the log. If `DiskWriter` panicked or
-     stopped uncleanly, `shutdown().await` calls
+     subsequent `Drop` is a no-op on the log; any post-shutdown path retirement
+     that removes a live version invalidates the sealed log via `mark_failed()`
+     so retired blocks cannot resurrect on a same-boot reopen. If `DiskWriter`
+     panicked or stopped uncleanly, `shutdown().await` calls
      `PersistenceLog::mark_failed()`. That call releases in-memory `LogAppend`
-     metadata (`clear_metadata`) and rejects further entries without writing
-     an unverified tail.
+     metadata (`clear_metadata`), invalidates `<log>` (truncating its open
+     descriptor to zero bytes, or clearing leading cache-file owner stamps if
+     truncation fails), and rejects further entries so a later restart starts
+     cold instead of replaying a pre-failure log that missed subsequent block
+     retirements.
    - **`Drop`:** In threaded mode, dropping a cache without a prior
      `shutdown().await` synchronously stops the writer, drains queued writes,
      and closes disk allocation. It then seals the log (or calls
@@ -168,10 +180,10 @@ pending disk writes and seal the log (`AppendState::Sealed`).
 
    Pre-compaction victims or landings belonging to retired versions are
    discarded rather than written. Any compaction error calls `mark_failed()`
-   and closes disk writes. Transient temp-write or rename I/O errors leave the
-   old log and leading owner stamps intact. On a length mismatch, destination
-   swap, or corrupt live log, compaction also truncates the open log descriptor
-   to zero bytes and clears leading cache-file owner stamps
+   (truncating the open `<log>` descriptor to zero bytes) and closes disk
+   writes so subsequent mutations cannot resurrect retired blocks on restart.
+   On a length mismatch, destination swap, or corrupt live log, compaction also
+   clears leading cache-file owner stamps
    (`CacheFileOwner::clear_leading_owners`).
 
 9. **Disk writes run off the read path.** `ObjectCache::cache_landed`
@@ -215,12 +227,13 @@ pending disk writes and seal the log (`AppendState::Sealed`).
     (`11-shared-mode.md`, decision 7).
 
 12. **Persistence fails closed on any log error.** Any failed log append
-    latches `AppendState::Failed`, clears pending metadata, and closes disk
-    chunk allocation before the batch writes to disk. Nothing appends after a
-    doubtful write. Memory reads, existing disk reads, and remote fetches
-    continue normally. If the boot UUID is unreadable or file creation times
-    are unavailable, `t4` deletes any stale log and runs without persistence.
-    Legacy `.snapshot` files from Stage 1 are ignored.
+    latches `AppendState::Failed`, clears pending metadata, invalidates `<log>`,
+    and closes disk chunk allocation before the batch writes to disk. Nothing
+    appends after a doubtful write, and the next restart starts cold. Memory
+    reads, existing disk reads, and remote fetches continue normally. If the
+    boot UUID is unreadable or file creation times are unavailable, `t4`
+    deletes any stale log and runs without persistence. Legacy `.snapshot`
+    files from Stage 1 are ignored.
 
 13. **Owner pages and file-length checks catch stale logs and offline truncation at open.**
     A cache file can be shared across different file sets in the same boot. For

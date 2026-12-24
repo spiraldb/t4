@@ -141,7 +141,12 @@ impl<'a> Arbitrary<'a> for Input {
                 };
                 let batches = (0..u.int_in_range(0..=6)?)
                     .map(|_| {
-                        (0..u.int_in_range(0..=6)?)
+                        let batch_len = if u.ratio(1u8, 8u8)? {
+                            u.int_in_range(64..=80)?
+                        } else {
+                            u.int_in_range(0..=6)?
+                        };
+                        (0..batch_len)
                             .map(|_| Entry::arbitrary(u))
                             .collect::<arbitrary::Result<Vec<_>>>()
                     })

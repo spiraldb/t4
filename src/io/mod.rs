@@ -14,7 +14,7 @@ pub(crate) mod aligned_buf;
     feature = "simulation",
     all(feature = "shuttle", any(test, t4_simulated))
 ))]
-pub(crate) mod common;
+pub(crate) mod backend_loop;
 pub(crate) mod error;
 pub(crate) mod file_system;
 #[cfg_attr(
@@ -28,6 +28,15 @@ pub(crate) mod file_system;
 pub(crate) mod io_task;
 pub(crate) mod io_worker;
 pub(crate) mod sync;
+#[cfg_attr(
+    not(any(
+        unix,
+        feature = "simulation",
+        all(feature = "shuttle", any(test, t4_simulated))
+    )),
+    allow(dead_code)
+)]
+pub(crate) mod waker_relay;
 
 cfg_if::cfg_if! {
     if #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] {

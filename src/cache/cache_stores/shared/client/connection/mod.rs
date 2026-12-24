@@ -1,5 +1,5 @@
 use crate::io::sync::Mutex;
-use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::io::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::io::sync::thread::{self, JoinHandle};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -9,6 +9,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::PoisonError;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 #[cfg(feature = "object-store")]
 use bytes::Bytes;
@@ -35,12 +36,21 @@ pub(in crate::cache) struct OwnerConnection {
     next_read: AtomicU64,
     open_reads: AtomicUsize,
     number: u64,
-    outgoing: FrameSender,
+    outgoing: std::sync::Arc<FrameSender>,
     reader: Option<JoinHandle<()>>,
 }
 
 impl OwnerConnection {
     const WELCOME_BYTES: u64 = 16;
+
+    /// Maximum unanswered RPC silence when the owner socket makes zero progress.
+    pub(in crate::cache::cache_stores::shared) const CALL_TIMEOUT: Duration =
+        Duration::from_secs(30);
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache::cache_stores::shared) fn number(&self) -> u64 {
+        self.number
+    }
 
     pub(in crate::cache::cache_stores::shared) fn connect(
         file_system: &FileSystem,
@@ -83,7 +93,13 @@ impl OwnerConnection {
         )?;
         let socket = FrameSocket::new(address.connect(rustix::process::geteuid())?)?;
         socket.set_read_timeout(Some(Hello::WAIT))?;
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         let region = ClientRegion::make().ok();
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        let region = transport
+            .region_bytes()
+            .map_or_else(ClientRegion::make, ClientRegion::with_bytes)
+            .ok();
         let mut hello = Hello::new(PROTOCOL_VERSION, cache_file);
         if let Some(region) = &region {
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
@@ -137,8 +153,29 @@ impl OwnerConnection {
         reads: Arc<dyn ReadPolicy>,
         number: u64,
     ) -> Result<Self> {
-        let outgoing = FrameSender::start(socket.try_clone()?, FrameSender::SEND_WAIT)?;
-        let calls = std::sync::Arc::new(CallTable::default());
+        Self::start_with_call_timeout(socket, frames, region, reads, number, Self::CALL_TIMEOUT)
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn start_with_call_timeout(
+        socket: FrameSocket,
+        frames: FrameReceiver,
+        region: Option<std::sync::Arc<ClientRegion>>,
+        reads: Arc<dyn ReadPolicy>,
+        number: u64,
+        call_timeout: Duration,
+    ) -> Result<Self> {
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        let _ = call_timeout;
+        let outgoing = std::sync::Arc::new(FrameSender::start(
+            socket.try_clone()?,
+            FrameSender::SEND_WAIT,
+        )?);
+        let calls = std::sync::Arc::new(CallTable {
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            outgoing: std::sync::Arc::downgrade(&outgoing),
+            owner_gone: AtomicBool::new(false),
+            calls: Mutex::default(),
+        });
         let lent = std::sync::Arc::new(LentSpans::default());
         #[cfg(test)]
         let traffic = std::sync::Arc::new(Traffic::default());
@@ -147,6 +184,8 @@ impl OwnerConnection {
             calls: std::sync::Arc::clone(&calls),
             lent: std::sync::Arc::clone(&lent),
             reads,
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            call_timeout,
             #[cfg(test)]
             traffic: std::sync::Arc::clone(&traffic),
         };
@@ -178,12 +217,21 @@ impl OwnerConnection {
         Ok(waiting)
     }
 
+    pub(super) fn send_deferred_call(
+        &self,
+        call: impl FnOnce(u64) -> ClientFrame,
+    ) -> Result<WaitingCall> {
+        let waiting = self.calls.wait_deferred()?;
+        self.tell(&[call(waiting.number)]);
+        Ok(waiting)
+    }
+
     pub(super) fn send_calls(
         &self,
         first: impl FnOnce(u64) -> ClientFrame,
         then: impl FnOnce(u64) -> ClientFrame,
     ) -> Result<(WaitingCall, WaitingCall)> {
-        let (one, other) = (self.calls.wait()?, self.calls.wait()?);
+        let (one, other) = self.calls.wait_pair()?;
         self.tell(&[first(one.number), then(other.number)]);
         Ok((one, other))
     }
@@ -197,6 +245,39 @@ impl OwnerConnection {
         self.outgoing.send(frames);
     }
 
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache::cache_stores::shared) fn tell_encoded(&self, wire: Vec<u8>) {
+        if wire.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        (self.traffic.sent).fetch_add(wire.len() as u64, Ordering::Relaxed);
+        self.outgoing.send(vec![wire]);
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache::cache_stores::shared) fn try_tell_uncongested(
+        &self,
+        frame: &ClientFrame,
+    ) -> bool {
+        let encoded = frame.encode();
+        #[cfg(test)]
+        let len = encoded.len() as u64;
+        let sent = self.outgoing.try_send_uncongested(encoded);
+        #[cfg(test)]
+        if sent {
+            (self.traffic.sent).fetch_add(len, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    pub(super) async fn tell_backpressured(&self, frame: ClientFrame) {
+        let encoded = frame.encode();
+        #[cfg(test)]
+        (self.traffic.sent).fetch_add(encoded.len() as u64, Ordering::Relaxed);
+        self.outgoing.send_backpressured(encoded).await;
+    }
+
     pub(super) fn version_ids(&self) -> VersionIdSource {
         VersionIdSource::Owner {
             connection: self.number,
@@ -208,6 +289,9 @@ impl OwnerConnection {
         &self,
         path: &[u8],
     ) -> Result<Option<u64>> {
+        if path.len() > crate::cache::storage::PathTable::MAX_PATH_LEN {
+            return Ok(None);
+        }
         let path = Bytes::copy_from_slice(path);
         match self
             .call(|call| ClientFrame::KnownSize { call, path })
@@ -216,6 +300,11 @@ impl OwnerConnection {
             OwnerFrame::KnownSize { size, .. } => Ok(size),
             answer => Err(Self::unexpected(&answer)),
         }
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache::cache_stores::shared) fn forget_all_paths(&self) {
+        self.tell(&[ClientFrame::ForgetAllPaths]);
     }
 
     /// Soft client-side admission check matching the owner's hard per-session cap so excess
@@ -249,7 +338,7 @@ impl OwnerConnection {
         region.span(len)
     }
 
-    pub(super) fn keep_until_ended(&self, read: u64, spans: Vec<RegionSpan>) {
+    pub(super) fn keep_until_ended(&self, read: u64, spans: Vec<std::sync::Arc<RegionSpan>>) {
         self.lent.keep_until_ended(read, spans);
     }
 
@@ -276,7 +365,7 @@ impl OwnerConnection {
             .is_none_or(|region| region.free_pages() == all)
     }
 
-    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
+    #[cfg(all(test, feature = "object-store"))]
     pub(in crate::cache::cache_stores::shared) fn region(
         &self,
     ) -> Option<&std::sync::Arc<ClientRegion>> {
@@ -321,42 +410,139 @@ impl Drop for OwnerConnection {
     fn drop(&mut self) {
         // The sender, a field, stops its writer as it drops after.
         self.socket.shut_down();
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         if let Some(reader) = self.reader.take()
             && thread::current().id() != reader.thread().id()
         {
             let _ = reader.join();
         }
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let _ = self.reader.take();
     }
 }
 
 #[derive(Default)]
 struct CallTable {
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    outgoing: std::sync::Weak<FrameSender>,
+    owner_gone: AtomicBool,
     calls: Mutex<WaitingCalls>,
+}
+
+struct CallEntry {
+    completion: Arc<TaskCompletion<OwnerFrame>>,
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    armed_at: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
 struct WaitingCalls {
     next: u64,
-    waiting: BTreeMap<u64, Arc<TaskCompletion<OwnerFrame>>>,
+    waiting: BTreeMap<u64, CallEntry>,
     owner_gone: bool,
 }
 
 impl CallTable {
     fn wait(self: &std::sync::Arc<Self>) -> Result<WaitingCall> {
-        let mut calls = self.calls();
-        if calls.owner_gone {
+        let [call] = self.register_many([true])?;
+        Ok(call)
+    }
+
+    fn wait_deferred(self: &std::sync::Arc<Self>) -> Result<WaitingCall> {
+        let [call] = self.register_many([false])?;
+        Ok(call)
+    }
+
+    fn wait_pair(self: &std::sync::Arc<Self>) -> Result<(WaitingCall, WaitingCall)> {
+        let [first, second] = self.register_many([true, false])?;
+        Ok((first, second))
+    }
+
+    fn register_many<const N: usize>(
+        self: &std::sync::Arc<Self>,
+        armed: [bool; N],
+    ) -> Result<[WaitingCall; N]> {
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        let _ = armed;
+        if self.owner_gone() {
             return Err(Self::gone_error());
         }
-        let number = calls.next;
-        calls.next += 1;
-        let answer = Arc::new(TaskCompletion::new());
-        calls.waiting.insert(number, Arc::clone(&answer));
-        Ok(WaitingCall {
-            table: std::sync::Arc::clone(self),
-            number,
-            answer,
-            allow_spin: true,
-        })
+        let answers: [Arc<TaskCompletion<OwnerFrame>>; N] =
+            std::array::from_fn(|_| Arc::new(TaskCompletion::new()));
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let now = armed.iter().any(|&a| a).then(std::time::Instant::now);
+        let base = {
+            let mut calls = self.calls();
+            if calls.owner_gone {
+                return Err(Self::gone_error());
+            }
+            let base = calls.next;
+            calls.next += N as u64;
+            for (idx, answer) in answers.iter().enumerate() {
+                calls.waiting.insert(
+                    base + idx as u64,
+                    CallEntry {
+                        completion: Arc::clone(answer),
+                        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+                        armed_at: if armed[idx] { now } else { None },
+                    },
+                );
+            }
+            base
+        };
+        let mut iter = answers.into_iter().enumerate();
+        Ok(std::array::from_fn(|_| {
+            let (idx, answer) = iter.next().expect("exact length N");
+            WaitingCall {
+                table: std::sync::Arc::clone(self),
+                number: base + idx as u64,
+                answer,
+                allow_spin: true,
+                in_table: true,
+            }
+        }))
+    }
+
+    // Finish can wait for a different client's remote fetch. Only a round trip
+    // independent of the claim can distinguish that wait from a silent owner.
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    fn check_progress(
+        self: &std::sync::Arc<Self>,
+        last_read: Option<std::time::Instant>,
+        timeout: Duration,
+        probe: &mut Option<WaitingCall>,
+    ) -> Result<()> {
+        if last_read.is_some_and(|at| at.elapsed() < timeout) {
+            return Ok(());
+        }
+        let calls = self.calls();
+        if let Some(first) = calls
+            .waiting
+            .values()
+            .filter_map(|entry| entry.armed_at)
+            .min()
+        {
+            if first.elapsed() >= timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "shared cache owner stopped answering calls",
+                )
+                .into());
+            }
+        } else if !calls.waiting.is_empty() {
+            drop(calls);
+            let sender = self.outgoing.upgrade().ok_or_else(Self::gone_error)?;
+            let waiting = self.wait()?;
+            sender.send(vec![
+                ClientFrame::KnownSize {
+                    call: waiting.number,
+                    path: bytes::Bytes::new(),
+                }
+                .encode(),
+            ]);
+            *probe = Some(waiting);
+        }
+        Ok(())
     }
 
     /// An answer to a call given up is dropped, not an error.
@@ -372,7 +558,7 @@ impl CallTable {
             calls.waiting.remove(&call)
         };
         if let Some(waiting) = waiting {
-            waiting.complete(Ok(answer));
+            waiting.completion.complete(Ok(answer));
         }
         Ok(())
     }
@@ -382,17 +568,18 @@ impl CallTable {
     }
 
     fn owner_gone(&self) -> bool {
-        self.calls().owner_gone
+        self.owner_gone.load(Ordering::Acquire)
     }
 
     fn fail_all(&self) {
         let waiting = {
             let mut calls = self.calls();
             calls.owner_gone = true;
+            self.owner_gone.store(true, Ordering::Release);
             std::mem::take(&mut calls.waiting)
         };
         for (_, call) in waiting {
-            call.complete(Err(Self::gone_error()));
+            call.completion.complete(Err(Self::gone_error()));
         }
     }
 
@@ -414,6 +601,7 @@ pub(super) struct WaitingCall {
     number: u64,
     answer: Arc<TaskCompletion<OwnerFrame>>,
     allow_spin: bool,
+    in_table: bool,
 }
 
 impl WaitingCall {
@@ -432,7 +620,11 @@ impl WaitingCall {
             this.allow_spin = false;
             spin(&this.answer);
         }
-        this.answer.poll_result(cx)
+        let poll = this.answer.poll_result(cx);
+        if poll.is_ready() {
+            this.in_table = false;
+        }
+        poll
     }
 }
 
@@ -450,8 +642,10 @@ impl Future for WaitingCall {
 
 impl Drop for WaitingCall {
     fn drop(&mut self) {
-        // Answered or failed, the call left the table already.
-        self.table.give_up(self.number);
+        if self.in_table {
+            self.answer.cancel();
+            self.table.give_up(self.number);
+        }
     }
 }
 
@@ -459,11 +653,11 @@ impl Drop for WaitingCall {
 /// A closed connection ends none: the owner may still be landing bytes staged in them.
 #[derive(Default)]
 struct LentSpans {
-    reads: Mutex<BTreeMap<u64, Vec<RegionSpan>>>,
+    reads: Mutex<BTreeMap<u64, Vec<std::sync::Arc<RegionSpan>>>>,
 }
 
 impl LentSpans {
-    fn keep_until_ended(&self, read: u64, spans: Vec<RegionSpan>) {
+    fn keep_until_ended(&self, read: u64, spans: Vec<std::sync::Arc<RegionSpan>>) {
         if spans.is_empty() {
             return;
         }
@@ -475,7 +669,9 @@ impl LentSpans {
         drop(spans);
     }
 
-    fn reads(&self) -> crate::io::sync::MutexGuard<'_, BTreeMap<u64, Vec<RegionSpan>>> {
+    fn reads(
+        &self,
+    ) -> crate::io::sync::MutexGuard<'_, BTreeMap<u64, Vec<std::sync::Arc<RegionSpan>>>> {
         self.reads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -494,6 +690,8 @@ struct OwnerFrames {
     calls: std::sync::Arc<CallTable>,
     lent: std::sync::Arc<LentSpans>,
     reads: Arc<dyn ReadPolicy>,
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    call_timeout: Duration,
     #[cfg(test)]
     traffic: std::sync::Arc<Traffic>,
 }
@@ -521,12 +719,22 @@ impl OwnerFrames {
     }
 
     fn take_frames(&mut self) -> Result<()> {
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let mut probe = None;
         loop {
             let body = match self.frames.receive(FrameSocket::MOST_BYTES) {
                 Ok(Some(body)) => body,
                 Ok(None) => return Ok(()),
                 // Look again, in case a shutdown's wakeup was lost (`FrameSocket::RECHECK`).
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+                    self.calls.check_progress(
+                        self.frames.last_read_at(),
+                        self.call_timeout,
+                        &mut probe,
+                    )?;
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             };
             #[cfg(test)]

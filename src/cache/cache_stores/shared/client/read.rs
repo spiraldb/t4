@@ -129,7 +129,7 @@ impl<'c> ClientRead<'c> {
         match finish.await? {
             OwnerFrame::Retry { next, .. } => {
                 let (owner, read) = (&self.number.owner, self.number.number);
-                let finish = owner.send_call(|call| ClientFrame::Finish { call, read })?;
+                let finish = owner.send_deferred_call(|call| ClientFrame::Finish { call, read })?;
                 let next = ClientRound {
                     read: self,
                     next,
@@ -173,10 +173,10 @@ impl ServedOutput for ClientOutput<'_> {
             Served::InSpan(asked) => {
                 let at = usize::try_from(asked.start % PAGE_SIZE_U64).ok()?;
                 let len = usize::try_from(asked.end - asked.start).ok()?;
-                let span = read.number.take_output()?;
+                let span = read.number.clone_output()?;
                 let within = read.asked.start <= asked.start && asked.end <= read.asked.end;
                 let fits = (at + len) as u64 <= span.name().len();
-                (within && fits).then(|| span.into_bytes(at..at + len))
+                (within && fits).then(|| span.into_shared_bytes(at..at + len))
             }
         }
     }
@@ -218,8 +218,8 @@ pub(super) struct ReadNumber {
     /// Outlives the store's handle, which is replaced once its owner goes.
     owner: std::sync::Arc<OwnerConnection>,
     number: u64,
-    output: Mutex<Option<RegionSpan>>,
-    staged: Mutex<Vec<RegionSpan>>,
+    output: Mutex<Option<std::sync::Arc<RegionSpan>>>,
+    staged: Mutex<Vec<std::sync::Arc<RegionSpan>>>,
 }
 
 impl ReadNumber {
@@ -235,15 +235,17 @@ impl ReadNumber {
 
     fn lend_output(&self, output: Option<RegionSpan>) -> Option<SpanName> {
         let name = output.as_ref().map(RegionSpan::name);
-        *self.output.lock().unwrap_or_else(PoisonError::into_inner) = output;
+        *self.output.lock().unwrap_or_else(PoisonError::into_inner) =
+            output.map(std::sync::Arc::new);
         name
     }
 
-    fn take_output(&self) -> Option<RegionSpan> {
+    fn clone_output(&self) -> Option<std::sync::Arc<RegionSpan>> {
         self.output
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .as_ref()
+            .map(std::sync::Arc::clone)
     }
 
     pub(super) fn number(&self) -> u64 {
@@ -254,15 +256,24 @@ impl ReadNumber {
         &self.owner
     }
 
-    pub(super) fn keep_staged(&self, staged: Option<RegionSpan>) {
-        (self.staged.lock().unwrap_or_else(PoisonError::into_inner)).extend(staged);
+    pub(super) fn finish_fetch(&self, staged: Option<RegionSpan>) {
+        if let Some(span) = staged {
+            self.staged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(std::sync::Arc::new(span));
+        }
     }
 }
 
 impl Drop for ReadNumber {
     fn drop(&mut self) {
         // Kept before the read ends: the owner's end comes after.
-        let output = self.take_output();
+        let output = self
+            .output
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let mut spans = std::mem::take(
             self.staged
                 .get_mut()

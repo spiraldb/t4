@@ -254,8 +254,16 @@ impl MisbehavingClient {
                 true => self.land_staged(read, fetch, None, &FuzzedSpan::Fresh),
                 false => {
                     let bytes = self.landing(read, fetch, None).map(Bytes::from);
-                    if let Some(bytes) = bytes {
-                        self.send_frame(&ClientFrame::Land { read, fetch, bytes });
+                    if let Some(mut bytes) = bytes {
+                        while !bytes.is_empty() {
+                            let step = bytes.len().min(crate::cache::BLOCK_SIZE);
+                            let chunk = bytes.split_to(step);
+                            self.send_frame(&ClientFrame::Land {
+                                read,
+                                fetch,
+                                bytes: chunk,
+                            });
+                        }
                     }
                 }
             }

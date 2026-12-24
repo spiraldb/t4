@@ -34,3 +34,20 @@ impl FuzzedFrame {
         assert_eq!(body, self.body, "{frame:?} encodes to other bytes");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arbtest_fuzzed_frame_round_trip_replay() {
+        arbtest::arbtest(|u| {
+            let body: &[u8] = u.arbitrary()?;
+            let frame = FuzzedFrame::new(body);
+            frame.check_as_client_frame();
+            frame.check_as_owner_frame();
+            Ok(())
+        })
+        .budget_ms(100);
+    }
+}

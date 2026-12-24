@@ -243,3 +243,217 @@ fn active_output_spans_reject_overlaps_until_read_output_and_lent_buffers_drop()
     drop(claim(PAGE, 2 * PAGE).unwrap());
     assert!(owner.copy_staged(SpanName::new(PAGE, 2 * PAGE)).is_ok());
 }
+
+#[test]
+fn shared_region_span_waits_for_both_bytes_and_lent_handle_or_leaves_to_owner() {
+    let region = ClientRegion::make().unwrap();
+    let total = region.free_pages();
+
+    // 1. Dropping `Bytes` first does not return pages until the lent `Arc<RegionSpan>` also drops.
+    let mut span = region.span(2 * PAGE).unwrap();
+    span.copy_in(7, b"joint-lifetime");
+    let shared = Arc::new(span);
+    let bytes = shared.into_shared_bytes(7..7 + 14);
+    assert_eq!(&bytes[..], b"joint-lifetime");
+    assert_eq!(region.free_pages(), total - 2);
+
+    drop(bytes);
+    assert_eq!(
+        region.free_pages(),
+        total - 2,
+        "dropping Bytes before OwnerFrame::Ended must keep the span reserved"
+    );
+    drop(shared);
+    assert_eq!(region.free_pages(), total);
+
+    // 2. Marking `leave_to_owner` before `Bytes` drops permanently retires the pages on final drop.
+    let leaked = Arc::new(region.span(2 * PAGE).unwrap());
+    let held_bytes = leaked.into_shared_bytes(0..16);
+    leaked.leave_to_owner();
+    drop(leaked);
+    assert_eq!(region.free_pages(), total - 2);
+    drop(held_bytes);
+    assert_eq!(
+        region.free_pages(),
+        total - 2,
+        "disconnected span marked leave_to_owner must never return to FreeSpans"
+    );
+}
+
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn miri_client_and_owner_region_zero_copy_output_and_joint_span_retention() {
+    let (client, owner) = ClientRegion::heap_pair(6).unwrap();
+    assert_eq!(client.free_pages(), 6);
+
+    // Stage fetch bytes in a client span and snapshot them on the owner via volatile reads.
+    let mut staged = client.span(PAGE).unwrap();
+    let staged_tail: Vec<u8> = (0..128u8)
+        .map(|i| i.wrapping_mul(19).wrapping_add(5))
+        .collect();
+    staged.copy_in(17, &staged_tail);
+    let staged_sub = SpanName::new(staged.name().offset() + 17, staged_tail.len() as u64);
+    let staged_bytes = owner.copy_staged(staged_sub).unwrap();
+    assert_eq!(&staged_bytes[..], &staged_tail[..]);
+    drop(staged);
+    assert_eq!(client.free_pages(), 6);
+
+    // Allocate a 3-page output span on the client for an unaligned asked range `[19..2 * PAGE + 128)`.
+    let output_span = Arc::new(client.span(3 * PAGE).unwrap());
+    assert_eq!(client.free_pages(), 3);
+    let asked = 19..(2 * PAGE + 128);
+    let within = (asked.start as usize)..(asked.end as usize);
+
+    // 1. If `ReadOutput` drops while a lent `AlignedBuf` is still in flight (e.g. a cancelled or
+    //    failed disk read), `filled_in_place()` refuses to expose the span and `ActiveOwnerSpan`
+    //    keeps the span claimed until the lent buffer also drops.
+    let early_dropped = Arc::new(AtomicBool::new(false));
+    let mut early_output = owner
+        .output(
+            output_span.name(),
+            0..PAGE,
+            DropFlag(Arc::clone(&early_dropped)),
+        )
+        .unwrap();
+    let (in_flight_buf, in_flight_fill) = early_output.lend(0..PAGE).unwrap();
+    drop(in_flight_fill);
+    assert!(
+        !early_output.filled_in_place(),
+        "filled_in_place must reject output while a lent AlignedBuf still holds OutputMemory"
+    );
+    assert!(!early_dropped.load(Ordering::Acquire));
+    assert!(owner.output(output_span.name(), 0..PAGE, ()).is_err());
+    drop(in_flight_buf);
+    assert!(early_dropped.load(Ordering::Acquire));
+
+    // 2. Full zero-copy output path: lend page 1, copy staged tail and head out of order, finish
+    //    the lent page, drop the lent buffer, and confirm `filled_in_place()` succeeds.
+    let keeper_dropped = Arc::new(AtomicBool::new(false));
+    let mut output = owner
+        .output(
+            output_span.name(),
+            asked.clone(),
+            DropFlag(Arc::clone(&keeper_dropped)),
+        )
+        .unwrap();
+
+    // Active owner output span rejects overlapping `output`, `ensure_unclaimed`, and `copy_staged`.
+    assert!(owner.output(output_span.name(), 0..PAGE, ()).is_err());
+    assert!(
+        owner
+            .ensure_unclaimed(SpanName::new(output_span.name().offset() + PAGE, 32))
+            .is_err()
+    );
+    assert!(
+        owner
+            .copy_staged(SpanName::new(output_span.name().offset() + 8, 16))
+            .is_err()
+    );
+
+    let (mut lent_page, mut fill) = output.lend(PAGE..2 * PAGE).unwrap();
+    output.copy_in(2 * PAGE, &staged_bytes);
+    let head_bytes: Vec<u8> = (0..(PAGE - 19) as usize)
+        .map(|i| (i as u8).wrapping_mul(7).wrapping_add(3))
+        .collect();
+    output.copy_in(19, &head_bytes);
+
+    let mid_bytes: Vec<u8> = (0..PAGE as usize)
+        .map(|i| (i as u8).wrapping_mul(13).wrapping_add(1))
+        .collect();
+    fill.copy_in(&mut lent_page, PAGE, &mid_bytes);
+    fill.finish();
+    drop(lent_page);
+    assert!(!keeper_dropped.load(Ordering::Acquire));
+
+    assert!(output.filled_in_place());
+    assert!(keeper_dropped.load(Ordering::Acquire));
+    assert!(owner.ensure_unclaimed(output_span.name()).is_ok());
+
+    // Client serves zero-copy `Bytes` from `output_span`; pages stay reserved in `ClientRegion`
+    // until BOTH `served_bytes` and `output_span` drop.
+    let served_bytes = output_span.into_shared_bytes(within);
+    assert_eq!(served_bytes.len(), (asked.end - asked.start) as usize);
+    assert_eq!(&served_bytes[..head_bytes.len()], &head_bytes[..]);
+    assert_eq!(
+        &served_bytes[head_bytes.len()..head_bytes.len() + mid_bytes.len()],
+        &mid_bytes[..]
+    );
+    assert_eq!(
+        &served_bytes[head_bytes.len() + mid_bytes.len()..],
+        &staged_tail[..]
+    );
+
+    // While `output_span` and `served_bytes` exist, requesting >3 pages from the 6-page region fails.
+    assert!(client.span(4 * PAGE).is_none());
+    drop(output_span);
+    assert_eq!(
+        client.free_pages(),
+        3,
+        "pages stay reserved while zero-copy Bytes still references ServedSpan"
+    );
+    assert_eq!(&served_bytes[..head_bytes.len()], &head_bytes[..]);
+
+    drop(served_bytes);
+    assert_eq!(client.free_pages(), 6);
+    assert!(client.span(6 * PAGE).is_some());
+}
+
+#[test]
+fn miri_region_copy_in_and_volatile_unaligned_subranges() {
+    let (client, owner) = ClientRegion::heap_pair(4).unwrap();
+    let mut span = client.span(2 * PAGE).unwrap();
+    let base_offset = span.name().offset();
+
+    let head_pattern: Vec<u8> = (0..96u8)
+        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    let cross_page_pattern: Vec<u8> = (0..73u8)
+        .map(|i| i.wrapping_mul(53).wrapping_add(29))
+        .collect();
+    span.copy_in(0, &head_pattern);
+    span.copy_in(PAGE as usize - 19, &cross_page_pattern);
+
+    for (rel_off, len) in [
+        (0u64, 0u64),
+        (1, 1),
+        (3, 2),
+        (3, 5),
+        (3, 29),
+        (8, 24),
+        (7, 57),
+    ] {
+        let sub = SpanName::new(base_offset + rel_off, len);
+        assert!(owner.contains(sub).is_ok());
+        let copied = owner.copy_staged(sub).unwrap();
+        assert_eq!(
+            &copied[..],
+            &head_pattern[rel_off as usize..(rel_off + len) as usize]
+        );
+    }
+
+    let cross_sub = SpanName::new(base_offset + PAGE - 19 + 3, 51);
+    let cross_snapshot = owner.copy_staged(cross_sub).unwrap();
+    assert_eq!(&cross_snapshot[..], &cross_page_pattern[3..54]);
+
+    // Overwriting the client span after `copy_staged` leaves the snapshot untouched without UB.
+    span.copy_in(PAGE as usize - 19, &[0xEE; 73]);
+    assert_eq!(&cross_snapshot[..], &cross_page_pattern[3..54]);
+
+    // Out-of-bounds spans past the 4-page heap mapping are rejected.
+    let region_bytes = 4 * PAGE;
+    for bad in [
+        SpanName::new(region_bytes, 1),
+        SpanName::new(region_bytes - 7, 8),
+        SpanName::new(u64::MAX, 1),
+    ] {
+        assert!(owner.contains(bad).is_err());
+        assert!(owner.copy_staged(bad).is_err());
+    }
+}

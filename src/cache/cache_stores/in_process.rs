@@ -18,8 +18,6 @@ use crate::cache::policy::{
 };
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
-#[cfg(feature = "object-store")]
-use crate::cache::storage::FileVersion;
 #[cfg(unix)]
 use crate::cache::storage::WaitDeadline;
 use crate::cache::storage::{
@@ -126,6 +124,14 @@ impl TierSettings {
         self.disk_files[0].path()
     }
 
+    #[cfg(all(unix, feature = "object-store"))]
+    pub(super) fn client_retirement_capacity(&self) -> usize {
+        self.max_tracked_paths.map_or(
+            crate::cache::storage::PathTable::DEFAULT_MIN_CAPACITY,
+            NonZeroUsize::get,
+        )
+    }
+
     fn take_placement(
         &mut self,
         disk_chunks: Option<NonZeroU32>,
@@ -211,16 +217,8 @@ impl InProcessCacheStore {
 }
 
 impl CacheStore for InProcessCacheStore {
-    fn try_read_resident_block(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-    ) -> Option<Bytes> {
-        self.cache
-            .try_read_resident_block(path, e_tag, size, range, intent)
+    fn local_cache(&self) -> Option<&ObjectCache> {
+        Some(&self.cache)
     }
 
     fn start_read<'s>(
@@ -251,72 +249,13 @@ impl CacheStore for InProcessCacheStore {
         })
     }
 
-    fn try_read_memory(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-    ) -> Option<Bytes> {
-        self.cache.try_read_memory(path, e_tag, size, range)
-    }
-
-    fn admit_written<'s>(
-        &'s self,
-        path: &'s [u8],
-        e_tag: &'s str,
-        size: u64,
-        pieces: &'s [Bytes],
-    ) -> BoxFuture<'s, ()> {
-        Box::pin(self.cache.admit_written(path, e_tag, size, pieces))
-    }
-
-    #[cfg(feature = "object-store")]
-    fn begin_admit_written(&self, path: &[u8], e_tag: &str, size: u64) -> Option<FileVersion> {
-        self.cache.begin_admit_written(path, e_tag, size)
-    }
-
-    #[cfg(feature = "object-store")]
-    fn admit_written_version<'s>(
-        &'s self,
-        path: &'s [u8],
-        version: FileVersion,
-        pieces: &'s [Bytes],
-    ) -> BoxFuture<'s, ()> {
-        Box::pin(self.cache.admit_written_version(path, version, pieces))
-    }
-
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         Box::pin(std::future::ready(self.cache.known_size(path)))
     }
 
-    #[cfg(feature = "object-store")]
-    fn next_version_id(&self) -> Option<u64> {
-        Some(self.cache.next_version_id())
-    }
-
-    #[cfg(feature = "object-store")]
-    fn forget_path(&self, path: &[u8], scope: crate::cache::storage::PathRetirement<'_>) {
-        self.cache.forget_path(path, scope);
-    }
-
-    #[cfg(feature = "object-store")]
-    fn forget_all_paths(&self) {
-        self.cache.forget_all_paths();
-    }
-
     fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.cache.shutdown())
-    }
-
-    #[cfg(any(
-        all(test, not(feature = "shuttle")),
-        all(unix, test, feature = "object-store"),
-        all(feature = "__fuzz", feature = "object-store")
-    ))]
-    fn owned(&self) -> Option<&ObjectCache> {
-        Some(&self.cache)
     }
 }
 

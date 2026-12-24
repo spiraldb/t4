@@ -30,8 +30,11 @@ package(t4) & (
   | test(/^cache::cache_stores::shared::protocol::frames::tests::/)
   | test(/^cache::cache_stores::shared::protocol::region::tests::spans_/)
   | test(/^cache::cache_stores::shared::protocol::region::tests::copy_staged_volatile_/)
+  | test(/^cache::cache_stores::shared::protocol::region::tests::miri_/)
   | test(/^cache::tests::/)
-  | test(/^io::common::teardown_tests::/)
+  | test(/^io::aligned_buf::tests::/)
+  | test(/^io::backend_loop::teardown_tests::/)
   | test(/^io::io_task::tests::/)
+  | test(/^io::waker_relay::tests::miri_/)
 )
 """

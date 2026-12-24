@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use shuttle::rand::{Rng, thread_rng};
 
-use crate::io::common::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
+use crate::io::backend_loop::{BackendLoop, CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
 use crate::io::file_system::OpenFile;
 use crate::io::io_task::{FilePosition, WorkerRequest};
@@ -27,6 +27,12 @@ struct InflightOp {
 impl IoDriver for SimulatedDriver {
     fn available_submission_slots(&mut self) -> usize {
         self.queue_depth - self.inflight.len()
+    }
+
+    fn is_direct_io(&self, file_index: u32) -> bool {
+        self.files
+            .get(file_index as usize)
+            .is_some_and(OpenFile::is_direct_io)
     }
 
     fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
