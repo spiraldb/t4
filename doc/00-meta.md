@@ -56,7 +56,7 @@ Related crate and harness guides:
 
 ## Platforms
 
-- **Linux**: primary design and performance target. Linux builds use `io_uring` (optional default `io-uring` feature), `O_DIRECT`, multi-NVMe striping, boot-scoped persistence logs, and Unix multiprocess sharing. Performance work and bare-metal benchmarks target Linux.
+- **Linux**: primary design and performance target. Linux builds use `io_uring` (optional default `io-uring` feature), `O_DIRECT`, multi-NVMe striping, boot-scoped persistence logs, and Unix multiprocess sharing. If `io_uring_setup` returns `EPERM` or `ENOSYS` at runtime, `t4` uses the blocking thread pool. Performance work and bare-metal benchmarks target Linux.
 - **macOS**: supported and tested in CI for desktop workloads. macOS builds use the fallback `GenericIoDriver` blocking thread pool with `F_NOCACHE` instead of `io_uring` and `O_DIRECT`. They support the disk tier, persistence log, and multiprocess sharing, prioritizing correctness over peak throughput.
 - **Windows**: supported and tested in CI for memory-only mode (`VirtualAlloc` via `windows-sys`) and deterministic simulation (`--features simulation`). The disk tier, persistence log, and multiprocess sharing are Unix-only.
 

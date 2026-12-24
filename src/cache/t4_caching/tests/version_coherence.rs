@@ -1499,8 +1499,8 @@ fn not_modified_preserves_warm_disk_mappings_after_restart() {
             "If-None-Match 304 NotModified must not evict matching warm disk mappings"
         );
 
-        // Once `KnownFiles` knows `meta` (`Listed`), a compatible `If-Modified-Since` 304 also
-        // preserves warm disk mappings with 0 backend calls.
+        // A verified entry identifies the blocks that a compatible timestamp can preserve.
+        assert_eq!(head(&restarted, &path), meta);
         assert!(matches!(
             block_on(restarted.get_opts(
                 &path,
@@ -1538,6 +1538,36 @@ fn not_modified_preserves_warm_disk_mappings_after_restart() {
             None
         );
         assert_precondition(block_on(restarted.open_listed(meta).read(0..64, None)));
+    });
+}
+
+#[test]
+fn missing_copy_source_retires_local_and_shared_bytes() {
+    TestSchedule::once(|| {
+        let (_dir, inner, owner, client) = shared_pair();
+        let dst = Path::from("dst");
+        for (name, cache) in [
+            ("copy", &owner),
+            ("opts", &owner),
+            ("create", &owner),
+            ("client", &client),
+        ] {
+            let src = Path::from(name);
+            let data = file_bytes(4096, 1);
+            put(inner.as_ref(), &src, &data);
+            let meta = head(inner.as_ref(), &src);
+            assert_eq!(get_range(&owner, &src, 0..4096), data);
+            assert_eq!(get_range(cache, &src, 0..4096), data);
+            block_on(inner.delete(&src)).unwrap();
+            let result = match name {
+                "opts" => block_on(cache.copy_opts(&src, &dst, CopyOptions::default())),
+                "create" => block_on(cache.copy_if_not_exists(&src, &dst)),
+                _ => block_on(cache.copy(&src, &dst)),
+            };
+            assert_not_found(result);
+            assert_eq!(owner.open_listed(meta).try_read_memory(0..64), None);
+            assert_not_found(block_on(cache.get_range(&src, 0..64)));
+        }
     });
 }
 
@@ -2044,8 +2074,8 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
         let meta_a1 = head(inner.as_ref(), &pa);
         let meta_keep = head(inner.as_ref(), &pkeep);
 
-        // 1. Carbon [A-04.2]: compatible `If-Modified-Since -> 304 NotModified` on a shared client
-        // holding `Listed(meta_keep)` (`scope = None`) must NOT mark `pkeep` in `client_unverified`.
+        // 1a. A timestamp-only `304` cannot verify the ETag of an unverified caller hint (`MC-32`),
+        // so it retires `pkeep` and forces one refetch.
         assert_eq!(get_range(&owner, &pa, 0..4096), a1);
         assert_eq!(get_range(&owner, &pkeep, 0..4096), keep_bytes);
         let keep_client_handle = client.open_listed(meta_keep.clone());
@@ -2067,11 +2097,29 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
             block_on(keep_client_handle.read(0..4096, None)).unwrap(),
             keep_bytes
         );
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
+
+        // 1b. Once `pkeep` is `Verified` on the client, a compatible `If-Modified-Since -> 304`
+        // preserves its warm owner blocks (`ExceptETag(meta_keep.e_tag)`, 0 backend calls).
+        assert_eq!(head(&client, &pkeep), meta_keep);
+        assert!(matches!(
+            block_on(client.get_opts(
+                &pkeep,
+                GetOptions {
+                    if_modified_since: Some(meta_keep.last_modified),
+                    ..Default::default()
+                }
+            )),
+            Err(object_store::Error::NotModified { .. })
+        ));
+        head(&client, &pevict1);
+        client.open_listed(head(inner.as_ref(), &pevict2));
+        inner.take_asked();
         assert_eq!(
-            inner.take_asked(),
-            Vec::<Asked>::new(),
-            "scope=None 304 on shared client must not mark path client_unverified"
+            block_on(keep_client_handle.read(0..4096, None)).unwrap(),
+            keep_bytes
         );
+        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
 
         // 2. MC-28 race: `open(A)` obtains V1 metadata while `put(A, V2)` races owner shutdown +
         // client->owner takeover. After `put(A, V2)` finishes, no handle may serve stale V1 bytes.
@@ -2105,8 +2153,8 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
         assert_eq!(stale_handle.try_read_memory(0..64), None);
         assert_precondition(block_on(stale_handle.read(0..64, None)));
 
-        // Untouched `pkeep` stays warm (0 backend calls), promotes to RAM on second hit, and
-        // recovers `direct_local_owner` memory reads.
+        // Refilled `pkeep` stays warm across the verified `304` and takeover (0 backend calls),
+        // promotes to RAM on second hit, and recovers `direct_local_owner` memory reads.
         inner.take_asked();
         let keep_after = client.open_listed(meta_keep);
         for _ in 0..2 {
@@ -2310,29 +2358,38 @@ fn astra_p1_2_compatible_precondition_bumps_observation_and_evicted_304_retires_
                 })
             })
         });
-        let newer_meta = head(&store, &p_ims);
-        assert_eq!(get_range(&store, &p_ims, 0..4096), file_bytes(4096, 0x11));
-        // Evict `p_ims` from 1-slot `KnownFiles` while keeping `"v-newer"` warm in `PathTable`.
-        head(&store, &p_evict);
-        // Remote rolls back to `older_time` (1000s <= cutoff 1500s), returning `304 NotModified`.
-        use_older.store(true, Ordering::Release);
-        assert!(matches!(
-            block_on(store.get_opts(
-                &p_ims,
-                GetOptions {
-                    if_modified_since: Some(
-                        (std::time::UNIX_EPOCH + Duration::from_secs(1_500)).into()
-                    ),
-                    ..Default::default()
-                }
-            )),
-            Err(object_store::Error::NotModified { .. })
-        ));
-        assert_eq!(
-            store.open_listed(newer_meta.clone()).try_read_memory(0..64),
-            None
-        );
-        assert_precondition(block_on(store.open_listed(newer_meta).read(0..64, None)));
+        for listed in [false, true] {
+            use_older.store(false, Ordering::Release);
+            let newer_meta = head(&store, &p_ims);
+            assert_eq!(get_range(&store, &p_ims, 0..4096), file_bytes(4096, 0x11));
+            // Evict `p_ims` from 1-slot `KnownFiles` while keeping `"v-newer"` warm in `PathTable`.
+            head(&store, &p_evict);
+            // Remote rolls back to `older_time` (1000s <= cutoff 1500s), returning `304 NotModified`.
+            use_older.store(true, Ordering::Release);
+            if listed {
+                store.open_listed(head(inner.as_ref(), &p_ims));
+            }
+            assert!(matches!(
+                block_on(store.get_opts(
+                    &p_ims,
+                    GetOptions {
+                        if_modified_since: Some(
+                            (std::time::UNIX_EPOCH + Duration::from_secs(1_500)).into()
+                        ),
+                        ..Default::default()
+                    }
+                )),
+                Err(object_store::Error::NotModified { .. })
+            ));
+            assert_eq!(
+                store.open_listed(newer_meta.clone()).try_read_memory(0..64),
+                None
+            );
+            assert_precondition(block_on(
+                store.get_opts(&p_ims, if_match_opts(newer_meta.e_tag.clone(), 0..64)),
+            ));
+            assert_precondition(block_on(store.open_listed(newer_meta).read(0..64, None)));
+        }
     });
 }
 

@@ -420,31 +420,29 @@ impl Tiers {
     ) -> std::result::Result<(FileVersion, bool), UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
         let mut changes = self.log_changes();
-        let (version, naming, mut retired) = self.paths.name_for_write(path, e_tag, size);
-        if let Some(log) = &mut changes {
-            log.collect_path_with(path, PathRetirement::ExceptVersion { e_tag, size }, |id| {
-                retired.push_unique(id);
-            });
-            if naming.published_now() {
-                log.record_path(path, e_tag, version, &self.paths);
-            }
-        }
-        self.retire_versions_locked(retired.as_slice(), changes.as_mut());
-        Ok((version, naming.has_fresh_id()))
+        let (outcome, retired) = self.paths.name_for_write(path, e_tag, size);
+        let scope = if outcome.is_ok() {
+            PathRetirement::ExceptVersion { e_tag, size }
+        } else {
+            PathRetirement::All
+        };
+        let retired = retired.with_logged(changes.as_ref(), path, scope);
+        let publish = match outcome {
+            Ok((version, naming)) if naming.published_now() => Some((path, e_tag, version)),
+            _ => None,
+        };
+        self.retire_versions_locked(retired.as_slice(), &mut changes, publish);
+        outcome.map(|(version, naming)| (version, naming.has_fresh_id()))
     }
 
     #[cfg(any(unix, feature = "object-store"))]
     fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
         let mut changes = self.log_changes();
-        let mut retired = self.paths.forget(path, scope);
-        if let Some(log) = &changes {
-            log.collect_path_with(path, scope, |id| {
-                if !retired.contains(&id) {
-                    retired.push(id);
-                }
-            });
-        }
-        self.retire_versions_locked(&retired, changes.as_mut());
+        let retired = self
+            .paths
+            .forget(path, scope)
+            .with_logged(changes.as_ref(), path, scope);
+        self.retire_versions_locked(retired.as_slice(), &mut changes, None);
     }
 
     #[cfg(any(unix, feature = "object-store"))]
@@ -454,7 +452,7 @@ impl Tiers {
         if let Some(log) = &changes {
             log.collect_all(&mut retired);
         }
-        self.retire_versions_locked(&retired, changes.as_mut());
+        self.retire_versions_locked(&retired, &mut changes, None);
     }
 
     /// Publishes a newly completed write under a fresh `FileVersionId` in place (retiring all
@@ -474,15 +472,14 @@ impl Tiers {
             return None;
         };
         let mut changes = self.log_changes();
-        let (version, mut retired) = self.paths.replace_for_write(path, e_tag, size, ticket)?;
-        if let Some(log) = &mut changes {
-            log.collect_path_with(path, PathRetirement::All, |id| {
-                retired.push_unique(id);
-            });
-            log.record_path(path, e_tag, version, &self.paths);
-        }
-        self.retire_versions_locked(retired.as_slice(), changes.as_mut());
-        Some(version)
+        let (version, retired) = self.paths.replace_for_write(path, e_tag, size, ticket)?;
+        let retired = retired.with_logged(changes.as_ref(), path, PathRetirement::All);
+        self.retire_versions_locked(
+            retired.as_slice(),
+            &mut changes,
+            version.map(|v| (path, e_tag, v)),
+        );
+        version
     }
 
     /// Reclaims cached memory and disk chunks for retired `FileVersionId`s and records `Free`
@@ -491,32 +488,47 @@ impl Tiers {
     fn retire_versions_locked(
         &self,
         retired: &[FileVersionId],
-        mut changes: Option<&mut super::persistence::LogChanges<'_>>,
+        changes: &mut Option<super::persistence::LogChanges<'_>>,
+        publish: Option<(&[u8], &str, FileVersion)>,
     ) {
         for &id in retired {
-            self.blocks
-                .remove_version_with(id, |block, location| match location {
+            self.blocks.remove_version_with(id, |block, location| {
+                // Under Shuttle PCT, each yield demotes this thread so a concurrent stale
+                // reader can evict and refill `chunk` between `remove_version_with`'s unindex
+                // and our pin below (memory refill needs >= 3 demotions; disk needs >= 6).
+                for _ in 0..8 {
+                    crate::io::sync::cooperative_yield();
+                }
+                // Route through reader eviction so closing a refilled chunk removes its
+                // re-inserted `BlockTable` entry while the pin still prevents reuse.
+                match location {
                     Location::Memory(chunk) => {
                         if let Some(held) = self.memory.read_from_table(chunk, block) {
-                            held.unpublish();
+                            self.evict_memory_reader(held);
                         }
                     }
                     Location::Disk(chunk) => {
-                        if let Some(disk) = &self.disk
-                            && let Some(held) = disk.files.chunks().read(chunk, block)
-                            && held.unpublish()
-                            && let Some(log) = changes.as_deref_mut()
-                        {
-                            log.free(id, chunk);
+                        if let Some(held) = self.disk().files.chunks().read(chunk, block) {
+                            self.evict_disk_reader_locked(held, changes.as_mut());
                         }
                     }
-                });
+                }
+            });
         }
-        if let Some(log) = changes
-            && !log.retire_versions(retired)
-            && let Some(disk) = &self.disk
-        {
-            disk.files.chunks().close();
+        if let Some(log) = changes.as_mut() {
+            // Compaction drops paths without disk blocks. Keep the new ID until record_path
+            // queues it after compaction, under the same lock as the first Add.
+            if !log.retire_versions(
+                retired,
+                &self.paths,
+                publish.map(|(_, _, version)| version.id()),
+            ) && let Some(disk) = &self.disk
+            {
+                disk.files.chunks().close();
+            }
+            if let Some((path, e_tag, version)) = publish {
+                log.record_path(path, e_tag, version, &self.paths);
+            }
         }
     }
 

@@ -32,7 +32,7 @@ The harness verifies these invariants:
 - The cache never passes an out-of-range chunk index to the placement policy.
 - After every operation, a restart following an abrupt kill would serve valid bytes from disk (`T4Caching::check_what_a_kill_keeps`). The on-disk log replays without error, and every chunk it names holds the exact bytes of a version the store previously held. The harness checks this invariant at every step, not only on explicit kill operations.
 
-The kernel can reject a cache build due to temporary thread or `io_uring` ring exhaustion (`EAGAIN`, `ENOMEM`, `EMFILE`, `ENFILE`). In that case, the harness retries with backoff for roughly one second while the kernel reclaims resources from recently dropped caches. If the host disallows `io_uring` (`EPERM` or `ENOSYS`), the target skips the scenario and exits with status 0. GitHub Actions runners allow `io_uring`, which CI tests rely on.
+The kernel can reject a cache build due to temporary thread or `io_uring` ring exhaustion (`EAGAIN`, `ENOMEM`, `EMFILE`, `ENFILE`). In that case, the harness retries with backoff for roughly one second while the kernel reclaims resources from recently dropped caches. If the host disallows `io_uring` (`EPERM` or `ENOSYS`), `t4` uses the blocking thread pool and the target runs the scenario on it.
 
 `cache_equivalence` uses real temporary cache files to exercise the production I/O driver. On `tmpfs`, `io_uring` produces late, out-of-order completions (see [Run a target](#run-a-target)). Although `InMemoryDisk` exists in both the `shuttle` and `simulation` (`t4::sim`) builds, this target intentionally tests the real OS I/O path. Using `tmpfs` keeps temporary directory and log operations fast.
 

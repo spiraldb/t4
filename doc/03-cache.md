@@ -350,8 +350,10 @@ table.
     automatically by `SharedCacheStore` across reconnects and takeovers):
     `NotFound` retires all versions for the path, `Precondition` retires the
     rejected single ETag (or all versions when not a single `If-Match` ETag),
-    and `NotModified` preserves matching single-ETag and `If-Modified-Since`
-    mappings while retiring mismatched ones. A `NotFound` during attribute
+    and `NotModified` preserves the matching single `If-None-Match` ETag (or a
+    live `Verified` entry's ETag on `If-Modified-Since`) while retiring all
+    other versions—including all versions when a timestamp-only `304` sees only
+    an unverified caller hint or no entry. A `NotFound` during attribute
     refresh invalidates the entry as well.
 
     `Attributes` (content type and user metadata) live in memory only. They

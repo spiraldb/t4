@@ -125,11 +125,7 @@ impl FileHandle {
         if let Some(intent) = intent {
             extensions.insert(intent);
         }
-        let reader = ObjectRead {
-            cache: &self.store,
-            file: &self.file,
-            extensions: &extensions,
-        };
+        let reader = ObjectRead::new(&self.store, &self.file, &extensions);
         match reader.read_through_checked(range.clone(), intent).await? {
             Some(bytes) => Ok(bytes),
             None => self.read_from_inner(range, intent).await,
@@ -145,11 +141,7 @@ impl FileHandle {
         if let Some(intent) = intent {
             extensions.insert(intent);
         }
-        let reader = ObjectRead {
-            cache: &self.store,
-            file: &self.file,
-            extensions: &extensions,
-        };
+        let reader = ObjectRead::new(&self.store, &self.file, &extensions);
         let body = reader.get(range.clone()).await?;
         reader.collect_range(body, range).await
     }

@@ -409,8 +409,12 @@ impl ClientSession {
                 .iter()
                 .map(OwnerFrame::encode)
                 .collect();
-            if !outgoing.is_empty() {
-                self.socket.send_all(&outgoing)?;
+            if !outgoing.is_empty()
+                && let Err(error) = self.socket.send_all(&outgoing)
+            {
+                frames.fill_queued(Self::MOST_CLIENT_FRAME_BYTES);
+                let _ = Self::drain_closing_retirements(frames, &mut reads, &mut context);
+                return Err(error.into());
             }
             let accept_incoming = !reads.is_inbox_backpressured();
             if accept_incoming && frames.has_ready_frame(Self::MOST_CLIENT_FRAME_BYTES) {
@@ -425,27 +429,42 @@ impl ClientSession {
             };
             if waker.wait_for(&self.socket, poll_incoming, wait_timeout)? {
                 // A frame half come waits for its rest, not the session.
-                if !frames.fill()? {
-                    // A peer can close while a complete ForgetPath waits behind a full inbox;
-                    // apply valid retirements even if an earlier data frame overflowed a dying read.
-                    while let Some(body) = frames.next_frame(Self::MOST_CLIENT_FRAME_BYTES)? {
-                        let frame = ClientFrame::decode(body)?;
-                        if matches!(
-                            frame,
-                            ClientFrame::ForgetPath { .. } | ClientFrame::ForgetAllPaths
-                        ) {
-                            reads.take(frame)?;
-                        } else {
-                            let _ = reads.take(frame);
-                        }
+                match frames.fill() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Self::drain_closing_retirements(frames, &mut reads, &mut context);
                     }
-                    reads.run(&mut context);
-                    return Ok(());
+                    Err(error) => {
+                        let _ = Self::drain_closing_retirements(frames, &mut reads, &mut context);
+                        return Err(error.into());
+                    }
                 }
             } else {
                 frames.check_incomplete_frame(Self::MOST_CLIENT_FRAME_BYTES)?;
             }
         }
+    }
+
+    fn drain_closing_retirements(
+        frames: &mut FrameReceiver,
+        reads: &mut ClientReads<'_>,
+        context: &mut Context<'_>,
+    ) -> Result<()> {
+        // A full inbox can delay a retirement until the peer closes; a data frame
+        // its read's inbox refuses must not suppress later retirements.
+        while let Some(body) = frames.next_frame(Self::MOST_CLIENT_FRAME_BYTES)? {
+            let frame = ClientFrame::decode(body)?;
+            if matches!(
+                frame,
+                ClientFrame::ForgetPath { .. } | ClientFrame::ForgetAllPaths
+            ) {
+                reads.take(frame)?;
+            } else {
+                let _ = reads.take(frame);
+            }
+        }
+        reads.run(context);
+        Ok(())
     }
 }
 

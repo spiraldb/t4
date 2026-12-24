@@ -26,14 +26,6 @@ use t4_models::{
     PolicyChoice, ReadOutcome, ReadRequest, ReadsChoice, ReferenceStore, Scenario, TierConfig,
 };
 
-#[cfg(unix)]
-#[path = "io_uring.rs"]
-mod io_uring;
-
-#[cfg(unix)]
-#[allow(unused_imports)]
-pub use io_uring::IoUringPolicy;
-
 /// Lookup callback for expected bytes of a committed `(path, e_tag, size, range)` block.
 pub type ExpectedVersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes> + 'a;
 
@@ -66,32 +58,6 @@ impl CacheInspector for NoopCacheInspector {
         _expected: &ExpectedVersionBytes<'_>,
     ) -> Result<(), String> {
         Ok(())
-    }
-}
-
-/// What to do when `io_uring` is disallowed in the host environment (`EPERM` / `ENOSYS`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum IoUringFallback {
-    /// Return `None` from [`EquivalenceHarness::new`] (used by the fuzz target).
-    Skip,
-    /// Fall back to memory-only mode (used by PR property tests).
-    MemoryOnly,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct EquivalenceOptions {
-    #[cfg_attr(not(unix), expect(dead_code))]
-    io_uring_fallback: IoUringFallback,
-    exercise_pinned_handles: bool,
-}
-
-impl EquivalenceOptions {
-    pub const fn new(io_uring_fallback: IoUringFallback, exercise_pinned_handles: bool) -> Self {
-        Self {
-            io_uring_fallback,
-            exercise_pinned_handles,
-        }
     }
 }
 
@@ -228,7 +194,6 @@ pub struct EquivalenceHarness<I: CacheInspector> {
     model: ReferenceStore,
     pickable: Option<Arc<PickableChunks>>,
     pinned: Vec<PinnedHandle>,
-    options: EquivalenceOptions,
     _inspector: PhantomData<I>,
 }
 
@@ -236,9 +201,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     #[cfg(unix)]
     const MOST_WAIT: Duration = Duration::from_millis(512);
 
-    /// Returns `None` only when `io_uring` is disallowed and `options` requests
-    /// [`IoUringFallback::Skip`].
-    pub fn new(scenario: &Scenario, options: EquivalenceOptions) -> Option<Self> {
+    pub fn new(scenario: &Scenario) -> Self {
         let mut harness = Self {
             #[cfg(unix)]
             dir: (!scenario.config().is_memory_only())
@@ -249,26 +212,10 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             model: ReferenceStore::new(),
             pickable: None,
             pinned: Vec::new(),
-            options,
             _inspector: PhantomData,
         };
-        match harness.build() {
-            Ok(()) => Some(harness),
-            #[cfg(unix)]
-            Err(error) if IoUringPolicy::allow_fallback(&error) => {
-                match options.io_uring_fallback {
-                    IoUringFallback::Skip => None,
-                    IoUringFallback::MemoryOnly => {
-                        harness.dir = None;
-                        harness
-                            .build()
-                            .expect("memory-only T4Caching fallback must build");
-                        Some(harness)
-                    }
-                }
-            }
-            Err(error) => panic!("building the cache failed: {error}"),
-        }
+        harness.build().expect("T4Caching builds");
+        harness
     }
 
     /// A build refused for want of threads or io_uring rings, which the kernel retires a while
@@ -368,9 +315,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             self.apply(operation).await;
             self.check_model().await;
             self.learn_versions().await;
-            if self.options.exercise_pinned_handles {
-                self.exercise_pinned_handles(step, operation).await;
-            }
+            self.exercise_pinned_handles(step, operation).await;
             if let Some(in_use) = self.at_rest(operation) {
                 self.check_policy_can_pick(&in_use, operation);
                 self.check_what_a_kill_keeps(operation).await;

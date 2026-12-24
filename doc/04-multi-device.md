@@ -74,8 +74,10 @@ Array of Independent Disks).
    larger files remains unallocated.
 
 4. **One `IoWorker` drives all cache files.** A single thread (`t4-io-worker`,
-   `src/io/io_worker.rs`) owns the `io_uring` ring on Linux or the fallback
-   driver on other platforms. Every I/O request names its target file and
+   `src/io/io_worker.rs`) owns the I/O driver. On Linux with the `io-uring` feature,
+   `LinuxIoDriver` selects `UringDriver` if ring setup succeeds. If setup returns
+   `EPERM` or `ENOSYS`, it selects `GenericIoDriver` and its blocking thread pool.
+   Other setup errors propagate to the caller. Every I/O request names its target file and
    offset via `FilePosition`. On Linux (`src/io/io_uring.rs`), `UringDriver`
    configures the ring for a single dedicated issuer:
    - **Ring flags:** `UringDriver` tries `SINGLE_ISSUER | DEFER_TASKRUN |
@@ -375,8 +377,9 @@ striping matters mainly for wide scans.
 | Path | Responsibility | Decisions |
 |---|---|---|
 | `src/io/io_worker.rs` | `IoWorker`, `t4-io-worker` thread lifecycle, and synchronous `flock` unlock on final drop | 4 |
+| `src/io/linux_driver.rs` | `LinuxIoDriver` selects `GenericIoDriver` if ring setup returns `EPERM` or `ENOSYS`. | 4 |
 | `src/io/io_uring.rs` | `UringDriver`: `SINGLE_ISSUER \| DEFER_TASKRUN` ring setup, independent write batches, `IORING_ENTER_GETEVENTS` flushing | 4 |
-| `src/io/common.rs` | `BackendLoop`: submission/completion loop, idle channel parking, and DMA-safe teardown drain | 4 |
+| `src/io/backend_loop.rs` | `BackendLoop`: submission/completion loop, idle channel parking, and DMA-safe teardown drain | 4 |
 | `src/io/` | Fallback thread-pool driver, simulated driver, `FilePosition`, and `AlignedBuf` | 4 |
 | `src/cache/storage/disk/cache_files.rs` | `CacheFiles`: uniform file sizing, startup pathname/owner verification, and `IoWorker` ownership | 2, 3 |
 | `src/cache/storage/disk/disk_chunks.rs` | `DiskChunks`: chunk striping (`c mod n`, offset `CacheFileOwner::PAGE + (c / n) MiB`) | 2 |

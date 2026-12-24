@@ -154,20 +154,19 @@ impl PersistenceLog {
     }
 
     fn write_base_file(&self, base: &LogBase) -> io::Result<(OpenFile, u64)> {
-        self.write_base_file_inner(base, None, || {})
+        self.write_base_file_inner(DiskLog::base(base, &self.layout, self.boot), None, || {})
             .map_err(BaseWriteError::into_io)
     }
 
     fn write_base_file_inner<F: FnOnce()>(
         &self,
-        base: &LogBase,
+        encoded: Vec<u8>,
         expected_target: Option<FileIdentity>,
         after_rename: F,
     ) -> Result<(OpenFile, u64), BaseWriteError> {
         let mut temporary = self.path.as_os_str().to_owned();
         temporary.push(".tmp");
         let temporary = PathBuf::from(temporary);
-        let encoded = DiskLog::base(base, &self.layout, self.boot);
         let file = self
             .file_system
             .write_and_open_read_append(&temporary, &encoded)
@@ -243,9 +242,8 @@ impl PersistenceLog {
 
     pub(in crate::cache) fn changes(&self) -> LogChanges<'_> {
         LogChanges {
+            log: self,
             append: self.append.lock().unwrap(),
-            cache_files: &self.cache_files,
-            paths_capacity: self.paths_capacity,
         }
     }
 
@@ -278,9 +276,9 @@ impl PersistenceLog {
     /// Atomically rebases the log in place once appended records reach
     /// `max_log_bytes.max(base_bytes)`, amortizing base-rewrite bytes against appended records.
     ///
-    /// Runs between disk writer batches while holding the append lock, retiring any version
-    /// omitted from the compacted base out of `paths` so future reads allocate a fresh version
-    /// id `>= compacted.next_id()`.
+    /// The disk writer compacts between batches. Retirement can also compact the log
+    /// while the writer is idle or mid-batch. Before publication, eviction checks
+    /// `knows_version` again under the append lock.
     pub(in crate::cache) fn compact_if_needed(&self, paths: &PathTable) -> io::Result<bool> {
         self.compact_if_needed_inner(paths, || {}, || {})
     }
@@ -317,14 +315,53 @@ impl PersistenceLog {
         if !append.needs_compaction(self.max_log_bytes.get(), paths_cap) {
             return Ok(false);
         }
-        self.rebase_live_log_locked(append, paths, after_replay, after_rename)?;
+        self.rebase_live_log_locked(append, paths, None, after_replay, after_rename)?;
         Ok(true)
+    }
+
+    /// Replay rejects a Path below the base ID floor. A provisional ID can predate
+    /// other live versions. Encode those versions as records in the same atomic
+    /// replacement so the caller can append the promoted Path after compaction.
+    fn encode_compacted(&self, base: &mut LogBase, keep_new_id: Option<FileVersionId>) -> Vec<u8> {
+        let Some(id) = keep_new_id else {
+            return DiskLog::base(base, &self.layout, self.boot);
+        };
+        let next_id = std::mem::replace(&mut base.next_id, id.get());
+        let newer: Vec<_> = base
+            .versions
+            .extract_if(.., |v| v.version().id() >= id)
+            .collect();
+        let mut bytes = DiskLog::base(base, &self.layout, self.boot);
+        base.next_id = next_id;
+        if !newer.is_empty() {
+            for v in &newer {
+                let path =
+                    VersionOnDisk::new(v.path().into(), v.e_tag().into(), v.version(), vec![]);
+                bytes.extend(DiskLog::record(&[LogEntry::Path(path)]));
+                for blocks in v.blocks().chunks(65_536) {
+                    let adds: Vec<_> = blocks
+                        .iter()
+                        .map(|&(index, chunk)| LogEntry::Add {
+                            version: v.version().id().get(),
+                            index,
+                            chunk: chunk.index(),
+                        })
+                        .collect();
+                    bytes.extend(DiskLog::record(&adds));
+                }
+            }
+            base.versions.extend(newer);
+            base.versions
+                .sort_unstable_by(|a, b| a.path().cmp(b.path()));
+        }
+        bytes
     }
 
     fn rebase_live_log_locked(
         &self,
         append: &mut LogAppend,
         paths: &PathTable,
+        keep_new_id: Option<FileVersionId>,
         after_replay: impl FnOnce(),
         after_rename: impl FnOnce(),
     ) -> io::Result<()> {
@@ -361,9 +398,10 @@ impl PersistenceLog {
             }
         };
         let next_id = replayed.next_id().max(paths.next_id());
-        let compacted = LogBase::new(next_id, replayed.into_versions());
+        let mut compacted = LogBase::new(next_id, replayed.into_versions());
+        let encoded = self.encode_compacted(&mut compacted, keep_new_id);
         let (file, base_bytes) =
-            match self.write_base_file_inner(&compacted, Some(open_identity), after_rename) {
+            match self.write_base_file_inner(encoded, Some(open_identity), after_rename) {
                 Ok(written) => written,
                 Err(BaseWriteError::DamagedDestination(message)) => {
                     return Err(self.fail_damaged_log(append, message));
@@ -380,7 +418,7 @@ impl PersistenceLog {
         {
             append.prune_scans = prune_scans;
         }
-        paths.retain_versions(&append.known_versions, next_id);
+        paths.retain_versions(&append.known_versions, keep_new_id, next_id);
         Ok(())
     }
 
@@ -457,9 +495,8 @@ impl PersistenceLog {
 }
 
 pub(in crate::cache) struct LogChanges<'a> {
+    log: &'a PersistenceLog,
     append: MutexGuard<'a, Option<LogAppend>>,
-    cache_files: &'a [OpenFile],
-    paths_capacity: usize,
 }
 
 enum BaseWriteError {
@@ -482,7 +519,7 @@ impl LogChanges<'_> {
     /// Before any chunk the pending frees name is written again.
     #[cfg(any(all(test, any(unix, feature = "shuttle")), feature = "__fuzz"))]
     pub(in crate::cache::storage) fn flush(&mut self) -> io::Result<()> {
-        let cache_files = self.cache_files;
+        let cache_files = &self.log.cache_files;
         let append = self
             .append
             .as_mut()
@@ -497,7 +534,7 @@ impl LogChanges<'_> {
         paths: &PathTable,
         batch_versions: &[u64],
     ) -> io::Result<()> {
-        let cache_files = self.cache_files;
+        let cache_files = &self.log.cache_files;
         let append = self
             .append
             .as_mut()
@@ -545,7 +582,7 @@ impl LogChanges<'_> {
             return;
         }
         append.queue_path(path, e_tag, version);
-        let cap = self.paths_capacity.min(paths.capacity().get());
+        let cap = self.log.paths_capacity.min(paths.capacity().get());
         if append.pending.len() >= append.next_prune_len(cap) {
             append.prune_unreferenced_pending(paths, &[]);
         }
@@ -633,8 +670,14 @@ impl LogChanges<'_> {
     /// If `<log>` was already sealed by `shutdown().await`, retiring a live version invalidates the
     /// sealed log so post-shutdown retirements cannot resurrect on same-boot reopen. Returns
     /// `false` if the log entered `Failed` (so the caller closes disk chunk allocation).
-    pub(in crate::cache) fn retire_versions(&mut self, retired: &[FileVersionId]) -> bool {
-        let cache_files = self.cache_files;
+    pub(in crate::cache) fn retire_versions(
+        &mut self,
+        retired: &[FileVersionId],
+        paths: &PathTable,
+        keep_new_id: Option<FileVersionId>,
+    ) -> bool {
+        let log = self.log;
+        let cache_files = &log.cache_files;
         let Some(append) = self.append.as_mut() else {
             return true;
         };
@@ -642,8 +685,12 @@ impl LogChanges<'_> {
             // `seal()` retains persisted path metadata (`known_versions`, `base_paths`, and
             // `logged_paths`), so `collect_path_with` reports any persisted version matching the
             // retired path — even after `BoundedPathMap` FIFO eviction (`MC-39`) — while leaving
-            // `<log>` intact across uncached post-shutdown metadata reads.
-            if retired.is_empty() {
+            // `<log>` intact across uncached post-shutdown metadata reads and RAM-only versions
+            // that were never logged.
+            if !retired
+                .iter()
+                .any(|id| append.known_versions.contains(&id.get()))
+            {
                 return true;
             }
             append.mark_failed(cache_files);
@@ -655,7 +702,20 @@ impl LogChanges<'_> {
                 retired_known |= append.known_versions.remove(&id.get());
             }
             if retired_known && append.has_pending_frees {
-                let _ = append.write_pending(cache_files);
+                if append
+                    .pending
+                    .iter()
+                    .any(|entry| matches!(entry, LogEntry::Path(_)))
+                {
+                    append.prune_unreferenced_pending(paths, &[]);
+                }
+                if append.write_pending(cache_files).is_ok() {
+                    let paths_cap = log.paths_capacity.min(paths.capacity().get());
+                    if append.needs_compaction(log.max_log_bytes.get(), paths_cap) {
+                        let _ =
+                            log.rebase_live_log_locked(append, paths, keep_new_id, || {}, || {});
+                    }
+                }
             }
         }
         append.state != AppendState::Failed
@@ -847,20 +907,21 @@ impl LogAppend {
 
     fn queue_path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
         self.known_versions.insert(version.id().get());
-        let flushed = self
-            .logged_paths
-            .get(path)
-            .and_then(|entry| entry.flushed.clone());
-        self.logged_paths.insert(
-            path.into(),
-            LoggedPath {
-                latest: PathStamp {
-                    version,
-                    e_tag: e_tag.into(),
+        let latest = PathStamp {
+            version,
+            e_tag: e_tag.into(),
+        };
+        if let Some(entry) = self.logged_paths.get_mut(path) {
+            entry.latest = latest;
+        } else {
+            self.logged_paths.insert(
+                path.into(),
+                LoggedPath {
+                    latest,
+                    flushed: None,
                 },
-                flushed,
-            },
-        );
+            );
+        }
         let named = VersionOnDisk::new(path.into(), e_tag.into(), version, Vec::new());
         self.pending.push(LogEntry::Path(named));
     }
@@ -1228,7 +1289,7 @@ mod tests {
         );
         assert_eq!(retired, [base.id()]);
         changes.free(base.id(), chunk);
-        changes.retire_versions(&retired);
+        changes.retire_versions(&retired, &paths, None);
         assert!(!changes.knows_version(base.id()));
 
         // The first pending Path has an Add. The second only masks the first on replay.
@@ -1242,12 +1303,12 @@ mod tests {
         collect(&changes, PathRetirement::OnlyETag("two"), &mut retired);
         assert_eq!(retired, [next.id()]);
         changes.free(next.id(), chunk);
-        changes.retire_versions(&retired);
+        changes.retire_versions(&retired, &paths, None);
         changes.path(b"a", "three", last);
         retired.clear();
         collect(&changes, PathRetirement::All, &mut retired);
         assert_eq!(retired, [last.id()]);
-        changes.retire_versions(&retired);
+        changes.retire_versions(&retired, &paths, None);
         changes.flush_for_batch(&paths, &[]).unwrap();
         retired.clear();
         collect(&changes, PathRetirement::All, &mut retired);
@@ -1388,5 +1449,173 @@ mod tests {
             .unwrap()
             .expect("claimed file opens via PersistenceLog::at");
         assert_eq!(supplied.layout(), from_disk.layout());
+    }
+
+    enum Retirement {
+        Forget,
+        Fresh,
+        Promoted,
+    }
+
+    impl Retirement {
+        fn check_compaction(self) {
+            use crate::cache::storage::PathRetirement;
+
+            let dir = tempfile::tempdir().unwrap();
+            let fs = FileSystem::default();
+            let files = [fs
+                .open_cache_file(&dir.path().join("cache"), false)
+                .unwrap()];
+            CacheFileOwner::new([7; 16]).claim(&files).unwrap();
+            let mut log = PersistenceLog::at(&fs, &dir.path().join("log"), &files, 4)
+                .unwrap()
+                .unwrap();
+            log.set_max_log_bytes(NonZeroU64::MIN);
+            let paths = PathTable::new();
+            let (old, _) = paths.name(b"a", "old", 64);
+            log.rebase(Some(&LogBase::new(
+                paths.next_id(),
+                vec![VersionOnDisk::new(
+                    b"a".as_slice().into(),
+                    "old".into(),
+                    old,
+                    vec![(0, ChunkId::new(0))],
+                )],
+            )))
+            .unwrap();
+            let staged = matches!(self, Self::Promoted)
+                .then(|| paths.stage_read(b"a", "new", 64).unwrap().0);
+            // A later ID with a live block forces the promoted ID below the replay high-water mark.
+            let tag = "x".repeat(512);
+            let (other, _) = paths.name(b"b", &tag, 64);
+            let mut changes = log.changes();
+            changes.record_path(b"b", &tag, other, &paths);
+            changes.add(BlockKey::new(other.id(), 0), ChunkId::new(1));
+            changes.flush().unwrap();
+            assert!(
+                changes
+                    .append
+                    .as_ref()
+                    .unwrap()
+                    .needs_compaction(1, paths.capacity().get())
+            );
+            let (new, retired) = match self {
+                Self::Forget => (None, paths.forget(b"a", PathRetirement::All)),
+                Self::Fresh | Self::Promoted => {
+                    let (outcome, retired) = paths.name_for_write(b"a", "new", 64);
+                    let version = outcome.unwrap().0;
+                    if let Some(staged) = staged {
+                        assert_eq!(version, staged);
+                        assert!(version.id() < other.id());
+                    } else {
+                        assert!(version.id() > other.id());
+                    }
+                    (Some(version), retired)
+                }
+            };
+            assert_eq!(retired.as_slice(), &[old.id()]);
+            changes.free(old.id(), ChunkId::new(0));
+            assert!(changes.retire_versions(retired.as_slice(), &paths, new.map(|v| v.id())));
+            let append = changes.append.as_ref().unwrap();
+            assert!(!append.needs_compaction(1, paths.capacity().get()));
+            assert!(append.logged_paths.is_empty());
+            assert_eq!(paths.find(b"a", "new", 64), new);
+            assert!(changes.knows_version(other.id()));
+            if let Some(version) = new {
+                changes.record_path(b"a", "new", version, &paths);
+                assert!(changes.knows_version(version.id()));
+                changes.add(BlockKey::new(version.id(), 0), ChunkId::new(0));
+                changes.flush().unwrap();
+            }
+            assert!(changes.append.as_ref().unwrap().logged_paths.len() <= 1);
+            drop(changes);
+            let bytes = fs.read(log.path()).unwrap();
+            let replayed = DiskLog::replay_complete(&bytes, &log.layout, log.boot).unwrap();
+            let mut versions = replayed.versions().iter();
+            if let Some(version) = new {
+                let restored = versions.next().unwrap();
+                assert_eq!(restored.version(), version);
+                assert_eq!(restored.blocks(), &[(0, ChunkId::new(0))]);
+            }
+            let restored = versions.next().unwrap();
+            assert_eq!(restored.version(), other);
+            assert_eq!(restored.blocks(), &[(0, ChunkId::new(1))]);
+            assert!(versions.next().is_none());
+        }
+    }
+
+    #[test]
+    fn retirement_compacts_on_forget_path() {
+        Retirement::Forget.check_compaction();
+    }
+
+    #[test]
+    fn retirement_compacts_on_fresh_overwrite() {
+        Retirement::Fresh.check_compaction();
+    }
+
+    #[test]
+    fn retirement_compacts_on_promoted_provisional_overwrite() {
+        Retirement::Promoted.check_compaction();
+    }
+
+    #[test]
+    fn retiring_unlogged_post_shutdown_version_keeps_sealed_log_intact() {
+        use crate::cache::storage::PathRetirement;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FileSystem::default();
+        let files = [fs
+            .open_cache_file(&dir.path().join("cache"), false)
+            .unwrap()];
+        CacheFileOwner::new([0x5E; 16]).claim(&files).unwrap();
+        let log = PersistenceLog::at(&fs, &dir.path().join("log"), &files, 4)
+            .unwrap()
+            .unwrap();
+        let paths = PathTable::new();
+        let persisted = FileVersion::named(FileVersionId::new(0), 64).unwrap();
+        let base = LogBase::new(
+            1,
+            vec![VersionOnDisk::new(
+                b"persisted".as_slice().into(),
+                "v1".into(),
+                persisted,
+                vec![(0, ChunkId::new(0))],
+            )],
+        );
+        log.rebase(Some(&base)).unwrap();
+        paths.restore_versions(base.versions());
+        paths.resume_ids_at(1);
+        log.finish_and_seal().unwrap();
+
+        // Stage a post-shutdown RAM-only provisional version that was never logged, then retire it:
+        // `<log>` must remain sealed and replayable.
+        let (ram_only, staged) = paths.stage_read(b"ram-only", "v1", 64).unwrap();
+        assert!(staged && ram_only.id().get() == 1);
+        let mut changes = log.changes();
+        let mut retired = paths.forget(b"ram-only", PathRetirement::All);
+        changes.collect_path_with(b"ram-only", PathRetirement::All, |id| {
+            retired.push_unique(id);
+        });
+        assert_eq!(retired.as_slice(), &[ram_only.id()]);
+        assert!(changes.retire_versions(retired.as_slice(), &paths, None));
+        drop(changes);
+        assert_eq!(
+            log.replay()
+                .expect("sealed log stays intact")
+                .versions()
+                .len(),
+            1
+        );
+
+        // Retiring a version that WAS persisted in the sealed log invalidates `<log>`.
+        let mut changes = log.changes();
+        let mut retired = paths.forget(b"persisted", PathRetirement::All);
+        changes.collect_path_with(b"persisted", PathRetirement::All, |id| {
+            retired.push_unique(id);
+        });
+        assert!(!changes.retire_versions(retired.as_slice(), &paths, None));
+        drop(changes);
+        assert!(log.replay().is_none());
     }
 }

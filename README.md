@@ -246,14 +246,14 @@ Callers can pass a `ReadIntent` (`Latency`, `Throughput`, or `Warm`) via `GetOpt
 | Feature | Default | Description |
 | --- | --- | --- |
 | `object-store` | Yes | Provides `T4Caching` and `FileHandle` over `object_store` 0.14. |
-| `io-uring` | Yes (Linux) | Uses Linux `io_uring` for the disk tier instead of the blocking thread pool. |
+| `io-uring` | Yes (Linux) | Uses Linux `io_uring` for the disk tier. If setup returns `EPERM` or `ENOSYS`, `t4` automatically uses the blocking thread pool. This can occur in restricted containers. |
 | `simulation` | No | Provides `t4::sim::Simulation` for deterministic, zero-thread testing with fault injection. |
 | `shuttle` | No | Uses Shuttle concurrency primitives for seeded schedule testing. |
 | `verus` | No | Enables `vstd` specifications for Verus formal verification. |
 
 | Platform | Support |
 | --- | --- |
-| Linux | Memory tier, disk tier (`io_uring` + `O_DIRECT`, or blocking thread pool without `io-uring`), persistence log, multiprocess sharing, and `simulation`. |
+| Linux | Memory tier, disk tier (`io_uring` + `O_DIRECT`, or the blocking thread pool if the feature is off or setup returns `EPERM` or `ENOSYS`), persistence log, multiprocess sharing, and `simulation`. |
 | macOS (and other Unix) | Memory tier, disk tier (blocking thread pool + `F_NOCACHE` on macOS), persistence log, multiprocess sharing, and `simulation`. |
 | Windows | Memory tier and `simulation` (with simulated disk). Native disk tier, persistence log, and multiprocess sharing are not supported. |
 
