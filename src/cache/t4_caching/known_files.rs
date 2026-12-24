@@ -69,31 +69,18 @@ impl KnownFile {
         self.verified_obs.load(Ordering::Acquire)
     }
 
-    fn meta_matches_answer(meta: &ObjectMeta, location: &Path, answer: &GetResult) -> bool {
-        meta.location == *location
-            && meta.last_modified == answer.meta.last_modified
-            && meta.size == answer.meta.size
-            && meta.e_tag == answer.meta.e_tag
-            && meta.version == answer.meta.version
-    }
-
     fn tells_as_much(&self, told: &Self) -> bool {
         self.meta == told.meta && (told.attributes.is_none() || self.attributes == told.attributes)
     }
 
     pub(super) fn tells_as_much_as_answer(&self, location: &Path, answer: &GetResult) -> bool {
-        Self::meta_matches_answer(&self.meta, location, answer)
+        let meta = &self.meta;
+        meta.location == *location
+            && meta.last_modified == answer.meta.last_modified
+            && meta.size == answer.meta.size
+            && meta.e_tag == answer.meta.e_tag
+            && meta.version == answer.meta.version
             && self.attributes.as_ref() == Some(&answer.attributes)
-    }
-
-    fn already_captured_answer(&self, answer: &GetResult) -> bool {
-        if self.tells_as_much_as_answer(&self.meta.location, answer) {
-            return true;
-        }
-        self.later.get().is_some_and(|(meta, attrs)| {
-            Self::meta_matches_answer(meta, &self.meta.location, answer)
-                && attrs == &answer.attributes
-        })
     }
 
     pub(super) fn record_later_answer(&self, answer: &GetResult) {
@@ -135,7 +122,8 @@ enum KnownEntry {
         /// An earlier matching `open_listed` or former `Verified` file whose `verified_obs`
         /// stays live across refreshes with the same `(e_tag, size)`.
         listed: Option<Arc<KnownFile>>,
-        /// Set on insertion or access; cleared during periodic FIFO sweep before eviction.
+        /// Construction sets this flag. `clear_displaced` clears it once so that
+        /// `Drop` does not clear a retained file's observation again.
         live: bool,
     },
     /// Caller-supplied metadata from `open_listed`: satisfies HEAD-free `If-Match` reads on
@@ -522,21 +510,6 @@ impl KnownFiles {
             self.epoch.load(Ordering::Acquire),
             self.metas.current_observation(),
         )
-    }
-
-    pub(super) fn remember_answer_for_file(
-        &self,
-        file: &KnownFile,
-        answer: &GetResult,
-        before: &KnownBeforeSnapshot,
-    ) -> bool {
-        if self.active_admissions.load(Ordering::SeqCst) == 0
-            && file.is_live_verified()
-            && file.already_captured_answer(answer)
-        {
-            return true;
-        }
-        self.remember_answer(&file.meta.location, answer, before)
     }
 
     pub(super) fn remember_answer(
