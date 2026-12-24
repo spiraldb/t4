@@ -1,5 +1,5 @@
 use crate::io::sync::Mutex;
-use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::io::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::io::sync::thread::{self, JoinHandle};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -173,6 +173,7 @@ impl OwnerConnection {
         let calls = std::sync::Arc::new(CallTable {
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
             outgoing: std::sync::Arc::downgrade(&outgoing),
+            owner_gone: AtomicBool::new(false),
             calls: Mutex::default(),
         });
         let lent = std::sync::Arc::new(LentSpans::default());
@@ -230,7 +231,7 @@ impl OwnerConnection {
         first: impl FnOnce(u64) -> ClientFrame,
         then: impl FnOnce(u64) -> ClientFrame,
     ) -> Result<(WaitingCall, WaitingCall)> {
-        let (one, other) = (self.calls.wait()?, self.calls.wait_deferred()?);
+        let (one, other) = self.calls.wait_pair()?;
         self.tell(&[first(one.number), then(other.number)]);
         Ok((one, other))
     }
@@ -424,6 +425,7 @@ impl Drop for OwnerConnection {
 struct CallTable {
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     outgoing: std::sync::Weak<FrameSender>,
+    owner_gone: AtomicBool,
     calls: Mutex<WaitingCalls>,
 }
 
@@ -442,37 +444,63 @@ struct WaitingCalls {
 
 impl CallTable {
     fn wait(self: &std::sync::Arc<Self>) -> Result<WaitingCall> {
-        self.register(true)
+        let [call] = self.register_many([true])?;
+        Ok(call)
     }
 
     fn wait_deferred(self: &std::sync::Arc<Self>) -> Result<WaitingCall> {
-        self.register(false)
+        let [call] = self.register_many([false])?;
+        Ok(call)
     }
 
-    fn register(self: &std::sync::Arc<Self>, armed: bool) -> Result<WaitingCall> {
+    fn wait_pair(self: &std::sync::Arc<Self>) -> Result<(WaitingCall, WaitingCall)> {
+        let [first, second] = self.register_many([true, false])?;
+        Ok((first, second))
+    }
+
+    fn register_many<const N: usize>(
+        self: &std::sync::Arc<Self>,
+        armed: [bool; N],
+    ) -> Result<[WaitingCall; N]> {
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         let _ = armed;
-        let mut calls = self.calls();
-        if calls.owner_gone {
+        if self.owner_gone() {
             return Err(Self::gone_error());
         }
-        let number = calls.next;
-        calls.next += 1;
-        let answer = Arc::new(TaskCompletion::new());
-        calls.waiting.insert(
-            number,
-            CallEntry {
-                completion: Arc::clone(&answer),
-                #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-                armed_at: armed.then(std::time::Instant::now),
-            },
-        );
-        Ok(WaitingCall {
-            table: std::sync::Arc::clone(self),
-            number,
-            answer,
-            allow_spin: true,
-        })
+        let answers: [Arc<TaskCompletion<OwnerFrame>>; N] =
+            std::array::from_fn(|_| Arc::new(TaskCompletion::new()));
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let now = armed.iter().any(|&a| a).then(std::time::Instant::now);
+        let base = {
+            let mut calls = self.calls();
+            if calls.owner_gone {
+                return Err(Self::gone_error());
+            }
+            let base = calls.next;
+            calls.next += N as u64;
+            for (idx, answer) in answers.iter().enumerate() {
+                calls.waiting.insert(
+                    base + idx as u64,
+                    CallEntry {
+                        completion: Arc::clone(answer),
+                        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+                        armed_at: if armed[idx] { now } else { None },
+                    },
+                );
+            }
+            base
+        };
+        let mut iter = answers.into_iter().enumerate();
+        Ok(std::array::from_fn(|_| {
+            let (idx, answer) = iter.next().expect("exact length N");
+            WaitingCall {
+                table: std::sync::Arc::clone(self),
+                number: base + idx as u64,
+                answer,
+                allow_spin: true,
+                in_table: true,
+            }
+        }))
     }
 
     // Finish can wait for a different client's remote fetch. Only a round trip
@@ -540,13 +568,14 @@ impl CallTable {
     }
 
     fn owner_gone(&self) -> bool {
-        self.calls().owner_gone
+        self.owner_gone.load(Ordering::Acquire)
     }
 
     fn fail_all(&self) {
         let waiting = {
             let mut calls = self.calls();
             calls.owner_gone = true;
+            self.owner_gone.store(true, Ordering::Release);
             std::mem::take(&mut calls.waiting)
         };
         for (_, call) in waiting {
@@ -572,6 +601,7 @@ pub(super) struct WaitingCall {
     number: u64,
     answer: Arc<TaskCompletion<OwnerFrame>>,
     allow_spin: bool,
+    in_table: bool,
 }
 
 impl WaitingCall {
@@ -590,7 +620,11 @@ impl WaitingCall {
             this.allow_spin = false;
             spin(&this.answer);
         }
-        this.answer.poll_result(cx)
+        let poll = this.answer.poll_result(cx);
+        if poll.is_ready() {
+            this.in_table = false;
+        }
+        poll
     }
 }
 
@@ -608,9 +642,10 @@ impl Future for WaitingCall {
 
 impl Drop for WaitingCall {
     fn drop(&mut self) {
-        self.answer.cancel();
-        // Answered or failed, the call left the table already.
-        self.table.give_up(self.number);
+        if self.in_table {
+            self.answer.cancel();
+            self.table.give_up(self.number);
+        }
     }
 }
 
