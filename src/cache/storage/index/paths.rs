@@ -53,6 +53,63 @@ pub(in crate::cache) enum UncacheableObject {
     ProvisionalTableFull,
 }
 
+/// Inline buffer for `FileVersionId`s retired during single-path overwrites so common 0–2 version
+/// retirements allocate nothing on the heap.
+pub(in crate::cache::storage) struct RetiredVersions {
+    inline: [FileVersionId; 2],
+    inline_len: u8,
+    spill: Vec<FileVersionId>,
+}
+
+impl Default for RetiredVersions {
+    fn default() -> Self {
+        Self {
+            inline: [FileVersionId::new(0); 2],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+}
+
+impl RetiredVersions {
+    fn push(&mut self, id: FileVersionId) {
+        if !self.spill.is_empty() {
+            self.spill.push(id);
+            return;
+        }
+        let len = self.inline_len as usize;
+        if len < self.inline.len() {
+            self.inline[len] = id;
+            self.inline_len += 1;
+        } else {
+            self.spill.reserve(4);
+            self.spill.extend_from_slice(&self.inline);
+            self.spill.push(id);
+        }
+    }
+
+    pub(in crate::cache::storage) fn push_unique(&mut self, id: FileVersionId) {
+        if !self.as_slice().contains(&id) {
+            self.push(id);
+        }
+    }
+
+    #[cfg(any(unix, test, feature = "object-store"))]
+    fn extend(&mut self, iter: impl IntoIterator<Item = FileVersionId>) {
+        for id in iter {
+            self.push(id);
+        }
+    }
+
+    pub(in crate::cache::storage) fn as_slice(&self) -> &[FileVersionId] {
+        if self.spill.is_empty() {
+            &self.inline[..self.inline_len as usize]
+        } else {
+            self.spill.as_slice()
+        }
+    }
+}
+
 struct FileEntry {
     id: FileVersionId,
     e_tag: Box<str>,
@@ -102,16 +159,147 @@ struct AdmissionTrack {
     latest_ticket: u64,
 }
 
+/// Monotonic write-admission ticket tracker fencing in-flight write-through admissions against
+/// concurrent or subsequent path mutations and full-table clears. Keeps a reusable single-path
+/// slot so uncontended writes perform zero heap allocations or hash probes.
+#[cfg(feature = "object-store")]
+#[derive(Default)]
+pub(in crate::cache) struct AdmissionTickets {
+    next_ticket: u64,
+    last_clear_all: u64,
+    single_key: Vec<u8>,
+    single_track: Option<AdmissionTrack>,
+    spill: HashMap<Box<[u8]>, AdmissionTrack>,
+}
+
+#[cfg(feature = "object-store")]
+impl AdmissionTickets {
+    const MAX_RETAINED_KEY_CAP: usize = 1024;
+
+    pub(in crate::cache) fn begin(&mut self, path: &[u8]) -> u64 {
+        self.next_ticket += 1;
+        let ticket = self.next_ticket;
+        if self.spill.is_empty() {
+            match &mut self.single_track {
+                None => {
+                    self.single_key.clear();
+                    self.single_key.extend_from_slice(path);
+                    self.single_track = Some(AdmissionTrack {
+                        active: 1,
+                        latest_ticket: ticket,
+                    });
+                    return ticket;
+                }
+                Some(track) if self.single_key.as_slice() == path => {
+                    track.active += 1;
+                    track.latest_ticket = ticket;
+                    return ticket;
+                }
+                Some(_) => {
+                    let prev = self.single_track.take().expect("checked Some");
+                    self.spill.insert(self.single_key.as_slice().into(), prev);
+                    self.trim_single_key();
+                }
+            }
+        }
+        if let Some(track) = self.spill.get_mut(path) {
+            track.active += 1;
+            track.latest_ticket = ticket;
+        } else {
+            self.spill.insert(
+                path.into(),
+                AdmissionTrack {
+                    active: 1,
+                    latest_ticket: ticket,
+                },
+            );
+        }
+        ticket
+    }
+
+    pub(in crate::cache) fn cancel(&mut self, path: &[u8]) {
+        if let Some(track) = &mut self.single_track
+            && self.single_key.as_slice() == path
+        {
+            track.active -= 1;
+            if track.active == 0 {
+                self.single_track = None;
+                self.trim_single_key();
+            }
+            return;
+        }
+        if let Some(track) = self.spill.get_mut(path) {
+            track.active -= 1;
+            if track.active == 0 {
+                self.spill.remove(path);
+            }
+        }
+    }
+
+    pub(in crate::cache) fn complete(&mut self, path: &[u8], ticket: u64) -> bool {
+        if let Some(track) = &mut self.single_track
+            && self.single_key.as_slice() == path
+        {
+            let current = self.last_clear_all < ticket && track.latest_ticket == ticket;
+            track.active -= 1;
+            if track.active == 0 {
+                self.single_track = None;
+                self.trim_single_key();
+            } else if !current {
+                self.next_ticket += 1;
+                track.latest_ticket = self.next_ticket;
+            }
+            return current;
+        }
+        let mut current = false;
+        if let Some(track) = self.spill.get_mut(path) {
+            current = self.last_clear_all < ticket && track.latest_ticket == ticket;
+            track.active -= 1;
+            if track.active == 0 {
+                self.spill.remove(path);
+            } else if !current {
+                self.next_ticket += 1;
+                track.latest_ticket = self.next_ticket;
+            }
+        }
+        current
+    }
+
+    pub(in crate::cache) fn note_mutation(&mut self, path: &[u8]) {
+        if let Some(track) = &mut self.single_track
+            && self.single_key.as_slice() == path
+        {
+            self.next_ticket += 1;
+            track.latest_ticket = self.next_ticket;
+            return;
+        }
+        if !self.spill.is_empty()
+            && let Some(track) = self.spill.get_mut(path)
+        {
+            self.next_ticket += 1;
+            track.latest_ticket = self.next_ticket;
+        }
+    }
+
+    pub(in crate::cache) fn note_clear_all(&mut self) {
+        self.next_ticket += 1;
+        self.last_clear_all = self.next_ticket;
+    }
+
+    fn trim_single_key(&mut self) {
+        self.single_key.clear();
+        if self.single_key.capacity() > Self::MAX_RETAINED_KEY_CAP {
+            self.single_key = Vec::new();
+        }
+    }
+}
+
 /// Active in-flight cold misses and owner write-through tickets.
 struct ProvisionalVersions {
     entries: HashMap<Box<[u8]>, Vec<ProvisionalEntry>>,
     max_paths: usize,
     #[cfg(feature = "object-store")]
-    next_ticket: u64,
-    #[cfg(feature = "object-store")]
-    last_clear_all: u64,
-    #[cfg(feature = "object-store")]
-    admissions: HashMap<Box<[u8]>, AdmissionTrack>,
+    admissions: AdmissionTickets,
 }
 
 impl ProvisionalVersions {
@@ -123,75 +311,35 @@ impl ProvisionalVersions {
             entries: HashMap::new(),
             max_paths: max_tracked_paths.saturating_mul(2).max(Self::MIN_CAP),
             #[cfg(feature = "object-store")]
-            next_ticket: 0,
-            #[cfg(feature = "object-store")]
-            last_clear_all: 0,
-            #[cfg(feature = "object-store")]
-            admissions: HashMap::new(),
+            admissions: AdmissionTickets::default(),
         }
     }
 
     #[cfg(feature = "object-store")]
     fn begin_admission(&mut self, path: &[u8]) -> u64 {
-        self.next_ticket += 1;
-        let ticket = self.next_ticket;
-        if let Some(track) = self.admissions.get_mut(path) {
-            track.active += 1;
-            track.latest_ticket = ticket;
-        } else {
-            self.admissions.insert(
-                path.into(),
-                AdmissionTrack {
-                    active: 1,
-                    latest_ticket: ticket,
-                },
-            );
-        }
-        ticket
+        self.admissions.begin(path)
     }
 
     #[cfg(feature = "object-store")]
     fn cancel_admission(&mut self, path: &[u8]) {
-        if let Some(track) = self.admissions.get_mut(path) {
-            track.active -= 1;
-            if track.active == 0 {
-                self.admissions.remove(path);
-            }
-        }
+        self.admissions.cancel(path);
     }
 
     #[cfg(feature = "object-store")]
     fn complete_admission(&mut self, path: &[u8], ticket: u64) -> bool {
-        let mut current = false;
-        if let Some(track) = self.admissions.get_mut(path) {
-            current = self.last_clear_all < ticket && track.latest_ticket == ticket;
-            track.active -= 1;
-            if track.active == 0 {
-                self.admissions.remove(path);
-            } else if !current {
-                self.next_ticket += 1;
-                track.latest_ticket = self.next_ticket;
-            }
-        }
-        current
+        self.admissions.complete(path, ticket)
     }
 
     #[cfg_attr(not(feature = "object-store"), allow(unused_variables))]
     fn note_mutation(&mut self, path: &[u8]) {
         #[cfg(feature = "object-store")]
-        if let Some(track) = self.admissions.get_mut(path) {
-            self.next_ticket += 1;
-            track.latest_ticket = self.next_ticket;
-        }
+        self.admissions.note_mutation(path);
     }
 
     #[cfg(any(unix, test, feature = "object-store"))]
     fn note_clear_all(&mut self) {
         #[cfg(feature = "object-store")]
-        {
-            self.next_ticket += 1;
-            self.last_clear_all = self.next_ticket;
-        }
+        self.admissions.note_clear_all();
     }
 
     fn update_path<R>(
@@ -283,6 +431,35 @@ impl ProvisionalVersions {
         });
     }
 
+    fn forget_into(
+        &mut self,
+        path: &[u8],
+        scope: PathRetirement<'_>,
+        retired: &mut RetiredVersions,
+    ) {
+        self.note_mutation(path);
+        if self.entries.is_empty() {
+            return;
+        }
+        #[cfg(any(unix, test, feature = "object-store"))]
+        if matches!(scope, PathRetirement::All) {
+            if let Some(entries) = self.entries.remove(path) {
+                retired.extend(entries.into_iter().map(|staged| staged.entry.id));
+            }
+            return;
+        }
+        self.update_path(path, |entries| {
+            entries.retain(|staged| {
+                let drop_it = scope.matches(&staged.entry);
+                if drop_it {
+                    retired.push(staged.entry.id);
+                }
+                !drop_it
+            });
+        });
+    }
+
+    #[cfg(any(unix, test, feature = "object-store"))]
     fn forget(&mut self, path: &[u8], scope: PathRetirement<'_>, retired: &mut Vec<FileVersionId>) {
         self.note_mutation(path);
         if self.entries.is_empty() {
@@ -430,17 +607,17 @@ impl PathTable {
     /// Names `path` at `(e_tag, size)` for a committed write, coalescing with any matching
     /// in-flight provisional read while returning superseded committed and provisional
     /// `FileVersionId`s so their blocks and disk log entries can be retired immediately.
-    pub(in crate::cache) fn name_for_write(
+    pub(in crate::cache::storage) fn name_for_write(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
-    ) -> (FileVersion, bool, Vec<FileVersionId>) {
+    ) -> (FileVersion, bool, RetiredVersions) {
         assert!(
             size <= FileVersion::MAX_SIZE,
             "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
         );
-        let mut retired = Vec::new();
+        let mut retired = RetiredVersions::default();
         let mut provisional = self.lock_provisional();
         let reused = provisional.take(path, |e| e.is_version(e_tag, size));
         let reused_id = reused.as_ref().map(|e| e.id);
@@ -471,7 +648,7 @@ impl PathTable {
         } else if let Some(unused_id) = reused_id {
             retired.push(unused_id);
         }
-        provisional.forget(
+        provisional.forget_into(
             path,
             PathRetirement::ExceptVersion { e_tag, size },
             &mut retired,
@@ -496,25 +673,25 @@ impl PathTable {
     /// current under `provisional`, replacing any existing `paths` entry in place and retiring
     /// all in-flight provisional entries for `path`.
     #[cfg(feature = "object-store")]
-    pub(in crate::cache) fn replace_for_write(
+    pub(in crate::cache::storage) fn replace_for_write(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
         ticket: Option<u64>,
-    ) -> Option<(FileVersion, Vec<FileVersionId>)> {
+    ) -> Option<(FileVersion, RetiredVersions)> {
         assert!(
             size <= FileVersion::MAX_SIZE,
             "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
         );
-        let mut retired = Vec::new();
+        let mut retired = RetiredVersions::default();
         let mut provisional = self.lock_provisional();
         if let Some(ticket) = ticket
             && !provisional.complete_admission(path, ticket)
         {
             return None;
         }
-        provisional.forget(path, PathRetirement::All, &mut retired);
+        provisional.forget_into(path, PathRetirement::All, &mut retired);
         let id = self.take_fresh_id();
         let previous = self
             .paths

@@ -90,21 +90,38 @@ impl BlockTable {
             .is_some()
     }
 
-    pub(in crate::cache) fn remove_version(&self, id: FileVersionId) -> Vec<(BlockKey, Location)> {
+    pub(in crate::cache) fn remove_version_with(
+        &self,
+        id: FileVersionId,
+        mut on_removed: impl FnMut(BlockKey, Location),
+    ) {
+        const INLINE_KEYS: usize = 8;
         cooperative_yield();
         let range =
             BlockKey::new(id, 0).packed()..=BlockKey::new(id, BlockKey::INDEX_LIMIT - 1).packed();
-        let mut keys = Vec::new();
+        let mut inline = [0u64; INLINE_KEYS];
+        let mut inline_len = 0usize;
+        let mut spill = Vec::new();
         self.blocks.scan(range, |key, _| {
-            keys.push(*key);
+            if inline_len < INLINE_KEYS {
+                inline[inline_len] = *key;
+                inline_len += 1;
+            } else {
+                spill.push(*key);
+            }
             ControlFlow::<()>::Continue(())
         });
-        let mut removed = Vec::with_capacity(keys.len());
-        for packed in keys {
+        for &packed in inline[..inline_len].iter().chain(spill.iter()) {
             if let Some(location) = self.blocks.remove(&packed) {
-                removed.push((BlockKey::from_packed(packed), location));
+                on_removed(BlockKey::from_packed(packed), location);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache) fn remove_version(&self, id: FileVersionId) -> Vec<(BlockKey, Location)> {
+        let mut removed = Vec::new();
+        self.remove_version_with(id, |key, location| removed.push((key, location)));
         removed
     }
 

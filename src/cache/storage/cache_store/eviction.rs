@@ -1,6 +1,5 @@
 use std::num::NonZeroU32;
 
-use crate::PAGE_SIZE_U32;
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::{Io, MemoryVictim, ReadPolicy, Tier, VictimAction};
 use crate::cache::storage::chunks::ChunkTier;
@@ -26,16 +25,16 @@ impl ObjectCache {
             return Ok(Promotion::NoRoom(on_disk));
         };
         let range = block.object_range();
-        let pages = u32::try_from(range.end - range.start)
+        let actual_len = u32::try_from(range.end - range.start)
             .ok()
-            .and_then(|len| NonZeroU32::new(len.next_multiple_of(PAGE_SIZE_U32)))
+            .and_then(NonZeroU32::new)
             .expect("a block is a chunk's bytes or fewer, one or more");
-        let (buffer, lent) = writer.lend_for_read(&tiers.memory, pages);
+        let (buffer, lent) = writer.lend_for_read(&tiers.memory, actual_len);
         let report = IoReport::start(
             reads,
             Io::DiskRead {
                 drive: on_disk.position().file(),
-                bytes: pages.get(),
+                bytes: buffer.len_u32(),
             },
             &self.clock,
         );

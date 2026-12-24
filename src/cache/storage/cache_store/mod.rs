@@ -447,16 +447,14 @@ impl Tiers {
         let mut changes = self.log_changes();
         let (version, named_here, mut retired) = self.paths.name_for_write(path, e_tag, size);
         if let Some(log) = &mut changes {
-            log.collect_path(
-                path,
-                PathRetirement::ExceptVersion { e_tag, size },
-                &mut retired,
-            );
+            log.collect_path_with(path, PathRetirement::ExceptVersion { e_tag, size }, |id| {
+                retired.push_unique(id);
+            });
             if named_here {
                 log.record_path(path, e_tag, version, &self.paths);
             }
         }
-        self.retire_versions_locked(&retired, changes.as_mut());
+        self.retire_versions_locked(retired.as_slice(), changes.as_mut());
         Ok(version)
     }
 
@@ -494,10 +492,12 @@ impl Tiers {
         let mut changes = self.log_changes();
         let (version, mut retired) = self.paths.replace_for_write(path, e_tag, size, ticket)?;
         if let Some(log) = &mut changes {
-            log.collect_path(path, PathRetirement::All, &mut retired);
+            log.collect_path_with(path, PathRetirement::All, |id| {
+                retired.push_unique(id);
+            });
             log.record_path(path, e_tag, version, &self.paths);
         }
-        self.retire_versions_locked(&retired, changes.as_mut());
+        self.retire_versions_locked(retired.as_slice(), changes.as_mut());
         Some(version)
     }
 
@@ -513,10 +513,10 @@ impl Tiers {
             return;
         }
         for &id in retired {
-            for (block, location) in self.blocks.remove_version(id) {
-                match location {
+            self.blocks
+                .remove_version_with(id, |block, location| match location {
                     Location::Memory(chunk) => {
-                        if let Some(held) = self.memory.read(chunk, block) {
+                        if let Some(held) = self.memory.pin_for_retire(chunk, block) {
                             held.unpublish();
                         }
                     }
@@ -529,8 +529,7 @@ impl Tiers {
                             log.free(id, chunk);
                         }
                     }
-                }
-            }
+                });
         }
         if let Some(log) = changes
             && !log.retire_versions(retired)

@@ -14,7 +14,7 @@ use vstd::prelude::*;
 use super::write_staging::StagedWrite;
 use crate::cache::bounded_path_map::ObservedPathMap;
 use crate::cache::cache_stores::CacheStore;
-use crate::cache::storage::{FileVersion, PathRetirement};
+use crate::cache::storage::{AdmissionTickets, FileVersion, PathRetirement};
 use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
@@ -177,47 +177,6 @@ impl KnownEntry {
 impl Drop for KnownEntry {
     fn drop(&mut self) {
         self.clear_live();
-    }
-}
-
-struct AdmissionTrack {
-    active: usize,
-    latest_ticket: u64,
-}
-
-#[derive(Default)]
-struct WriteState {
-    next_ticket: u64,
-    last_clear_all: u64,
-    in_flight_admissions: HashMap<Box<[u8]>, AdmissionTrack>,
-}
-
-impl WriteState {
-    fn next_ticket(&mut self) -> u64 {
-        self.next_ticket += 1;
-        self.next_ticket
-    }
-
-    fn complete_admission(&mut self, key: &[u8], ticket: u64) -> bool {
-        let mut current = false;
-        if let Some(track) = self.in_flight_admissions.get_mut(key) {
-            current = self.last_clear_all < ticket && track.latest_ticket == ticket;
-            track.active -= 1;
-            if track.active == 0 {
-                self.in_flight_admissions.remove(key);
-            } else if !current {
-                self.next_ticket += 1;
-                track.latest_ticket = self.next_ticket;
-            }
-        }
-        current
-    }
-
-    fn note_mutation(&mut self, key: &[u8]) {
-        if let Some(track) = self.in_flight_admissions.get_mut(key) {
-            self.next_ticket += 1;
-            track.latest_ticket = self.next_ticket;
-        }
     }
 }
 
@@ -434,7 +393,7 @@ impl ObservationFence {
 pub(super) struct KnownFiles {
     metas: ObservedPathMap<KnownEntry>,
     cache_store: Weak<dyn CacheStore>,
-    writes: Mutex<WriteState>,
+    writes: Mutex<AdmissionTickets>,
     /// Number of active `WriteAdmissionGuard`s in flight, modified strictly under `writes`; `0`
     /// lets duplicate metadata answers take the lock-free fast path without missing ticket
     /// revocations.
@@ -449,7 +408,7 @@ impl KnownFiles {
         Self {
             metas: ObservedPathMap::new_observed(capacity),
             cache_store,
-            writes: Mutex::new(WriteState::default()),
+            writes: Mutex::new(AdmissionTickets::default()),
             active_admissions: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
         }
@@ -658,7 +617,7 @@ impl KnownFiles {
     /// Clear the live bit under the write lock. The caller can drop the entry after unlock.
     fn change_meta(
         &self,
-        _writes: &WriteState,
+        _writes: &AdmissionTickets,
         key: &[u8],
         entry: Option<KnownEntry>,
     ) -> Option<KnownEntry> {
@@ -701,19 +660,7 @@ impl KnownFiles {
     ) -> WriteAdmissionGuard<'a> {
         let key = Self::key(location);
         let mut writes = self.lock_writes();
-        let ticket = writes.next_ticket();
-        if let Some(track) = writes.in_flight_admissions.get_mut(key) {
-            track.active += 1;
-            track.latest_ticket = ticket;
-        } else {
-            writes.in_flight_admissions.insert(
-                Box::from(key),
-                AdmissionTrack {
-                    active: 1,
-                    latest_ticket: ticket,
-                },
-            );
-        }
+        let ticket = writes.begin(key);
         let cache_ticket = self
             .cache_store
             .upgrade()
@@ -740,7 +687,7 @@ impl KnownFiles {
     ) -> Option<FileVersion> {
         let key = Self::key(location);
         let mut writes = self.lock_writes();
-        let ticket_current = writes.complete_admission(key, ticket);
+        let ticket_current = writes.complete(key, ticket);
         let removed = self.change_meta(&writes, key, None);
         let version = match (ticket_current, cache_ticket) {
             (true, Some(ct)) => cache_store.begin_admit_written(key, e_tag, size, Some(ct)),
@@ -765,7 +712,7 @@ impl KnownFiles {
 
     fn apply_path_invalidation(
         &self,
-        writes: &mut WriteState,
+        writes: &mut AdmissionTickets,
         key: &[u8],
         metas_action: MetasMutation,
         retirement: Option<PathRetirement<'_>>,
@@ -809,8 +756,7 @@ impl KnownFiles {
     fn forget_in_flight<'p>(&self, clear_all: bool, paths: impl IntoIterator<Item = &'p Path>) {
         let mut writes = self.lock_writes();
         if clear_all {
-            let ticket = writes.next_ticket();
-            writes.last_clear_all = ticket;
+            writes.note_clear_all();
             self.metas.retain(|_, _| false);
             self.retire_cache_paths(None);
             self.epoch.fetch_add(1, Ordering::Release);
@@ -1005,7 +951,7 @@ impl KnownFiles {
         }
     }
 
-    fn lock_writes(&self) -> MutexGuard<'_, WriteState> {
+    fn lock_writes(&self) -> MutexGuard<'_, AdmissionTickets> {
         self.writes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1165,12 +1111,7 @@ impl Drop for WriteAdmissionGuard<'_> {
         }
         let mut writes = self.known.lock_writes();
         self.known.active_admissions.fetch_sub(1, Ordering::AcqRel);
-        if let Some(track) = writes.in_flight_admissions.get_mut(self.key) {
-            track.active -= 1;
-            if track.active == 0 {
-                writes.in_flight_admissions.remove(self.key);
-            }
-        }
+        writes.cancel(self.key);
     }
 }
 

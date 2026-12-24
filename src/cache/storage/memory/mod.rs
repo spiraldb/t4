@@ -44,6 +44,11 @@ impl PoolInner {
         self.caller_pins
             .drain_chunk(chunk, |c| self.release_striped_chunk(c));
     }
+
+    fn drain_chunk_after_unpublish_fence(self: &Arc<Self>, chunk: ChunkId) {
+        self.caller_pins
+            .drain_chunk_after_fence(chunk, |c| self.release_striped_chunk(c));
+    }
 }
 
 pub(in crate::cache) struct MemoryPool {
@@ -93,10 +98,9 @@ impl MemoryPool {
 
     pub(in crate::cache) fn allocate(&self) -> Option<MemoryChunkWriter<'_>> {
         let inner = &self.inner;
-        Some(MemoryChunkWriter {
-            lease: inner.table.allocate()?,
-            inner,
-        })
+        let lease = inner.table.allocate()?;
+        inner.caller_pins.on_allocate(lease.chunk());
+        Some(MemoryChunkWriter { lease, inner })
     }
 
     #[inline]
@@ -122,6 +126,14 @@ impl MemoryPool {
                 },
             });
         }
+        self.read_from_table(chunk, block)
+    }
+
+    pub(in crate::cache) fn pin_for_retire(
+        &self,
+        chunk: ChunkId,
+        block: BlockKey,
+    ) -> Option<MemoryChunkReader<'_>> {
         self.read_from_table(chunk, block)
     }
 
@@ -185,23 +197,26 @@ impl<'pool> MemoryChunkWriter<'pool> {
     pub(in crate::cache) fn lend_for_read(
         self,
         pool: &Arc<MemoryPool>,
-        len: NonZeroU32,
+        actual_len: NonZeroU32,
     ) -> (AlignedBuf, LentMemoryChunk<'pool>) {
-        let len_bytes = len.get() as usize;
+        let actual = actual_len.get() as usize;
         assert!(
-            len_bytes <= BLOCK_SIZE && len_bytes.is_multiple_of(PAGE_SIZE),
-            "a read fills whole pages of one chunk"
+            actual <= BLOCK_SIZE,
+            "a read fills one chunk's bytes or fewer"
         );
+        let len_bytes = actual.next_multiple_of(PAGE_SIZE);
+        let len = NonZeroU32::new(len_bytes as u32).expect("non-zero actual_len rounds up > 0");
         let start = self.inner.memory.chunk_start(self.lease.chunk());
-        // Zero the tail page before lending `start` so callers filling `0..actual_len`
-        // (`len_bytes - PAGE_SIZE < actual_len <= len_bytes`) never expose or spill residual
-        // bytes from a prior chunk occupant in `actual_len..len_bytes`.
-        // SAFETY: `self` exclusively owns this unpublished chunk (`PAGE_SIZE <= len_bytes <= BLOCK_SIZE`).
-        unsafe {
-            start
-                .add(len_bytes - PAGE_SIZE)
-                .as_ptr()
-                .write_bytes(0, PAGE_SIZE);
+        // Zero any sub-page tail padding before lending `start` so callers filling `0..actual`
+        // never expose or spill residual bytes from a prior chunk occupant in `actual..len_bytes`.
+        if actual < len_bytes {
+            // SAFETY: `self` exclusively owns this unpublished chunk (`actual < len_bytes <= BLOCK_SIZE`).
+            unsafe {
+                start
+                    .add(actual)
+                    .as_ptr()
+                    .write_bytes(0, len_bytes - actual);
+            }
         }
         let hold = self.lease.hold_owned(pool);
         // SAFETY: page-aligned; unpublished, so only the read writes it; `hold` keeps it alive.
@@ -359,7 +374,7 @@ impl MemoryChunkReader<'_> {
             chunk,
             block,
             stripe_idx,
-            |c| self.inner.table.is_published(c),
+            |c| self.inner.table.has_published_flag(c),
             |_| {
                 // SAFETY: The borrowed Arc keeps the allocation live. The chunk owns
                 // one extra reference until its last drain token returns.
@@ -368,6 +383,10 @@ impl MemoryChunkReader<'_> {
             |c| self.inner.release_striped_chunk(c),
         );
         match outcome {
+            PromoteOutcome::AdoptedUnstriped => {
+                std::mem::forget(pin);
+                Ok((chunk, CallerPins::UNSTRIPED_SLICE))
+            }
             PromoteOutcome::AdoptedAndStriped { stripe } => {
                 std::mem::forget(pin);
                 Ok((chunk, stripe))
@@ -383,7 +402,11 @@ impl MemoryChunkReader<'_> {
     pub(in crate::cache) fn unpublish(&self) -> bool {
         let chunk = self.chunk();
         let closed = self.inner.table.unpublish_pinned(chunk);
-        self.inner.drain_chunk(chunk);
+        if closed {
+            self.inner.drain_chunk_after_unpublish_fence(chunk);
+        } else {
+            self.inner.drain_chunk(chunk);
+        }
         closed
     }
 }
@@ -416,6 +439,16 @@ impl Drop for PinnedMemorySlice {
     #[inline]
     fn drop(&mut self) {
         let raw = self.raw_arc;
+        if self.stripe == CallerPins::UNSTRIPED_SLICE {
+            // SAFETY: `AdoptedUnstriped` gave this slice its own `ChunkTable` hold and its own
+            // `Arc<PoolInner>` strong reference, so `raw` stays valid until `decrement_strong_count`.
+            unsafe {
+                (*raw).table.release_shared_hold(self.chunk);
+                CallerPins::release_unstriped_raw(&raw const (*raw).caller_pins, self.chunk);
+                Arc::decrement_strong_count(raw);
+            }
+            return;
+        }
         let mut last = false;
         // SAFETY: Our striped hold (and any transferred drain token) keeps `raw` alive up to the
         // synchronizing atomic release inside `release_striped_raw`, and `on_unpin` runs only on
@@ -641,7 +674,14 @@ mod tests {
         writer.bytes_mut()[0] = 77;
         let reader = writer.publish(block);
         let chunk = reader.chunk();
-        let bytes = reader.try_into_bytes(&pool, 0..1).ok().unwrap();
+        let unstriped = reader.try_into_bytes(&pool, 0..1).ok().unwrap();
+        let bytes = pool
+            .read(chunk, block)
+            .unwrap()
+            .try_into_bytes(&pool, 0..1)
+            .ok()
+            .unwrap();
+        drop(unstriped);
         assert_eq!(bytes.as_ptr() as usize, pool.chunk_addr(chunk));
         (pool, chunk, block, bytes)
     }
@@ -656,11 +696,19 @@ mod tests {
             chunk,
             block,
             stripe,
-            |c| inner.table.is_published(c),
+            |c| inner.table.has_published_flag(c),
             |_| unsafe { Arc::increment_strong_count(Arc::as_ptr(inner)) },
             |c| inner.release_striped_chunk(c),
         );
         match outcome {
+            PromoteOutcome::AdoptedUnstriped => {
+                std::mem::forget(pin);
+                inner.table.release_shared_hold(chunk);
+                unsafe {
+                    CallerPins::release_unstriped_raw(&raw const inner.caller_pins, chunk);
+                    Arc::decrement_strong_count(Arc::as_ptr(inner));
+                }
+            }
             PromoteOutcome::AdoptedAndStriped { stripe: s } => {
                 std::mem::forget(pin);
                 inner
@@ -947,9 +995,9 @@ mod tests {
 
             // Reuse the dirty 0xAA-filled 1 MiB chunk for a 100-byte tail block (1 page = 4096 B).
             let short_block = BlockKey::new(FileVersionId::new(2), 0);
-            let page_len = NonZeroU32::new(PAGE_SIZE as u32).unwrap();
+            let actual_len = NonZeroU32::new(100).unwrap();
             let writer = pool.allocate().unwrap();
-            let (mut read_buf, lent) = writer.lend_for_read(&pool, page_len);
+            let (mut read_buf, lent) = writer.lend_for_read(&pool, actual_len);
             let payload = [0x5Au8; 100];
             read_buf.copy_in(0, &payload);
             let reader = lent.publish(read_buf, short_block);

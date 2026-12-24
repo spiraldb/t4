@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 
-use crate::PAGE_SIZE_U32;
 use crate::cache::policy::{Admit, Tier};
 use crate::cache::read_output::{OutputFill, ReadOutput};
 use crate::cache::storage::in_flight::FetchClaim;
@@ -97,13 +96,13 @@ impl ObjectCache {
         };
         match admit {
             Admit::Memory => {
-                let pages = u32::try_from(len.next_multiple_of(PAGE_SIZE_U32 as usize))
+                let actual_len = u32::try_from(len)
                     .ok()
                     .and_then(NonZeroU32::new)
                     .expect("a block is a chunk's bytes or fewer, one or more");
                 match self.tiers.allocate_memory() {
                     Some(writer) => {
-                        let (chunk, lent) = writer.lend_for_read(&self.tiers.memory, pages);
+                        let (chunk, lent) = writer.lend_for_read(&self.tiers.memory, actual_len);
                         Landing::Memory { chunk, lent }
                     }
                     None if self.tiers.placement.spill_to_disk_when_memory_full() => {
