@@ -12,6 +12,9 @@ use crate::io::sync::mpsc;
 pub(crate) struct UringDriver {
     ring: IoUring,
     files: Box<[OpenFile]>,
+    /// True when every file uses `O_DIRECT` (regular block-backed cache files, never pipes),
+    /// permitting saturated backpressure waits to coalesce completions (`min_complete > 1`).
+    all_direct_io: bool,
     /// Requested queue depth cap (`ring.submission().capacity()` rounds up to a power of two).
     queue_depth: usize,
     /// Pushed but not reaped, capped by `queue_depth` and SQ size so completions fit the CQ.
@@ -22,9 +25,11 @@ impl UringDriver {
     fn new(files: Vec<OpenFile>, queue_depth: u32) -> Result<Self> {
         let ring = Self::build_ring(queue_depth)?;
         let sq_capacity = ring.params().sq_entries() as usize;
+        let all_direct_io = !files.is_empty() && files.iter().all(OpenFile::is_direct_io);
         Ok(Self {
             ring,
             files: files.into_boxed_slice(),
+            all_direct_io,
             queue_depth: (queue_depth as usize).min(sq_capacity),
             in_flight: 0,
         })
@@ -201,18 +206,26 @@ impl IoDriver for UringDriver {
     /// requests (`request_rx.is_some()`): flushes deferred task work when pending, else hints the
     /// CPU spin loop. When `request_rx.is_none()` (queue-full backpressure or teardown drain) and
     /// kernel-submitted operations are in flight, blocks in the kernel via `io_uring_enter`
-    /// (`to_submit = 0, min_complete = 1, GETEVENTS`) instead of spinning a CPU core at 100%.
+    /// (`to_submit = 0, GETEVENTS`) instead of spinning a CPU core at 100%, coalescing up to 8
+    /// completions on saturated `O_DIRECT` rings so completions, waker relays, and refills batch.
     fn wait_for_progress(&mut self, request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
-        if request_rx.is_none() && self.in_flight > self.unsubmitted() {
+        let unsubmitted = self.unsubmitted();
+        if request_rx.is_none() && self.in_flight > unsubmitted {
             if self.ring.completion().is_empty() {
+                let kernel_in_flight = self.in_flight - unsubmitted;
+                let min_complete = if self.all_direct_io {
+                    (kernel_in_flight / 8).clamp(1, 8) as u32
+                } else {
+                    1
+                };
                 // SAFETY: `to_submit = 0` never submits unsubmitted SQEs queued in the SQ ring;
-                // `min_complete = 1` with `GETEVENTS` runs deferred task work and parks in the
-                // kernel until at least one already-submitted operation completes (or a signal
-                // interrupts the wait).
+                // `min_complete <= kernel_in_flight` with `GETEVENTS` runs deferred task work and
+                // parks in the kernel until `min_complete` already-submitted operations complete
+                // (or a signal interrupts the wait).
                 let _ = unsafe {
                     self.ring.submitter().enter::<libc::sigset_t>(
                         0,
-                        1,
+                        min_complete,
                         EnterFlags::GETEVENTS.bits(),
                         None,
                     )

@@ -160,11 +160,6 @@ impl<T> TaskCompletion<T> {
                     };
                     return Poll::Ready(result);
                 }
-                TaskCompletionState::Pending(Some(existing)) if existing.will_wake(cx.waker()) => {
-                    drop(inner);
-                    cooperative_yield();
-                    return Poll::Pending;
-                }
                 TaskCompletionState::Pending(_) => {}
                 TaskCompletionState::Consumed => {
                     drop(inner);

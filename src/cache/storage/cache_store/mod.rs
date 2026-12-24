@@ -416,8 +416,10 @@ impl Tiers {
             return Ok(version);
         }
         let mut changes = self.log_changes();
-        let (version, named_here, _retired) = self.paths.name_for_write(path, e_tag, size);
-        if named_here && let Some(log) = &mut changes {
+        let (version, naming, _retired) = self.paths.name_for_write(path, e_tag, size);
+        if naming.published_now()
+            && let Some(log) = &mut changes
+        {
             log.record_path(path, e_tag, version, &self.paths);
         }
         Ok(version)
@@ -435,20 +437,20 @@ impl Tiers {
         path: &[u8],
         e_tag: &str,
         size: u64,
-    ) -> std::result::Result<FileVersion, UncacheableObject> {
+    ) -> std::result::Result<(FileVersion, bool), UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
         let mut changes = self.log_changes();
-        let (version, named_here, mut retired) = self.paths.name_for_write(path, e_tag, size);
+        let (version, naming, mut retired) = self.paths.name_for_write(path, e_tag, size);
         if let Some(log) = &mut changes {
             log.collect_path_with(path, PathRetirement::ExceptVersion { e_tag, size }, |id| {
                 retired.push_unique(id);
             });
-            if named_here {
+            if naming.published_now() {
                 log.record_path(path, e_tag, version, &self.paths);
             }
         }
         self.retire_versions_locked(retired.as_slice(), changes.as_mut());
-        Ok(version)
+        Ok((version, naming.has_fresh_id()))
     }
 
     #[cfg(any(unix, feature = "object-store"))]

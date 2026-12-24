@@ -8,8 +8,27 @@ pub(super) use super::file_version::FileVersion;
 use crate::cache::FileVersionId;
 use crate::cache::bounded_path_map::BoundedPathMap;
 use crate::cache::storage::persistence::VersionOnDisk;
-use crate::io::sync::atomic::{AtomicU64, Ordering};
+use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::cache::storage) enum WriteNaming {
+    Existing,
+    PromotedProvisional,
+    Fresh,
+}
+
+impl WriteNaming {
+    #[inline]
+    pub(in crate::cache::storage) fn published_now(self) -> bool {
+        !matches!(self, Self::Existing)
+    }
+
+    #[inline]
+    pub(in crate::cache::storage) fn has_fresh_id(self) -> bool {
+        matches!(self, Self::Fresh)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::cache) enum PathRetirement<'a> {
@@ -493,6 +512,7 @@ pub(in crate::cache) struct PathTable {
     paths: BoundedPathMap<FileEntry>,
     provisional: Mutex<ProvisionalVersions>,
     blocks: Option<Arc<BlockTable>>,
+    has_compacted_ram_entries: AtomicBool,
     next_id: AtomicU64,
 }
 
@@ -524,6 +544,7 @@ impl PathTable {
             paths: BoundedPathMap::new(max_paths),
             provisional: Mutex::new(ProvisionalVersions::with_capacity(max_paths.get())),
             blocks,
+            has_compacted_ram_entries: AtomicBool::new(false),
             next_id: AtomicU64::new(0),
         }
     }
@@ -548,6 +569,9 @@ impl PathTable {
 
     #[inline]
     fn live_stored_id(&self, path: &[u8]) -> Option<FileVersionId> {
+        if !self.has_compacted_ram_entries.load(Ordering::Acquire) {
+            return None;
+        }
         let (id, ram_only) = self
             .paths
             .read(path, |entry| (entry.id, entry.is_ram_only_compacted()))?;
@@ -583,7 +607,7 @@ impl PathTable {
         path: &[u8],
         e_tag: &str,
         size: u64,
-    ) -> (FileVersion, bool, RetiredVersions) {
+    ) -> (FileVersion, WriteNaming, RetiredVersions) {
         assert!(
             size <= FileVersion::MAX_SIZE,
             "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
@@ -594,24 +618,29 @@ impl PathTable {
         let reused_id = reused.as_ref().map(|e| e.id);
         let mut replaced = None;
         let live_id = self.live_stored_id(path);
-        let (id, created) = self.paths.get_or_replace_with(
+        let (id, naming) = self.paths.get_or_replace_with(
             path,
             |stored| {
                 if stored.is_version(e_tag, size) && stored.is_live(live_id) {
-                    Some((stored.id, false))
+                    Some((stored.id, WriteNaming::Existing))
                 } else {
                     replaced = Some(stored.id);
                     None
                 }
             },
             || {
-                let entry = reused
-                    .unwrap_or_else(|| FileEntry::new(self.take_fresh_id(), e_tag.into(), size));
+                let (entry, naming) = match reused {
+                    Some(entry) => (entry, WriteNaming::PromotedProvisional),
+                    None => (
+                        FileEntry::new(self.take_fresh_id(), e_tag.into(), size),
+                        WriteNaming::Fresh,
+                    ),
+                };
                 let id = entry.id;
-                (entry, (id, true))
+                (entry, (id, naming))
             },
         );
-        if created {
+        if naming.published_now() {
             if let Some(old_id) = replaced {
                 retired.push(old_id);
             }
@@ -624,7 +653,7 @@ impl PathTable {
         drop(provisional);
         let version =
             FileVersion::named(id, size).expect("size checked against FileVersion::MAX_SIZE");
-        (version, created, retired)
+        (version, naming, retired)
     }
 
     #[cfg(feature = "object-store")]
@@ -812,8 +841,8 @@ impl PathTable {
         e_tag: &str,
         size: u64,
     ) -> (FileVersion, bool) {
-        let (version, created, _) = self.name_for_write(path, e_tag, size);
-        (version, created)
+        let (version, naming, _) = self.name_for_write(path, e_tag, size);
+        (version, naming.published_now())
     }
 
     #[cfg(any(unix, feature = "object-store"))]
@@ -871,6 +900,8 @@ impl PathTable {
             }
             if live_in_blocks.contains(&raw) {
                 entry.mark_ram_only_compacted();
+                self.has_compacted_ram_entries
+                    .store(true, Ordering::Release);
                 return true;
             }
             false
@@ -1216,8 +1247,8 @@ mod tests {
 
             let (early_e1, is_prov) = table.stage_read(b"e", "v1", 100).unwrap();
             assert!(is_prov);
-            let (named_e2, created, retired_e) = table.name_for_write(b"e", "v2", 200);
-            assert!(created && named_e2.id() > early_e1.id());
+            let (named_e2, naming, retired_e) = table.name_for_write(b"e", "v2", 200);
+            assert!(naming.has_fresh_id() && named_e2.id() > early_e1.id());
             assert_eq!(retired_e.as_slice(), &[early_e1.id()]);
             assert!(!table.commit_provisional(b"e", "v1", early_e1));
             assert_eq!(table.find(b"e", "v2", 200), Some(named_e2));

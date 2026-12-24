@@ -59,13 +59,13 @@ impl ObjectCache {
         if !Self::pieces_match_size(pieces, size) {
             return;
         }
-        let Ok(version) = self.tiers.resolve_for_write(path, e_tag, size) else {
+        let Ok((version, fresh_version)) = self.tiers.resolve_for_write(path, e_tag, size) else {
             return;
         };
         if pieces.is_empty() {
             return;
         }
-        self.admit_written_version_checked(path, version, pieces)
+        self.admit_written_version_checked(path, version, pieces, fresh_version)
             .await;
     }
 
@@ -81,7 +81,7 @@ impl ObjectCache {
         if pieces.is_empty() || !Self::pieces_match_size(pieces, version.size()) {
             return;
         }
-        self.admit_written_version_checked(path, version, pieces)
+        self.admit_written_version_checked(path, version, pieces, true)
             .await;
     }
 
@@ -90,9 +90,10 @@ impl ObjectCache {
         path: &[u8],
         version: FileVersion,
         index: u32,
+        fresh_version: bool,
     ) -> Option<(Admit, FetchClaim)> {
         let key = BlockKey::new(version.id(), index);
-        if self.tiers.blocks.get(key).is_some() {
+        if !fresh_version && self.tiers.blocks.get(key).is_some() {
             return None;
         }
         let admit = self
@@ -115,6 +116,7 @@ impl ObjectCache {
         path: &[u8],
         version: FileVersion,
         pieces: &[Bytes],
+        fresh_version: bool,
     ) {
         const WRITE_WINDOW_BLOCKS: u32 = 64;
 
@@ -125,7 +127,8 @@ impl ObjectCache {
             return;
         }
         if block_count == 1 {
-            let Some((admit, claim)) = self.claim_write_block(path, version, 0) else {
+            let Some((admit, claim)) = self.claim_write_block(path, version, 0, fresh_version)
+            else {
                 return;
             };
             let mut fetched = FetchedBlocks::for_single_write(self, version, admit, claim);
@@ -148,7 +151,7 @@ impl ObjectCache {
             let mut scheduled = Vec::with_capacity((end_block - first) as usize);
             let mut any_due = false;
             for index in first..end_block {
-                let claimed = self.claim_write_block(path, version, index);
+                let claimed = self.claim_write_block(path, version, index, fresh_version);
                 any_due |= claimed.is_some();
                 scheduled.push(claimed);
             }
