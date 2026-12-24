@@ -52,9 +52,9 @@ on:
         type: string
         default: ""
       regression_threshold:
-        description: Regression alert percentage threshold for paired comparisons
+        description: Uniform percentage override (blank uses 6%, 8% or 10% by metric)
         type: string
-        default: "10"
+        default: ""
       fail_on_regression:
         description: Fail the workflow job when paired comparison detects regressions above threshold
         type: boolean
@@ -586,13 +586,14 @@ jobs:
           BASE_LABEL: ${{ steps.resolve.outputs.base_label }}
           BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
           HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
-          THRESHOLD: ${{ inputs.regression_threshold || '10' }}
+          THRESHOLD: ${{ inputs.regression_threshold }}
           FAIL_ON_REGRESSION: ${{ needs.plan.outputs.fail_on_regression }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -Eeuo pipefail
           rm -f "$RUNNER_TEMP/results/comparison.json" "$RUNNER_TEMP/results/comparison.md"
           extra=()
+          [[ -n "$THRESHOLD" ]] && extra+=(--regression-threshold "$THRESHOLD")
           [[ "$FAIL_ON_REGRESSION" == "true" ]] && extra+=(--fail-on-regression)
           base_display="${BASE_LABEL:-$BASE_SHA}"
           rc=0
@@ -601,7 +602,6 @@ jobs:
             --head "$RUNNER_TEMP/results/head/results.json" \
             --out-md "$RUNNER_TEMP/results/comparison.md" \
             --out-json "$RUNNER_TEMP/results/comparison.json" \
-            --regression-threshold "$THRESHOLD" \
             --base-sha "$base_display" \
             --head-sha "$HEAD_SHA" \
             --run-url "$RUN_URL" \
@@ -622,7 +622,7 @@ jobs:
           ANCHOR_SHA: ${{ steps.resolve.outputs.anchor_sha }}
           SEPARATE_ANCHOR: ${{ steps.resolve.outputs.run_separate_anchor }}
           HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
-          THRESHOLD: ${{ inputs.regression_threshold || '10' }}
+          THRESHOLD: ${{ inputs.regression_threshold }}
           FAIL_ON_REGRESSION: ${{ needs.plan.outputs.fail_on_regression }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -633,6 +633,7 @@ jobs:
             anchor_results="$RUNNER_TEMP/results/anchor/results.json"
           fi
           extra=()
+          [[ -n "$THRESHOLD" ]] && extra+=(--regression-threshold "$THRESHOLD")
           [[ "$FAIL_ON_REGRESSION" == "true" ]] && extra+=(--fail-on-regression)
           anchor_display="${ANCHOR_LABEL:-$ANCHOR_SHA}"
           rc=0
@@ -641,7 +642,6 @@ jobs:
             --head "$RUNNER_TEMP/results/head/results.json" \
             --out-md "$RUNNER_TEMP/results/anchor-drift.md" \
             --out-json "$RUNNER_TEMP/results/anchor-drift.json" \
-            --regression-threshold "$THRESHOLD" \
             --base-sha "$anchor_display" \
             --head-sha "$HEAD_SHA" \
             --run-url "$RUN_URL" \
@@ -697,15 +697,15 @@ jobs:
             regressions="$(jq -r '.regressions' "$RUNNER_TEMP/results/comparison.json")"
             missing="$(jq -r '.missing // 0' "$RUNNER_TEMP/results/comparison.json")"
             gated="$(jq -r '.gated_compared // 0' "$RUNNER_TEMP/results/comparison.json")"
-            threshold="$(jq -r '.threshold_pct' "$RUNNER_TEMP/results/comparison.json")"
-            echo "::error::Paired benchmark comparison failed: ${regressions} regression(s) exceeding ${threshold}% threshold, ${missing} missing benchmark(s), ${gated} gated benchmark(s) compared."
+            threshold="$(jq -r '.threshold_policy // ((.threshold_pct | tostring) + "% threshold")' "$RUNNER_TEMP/results/comparison.json")"
+            echo "::error::Paired benchmark comparison failed: ${regressions} regression(s) (${threshold}), ${missing} missing benchmark(s), ${gated} gated benchmark(s) compared."
           fi
           if [[ "$ANCHOR_FAILED" == "true" && -f "$RUNNER_TEMP/results/anchor-drift.json" ]]; then
             regressions="$(jq -r '.regressions' "$RUNNER_TEMP/results/anchor-drift.json")"
             missing="$(jq -r '.missing // 0' "$RUNNER_TEMP/results/anchor-drift.json")"
             gated="$(jq -r '.gated_compared // 0' "$RUNNER_TEMP/results/anchor-drift.json")"
-            threshold="$(jq -r '.threshold_pct' "$RUNNER_TEMP/results/anchor-drift.json")"
-            echo "::error::Cumulative release-anchor (${ANCHOR_LABEL:-release}) drift check failed: ${regressions} regression(s) exceeding ${threshold}% threshold, ${missing} missing benchmark(s), ${gated} gated benchmark(s) compared."
+            threshold="$(jq -r '.threshold_policy // ((.threshold_pct | tostring) + "% threshold")' "$RUNNER_TEMP/results/anchor-drift.json")"
+            echo "::error::Cumulative release-anchor (${ANCHOR_LABEL:-release}) drift check failed: ${regressions} regression(s) (${threshold}), ${missing} missing benchmark(s), ${gated} gated benchmark(s) compared."
           fi
           exit 1
 
