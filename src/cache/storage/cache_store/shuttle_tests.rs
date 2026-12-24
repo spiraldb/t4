@@ -80,7 +80,7 @@ fn read_fetching(cache: &ObjectCache, file: &CacheableFile<'static>, fill: bool)
     if fill {
         block_on(cache.take_fetched(&mut read, 0..FILE_SIZE, &contents(file.path))).unwrap();
     }
-    cache.tiers.disk().pending.wait_for_idle();
+    cache.wait_for_disk_writes();
     true
 }
 
@@ -118,6 +118,94 @@ fn join_all<T>(handles: impl IntoIterator<Item = thread::JoinHandle<T>>) -> Vec<
         .into_iter()
         .map(|handle| handle.join().unwrap())
         .collect()
+}
+
+fn spawn_retire(cache: &Arc<ObjectCache>) -> thread::JoinHandle<()> {
+    spawn(cache, |cache| {
+        thread::yield_now();
+        cache
+            .tiers
+            .resolve_for_write(b"a", "v2", FILE_SIZE)
+            .unwrap();
+    })
+}
+
+fn assert_retire_racing_old_read(cache: &Arc<ObjectCache>, old: CacheableFile<'static>) {
+    join_all([
+        spawn_retire(cache),
+        spawn(cache, move |cache| {
+            thread::yield_now();
+            read(cache, &old, true);
+        }),
+    ]);
+    cache.wait_for_disk_writes();
+    cache.check_at_rest().unwrap();
+}
+
+#[test]
+fn retire_racing_old_read_keeps_index_consistent() {
+    explore(|| {
+        // A refill of v1 must reuse the same memory chunk that retirement saw.
+        let memory = NonZeroU32::MIN;
+        let policy = Arc::new(ClockPolicy::new(memory, None));
+        let cache = Arc::new(ObjectCache::new(memory, None, policy).unwrap());
+        let old = resolve(&cache, b"a");
+        read(&cache, &old, true);
+        assert_retire_racing_old_read(&cache, old);
+    });
+}
+
+#[test]
+fn retire_racing_old_disk_read_keeps_index_consistent() {
+    explore(|| {
+        // A refill of v1 must reuse the same disk chunk that retirement saw.
+        let (cache, policy) = cache(1, 1);
+        policy.set_admit(Admit::Disk);
+        let old = resolve(&cache, b"a");
+        read(&cache, &old, true);
+        assert!(disk_chunk(&cache, &old).is_some());
+        assert_retire_racing_old_read(&cache, old);
+    });
+}
+
+#[test]
+fn retire_racing_a_move_to_disk_leaves_no_retired_block() {
+    explore(|| {
+        let (cache, _policy) = cache(1, 1);
+        let a = resolve(&cache, b"a");
+        read(&cache, &a, true);
+        let chunk = memory_chunk(&cache, &a).unwrap();
+        let mover = spawn(&cache, move |cache| {
+            cache
+                .tiers
+                .disk()
+                .pending
+                .enqueue(chunk, BlockKey::new(a.version().id(), 0));
+            cache.wait_for_disk_writes();
+        });
+        join_all([mover, spawn_retire(&cache)]);
+        cache.wait_for_disk_writes();
+        cache.check_at_rest().unwrap();
+        assert_eq!(location(&cache, &a), None, "a retired block survived");
+    });
+}
+
+#[test]
+fn retire_racing_a_promotion_leaves_no_retired_block() {
+    explore(|| {
+        let (cache, policy) = cache(1, 1);
+        let a = resolve(&cache, b"a");
+        policy.set_admit(Admit::Disk);
+        read(&cache, &a, true);
+        assert!(disk_chunk(&cache, &a).is_some());
+        policy.set_disk_hit(DiskHit::Promote);
+        policy.set_admit(Admit::Discard);
+        let reader = spawn(&cache, move |cache| read(cache, &a, false));
+        join_all([reader, spawn_retire(&cache)]);
+        cache.wait_for_disk_writes();
+        cache.check_at_rest().unwrap();
+        assert_eq!(location(&cache, &a), None, "a retired block survived");
+    });
 }
 
 #[test]
