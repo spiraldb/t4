@@ -36,10 +36,8 @@ impl PoolInner {
     // Only the last drain token releases the shared table hold and its pool share.
     #[inline]
     fn release_striped_chunk(self: &Arc<Self>, chunk: ChunkId) {
-        self.table.release_shared_hold(chunk);
-        // SAFETY: Promotion added one strong reference before it enabled the stripes.
-        // The pool owns a separate Arc for the duration of this callback.
-        unsafe { Arc::decrement_strong_count(Arc::as_ptr(self)) };
+        // SAFETY: The last drain token owns the donation. The caller holds another Arc.
+        unsafe { PinnedMemorySlice::unpin(Arc::as_ptr(self), chunk) };
     }
 
     fn drain_chunk(self: &Arc<Self>, chunk: ChunkId) {
@@ -107,7 +105,9 @@ impl MemoryPool {
         block: BlockKey,
     ) -> Option<MemoryChunkReader<'_>> {
         let inner = &self.inner;
-        let acquired = inner.caller_pins.try_acquire_striped(
+        let stripe = CallerPins::current_stripe();
+        let acquired = inner.caller_pins.try_acquire_striped_on(
+            stripe,
             chunk,
             block,
             |c| inner.table.has_published_flag(c),
@@ -123,7 +123,7 @@ impl MemoryPool {
                 },
             });
         }
-        self.read_from_table(chunk, block)
+        self.read_from_table_on_stripe(chunk, block, stripe as u8)
     }
 
     pub(in crate::cache) fn read_from_table(
@@ -131,11 +131,21 @@ impl MemoryPool {
         chunk: ChunkId,
         block: BlockKey,
     ) -> Option<MemoryChunkReader<'_>> {
+        self.read_from_table_on_stripe(chunk, block, CallerPins::current_stripe() as u8)
+    }
+
+    fn read_from_table_on_stripe(
+        &self,
+        chunk: ChunkId,
+        block: BlockKey,
+        stripe: u8,
+    ) -> Option<MemoryChunkReader<'_>> {
         let inner = &self.inner;
-        Some(MemoryChunkReader {
+        Some(MemoryChunkReader::from_table_on_stripe(
             inner,
-            hold: ReaderHold::Table(inner.table.pin_block(chunk, block)?),
-        })
+            inner.table.pin_block(chunk, block)?,
+            stripe,
+        ))
     }
 
     pub(in crate::cache) fn pin_for_eviction(
@@ -143,10 +153,10 @@ impl MemoryPool {
         chunk: ChunkId,
     ) -> Option<MemoryChunkReader<'_>> {
         let inner = &self.inner;
-        Some(MemoryChunkReader {
+        Some(MemoryChunkReader::from_table(
             inner,
-            hold: ReaderHold::Table(inner.table.pin(chunk)?),
-        })
+            inner.table.pin(chunk)?,
+        ))
     }
 }
 
@@ -181,10 +191,7 @@ impl<'pool> MemoryChunkWriter<'pool> {
 
     #[cfg(test)]
     pub(in crate::cache) fn publish(self, block: BlockKey) -> MemoryChunkReader<'pool> {
-        MemoryChunkReader {
-            inner: self.inner,
-            hold: ReaderHold::Table(self.lease.publish(block)),
-        }
+        MemoryChunkReader::from_table(self.inner, self.lease.publish(block))
     }
 
     pub(in crate::cache) fn lend_for_read(
@@ -247,21 +254,20 @@ impl<'pool> LentMemoryChunk<'pool> {
             "a lent chunk publishes with its lent page length"
         );
         drop(filled);
-        MemoryChunkReader {
-            inner: self.inner,
-            hold: ReaderHold::Table(self.lease.publish_with_len(block, self.len)),
-        }
+        MemoryChunkReader::from_table(self.inner, self.lease.publish_with_len(block, self.len))
     }
 }
 
 enum ReaderHold<'pool> {
-    Table(ChunkPin<'pool>),
+    Table {
+        pin: ChunkPin<'pool>,
+        stripe: u8,
+    },
     Striped {
         chunk: ChunkId,
         block: BlockKey,
         stripe: u8,
     },
-    Taken,
 }
 
 pub(in crate::cache) struct MemoryChunkReader<'pool> {
@@ -269,22 +275,39 @@ pub(in crate::cache) struct MemoryChunkReader<'pool> {
     hold: ReaderHold<'pool>,
 }
 
+impl<'pool> MemoryChunkReader<'pool> {
+    #[inline]
+    fn from_table(inner: &'pool Arc<PoolInner>, pin: ChunkPin<'pool>) -> Self {
+        Self::from_table_on_stripe(inner, pin, CallerPins::current_stripe() as u8)
+    }
+
+    #[inline]
+    fn from_table_on_stripe(
+        inner: &'pool Arc<PoolInner>,
+        pin: ChunkPin<'pool>,
+        stripe: u8,
+    ) -> Self {
+        Self {
+            inner,
+            hold: ReaderHold::Table { pin, stripe },
+        }
+    }
+}
+
 impl MemoryChunkReader<'_> {
     #[inline]
     pub(in crate::cache) fn chunk(&self) -> ChunkId {
         match &self.hold {
-            ReaderHold::Table(pin) => pin.chunk(),
+            ReaderHold::Table { pin, .. } => pin.chunk(),
             ReaderHold::Striped { chunk, .. } => *chunk,
-            ReaderHold::Taken => unreachable!("live reader holds a chunk"),
         }
     }
 
     #[inline]
     pub(in crate::cache) fn block(&self) -> BlockKey {
         match &self.hold {
-            ReaderHold::Table(pin) => pin.block(),
+            ReaderHold::Table { pin, .. } => pin.block(),
             ReaderHold::Striped { block, .. } => *block,
-            ReaderHold::Taken => unreachable!("live reader holds a chunk"),
         }
     }
 
@@ -295,12 +318,11 @@ impl MemoryChunkReader<'_> {
     ) -> AlignedBuf {
         let chunk = self.chunk();
         let (hold, len): (OwnedChunkHold<MemoryPool>, NonZeroU32) = match &self.hold {
-            ReaderHold::Table(pin) => (pin.hold_owned(pool), pin.initialized_len()),
+            ReaderHold::Table { pin, .. } => (pin.hold_owned(pool), pin.initialized_len()),
             ReaderHold::Striped { .. } => (
                 self.inner.table.hold_owned_pinned(chunk, pool),
                 self.inner.table.initialized_len(chunk),
             ),
-            ReaderHold::Taken => unreachable!("live reader holds a chunk"),
         };
         let start = self.inner.memory.chunk_start(chunk);
         // SAFETY: page-aligned whole pages; `hold` keeps it unfreed and mapped; nothing writes it.
@@ -319,77 +341,10 @@ impl MemoryChunkReader<'_> {
     /// caller-pin budget allows; otherwise gives `self` back so the caller can copy.
     #[inline]
     pub(in crate::cache) fn try_into_bytes(
-        mut self,
-        pool: &Arc<MemoryPool>,
+        self,
         range: Range<usize>,
     ) -> std::result::Result<Bytes, Self> {
-        assert!(
-            range.start <= range.end && range.end <= BLOCK_SIZE,
-            "{range:?} lies within a chunk"
-        );
-        if range.is_empty() {
-            return Ok(Bytes::new());
-        }
-        assert!(
-            Arc::ptr_eq(self.inner, &pool.inner),
-            "a hold names the tier its chunk is in"
-        );
-        let (chunk, stripe) = match std::mem::replace(&mut self.hold, ReaderHold::Taken) {
-            ReaderHold::Striped { chunk, stripe, .. } => (chunk, stripe),
-            ReaderHold::Table(pin) => match self.promote_table_pin(pin) {
-                Ok(promoted) => promoted,
-                Err(pin) => {
-                    self.hold = ReaderHold::Table(pin);
-                    return Err(self);
-                }
-            },
-            ReaderHold::Taken => unreachable!("live reader holds a chunk"),
-        };
-        let slice = PinnedMemorySlice {
-            raw_arc: Arc::as_ptr(self.inner),
-            chunk,
-            stripe,
-            offset: range.start as u32,
-            len: (range.end - range.start) as u32,
-        };
-        Ok(Bytes::from_owner(slice))
-    }
-
-    #[cold]
-    fn promote_table_pin<'p>(
-        &self,
-        pin: ChunkPin<'p>,
-    ) -> std::result::Result<(ChunkId, u8), ChunkPin<'p>> {
-        let chunk = pin.chunk();
-        let block = pin.block();
-        let stripe_idx = CallerPins::current_stripe();
-        let outcome = self.inner.caller_pins.try_promote_or_join(
-            chunk,
-            block,
-            stripe_idx,
-            |c| self.inner.table.has_published_flag(c),
-            |_| {
-                // SAFETY: The borrowed Arc keeps the allocation live. The chunk owns
-                // one extra reference until its last drain token returns.
-                unsafe { Arc::increment_strong_count(Arc::as_ptr(self.inner)) };
-            },
-            |c| self.inner.release_striped_chunk(c),
-        );
-        match outcome {
-            PromoteOutcome::AdoptedUnstriped => {
-                std::mem::forget(pin);
-                Ok((chunk, CallerPins::UNSTRIPED_SLICE))
-            }
-            PromoteOutcome::AdoptedAndStriped { stripe } => {
-                std::mem::forget(pin);
-                Ok((chunk, stripe))
-            }
-            PromoteOutcome::JoinedExisting { stripe } => {
-                drop(pin);
-                Ok((chunk, stripe))
-            }
-            PromoteOutcome::Exhausted => Err(pin),
-        }
+        PinnedMemorySlice::try_pin(self, range)
     }
 
     pub(in crate::cache) fn unpublish(&self) -> bool {
@@ -411,52 +366,113 @@ impl Drop for MemoryChunkReader<'_> {
     }
 }
 
-/// Keeps a memory chunk pinned and its pool mapped while a caller holds a zero-copy `Bytes`.
+/// An unstriped slice owns one table pin and one pool share.
+/// All stripes of a chunk share a single donation until the last drain token returns.
 struct PinnedMemorySlice {
-    raw_arc: *const PoolInner,
+    raw: *const PoolInner,
     chunk: ChunkId,
     stripe: u8,
     offset: u32,
     len: u32,
 }
 
-// SAFETY: `raw_arc` carries a keepalive share of `Arc<PoolInner>`, and `PoolInner: Send + Sync`.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<PinnedMemorySlice>() == 24);
+
+// SAFETY: The pin keeps the pool live and excludes writers. PoolInner is Send + Sync.
 unsafe impl Send for PinnedMemorySlice {}
 unsafe impl Sync for PinnedMemorySlice {}
+
+impl PinnedMemorySlice {
+    #[inline]
+    fn try_pin(
+        reader: MemoryChunkReader<'_>,
+        range: Range<usize>,
+    ) -> std::result::Result<Bytes, MemoryChunkReader<'_>> {
+        assert!(
+            range.start <= range.end && range.end <= BLOCK_SIZE,
+            "{range:?} lies within a chunk"
+        );
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
+        let raw = Arc::as_ptr(reader.inner);
+        let chunk = reader.chunk();
+        let (stripe, donate) = match &reader.hold {
+            ReaderHold::Striped { stripe, .. } => (*stripe, true),
+            ReaderHold::Table { pin, stripe } => {
+                match Self::promote(reader.inner, pin, usize::from(*stripe)) {
+                    PromoteOutcome::AdoptedUnstriped => (CallerPins::UNSTRIPED_SLICE, true),
+                    PromoteOutcome::AdoptedAndStriped { stripe } => (stripe, true),
+                    PromoteOutcome::JoinedExisting { stripe } => (stripe, false),
+                    PromoteOutcome::Exhausted => return Err(reader),
+                }
+            }
+        };
+        // Only a join leaves a temporary table pin for the reader to release.
+        if donate {
+            std::mem::forget(reader);
+        } else {
+            drop(reader);
+        }
+        Ok(Bytes::from_owner(Self {
+            raw,
+            chunk,
+            stripe,
+            offset: range.start as u32,
+            len: (range.end - range.start) as u32,
+        }))
+    }
+
+    #[cold]
+    fn promote(inner: &Arc<PoolInner>, pin: &ChunkPin<'_>, stripe: usize) -> PromoteOutcome {
+        inner.caller_pins.try_promote_or_join(
+            pin.chunk(),
+            pin.block(),
+            stripe,
+            |c| inner.table.has_published_flag(c),
+            |_| {
+                // Publish the pool share before any stripe can accept readers.
+                let _ = Arc::into_raw(Arc::clone(inner));
+            },
+            |c| inner.release_striped_chunk(c),
+        )
+    }
+
+    /// # Safety
+    /// The caller must own the donation for this chunk. The returned share
+    /// must stay alive until all access to the pool ends.
+    unsafe fn unpin(raw: *const PoolInner, chunk: ChunkId) -> Arc<PoolInner> {
+        // SAFETY: Each adoption transfers one Arc and one table pin.
+        let inner = unsafe { Arc::from_raw(raw) };
+        inner.table.release_shared_hold(chunk);
+        inner
+    }
+}
 
 impl Drop for PinnedMemorySlice {
     #[inline]
     fn drop(&mut self) {
-        let raw = self.raw_arc;
+        let raw = self.raw;
         if self.stripe == CallerPins::UNSTRIPED_SLICE {
-            // SAFETY: `AdoptedUnstriped` gave this slice its own `ChunkTable` hold and its own
-            // `Arc<PoolInner>` strong reference, so `raw` stays valid until `decrement_strong_count`.
+            // SAFETY: This slice owns the donation and the unstriped token.
             unsafe {
-                (*raw).table.release_shared_hold(self.chunk);
-                CallerPins::release_unstriped_raw(&raw const (*raw).caller_pins, self.chunk);
-                Arc::decrement_strong_count(raw);
+                let inner = Self::unpin(raw, self.chunk);
+                CallerPins::release_unstriped_raw(&inner.caller_pins, self.chunk);
             }
             return;
         }
-        let mut last = false;
-        // SAFETY: Our striped hold (and any transferred drain token) keeps `raw` alive up to the
-        // synchronizing atomic release inside `release_striped_raw`, and `on_unpin` runs only on
-        // the single thread that consumes the final drain token before `decrement_strong_count`.
+
+        // SAFETY: A nonfinal decrement can free the pool on another thread.
+        // Keep only raw pointers across it. The final drain holds the returned
+        // share until the phase and token updates finish.
         unsafe {
             CallerPins::release_striped_raw(
                 &raw const (*raw).caller_pins,
                 self.stripe,
                 self.chunk,
-                |c| {
-                    (*raw).table.release_shared_hold(c);
-                    last = true;
-                },
+                |chunk| Self::unpin(raw, chunk),
             );
-        }
-        if last {
-            // SAFETY: The last drain token consumes the reference from promotion.
-            // All pool accesses above finished before this can free the allocation.
-            unsafe { Arc::decrement_strong_count(raw) };
         }
     }
 }
@@ -464,9 +480,9 @@ impl Drop for PinnedMemorySlice {
 impl AsRef<[u8]> for PinnedMemorySlice {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: `chunk`'s striped hold keeps `PoolInner` mapped and `chunk` pinned against reuse
-        // after observing its publish; `offset..offset + len <= BLOCK_SIZE`.
-        let inner = unsafe { &*self.raw_arc };
+        // SAFETY: The pin keeps the pool mapped and the chunk immutable.
+        // `try_pin` checked the range against BLOCK_SIZE.
+        let inner = unsafe { &*self.raw };
         let start = inner.memory.chunk_start(self.chunk);
         unsafe {
             std::slice::from_raw_parts(start.add(self.offset as usize).as_ptr(), self.len as usize)
@@ -663,11 +679,11 @@ mod tests {
         writer.bytes_mut()[0] = 77;
         let reader = writer.publish(block);
         let chunk = reader.chunk();
-        let unstriped = reader.try_into_bytes(&pool, 0..1).ok().unwrap();
+        let unstriped = reader.try_into_bytes(0..1).ok().unwrap();
         let bytes = pool
             .read(chunk, block)
             .unwrap()
-            .try_into_bytes(&pool, 0..1)
+            .try_into_bytes(0..1)
             .ok()
             .unwrap();
         drop(unstriped);
@@ -676,42 +692,63 @@ mod tests {
     }
 
     fn enable_stripe(pool: &Arc<MemoryPool>, chunk: ChunkId, block: BlockKey, stripe: usize) {
-        let inner = &pool.inner;
-        let pin = inner
-            .table
-            .pin_block(chunk, block)
-            .expect("chunk remains published during setup");
-        let outcome = inner.caller_pins.try_promote_or_join(
-            chunk,
-            block,
-            stripe,
-            |c| inner.table.has_published_flag(c),
-            |_| unsafe { Arc::increment_strong_count(Arc::as_ptr(inner)) },
-            |c| inner.release_striped_chunk(c),
+        let reader = pool
+            .read_from_table_on_stripe(chunk, block, stripe as u8)
+            .unwrap();
+        drop(
+            reader
+                .try_into_bytes(0..1)
+                .ok()
+                .expect("stripe setup must succeed"),
         );
-        match outcome {
-            PromoteOutcome::AdoptedUnstriped => {
-                std::mem::forget(pin);
-                inner.table.release_shared_hold(chunk);
-                unsafe {
-                    CallerPins::release_unstriped_raw(&raw const inner.caller_pins, chunk);
-                    Arc::decrement_strong_count(Arc::as_ptr(inner));
-                }
-            }
-            PromoteOutcome::AdoptedAndStriped { stripe: s } => {
-                std::mem::forget(pin);
-                inner
-                    .caller_pins
-                    .release_striped(s, chunk, |c| inner.release_striped_chunk(c));
-            }
-            PromoteOutcome::JoinedExisting { stripe: s } => {
-                drop(pin);
-                inner
-                    .caller_pins
-                    .release_striped(s, chunk, |c| inner.release_striped_chunk(c));
-            }
-            PromoteOutcome::Exhausted => panic!("stripe setup join must succeed"),
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn promotion_across_stack_pages_enables_the_stripe_probed_by_read() {
+        #[inline(never)]
+        fn pin_across_stack_pages(reader: MemoryChunkReader<'_>, pages: usize) -> Bytes {
+            let page = std::hint::black_box([0u8; PAGE_SIZE]);
+            let bytes = if pages == 0 {
+                reader.try_into_bytes(0..1).ok().unwrap()
+            } else {
+                pin_across_stack_pages(reader, pages - 1)
+            };
+            std::hint::black_box(&page);
+            bytes
         }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let pool = Arc::new(pool(2));
+            let block = BlockKey::new(FileVersionId::new(1), 0);
+            let chunk = publish(&pool, block);
+            drop(
+                pool.read(chunk, block)
+                    .unwrap()
+                    .try_into_bytes(0..1)
+                    .ok()
+                    .unwrap(),
+            );
+
+            for depth in 1..=3 {
+                pool.inner.drain_chunk(chunk);
+                let reader = pool.read(chunk, block).unwrap();
+                let ReaderHold::Table {
+                    stripe: probed_stripe,
+                    ..
+                } = reader.hold
+                else {
+                    panic!("drained chunk must take a table hold");
+                };
+                let slice = pin_across_stack_pages(reader, depth);
+                let next = read_after_probe(&pool, chunk, block, usize::from(probed_stripe));
+                assert!(
+                    next.is_some(),
+                    "promotion {depth} stack pages deeper must enable the stripe probed by read()"
+                );
+                drop((slice, next));
+            }
+        });
     }
 
     // Resume a reader that saw STRIPE_ENABLED before a possible eviction.
@@ -737,7 +774,7 @@ mod tests {
                 stripe,
             },
         };
-        Some(reader.try_into_bytes(pool, 0..1).ok().unwrap())
+        Some(reader.try_into_bytes(0..1).ok().unwrap())
     }
 
     #[test]
@@ -850,11 +887,11 @@ mod tests {
             let chunk = reader.chunk();
             // First zero-copy slice adopts `UNSTRIPED_SLICE`; second promotes `chunk` to `STRIPED`
             // while sharing the single budget token and holding separate `Arc<PoolInner>` shares.
-            let unstriped = reader.try_into_bytes(&pool, 0..1).ok().unwrap();
+            let unstriped = reader.try_into_bytes(0..1).ok().unwrap();
             let striped = pool
                 .read(chunk, block)
                 .unwrap()
-                .try_into_bytes(&pool, 0..1)
+                .try_into_bytes(0..1)
                 .ok()
                 .unwrap();
             let inner = Arc::downgrade(&pool.inner);
@@ -883,7 +920,7 @@ mod tests {
             writer.bytes_mut()[0] = 0x11;
             let reader_a = writer.publish(block_a);
             let chunk_a = reader_a.chunk();
-            let unstriped_a = reader_a.try_into_bytes(&pool, 0..1).ok().unwrap();
+            let unstriped_a = reader_a.try_into_bytes(0..1).ok().unwrap();
             // Unpublish `chunk_a` so `unstriped_a` owns the last `ChunkTable` hold on `chunk_a`.
             assert!(pool.pin_for_eviction(chunk_a).unwrap().unpublish());
 
@@ -897,7 +934,7 @@ mod tests {
                     assert_eq!(reused.lease.chunk(), chunk_a);
                     reused.bytes_mut()[0] = 0x22;
                     let reader_b = reused.publish(block_b);
-                    if let Ok(slice_b) = reader_b.try_into_bytes(&mover, 0..1) {
+                    if let Ok(slice_b) = reader_b.try_into_bytes(0..1) {
                         assert_eq!(&slice_b[..], &[0x22]);
                     }
                 }
@@ -972,6 +1009,39 @@ mod tests {
     }
 
     #[test]
+    fn table_held_reader_joining_striped_chunk_releases_its_table_pin_and_pool_share() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let pool = pool(2);
+            let block = BlockKey::new(FileVersionId::new(1), 0);
+            let chunk = publish(&pool, block);
+
+            // First zero-copy read warms the chunk as `AdoptedUnstriped`.
+            let unstriped = pool
+                .read(chunk, block)
+                .unwrap()
+                .try_into_bytes(0..64)
+                .ok()
+                .unwrap();
+            drop(unstriped);
+
+            // Acquire two table-pinned readers before either promotes to `STRIPED`: the first
+            // wins `AdoptedAndStriped`, and the second hits `JoinedExisting` (which must release
+            // its own temporary `ChunkPin` rather than leaking a table hold).
+            let r1 = pool.read_from_table(chunk, block).unwrap();
+            let r2 = pool.read_from_table(chunk, block).unwrap();
+            let s1 = r1.try_into_bytes(0..64).ok().unwrap();
+            let s2 = r2.try_into_bytes(0..64).ok().unwrap();
+            assert_eq!(Arc::strong_count(&pool.inner), 2);
+
+            assert!(pool.pin_for_eviction(chunk).unwrap().unpublish());
+            assert_eq!(pool.free_count(), 1, "chunk stays held while slices live");
+            drop((s1, s2));
+            assert_eq!(pool.free_count(), 2, "all table holds released after drain");
+            assert_eq!(Arc::strong_count(&pool.inner), 1);
+        });
+    }
+
+    #[test]
     fn try_into_bytes_is_zero_copy_releases_pin_on_drop_and_falls_back_at_limit() {
         crate::io::test_schedule::TestSchedule::once(|| {
             let pool = Arc::new(pool(2));
@@ -987,7 +1057,7 @@ mod tests {
 
             let reader_a = pool.read(chunk_a, block_a).unwrap();
             let bytes_a = reader_a
-                .try_into_bytes(&pool, offset..offset + len)
+                .try_into_bytes(offset..offset + len)
                 .ok()
                 .expect("first chunk fits within pin limit");
             assert_eq!(bytes_a.as_ptr() as usize, pool.chunk_addr(chunk_a) + offset);
@@ -998,7 +1068,7 @@ mod tests {
             // A second zero-copy slice of the same chunk shares its caller-pin slot.
             let reader_a2 = pool.read(chunk_a, block_a).unwrap();
             let bytes_a2 = reader_a2
-                .try_into_bytes(&pool, 100..200)
+                .try_into_bytes(100..200)
                 .ok()
                 .expect("same chunk reuses its slot");
             assert_eq!(bytes_a2.as_ptr() as usize, pool.chunk_addr(chunk_a) + 100);
@@ -1007,7 +1077,7 @@ mod tests {
             // On a 2-chunk pool, the second chunk must stay evictable so try_into_bytes falls back.
             let reader_b = pool.read(chunk_b, block_b).unwrap();
             let returned_b = reader_b
-                .try_into_bytes(&pool, 0..64)
+                .try_into_bytes(0..64)
                 .expect_err("pin budget reserves one chunk for eviction");
             assert!(holds_its_block(&returned_b));
             drop(returned_b);
@@ -1033,7 +1103,7 @@ mod tests {
             let bytes_b = pool
                 .read(chunk_b, block_b)
                 .unwrap()
-                .try_into_bytes(&pool, 0..64)
+                .try_into_bytes(0..64)
                 .ok()
                 .expect("chunk_b now fits within pin limit");
             assert!(pool.pin_for_eviction(chunk_b).unwrap().unpublish());

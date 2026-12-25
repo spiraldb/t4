@@ -253,6 +253,7 @@ pub(super) struct CallerPins {
     ctrls: Box<[ChunkCtrl]>,
     free_tokens: AtomicU32,
     reclaim_cursor: AtomicU32,
+    reclaim_stride: u32,
     limit: u32,
 }
 
@@ -273,7 +274,24 @@ impl CallerPins {
             ctrls: (0..chunk_count).map(|_| ChunkCtrl::new()).collect(),
             free_tokens: AtomicU32::new(limit),
             reclaim_cursor: AtomicU32::new(0),
+            reclaim_stride: Self::reclaim_stride(chunk_count),
             limit,
+        }
+    }
+
+    // Start near the golden ratio conjugate to spread each window across the pool.
+    // A coprime step visits every chunk before it repeats.
+    fn reclaim_stride(count: u32) -> u32 {
+        let mut stride = ((u64::from(count) * 0x9e37_79b9) >> 32).max(1) as u32;
+        loop {
+            let (mut a, mut b) = (count, stride);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            if a == 1 {
+                return stride;
+            }
+            stride += 1;
         }
     }
 
@@ -336,6 +354,7 @@ impl CallerPins {
 
     /// Fast path for `MemoryPool::read`: acquires a stripe-local hold on `chunk` for `block` with
     /// zero shared cache-line writes when `chunk` is already in `STRIPED` mode.
+    #[cfg(test)]
     #[inline]
     pub(super) fn try_acquire_striped(
         &self,
@@ -348,7 +367,7 @@ impl CallerPins {
     }
 
     #[inline]
-    fn try_acquire_striped_on(
+    pub(super) fn try_acquire_striped_on(
         &self,
         stripe_idx: usize,
         chunk: ChunkId,
@@ -438,21 +457,20 @@ impl CallerPins {
         unsafe { Self::release_striped_raw(self, stripe, chunk, on_unpin) };
     }
 
-    /// Raw-pointer variant of [`Self::release_striped`] for `PinnedMemorySlice::drop`, avoiding
-    /// any stack-protected `&CallerPins` or `&PoolInner` borrow across the non-last drain
-    /// decrement when the winning slice concurrently drops the final `Arc<PoolInner>`.
+    /// `PinnedMemorySlice::drop` uses raw pointers because another thread can free the
+    /// pool after a nonfinal decrement. No reference to the pool can span that step.
     ///
     /// # Safety
     ///
-    /// `this` must point to a live `CallerPins` owning one active hold on `(stripe, chunk)`, and
-    /// must remain valid until either the hold decrement observes a non-final state or `on_unpin`
-    /// and the post-unpin phase/token updates return on the final drain token.
+    /// `this` must point to a live `CallerPins` with one hold on `(stripe, chunk)`.
+    /// On the final drain, the caller or the return value of `on_unpin` must
+    /// keep the pool alive through the phase and token updates.
     #[inline]
-    pub(super) unsafe fn release_striped_raw(
+    pub(super) unsafe fn release_striped_raw<Keepalive>(
         this: *const Self,
         stripe: u8,
         chunk: ChunkId,
-        on_unpin: impl FnOnce(ChunkId),
+        on_unpin: impl FnOnce(ChunkId) -> Keepalive,
     ) {
         // SAFETY: Our active stripe hold keeps `PoolInner` and `CallerPins` alive until the
         // `word.update` CAS below releases that hold.
@@ -470,10 +488,10 @@ impl CallerPins {
     }
 
     #[cold]
-    unsafe fn complete_stripe_drain_raw(
+    unsafe fn complete_stripe_drain_raw<Keepalive>(
         this: *const Self,
         chunk: ChunkId,
-        on_unpin: impl FnOnce(ChunkId),
+        on_unpin: impl FnOnce(ChunkId) -> Keepalive,
     ) {
         // SAFETY: Our drain token in `pending_drains` keeps `CallerPins` and `ctrls` alive until
         // the `fetch_sub` below; form only raw pointers so no reference protector outlives a
@@ -481,9 +499,8 @@ impl CallerPins {
         let ctrl: *const ChunkCtrl = unsafe { &raw const (*this).ctrls[chunk.index() as usize] };
         let pending_drains: *const AtomicU32 = unsafe { &raw const (*ctrl).pending_drains };
         if unsafe { &*pending_drains }.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // SAFETY: Winning the final drain token grants exclusive ownership of the chunk's
-            // promotion keepalive until `PinnedMemorySlice::drop` decrements `Arc<PoolInner>`.
-            on_unpin(chunk);
+            // SAFETY: The final drain token owns the pool share through the token updates.
+            let _keepalive = on_unpin(chunk);
             if unsafe { Self::finish_striped_drain_raw(ctrl) } {
                 unsafe { &(*this).free_tokens }.fetch_add(1, Ordering::Release);
             }
@@ -569,28 +586,14 @@ impl CallerPins {
                     return PromoteOutcome::Exhausted;
                 }
                 ChunkCtrl::UNSTRIPED => {
-                    if ctrl.token_owners.load(Ordering::Relaxed) == 0
-                        && self.free_tokens.load(Ordering::Acquire) == 0
-                        && !self.has_idle_in_next_window(chunk)
-                    {
-                        // Re-check with `Acquire` after observing `free_tokens == 0`: if a sibling
-                        // promoter concurrently consumed the last token for this same chunk, its
-                        // `UNSTRIPED -> ENABLING` transition happened-before the token CAS, so we
-                        // loop and join its stripe instead of returning `Exhausted`.
-                        if ctrl.phase.load(Ordering::Acquire) != ChunkCtrl::UNSTRIPED
-                            || ctrl.token_owners.load(Ordering::Acquire) != 0
-                        {
-                            continue;
-                        }
-                        return PromoteOutcome::Exhausted;
-                    }
+                    // Only the winner of ENABLING probes for a donor; a sibling retries and joins.
                     if ctrl
                         .phase
                         .compare_exchange(
                             ChunkCtrl::UNSTRIPED,
                             ChunkCtrl::ENABLING,
                             Ordering::Acquire,
-                            Ordering::Relaxed,
+                            Ordering::Acquire,
                         )
                         .is_err()
                     {
@@ -599,7 +602,7 @@ impl CallerPins {
                     if !ctrl.warmed.load(Ordering::Relaxed)
                         && ctrl.token_owners.load(Ordering::Acquire) == 0
                     {
-                        if !self.try_reserve_token(chunk, &on_unpin) {
+                        if !self.try_reserve_token(&on_unpin) {
                             ctrl.phase.store(ChunkCtrl::UNSTRIPED, Ordering::Release);
                             return PromoteOutcome::Exhausted;
                         }
@@ -619,7 +622,7 @@ impl CallerPins {
                         )
                         .is_ok();
                     if !shared_token {
-                        if !self.try_reserve_token(chunk, &on_unpin) {
+                        if !self.try_reserve_token(&on_unpin) {
                             ctrl.phase.store(ChunkCtrl::UNSTRIPED, Ordering::Release);
                             return PromoteOutcome::Exhausted;
                         }
@@ -721,11 +724,8 @@ impl CallerPins {
         ctrl.pending_drains.fetch_sub(1, Ordering::AcqRel) == 1
     }
 
-    fn try_reserve_token(&self, for_chunk: ChunkId, on_unpin: &impl Fn(ChunkId)) -> bool {
-        if self.try_take_free_token() {
-            return true;
-        }
-        self.try_reclaim_idle_chunk(for_chunk, on_unpin)
+    fn try_reserve_token(&self, on_unpin: &impl Fn(ChunkId)) -> bool {
+        self.try_take_free_token() || self.try_reclaim_idle_chunk(on_unpin)
     }
 
     fn try_take_free_token(&self) -> bool {
@@ -744,31 +744,27 @@ impl CallerPins {
         false
     }
 
-    /// Reclaims one parked budget token from an idle `STRIPED` chunk (`count == 0` across all
-    /// stripes), unpinning that donor chunk in `ChunkTable` before reusing its budget token.
-    fn try_reclaim_idle_chunk(&self, skip: ChunkId, on_unpin: &impl Fn(ChunkId)) -> bool {
-        let len = self.ctrls.len();
-        if len <= 1 {
-            return self.try_take_free_token();
-        }
-        // Bound the work before a copy fallback. The next attempt probes the next window.
-        let window = len.min(16);
-        let mut candidate_idx = self
-            .reclaim_cursor
-            .fetch_add(window as u32, Ordering::Relaxed) as usize
-            % len;
-        let skip_idx = skip.index() as usize;
-        for _ in 0..window {
-            let idx = candidate_idx;
-            candidate_idx += 1;
-            if candidate_idx == len {
-                candidate_idx = 0;
+    // The cursor counts probes. Map each window into the same permutation.
+    fn reclaim_window(&self) -> impl Iterator<Item = ChunkId> {
+        let len = self.ctrls.len() as u64;
+        let window = len.min(16) as u32;
+        let start = self.reclaim_cursor.fetch_add(window, Ordering::Relaxed);
+        let stride = u64::from(self.reclaim_stride);
+        let mut index = u64::from(start) * stride % len;
+        (0..window).map(move |_| {
+            let chunk = ChunkId::new(index as u32);
+            index += stride;
+            if index >= len {
+                index -= len;
             }
-            if idx == skip_idx {
-                continue;
-            }
-            let candidate = ChunkId::new(idx as u32);
-            let ctrl = &self.ctrls[idx];
+            chunk
+        })
+    }
+
+    /// The target stays in `ENABLING` and cannot donate its own token.
+    fn try_reclaim_idle_chunk(&self, on_unpin: &impl Fn(ChunkId)) -> bool {
+        for candidate in self.reclaim_window() {
+            let ctrl = &self.ctrls[candidate.index() as usize];
             if ctrl.phase.load(Ordering::Acquire) != ChunkCtrl::STRIPED {
                 continue;
             }
@@ -801,40 +797,6 @@ impl CallerPins {
             // token when that reader drops. Keep scanning for a genuinely idle chunk.
         }
         self.try_take_free_token()
-    }
-
-    fn has_idle_in_next_window(&self, skip: ChunkId) -> bool {
-        let len = self.ctrls.len();
-        if len <= 1 {
-            return self.free_tokens.load(Ordering::Acquire) > 0;
-        }
-        let window = len.min(16);
-        let mut candidate_idx = if len <= window {
-            0
-        } else {
-            self.reclaim_cursor.load(Ordering::Relaxed) as usize % len
-        };
-        let skip_idx = skip.index() as usize;
-        for _ in 0..window {
-            let idx = candidate_idx;
-            candidate_idx += 1;
-            if candidate_idx == len {
-                candidate_idx = 0;
-            }
-            if idx != skip_idx {
-                let ctrl = &self.ctrls[idx];
-                if ctrl.phase.load(Ordering::Relaxed) == ChunkCtrl::STRIPED
-                    && self.appears_idle(ChunkId::new(idx as u32), ctrl)
-                {
-                    return true;
-                }
-            }
-        }
-        if len > window {
-            self.reclaim_cursor
-                .fetch_add(window as u32, Ordering::Relaxed);
-        }
-        self.free_tokens.load(Ordering::Acquire) > 0
     }
 
     fn appears_idle(&self, chunk: ChunkId, ctrl: &ChunkCtrl) -> bool {
@@ -1020,10 +982,27 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_windows_visit_each_chunk_before_the_first_repeat() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            for count in [2, 7, 16, 17, 20, 255, 256, 257] {
+                let pins = CallerPins::new(count);
+                let mut seen = vec![false; count as usize];
+                let mut probes = std::iter::repeat_with(|| pins.reclaim_window()).flatten();
+                for chunk in probes.by_ref().take(count as usize) {
+                    let slot = &mut seen[chunk.index() as usize];
+                    assert!(!*slot, "repeated {chunk:?} in pool of {count}");
+                    *slot = true;
+                }
+                assert_eq!(probes.next(), Some(ChunkId::new(0)));
+            }
+        });
+    }
+
+    #[test]
     fn reclaim_probes_one_window_per_attempt() {
         crate::io::test_schedule::TestSchedule::once(|| {
-            let pins = CallerPins::new(20);
-            let holds: Vec<_> = (0..20).map(|_| AtomicU32::new(0)).collect();
+            let pins = CallerPins::new(256);
+            let holds: Vec<_> = (0..256).map(|_| AtomicU32::new(0)).collect();
             let mut active = Vec::new();
             for id in 0..pins.limit() {
                 let chunk = ChunkId::new(id);
@@ -1032,16 +1011,55 @@ mod tests {
                 release_for_test(&pins, first, chunk, &holds);
                 active.push((chunk, second));
             }
-            let (donor, stripe) = active.pop().unwrap();
-            release_for_test(&pins, stripe, donor, &holds);
-
-            let target = ChunkId::new(19);
+            let target = ChunkId::new(255);
+            assert_eq!(pins.pinned_chunks(), 224);
+            assert_eq!(pins.free_tokens.load(Ordering::Acquire), 0);
             assert!(acquire_for_test(&pins, target, &holds).is_none());
-            assert_eq!(holds[donor.index() as usize].load(Ordering::Acquire), 1);
+            assert_eq!(pins.reclaim_cursor.load(Ordering::Relaxed), 16);
+
+            // Chunk zero comes just after the last window of the permutation.
+            pins.reclaim_cursor.store(256 - 16, Ordering::Relaxed);
+            let (donor, stripe) = active.swap_remove(0);
+            release_for_test(&pins, stripe, donor, &holds);
+            assert!(acquire_for_test(&pins, target, &holds).is_none());
+            assert_eq!(holds[0].load(Ordering::Acquire), 1);
             let stripe = acquire_for_test(&pins, target, &holds).unwrap();
-            assert_eq!(holds[donor.index() as usize].load(Ordering::Acquire), 0);
+            assert_eq!(holds[0].load(Ordering::Acquire), 0);
             release_for_test(&pins, stripe, target, &holds);
             for (chunk, stripe) in active {
+                release_for_test(&pins, stripe, chunk, &holds);
+            }
+        });
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn parked_pins_cover_sequential_zero_copy_reads_across_the_reserve() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let pins = CallerPins::new(256);
+            let holds: Vec<_> = (0..256).map(|_| AtomicU32::new(0)).collect();
+            let limit = pins.limit();
+            assert_eq!(limit, 224);
+            for id in 0..limit {
+                let chunk = ChunkId::new(id);
+                let first = acquire_for_test(&pins, chunk, &holds).unwrap();
+                let second = acquire_for_test(&pins, chunk, &holds).unwrap();
+                release_for_test(&pins, first, chunk, &holds);
+                release_for_test(&pins, second, chunk, &holds);
+            }
+            assert_eq!(pins.pinned_chunks(), 0);
+
+            // Keep every new hold live so each reserve chunk must reclaim another parked donor.
+            let tail: Vec<_> = (limit..256)
+                .map(|id| {
+                    let chunk = ChunkId::new(id);
+                    let stripe = acquire_for_test(&pins, chunk, &holds)
+                        .unwrap_or_else(|| panic!("no zero-copy pin for chunk {id}"));
+                    (chunk, stripe)
+                })
+                .collect();
+            assert_eq!(tail.len(), 32);
+            for (chunk, stripe) in tail {
                 release_for_test(&pins, stripe, chunk, &holds);
             }
         });

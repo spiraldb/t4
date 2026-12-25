@@ -227,7 +227,7 @@ impl<'c> TierWork<'c> {
             .tiers
             .placement
             .on_memory_hit(reader.chunk(), &context);
-        read.place_memory_hit(block, reader, &self.cache.tiers.memory)
+        read.place_memory_hit(block, reader)
     }
 
     fn take_disk_hit(
@@ -336,7 +336,7 @@ impl<'c> TierWork<'c> {
         for (promotion, block) in promoted {
             match promotion? {
                 Promotion::InMemory(reader) => {
-                    read.place_memory_hit(&block, reader, &self.cache.tiers.memory)?;
+                    read.place_memory_hit(&block, reader)?;
                 }
                 Promotion::NoRoom(on_disk) => {
                     let report = self.report_disk_read(&on_disk, &block);
