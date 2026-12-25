@@ -123,7 +123,7 @@ impl ObjectCache {
         let offset = (clamped.start - block_start) as usize;
         let len = (clamped.end - clamped.start) as usize;
         let slice = offset..offset + len;
-        match reader.try_into_bytes(&self.tiers.memory, slice.clone()) {
+        match reader.try_into_bytes(slice.clone()) {
             Ok(bytes) => Some(bytes),
             Err(reader) => Self::copy_pinned_memory_block(reader, clamped, slice),
         }

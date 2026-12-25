@@ -8,7 +8,7 @@ use crate::cache::policy::{Admit, PlannedGet};
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::in_flight::FetchClaim;
 use crate::cache::storage::index::{FileVersion, PlannedBlock};
-use crate::cache::storage::memory::{MemoryChunkReader, MemoryPool};
+use crate::cache::storage::memory::MemoryChunkReader;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
 
@@ -151,14 +151,13 @@ impl PartialRead {
         &mut self,
         block: &PlannedBlock,
         reader: MemoryChunkReader<'_>,
-        pool: &Arc<MemoryPool>,
     ) -> Result<()> {
         let wanted = block.window().bytes();
         let at = block.object_range().start + u64::from(wanted.start);
         let end = block.object_range().start + u64::from(wanted.end);
         let slice = wanted.start as usize..wanted.end as usize;
         let reader = if self.covers_deferred(at..end) {
-            match reader.try_into_bytes(pool, slice.clone()) {
+            match reader.try_into_bytes(slice.clone()) {
                 Ok(bytes) => {
                     self.destination = ReadDestination::Ready {
                         asked: at..end,
