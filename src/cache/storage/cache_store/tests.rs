@@ -953,7 +953,7 @@ fn warm_single_chunk_ram_hit_is_zero_copy_aligned_and_releases_pin_on_drop() {
         // inside the resident chunk with address matching file offset mod 4 KiB.
         for range in [100..4200, 4095..4097, MIB - 128..MIB] {
             let fast = cache
-                .try_read_resident_block(b"hot", "v1", 2 * MIB, range.clone(), None)
+                .try_read_resident_block(b"hot", "v1", 2 * MIB, range.clone(), None, None)
                 .expect("warm single-block hit");
             assert_eq!(fast, data[range.start as usize..range.end as usize]);
             assert_eq!(
@@ -988,7 +988,7 @@ fn warm_single_chunk_ram_hit_is_zero_copy_aligned_and_releases_pin_on_drop() {
 
         // Evicting while a caller holds the zero-copy Bytes keeps data intact; dropping frees it.
         let held = cache
-            .try_read_resident_block(b"hot", "v1", 2 * MIB, 4097..8200, None)
+            .try_read_resident_block(b"hot", "v1", 2 * MIB, 4097..8200, None, None)
             .unwrap();
         assert_eq!(cache.tiers.memory.free_count(), 1);
         assert!(cache.tiers.evict_from_memory(chunk));
@@ -1017,7 +1017,7 @@ fn warm_multi_chunk_and_mixed_tier_reads_preserve_alignment() {
         read_through(&cache, &file, &data, 0..size);
         for range in [4097..2 * MIB + 13, MIB - 17..3 * MIB + 500, 137..MIB + 1] {
             let fast = cache
-                .try_read_resident_block(b"multi", "v1", size, range.clone(), None)
+                .try_read_resident_block(b"multi", "v1", size, range.clone(), None, None)
                 .expect("multi-block warm RAM hits assemble directly via ReadOutput");
             assert_eq!(fast, data[range.start as usize..range.end as usize]);
             assert_eq!(
@@ -1442,7 +1442,7 @@ fn try_read_memory_single_block_is_zero_copy_and_releases_pin_on_drop() {
 
         for range in [100..4200, 4095..4097, MIB - 128..MIB] {
             let bytes = cache
-                .try_read_memory(b"hot", "v1", 2 * MIB, range.clone())
+                .try_read_memory(b"hot", "v1", 2 * MIB, range.clone(), None)
                 .expect("warm single-block RAM hit");
             assert_eq!(bytes, data[range.start as usize..range.end as usize]);
             assert_eq!(
@@ -2210,7 +2210,7 @@ fn retired_reader_pinned_chunk_does_not_abort_memory_eviction_rounds() {
         // chunks) and retire `a` via `forget_path`: `chunk 0` becomes `!PUBLISHED` while still
         // reader-held (`READERS >= 1`) and still `occupied = 1` in `Clock`.
         let held_a = cache
-            .try_read_memory(b"a", "v1", MIB, 0..4096)
+            .try_read_memory(b"a", "v1", MIB, 0..4096, None)
             .expect("zero-copy memory hit on a");
         cache.forget_path(b"a", super::super::index::PathRetirement::All);
 

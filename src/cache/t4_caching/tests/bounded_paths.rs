@@ -301,6 +301,35 @@ fn bounded_path_table_and_known_files_under_churn_and_discard_compaction() {
 }
 
 #[test]
+fn warm_handle_misses_after_fifo_eviction_and_store_overwrite() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_max_tracked_paths(1)
+            .build()
+            .unwrap();
+        let path = Path::from("a");
+        let other = Path::from("b");
+        let bytes = file_bytes(4096, 1);
+        put(inner.as_ref(), &path, &bytes);
+        put(inner.as_ref(), &other, &bytes);
+        let handle = block_on(store.open(&path)).unwrap();
+        assert_eq!(block_on(handle.read(0..4096, None)).unwrap(), bytes);
+        assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
+        assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
+        assert_eq!(get_range(&store, &other, 0..4096), bytes);
+        put(inner.as_ref(), &path, &file_bytes(4096, 2));
+        assert_eq!(handle.try_read_memory(0..4096), None);
+        assert!(matches!(
+            block_on(handle.read(0..4096, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+    });
+}
+
+#[test]
 fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
@@ -324,9 +353,13 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
         put(inner.as_ref(), &path_b, &b_bytes);
         assert_eq!(get_range(&store, &path_a, 0..4096), a1_bytes);
 
+        let original = block_on(store.open(&path_a)).unwrap();
+        assert_eq!(original.try_read_memory(0..64), Some(a1_bytes.slice(0..64)));
+
         // Overwrite A -> A2 through `T4Caching`, cache Verified(A2) via HEAD(A), then evict A2
         // from KnownFiles via HEAD(B) under cap 1.
         block_on(store.put(&path_a, a2_bytes.clone().into())).unwrap();
+        assert_eq!(original.try_read_memory(0..64), None);
         let meta_a2 = block_on(store.head(&path_a)).unwrap();
         assert_ne!(meta_a1.e_tag, meta_a2.e_tag);
         block_on(store.head(&path_b)).unwrap();

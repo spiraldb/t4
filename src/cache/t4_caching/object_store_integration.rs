@@ -23,7 +23,7 @@ use super::{Cache, CacheBuilder, FileHandle};
 use crate::cache::cache_stores::CacheStore;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
-use crate::cache::storage::PathTable;
+use crate::cache::storage::{PathTable, VersionHint};
 use crate::io::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
@@ -195,10 +195,11 @@ impl T4Caching {
         e_tag: &str,
         size: u64,
         range: Range<u64>,
+        hint: &VersionHint,
     ) -> Option<Bytes> {
         self.inner
             .cache_store
-            .try_read_memory(path, e_tag, size, range)
+            .try_read_memory(path, e_tag, size, range, hint)
     }
 
     #[inline]
@@ -209,9 +210,10 @@ impl T4Caching {
         size: u64,
         range: Range<u64>,
         intent: Option<ReadIntent>,
+        hint: &VersionHint,
     ) -> Option<Bytes> {
         self.inner
-            .try_read_resident_block(path, e_tag, size, range, intent)
+            .try_read_resident_block(path, e_tag, size, range, intent, hint)
     }
 
     pub(super) fn read_through_slow<'a, R: RangeReader>(
@@ -1013,9 +1015,14 @@ impl<'a> ObjectRead<'a> {
         };
         let path = meta.location.as_ref().as_bytes();
         let intent = self.extensions.get::<ReadIntent>().copied();
-        let resident =
-            self.cache
-                .try_read_resident_block(path, e_tag, meta.size, range.clone(), intent);
+        let resident = self.cache.try_read_resident_block(
+            path,
+            e_tag,
+            meta.size,
+            range.clone(),
+            intent,
+            self.file.version_hint(),
+        );
         if resident.is_some() {
             return Ok(resident);
         }

@@ -65,7 +65,8 @@ impl FileHandle {
         }
         let range = range.start..range.end.min(size);
         let path = meta.location.as_ref().as_bytes();
-        self.store.try_read_memory_cached(path, e_tag, size, range)
+        self.store
+            .try_read_memory_cached(path, e_tag, size, range, self.file.version_hint())
     }
 
     /// `range` of the file, clamped to its end. The bytes' address agrees with their file offset
@@ -112,8 +113,14 @@ impl FileHandle {
         let meta = self.file.meta();
         let e_tag = meta.e_tag.as_deref()?;
         let path = meta.location.as_ref().as_bytes();
-        self.store
-            .try_read_resident_block(path, e_tag, meta.size, range, intent)
+        self.store.try_read_resident_block(
+            path,
+            e_tag,
+            meta.size,
+            range,
+            intent,
+            self.file.version_hint(),
+        )
     }
 
     async fn read_slow(

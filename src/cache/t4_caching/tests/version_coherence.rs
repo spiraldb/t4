@@ -1656,7 +1656,9 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
         let retained_v1 = block_on(store.open(&path_a)).unwrap();
         assert_eq!(retained_v1.meta().e_tag, meta_v1.e_tag);
 
-        put(inner.as_ref(), &path_a, &v2);
+        assert_eq!(block_on(retained_v1.read(0..4096, None)).unwrap(), v1);
+        assert_eq!(retained_v1.try_read_memory(0..4096), Some(v1.clone()));
+        block_on(store.put(&path_a, v2.clone().into())).unwrap();
         assert_eq!(get_range(&store, &path_a, 0..4096), v2);
 
         // Restore V1 bytes carrying ETag A on the inner store, then read via `retained_v1`
@@ -1694,6 +1696,7 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
             v1,
             "successful retained-handle read of restored ETag A must replace Verified(B)"
         );
+        assert_eq!(retained_v1.try_read_memory(0..4096), Some(v1.clone()));
         inner.clear_on_get();
 
         // 2. While an unrelated write-through PUT on `path_b` holds `active_admissions > 0`, a
@@ -2402,7 +2405,7 @@ fn a4_hot_ram_only_version_stays_zero_get_hit_across_online_compaction() {
             DiskHit::Stay
         }
         fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
-            if read.path() == b"hot-ram" {
+            if read.path().starts_with(b"hot-ram") {
                 Admit::Memory
             } else {
                 Admit::Disk
@@ -2410,7 +2413,10 @@ fn a4_hot_ram_only_version_stays_zero_get_hit_across_online_compaction() {
         }
         fn on_admit(&self, _: Tier, _: ChunkId, _: BlockKey) {}
         fn pick_memory_victims(&self, _: usize) -> Vec<MemoryVictim> {
-            Vec::new()
+            vec![MemoryVictim::new(
+                ChunkId::new(0),
+                crate::cache::policy::VictimAction::Drop,
+            )]
         }
         fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
             (0..count as u32).map(ChunkId::new).collect()
@@ -2422,7 +2428,7 @@ fn a4_hot_ram_only_version_stays_zero_get_hit_across_online_compaction() {
         let inner = Arc::new(CountingStore::default());
         let store = dir
             .builder(&inner)
-            .with_memory_capacity(4 * MIB)
+            .with_memory_capacity(MIB)
             .with_direct_io(false)
             .with_max_log_bytes(128)
             .with_placement_policy(|_| HotRamPolicy)
@@ -2434,6 +2440,8 @@ fn a4_hot_ram_only_version_stays_zero_get_hit_across_online_compaction() {
         put(inner.as_ref(), &hot, &hot_bytes);
         assert_eq!(get_range(&store, &hot, 0..4096), hot_bytes);
         let hot_handle = block_on(store.open(&hot)).unwrap();
+
+        assert_eq!(hot_handle.try_read_memory(0..4096), Some(hot_bytes.clone()));
 
         // Churn disk-admitted objects until online compaction runs and rebases `t4.log`.
         for i in 0..16usize {
@@ -2449,6 +2457,12 @@ fn a4_hot_ram_only_version_stays_zero_get_hit_across_online_compaction() {
         assert_eq!(hot_handle.try_read_memory(0..4096), Some(hot_bytes.clone()));
         assert_eq!(get_range(&store, &hot, 0..4096), hot_bytes);
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+
+        let other = Path::from("hot-ram-other");
+        put(inner.as_ref(), &other, &hot_bytes);
+        assert_eq!(get_range(&store, &other, 0..4096), hot_bytes);
+        assert_eq!(hot_handle.try_read_memory(0..4096), None);
+        assert_eq!(block_on(hot_handle.read(0..4096, None)).unwrap(), hot_bytes);
     });
 }
 
