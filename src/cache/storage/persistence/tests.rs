@@ -1056,3 +1056,91 @@ fn mark_failed_releases_pending_metadata_and_latches_failure() {
     assert!(log.finish_and_seal().is_err());
     assert!(log.replay().is_none());
 }
+
+#[test]
+fn warm_rebase_invalidates_an_offline_hard_link_before_chunk_reuse() {
+    use crate::policy::{Admit, FixedPlacementPolicy};
+    use crate::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
+    use bytes::Bytes;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct Source(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl RemoteStorage for Source {
+        async fn get(
+            &self,
+            path: &str,
+            _: Option<&str>,
+            range: std::ops::Range<u64>,
+        ) -> RemoteResult<RemoteByteStream> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let bytes = Bytes::from(vec![path.as_bytes()[0]; (range.end - range.start) as usize]);
+            Ok(Box::pin(futures_util::stream::iter([Ok(bytes)])))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.log");
+    let alternate = dir.path().join("alternate.log");
+    let source = Arc::new(Source(AtomicUsize::new(0)));
+    let build = |log: &Path| {
+        RemoteCache::builder(source.clone())
+            .with_memory_capacity(MIB)
+            .with_disk_file(dir.path().join("cache"), MIB)
+            .with_direct_io(false)
+            .with_log_file(log)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap()
+    };
+    let read = |cache: &RemoteCache, path: &str, gets| {
+        let file = cache.open(path, Some("v1".into()), MIB);
+        let bytes = pollster::block_on(file.read(0..MIB, None)).unwrap();
+        assert_eq!(bytes.len(), MIB as usize);
+        assert!(
+            bytes.iter().all(|&byte| byte == path.as_bytes()[0]),
+            "wrong bytes for {path}"
+        );
+        assert_eq!(source.0.swap(0, Ordering::Relaxed), gets);
+    };
+    {
+        let cache = build(&original);
+        read(&cache, "A", 1);
+        pollster::block_on(cache.shutdown()).unwrap();
+    }
+    {
+        let cache = build(&original);
+        read(&cache, "A", 0);
+        pollster::block_on(cache.shutdown()).unwrap();
+    }
+    std::fs::hard_link(&original, &alternate).unwrap();
+    {
+        let cache = build(&alternate);
+        read(&cache, "A", 0);
+        read(&cache, "B", 1);
+        pollster::block_on(cache.shutdown()).unwrap();
+    }
+    assert_eq!(
+        std::fs::read(dir.path().join("cache")).unwrap()[crate::PAGE_SIZE],
+        b'B'
+    );
+    let cache = build(&original);
+    read(&cache, "A", 1);
+    pollster::block_on(cache.shutdown()).unwrap();
+    drop(cache);
+
+    // Simulating a kill after `owner.claim` before `<log>.tmp` renames over `<log>`:
+    // the next build must detect the owner mismatch and start cold cleanly.
+    let cache_file = FileSystem::default()
+        .open_cache_file(&dir.path().join("cache"), false)
+        .unwrap();
+    crate::cache::storage::disk::CacheFileOwner::fresh(&FileSystem::default())
+        .unwrap()
+        .claim(&[cache_file])
+        .unwrap();
+    let cache = build(&original);
+    read(&cache, "A", 1);
+}

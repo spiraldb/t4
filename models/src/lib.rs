@@ -1091,6 +1091,11 @@ impl ReferenceStore {
         range: Range<u64>,
     ) -> Option<Vec<u8>> {
         let path = std::str::from_utf8(path).ok()?;
+        if let Some(file) = FileName::from_path_str(path)
+            && self.file(file).is_locally_retired(e_tag, size)
+        {
+            return None;
+        }
         let content = self.version(path, e_tag)?;
         (content.size() == size).then(|| content.bytes(range))
     }
@@ -1630,6 +1635,21 @@ mod tests {
     }
 
     #[test]
+    fn kill_replay_rejects_retired_bytes_even_when_history_matches() {
+        let mut store = ReferenceStore::new();
+        let file = FileName::new(0);
+        let content = store.next_content(FileSize::new(64));
+        store.write_through(file, Some(content));
+        store.bind_current_etag(file, "e1");
+        store.write_through(file, None);
+        assert_eq!(store.version("file-0", "e1"), Some(content));
+        assert_eq!(
+            store.expected_version_bytes(b"file-0", "e1", 64, 0..64),
+            None
+        );
+    }
+
+    #[test]
     fn reference_store_enforces_pinned_handle_version_coherence() {
         let mut store = ReferenceStore::new();
         let f0 = FileName::new(0);
@@ -1685,14 +1705,14 @@ mod tests {
         assert!(store.allows_pinned_memory_hit(f0, "e1", 4..20, Some(&v1.bytes(4..20))));
         assert!(!store.allows_pinned_read(f0, "e2", &range, &out_v2));
 
-        // Kill-recovery version lookup preserves committed versions.
+        // Only the re-established version can survive a kill.
         assert_eq!(
             store.expected_version_bytes(b"file-0", "e1", 64, 4..20),
             Some(v1.bytes(4..20))
         );
         assert_eq!(
             store.expected_version_bytes(b"file-0", "e2", 64, 4..20),
-            Some(v2.bytes(4..20))
+            None
         );
         assert_eq!(
             store.expected_version_bytes(b"file-0", "e1", 99, 4..20),
