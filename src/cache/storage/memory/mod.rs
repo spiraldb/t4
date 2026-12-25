@@ -373,7 +373,7 @@ impl PinnedMemorySlice {
         let chunk = reader.chunk();
         let (stripe, donate) = match &reader.hold {
             ReaderHold::Striped { stripe, .. } => (*stripe, true),
-            ReaderHold::Table(pin) => match Self::promote(reader.inner, pin, current_stripe()) {
+            ReaderHold::Table(pin) => match Self::promote(reader.inner, pin, current_stripe) {
                 PromoteOutcome::AdoptedUnstriped => (CallerPins::UNSTRIPED_SLICE, true),
                 PromoteOutcome::AdoptedAndStriped { stripe } => (stripe, true),
                 PromoteOutcome::JoinedExisting { stripe } => (stripe, false),
@@ -396,11 +396,15 @@ impl PinnedMemorySlice {
     }
 
     #[cold]
-    fn promote(inner: &Arc<PoolInner>, pin: &ChunkPin<'_>, stripe: usize) -> PromoteOutcome {
+    fn promote(
+        inner: &Arc<PoolInner>,
+        pin: &ChunkPin<'_>,
+        current_stripe: impl FnOnce() -> usize,
+    ) -> PromoteOutcome {
         inner.caller_pins.try_promote_or_join(
             pin.chunk(),
             pin.block(),
-            stripe,
+            current_stripe(),
             |c| inner.table.has_published_flag(c),
             |_| {
                 // Publish the pool share before any stripe can accept readers.
