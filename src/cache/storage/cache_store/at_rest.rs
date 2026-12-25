@@ -139,7 +139,8 @@ impl ObjectCache {
         Ok(())
     }
 
-    /// A canceled read can leave a fetch or an I/O hold until the worker finishes.
+    /// Waits for cancelled-read fetches and I/O holds to drain once caller mutations and shared
+    /// session frames have settled, failing immediately on `AtRestError::Invariant`.
     pub(in crate::cache) fn wait_until_at_rest(
         &self,
         timeout: Duration,
@@ -155,7 +156,8 @@ impl ObjectCache {
         }
     }
 
-    /// Bounded yield variant for Shuttle schedules where virtual wall time does not advance on yields.
+    /// Bounded-yield Shuttle counterpart to [`Self::wait_until_at_rest`]; requires caller
+    /// mutations and shared session frames to have settled, failing fast on `Invariant`.
     #[cfg(all(
         feature = "shuttle",
         any(

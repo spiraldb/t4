@@ -1027,6 +1027,7 @@ mod at_rest_tests {
             let worker = crate::io::sync::thread::spawn(move || {
                 drop(worker_table.allocate().unwrap());
             });
+            crate::io::sync::thread::yield_now();
             if let Err(ChunkAtRestError::Invariant(message)) = table.blocks_at_rest() {
                 panic!("concurrent allocate/drop reported false invariant: {message}");
             }
