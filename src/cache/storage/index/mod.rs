@@ -10,5 +10,5 @@ pub(in crate::cache) use file_version::FileVersion;
 pub(in crate::cache) use paths::PathRetirementScope;
 #[cfg(feature = "object-store")]
 pub(in crate::cache) use paths::{AdmissionGate, AdmissionTickets};
-pub(in crate::cache) use paths::{PathRetirement, PathTable, UncacheableObject};
+pub(in crate::cache) use paths::{PathRetirement, PathTable, UncacheableObject, VersionHint};
 pub(in crate::cache) use read_plan::PlannedBlock;

@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use super::{Cache, CacheBuilder};
 use crate::cache::network::{RangeReader, RemoteByteStream, RemoteError, RemoteResult};
 use crate::cache::policy::ReadIntent;
-use crate::cache::storage::{FileVersion, PathTable};
+use crate::cache::storage::{FileVersion, PathTable, VersionHint};
 use crate::io::sync::Arc;
 
 /// A source of byte ranges. The caller supplies all metadata at open time.
@@ -72,6 +72,7 @@ impl RemoteCache {
             version,
             size,
             immutable_key,
+            version_hint: VersionHint::new(),
         }
     }
 
@@ -232,6 +233,7 @@ pub struct RemoteFile {
     version: Option<String>,
     size: u64,
     immutable_key: Option<Vec<u8>>,
+    version_hint: VersionHint,
 }
 
 impl fmt::Debug for RemoteFile {
@@ -291,6 +293,7 @@ impl RemoteFile {
             tag,
             self.size,
             self.bounded(range).ok()?,
+            &self.version_hint,
         )
     }
 
@@ -299,11 +302,14 @@ impl RemoteFile {
     pub async fn read(&self, range: Range<u64>, intent: Option<ReadIntent>) -> RemoteResult<Bytes> {
         let range = self.bounded(range)?;
         let (path, tag) = self.key();
-        if let Some(bytes) =
-            self.cache
-                .inner
-                .try_read_resident_block(path, tag, self.size, range.clone(), intent)
-        {
+        if let Some(bytes) = self.cache.inner.try_read_resident_block(
+            path,
+            tag,
+            self.size,
+            range.clone(),
+            intent,
+            &self.version_hint,
+        ) {
             return Ok(bytes);
         }
         self.read_miss(range, intent).await

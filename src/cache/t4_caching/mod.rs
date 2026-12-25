@@ -20,7 +20,7 @@ use super::policy::Tier;
 use super::policy::{
     FetchRuns, PlacementPolicy, RaceStragglers, ReadIntent, ReadPolicy, TierSizes,
 };
-use super::storage::{DiskFile, PathTable};
+use super::storage::{DiskFile, PathTable, VersionHint};
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
 use bytes::Bytes;
@@ -490,9 +490,10 @@ impl<B> Cache<B> {
         size: u64,
         range: Range<u64>,
         intent: Option<ReadIntent>,
+        hint: &VersionHint,
     ) -> Option<Bytes> {
         self.cache_store
-            .try_read_resident_block(path, e_tag, size, range, intent)
+            .try_read_resident_block(path, e_tag, size, range, intent, hint)
     }
 
     async fn read_through_slow<R: RangeReader>(

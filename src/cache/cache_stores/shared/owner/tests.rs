@@ -110,7 +110,9 @@ mod acceptor_and_session_tests {
     use rustix::fs::Uid;
     use rustix::process::geteuid;
 
-    use super::super::{AcceptWake, Acceptor, ClientSession, OwnerListener, Session, SessionWaker};
+    use super::super::{
+        Acceptor, ClientSession, OwnerListener, Session, SessionWaker, ShutdownWake,
+    };
     use crate::cache::cache_stores::shared::protocol::{
         ClientFrame, FrameReceiver, FrameSocket, OwnerFrame,
     };
@@ -150,7 +152,7 @@ mod acceptor_and_session_tests {
     struct AcceptorFixture {
         sock: std::path::PathBuf,
         stopping: std::sync::Arc<AtomicBool>,
-        wake: AcceptWake,
+        wake: ShutdownWake,
         sessions: std::sync::Arc<Mutex<Vec<Session>>>,
         acceptor: Acceptor,
     }
@@ -166,7 +168,7 @@ mod acceptor_and_session_tests {
             let sock = dir.path().join(name);
             let listener = UnixListener::bind(&sock).unwrap();
             listener.set_nonblocking(true).unwrap();
-            let (wake, bell) = AcceptWake::pair().unwrap();
+            let (wake, bell) = ShutdownWake::pair().unwrap();
             let stopping = std::sync::Arc::new(AtomicBool::new(false));
             let sessions: std::sync::Arc<Mutex<Vec<Session>>> = std::sync::Arc::default();
             let acceptor = Acceptor {

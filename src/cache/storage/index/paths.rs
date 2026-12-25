@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering as StdOrdering};
 
 use super::blocks::BlockTable;
 pub(super) use super::file_version::FileVersion;
-use crate::cache::FileVersionId;
-use crate::cache::bounded_path_map::BoundedPathMap;
+use crate::cache::bounded_path_map::{BoundedPathMap, SlotIndex};
 use crate::cache::storage::persistence::VersionOnDisk;
+use crate::cache::{FileVersionId, InsertOrAbort};
 use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
+use bbtree::BBTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache::storage) enum WriteNaming {
@@ -173,6 +174,90 @@ impl RetiredVersions {
         } else {
             self.spill.as_slice()
         }
+    }
+}
+
+/// One immutable (cache, path, ETag, size) owns each hint. IDs never repeat in a cache.
+/// The index validates every hit, so the hint itself publishes no data.
+#[derive(Debug)]
+pub(in crate::cache) struct VersionHint(AtomicU64);
+
+impl Clone for VersionHint {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+impl VersionHint {
+    pub(in crate::cache) fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    // Zero means empty. Each 40-bit ID fits after the addition of one.
+    #[cfg(not(test))]
+    fn get(&self) -> Option<FileVersionId> {
+        self.0
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(FileVersionId::new)
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache) fn get(&self) -> Option<FileVersionId> {
+        self.0
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(FileVersionId::new)
+    }
+
+    fn set(&self, id: FileVersionId) {
+        self.0.store(id.get() + 1, Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The map retires the old ID before it replaces a path. A reader that misses
+/// the ID checks the path under its latch. No hint can name a new ID before
+/// the path map publishes it.
+struct LiveVersionIds(BBTreeMap<u64, bool>);
+
+impl LiveVersionIds {
+    fn new() -> Self {
+        Self(BBTreeMap::new())
+    }
+
+    #[inline]
+    fn get(&self, id: FileVersionId) -> Option<bool> {
+        self.0.get_copied(&id.get())
+    }
+
+    fn mark_ram_only_compacted(&self, id: FileVersionId) {
+        self.0.insert(id.get(), true).or_abort();
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    fn entries(&self) -> Vec<(u64, bool)> {
+        let mut out = Vec::new();
+        self.0.scan::<u64, ()>(.., |id, ram_only| {
+            out.push((*id, *ram_only));
+            std::ops::ControlFlow::Continue(())
+        });
+        out
+    }
+}
+
+impl SlotIndex<FileEntry> for LiveVersionIds {
+    fn on_insert(&self, entry: &FileEntry) {
+        self.0
+            .insert(entry.id.get(), entry.is_ram_only_compacted())
+            .or_abort();
+    }
+
+    fn on_remove(&self, entry: &FileEntry) {
+        self.0.remove(&entry.id.get());
     }
 }
 
@@ -517,7 +602,7 @@ impl ProvisionalVersions {
 ///
 /// Lock order: `PersistenceLog::changes` -> `provisional` -> `BoundedPathMap::eviction`.
 pub(in crate::cache) struct PathTable {
-    paths: BoundedPathMap<FileEntry>,
+    paths: BoundedPathMap<FileEntry, (), LiveVersionIds>,
     provisional: Mutex<ProvisionalVersions>,
     blocks: Option<Arc<BlockTable>>,
     has_compacted_ram_entries: AtomicBool,
@@ -549,7 +634,7 @@ impl PathTable {
 
     fn build(max_paths: NonZeroUsize, blocks: Option<Arc<BlockTable>>) -> Self {
         Self {
-            paths: BoundedPathMap::new(max_paths),
+            paths: BoundedPathMap::with_index(max_paths, LiveVersionIds::new()),
             provisional: Mutex::new(ProvisionalVersions::with_capacity(max_paths.get())),
             blocks,
             has_compacted_ram_entries: AtomicBool::new(false),
@@ -584,6 +669,50 @@ impl PathTable {
             .paths
             .read(path, |entry| (entry.id, entry.is_ram_only_compacted()))?;
         self.is_entry_live(id, ram_only).then_some(id)
+    }
+
+    #[inline]
+    pub(in crate::cache) fn find_with_hint(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+        hint: Option<&VersionHint>,
+    ) -> Option<FileVersion> {
+        let Some(hint) = hint else {
+            return self.find(path, e_tag, size);
+        };
+        let hinted = hint.get();
+        if let Some(id) = hinted {
+            crate::io::sync::cooperative_yield();
+            if let Some(ram_only) = self.paths.index().get(id)
+                && self.is_entry_live(id, ram_only)
+            {
+                return FileVersion::named(id, size);
+            }
+        }
+        let found = self.find(path, e_tag, size);
+        match found {
+            Some(version) => hint.set(version.id()),
+            None if hinted.is_some() => hint.clear(),
+            None => {}
+        }
+        found
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(in crate::cache) fn check_at_rest(&self) -> Result<(), String> {
+        let mut expected = Vec::new();
+        self.paths
+            .for_each_value(|entry| expected.push((entry.id.get(), entry.is_ram_only_compacted())));
+        expected.sort_unstable();
+        let actual = self.paths.index().entries();
+        if expected != actual {
+            return Err(format!(
+                "path IDs {expected:?} differ from live IDs {actual:?}"
+            ));
+        }
+        Ok(())
     }
 
     /// The version `path` holds at `e_tag` and `size`, if the cache knows it.
@@ -914,6 +1043,7 @@ impl PathTable {
                 return true;
             }
             if live_in_blocks.contains(&entry.id.get()) {
+                self.paths.index().mark_ram_only_compacted(entry.id);
                 entry.mark_ram_only_compacted();
                 return true;
             }
@@ -973,6 +1103,70 @@ mod tests {
 
     use super::*;
     use crate::cache::BLOCK_SIZE_U64;
+
+    #[test]
+    fn hint_tracks_compaction_last_block_and_readmission() {
+        use crate::cache::storage::index::Location;
+        use crate::cache::{BlockKey, ChunkId};
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let blocks = Arc::new(BlockTable::new());
+            let table = PathTable::with_blocks(NonZeroUsize::MIN, blocks.clone());
+            let hint = VersionHint::new();
+            let lookup = || table.find_with_hint(b"p", "a", 1, Some(&hint));
+            let first = id_of(&table, "p", "a", 1);
+            assert_eq!(lookup().unwrap().id(), first);
+            assert_eq!(hint.get(), Some(first));
+            blocks.insert(BlockKey::new(first, 0), Location::Memory(ChunkId::new(0)));
+            table.retain_versions(&HashSet::new(), None, table.next_id());
+            table.check_at_rest().unwrap();
+            assert_eq!(lookup().unwrap().id(), first);
+            blocks.remove_version(first);
+            assert!(lookup().is_none());
+            assert_eq!(hint.get(), None);
+            let second = id_of(&table, "p", "a", 1);
+            assert_ne!(first, second);
+            assert_eq!(lookup().unwrap().id(), second);
+            id_of(&table, "p", "b", 1);
+            let third = id_of(&table, "p", "a", 1);
+            assert_ne!(second, third);
+            assert_eq!(lookup().unwrap().id(), third);
+            assert_eq!(hint.get(), Some(third));
+            table.forget(b"p", PathRetirement::OnlyETag("a"));
+            assert!(lookup().is_none());
+            table.check_at_rest().unwrap();
+        });
+    }
+
+    #[cfg(all(feature = "shuttle", feature = "object-store"))]
+    #[test]
+    fn shared_hint_races_replacement_forget_and_fifo_eviction() {
+        crate::io::test_schedule::TestSchedule::check(|| {
+            let table = PathTable::with_capacity(NonZeroUsize::MIN);
+            let hint = VersionHint::new();
+            let first = id_of(&table, "p", "a", 1);
+            hint.set(first);
+            let lookup = || table.find_with_hint(b"p", "a", 1, Some(&hint));
+            crate::io::sync::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        for _ in 0..3 {
+                            if let Some(version) = lookup() {
+                                assert!(matches!(version.id().get(), 0 | 2));
+                            }
+                        }
+                    });
+                }
+                table.replace_for_write(b"p", "b", 1, None).unwrap();
+                table.forget(b"p", PathRetirement::All);
+                assert_eq!(id_of(&table, "p", "a", 1).get(), 2);
+                id_of(&table, "q", "a", 1);
+            });
+            assert!(lookup().is_none());
+            assert_eq!(hint.get(), None);
+            table.check_at_rest().unwrap();
+        });
+    }
 
     fn id_of(table: &PathTable, path: &str, e_tag: &str, size: u64) -> FileVersionId {
         table

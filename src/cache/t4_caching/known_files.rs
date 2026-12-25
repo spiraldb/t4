@@ -17,7 +17,9 @@ use vstd::prelude::*;
 use super::write_staging::StagedWrite;
 use crate::cache::bounded_path_map::ObservedPathMap;
 use crate::cache::cache_stores::CacheStore;
-use crate::cache::storage::{AdmissionGate, AdmissionTickets, FileVersion, PathRetirement};
+use crate::cache::storage::{
+    AdmissionGate, AdmissionTickets, FileVersion, PathRetirement, VersionHint,
+};
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
@@ -34,9 +36,14 @@ pub(super) struct KnownFile {
     /// `Verified` entry in `KnownFiles::metas` (cleared to `0` on replacement, removal, or FIFO
     /// eviction), enabling shared-read-only L1 checks without `BBTreeMap` leaf-latch contention.
     verified_obs: AtomicU64,
+    version_hint: VersionHint,
 }
 
 impl KnownFile {
+    pub(super) fn version_hint(&self) -> &VersionHint {
+        &self.version_hint
+    }
+
     pub(super) fn told_by(location: &Path, answer: &GetResult) -> Self {
         let location = location.clone();
         Self {
@@ -47,6 +54,7 @@ impl KnownFile {
             attributes: Some(answer.attributes.clone()),
             later: OnceLock::new(),
             verified_obs: AtomicU64::new(0),
+            version_hint: VersionHint::new(),
         }
     }
 
@@ -111,6 +119,7 @@ impl From<ObjectMeta> for KnownFile {
             attributes: None,
             later: OnceLock::new(),
             verified_obs: AtomicU64::new(0),
+            version_hint: VersionHint::new(),
         }
     }
 }
@@ -440,6 +449,7 @@ impl KnownFiles {
                 attributes: Some(attributes.clone()),
                 later: OnceLock::new(),
                 verified_obs: AtomicU64::new(0),
+                version_hint: file.version_hint.clone(),
             });
         }
         if file.attributes.is_some() {

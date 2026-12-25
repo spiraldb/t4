@@ -1,12 +1,19 @@
 use std::io::{self, IoSlice, Read};
+use std::mem::MaybeUninit;
 use std::net::Shutdown;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::net::{RecvFlags, SendAncillaryBuffer, SendFlags};
+use rustix::net::{
+    AncillaryDrain, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendFlags,
+};
 
 use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 
@@ -15,10 +22,35 @@ use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 pub(in crate::cache::cache_stores::shared) struct FrameSocket {
     stream: UnixStream,
     io_timeout: Duration,
+    // Socket clones share the timeout. The handshake changes it after the reader gets its clone.
+    read_timeout_ns: Arc<AtomicU64>,
+    bell: Option<Arc<super::super::ShutdownBell>>,
 }
 
 impl FrameSocket {
+    pub(super) fn set_shutdown_bell(&mut self, bell: super::super::ShutdownBell) {
+        self.bell = Some(Arc::new(bell));
+    }
+
+    pub(super) fn share_shutdown(&mut self, sender: &Self) {
+        self.bell.clone_from(&sender.bell);
+    }
+
     pub(super) fn read_into(&self, buffer: &mut BytesMut) -> io::Result<usize> {
+        if let Some(bell) = &self.bell {
+            // A lost shutdown wake cannot strand a client inside recvmsg.
+            match self.read_queued_into(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+            let timeout = Self::timespec(Duration::from_nanos(
+                self.read_timeout_ns.load(Ordering::Relaxed),
+            ));
+            if !bell.wait_to_retry(self, PollFlags::IN, Some(&timeout))? {
+                return Ok(0);
+            }
+            return self.read_queued_into(buffer);
+        }
         self.receive_into(buffer, RecvFlags::empty())
     }
 
@@ -29,11 +61,126 @@ impl FrameSocket {
     }
 
     fn receive_into(&self, buffer: &mut BytesMut, flags: RecvFlags) -> io::Result<usize> {
-        let ((read, _), _) = rustix::net::recv(self, buffer.spare_capacity_mut(), flags)?;
-        let read = read.len();
+        #[cfg(target_vendor = "apple")]
+        let read =
+            Self::without_descriptors(self.receive_message(buffer.spare_capacity_mut(), flags)?)?;
+        #[cfg(not(target_vendor = "apple"))]
+        let read = {
+            let ((read, _), _) = rustix::net::recv(self, buffer.spare_capacity_mut(), flags)?;
+            read.len()
+        };
         // SAFETY: recv initialized these bytes in the buffer's spare capacity.
         unsafe { buffer.set_len(buffer.len() + read) };
         Ok(read)
+    }
+
+    pub(in crate::cache::cache_stores::shared::protocol) const MAX_HANDSHAKE_DESCRIPTORS: usize = 2;
+
+    /// None means that the kernel truncated the control data.
+    pub(in crate::cache::cache_stores::shared::protocol) fn receive_with_descriptors(
+        &self,
+        frame: &mut [u8],
+    ) -> io::Result<(usize, Option<Vec<OwnedFd>>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            // SAFETY: u8 and MaybeUninit<u8> share a layout. recvmsg only writes
+            // initialized bytes and leaves the rest of the slice intact.
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(frame.as_mut_ptr().cast(), frame.len()) };
+            self.receive_message(dst, RecvFlags::empty())
+        }
+
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            use rustix::net::{RecvAncillaryBuffer, ReturnFlags};
+            use std::io::IoSliceMut;
+
+            #[cfg(target_os = "linux")]
+            let flags = RecvFlags::CMSG_CLOEXEC;
+            #[cfg(not(target_os = "linux"))]
+            let flags = RecvFlags::empty();
+            let mut space = [MaybeUninit::uninit();
+                rustix::cmsg_space!(ScmRights(Self::MAX_HANDSHAKE_DESCRIPTORS))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let received =
+                rustix::net::recvmsg(self, &mut [IoSliceMut::new(frame)], &mut control, flags)?;
+            let descriptors = Self::descriptors(
+                control.drain(),
+                received.flags.contains(ReturnFlags::CTRUNC),
+            );
+            Ok((received.bytes, descriptors))
+        }
+    }
+
+    fn descriptors(control: AncillaryDrain<'_>, truncated: bool) -> Option<Vec<OwnedFd>> {
+        // Take ownership before any error or EOF check, even on MSG_CTRUNC.
+        let mut descriptors = Vec::new();
+        for message in control {
+            if let RecvAncillaryMessage::ScmRights(sent) = message {
+                descriptors.extend(sent);
+            }
+        }
+        (!truncated).then_some(descriptors)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn without_descriptors(
+        (bytes, descriptors): (usize, Option<Vec<OwnedFd>>),
+    ) -> io::Result<usize> {
+        if !descriptors.is_some_and(|fds| fds.is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected ancillary descriptors on frame socket",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn receive_message(
+        &self,
+        dst: &mut [MaybeUninit<u8>],
+        flags: RecvFlags,
+    ) -> io::Result<(usize, Option<Vec<OwnedFd>>)> {
+        use std::os::fd::AsRawFd;
+
+        // XNU installs all rights before it truncates the control data. Reserve
+        // room for the largest AF_UNIX message or the omitted descriptors leak.
+        const DARWIN_MAX_SCM_RIGHTS: usize = 254;
+        const SPACE: usize = rustix::cmsg_space!(ScmRights(DARWIN_MAX_SCM_RIGHTS));
+        #[repr(align(4))]
+        struct Control([MaybeUninit<u8>; SPACE]);
+        const _: () = assert!(align_of::<Control>() >= align_of::<libc::cmsghdr>());
+        let mut control = Control([MaybeUninit::uninit(); SPACE]);
+        let mut iov = libc::iovec {
+            iov_base: dst.as_mut_ptr().cast(),
+            iov_len: dst.len(),
+        };
+        let mut message = libc::msghdr {
+            msg_name: std::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: &mut iov,
+            msg_iovlen: 1,
+            msg_control: control.0.as_mut_ptr().cast(),
+            msg_controllen: control.0.len() as _,
+            msg_flags: 0,
+        };
+        // SAFETY: both output buffers live through recvmsg and match their lengths.
+        // Unlike rustix's IoSliceMut, iovec accepts uninitialized spare capacity.
+        let bytes =
+            unsafe { libc::recvmsg(self.stream.as_raw_fd(), &mut message, flags.bits() as _) };
+        if bytes < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: recvmsg wrote this aligned prefix of Darwin control messages.
+        // The drain takes sole ownership of each SCM_RIGHTS descriptor.
+        let drain = unsafe {
+            AncillaryDrain::parse(control.0[..message.msg_controllen as usize].assume_init_mut())
+        };
+        Ok((
+            bytes as usize,
+            Self::descriptors(drain, message.msg_flags & libc::MSG_CTRUNC != 0),
+        ))
     }
 
     /// More than a read or a piece of a GET's body holds.
@@ -51,8 +198,7 @@ impl FrameSocket {
     #[cfg(target_vendor = "apple")]
     const SEND_SOME_FLAGS: SendFlags = Self::SEND_FLAGS;
 
-    /// macOS can lose a shutdown's wakeup racing a read, leaving the thread asleep for good
-    /// (about 1 in 300, `doc/11-shared-mode.md`, Cost): every long wait looks again this often.
+    /// The shutdown bell wakes both client threads. This interval bounds idle checks and fallback waits.
     pub(in crate::cache::cache_stores::shared) const RECHECK: Duration = Duration::from_secs(1);
 
     /// Conservative IPC stall bound: disconnect if an active peer makes zero socket progress
@@ -71,6 +217,8 @@ impl FrameSocket {
         let socket = Self {
             stream,
             io_timeout: Self::IO_TIMEOUT,
+            read_timeout_ns: Arc::new(AtomicU64::new(Self::RECHECK.as_nanos() as u64)),
+            bell: None,
         };
         #[cfg(target_vendor = "apple")]
         socket.set_write_timeout(Some(Self::RECHECK))?;
@@ -98,6 +246,8 @@ impl FrameSocket {
         Ok(Self {
             stream: self.stream.try_clone()?,
             io_timeout: self.io_timeout,
+            read_timeout_ns: Arc::clone(&self.read_timeout_ns),
+            bell: self.bell.clone(),
         })
     }
 
@@ -118,8 +268,7 @@ impl FrameSocket {
                     IoSlice::advance_slices(&mut unsent, sent);
                     stalled_since = None;
                 }
-                // Buffer full (non-blocking on Linux, write timeout on macOS): wait for room up
-                // to `io_timeout`, rechecking every `RECHECK` so shutdowns wake promptly.
+                // Wait for room until the stall deadline. The client shutdown bell interrupts this wait.
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let since = *stalled_since.get_or_insert_with(Instant::now);
                     let remaining = self.io_timeout.saturating_sub(since.elapsed());
@@ -129,10 +278,14 @@ impl FrameSocket {
                             "shared cache peer stopped reading from the socket",
                         ));
                     }
-                    self.poll(
-                        PollFlags::OUT,
-                        &Self::timespec(remaining.min(Self::RECHECK)),
-                    )?;
+                    let timeout = Self::timespec(remaining.min(Self::RECHECK));
+                    if let Some(bell) = &self.bell {
+                        if !bell.wait_to_retry(self, PollFlags::OUT, Some(&timeout))? {
+                            return Err(io::ErrorKind::BrokenPipe.into());
+                        }
+                    } else {
+                        self.poll(PollFlags::OUT, &timeout)?;
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -220,7 +373,11 @@ impl FrameSocket {
         let result = self.stream.set_read_timeout(timeout);
         #[cfg(target_vendor = "apple")]
         let result = Self::ignore_peer_closed_inval(result);
-        result
+        result?;
+        let nanos = timeout.unwrap_or(Self::RECHECK).as_nanos();
+        self.read_timeout_ns
+            .store(u64::try_from(nanos).unwrap_or(u64::MAX), Ordering::Relaxed);
+        Ok(())
     }
 
     pub(in crate::cache::cache_stores::shared) fn shut_down(&self) {
@@ -237,6 +394,99 @@ impl AsFd for FrameSocket {
 
 impl Read for &FrameSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(target_vendor = "apple")]
+        return FrameSocket::without_descriptors(self.receive_with_descriptors(buf)?);
+        #[cfg(not(target_vendor = "apple"))]
         (&self.stream).read(buf)
+    }
+}
+
+#[cfg(test)]
+impl FrameSocket {
+    /// Largest `SCM_RIGHTS` array accepted in one `AF_UNIX` `sendmsg` (`254` on Darwin XNU,
+    /// `SCM_MAX_FD = 253` on Linux).
+    #[cfg(target_vendor = "apple")]
+    pub(in crate::cache::cache_stores::shared::protocol) const MAX_TEST_SCM_RIGHTS: usize = 254;
+    #[cfg(not(target_vendor = "apple"))]
+    pub(in crate::cache::cache_stores::shared::protocol) const MAX_TEST_SCM_RIGHTS: usize = 253;
+
+    pub(in crate::cache::cache_stores::shared::protocol) fn with_pipe_writers(
+        frame: &[u8],
+        count: usize,
+    ) -> (Self, io::PipeReader) {
+        use rustix::fs::{OFlags, fcntl_setfl};
+        use rustix::net::SendAncillaryMessage;
+
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let (reader, writer) = io::pipe().unwrap();
+        fcntl_setfl(&reader, OFlags::NONBLOCK).unwrap();
+        let mut space =
+            [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(Self::MAX_TEST_SCM_RIGHTS))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let writers = vec![writer.as_fd(); count];
+        assert!(control.push(SendAncillaryMessage::ScmRights(&writers)));
+        let sent = rustix::net::sendmsg(
+            &sender,
+            &[IoSlice::new(frame)],
+            &mut control,
+            Self::SEND_FLAGS,
+        )
+        .unwrap();
+        assert_eq!(sent, frame.len());
+        (Self::new(receiver).unwrap(), reader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use bytes::BytesMut;
+
+    use super::FrameSocket;
+
+    #[test]
+    fn post_hello_reads_close_unexpected_descriptors() {
+        for count in [1, 32, FrameSocket::MAX_TEST_SCM_RIGHTS] {
+            for buffered in [true, false] {
+                let (socket, mut reader) = FrameSocket::with_pipe_writers(b"x", count);
+                let result = if buffered {
+                    socket.read_into(&mut BytesMut::with_capacity(1))
+                } else {
+                    (&socket).read(&mut [0])
+                };
+                #[cfg(target_vendor = "apple")]
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+                #[cfg(not(target_vendor = "apple"))]
+                assert_eq!(result.unwrap(), 1);
+                assert!(matches!(reader.read(&mut [0]), Ok(0)), "pipe writer leaked");
+            }
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn darwin_kernel_rejects_more_than_254_scm_rights_descriptors() {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage};
+        use std::io::{self, IoSlice};
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        const ABOVE_LIMIT: usize = FrameSocket::MAX_TEST_SCM_RIGHTS + 1;
+        let (sender, _receiver) = UnixStream::pair().unwrap();
+        let (_reader, writer) = io::pipe().unwrap();
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(ABOVE_LIMIT))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let writers = vec![writer.as_fd(); ABOVE_LIMIT];
+        assert!(control.push(SendAncillaryMessage::ScmRights(&writers)));
+        let err = rustix::net::sendmsg(
+            &sender,
+            &[IoSlice::new(b"x")],
+            &mut control,
+            FrameSocket::SEND_FLAGS,
+        )
+        .unwrap_err();
+        assert_eq!(err, rustix::io::Errno::INVAL);
     }
 }

@@ -10,6 +10,18 @@ use super::*;
 use crate::cache::cache_stores::shared::protocol::OwnerRegion;
 use crate::cache::policy::{FetchRuns, IoPhase, LocatedRead, ReadPlan};
 
+impl Default for CallTable {
+    fn default() -> Self {
+        Self {
+            relay: std::sync::Arc::new(WakerRelay::new("t4-ipc-waker")),
+            #[cfg(not(feature = "shuttle"))]
+            outgoing: Default::default(),
+            owner_gone: AtomicBool::new(false),
+            calls: Mutex::default(),
+        }
+    }
+}
+
 struct PanickingReadPolicy;
 
 impl ReadPolicy for PanickingReadPolicy {
@@ -322,12 +334,12 @@ fn a_lent_span_keeps_its_bytes_for_the_owner_past_the_connection() {
 }
 
 #[test]
-fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
+fn relay_can_drop_the_last_owner_connection() {
     use std::task::Wake;
 
     struct DropConnectionOnWake {
         connection: Mutex<Option<std::sync::Arc<OwnerConnection>>>,
-        done: crate::io::sync::mpsc::Sender<(thread::Thread, bool)>,
+        done: crate::io::sync::mpsc::Sender<(thread::ThreadId, bool)>,
     }
 
     impl Wake for DropConnectionOnWake {
@@ -340,7 +352,7 @@ fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
             drop(connection);
             let _ = self
                 .done
-                .send((thread::current(), std::thread::panicking()));
+                .send((thread::current().id(), std::thread::panicking()));
         }
     }
 
@@ -367,6 +379,12 @@ fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
             )
             .unwrap(),
         );
+        let reader_id = connection
+            .reader
+            .as_ref()
+            .expect("reader thread spawned")
+            .thread()
+            .id();
         let weak_connection = std::sync::Arc::downgrade(&connection);
 
         let (done_tx, done_rx) = crate::io::sync::mpsc::channel();
@@ -386,7 +404,7 @@ fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
         drop((waker, connection));
         assert_eq!(weak_connection.strong_count(), 1);
 
-        // Closing the owner peer wakes the waiting call inline on `t4-client-reader`.
+        // Closing the owner peer wakes the waiting call through the relay.
         #[cfg(not(feature = "shuttle"))]
         drop(owner_end);
         #[cfg(feature = "shuttle")]
@@ -398,13 +416,13 @@ fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
         #[cfg(not(feature = "shuttle"))]
         let (woke_on, panicking) = done_rx
             .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("OwnerConnection::drop on t4-client-reader must not self-join or panic");
+            .expect("OwnerConnection::drop on the relay must not self-join or panic");
         #[cfg(feature = "shuttle")]
         let (woke_on, panicking) = done_rx
             .recv()
-            .expect("OwnerConnection::drop on t4-client-reader must not self-join or panic");
+            .expect("OwnerConnection::drop on the relay must not self-join or panic");
 
-        assert_eq!(woke_on.name(), Some("t4-client-reader"));
+        assert_ne!(woke_on, reader_id);
         assert!(!panicking);
         assert!(weak_connection.upgrade().is_none());
 
@@ -544,7 +562,7 @@ fn dropping_final_owner_connection_under_waker_lock_does_not_deadlock() {
         .unwrap();
     entered_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("t4-client-reader did not enter inline waker");
+        .expect("relay did not enter the waker");
     drop_now_tx.send(()).unwrap();
 
     drop_done_rx
@@ -672,13 +690,22 @@ fn an_unanswered_finish_probe_closes_a_silent_connection() {
     assert!(connection.owner_gone());
 }
 
-#[cfg(feature = "shuttle")]
+#[cfg(any(feature = "shuttle", feature = "object-store"))]
 #[test]
 fn dropping_connection_inside_poll_allows_reader_to_wake_failed_call() {
     use crate::cache::test_waker::HostileExecutor;
 
     crate::io::test_schedule::TestSchedule::once(|| {
+        #[cfg(feature = "shuttle")]
         let (owner, socket) = FrameSocket::pair().unwrap();
+        #[cfg(not(feature = "shuttle"))]
+        let (owner, socket) = {
+            let (owner, client) = UnixStream::pair().unwrap();
+            (
+                FrameSocket::new(owner).unwrap(),
+                FrameSocket::new(client).unwrap(),
+            )
+        };
         let frames = FrameReceiver::new(socket.try_clone().unwrap());
         let connection =
             OwnerConnection::start(socket, frames, None, Arc::new(FetchRuns::default()), 1)
@@ -692,10 +719,147 @@ fn dropping_connection_inside_poll_allows_reader_to_wake_failed_call() {
                 Poll::Ready(())
             })
             .await;
-            // The reader acquires this task lock to wake `waiting` in `fail_all`.
+            // The relay needs this task lock to wake `waiting` in `fail_all`.
             owner.shut_down();
             drop(connection);
+            assert_eq!(std::sync::Arc::strong_count(&waiting.table), 1);
+            assert!(waiting.answer.is_ready());
             assert!(waiting.await.is_err());
         });
+    });
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn immediate_disconnects_do_not_wait_for_socket_recheck() {
+    check_socket_descriptors(|| {
+        let mut worst = Duration::ZERO;
+        for congested in [false, true] {
+            for number in 0..250 {
+                let (_owner, client) = UnixStream::pair().unwrap();
+                let socket = FrameSocket::new(client).unwrap();
+                let frames = FrameReceiver::new(socket.try_clone().unwrap());
+                let connection = OwnerConnection::start(
+                    socket,
+                    frames,
+                    None,
+                    Arc::new(FetchRuns::default()),
+                    number,
+                )
+                .unwrap();
+                let micros = if congested {
+                    connection.outgoing.send(vec![vec![1; 512 << 10]]);
+                    number * 400 / 249
+                } else {
+                    40 + number * 300 / 249
+                };
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_micros(micros) {
+                    std::hint::spin_loop();
+                }
+                let start = std::time::Instant::now();
+                drop(connection);
+                worst = worst.max(start.elapsed());
+            }
+        }
+        assert!(
+            worst < FrameSocket::RECHECK / 2,
+            "slowest disconnect took {worst:?}"
+        );
+    });
+}
+
+// Other tests open descriptors in parallel. Run each count in its own process.
+#[cfg(not(feature = "shuttle"))]
+fn check_socket_descriptors(test: impl FnOnce()) {
+    const CHILD: &str = "T4_SOCKET_DESCRIPTOR_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let count = || std::fs::read_dir("/dev/fd").unwrap().count();
+    let before = count();
+    test();
+    let start = std::time::Instant::now();
+    while count() != before {
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "descriptor count changed from {before} to {}",
+            count()
+        );
+        thread::yield_now();
+    }
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn policy_callback_dropping_last_connection_on_reader_wakes_waiting_call() {
+    struct DropConnection(Mutex<Option<Arc<OwnerConnection>>>);
+    impl ReadPolicy for DropConnection {
+        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+            FetchRuns::default().plan(read)
+        }
+
+        fn on_io(&self, _: &IoEvent<'_>) {
+            assert_eq!(thread::current().name(), Some("t4-client-reader"));
+            let connection = self.0.lock().unwrap().take().unwrap();
+            drop(connection);
+        }
+    }
+
+    struct WakeThread(std::sync::mpsc::Sender<String>);
+    impl std::task::Wake for WakeThread {
+        fn wake(self: Arc<Self>) {
+            self.0
+                .send(thread::current().name().unwrap().to_owned())
+                .unwrap();
+        }
+    }
+
+    check_socket_descriptors(|| {
+        for number in 0..40 {
+            let (mut owner, client) = UnixStream::pair().unwrap();
+            let socket = FrameSocket::new(client).unwrap();
+            let frames = FrameReceiver::new(socket.try_clone().unwrap());
+            let policy = Arc::new(DropConnection(Mutex::new(None)));
+            let connection = Arc::new(
+                OwnerConnection::start(socket, frames, None, policy.clone(), number).unwrap(),
+            );
+            let mut waiting = connection.calls.wait().unwrap();
+            waiting.disable_spin();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waker = Waker::from(Arc::new(WakeThread(tx)));
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
+            *policy.0.lock().unwrap() = Some(connection);
+            owner
+                .write_all(
+                    &OwnerFrame::DiskRead {
+                        drive: 0,
+                        bytes: 4096,
+                        phase: IoPhase::Started,
+                    }
+                    .encode(),
+                )
+                .unwrap();
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(500)).unwrap(),
+                "t4-ipc-waker"
+            );
+            assert!(matches!(
+                Pin::new(&mut waiting).poll(&mut cx),
+                Poll::Ready(Err(_))
+            ));
+            assert!(policy.0.lock().unwrap().is_none());
+        }
     });
 }

@@ -271,7 +271,13 @@ mod shuttle_tests {
             block_on(cache.admit_written(b"chunked", "v1", total_len as u64, &pieces));
 
             let got = cache
-                .try_read_memory(b"chunked", "v1", total_len as u64, 0..total_len as u64)
+                .try_read_memory(
+                    b"chunked",
+                    "v1",
+                    total_len as u64,
+                    0..total_len as u64,
+                    None,
+                )
                 .unwrap();
             assert_eq!(got.as_ref(), expected.as_slice());
             assert!(cache.in_flight.is_empty());
@@ -410,7 +416,7 @@ mod shuttle_tests {
                 let start = block * BLOCK_SIZE_U64;
                 let end = (start + 256).min(total_len as u64);
                 let got = cache
-                    .try_read_memory(b"multi-window", "v1", total_len as u64, start..end)
+                    .try_read_memory(b"multi-window", "v1", total_len as u64, start..end, None)
                     .expect("admitted across 64-block window boundary");
                 assert_eq!(got.as_ref(), &expected[start as usize..end as usize]);
             }

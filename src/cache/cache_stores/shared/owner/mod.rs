@@ -28,71 +28,14 @@ use client_reads::ClientReads;
 use session_waker::SessionWaker;
 
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-struct AcceptWake {
-    notify: Option<UnixStream>,
-}
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-struct AcceptBell {
-    wait: UnixStream,
-}
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-impl AcceptWake {
-    fn pair() -> std::io::Result<(Self, AcceptBell)> {
-        let (notify, wait) = UnixStream::pair()?;
-        #[cfg(target_vendor = "apple")]
-        rustix::net::sockopt::set_socket_nosigpipe(&notify, true)?;
-        notify.set_nonblocking(true)?;
-        wait.set_nonblocking(true)?;
-        Ok((
-            Self {
-                notify: Some(notify),
-            },
-            AcceptBell { wait },
-        ))
-    }
-
-    fn wake(&mut self) {
-        if let Some(notify) = self.notify.take() {
-            let _ = rustix::net::send(&notify, &[1], FrameSocket::SEND_FLAGS);
-            drop(notify);
-        }
-    }
-}
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-impl AcceptBell {
-    fn wait_ready(&self, listener: &UnixListener) -> std::io::Result<bool> {
-        let mut ready = [
-            rustix::event::PollFd::new(listener, rustix::event::PollFlags::IN),
-            rustix::event::PollFd::new(&self.wait, rustix::event::PollFlags::IN),
-        ];
-        loop {
-            match rustix::event::poll(&mut ready, None) {
-                Err(rustix::io::Errno::INTR) => {}
-                Ok(_) => return Ok(ready[1].revents().is_empty()),
-                Err(error) => return Err(std::io::Error::from(error)),
-            }
-        }
-    }
-
-    fn wait_backoff(&self, duration: std::time::Duration) {
-        let mut ready = [rustix::event::PollFd::new(
-            &self.wait,
-            rustix::event::PollFlags::IN,
-        )];
-        let timeout = FrameSocket::timespec(duration);
-        let _ = rustix::event::poll(&mut ready, Some(&timeout));
-    }
-}
+use super::protocol::{ShutdownBell, ShutdownWake};
 
 /// The file lock must outlive the sessions and the removal of the socket address.
 pub(super) struct OwnerListener {
     address: Arc<OwnerAddress>,
     cache: Arc<ObjectCache>,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-    wake: AcceptWake,
+    wake: ShutdownWake,
     stopping: std::sync::Arc<AtomicBool>,
     sessions: std::sync::Arc<Mutex<Vec<Session>>>,
     accepting: Option<JoinHandle<()>>,
@@ -110,7 +53,7 @@ impl OwnerListener {
             transport,
         )?;
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        let (wake, bell) = AcceptWake::pair()?;
+        let (wake, bell) = ShutdownWake::pair()?;
         let listener = address.listen()?;
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         listener.set_nonblocking(true)?;
@@ -210,7 +153,7 @@ struct Session {
 struct Acceptor {
     listener: UnixListener,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-    bell: AcceptBell,
+    bell: ShutdownBell,
     user: rustix::fs::Uid,
     max_live_sessions: usize,
     stopping: std::sync::Arc<AtomicBool>,
@@ -257,7 +200,11 @@ impl Acceptor {
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    match self.bell.wait_ready(&self.listener) {
+                    match self.bell.wait_to_retry(
+                        &self.listener,
+                        rustix::event::PollFlags::IN,
+                        None,
+                    ) {
                         Ok(true) => {}
                         Ok(false) => return None,
                         Err(error) => return Some(Err(error)),

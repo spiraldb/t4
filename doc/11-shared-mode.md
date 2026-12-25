@@ -257,8 +257,12 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      processes (for example via `POSIX_SPAWN_CLOEXEC_DEFAULT` or closing
      descriptors `>= 3` before `exec`) so a child forked during that narrow
      receive-to-`fcntl` window does not retain a session descriptor across
-     `exec`. The owner then checks the cache file identity (`fstat`) and write
-     access (`F_GETFL`), and replies with `Welcome { version, region }`.
+     `exec`. Because XNU installs every in-flight descriptor before truncating
+     `msg_controllen`, Darwin `FrameSocket` receives reserve room for XNU's
+     254-descriptor `AF_UNIX` limit, drain any excess descriptors during
+     `Hello`, and reject unexpected descriptors after `Hello`. The owner then
+     checks the cache file identity (`fstat`) and write access (`F_GETFL`), and
+     replies with `Welcome { version, region }`.
 
      `Hello` and `Welcome` stay wire-stable across protocol versions so
      mismatched peers learn each other's version and fail with `Error::Busy`

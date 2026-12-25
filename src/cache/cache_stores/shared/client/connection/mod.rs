@@ -1,6 +1,7 @@
 use crate::io::sync::Mutex;
 use crate::io::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use crate::io::sync::thread;
+use crate::io::sync::thread::{self, JoinHandle};
+use crate::io::waker_relay::WakerRelay;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -27,7 +28,6 @@ use crate::io::io_task::TaskCompletion;
 use crate::io::sync::Arc;
 
 pub(in crate::cache) struct OwnerConnection {
-    socket: FrameSocket,
     region: Option<std::sync::Arc<ClientRegion>>,
     lent: std::sync::Arc<LentSpans>,
     #[cfg(test)]
@@ -37,6 +37,7 @@ pub(in crate::cache) struct OwnerConnection {
     open_reads: AtomicUsize,
     number: u64,
     outgoing: std::sync::Arc<FrameSender>,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl OwnerConnection {
@@ -123,7 +124,7 @@ impl OwnerConnection {
             // An owner of another version admits no try of this client's.
             return Err(Error::Busy);
         }
-        // The reader's every read ends that often, to look again.
+        // The shutdown bell wakes the reader. The timeout sets the interval for idle checks.
         socket.set_read_timeout(Some(FrameSocket::RECHECK))?;
         Ok((socket, frames, region.filter(|_| mapped)))
     }
@@ -165,11 +166,10 @@ impl OwnerConnection {
     ) -> Result<Self> {
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         let _ = call_timeout;
-        let outgoing = std::sync::Arc::new(FrameSender::start(
-            socket.try_clone()?,
-            FrameSender::SEND_WAIT,
-        )?);
+        let outgoing = std::sync::Arc::new(FrameSender::start(socket, FrameSender::SEND_WAIT)?);
+        let mut frames = frames;
         let calls = std::sync::Arc::new(CallTable {
+            relay: outgoing.share_shutdown_and_relay(&mut frames),
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
             outgoing: std::sync::Arc::downgrade(&outgoing),
             owner_gone: AtomicBool::new(false),
@@ -188,12 +188,10 @@ impl OwnerConnection {
             #[cfg(test)]
             traffic: std::sync::Arc::clone(&traffic),
         };
-        // Detach the reader. It can wake a task whose executor lock the caller holds at drop.
-        thread::Builder::new()
+        let reader = thread::Builder::new()
             .name("t4-client-reader".into())
             .spawn(move || reader.run())?;
         Ok(Self {
-            socket,
             region,
             lent,
             #[cfg(test)]
@@ -203,6 +201,7 @@ impl OwnerConnection {
             open_reads: AtomicUsize::new(0),
             number,
             outgoing,
+            reader: Some(reader),
         })
     }
 
@@ -407,13 +406,22 @@ impl OwnerConnection {
 
 impl Drop for OwnerConnection {
     fn drop(&mut self) {
-        // The sender, a field, stops its writer as it drops after.
-        self.socket.shut_down();
+        self.outgoing.close();
+        if let Some(reader) = self.reader.take() {
+            if thread::current().id() == reader.thread().id() {
+                // A policy callback can drop the connection before the reader exits.
+                // Fail calls before the sender closes the relay.
+                self.calls.fail_all();
+            } else {
+                let _ = reader.join();
+            }
+        }
     }
 }
 
-#[derive(Default)]
 struct CallTable {
+    // Socket threads must never wait for an executor lock across a join.
+    relay: std::sync::Arc<WakerRelay>,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     outgoing: std::sync::Weak<FrameSender>,
     owner_gone: AtomicBool,
@@ -548,8 +556,10 @@ impl CallTable {
             }
             calls.waiting.remove(&call)
         };
-        if let Some(waiting) = waiting {
-            waiting.completion.complete(Ok(answer));
+        if let Some(waiting) = waiting
+            && let Some(waker) = waiting.completion.complete_taking_waker(Ok(answer))
+        {
+            self.relay.wake(waker);
         }
         Ok(())
     }
@@ -570,7 +580,12 @@ impl CallTable {
             std::mem::take(&mut calls.waiting)
         };
         for (_, call) in waiting {
-            call.completion.complete(Err(Self::gone_error()));
+            if let Some(waker) = call
+                .completion
+                .complete_taking_waker(Err(Self::gone_error()))
+            {
+                self.relay.wake(waker);
+            }
         }
     }
 
@@ -610,6 +625,9 @@ impl WaitingCall {
         if this.allow_spin {
             this.allow_spin = false;
             spin(&this.answer);
+        }
+        if !this.answer.is_ready() {
+            this.table.relay.try_start()?;
         }
         let poll = this.answer.poll_result(cx);
         if poll.is_ready() {
@@ -716,7 +734,7 @@ impl OwnerFrames {
             let body = match self.frames.receive(FrameSocket::MOST_BYTES) {
                 Ok(Some(body)) => body,
                 Ok(None) => return Ok(()),
-                // Look again, in case a shutdown's wakeup was lost (`FrameSocket::RECHECK`).
+                // Check idle calls after the periodic timeout.
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
                     self.calls.check_progress(

@@ -101,6 +101,10 @@ impl ObjectCache {
         &self,
     ) -> std::result::Result<Vec<(Tier, ChunkId)>, AtRestError> {
         self.wait_for_disk_writes();
+        self.tiers
+            .paths
+            .check_at_rest()
+            .map_err(AtRestError::Invariant)?;
         if !self.in_flight.is_empty() {
             return Err(AtRestError::BlockInFlight);
         }

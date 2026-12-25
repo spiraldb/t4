@@ -23,6 +23,8 @@ pub trait ReadPolicy: Send + Sync {
     /// A block in flight they may cover only by racing it with more requests than it has.
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan;
 
+    /// In shared mode, the client reader thread can call this hook. Disconnect and failover join that thread.
+    /// This hook must not wait for locks that callers hold across cache teardown or reads.
     fn on_io(&self, event: &IoEvent<'_>);
 }
 

@@ -7,7 +7,7 @@ use crate::cache::policy::{Admit, BlockRead, ReadIntent};
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::disk::DiskChunkReader;
 use crate::cache::storage::in_flight::{BlockFetch, FetchClaim};
-use crate::cache::storage::index::{FileVersion, Location, PathTable, PlannedBlock};
+use crate::cache::storage::index::{FileVersion, Location, PathTable, PlannedBlock, VersionHint};
 use crate::cache::storage::memory::MemoryChunkReader;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 use crate::io::sync::Arc;
@@ -27,9 +27,10 @@ impl ObjectCache {
         size: u64,
         range: Range<u64>,
         intent: Option<ReadIntent>,
+        hint: Option<&VersionHint>,
     ) -> Option<Bytes> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size).ok()?;
-        let version = self.tiers.paths.find(path, e_tag, size)?;
+        let version = self.tiers.paths.find_with_hint(path, e_tag, size, hint)?;
         let end = range.end.min(version.size());
         let start = range.start.min(end);
         if start == end {
@@ -53,8 +54,9 @@ impl ObjectCache {
         e_tag: &str,
         size: u64,
         range: Range<u64>,
+        hint: Option<&VersionHint>,
     ) -> Option<Bytes> {
-        self.try_read_resident_block(path, e_tag, size, range, None)
+        self.try_read_resident_block(path, e_tag, size, range, None, hint)
     }
 
     #[cold]
