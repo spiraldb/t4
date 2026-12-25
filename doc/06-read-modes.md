@@ -262,23 +262,34 @@ PVLDB 16(11), 2023) establish five constraints:
     does not delay straggler recovery.
 
     `CacheBuilder::with_waiting_gets_merged(up_to)` defaults to 4 MiB
-    (`CacheBuilder::DEFAULT_MERGED_UP_TO`), matching
-    `FetchRuns::NORMAL_GET_MOST`. Queued single-racer GETs for adjacent byte
-    ranges of the same file version merge into one GET up to
-    `min(up_to, cap)`. The queue waits until room exists for the merged span.
-    The waiter owning the last range sends the combined GET and passes
-    received slices to its peers. If the sender fails or cancels, peers
-    re-enter the queue. Setting `with_waiting_gets_merged(0)` disables
-    merging.
+    (`CacheBuilder::DEFAULT_MERGED_UP_TO`). This limit equals
+    `FetchRuns::NORMAL_GET_MOST`. The queue can merge adjacent single-request
+    GETs for the same file version up to `min(up_to, cap)`. The queue keeps
+    GETs with a late race separate from GETs without one. Without
+    `with_sleep`, the queue treats every `late_race` as `None`.
+
+    The queue waits until the full span fits. The merged GET uses the
+    shortest late race delay, even if `RaceStragglers` changes its trigger
+    between plans. The waiter with the highest byte range sends the GET and
+    passes received slices to its peers. If the sender fails or cancels,
+    peers re-enter the queue.
+    `with_waiting_gets_merged(0)` disables merges.
 
     **Stall recovery (`CacheBuilder::with_in_flight_wait_timeout`):**
     - `GetQueue` tracks per-`ActiveGet` progress counters. `note_progress`
       increments a GET's counter whenever body bytes land after time to first
       byte (TTFB).
-    - A waiting turn that arms its timeout snapshots all unfrozen active GETs
-      and their progress counters. When `timeout` elapses, `GetQueue` freezes
-      only snapshotted GETs whose counters did not advance during that
-      window. A slow sibling GET therefore never hides a stalled GET.
+    - The queue samples each active GET once per stall interval. Each waiter
+      has its own timer. The first waiter to observe a full `timeout` for
+      the current interval ends that interval.
+      The queue freezes only GETs whose counters stayed constant for the
+      full interval. A GET that starts mid-interval gets its first sample
+      at the next interval.
+    - If one waiter stays queued and polls its timer on time, the queue
+      freezes a stalled GET in less than `3 × timeout`. The stall can start
+      just after a sample. The waiter that ends that interval can leave.
+      Its peer then waits for its stale timer to expire before it starts a
+      full `timeout` for the next interval.
     - A frozen GET keeps its HTTP stream open, but admission stops counting
       its bytes. When a frozen GET resumes streaming, it re-adds its byte
       cost to the active total. The cap therefore acts as a soft admission

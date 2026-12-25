@@ -103,7 +103,7 @@ impl Network {
         mut blocks: Box<dyn CacheStoreFetch<'c> + 'c>,
     ) -> Result<(), R::Error> {
         let waiting = self.clock.now();
-        let Some((place, joined)) = self.turn::<R>(&mut *blocks).await? else {
+        let Some((place, joined, late_race)) = self.turn::<R>(&mut *blocks).await? else {
             // Its bytes came with another GET's.
             return blocks.finish().await.map_err(R::cache_error);
         };
@@ -112,13 +112,12 @@ impl Network {
         let path = reader.path().as_bytes();
         let sent = self.clock.now();
         let waited = sent - waiting;
-        let late_race = blocks.late_race().zip(self.sleep.clone());
         let racers = blocks.race();
         let landed = AtomicU64::new(0);
         let mut body = BodyLanding::new(&place, joined, blocks, &self.clock, &landed);
         // Never answers if there is no late request or it fails: the first goes on alone.
         let late = async {
-            let Some((after, sleep)) = late_race else {
+            let Some((after, sleep)) = late_race.zip(self.sleep.as_ref()) else {
                 return pending().await;
             };
             sleep(after).await;
@@ -174,7 +173,8 @@ impl Network {
     async fn turn<R: RangeReader>(
         &self,
         blocks: &mut dyn CacheStoreFetch<'_>,
-    ) -> Result<Option<(GetPlace, JoinedParts)>, R::Error> {
+    ) -> Result<Option<(GetPlace, JoinedParts, Option<Duration>)>, R::Error> {
+        let late_race = self.sleep.as_ref().and(blocks.late_race());
         let wait = self.wait_timeout.zip(self.sleep.as_ref());
         let mut allow_merge = true;
         loop {
@@ -184,13 +184,18 @@ impl Network {
                     blocks.file(),
                     blocks.range(),
                     blocks.race(),
+                    late_race,
                     allow_merge,
                     wait,
                 )
                 .await
                 .map_err(R::cache_error)?
             {
-                GetTurn::Send { place, joined } => return Ok(Some((place, joined))),
+                GetTurn::Send {
+                    place,
+                    joined,
+                    late_race,
+                } => return Ok(Some((place, joined, late_race))),
                 GetTurn::Joined(get) => match get.wait_bytes(wait).await {
                     JoinedOutcome::Bytes(pieces) => {
                         for piece in pieces {

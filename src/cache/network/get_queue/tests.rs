@@ -46,7 +46,7 @@ fn polled<T>(waiting: &mut BoxFuture<'_, T>) -> Option<T> {
 
 fn sent(turn: GetTurn) -> (GetPlace, JoinedParts) {
     match turn {
-        GetTurn::Send { place, joined } => (place, joined),
+        GetTurn::Send { place, joined, .. } => (place, joined),
         GetTurn::Joined(_) => panic!("joined another GET"),
     }
 }
@@ -200,6 +200,178 @@ fn waiting_gets_of_adjacent_bytes_go_as_one() {
         assert_eq!(queue.in_flight(), MIB, "the merged GET's place, whole");
         drop(other_file);
     });
+}
+
+mod late_race {
+    use super::*;
+    use crate::cache::cache_stores::CacheStoreFetch;
+    use crate::cache::network::{Network, RangeReader};
+    use crate::cache::policy::{
+        BlockSource, FetchRuns, Io, IoEvent, IoPhase, LocatedRead, PlannedGet, RaceStragglers,
+        ReadPolicy,
+    };
+    use std::future::pending;
+
+    // Keep the first request pending so the network must arm its late timer.
+    #[derive(Default)]
+    struct PendingReader(Mutex<Vec<Range<u64>>>);
+
+    impl RangeReader for PendingReader {
+        type Error = crate::Error;
+        type Body<'a> = futures_util::stream::Empty<crate::Result<Bytes>>;
+
+        fn path(&self) -> &str {
+            "f"
+        }
+
+        async fn get(&self, range: Range<u64>) -> crate::Result<Self::Body<'_>> {
+            self.0.lock().unwrap().push(range);
+            pending().await
+        }
+
+        fn cache_error(error: crate::Error) -> crate::Error {
+            error
+        }
+        fn wrong_length(message: String) -> crate::Error {
+            panic!("{message}")
+        }
+    }
+
+    struct Fetch(PlannedGet);
+
+    impl CacheStoreFetch<'static> for Fetch {
+        fn range(&self) -> Range<u64> {
+            let blocks = self.0.blocks();
+            u64::from(blocks.start) * MIB..u64::from(blocks.end) * MIB
+        }
+
+        fn file(&self) -> FileVersionKey {
+            file(1)
+        }
+        fn race(&self) -> NonZeroU8 {
+            self.0.race()
+        }
+        fn late_race(&self) -> Option<Duration> {
+            self.0.late_race()
+        }
+        fn land(&mut self, _: Bytes) -> BoxFuture<'_, crate::Result<()>> {
+            unreachable!()
+        }
+        fn finish(self: Box<Self>) -> BoxFuture<'static, crate::Result<()>> {
+            unreachable!()
+        }
+    }
+
+    fn check_pair(low: PlannedGet, high: PlannedGet, timed: bool) {
+        for high_first in [false, true] {
+            let delays = Arc::new(Mutex::new(Vec::new()));
+            let armed = Arc::clone(&delays);
+            let sleep: Sleep = Arc::new(move |delay| {
+                armed.lock().unwrap().push(delay);
+                pending().boxed()
+            });
+            let network = Network::new(
+                Arc::new(FetchRuns::default()),
+                NonZeroU64::new(2 * MIB).unwrap(),
+                2 * MIB,
+                timed.then_some(sleep),
+                None,
+                crate::io::time::Clock::default(),
+            );
+            let reader = PendingReader::default();
+            let blocker = at_once(&network.gets, file(2), 0..2 * MIB);
+            let fetch = |get| network.fetch(&reader, Box::new(Fetch(get))).boxed();
+            let mut lower = fetch(low.clone());
+            let mut upper = fetch(high.clone());
+            let order = if high_first {
+                [&mut upper, &mut lower]
+            } else {
+                [&mut lower, &mut upper]
+            };
+            for waiter in order {
+                assert!(polled(waiter).is_none());
+            }
+            drop(blocker);
+            assert!(polled(&mut lower).is_none());
+            assert!(polled(&mut upper).is_none());
+            let requests = reader.0.lock().unwrap();
+            if timed && low.late_race().is_some() != high.late_race().is_some() {
+                assert_eq!(*requests, [0..MIB, MIB..2 * MIB]);
+            } else {
+                assert_eq!(requests.as_slice(), std::slice::from_ref(&(0..2 * MIB)));
+            }
+            let expected = [low.late_race(), high.late_race()]
+                .into_iter()
+                .flatten()
+                .min()
+                .filter(|_| timed);
+            assert_eq!(delays.lock().unwrap().as_slice(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn adjacent_gets_share_the_earliest_timer_only_if_both_race() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let soon = Duration::from_millis(5);
+            let later = Duration::from_millis(50);
+            let low = PlannedGet::once(0..1);
+            let high = PlannedGet::once(1..2);
+            for timed in [true, false] {
+                for (a, b) in [(soon, soon), (soon, later), (later, soon)] {
+                    check_pair(
+                        low.clone().with_late_race(a),
+                        high.clone().with_late_race(b),
+                        timed,
+                    );
+                }
+                check_pair(low.clone().with_late_race(soon), high.clone(), timed);
+                check_pair(low.clone(), high.clone().with_late_race(soon), timed);
+            }
+        });
+    }
+
+    #[test]
+    fn adjacent_plans_still_merge_after_a_p90_change() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let policy = RaceStragglers::default();
+            let learn = |us| {
+                policy.on_io(&IoEvent::new(
+                    Io::Get {
+                        path: b"f",
+                        bytes: 0..MIB,
+                        racer: 0,
+                    },
+                    IoPhase::Finished {
+                        bytes: MIB,
+                        after: Duration::from_micros(us),
+                    },
+                ))
+            };
+            let plan = |block: u32| {
+                let start = u64::from(block) * MIB;
+                let read = LocatedRead::new(
+                    b"f",
+                    2 * MIB,
+                    start..start + MIB,
+                    None,
+                    block,
+                    &[BlockSource::Remote],
+                );
+                policy.plan(&read).gets()[0].clone()
+            };
+            for _ in 0..RaceStragglers::HEARD {
+                learn(61_203);
+            }
+            let low = plan(0);
+            for _ in 0..7 {
+                learn(61_940);
+            }
+            let high = plan(1);
+            assert_eq!(low.late_race(), Some(Duration::from_micros(61_203)));
+            assert_eq!(high.late_race(), Some(Duration::from_micros(61_940)));
+            check_pair(low, high, true);
+        });
+    }
 }
 
 #[test]
@@ -470,6 +642,61 @@ fn waiting_turn_and_joined_get_require_zero_progress_and_bound_recovery() {
 }
 
 #[test]
+fn later_timer_recovers_past_a_canceled_timer_and_an_idle_head() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let queue = tracked_queue(3, 0);
+        let hung = at_once(&queue, file(1), 0..1);
+        let live = at_once(&queue, file(2), 0..1);
+        let finishing = at_once(&queue, file(3), 0..1);
+
+        let tick = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&tick);
+        let sleep: Sleep = Arc::new(move |_| {
+            let clock = Arc::clone(&clock);
+            let start = clock.load(Ordering::Acquire);
+            Box::pin(poll_fn(move |_| {
+                if clock.load(Ordering::Acquire) > start {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }))
+        });
+        let wait = Some((Duration::from_secs(1), &sleep));
+        let park = |id| {
+            let mut turn = queue.turn(file(id), 0..1, ONE, false, wait).boxed();
+            assert!(polled(&mut turn).is_none());
+            turn
+        };
+        let first = park(4);
+        let mut mid_window = park(5);
+        let idle_head = park(6);
+        let mut tail = park(7);
+        drop(first);
+        drop(finishing);
+        let mid_window = sent(polled(&mut mid_window).unwrap());
+
+        // Only the tail polls its timer. The new GET lacks a full interval.
+        live.0.note_progress();
+        tick.store(1, Ordering::Release);
+        assert!(polled(&mut tail).is_none());
+        assert_eq!((queue.stalled_in_flight(), queue.waiting()), (1, 1));
+        hung.0.note_progress();
+        assert_eq!((queue.in_flight(), queue.stalled_in_flight()), (4, 0));
+
+        // Both the new GET and the idle head now lack progress for a full interval.
+        live.0.note_progress();
+        tick.store(2, Ordering::Release);
+        let last = sent(polled(&mut tail).expect("tail timer must admit its own turn"));
+        assert_eq!((queue.in_flight(), queue.stalled_in_flight()), (3, 2));
+        mid_window.0.note_progress();
+        assert_eq!((queue.in_flight(), queue.stalled_in_flight()), (4, 1));
+        drop((last, idle_head, mid_window, live, hung));
+        assert_eq!((queue.in_flight(), queue.stalled_in_flight()), (0, 0));
+    });
+}
+
+#[test]
 fn stalled_get_is_frozen_while_trickling_sibling_stays_unfrozen() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let timeout = Duration::from_millis(25);
@@ -574,7 +801,7 @@ fn stalled_get_is_frozen_while_trickling_sibling_stays_unfrozen() {
 }
 
 #[test]
-fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
+fn panicking_waker_is_isolated_in_turn_completion_and_handoff() {
     struct PanicWaker;
     impl std::task::Wake for PanicWaker {
         fn wake(self: std::sync::Arc<Self>) {
@@ -583,7 +810,7 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
     }
 
     crate::io::test_schedule::TestSchedule::once(|| {
-        // TurnSlot::hand isolates a panicking waker so subsequent waiters still receive turns.
+        // The relay isolates a panicking waker so subsequent waiters still receive turns.
         let capped = queue(2 * MIB, 0);
         let blocker = at_once(&capped, file(9), 0..2 * MIB);
         let mut first = capped.turn(file(1), 0..MIB, ONE, false, None).boxed();
@@ -674,7 +901,7 @@ fn reentrant_waker_clone_and_drop_do_not_deadlock_waiting_turn() {
 
     crate::io::test_schedule::TestSchedule::once(|| {
         // 1. Reentrant `RawWaker::clone` dropping the active `GetPlace` delivers the turn
-        //    immediately without deadlocking on `TurnSlot::state`.
+        //    immediately without deadlocking on the completion lock.
         let capped = queue(MIB, 0);
         let (first, _) = at_once(&capped, file(1), 0..MIB);
         let mut second = capped.turn(file(1), MIB..2 * MIB, ONE, false, None).boxed();
@@ -688,7 +915,7 @@ fn reentrant_waker_clone_and_drop_do_not_deadlock_waiting_turn() {
         drop(sent(turn));
         assert_eq!(capped.in_flight(), 0);
 
-        // 2. Replacing a stored waker drops the displaced waker outside `TurnSlot::state`.
+        // 2. Replacing a stored waker drops the displaced waker outside the completion lock.
         let (active, _) = at_once(&capped, file(2), 0..MIB);
         let mut waiter = capped.turn(file(2), MIB..2 * MIB, ONE, false, None).boxed();
         let (old_state, old_waker) = ReentrantWaker::new(None, None);
@@ -811,7 +1038,7 @@ fn blocked_first_waker_does_not_prevent_second_admitted_turn_delivery() {
         });
         entered_rx.recv().unwrap();
 
-        // While the first waker is still blocked, the second admitted TurnSlot must already
+        // While the first waker is still blocked, the second admitted turn must already
         // hold its GetTurn.
         let second_turn = sent(
             polled(&mut second)
@@ -830,11 +1057,14 @@ fn blocked_first_waker_does_not_prevent_second_admitted_turn_delivery() {
 
 #[test]
 fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
-    struct Observe(Arc<TurnSlot>, mpsc::Sender<bool>);
+    struct Observe(Arc<TaskCompletion<GetTurn>>, mpsc::Sender<bool>);
 
     impl std::task::Wake for Observe {
         fn wake(self: std::sync::Arc<Self>) {
-            let stored = self.0.state().turn.is_some();
+            let stored = self
+                .0
+                .poll_result(&mut Context::from_waker(noop_waker_ref()))
+                .is_ready();
             let _ = self.1.send(stored);
         }
     }
@@ -845,7 +1075,17 @@ fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
         let mut first = q.turn(file(1), 0..MIB, ONE, false, None).boxed();
         let mut second = q.turn(file(2), 0..MIB, ONE, false, None).boxed();
         let mut third = q.turn(file(3), 0..MIB, ONE, false, None).boxed();
-        assert!(polled(&mut first).is_none());
+        let (tx, _rx) = mpsc::channel();
+        let task = std::sync::Arc::new(SignalWaker(tx));
+        let waker = Waker::from(task.clone());
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(waker);
+        assert_eq!(std::sync::Arc::strong_count(&task), 2);
         assert!(polled(&mut second).is_none());
         let slot = {
             let state = q.state();
@@ -859,14 +1099,18 @@ fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
-        let snapshot = q.snapshot_unfrozen();
         let turns = {
             let mut state = q.state();
-            assert!(state.freeze_stalled(&snapshot));
+            assert!(state.freeze_stalled());
             q.admit(&mut state)
         };
         assert_eq!(turns.len(), 2);
         drop(first);
+        assert_eq!(
+            std::sync::Arc::strong_count(&task),
+            1,
+            "cancellation must release the task before hand_all"
+        );
         q.hand_all(turns);
         assert!(
             observed.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -1083,7 +1327,9 @@ mod joined_wakes {
         ));
         let held = at_once(&queue, file(1), 0..2 * MIB);
         queue.set_fail_waker_spawn(true);
-        let mut blocked = queue.try_turn(file(2), 0..MIB, ONE, false, None).boxed();
+        let mut blocked = queue
+            .try_turn(file(2), 0..MIB, ONE, None, false, None)
+            .boxed();
         assert!(matches!(
             polled(&mut blocked),
             Some(Err(crate::Error::Io(_)))
@@ -1105,8 +1351,12 @@ mod joined_wakes {
             tx: tx1,
         }));
         let waker2 = Waker::from(Arc::new(WakeThread(tx2)));
-        let mut w1 = queue.try_turn(file(2), 0..MIB, ONE, false, None).boxed();
-        let mut w2 = queue.try_turn(file(3), 0..MIB, ONE, false, None).boxed();
+        let mut w1 = queue
+            .try_turn(file(2), 0..MIB, ONE, None, false, None)
+            .boxed();
+        let mut w2 = queue
+            .try_turn(file(3), 0..MIB, ONE, None, false, None)
+            .boxed();
         assert!(
             w1.as_mut()
                 .poll(&mut Context::from_waker(&waker1))
@@ -1221,6 +1471,7 @@ fn arbtest_queue_admission_and_delivery() {
         bytes: Range<u64>,
         cost: u64,
         merge: bool,
+        late_race: Option<Duration>,
         turn: BoxFuture<'a, crate::Result<GetTurn>>,
     }
 
@@ -1263,15 +1514,20 @@ fn arbtest_queue_admission_and_delivery() {
                         NonZeroU8::new(2 + code / 64).unwrap()
                     };
                     let allow = code & 16 == 0;
+                    let late_race = match code >> 6 {
+                        0 => None,
+                        n => Some(Duration::from_millis(u64::from(n))),
+                    };
                     let bytes = cursor..cursor.saturating_add(len);
                     cursor += if len == u64::MAX { 1 } else { len.max(1) };
                     let cost = u128::from(bytes.end - bytes.start) * u128::from(requests.get());
                     let turn = queue
-                        .try_turn(file(1), bytes.clone(), requests, allow, None)
+                        .try_turn(file(1), bytes.clone(), requests, late_race, allow, None)
                         .boxed();
                     pending.push_back(Request {
                         bytes,
                         cost: u64::try_from(cost).unwrap_or(u64::MAX),
+                        late_race,
                         merge: allow && requests == ONE && len != 0,
                         turn,
                     });
@@ -1286,7 +1542,10 @@ fn arbtest_queue_admission_and_delivery() {
                 let mut count = 1;
                 if head.merge {
                     for next in pending.iter().skip(1) {
-                        if !next.merge || next.bytes.start != end || next.bytes.end - start > LIMIT
+                        if !next.merge
+                            || next.late_race.is_some() != head.late_race.is_some()
+                            || next.bytes.start != end
+                            || next.bytes.end - start > LIMIT
                         {
                             break;
                         }
@@ -1298,9 +1557,18 @@ fn arbtest_queue_admission_and_delivery() {
                 if used != 0 && used + u128::from(cost) > u128::from(CAP) {
                     break;
                 }
+                let expected_delay = pending.iter().take(count).filter_map(|r| r.late_race).min();
                 let mut group = pending.drain(..count);
                 let mut sender = group.next_back().unwrap();
-                let (place, mut parts) = sent(polled(&mut sender.turn).unwrap().unwrap());
+                let GetTurn::Send {
+                    place,
+                    joined: mut parts,
+                    late_race,
+                } = polled(&mut sender.turn).unwrap().unwrap()
+                else {
+                    panic!("highest range must send")
+                };
+                assert_eq!(late_race, expected_delay);
                 assert_eq!(parts.start(), (count > 1).then_some(start));
                 if count > 1 {
                     assert!(end - start <= LIMIT);

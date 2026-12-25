@@ -12,6 +12,7 @@ use futures_util::future::BoxFuture;
 
 use super::Sleep;
 use crate::cache::cache_stores::FileVersionKey;
+use crate::io::io_task::TaskCompletion;
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 use crate::io::waker_relay::WakerRelay;
@@ -38,6 +39,7 @@ pub(super) enum GetTurn {
     Send {
         place: GetPlace,
         joined: JoinedParts,
+        late_race: Option<Duration>,
     },
     Joined(JoinedGet),
 }
@@ -69,10 +71,6 @@ impl GetQueue {
         }
     }
 
-    fn snapshot_unfrozen(&self) -> ProgressSnapshot {
-        self.state().snapshot_unfrozen()
-    }
-
     #[cfg(all(test, not(any(feature = "shuttle", loom))))]
     fn set_fail_waker_spawn(&self, fail: bool) {
         self.wakers.set_fail_spawn(fail);
@@ -87,7 +85,7 @@ impl GetQueue {
         allow_merge: bool,
         wait: Option<(Duration, &Sleep)>,
     ) -> GetTurn {
-        self.try_turn(file, bytes, requests, allow_merge, wait)
+        self.try_turn(file, bytes, requests, None, allow_merge, wait)
             .await
             .expect("test GetQueue waker relay starts")
     }
@@ -97,6 +95,7 @@ impl GetQueue {
         file: FileVersionKey,
         bytes: Range<u64>,
         requests: NonZeroU8,
+        late_race: Option<Duration>,
         allow_merge: bool,
         wait: Option<(Duration, &Sleep)>,
     ) -> crate::Result<GetTurn> {
@@ -114,6 +113,7 @@ impl GetQueue {
                 return Ok(GetTurn::Send {
                     place: self.start_place(&mut state, cost),
                     joined: JoinedParts::none(),
+                    late_race,
                 });
             }
         }
@@ -130,22 +130,32 @@ impl GetQueue {
                 return Ok(GetTurn::Send {
                     place: self.start_place(&mut state, cost),
                     joined: JoinedParts::none(),
+                    late_race,
                 });
             }
+            let key = MergeKey {
+                file,
+                has_late_race: late_race.is_some(),
+            };
             let merges = (allow_merge
                 && !bytes.is_empty()
                 && requests == NonZeroU8::MIN
                 && self.merged_up_to > 0)
-                .then_some((file, bytes));
-            let slot = Arc::new(TurnSlot::default());
-            let number = state.wait(cost, merges, Arc::clone(&slot));
+                .then_some((key, bytes));
+            let slot = Arc::new(TaskCompletion::new());
+            let number = state.wait(WaitingGet {
+                cost,
+                merges,
+                late_race,
+                turn: Arc::clone(&slot),
+            });
             WaitingTurn {
                 queue: Arc::clone(self),
                 number,
                 slot,
             }
         };
-        Ok(waiting.wait_for_turn(wait).await)
+        waiting.wait_for_turn(wait).await
     }
 
     fn start_place(self: &Arc<Self>, state: &mut QueueState, cost: u64) -> GetPlace {
@@ -179,7 +189,10 @@ impl GetQueue {
     }
 
     /// First come, first served: a GET without room holds up those behind it.
-    fn admit(self: &Arc<Self>, state: &mut QueueState) -> Vec<(Arc<TurnSlot>, GetTurn)> {
+    fn admit(
+        self: &Arc<Self>,
+        state: &mut QueueState,
+    ) -> Vec<(Arc<TaskCompletion<GetTurn>>, GetTurn)> {
         let mut turns = Vec::new();
         while let Some(&number) = state.order.front() {
             let Some(next) = state.waiting.get(&number) else {
@@ -201,19 +214,27 @@ impl GetQueue {
         turns
     }
 
-    fn recover_on_stall(self: &Arc<Self>, snapshot: &[(Arc<ActiveGet>, u64)]) {
+    fn recover_on_stall(self: &Arc<Self>, window: u64) {
         let turns = {
             let mut state = self.state();
-            if !state.freeze_stalled(snapshot) {
+            if state.stall_window != window {
                 return;
             }
-            self.admit(&mut state)
+            let turns = if state.freeze_stalled() {
+                self.admit(&mut state)
+            } else {
+                Vec::new()
+            };
+            if !state.waiting.is_empty() {
+                state.start_stall_window();
+            }
+            turns
         };
         self.hand_all(turns);
     }
 
     fn group(&self, state: &QueueState, number: u64, first: &WaitingGet) -> Vec<u64> {
-        let Some((file, bytes)) = &first.merges else {
+        let Some((key, bytes)) = &first.merges else {
             return vec![number];
         };
         let most = self.merged_up_to.min(self.most);
@@ -229,7 +250,7 @@ impl GetQueue {
             let bytes_of = |member: u64| state.waiting[&member].merged_bytes().expect("indexed");
             if let Some(below) = state
                 .by_end
-                .get(&(*file, span.start))
+                .get(&(*key, span.start))
                 .copied()
                 .filter(|&member| fits(member))
             {
@@ -237,7 +258,7 @@ impl GetQueue {
                 group.push_front(below);
             } else if let Some(above) = state
                 .by_start
-                .get(&(*file, span.end))
+                .get(&(*key, span.end))
                 .copied()
                 .filter(|&member| fits(member))
             {
@@ -255,15 +276,17 @@ impl GetQueue {
         state: &mut QueueState,
         group: Vec<u64>,
         place: GetPlace,
-    ) -> Vec<(Arc<TurnSlot>, GetTurn)> {
-        let mut members: Vec<WaitingGet> = group
+    ) -> Vec<(Arc<TaskCompletion<GetTurn>>, GetTurn)> {
+        let mut members = group
             .into_iter()
-            .map(|member| state.take(member).expect("waiting in the group"))
-            .collect();
-        let sender = members.pop().expect("one GET at least");
+            .map(|member| state.take(member).expect("waiting in the group"));
+        let sender = members.next_back().expect("one GET at least");
+        let mut late_race = sender.late_race;
         let mut turns = Vec::with_capacity(members.len() + 1);
         let mut parts = VecDeque::with_capacity(members.len());
         for member in members {
+            // All members agree on whether to race. The earliest trigger wins.
+            late_race = late_race.min(member.late_race);
             let handoff = Arc::new(Handoff::new(
                 place.active.tracked(),
                 Arc::clone(&self.wakers),
@@ -273,7 +296,14 @@ impl GetQueue {
             turns.push((member.turn, GetTurn::Joined(JoinedGet { handoff })));
         }
         let joined = JoinedParts { parts };
-        turns.push((sender.turn, GetTurn::Send { place, joined }));
+        turns.push((
+            sender.turn,
+            GetTurn::Send {
+                place,
+                joined,
+                late_race,
+            },
+        ));
         turns
     }
 
@@ -289,12 +319,18 @@ impl GetQueue {
         self.hand_all(turns);
     }
 
-    /// Stores every admitted turn before dropping any `Arc<TurnSlot>` or waking any waiter, so a
-    /// cancelled earlier waiter's `GetPlace::drop -> give_back` cannot admit and wake a later
-    /// waiter before sibling turns are stored, and a slow earlier waker never delays sibling
-    /// visibility.
-    fn hand_all(&self, turns: Vec<(Arc<TurnSlot>, GetTurn)>) {
-        let wakers = TurnSlot::store_all(turns);
+    /// Keep all completions alive until every sibling has its turn. A canceled
+    /// turn can release its permit and wake another waiter as soon as it drops.
+    fn hand_all(&self, turns: Vec<(Arc<TaskCompletion<GetTurn>>, GetTurn)>) {
+        let mut slots = Vec::with_capacity(turns.len());
+        let mut wakers = Vec::with_capacity(turns.len());
+        for (slot, turn) in turns {
+            if let Some(waker) = slot.complete_taking_waker(Ok(turn)) {
+                wakers.push(waker);
+            }
+            slots.push(slot);
+        }
+        drop(slots);
         self.wakers.wake_all(wakers);
     }
 
@@ -308,8 +344,8 @@ impl GetQueue {
         self.state()
             .active
             .iter()
-            .filter(|active| active.is_stalled())
-            .map(|active| active.cost)
+            .filter(|(active, _)| active.is_stalled())
+            .map(|(active, _)| active.cost)
             .sum()
     }
 
@@ -362,6 +398,10 @@ impl ActiveGet {
         }
     }
 
+    fn note_progress(&self) {
+        self.progress.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn progress(&self) -> u64 {
         self.progress.load(Ordering::Acquire)
     }
@@ -383,45 +423,53 @@ impl ActiveGet {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MergeKey {
+    file: FileVersionKey,
+    has_late_race: bool,
+}
+
+#[derive(Default)]
 struct QueueState {
     in_flight: u64,
-    active: Vec<Arc<ActiveGet>>,
+    // A GET that starts mid-window has no sample until the next window.
+    active: Vec<(Arc<ActiveGet>, Option<u64>)>,
+    stall_window: u64,
     next: u64,
     /// A GET that left stays here until it reaches the front.
     order: VecDeque<u64>,
     waiting: HashMap<u64, WaitingGet>,
-    by_start: HashMap<(FileVersionKey, u64), u64>,
-    by_end: HashMap<(FileVersionKey, u64), u64>,
+    by_start: HashMap<(MergeKey, u64), u64>,
+    by_end: HashMap<(MergeKey, u64), u64>,
 }
 
 impl QueueState {
     fn start_active(&mut self, cost: u64) -> Arc<ActiveGet> {
         let active = Arc::new(ActiveGet::new(cost));
-        self.active.push(Arc::clone(&active));
+        self.active.push((Arc::clone(&active), None));
         active
     }
 
     fn remove_active(&mut self, done: &Arc<ActiveGet>) {
-        if let Some(at) = self.active.iter().position(|a| Arc::ptr_eq(a, done)) {
+        if let Some(at) = self.active.iter().position(|(a, _)| Arc::ptr_eq(a, done)) {
             self.active.swap_remove(at);
         }
     }
 
-    fn snapshot_unfrozen(&self) -> ProgressSnapshot {
-        self.active
-            .iter()
-            .filter(|active| !active.is_stalled())
-            .map(|active| (Arc::clone(active), active.progress()))
-            .collect()
+    // Every waiter owns its timer. Only the first expiry for this window
+    // can use its samples, so a late timer cannot freeze a new transfer.
+    fn start_stall_window(&mut self) {
+        self.stall_window += 1;
+        for (active, sample) in &mut self.active {
+            *sample = Some(active.progress());
+        }
     }
 
-    /// Freezes every snapshotted GET whose progress has not advanced since `snapshot`.
-    fn freeze_stalled(&mut self, snapshot: &[(Arc<ActiveGet>, u64)]) -> bool {
+    fn freeze_stalled(&self) -> bool {
         let mut froze_any = false;
-        for (active, observed) in snapshot {
-            if active.freeze_if_unchanged(*observed) {
-                froze_any = true;
+        for (active, sample) in &self.active {
+            if let Some(observed) = sample {
+                froze_any |= active.freeze_if_unchanged(*observed);
             }
         }
         froze_any
@@ -433,8 +481,8 @@ impl QueueState {
         }
         self.active
             .iter()
-            .filter(|active| !active.is_stalled())
-            .fold(self.in_flight, |sum, active| {
+            .filter(|(active, _)| !active.is_stalled())
+            .fold(self.in_flight, |sum, (active, _)| {
                 sum.saturating_add(active.cost)
             })
     }
@@ -445,33 +493,30 @@ impl QueueState {
         unfrozen == 0 || most.checked_sub(unfrozen).is_some_and(|room| bytes <= room)
     }
 
-    fn wait(
-        &mut self,
-        cost: u64,
-        merges: Option<(FileVersionKey, Range<u64>)>,
-        turn: Arc<TurnSlot>,
-    ) -> u64 {
+    fn wait(&mut self, waiting: WaitingGet) -> u64 {
+        if self.waiting.is_empty() {
+            self.start_stall_window();
+        }
         let number = self.next;
         self.next += 1;
-        if let Some((file, bytes)) = &merges {
-            self.by_start.insert((*file, bytes.start), number);
-            self.by_end.insert((*file, bytes.end), number);
+        if let Some((key, bytes)) = &waiting.merges {
+            self.by_start.insert((*key, bytes.start), number);
+            self.by_end.insert((*key, bytes.end), number);
         }
         self.order.push_back(number);
-        self.waiting
-            .insert(number, WaitingGet { cost, merges, turn });
+        self.waiting.insert(number, waiting);
         number
     }
 
     fn take(&mut self, number: u64) -> Option<WaitingGet> {
         let waiting = self.waiting.remove(&number)?;
-        if let Some((file, bytes)) = &waiting.merges {
+        if let Some((key, bytes)) = &waiting.merges {
             for (index, at) in [
                 (&mut self.by_start, bytes.start),
                 (&mut self.by_end, bytes.end),
             ] {
-                if index.get(&(*file, at)) == Some(&number) {
-                    index.remove(&(*file, at));
+                if index.get(&(*key, at)) == Some(&number) {
+                    index.remove(&(*key, at));
                 }
             }
         }
@@ -491,59 +536,16 @@ impl QueueState {
     }
 }
 
-#[derive(Debug)]
 struct WaitingGet {
     cost: u64,
-    merges: Option<(FileVersionKey, Range<u64>)>,
-    turn: Arc<TurnSlot>,
+    late_race: Option<Duration>,
+    merges: Option<(MergeKey, Range<u64>)>,
+    turn: Arc<TaskCompletion<GetTurn>>,
 }
 
 impl WaitingGet {
     fn merged_bytes(&self) -> Option<&Range<u64>> {
         self.merges.as_ref().map(|(_, bytes)| bytes)
-    }
-}
-
-type ProgressSnapshot = Vec<(Arc<ActiveGet>, u64)>;
-
-struct TurnStallTimer<'a> {
-    wait: Option<(Duration, &'a Sleep)>,
-    active: Option<(ProgressSnapshot, BoxFuture<'static, ()>)>,
-}
-
-impl<'a> TurnStallTimer<'a> {
-    fn new(wait: Option<(Duration, &'a Sleep)>) -> Self {
-        Self { wait, active: None }
-    }
-
-    fn poll_expired(
-        &mut self,
-        cx: &mut Context<'_>,
-        snapshot: impl FnOnce() -> ProgressSnapshot,
-    ) -> Poll<ProgressSnapshot> {
-        let Some((timeout, sleep)) = self.wait else {
-            return Poll::Pending;
-        };
-        let (_, timer) = self
-            .active
-            .get_or_insert_with(|| (snapshot(), sleep(timeout)));
-        if timer.as_mut().poll(cx).is_pending() {
-            return Poll::Pending;
-        }
-        let (observed, _) = self.active.take().expect("armed above");
-        Poll::Ready(observed)
-    }
-
-    /// Arms one fresh window without spinning synchronously on an instant timer.
-    fn rearm(&mut self, snapshot: ProgressSnapshot, cx: &mut Context<'_>) {
-        if let Some((timeout, sleep)) = self.wait {
-            let mut next = sleep(timeout);
-            if next.as_mut().poll(cx).is_pending() {
-                self.active = Some((snapshot, next));
-            } else {
-                cx.waker().wake_by_ref();
-            }
-        }
     }
 }
 
@@ -585,103 +587,50 @@ impl<'a> ProgressTimer<'a> {
 struct WaitingTurn {
     queue: Arc<GetQueue>,
     number: u64,
-    slot: Arc<TurnSlot>,
+    slot: Arc<TaskCompletion<GetTurn>>,
 }
 
 impl WaitingTurn {
-    async fn wait_for_turn(self, wait: Option<(Duration, &Sleep)>) -> GetTurn {
-        let mut timer = TurnStallTimer::new(wait);
-        let turn = poll_fn(|cx| {
-            if let Poll::Ready(turn) = self.poll_taken(cx) {
+    async fn wait_for_turn(self, wait: Option<(Duration, &Sleep)>) -> crate::Result<GetTurn> {
+        let Some((timeout, sleep)) = wait else {
+            return poll_fn(|cx| self.slot.poll_result(cx)).await;
+        };
+        let arm = || {
+            let window = self.queue.state().stall_window;
+            (window, sleep(timeout))
+        };
+        let mut timer = None;
+        poll_fn(|cx| {
+            if let Poll::Ready(turn) = self.slot.poll_result(cx) {
                 return Poll::Ready(turn);
             }
-            let Poll::Ready(observed) = timer.poll_expired(cx, || self.queue.snapshot_unfrozen())
-            else {
+            let (window, alarm) = timer.get_or_insert_with(arm);
+            if alarm.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
-            };
-            self.queue.recover_on_stall(&observed);
-            if let Poll::Ready(turn) = self.poll_taken(cx) {
+            }
+            self.queue.recover_on_stall(*window);
+            if let Poll::Ready(turn) = self.slot.poll_result(cx) {
                 return Poll::Ready(turn);
             }
-            timer.rearm(self.queue.snapshot_unfrozen(), cx);
+            // Do not spin in one poll if the timer completes immediately.
+            let (window, mut alarm) = arm();
+            if alarm.as_mut().poll(cx).is_pending() {
+                timer = Some((window, alarm));
+            } else {
+                timer = None;
+                cx.waker().wake_by_ref();
+            }
             Poll::Pending
         })
-        .await;
-        drop(self);
-        turn
-    }
-
-    fn poll_taken(&self, cx: &mut Context<'_>) -> Poll<GetTurn> {
-        // Clone before locking `self.slot` and drop any unused/replaced waker outside the lock
-        // so custom `RawWaker` clone/drop callbacks cannot re-enter `TurnSlot::state`.
-        let new_waker = cx.waker().clone();
-        let (poll, dropped_waker) = {
-            let mut slot = self.slot.state();
-            match slot.turn.take() {
-                Some(turn) => (Poll::Ready(turn), Some(new_waker)),
-                None => (Poll::Pending, slot.waker.replace(new_waker)),
-            }
-        };
-        drop(dropped_waker);
-        poll
+        .await
     }
 }
 
 impl Drop for WaitingTurn {
     fn drop(&mut self) {
-        // A turn handed meanwhile drops with the slot, giving its place back.
         self.queue.leave(self.number);
-    }
-}
-
-#[derive(Debug, Default)]
-struct TurnSlot {
-    state: Mutex<SlotState>,
-}
-
-#[derive(Default)]
-struct SlotState {
-    turn: Option<GetTurn>,
-    waker: Option<Waker>,
-}
-
-impl std::fmt::Debug for SlotState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SlotState")
-            .field("handed", &self.turn.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-impl TurnSlot {
-    fn store_turn(&self, turn: GetTurn) -> Option<Waker> {
-        let (waker, replaced) = {
-            let mut slot = self.state();
-            (slot.waker.take(), slot.turn.replace(turn))
-        };
-        debug_assert!(replaced.is_none(), "a TurnSlot receives at most one turn");
-        drop(replaced);
-        waker
-    }
-
-    fn store_all(turns: Vec<(Arc<Self>, GetTurn)>) -> Vec<Waker> {
-        let mut slots = Vec::with_capacity(turns.len());
-        let mut wakers = Vec::with_capacity(turns.len());
-        for (slot, turn) in turns {
-            if let Some(waker) = slot.store_turn(turn) {
-                wakers.push(waker);
-            }
-            slots.push(slot);
-        }
-        drop(slots);
-        wakers
-    }
-
-    fn state(&self) -> MutexGuard<'_, SlotState> {
-        // Every change is a field set whole: a panic leaves the slot whole.
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        // Admission can still hold the slot until hand_all stores the turn.
+        self.slot.cancel();
     }
 }
 
@@ -693,7 +642,7 @@ pub(super) struct GetPlace {
 impl GetPlace {
     pub(super) fn note_progress(&self) {
         if let ActivePermit::Tracked(active) = &self.active {
-            active.progress.fetch_add(1, Ordering::AcqRel);
+            active.note_progress();
         }
     }
 }
