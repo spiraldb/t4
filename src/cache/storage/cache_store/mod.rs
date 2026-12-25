@@ -496,9 +496,12 @@ impl Tiers {
     ) {
         for &id in retired {
             self.blocks.remove_version_with(id, |block, location| {
-                // Eight Shuttle PCT demotions let a stale reader evict and refill the chunk
-                // before the pin below. Memory needs at least three and disk needs at least six.
-                crate::io::sync::cooperative_yield_ticks(8);
+                // Under Shuttle PCT, each yield demotes this thread so a concurrent stale
+                // reader can evict and refill `chunk` between `remove_version_with`'s unindex
+                // and our pin below (memory refill needs >= 3 demotions; disk needs >= 6).
+                for _ in 0..8 {
+                    crate::io::sync::cooperative_yield();
+                }
                 // Route through reader eviction so closing a refilled chunk removes its
                 // re-inserted `BlockTable` entry while the pin still prevents reuse.
                 match location {

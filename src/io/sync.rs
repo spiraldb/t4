@@ -11,13 +11,6 @@ cfg_if::cfg_if! {
         pub(crate) fn cooperative_yield() {
             shuttle::thread::yield_now();
         }
-
-        #[inline]
-        pub(crate) fn cooperative_yield_ticks(ticks: usize) {
-            for _ in 0..ticks {
-                cooperative_yield();
-            }
-        }
     } else {
         // `loom::sync::Arc` cannot coerce to `Arc<dyn Trait>` or act as `self: &Arc<Self>` on
         // stable Rust; like `shuttle::sync::Arc`, keep `std::sync::Arc` here while routing
@@ -42,11 +35,6 @@ cfg_if::cfg_if! {
 
         #[inline]
         pub(crate) fn cooperative_yield() {}
-
-        #[inline]
-        pub(crate) fn cooperative_yield_ticks(ticks: usize) {
-            let _ = ticks;
-        }
 
         pub(crate) mod mpsc {
             #[allow(unused_imports)]

@@ -522,7 +522,7 @@ impl ClientRetirements {
             cache.forget_all_paths();
         } else {
             for (path, (_, scope)) in &self.paths {
-                cache.forget_path(path, scope.borrowed());
+                cache.forget_path(path, scope.as_ref());
             }
         }
         self.clear();
