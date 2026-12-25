@@ -213,13 +213,13 @@ impl<'c> TierWork<'c> {
         let first = run.first;
         let located = run.located(&self.file, self.intent);
         let default;
-        let gets = if let Some(validated) = located.validate(gets) {
-            read.fetches.reserve(validated.block_ranges().count());
+        let gets = if located.accepts(gets) {
             gets
         } else {
             default = FetchRuns::default().plan(&located);
             &default
         };
+        read.fetches.reserve(gets.gets().len());
         // Only the outer runs can widen past the read. A GET must not claim another run's blocks.
         let left = if blocks.start == 0 { 0 } else { first };
         let right = if blocks.end == self.blocks.len() {
