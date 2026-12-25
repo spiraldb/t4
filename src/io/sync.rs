@@ -18,6 +18,7 @@ cfg_if::cfg_if! {
         #[repr(transparent)]
         pub(crate) struct Mutex<T: ?Sized>(shuttle::sync::Mutex<T>);
 
+        #[allow(dead_code)]
         impl<T> Mutex<T> {
             #[track_caller]
             pub(crate) const fn new(value: T) -> Self {
@@ -29,6 +30,7 @@ cfg_if::cfg_if! {
             }
         }
 
+        #[allow(dead_code)]
         impl<T: ?Sized> Mutex<T> {
             pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
                 match self.0.lock() {
@@ -40,7 +42,6 @@ cfg_if::cfg_if! {
                 }
             }
 
-            #[allow(dead_code)]
             pub(crate) fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
                 match self.0.try_lock() {
                     Ok(guard) => Ok(guard),
@@ -52,7 +53,6 @@ cfg_if::cfg_if! {
                 }
             }
 
-            #[allow(dead_code)]
             pub(crate) fn get_mut(&mut self) -> LockResult<&mut T> {
                 self.0.clear_poison();
                 Ok(self.0.get_mut().unwrap_or_else(PoisonError::into_inner))
@@ -63,6 +63,7 @@ cfg_if::cfg_if! {
         #[repr(transparent)]
         pub(crate) struct Condvar(shuttle::sync::Condvar);
 
+        #[allow(dead_code)]
         impl Condvar {
             #[track_caller]
             pub(crate) const fn new() -> Self {
@@ -76,7 +77,6 @@ cfg_if::cfg_if! {
                 Ok(self.0.wait(guard).unwrap_or_else(PoisonError::into_inner))
             }
 
-            #[allow(dead_code)]
             pub(crate) fn wait_while<'a, T, F>(
                 &self,
                 guard: MutexGuard<'a, T>,
