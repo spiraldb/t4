@@ -358,6 +358,11 @@ pub(in crate::cache) struct AdmissionTickets {
 
 #[cfg(any(feature = "object-store", all(loom, test)))]
 impl AdmissionTickets {
+    #[cfg(all(test, feature = "object-store"))]
+    pub(in crate::cache) fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
     pub(in crate::cache) fn begin(&mut self, path: &[u8]) -> u64 {
         self.next_ticket += 1;
         let ticket = self.next_ticket;
@@ -787,6 +792,11 @@ impl PathTable {
         (Ok((version, naming)), retired)
     }
 
+    #[cfg(all(test, feature = "object-store"))]
+    pub(in crate::cache::storage) fn write_admission_tracks(&self) -> usize {
+        self.lock_provisional().admissions.track_count()
+    }
+
     #[cfg(feature = "object-store")]
     pub(in crate::cache) fn begin_write_admission(&self, path: &[u8]) -> u64 {
         self.lock_provisional().admissions.begin(path)
@@ -807,7 +817,7 @@ impl PathTable {
         path: &[u8],
         e_tag: &str,
         size: u64,
-        ticket: Option<u64>,
+        ticket: u64,
     ) -> Option<(Option<FileVersion>, RetiredVersions)> {
         assert!(
             size <= FileVersion::MAX_SIZE,
@@ -815,9 +825,7 @@ impl PathTable {
         );
         let mut retired = RetiredVersions::default();
         let mut provisional = self.lock_provisional();
-        if let Some(ticket) = ticket
-            && !provisional.admissions.complete(path, ticket)
-        {
+        if !provisional.admissions.complete(path, ticket) {
             return None;
         }
         provisional.forget_with(path, PathRetirement::All, |id| retired.push(id));
@@ -1157,7 +1165,8 @@ mod tests {
                         }
                     });
                 }
-                table.replace_for_write(b"p", "b", 1, None).unwrap();
+                let ticket = table.begin_write_admission(b"p");
+                table.replace_for_write(b"p", "b", 1, ticket).unwrap();
                 table.forget(b"p", PathRetirement::All);
                 assert_eq!(id_of(&table, "p", "a", 1).get(), 2);
                 id_of(&table, "q", "a", 1);
@@ -1560,7 +1569,7 @@ mod tests {
             {
                 let ticket = table.begin_write_admission(b"put-exhausted");
                 let (ver, put_retired) = table
-                    .replace_for_write(b"put-exhausted", "v1", 64, Some(ticket))
+                    .replace_for_write(b"put-exhausted", "v1", 64, ticket)
                     .unwrap();
                 assert!(ver.is_none() && put_retired.as_slice().is_empty());
             }

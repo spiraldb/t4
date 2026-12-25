@@ -107,7 +107,7 @@ pub(super) trait CacheStore: Send + Sync {
         path: &[u8],
         e_tag: &str,
         size: u64,
-        ticket: Option<u64>,
+        ticket: u64,
     ) -> Option<FileVersion> {
         self.local_cache()?
             .begin_admit_written(path, e_tag, size, ticket)

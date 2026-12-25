@@ -287,6 +287,11 @@ impl ObjectCache {
         Ok((CacheableFile { path, version }, provisional))
     }
 
+    #[cfg(all(test, feature = "object-store"))]
+    pub(in crate::cache) fn write_admission_tracks(&self) -> usize {
+        self.tiers.paths.write_admission_tracks()
+    }
+
     #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
         self.tiers.forget_path(path, scope);
@@ -470,12 +475,10 @@ impl Tiers {
         path: &[u8],
         e_tag: &str,
         size: u64,
-        ticket: Option<u64>,
+        ticket: u64,
     ) -> Option<FileVersion> {
         let Ok(e_tag) = PathTable::cacheable(path, Some(e_tag), size) else {
-            if ticket.is_some() {
-                self.paths.cancel_write_admission(path);
-            }
+            self.paths.cancel_write_admission(path);
             return None;
         };
         let changes = self.log_changes();
