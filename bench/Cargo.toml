@@ -37,8 +37,8 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", 
 url = { version = "2", optional = true }
 # Vortex tables (`run_queries --format vortex`, `to_vortex`, under `query-bench`):
 # on DataFusion 56 and object_store 0.14, as the rest of the harness is.
-vortex = { version = "0.97.0", optional = true }
-vortex-datafusion = { version = "0.97.0", optional = true }
+vortex = { version = "0.99.0", optional = true }
+vortex-datafusion = { version = "0.99.0", optional = true }
 
 [features]
 default = ["mimalloc"]
