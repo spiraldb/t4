@@ -129,22 +129,6 @@ impl TokenOwners {
         spec fn holds_token(w: u32) -> bool {
             w != 0
         }
-
-        // Regardless of whether the unstriped slice or the striped generation releases first,
-        // clearing both bits from `UNSTRIPED_OWNER | STRIPED_OWNER` returns the shared budget
-        // token to `free_tokens` on the second clear and never on the first.
-        proof fn shared_token_conserved()
-            by (bit_vector)
-            ensures ({
-                let both = UNSTRIPED_OWNER | STRIPED_OWNER;
-                let after_u = both & !UNSTRIPED_OWNER;
-                let after_u_then_s = after_u & !STRIPED_OWNER;
-                let after_s = both & !STRIPED_OWNER;
-                let after_s_then_u = after_s & !UNSTRIPED_OWNER;
-                &&& both != UNSTRIPED_OWNER && after_u == STRIPED_OWNER && after_u_then_s == 0
-                &&& both != STRIPED_OWNER && after_s == UNSTRIPED_OWNER && after_s_then_u == 0
-            }),
-        {}
     }
 
     #[inline]

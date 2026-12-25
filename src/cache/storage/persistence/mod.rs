@@ -1,6 +1,6 @@
 mod log;
 mod log_file;
-#[cfg(all(unix, any(all(test, not(feature = "shuttle")), feature = "__fuzz")))]
+#[cfg(all(unix, feature = "__fuzz"))]
 mod replay_oracle;
 
 use std::collections::HashSet;
@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use log_file::CacheLayout;
 pub(in crate::cache) use log_file::LogChanges;
 pub(in crate::cache) use log_file::PersistenceLog;
-#[cfg(all(unix, any(all(test, not(feature = "shuttle")), feature = "__fuzz")))]
+#[cfg(all(unix, feature = "__fuzz"))]
 pub(in crate::cache::storage) use replay_oracle::CommittedLogPrefixes;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub(in crate::cache::storage) use replay_oracle::LogMutation;

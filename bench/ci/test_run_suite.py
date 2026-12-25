@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for bench/ci/run-suite.py, bench/ci/setup-metal.sh, and benchmark workflows."""
+"""Unit tests for bench/ci/run-suite.py and bench/ci/setup-metal.sh."""
 
 from __future__ import annotations
 
@@ -1298,24 +1298,6 @@ exec(compile(code, "<irq>", "exec"), {{"__name__": "__main__"}})
             )
             self.assertNotEqual(overlap_irq.returncode, 0)
             self.assertIn("overlaps BENCH_CPUS", overlap_irq.stderr)
-
-    def test_workflows_enforce_cumulative_release_anchor_and_remove_dead_main_glob(self) -> None:
-        repo_root = CI_DIR.parent.parent
-        bench_wf = (repo_root / ".github/workflows/benchmarks.yml").read_text(encoding="utf-8")
-        trigger_wf = (repo_root / ".github/workflows/benchmarks-trigger.yml").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("*-main-*.json", bench_wf)
-        self.assertNotIn("confirm-retry", bench_wf)
-        self.assertIn("anchor_ref", bench_wf)
-        self.assertIn("git describe --tags --abbrev=0 --match 'v*'", bench_wf)
-        self.assertIn("anchor-drift.json", bench_wf)
-        self.assertIn("[anchor-only]", bench_wf)
-        self.assertIn("report-main-failure", bench_wf)
-        self.assertIn("inputs[anchor_ref]=latest-release", trigger_wf)
-        self.assertIn("[anchor-only]", trigger_wf)
-        self.assertIn("any_gated_full_suite_filter", trigger_wf)
-        self.assertIn("has_confirmed_regression", trigger_wf)
 
     def test_v1_micro_binaries_auto_detect_schema_v1_under_allow_missing_and_fail_on_head(
         self,

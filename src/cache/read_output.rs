@@ -689,30 +689,13 @@ impl WrittenRanges {
             }
             if last_end == start {
                 self.ranges[last_idx] = last_start..end;
-                #[cfg(verus_only)]
-                proof! {
-                    Self::lemma_splice_covered(
-                        old(self).ranges@,
-                        self.ranges@,
-                        last_idx as int,
-                        len as int,
-                        start,
-                        end,
-                    );
-                }
             } else {
                 self.ranges.push(start..end);
-                #[cfg(verus_only)]
-                proof! {
-                    Self::lemma_splice_covered(
-                        old(self).ranges@,
-                        self.ranges@,
-                        len as int,
-                        len as int,
-                        start,
-                        end,
-                    );
-                }
+            }
+            #[cfg(verus_only)]
+            proof! {
+                let from = if last_end == start { last_idx as int } else { len as int };
+                Self::lemma_splice_covered(old(self).ranges@, self.ranges@, from, len as int, start, end);
             }
             return true;
         }
@@ -752,62 +735,24 @@ impl WrittenRanges {
                 let prev_start = self.ranges[pos - 1].start;
                 let next_end = self.ranges.remove(pos).end;
                 self.ranges[pos - 1] = prev_start..next_end;
-                #[cfg(verus_only)]
-                proof! {
-                    Self::lemma_splice_covered(
-                        old(self).ranges@,
-                        self.ranges@,
-                        (pos - 1) as int,
-                        (pos + 1) as int,
-                        start,
-                        end,
-                    );
-                }
             }
             (true, false) => {
                 let prev_start = self.ranges[pos - 1].start;
                 self.ranges[pos - 1] = prev_start..end;
-                #[cfg(verus_only)]
-                proof! {
-                    Self::lemma_splice_covered(
-                        old(self).ranges@,
-                        self.ranges@,
-                        (pos - 1) as int,
-                        pos as int,
-                        start,
-                        end,
-                    );
-                }
             }
             (false, true) => {
                 let next_end = self.ranges[pos].end;
                 self.ranges[pos] = start..next_end;
-                #[cfg(verus_only)]
-                proof! {
-                    Self::lemma_splice_covered(
-                        old(self).ranges@,
-                        self.ranges@,
-                        pos as int,
-                        (pos + 1) as int,
-                        start,
-                        end,
-                    );
-                }
             }
             (false, false) => {
                 self.ranges.insert(pos, start..end);
-                #[cfg(verus_only)]
-                proof! {
-                    Self::lemma_splice_covered(
-                        old(self).ranges@,
-                        self.ranges@,
-                        pos as int,
-                        pos as int,
-                        start,
-                        end,
-                    );
-                }
             }
+        }
+        #[cfg(verus_only)]
+        proof! {
+            let from = if merge_prev { pos as int - 1 } else { pos as int };
+            let to = if merge_next { pos as int + 1 } else { pos as int };
+            Self::lemma_splice_covered(old(self).ranges@, self.ranges@, from, to, start, end);
         }
         true
     }

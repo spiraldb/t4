@@ -1704,136 +1704,18 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
         //    cause a concurrent V2 conditional HEAD to lose its `Arc::ptr_eq` check.
         put(inner.as_ref(), &path_a, &v1);
         let meta_a1 = head(inner.as_ref(), &path_a);
-        // Simulate an active write-through admission on `path_b` (`active_admissions == 1`).
-        let (put_entered_tx, put_entered_rx) = mpsc::channel();
-        let (put_release_tx, put_release_rx) = mpsc::channel();
-        let put_release = Arc::new(Mutex::new(Some(put_release_rx)));
-        let (dup_entered_tx, dup_entered_rx) = mpsc::channel();
-        let (dup_release_tx, dup_release_rx) = mpsc::channel();
-        let dup_release = Arc::new(Mutex::new(Some(dup_release_rx)));
-        let (v2_entered_tx, v2_entered_rx) = mpsc::channel();
-        let (v2_release_tx, v2_release_rx) = mpsc::channel();
-        let v2_release = Arc::new(Mutex::new(Some(v2_release_rx)));
-
-        let path_b_hook = path_b.clone();
-        let tag_a1 = meta_a1.e_tag.clone();
-
-        struct BlockingPutStore {
-            inner: Arc<CountingStore>,
-            blocked_path: Path,
-            entered: mpsc::Sender<()>,
-            release: Mutex<Option<mpsc::Receiver<()>>>,
-        }
-        impl std::fmt::Debug for BlockingPutStore {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.debug_struct("BlockingPutStore").finish_non_exhaustive()
-            }
-        }
-        impl std::fmt::Display for BlockingPutStore {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("BlockingPutStore")
-            }
-        }
-        #[async_trait::async_trait]
-        impl ObjectStore for BlockingPutStore {
-            async fn put_opts(
-                &self,
-                location: &Path,
-                payload: PutPayload,
-                opts: PutOptions,
-            ) -> object_store::Result<PutResult> {
-                if location == &self.blocked_path
-                    && let Some(rx) = self.release.lock().unwrap().take()
-                {
-                    let _ = self.entered.send(());
-                    let _ = rx.recv();
-                }
-                self.inner.put_opts(location, payload, opts).await
-            }
-            async fn put_multipart_opts(
-                &self,
-                location: &Path,
-                opts: PutMultipartOptions,
-            ) -> object_store::Result<Box<dyn MultipartUpload>> {
-                self.inner.put_multipart_opts(location, opts).await
-            }
-            async fn get_opts(
-                &self,
-                location: &Path,
-                options: GetOptions,
-            ) -> object_store::Result<GetResult> {
-                self.inner.get_opts(location, options).await
-            }
-            fn delete_stream(
-                &self,
-                locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
-            ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
-                self.inner.delete_stream(locations)
-            }
-            fn list(
-                &self,
-                prefix: Option<&Path>,
-            ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>>
-            {
-                self.inner.list(prefix)
-            }
-            async fn list_with_delimiter(
-                &self,
-                prefix: Option<&Path>,
-            ) -> object_store::Result<ListResult> {
-                self.inner.list_with_delimiter(prefix).await
-            }
-            async fn copy_opts(
-                &self,
-                from: &Path,
-                to: &Path,
-                options: CopyOptions,
-            ) -> object_store::Result<()> {
-                self.inner.copy_opts(from, to, options).await
-            }
-        }
-
-        let blocking_inner: Arc<dyn ObjectStore> = Arc::new(BlockingPutStore {
-            inner: Arc::clone(&inner),
-            blocked_path: path_b.clone(),
-            entered: put_entered_tx,
-            release: Mutex::new(put_release.lock().unwrap().take()),
-        });
-        let store2 = T4Caching::builder(blocking_inner)
+        let store2 = T4Caching::builder(inner.clone())
             .with_memory_capacity(16 * MIB)
             .with_write_through()
             .build()
             .unwrap();
         assert_eq!(get_range(&store2, &path_a, 0..4096), v1);
 
-        inner.on_get(move |mem, loc, opts| {
-            let (dup_tx, dup_rel) = (dup_entered_tx.clone(), Arc::clone(&dup_release));
-            let (v2_tx, v2_rel) = (v2_entered_tx.clone(), Arc::clone(&v2_release));
-            let tag_a1 = tag_a1.clone();
-            Box::pin(async move {
-                let ans = mem.get_opts(loc, opts).await?;
-                if ans.meta.e_tag == tag_a1 {
-                    let rx = dup_rel.lock().unwrap().take();
-                    if let Some(rx) = rx {
-                        let _ = dup_tx.send(());
-                        let _ = rx.recv();
-                    }
-                } else {
-                    let rx = v2_rel.lock().unwrap().take();
-                    if let Some(rx) = rx {
-                        let _ = v2_tx.send(());
-                        let _ = rx.recv();
-                    }
-                }
-                Ok(ans)
-            })
-        });
-
-        let (s_put, pb) = (store2.clone(), path_b_hook);
-        let put_job = thread::spawn(move || {
-            block_on(s_put.put(&pb, file_bytes(64, 0x77).into())).unwrap();
-        });
-        put_entered_rx.recv().unwrap();
+        // Keep the admission live until both HEAD responses arrive.
+        inner.ack_writes_late(true);
+        let mut pending_put = Box::pin(store2.put(&path_b, file_bytes(64, 0x77).into()));
+        assert!(pending_put.as_mut().now_or_never().is_none());
+        inner.ack_writes_late(false);
 
         let fwd_head = |s: T4Caching, p: Path| {
             thread::spawn(move || {
@@ -1849,10 +1731,12 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
                 .meta
             })
         };
+        let (dup_entered_rx, dup_release_tx) = inner.gate_next_meta();
         let dup_job = fwd_head(store2.clone(), path_a.clone());
         dup_entered_rx.recv().unwrap();
 
         put(inner.as_ref(), &path_a, &v2);
+        let (v2_entered_rx, v2_release_tx) = inner.gate_next_meta();
         let v2_job = fwd_head(store2.clone(), path_a.clone());
         v2_entered_rx.recv().unwrap();
 
@@ -1862,9 +1746,7 @@ fn retained_handle_etag_restoration_and_unrelated_admission_preserve_newest_veri
         let v2_meta = v2_job.join().unwrap();
         assert_ne!(v2_meta.e_tag, meta_a1.e_tag);
 
-        let _ = put_release_tx.send(());
-        put_job.join().unwrap();
-        inner.clear_on_get();
+        block_on(pending_put).unwrap();
 
         assert_eq!(head(&store2, &path_a).e_tag, v2_meta.e_tag);
         assert_eq!(get_range(&store2, &path_a, 0..4096), v2);

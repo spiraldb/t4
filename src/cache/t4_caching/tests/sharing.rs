@@ -889,86 +889,56 @@ fn a_clients_bypass_read_fetches_exact_range_and_uses_owner_hits() {
 #[test]
 fn stalled_owner_claim_times_out_for_remote_client_without_calling_sleep_on_session_thread() {
     crate::io::test_schedule::TestSchedule::check(|| {
-        let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
-        let path = Path::from("stalled_shared");
-        let data = file_bytes(MIB, 32);
-
-        let (owner, owners, owners_meta) = process(&path, &data, |inner| {
-            sharing_builder(inner, &dir, &transport)
-                .with_read_policy(FetchRuns::default())
-                .with_sleep(|_| panic!("owner Sleep must never run on t4-session"))
-                .with_in_flight_wait_timeout(Duration::from_millis(50))
-        });
-        let (client, clients, clients_meta) = process(&path, &data, |inner| {
-            sharing_builder(inner, &dir, &transport).with_read_policy(FetchRuns::default())
-        });
-        assert!(client.cache_store().owner_connection().is_some());
-
-        let first_gate = Arc::new(ManualGate::default());
-        let gate_for_body = Arc::clone(&first_gate);
-        owners.next_body(move |bytes| {
-            Box::pin(stream::unfold(Some(bytes), move |pending| {
-                let gate = Arc::clone(&gate_for_body);
-                async move {
-                    let bytes = pending?;
-                    gate.wait().await;
-                    Some((Ok(bytes), None))
-                }
-            }))
-        });
-
-        let owner_file = owner.open_listed(owners_meta);
-        let mut stalled = Box::pin(owner_file.read(0..MIB, None));
-        let waker = futures_util::task::noop_waker_ref();
-        let mut cx = std::task::Context::from_waker(waker);
-        assert!(stalled.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(owners.gets_out_now(), 1);
-
-        let (client_done, client_read) = mpsc::channel();
-        let client_handle = crate::io::sync::thread::spawn(move || {
-            let _ = client_done.send(read_listed(&client, &clients_meta, 0..MIB));
-        });
-
-        let owner_store = owner.cache_store();
-        let owned = owner_store.owned().unwrap();
-        wait_until(
-            || owned.waiting_reads() == 1,
-            "the remote client registered on the stalled claim",
-        );
-        assert!(client_read.try_recv().is_err());
-
-        transport.clock().advance(Duration::from_millis(50));
-        assert_eq!(client_read.recv().unwrap(), data);
-        client_handle.join().unwrap();
-        assert_eq!(clients.take_asked(), [bounded(0..MIB)]);
-
-        first_gate.open();
-        assert_eq!(block_on(stalled).unwrap(), data);
-        owned.check_at_rest().unwrap();
+        StalledClaimsScenario {
+            path: Path::from("stalled_shared"),
+            data: &file_bytes(MIB, 32),
+            capacity: 4 * MIB,
+            intent: None,
+        }
+        .run();
     });
 }
 
 #[test]
 fn stalled_owner_over_thirty_blocks_times_out_for_remote_client() {
-    let blocks = 36u64;
-    let len = blocks * MIB;
-    let data = file_bytes(len, 33);
+    let data = file_bytes(36 * MIB, 33);
     crate::io::test_schedule::TestSchedule::iterations(16, move || {
+        StalledClaimsScenario {
+            path: Path::from("stalled_shared_36"),
+            data: &data,
+            capacity: 40 * MIB,
+            intent: Some(ReadIntent::Throughput),
+        }
+        .run();
+    });
+}
+
+struct StalledClaimsScenario<'a> {
+    path: Path,
+    data: &'a Bytes,
+    capacity: u64,
+    intent: Option<ReadIntent>,
+}
+
+impl StalledClaimsScenario<'_> {
+    fn run(self) {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
-        let path = Path::from("stalled_shared_36");
+        let len = self.data.len() as u64;
+        let blocks = len / MIB;
+        let capacity = self.capacity;
+        let intent = self.intent;
 
-        let (owner, owners, owners_meta) = process(&path, &data, |inner| {
+        let (owner, owners, owners_meta) = process(&self.path, self.data, |inner| {
             sharing_builder(inner, &dir, &transport)
-                .with_memory_capacity(40 * MIB)
+                .with_memory_capacity(capacity)
                 .with_read_policy(FetchRuns::default())
                 .with_sleep(|_| panic!("owner Sleep must never run on t4-session"))
                 .with_in_flight_wait_timeout(Duration::from_millis(50))
         });
-        let (client, clients, clients_meta) = process(&path, &data, |inner| {
+        let (client, clients, clients_meta) = process(&self.path, self.data, |inner| {
             sharing_builder(inner, &dir, &transport)
-                .with_memory_capacity(40 * MIB)
+                .with_memory_capacity(capacity)
                 .with_read_policy(FetchRuns::default())
         });
         assert!(client.cache_store().owner_connection().is_some());
@@ -987,7 +957,7 @@ fn stalled_owner_over_thirty_blocks_times_out_for_remote_client() {
         });
 
         let owner_file = owner.open_listed(owners_meta);
-        let mut stalled = Box::pin(owner_file.read(0..len, Some(ReadIntent::Throughput)));
+        let mut stalled = Box::pin(owner_file.read(0..len, intent));
         let waker = futures_util::task::noop_waker_ref();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(stalled.as_mut().poll(&mut cx).is_pending());
@@ -996,7 +966,7 @@ fn stalled_owner_over_thirty_blocks_times_out_for_remote_client() {
         let (client_done, client_read) = mpsc::channel();
         let client_handle = crate::io::sync::thread::spawn(move || {
             let file = client.open_listed(clients_meta);
-            let bytes = block_on(file.read(0..len, Some(ReadIntent::Throughput))).unwrap();
+            let bytes = block_on(file.read(0..len, intent)).unwrap();
             let _ = client_done.send(bytes);
         });
 
@@ -1004,19 +974,19 @@ fn stalled_owner_over_thirty_blocks_times_out_for_remote_client() {
         let owned = owner_store.owned().unwrap();
         wait_until(
             || owned.waiting_reads() == blocks as usize,
-            "the remote client registered on all 36 stalled claims",
+            "the remote client registered on all stalled claims",
         );
         assert!(client_read.try_recv().is_err());
 
         transport.clock().advance(Duration::from_millis(50));
-        assert_eq!(client_read.recv().unwrap(), data);
+        assert_eq!(client_read.recv().unwrap(), *self.data);
         client_handle.join().unwrap();
         assert_eq!(clients.take_asked(), [bounded(0..len)]);
 
         first_gate.open();
-        assert_eq!(block_on(stalled).unwrap(), data);
+        assert_eq!(block_on(stalled).unwrap(), *self.data);
         owned.check_at_rest().unwrap();
-    });
+    }
 }
 
 #[test]

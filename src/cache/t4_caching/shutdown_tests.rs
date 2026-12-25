@@ -923,46 +923,12 @@ fn blocked_landing_waker_does_not_stall_independent_shutdown() {
 
 #[test]
 fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
-    use std::sync::atomic::AtomicUsize;
-
-    struct CountingSource {
-        data: Bytes,
-        gets: AtomicUsize,
-    }
-
-    impl CountingSource {
-        fn new(data: Bytes) -> Self {
-            Self {
-                data,
-                gets: AtomicUsize::new(0),
-            }
-        }
-
-        fn gets(&self) -> usize {
-            self.gets.load(Ordering::Acquire)
-        }
-    }
-
-    #[async_trait]
-    impl RemoteStorage for CountingSource {
-        async fn get(
-            &self,
-            _path: &str,
-            _version: Option<&str>,
-            range: Range<u64>,
-        ) -> RemoteResult<RemoteByteStream> {
-            self.gets.fetch_add(1, Ordering::AcqRel);
-            let slice = self.data.slice(range.start as usize..range.end as usize);
-            Ok(Box::pin(futures_util::stream::iter([Ok(slice)])))
-        }
-    }
-
     let mib = crate::cache::BLOCK_SIZE_U64;
     let dir = tempfile::tempdir().unwrap();
     let cache_path = dir.path().join("sealed.cache");
     let log_path = dir.path().join("sealed.log");
     let data = Bytes::from(vec![0x7Du8; mib as usize]);
-    let source = Arc::new(CountingSource::new(data.clone()));
+    let source = TestStorage::bytes(data.clone());
 
     let cache = RemoteCache::builder(source.clone())
         .with_memory_capacity(4 * mib)
@@ -986,7 +952,11 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         block_on(disk.read(0..4096, None)).unwrap(),
         data.slice(0..4096)
     );
-    assert_eq!(source.gets(), 2, "cold RAM and disk reads each fetch once");
+    assert_eq!(
+        source.get_count(),
+        2,
+        "cold RAM and disk reads each fetch once"
+    );
     cache
         .inner
         .cache_store()
@@ -1000,7 +970,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
 
     // Post-shutdown reads still serve RAM hits and disk hits with zero remote fetches,
     // and brand-new remote misses do not append new `Path` records to the sealed log file.
-    let gets_before_post_shutdown_hits = source.gets();
+    let gets_before_post_shutdown_hits = source.get_count();
     assert_eq!(
         block_on(ram.read(0..4096, None)).unwrap(),
         data.slice(0..4096)
@@ -1010,7 +980,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         data.slice(0..4096)
     );
     assert_eq!(
-        source.gets(),
+        source.get_count(),
         gets_before_post_shutdown_hits,
         "post-shutdown RAM and disk hits must trigger 0 remote fetches"
     );
@@ -1022,7 +992,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         );
     }
     assert_eq!(
-        source.gets(),
+        source.get_count(),
         gets_before_post_shutdown_hits + 16,
         "brand-new post-shutdown keys miss to remote storage"
     );
@@ -1042,7 +1012,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
     );
 
     // Reopening replays `disk-file` cleanly from the sealed log with zero remote fetches.
-    let gets_before_reopen_hit = source.gets();
+    let gets_before_reopen_hit = source.get_count();
     let reopened = RemoteCache::builder(source.clone())
         .with_memory_capacity(4 * mib)
         .with_disk_file(&cache_path, 4 * mib)
@@ -1056,7 +1026,7 @@ fn post_shutdown_reads_serve_hits_without_growing_sealed_persistence_log() {
         data.slice(0..4096)
     );
     assert_eq!(
-        source.gets(),
+        source.get_count(),
         gets_before_reopen_hit,
         "warm-reopened disk hit must trigger 0 remote fetches"
     );

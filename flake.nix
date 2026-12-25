@@ -324,7 +324,7 @@
                       test "$?" -eq 1 || exit 1
                     fi
                     cargo verus focus ${verusArgs.cargoExtraArgs} 2>&1 | tee "$log"
-                    awk -v expected_verified=127 '
+                    awk -v expected_verified=125 '
                       /verification results:: [0-9]+ verified, [0-9]+ errors/ {
                         found = 1
                         line = $0

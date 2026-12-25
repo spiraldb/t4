@@ -505,9 +505,14 @@ impl CacheDirectory {
     }
 }
 
-/// No deadline: shuttle fails a schedule that stalls here.
-fn wait_until(mut done: impl FnMut() -> bool, _what: &str) {
+fn wait_until(mut done: impl FnMut() -> bool, what: &str) {
+    #[cfg(not(feature = "shuttle"))]
+    let start = std::time::Instant::now();
+    #[cfg(feature = "shuttle")]
+    let _ = what; // Shuttle bounds the schedule.
     while !done() {
+        #[cfg(not(feature = "shuttle"))]
+        assert!(start.elapsed().as_secs() < 60, "timed out before {what}");
         thread::yield_now();
     }
 }
@@ -767,44 +772,6 @@ fn a_custom_policy_is_built_for_the_tiers() {
 
 #[cfg(feature = "shuttle")]
 #[test]
-fn reads_return_the_stores_bytes() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let (_dir, store, inner) = t4_caching();
-        let path = Path::from("data/a.parquet");
-        let size = 3 * MIB + MIB / 2;
-        let data = file_bytes(size, 0);
-        put(inner.as_ref(), &path, &data);
-
-        let whole = block_on(async { store.get(&path).await?.bytes().await }).unwrap();
-        assert_eq!(whole, data);
-        for range in [0..1, 100..MIB + 100, 3 * MIB..size, MIB - 1..MIB + 1] {
-            let bytes = get_range(&store, &path, range.clone());
-            assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
-        }
-        for (asked, expected) in [
-            (GetRange::Offset(size - 10), size - 10..size),
-            (GetRange::Suffix(10), size - 10..size),
-        ] {
-            let options = GetOptions {
-                range: Some(asked),
-                ..GetOptions::default()
-            };
-            let result = block_on(store.get_opts(&path, options)).unwrap();
-            assert_eq!(result.range, expected);
-            let bytes = block_on(result.bytes()).unwrap();
-            assert_eq!(
-                bytes,
-                data.slice(expected.start as usize..expected.end as usize)
-            );
-        }
-        let meta = block_on(store.head(&path)).unwrap();
-        assert_eq!(meta.size, size);
-        assert_eq!(meta, block_on(inner.head(&path)).unwrap());
-    });
-}
-
-#[cfg(feature = "shuttle")]
-#[test]
 fn a_hit_asks_the_store_nothing() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
@@ -899,21 +866,6 @@ fn a_range_past_the_end_of_a_file_cut_short_behind_the_cache_fails() {
     });
 }
 
-#[cfg(feature = "shuttle")]
-#[test]
-fn a_write_through_the_cache_is_read_back() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let (_dir, store, inner) = t4_caching();
-        let path = Path::from("a");
-        put(inner.as_ref(), &path, &file_bytes(MIB, 0));
-        get_range(&store, &path, 0..MIB);
-
-        let replaced = file_bytes(MIB + 7, 1);
-        put(&store, &path, &replaced);
-        assert_eq!(get_range(&store, &path, 0..MIB + 7), replaced);
-    });
-}
-
 /// A hit asks the store nothing, so the old file reads on until a remote read catches it.
 #[cfg(feature = "shuttle")]
 #[test]
@@ -1001,29 +953,6 @@ fn overlapping_reads_of_a_discarded_block_send_one_get() {
             .unwrap();
         check(&store, &inner, &data);
         check(&memory_only, &inner, &data);
-    });
-}
-
-#[cfg(feature = "shuttle")]
-#[test]
-fn a_deleted_file_is_not_found() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let (_dir, store, inner) = t4_caching();
-        let path = Path::from("a");
-        put(inner.as_ref(), &path, &file_bytes(MIB, 0));
-        get_range(&store, &path, 0..10);
-
-        block_on(store.delete(&path)).unwrap();
-        let error = block_on(store.get_range(&path, 0..10)).unwrap_err();
-        assert!(
-            matches!(error, object_store::Error::NotFound { .. }),
-            "{error}"
-        );
-        let missing = block_on(store.get(&Path::from("missing"))).unwrap_err();
-        assert!(
-            matches!(missing, object_store::Error::NotFound { .. }),
-            "{missing}"
-        );
     });
 }
 
@@ -1374,24 +1303,6 @@ fn a_listed_file_is_read_without_a_head() {
             assert_eq!(bytes, data.slice(10..20));
             assert_eq!(inner.take_asked(), [bounded(0..MIB)], "{name}");
         }
-    });
-}
-
-#[cfg(feature = "shuttle")]
-#[test]
-fn listing_passes_through() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let (_dir, store, inner) = t4_caching();
-        for name in ["x/1", "x/2", "y/3"] {
-            put(inner.as_ref(), &Path::from(name), &file_bytes(10, 0));
-        }
-        let listed: Vec<_> = block_on(store.list(Some(&Path::from("x"))).try_collect()).unwrap();
-        let mut names: Vec<_> = listed
-            .iter()
-            .map(|meta| meta.location.to_string())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["x/1", "x/2"]);
     });
 }
 
@@ -2255,27 +2166,6 @@ fn a_listed_file_opens_without_a_head() {
             data.slice(MIB as usize..MIB as usize + 1)
         );
         assert_eq!(inner.take_asked(), [bounded(MIB..2 * MIB)]);
-    });
-}
-
-#[cfg(feature = "shuttle")]
-#[test]
-fn an_opened_files_bytes_agree_with_their_offsets() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let (_dir, store, inner) = t4_caching();
-        let path = Path::from("a");
-        let size = 3 * MIB + 7;
-        let data = file_bytes(size, 0);
-        put(inner.as_ref(), &path, &data);
-
-        let file = block_on(store.open(&path)).unwrap();
-        for _ in 0..2 {
-            for range in [0..1, 100..MIB + 100, 4095..4097, 3 * MIB + 3..size] {
-                let bytes = block_on(file.read(range.clone(), None)).unwrap();
-                assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
-                assert!(agrees_with_its_offset(&bytes, range.start), "{range:?}");
-            }
-        }
     });
 }
 

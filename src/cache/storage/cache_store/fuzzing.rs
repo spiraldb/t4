@@ -230,6 +230,15 @@ impl FuzzedLogRecords {
     }
 
     pub fn check(&self, dir: &Path) {
+        self.check_with(dir, false);
+    }
+
+    #[cfg(all(test, not(feature = "shuttle")))]
+    fn check_valid_multi_record(&self, dir: &Path) {
+        self.check_with(dir, true);
+    }
+
+    fn check_with(&self, dir: &Path, require_valid_multi_record: bool) {
         let file_system = FileSystem::default();
         let cache_path = dir.join("cache");
         let log_path = dir.join("cache.log");
@@ -279,6 +288,16 @@ impl FuzzedLogRecords {
             }
         };
 
+        if require_valid_multi_record {
+            let count = oracle
+                .as_ref()
+                .and_then(|recorded| recorded.prefixes.valid_appended_records());
+            assert!(
+                count.is_some_and(|records| records >= 2),
+                "expected valid multi-record log before mutation, got {count:?}"
+            );
+        }
+
         for mutation in &self.mutations {
             mutation.apply(&mut bytes);
         }
@@ -288,6 +307,18 @@ impl FuzzedLogRecords {
         if let Some(oracle) = &oracle {
             let single_bit_flip =
                 matches!(self.mutations.as_slice(), [LogMutation::BitFlip { .. }]);
+            // Raw bytes can append a new valid record. Damage alone must preserve a prefix.
+            if let Some(state) = &replayed
+                && !self
+                    .mutations
+                    .iter()
+                    .any(|m| matches!(m, LogMutation::AppendRaw(_)))
+            {
+                assert!(
+                    oracle.prefixes.contains_state(state),
+                    "replay invented a state"
+                );
+            }
             oracle.prefixes.verify_replay(
                 &oracle.original_bytes,
                 &bytes,
@@ -744,6 +775,112 @@ impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogEntry {
     }
 }
 
+impl FuzzedLogRecords {
+    #[cfg(all(test, not(feature = "shuttle")))]
+    fn arbitrary_valid_multi_record(
+        u: &mut arbtest::arbitrary::Unstructured<'_>,
+    ) -> arbtest::arbitrary::Result<Self> {
+        const CHUNKS: u32 = 8;
+        let mib = BLOCK_SIZE_U64;
+        let mut next_id = u.int_in_range(0..=3)?;
+        let mut occupied = [None::<(u64, u32)>; CHUNKS as usize];
+        let mut versions: Vec<(u64, u32)> = Vec::new();
+        let mut base_versions = Vec::new();
+        if u.arbitrary()? {
+            for path_byte in b'a'..=b'c' {
+                if !u.arbitrary()? {
+                    continue;
+                }
+                let free_chunk = occupied.iter().position(Option::is_none);
+                let Some(chunk) = free_chunk else { break };
+                let id = next_id;
+                next_id += 1;
+                occupied[chunk] = Some((id, 0));
+                let blocks_in_file = u.int_in_range(1..=3)?;
+                versions.push((id, blocks_in_file));
+                base_versions.push(FuzzedVersion::new(
+                    id,
+                    u64::from(blocks_in_file) * mib,
+                    vec![path_byte],
+                    format!("v{id}"),
+                    vec![(0, chunk as u32)],
+                ));
+            }
+        }
+        let base_next_id = next_id;
+        let batch_count = u.int_in_range(2..=6)?;
+        let mut batches = Vec::with_capacity(batch_count);
+        for _ in 0..batch_count {
+            let steps = u.int_in_range(1..=5)?;
+            let mut batch = Vec::with_capacity(steps);
+            for _ in 0..steps {
+                let choice = u.int_in_range(0..=2)?;
+                let mut pushed = false;
+                if choice == 1 && !versions.is_empty() {
+                    let free_chunks: Vec<u32> = (0..CHUNKS)
+                        .filter(|&c| occupied[c as usize].is_none())
+                        .collect();
+                    let available_blocks: Vec<(u64, u32)> = versions
+                        .iter()
+                        .flat_map(|&(ver, max_blocks)| (0..max_blocks).map(move |idx| (ver, idx)))
+                        .filter(|&block| !occupied.contains(&Some(block)))
+                        .collect();
+                    if !free_chunks.is_empty() && !available_blocks.is_empty() {
+                        let &(version, index) = u.choose(&available_blocks)?;
+                        let chunk = *u.choose(&free_chunks)?;
+                        occupied[chunk as usize] = Some((version, index));
+                        batch.push(FuzzedLogEntry::Add {
+                            version,
+                            index,
+                            chunk,
+                        });
+                        pushed = true;
+                    }
+                } else if choice == 2 {
+                    let used_chunks: Vec<u32> = (0..CHUNKS)
+                        .filter(|&c| occupied[c as usize].is_some())
+                        .collect();
+                    if !used_chunks.is_empty() {
+                        let chunk = *u.choose(&used_chunks)?;
+                        occupied[chunk as usize] = None;
+                        batch.push(FuzzedLogEntry::Free { chunk });
+                        pushed = true;
+                    }
+                }
+                if !pushed {
+                    let id = next_id;
+                    next_id += 1;
+                    let blocks_in_file = u.int_in_range(1..=4)?;
+                    let path = vec![u.int_in_range(b'a'..=b'e')?];
+                    versions.push((id, blocks_in_file));
+                    batch.push(FuzzedLogEntry::Path {
+                        id,
+                        size: u64::from(blocks_in_file) * mib,
+                        path,
+                        e_tag: format!("v{id}"),
+                    });
+                }
+            }
+            batches.push(batch);
+        }
+        let records = if base_versions.is_empty() {
+            Self::of_batches(batches)
+        } else {
+            Self::of_base_and_batches(base_next_id, base_versions, batches)
+        };
+        let records = match u.int_in_range(0..=3)? {
+            0 => records,
+            1 => records.with_bit_flip(usize::from(u.arbitrary::<u16>()?), u.int_in_range(0..=7)?),
+            2 => records.with_zero_run(
+                usize::from(u.arbitrary::<u16>()?),
+                usize::from(u.int_in_range(1u16..=64)?),
+            ),
+            _ => records.with_truncate(usize::from(u.arbitrary::<u16>()?)),
+        };
+        Ok(records)
+    }
+}
+
 #[cfg(all(test, not(feature = "shuttle")))]
 impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogRecords {
     fn arbitrary(u: &mut arbtest::arbitrary::Unstructured<'a>) -> arbtest::arbitrary::Result<Self> {
@@ -892,69 +1029,6 @@ mod tests {
     }
 
     #[test]
-    fn arbtest_structured_fuzzed_log_records_match_oracle() {
-        let dir = tempfile::tempdir().unwrap();
-        arbtest::arbtest(|u| {
-            let batches = (0..u.int_in_range(0..=5)?)
-                .map(|_| {
-                    (0..u.int_in_range(0..=5)?)
-                        .map(|_| match u.int_in_range(0..=2)? {
-                            0 => Ok(FuzzedLogEntry::Path {
-                                id: u.int_in_range(0..=6)?,
-                                size: u64::from(u.int_in_range(0u32..=3)?) * BLOCK_SIZE_U64,
-                                path: vec![u.int_in_range(b'a'..=b'c')?],
-                                e_tag: "e".to_owned(),
-                            }),
-                            1 => Ok(FuzzedLogEntry::Add {
-                                version: u.int_in_range(0..=6)?,
-                                index: u.int_in_range(0..=3)?,
-                                chunk: u.int_in_range(0..=8)?,
-                            }),
-                            _ => Ok(FuzzedLogEntry::Free {
-                                chunk: u.int_in_range(0..=8)?,
-                            }),
-                        })
-                        .collect::<arbtest::arbitrary::Result<Vec<_>>>()
-                })
-                .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
-            let mut records = if u.arbitrary()? {
-                let next_id = u.int_in_range(0..=5)?;
-                let versions = (0..u.int_in_range(0..=3)?)
-                    .map(|_| {
-                        let blocks = (0..u.int_in_range(0..=3)?)
-                            .map(|_| Ok((u.int_in_range(0..=3)?, u.int_in_range(0..=8)?)))
-                            .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
-                        Ok(FuzzedVersion::new(
-                            u.int_in_range(0..=5)?,
-                            u64::from(u.int_in_range(0u32..=3)?) * BLOCK_SIZE_U64,
-                            vec![u.int_in_range(b'a'..=b'c')?],
-                            "v".to_owned(),
-                            blocks,
-                        ))
-                    })
-                    .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
-                FuzzedLogRecords::of_base_and_batches(next_id, versions, batches)
-            } else {
-                FuzzedLogRecords::of_batches(batches)
-            };
-            for _ in 0..u.int_in_range(0..=2)? {
-                records = match u.int_in_range(0..=3)? {
-                    0 => records
-                        .with_bit_flip(usize::from(u.arbitrary::<u16>()?), u.int_in_range(0..=7)?),
-                    1 => records.with_zero_run(
-                        usize::from(u.arbitrary::<u16>()?),
-                        usize::from(u.int_in_range(1u16..=32)?),
-                    ),
-                    2 => records.with_truncate(usize::from(u.arbitrary::<u16>()?)),
-                    _ => records.with_trailing_bytes(u.arbitrary()?),
-                };
-            }
-            records.check(dir.path());
-            Ok(())
-        });
-    }
-
-    #[test]
     fn structured_oracle_exercises_record_path_pending_pruning() {
         let dir = tempfile::tempdir().unwrap();
         let base_versions = vec![FuzzedVersion::new(
@@ -1020,6 +1094,17 @@ mod tests {
         arbtest::arbtest(|u| {
             let records: FuzzedLogRecords = u.arbitrary()?;
             records.check(dir.path());
+            Ok(())
+        })
+        .budget_ms(250);
+    }
+
+    #[test]
+    fn arbtest_valid_multi_record_log_mutations_replay_committed_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        arbtest::arbtest(|u| {
+            let records = FuzzedLogRecords::arbitrary_valid_multi_record(u)?;
+            records.check_valid_multi_record(dir.path());
             Ok(())
         })
         .budget_ms(250);
