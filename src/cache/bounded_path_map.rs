@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::ops::ControlFlow;
 use std::sync::PoisonError;
 
 use bbtree::BBTreeMap;
@@ -466,12 +465,13 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
     pub(in crate::cache) fn for_each_value(&self, mut f: impl FnMut(&V)) {
         self.entries.scan::<Box<[u8]>, ()>(.., |_, slot| {
             f(&slot.value);
-            ControlFlow::Continue(())
+            std::ops::ControlFlow::Continue(())
         });
     }
 
     /// Retains only entries satisfying `keep`, compacting stale FIFO queue entries if needed and
     /// dropping removed values outside the eviction mutex.
+    #[cfg(any(unix, test, feature = "object-store"))]
     pub(in crate::cache) fn retain(&self, mut keep: impl FnMut(&[u8], &V) -> bool) {
         let mut removed = Vec::new();
         let mut state = self.lock_state();
@@ -481,7 +481,7 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
                 self.index.on_remove(&slot.value);
                 to_remove.push((key.clone(), slot.fifo_gen));
             }
-            ControlFlow::Continue(())
+            std::ops::ControlFlow::Continue(())
         });
         for (key, fifo_gen) in to_remove {
             if let Some((_, slot)) = self

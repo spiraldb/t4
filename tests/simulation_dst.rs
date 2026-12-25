@@ -879,6 +879,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
             "v1's PageWrite must still be in flight after v2 retires v1"
         );
         sim_race.run_until_idle();
+        #[cfg(feature = "__fuzz")]
         cache.check_at_rest().unwrap();
         exec.drive(cache.shutdown()).unwrap();
         drop((fr_v1, fr_v2, cache));
@@ -907,6 +908,7 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
             "retired in-flight first disk write of v1 must not survive <log> replay"
         );
         sim_race.run_until_idle();
+        #[cfg(feature = "__fuzz")]
         reopened.check_at_rest().unwrap();
         exec_reopened.drive(reopened.shutdown()).unwrap();
     }
