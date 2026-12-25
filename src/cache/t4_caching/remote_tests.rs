@@ -229,7 +229,7 @@ impl TestStorage {
     }
 
     #[cfg(not(feature = "shuttle"))]
-    fn get_count(&self) -> usize {
+    pub(super) fn get_count(&self) -> usize {
         self.gets.lock().unwrap().len()
     }
 

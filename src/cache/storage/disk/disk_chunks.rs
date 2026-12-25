@@ -124,23 +124,6 @@ impl ChunkStriping {
         closed spec fn spec_offset(self, chunk: u32) -> int {
             ((chunk as int) / (self.files as int)) * (BLOCK_SIZE_U64 as int)
         }
-
-        /// Distinct chunks either land on different files or occupy non-overlapping byte intervals.
-        proof fn lemma_positions_disjoint(self, a: u32, b: u32)
-            requires
-                0 < self.spec_files(),
-                self.spec_files() * self.spec_chunks_per_file() <= u32::MAX,
-                a < self.chunk_count(),
-                b < self.chunk_count(),
-                a != b,
-            ensures
-                self.spec_file(a) != self.spec_file(b)
-                    || self.spec_offset(a) + BLOCK_SIZE_U64 <= self.spec_offset(b)
-                    || self.spec_offset(b) + BLOCK_SIZE_U64 <= self.spec_offset(a),
-        {
-            vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a as int, self.files as int);
-            vstd::arithmetic::div_mod::lemma_fundamental_div_mod(b as int, self.files as int);
-        }
     }
 
     #[cfg_attr(verus_only, verus_spec(striping =>

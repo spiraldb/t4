@@ -598,42 +598,11 @@ mod tests {
 
 #[cfg(all(loom, test, not(feature = "shuttle")))]
 mod loom_tests {
+    use super::*;
+    use crate::io::waker_relay::loom_tests::CountingWaker;
+    use loom::thread;
     use std::io::ErrorKind;
     use std::sync::Arc as StdArc;
-    use std::task::Wake;
-
-    use loom::sync::atomic::{AtomicUsize, Ordering};
-    use loom::thread;
-
-    use super::*;
-
-    struct CountingWaker {
-        wakes: AtomicUsize,
-    }
-
-    impl CountingWaker {
-        fn new() -> (StdArc<Self>, Waker) {
-            let tracker = StdArc::new(Self {
-                wakes: AtomicUsize::new(0),
-            });
-            let waker = Waker::from(StdArc::clone(&tracker));
-            (tracker, waker)
-        }
-
-        fn wakes(&self) -> usize {
-            self.wakes.load(Ordering::Acquire)
-        }
-    }
-
-    impl Wake for CountingWaker {
-        fn wake(self: StdArc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &StdArc<Self>) {
-            self.wakes.fetch_add(1, Ordering::AcqRel);
-        }
-    }
 
     #[test]
     fn loom_poll_waker_replacement_races_complete_without_lost_wakeup() {

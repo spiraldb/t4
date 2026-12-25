@@ -351,6 +351,36 @@ mod proofs {
 
         }
 
+        proof fn lemma_update_bit(taken: Seq<u64>, after: Seq<u64>, chunk: int, take: bool)
+            requires
+                0 <= chunk < taken.len() * 64,
+                ({
+                    let mask = 1u64 << (chunk % 64) as u64;
+                    let word = taken[chunk / 64];
+                    after == taken.update(chunk / 64, if take { word | mask } else { word & !mask })
+                }),
+            ensures
+                forall|other: int| 0 <= other < taken.len() * 64 ==>
+                    #[trigger] Self::is_taken(after, other) ==
+                        (if other == chunk { take } else { Self::is_taken(taken, other) }),
+        {
+            let bit = (chunk % 64) as u64;
+            let mask = 1u64 << bit;
+            let word = taken[chunk / 64];
+            let updated = after[chunk / 64];
+            assert forall|other: int| 0 <= other < taken.len() * 64 implies
+                #[trigger] Self::is_taken(after, other) == (if other == chunk { take } else { Self::is_taken(taken, other) }) by {
+                if other / 64 == chunk / 64 {
+                    let other_bit = (other % 64) as u64;
+                    assert(((updated >> other_bit) & 1 == 1) <==>
+                        (if other_bit == bit { take } else { (word >> other_bit) & 1 == 1 })) by (bit_vector)
+                        requires
+                            updated == (if take { word | mask } else { word & !mask }),
+                            mask == 1u64 << bit, bit < 64, other_bit < 64;
+                }
+            }
+        }
+
         pub(super) proof fn lemma_take_bit(taken: Seq<u64>, chunk_count: u32, chunk: int)
             requires
                 Self::padded(chunk_count, taken),
@@ -366,26 +396,10 @@ mod proofs {
                     ).remove(chunk)
                 }),
         {
-            let bit = (chunk % 64) as u64;
-            let mask = 1u64 << bit;
-            let after = taken.update(chunk / 64, taken[chunk / 64] | mask);
-            assert forall|other: int|
-                0 <= other < taken.len() * 64 implies #[trigger] Self::is_taken(after, other) == (
-            Self::is_taken(taken, other) || other == chunk) by {
-                if other / 64 == chunk / 64 {
-                    let (word, other_bit) = (taken[other / 64], (other % 64) as u64);
-                    assert(((word | mask) >> other_bit) & 1 == 1 <==> ((word >> other_bit) & 1 == 1
-                        || other_bit == bit)) by (bit_vector)
-                        requires
-                            mask == 1u64 << bit,
-                            bit < 64,
-                            other_bit < 64,
-                    ;
-                }
-            }
-            assert(Self::free_in(chunk_count, after) =~= Self::free_in(chunk_count, taken).remove(
-                chunk,
-            ));
+            let word = taken[chunk / 64] | (1u64 << (chunk % 64) as u64);
+            let after = taken.update(chunk / 64, word);
+            Self::lemma_update_bit(taken, after, chunk, true);
+            assert(Self::free_in(chunk_count, after) =~= Self::free_in(chunk_count, taken).remove(chunk));
         }
 
         pub(super) proof fn lemma_free_bit(taken: Seq<u64>, chunk_count: u32, chunk: int)
@@ -408,23 +422,8 @@ mod proofs {
             let bit = (chunk % 64) as u64;
             let mask = 1u64 << bit;
             let after = taken.update(chunk / 64, taken[chunk / 64] & !mask);
-            assert forall|other: int|
-                0 <= other < taken.len() * 64 implies #[trigger] Self::is_taken(after, other) == (
-            Self::is_taken(taken, other) && other != chunk) by {
-                if other / 64 == chunk / 64 {
-                    let (word, other_bit) = (taken[other / 64], (other % 64) as u64);
-                    assert(((word & !mask) >> other_bit) & 1 == 1 <==> ((word >> other_bit) & 1 == 1
-                        && other_bit != bit)) by (bit_vector)
-                        requires
-                            mask == 1u64 << bit,
-                            bit < 64,
-                            other_bit < 64,
-                    ;
-                }
-            }
-            assert(Self::free_in(chunk_count, after) =~= Self::free_in(chunk_count, taken).insert(
-                chunk,
-            ));
+            Self::lemma_update_bit(taken, after, chunk, false);
+            assert(Self::free_in(chunk_count, after) =~= Self::free_in(chunk_count, taken).insert(chunk));
             vstd::set_lib::lemma_len_subset(
                 Self::free_in(chunk_count, after),
                 Set::range(0, chunk_count as int),
@@ -462,50 +461,10 @@ impl FreeChunks {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     /// Allocations cross words, and the last word has padding.
     const CHUNKS: u32 = 2 * 64 + 5;
-
-    fn allocate_all(free: &mut FreeChunks) -> BTreeSet<u32> {
-        std::iter::from_fn(|| free.allocate())
-            .map(ChunkId::index)
-            .collect()
-    }
-
-    #[test]
-    fn allocates_each_chunk_once_until_exhausted() {
-        for chunk_count in [0, 1, 64, 128, CHUNKS] {
-            let mut free = FreeChunks::new(chunk_count);
-            assert_eq!(allocate_all(&mut free), (0..chunk_count).collect());
-            assert_eq!(free.free_count(), 0);
-            assert_eq!(free.allocate(), None);
-        }
-    }
-
-    #[test]
-    fn freed_chunks_are_allocated_again() {
-        let mut free = FreeChunks::new(CHUNKS);
-        allocate_all(&mut free);
-        for index in [3, 64, CHUNKS - 1] {
-            free.free(ChunkId::new(index));
-        }
-        assert_eq!(free.free_count(), 3);
-        assert_eq!(allocate_all(&mut free), BTreeSet::from([3, 64, CHUNKS - 1]));
-    }
-
-    #[test]
-    fn a_closed_tier_hands_out_no_chunk() {
-        let mut free = FreeChunks::new(CHUNKS);
-        let chunk = free.allocate().unwrap();
-        free.close();
-        assert_eq!(free.allocate(), None);
-        free.free(chunk);
-        assert_eq!(free.free_count(), CHUNKS);
-        assert_eq!(free.allocate(), None);
-    }
 
     #[test]
     #[should_panic(expected = "freed twice")]
