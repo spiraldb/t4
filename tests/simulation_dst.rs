@@ -151,6 +151,7 @@ impl LocalExecutor {
 struct ReferenceStore {
     files: BTreeMap<(String, Option<String>), Bytes>,
     gets: AtomicUsize,
+    yield_on_get: bool,
 }
 
 impl ReferenceStore {
@@ -162,6 +163,7 @@ impl ReferenceStore {
         Arc::new(Self {
             files,
             gets: AtomicUsize::new(0),
+            yield_on_get: false,
         })
     }
 
@@ -189,6 +191,18 @@ impl RemoteStorage for ReferenceStore {
         range: Range<u64>,
     ) -> RemoteResult<RemoteByteStream> {
         self.gets.fetch_add(1, Ordering::AcqRel);
+        if self.yield_on_get {
+            let mut first = true;
+            std::future::poll_fn(|cx| {
+                if std::mem::take(&mut first) {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        }
         let key = (path.to_owned(), version.map(str::to_owned));
         let Some(data) = self.files.get(&key) else {
             return Err("missing object".into());
@@ -926,6 +940,57 @@ fn log_append_eio_and_torn_tail_invalidate_the_entire_log() {
 }
 
 #[test]
+fn kill_during_append_keeps_only_complete_records() {
+    let sim = Simulation::manual(18);
+    let exec = LocalExecutor::new(sim.clone());
+    let store = ReferenceStore::new(["a", "b", "c"].map(|name| {
+        (
+            name.into(),
+            Some("v1".into()),
+            PatternBuilder::bytes(name.as_bytes()[0], BLOCK as usize),
+        )
+    }));
+    let build = || {
+        RemoteCache::builder(store.clone())
+            .with_memory_capacity(BLOCK)
+            .with_disk_file("disk.cache", 4 * BLOCK)
+            .with_log_file("t4.log")
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .with_simulation(&sim)
+            .build()
+            .unwrap()
+    };
+    let read = |cache: &RemoteCache, name: &str| {
+        let file = cache.open(name, Some("v1".into()), BLOCK);
+        assert_eq!(
+            exec.drive(file.read(0..BLOCK, None)).unwrap(),
+            store.expected(name, Some("v1"), 0..BLOCK)
+        );
+    };
+    let cache = build();
+    for name in ["a", "b"] {
+        read(&cache, name);
+        sim.run_until_idle();
+    }
+    // The next batch flushes B's Add. Stop before C's chunk write completes.
+    let prefix = sim.file_size("t4.log").unwrap();
+    read(&cache, "c");
+    assert!(sim.step());
+    assert!(sim.pending_io_count() > 0);
+    assert!(sim.file_size("t4.log").unwrap() > prefix + 9);
+    sim.truncate_file("t4.log", prefix + 9).unwrap();
+    sim.crash_process();
+    assert_eq!(sim.file_size("t4.log").unwrap(), prefix + 9);
+    drop(cache);
+    store.reset_gets();
+    let cache = build();
+    read(&cache, "a");
+    assert_eq!(store.gets(), 0);
+    read(&cache, "b");
+    assert_eq!(store.gets(), 1);
+}
+
+#[test]
 fn lifecycles_clean_shutdown_vs_process_crash_vs_host_reboot() {
     let sim = Simulation::manual(2025);
     let data0 = PatternBuilder::bytes(40, BLOCK as usize);
@@ -1439,15 +1504,18 @@ fn truncate_file_and_read_file_inspect_simulated_disk() {
     let data = PatternBuilder::bytes(55, BLOCK as usize);
     let store = ReferenceStore::new([("k".into(), Some("v1".into()), data.clone())]);
 
-    let cache = RemoteCache::builder(store)
-        .with_memory_capacity(BLOCK)
-        .with_disk_file("disk.cache", 2 * BLOCK)
-        .with_log_file("t4.log")
-        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
-        .with_simulation(&sim)
-        .build()
-        .unwrap();
+    let build = || {
+        RemoteCache::builder(store.clone())
+            .with_memory_capacity(BLOCK)
+            .with_disk_file("disk.cache", 2 * BLOCK)
+            .with_log_file("t4.log")
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .with_simulation(&sim)
+            .build()
+            .unwrap()
+    };
 
+    let cache = build();
     pollster::block_on(async {
         let file = cache.open("k", Some("v1".into()), BLOCK);
         assert_eq!(file.read(0..4096, None).await.unwrap(), data.slice(0..4096));
@@ -1463,6 +1531,11 @@ fn truncate_file_and_read_file_inspect_simulated_disk() {
     // Truncate log to 4 bytes (invalid header) -> next open starts cold without panicking.
     sim.truncate_file("t4.log", 4).unwrap();
     assert_eq!(sim.file_size("t4.log").unwrap(), 4);
+    store.reset_gets();
+    let cache = build();
+    let file = cache.open("k", Some("v1".into()), BLOCK);
+    assert_eq!(pollster::block_on(file.read(0..BLOCK, None)).unwrap(), data);
+    assert_eq!(store.gets(), 1);
 }
 
 #[test]
@@ -4004,7 +4077,6 @@ fn bounded_paths_online_compaction_crash_and_warm_recovery() {
 struct TinyClockDstSummary {
     completed_reads: usize,
     degraded_ram_hits: usize,
-    passing_coalesced: usize,
     cancellations: usize,
     compactions: usize,
     warm_restarts: usize,
@@ -4065,7 +4137,7 @@ impl TinyClockDstWorkload {
             // Extra 4097-byte versions on path 1 so multi-version churn exceeds `max_log_bytes`
             // within a single 2-RAM + 4-disk session with negligible allocation cost.
             if path_idx == 1 {
-                for extra_v in 3..=18u8 {
+                for extra_v in 3..=39u8 {
                     entries.push((
                         path.clone(),
                         Some(format!("v{extra_v}")),
@@ -4158,7 +4230,8 @@ impl TinyClockDstWorkload {
         sim.set_prefix_device("drive1/*", 1);
         let mut degraded = Self::apply_headroom_phase(&sim, 0);
 
-        let store = ReferenceStore::new(entries.iter().cloned());
+        let mut store = ReferenceStore::new(entries.iter().cloned());
+        Arc::get_mut(&mut store).unwrap().yield_on_get = true;
         let build = || {
             // Intentionally uses production-default `ClockPolicy` (no `.with_placement_policy`).
             RemoteCache::builder(store.clone())
@@ -4257,9 +4330,6 @@ impl TinyClockDstWorkload {
                     ]);
                     assert_eq!(outs[0], store.expected(&path, version, c1));
                     assert_eq!(outs[1], store.expected(&path, version, c2));
-                    if degraded && pins.len() == 2 {
-                        summary.passing_coalesced += 1;
-                    }
                     for (pinned, expected) in pins {
                         assert_eq!(pinned, expected);
                     }
@@ -4291,16 +4361,18 @@ impl TinyClockDstWorkload {
                         let (_flag, waker) = TestWaker::flag();
                         let mut cx = Context::from_waker(&waker);
                         for poll_idx in 0..polls {
-                            if let Poll::Ready(Ok(bytes)) = fut.as_mut().poll(&mut cx) {
+                            if let Poll::Ready(result) = fut.as_mut().poll(&mut cx) {
+                                let bytes = result.unwrap();
                                 assert_eq!(bytes, store.expected(&path, version, clamped.clone()));
                                 break;
                             }
                             if poll_idx + 1 < polls {
                                 let _ = sim.step();
+                            } else {
+                                summary.cancellations += 1;
                             }
                         }
                     }
-                    summary.cancellations += 1;
                 }
                 // Fault injection: chunk read/write EIO & positive short reads/writes.
                 15 | 16 => match Self::next_u64(&mut rng) % 4 {
@@ -4334,12 +4406,35 @@ impl TinyClockDstWorkload {
                 }
                 // Abrupt `sim.crash_process()` restart.
                 _ => {
-                    let _ = sim.step();
+                    // Force a spill from the two RAM slots before the kill.
+                    degraded = Self::apply_headroom_phase(&sim, 0);
+                    let path = Self::path_name(1);
+                    for n in 3..=18 {
+                        let version = format!("v{n}");
+                        let file = cache.open(&path, Some(version.clone()), Self::object_size(1));
+                        let bytes = exec.drive(file.read(0..4097, None)).unwrap();
+                        assert_eq!(bytes, store.expected(&path, Some(&version), 0..4097));
+                        if sim.pending_io_count() > 0 || (sim.step() && sim.pending_io_count() > 0)
+                        {
+                            break;
+                        }
+                    }
+                    assert!(sim.pending_io_count() > 0);
                     sim.crash_process();
                     let next = build();
                     drop(cache);
                     cache = next;
                     prev_log_size = sim.file_size("drive0/t4.log").unwrap_or(0);
+                    for (idx, &active) in active_ver.iter().enumerate().skip(1) {
+                        let path = Self::path_name(idx);
+                        let version = Self::VERSIONS[active];
+                        let size = Self::object_size(idx);
+                        let file = cache.open(&path, version.map(str::to_owned), size);
+                        assert_eq!(
+                            exec.drive(file.read(0..size, None)).unwrap(),
+                            store.expected(&path, version, 0..size)
+                        );
+                    }
                     summary.crash_restarts += 1;
                 }
             }
@@ -4356,33 +4451,39 @@ impl TinyClockDstWorkload {
 
         // Deterministic degraded-pinned `Landing::Passing` probe + post-restore compaction sweep
         // so every seed exercises both `A1` and `A4` even under sparse random draws.
+        // Start with both RAM slots free, independent of the last random operation.
+        exec.drive(cache.shutdown()).unwrap();
+        drop(cache);
+        cache = build();
+        prev_log_size = sim.file_size("drive0/t4.log").unwrap();
         degraded = Self::apply_headroom_phase(&sim, 3);
         assert!(degraded);
         {
-            let f1 = cache.open(Self::path_name(1), Some("v1".into()), Self::object_size(1));
-            let f2 = cache.open(Self::path_name(2), Some("v1".into()), Self::object_size(2));
-            let _ = exec.drive(f1.read(0..4097, None)).unwrap();
-            let _ = exec.drive(f2.read(0..4097, None)).unwrap();
-            let pin1 = f1.try_read_memory(0..4097);
-            let pin2 = f2.try_read_memory(0..4097);
-            let p3 = Self::path_name(3);
-            let sz3 = Self::object_size(3);
-            let f3a = cache.open(p3.as_str(), Some("v2".into()), sz3);
+            // Reserve three one-block versions for this probe so all three reads miss.
+            let p3 = Self::path_name(1);
+            let sz3 = Self::object_size(1);
+            let pin = |version: &str| {
+                let file = cache.open(&p3, Some(version.into()), sz3);
+                drop(exec.drive(file.read(0..sz3, None)).unwrap());
+                file.try_read_memory(0..sz3).expect("resident probe block")
+            };
+            let pin1 = pin("v37");
+            let pin2 = pin("v38");
+            let f3a = cache.open(&p3, Some("v39".into()), sz3);
             let f3b = f3a.clone();
+            let before = store.gets();
             let outs = exec.drive_all(vec![
                 Box::pin(async move { f3a.read(0..sz3, None).await.unwrap() }),
                 Box::pin(async move { f3b.read(137..sz3, None).await.unwrap() }),
             ]);
-            assert_eq!(outs[0], store.expected(&p3, Some("v2"), 0..sz3));
-            assert_eq!(outs[1], store.expected(&p3, Some("v2"), 137..sz3));
-            if pin1.is_some() && pin2.is_some() {
-                summary.passing_coalesced += 1;
-            }
+            assert_eq!(outs[0], store.expected(&p3, Some("v39"), 0..sz3));
+            assert_eq!(outs[1], store.expected(&p3, Some("v39"), 137..sz3));
+            assert_eq!(store.gets() - before, 1);
             drop((pin1, pin2));
         }
 
         // Restore plentiful headroom on both devices, keep a hot RAM-only block (`path 2`, `"v1"`)
-        // resident in RAM while churning `path 1` across `"v3".."v18"` onto disk so online log
+        // resident in RAM while churning `path 1` across `"v3".."v36"` onto disk so online log
         // compaction (`max_log_bytes = 2048`) runs while a hot RAM-only version coexists with disk
         // blocks (`A4`).
         let _ = Self::apply_headroom_phase(&sim, 0);
@@ -4392,7 +4493,7 @@ impl TinyClockDstWorkload {
         let _ = exec.drive(hot_file.read(0..4097, None)).unwrap();
         let churn_path = Self::path_name(1);
         let churn_size = Self::object_size(1);
-        for extra_v in 3..=18u8 {
+        for extra_v in 3..=36u8 {
             // Touch hot RAM block before every 1-block cold miss so Clock keeps it in RAM.
             let hot_bytes = exec.drive(hot_file.read(0..4097, None)).unwrap();
             assert_eq!(hot_bytes, store.expected(&hot_path, Some("v1"), 0..4097));
@@ -4440,7 +4541,6 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
     let entries = TinyClockDstWorkload::build_entries();
     let mut total_compactions = 0usize;
     let mut total_degraded_ram_hits = 0usize;
-    let mut total_passing_coalesced = 0usize;
     let mut total_cancellations = 0usize;
     let mut total_warm_restarts = 0usize;
     let mut total_crash_restarts = 0usize;
@@ -4456,7 +4556,6 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
         }
         total_compactions += first.compactions;
         total_degraded_ram_hits += first.degraded_ram_hits;
-        total_passing_coalesced += first.passing_coalesced;
         total_cancellations += first.cancellations;
         total_warm_restarts += first.warm_restarts;
         total_crash_restarts += first.crash_restarts;
@@ -4470,10 +4569,6 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
         assert!(
             total_degraded_ram_hits > 0,
             "expected degraded low-headroom RAM admissions/hits without freezing RAM"
-        );
-        assert!(
-            total_passing_coalesced > 0,
-            "expected degraded full-pinned RAM coalescing via Landing::Passing"
         );
         assert!(
             total_cancellations > 0,

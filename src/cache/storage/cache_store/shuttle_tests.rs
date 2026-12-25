@@ -9,13 +9,13 @@ use shuttle::future::block_on;
 
 use super::test_policy::{RacesInFlight, TestPolicy};
 use super::{CacheableFile, ObjectCache};
-use crate::cache::policy::{Admit, ClockPolicy, DiskHit, FetchRuns, PlacementPolicy};
+use crate::cache::policy::{Admit, ClockPolicy, DiskHit, FetchRuns, PlacementPolicy, Tier};
 use crate::cache::storage::CacheFiles;
 use crate::cache::storage::index::Location;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::file_system::{FileSystem, WritePause};
 use crate::io::io_worker::IoWorker;
-use crate::io::sync::{Arc, thread};
+use crate::io::sync::{Arc, Barrier, thread};
 
 /// Enough to tell files apart, little to copy.
 const FILE_SIZE: u64 = 64;
@@ -79,6 +79,7 @@ fn read_fetching(cache: &ObjectCache, file: &CacheableFile<'static>, fill: bool)
     );
     if fill {
         block_on(cache.take_fetched(&mut read, 0..FILE_SIZE, &contents(file.path))).unwrap();
+        assert_eq!(read.into_bytes().unwrap(), contents(file.path));
     }
     cache.wait_for_disk_writes();
     true
@@ -114,6 +115,7 @@ fn spawn<T: Send + 'static>(
 }
 
 fn join_all<T>(handles: impl IntoIterator<Item = thread::JoinHandle<T>>) -> Vec<T> {
+    let handles: Vec<_> = handles.into_iter().collect();
     handles
         .into_iter()
         .map(|handle| handle.join().unwrap())
@@ -216,6 +218,8 @@ fn concurrent_reads_of_one_remote_block_fetch_it_once() {
         let fetched =
             join_all((0..3).map(|_| spawn(&cache, move |cache| read_fetching(cache, &a, true))));
         assert_eq!(fetched.into_iter().filter(|&fetched| fetched).count(), 1);
+        assert_eq!(cache.tiers.memory.free_count(), 1);
+        assert!(!read_fetching(&cache, &a, false));
         cache.check_at_rest().unwrap();
     });
 }
@@ -226,9 +230,30 @@ fn concurrent_reads_of_one_discarded_block_take_its_bytes_from_its_fetch() {
         let (cache, policy) = cache(2, 1);
         policy.set_admit(Admit::Discard);
         let a = resolve(&cache, b"a");
-        let fetched =
-            join_all((0..3).map(|_| spawn(&cache, move |cache| read_fetching(cache, &a, true))));
-        assert!(fetched.contains(&true), "one fetched it");
+        let runs = FetchRuns::default();
+        let mut owner = block_on(cache.read(&a, 0..FILE_SIZE, None, &runs)).unwrap();
+        let fetches = owner.fetches();
+        assert_eq!(fetches.len(), 1);
+        assert_eq!(fetches[0], 0..FILE_SIZE);
+        // Both waiters must join before the owner can finish and discard the block.
+        let ready = Arc::new(Barrier::new(3));
+        let waiters = [(); 2].map(|_| {
+            let ready = Arc::clone(&ready);
+            spawn(&cache, move |cache| {
+                let runs = FetchRuns::default();
+                let mut waiter = std::pin::pin!(cache.read(&a, 0..FILE_SIZE, None, &runs));
+                assert!(waiter.as_mut().now_or_never().is_none());
+                ready.wait();
+                let read = block_on(waiter).unwrap();
+                assert!(read.fetches().is_empty());
+                assert_eq!(read.into_bytes().unwrap(), contents(a.path));
+            })
+        });
+        ready.wait();
+        let expected = contents(a.path);
+        block_on(cache.take_fetched(&mut owner, 0..FILE_SIZE, &expected)).unwrap();
+        assert_eq!(owner.into_bytes().unwrap(), expected);
+        join_all(waiters);
         assert_eq!(location(&cache, &a), None, "nothing cached");
         cache.check_at_rest().unwrap();
     });
@@ -264,19 +289,6 @@ fn fills_bound_for_disk_leave_memory_alone() {
             assert!(disk_chunk(&cache, &file).is_some());
         }
         assert_eq!(cache.tiers.memory.free_count(), 1);
-    });
-}
-
-#[test]
-fn racing_fills_of_one_block_take_one_chunk() {
-    explore(|| {
-        let (cache, _policy) = cache(3, 1);
-        let a = resolve(&cache, b"a");
-        join_all((0..3).map(|_| spawn(&cache, move |cache| read(cache, &a, true))));
-        cache.check_at_rest().unwrap();
-        assert_eq!(cache.tiers.memory.free_count(), 2);
-        read(&cache, &a, false);
-        assert!(memory_chunk(&cache, &a).is_some());
     });
 }
 
@@ -533,7 +545,10 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
         assert!(cache.tiers.disk().pending.enqueue(chunk_b, key_b));
         cache.wait_for_disk_writes();
         assert_eq!(memory_chunk(&cache, &b), Some(chunk_b));
-        assert_eq!(policy.queued(crate::cache::policy::Tier::Memory), [chunk_b]);
+        assert_eq!(
+            policy.occupied_chunks_at_rest(Tier::Memory).unwrap(),
+            [chunk_b]
+        );
         pause.resume();
         let mut waits = 0;
         while cache.tiers.disk().files.chunks().free_count() != 1
@@ -674,10 +689,14 @@ fn two_promotions_of_one_block_leave_one_copy() {
     });
 }
 
+fn memory_only_cache() -> Arc<ObjectCache> {
+    Arc::new(ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap())
+}
+
 #[test]
 fn racing_resolutions_of_one_version_share_one_id() {
     explore(|| {
-        let (cache, _policy) = cache(1, 1);
+        let cache = memory_only_cache();
         let ids =
             join_all((0..3).map(|_| spawn(&cache, |cache| resolve(cache, b"a").version().id())));
         assert!(ids.iter().all(|&id| id == ids[0]), "{ids:?}");
@@ -688,7 +707,7 @@ fn racing_resolutions_of_one_version_share_one_id() {
 #[test]
 fn racing_resolutions_of_two_versions_never_share_an_id() {
     explore(|| {
-        let (cache, _policy) = cache(1, 1);
+        let cache = memory_only_cache();
         let resolved = join_all(["v1", "v2", "v1"].into_iter().map(|e_tag| {
             spawn(&cache, move |cache| {
                 let file = cache.resolve(b"a", Some(e_tag), FILE_SIZE).unwrap();

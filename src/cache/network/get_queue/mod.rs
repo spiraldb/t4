@@ -104,7 +104,10 @@ impl GetQueue {
             wait.is_none() || self.track_stalls,
             "wait timeout requires stall tracking on GetQueue"
         );
-        let cost = (bytes.end - bytes.start) * u64::from(requests.get());
+        let cost = bytes
+            .end
+            .saturating_sub(bytes.start)
+            .saturating_mul(u64::from(requests.get()));
         {
             let mut state = self.state();
             if state.waiting.is_empty() && state.has_room(cost, self.most) {
@@ -129,7 +132,10 @@ impl GetQueue {
                     joined: JoinedParts::none(),
                 });
             }
-            let merges = (allow_merge && requests == NonZeroU8::MIN && self.merged_up_to > 0)
+            let merges = (allow_merge
+                && !bytes.is_empty()
+                && requests == NonZeroU8::MIN
+                && self.merged_up_to > 0)
                 .then_some((file, bytes));
             let slot = Arc::new(TurnSlot::default());
             let number = state.wait(cost, merges, Arc::clone(&slot));
@@ -181,7 +187,10 @@ impl GetQueue {
                 continue;
             };
             let group = self.group(state, number, next);
-            let cost = group.iter().map(|member| state.waiting[member].cost).sum();
+            let cost = group
+                .iter()
+                .map(|member| state.waiting[member].cost)
+                .fold(0u64, u64::saturating_add);
             if !state.has_room(cost, self.most) {
                 break;
             }
@@ -211,7 +220,12 @@ impl GetQueue {
         let mut span = bytes.clone();
         let mut group = VecDeque::from([number]);
         loop {
-            let fits = |member: u64| state.waiting[&member].cost + span.end - span.start <= most;
+            let fits = |member: u64| {
+                state.waiting[&member]
+                    .cost
+                    .saturating_add(span.end - span.start)
+                    <= most
+            };
             let bytes_of = |member: u64| state.waiting[&member].merged_bytes().expect("indexed");
             if let Some(below) = state
                 .by_end
@@ -719,6 +733,7 @@ struct JoinedPart {
     bytes: Range<u64>,
     received: u64,
     pieces: Vec<Bytes>,
+    coalesced: Option<Vec<u8>>,
     handoff: Arc<Handoff>,
 }
 
@@ -728,6 +743,7 @@ impl JoinedPart {
             bytes,
             received: 0,
             pieces: Vec::new(),
+            coalesced: None,
             handoff,
         }
     }
@@ -739,13 +755,23 @@ impl JoinedPart {
             .min(usize::try_from(lacks).unwrap_or(usize::MAX));
         let taken = piece.split_to(len);
         self.received += taken.len() as u64;
-        if !taken.is_empty() {
+        if let Some(buffer) = &mut self.coalesced {
+            buffer.extend_from_slice(&taken);
+        } else if !taken.is_empty() {
             self.pieces.push(taken);
+            // Switch once so each subsequent fragment costs one append.
+            if self.pieces.len() >= 256 {
+                self.coalesced = Some(self.pieces.concat());
+                self.pieces = Vec::new();
+            }
         }
         self.received == self.bytes.end - self.bytes.start
     }
 
     fn hand(mut self) {
+        if let Some(buffer) = self.coalesced.take() {
+            self.pieces.push(buffer.into());
+        }
         self.handoff.end(Some(std::mem::take(&mut self.pieces)));
     }
 }

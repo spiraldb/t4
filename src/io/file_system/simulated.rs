@@ -144,6 +144,9 @@ impl FileSystem {
     pub(crate) fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let mut disk = self.disk();
         let inode = *disk.names.get(from).ok_or(io::ErrorKind::NotFound)?;
+        if disk.names.get(to) == Some(&inode) {
+            return Ok(());
+        }
         let from_device = disk.inode(inode).device;
         let to_device = disk
             .names
@@ -175,13 +178,23 @@ impl FileSystem {
     }
 
     /// Another name for the file `existing` names: a lock is the file's, by any name.
-    #[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
+    #[cfg(all(
+        test,
+        any(
+            feature = "simulation",
+            all(unix, feature = "object-store", feature = "shuttle")
+        )
+    ))]
     pub(crate) fn link(&self, existing: &Path, link: &Path) -> io::Result<()> {
         let mut disk = self.disk();
         let inode = disk.named(existing)?;
-        if disk.names.insert(link.to_owned(), inode).is_some() {
+        if disk.names.contains_key(link) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        if disk.inode(inode).device != disk.device_for_path(link) {
+            return Err(io::ErrorKind::CrossesDevices.into());
+        }
+        disk.names.insert(link.to_owned(), inode);
         disk.inode_mut(inode).names += 1;
         Ok(())
     }
@@ -1040,6 +1053,36 @@ mod tests {
 
     use crate::sim::Simulation;
     use crate::{PAGE_SIZE, PAGE_SIZE_U64};
+
+    #[test]
+    fn occupied_link_and_same_inode_rename_preserve_both_names() {
+        let sim = Simulation::new(72);
+        sim.set_prefix_device("other/", 1);
+        let fs = super::FileSystem::from_sim(sim.core().disk_arc().clone(), sim.core().clone());
+        let (a, b, alias, cross) = (
+            Path::new("a"),
+            Path::new("b"),
+            Path::new("alias"),
+            Path::new("other/alias"),
+        );
+        fs.write(a, b"a").unwrap();
+        fs.write(b, b"b").unwrap();
+        assert_eq!(
+            fs.link(a, b).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            fs.link(a, cross).unwrap_err().kind(),
+            std::io::ErrorKind::CrossesDevices
+        );
+        fs.link(a, alias).unwrap();
+        fs.rename(a, alias).unwrap();
+        let disk = fs.disk();
+        assert_eq!(disk.named(a).unwrap(), disk.named(alias).unwrap());
+        assert_eq!(disk.read_file(b).unwrap(), b"b");
+        assert_eq!(disk.inode(disk.named(a).unwrap()).names, 2);
+        assert_eq!(disk.inode(disk.named(b).unwrap()).names, 1);
+    }
 
     #[test]
     fn free_space_credits_on_truncate_unlink_open_close_and_rename_overwrite() {

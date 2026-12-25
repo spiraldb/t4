@@ -77,14 +77,14 @@ jobs:
           -timeout=10 -rss_limit_mb=8192 ${{ matrix.options }}
 
       - name: Save fuzz corpus
-        if: always()
+        if: success()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ runner.os }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Remove older corpora after a successful save
-        if: always() && steps.restore-corpus.outputs.cache-matched-key != ''
+        if: success() && steps.restore-corpus.outputs.cache-matched-key != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

@@ -4,6 +4,7 @@ use crate::io::sync::{
     Arc as SyncArc, Condvar, Mutex, MutexGuard,
     thread::{self, JoinHandle},
 };
+use crate::io::waker_relay::WakerRelay;
 use bytes::{Buf, Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -210,6 +211,23 @@ pub(in crate::cache::cache_stores::shared) struct FrameSender {
 }
 
 impl FrameSender {
+    pub(in crate::cache::cache_stores::shared) fn share_shutdown_and_relay(
+        &self,
+        frames: &mut FrameReceiver,
+    ) -> Arc<WakerRelay> {
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        {
+            frames.socket.share_shutdown(&self.queue.socket);
+        }
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        let _ = frames;
+        Arc::clone(&self.queue.relay)
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn close(&self) {
+        self.queue.state().close(&self.queue);
+    }
+
     /// A frame takes a few µs to send: an owner not reading for this long is busy, or stuck.
     pub(in crate::cache::cache_stores::shared) const SEND_WAIT: Duration =
         Duration::from_micros(200);
@@ -238,11 +256,23 @@ impl FrameSender {
         socket.set_write_timeout(Some(wait))?;
         #[cfg(not(target_vendor = "apple"))]
         let _ = wait;
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let (socket, wake) = {
+            let (wake, bell) = super::ShutdownWake::pair()?;
+            let mut socket = socket;
+            socket.set_shutdown_bell(bell);
+            (socket, wake)
+        };
         let queue = Arc::new(SenderQueue {
+            relay: Arc::new(WakerRelay::new("t4-ipc-waker")),
             socket,
             max_frames,
             max_bytes,
-            state: Mutex::default(),
+            state: Mutex::new(SenderState {
+                #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+                wake,
+                ..SenderState::default()
+            }),
             waiting: Condvar::new(),
         });
         let writing = Arc::clone(&queue);
@@ -343,11 +373,15 @@ impl FrameSender {
                         }
                     };
                     drop(state);
-                    if completion.poll_result(cx).is_ready() {
-                        waiter.0 = None;
+                    if !completion.is_ready() && self.queue.relay.try_start().is_err() {
+                        self.close();
                         continue;
                     }
-                    return Poll::Pending;
+                    if completion.poll_result(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    waiter.0 = None;
+                    continue;
                 }
                 let prev = waiter.0.take();
                 let frame = pending_frame.take().expect("checked Some");
@@ -416,15 +450,13 @@ impl FrameSender {
 impl Drop for FrameSender {
     fn drop(&mut self) {
         // A writer blocked on a socket its peer doesn't read fails.
-        self.queue.state().close(&self.queue);
-        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        self.close();
         if let Some(writer) = self.writer.take()
             && thread::current().id() != writer.thread().id()
         {
             let _ = writer.join();
         }
-        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        let _ = self.writer.take();
+        self.queue.relay.close();
     }
 }
 
@@ -439,6 +471,7 @@ impl Drop for RoomWaiter {
 }
 
 struct SenderQueue {
+    relay: Arc<WakerRelay>,
     socket: FrameSocket,
     max_frames: usize,
     max_bytes: usize,
@@ -448,6 +481,8 @@ struct SenderQueue {
 
 #[derive(Default)]
 struct SenderState {
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    wake: super::ShutdownWake,
     frames: VecDeque<Vec<u8>>,
     queued_bytes: usize,
     writing: bool,
@@ -513,7 +548,12 @@ impl SenderState {
     }
 
     fn close(&mut self, queue: &SenderQueue) {
+        if self.closed {
+            return;
+        }
         self.closed = true;
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        self.wake.wake();
         self.frames.clear();
         self.queued_bytes = 0;
         queue.waiting.notify_one();
@@ -522,9 +562,11 @@ impl SenderState {
 }
 
 impl SenderQueue {
-    fn wake_room_waiters(waiters: Vec<SyncArc<TaskCompletion<()>>>) {
+    fn wake_room_waiters(&self, waiters: Vec<SyncArc<TaskCompletion<()>>>) {
         for waiter in waiters {
-            waiter.complete(Ok(()));
+            if let Some(waker) = waiter.complete_taking_waker(Ok(())) {
+                self.relay.wake(waker);
+            }
         }
     }
 
@@ -538,16 +580,16 @@ impl SenderQueue {
                     .unwrap_or_else(PoisonError::into_inner);
             }
             if state.closed {
-                // Only the writer wakes foreign tasks, even if a caller closed the queue.
+                // The writer completes all waiters even if a caller closed the queue.
                 let waiters = std::mem::take(&mut state.room_waiters);
                 drop(state);
-                Self::wake_room_waiters(waiters);
+                self.wake_room_waiters(waiters);
                 return;
             }
             state.writing = true;
             let (frames, waiters) = state.drain_all();
             drop(state);
-            Self::wake_room_waiters(waiters);
+            self.wake_room_waiters(waiters);
             let sent = self.socket.send_all(&frames);
             state = self.state();
             state.writing = false;
@@ -776,7 +818,7 @@ mod tests {
 
     #[cfg(not(feature = "shuttle"))]
     #[test]
-    fn writer_wakes_bulk_waiter_on_overflow_or_peer_close() {
+    fn relay_wakes_bulk_waiter_on_overflow_or_peer_close() {
         use std::sync::{Arc, mpsc};
         use std::task::{Context, Wake, Waker};
         use std::thread;
@@ -815,7 +857,7 @@ mod tests {
             } else {
                 drop(stalled_peer);
             }
-            assert_eq!(
+            assert_ne!(
                 rx.recv_timeout(Duration::from_secs(3)).unwrap(),
                 sender.writer.as_ref().unwrap().thread().id()
             );

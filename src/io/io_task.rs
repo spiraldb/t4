@@ -118,7 +118,7 @@ impl<T> TaskCompletion<T> {
         }
     }
 
-    pub(super) fn complete_taking_waker(&self, result: Result<T>) -> Option<Waker> {
+    pub(crate) fn complete_taking_waker(&self, result: Result<T>) -> Option<Waker> {
         match std::mem::replace(
             &mut *self
                 .inner

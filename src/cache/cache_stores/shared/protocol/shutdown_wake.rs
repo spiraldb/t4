@@ -1,0 +1,68 @@
+use super::FrameSocket;
+
+#[derive(Default)]
+pub(in crate::cache::cache_stores::shared) struct ShutdownWake {
+    notify: Option<std::os::unix::net::UnixStream>,
+}
+
+pub(in crate::cache::cache_stores::shared) struct ShutdownBell {
+    wait: std::os::unix::net::UnixStream,
+}
+
+impl ShutdownWake {
+    pub(in crate::cache::cache_stores::shared) fn pair() -> std::io::Result<(Self, ShutdownBell)> {
+        let (notify, wait) = std::os::unix::net::UnixStream::pair()?;
+        #[cfg(target_vendor = "apple")]
+        rustix::net::sockopt::set_socket_nosigpipe(&notify, true)?;
+        notify.set_nonblocking(true)?;
+        wait.set_nonblocking(true)?;
+        Ok((
+            Self {
+                notify: Some(notify),
+            },
+            ShutdownBell { wait },
+        ))
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn wake(&mut self) {
+        if let Some(notify) = self.notify.take() {
+            let _ = rustix::net::send(&notify, &[1], FrameSocket::SEND_FLAGS);
+            drop(notify);
+        }
+    }
+}
+
+impl ShutdownBell {
+    /// Return false on shutdown. On readiness or timeout, retry the nonblocking operation.
+    /// No thread drains the bell, so one signal wakes both socket threads.
+    pub(in crate::cache::cache_stores::shared) fn wait_to_retry(
+        &self,
+        socket: &impl std::os::fd::AsFd,
+        events: rustix::event::PollFlags,
+        timeout: Option<&rustix::event::Timespec>,
+    ) -> std::io::Result<bool> {
+        let mut ready = [
+            rustix::event::PollFd::new(socket, events),
+            rustix::event::PollFd::new(&self.wait, rustix::event::PollFlags::IN),
+        ];
+        loop {
+            match rustix::event::poll(&mut ready, timeout) {
+                Err(rustix::io::Errno::INTR) => {}
+                Ok(_) => return Ok(ready[1].revents().is_empty()),
+                Err(error) => return Err(std::io::Error::from(error)),
+            }
+        }
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn wait_backoff(
+        &self,
+        duration: std::time::Duration,
+    ) {
+        let mut ready = [rustix::event::PollFd::new(
+            &self.wait,
+            rustix::event::PollFlags::IN,
+        )];
+        let timeout = FrameSocket::timespec(duration);
+        let _ = rustix::event::poll(&mut ready, Some(&timeout));
+    }
+}

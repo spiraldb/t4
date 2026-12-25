@@ -316,9 +316,9 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             self.check_model().await;
             self.learn_versions().await;
             self.exercise_pinned_handles(step, operation).await;
+            self.check_what_a_kill_keeps(operation).await;
             if let Some(in_use) = self.at_rest(operation) {
                 self.check_policy_can_pick(&in_use, operation);
-                self.check_what_a_kill_keeps(operation).await;
             }
         }
     }

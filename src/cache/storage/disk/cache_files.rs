@@ -71,8 +71,8 @@ impl CacheFiles {
     }
 
     /// No `O_DSYNC`: a kill loses no write already done, and a log of another boot is never
-    /// taken back (`doc/13-persistence.md`). Files whose log it doesn't take back it claims, so
-    /// that no other log can name their chunks once it writes them.
+    /// taken back (`doc/13-persistence.md`). Each build claims the files after replay.
+    /// Only the new base can name their chunks after reuse.
     pub(in crate::cache) fn open(
         file_system: &FileSystem,
         files: &[DiskFile],
@@ -116,27 +116,19 @@ impl CacheFiles {
             None => Ok(None),
         };
         let existing_owners: Option<Vec<CacheFileOwner>> = leading_owners.into_iter().collect();
-        let (found, kept) = if let Some(owners) = existing_owners.as_deref() {
-            let found = open_log(owners)?;
-            let kept = found.as_ref().and_then(PersistenceLog::replay);
-            (found, kept)
-        } else {
-            (None, None)
+        let kept = match existing_owners {
+            Some(owners) => open_log(&owners)?.as_ref().and_then(PersistenceLog::replay),
+            None => None,
         };
-        let log = match (kept.as_ref(), existing_owners) {
-            (Some(_), Some(_)) => found,
-            _ => {
-                let owner = CacheFileOwner::fresh(file_system)?;
-                owner.claim(&opened)?;
-                for file in &opened {
-                    if file.size()? < len {
-                        file.set_size(len)?;
-                    }
-                }
-                let owners = vec![owner; opened.len()];
-                open_log(&owners)?
+        // A copy of the old log must lose its claim before this build can reuse a chunk.
+        let owner = CacheFileOwner::fresh(file_system)?;
+        owner.claim(&opened)?;
+        for file in &opened {
+            if file.size()? < len {
+                file.set_size(len)?;
             }
-        };
+        }
+        let log = open_log(&vec![owner; opened.len()])?;
         if let Some(log) = &log {
             log.rebase(kept.as_ref())?;
         }

@@ -1,7 +1,8 @@
 //! Time passes while every other thread waits, as it does on a machine: a wait that looks again
-//! every second comes due. Shuttle runs this thread only then, as each yield lowers it below the
-//! others. Once the script stops making progress it gives up, so that a hang ends in the
-//! deadlock shuttle reports rather than in time passing for good.
+//! every second comes due. Under `PctScheduler`, each yield lowers this thread below runnable
+//! peers; under `RandomScheduler` (`TestSchedule::fuzzed`), `QUIET_YIELDS` bounds how fast virtual
+//! seconds pass while peers are still runnable. Once the script stops making progress it gives up,
+//! so that a hang ends in the deadlock shuttle reports rather than in time passing for good.
 
 use std::time::Duration;
 
@@ -24,8 +25,10 @@ struct TickerState {
 impl Ticker {
     /// `FrameSocket::RECHECK`, a waiting thread's longest sleep.
     pub(super) const TICK: Duration = Duration::from_secs(1);
-    /// Rounds of every other thread waiting with no progress of the script's.
-    const IDLE_ROUNDS: usize = 64;
+    /// Consecutive ticker yields without script progress before advancing virtual time by `TICK`.
+    const QUIET_YIELDS: usize = 32;
+    /// Virtual-second advances with no progress of the script's before parking so hangs deadlock.
+    const IDLE_TICKS: usize = 64;
 
     pub(super) fn start(clock: Clock) -> Self {
         let state = Arc::new(TickerState::default());
@@ -57,19 +60,23 @@ impl Drop for Ticker {
 
 impl TickerState {
     fn run(&self, clock: &Clock) {
-        let (mut seen, mut idle) = (0, 0);
+        let (mut seen, mut idle_ticks, mut quiet_yields) = (0, 0, 0);
         while !self.stopped.load(Ordering::Relaxed) {
             let progress = self.progress.load(Ordering::Relaxed);
             if progress != seen {
-                (seen, idle) = (progress, 0);
+                (seen, idle_ticks, quiet_yields) = (progress, 0, 0);
             }
-            if idle == Ticker::IDLE_ROUNDS {
+            if idle_ticks == Ticker::IDLE_TICKS {
                 thread::park();
                 continue;
             }
-            idle += 1;
-            if clock.timers_waiting() > 0 {
-                clock.advance(Ticker::TICK);
+            quiet_yields += 1;
+            if quiet_yields == Ticker::QUIET_YIELDS {
+                quiet_yields = 0;
+                idle_ticks += 1;
+                if clock.timers_waiting() > 0 {
+                    clock.advance(Ticker::TICK);
+                }
             }
             thread::yield_now();
         }

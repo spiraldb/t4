@@ -3,6 +3,10 @@ use std::mem::MaybeUninit;
 use std::net::Shutdown;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -18,10 +22,35 @@ use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 pub(in crate::cache::cache_stores::shared) struct FrameSocket {
     stream: UnixStream,
     io_timeout: Duration,
+    // Socket clones share the timeout. The handshake changes it after the reader gets its clone.
+    read_timeout_ns: Arc<AtomicU64>,
+    bell: Option<Arc<super::super::ShutdownBell>>,
 }
 
 impl FrameSocket {
+    pub(super) fn set_shutdown_bell(&mut self, bell: super::super::ShutdownBell) {
+        self.bell = Some(Arc::new(bell));
+    }
+
+    pub(super) fn share_shutdown(&mut self, sender: &Self) {
+        self.bell.clone_from(&sender.bell);
+    }
+
     pub(super) fn read_into(&self, buffer: &mut BytesMut) -> io::Result<usize> {
+        if let Some(bell) = &self.bell {
+            // A lost shutdown wake cannot strand a client inside recvmsg.
+            match self.read_queued_into(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+            let timeout = Self::timespec(Duration::from_nanos(
+                self.read_timeout_ns.load(Ordering::Relaxed),
+            ));
+            if !bell.wait_to_retry(self, PollFlags::IN, Some(&timeout))? {
+                return Ok(0);
+            }
+            return self.read_queued_into(buffer);
+        }
         self.receive_into(buffer, RecvFlags::empty())
     }
 
@@ -169,8 +198,7 @@ impl FrameSocket {
     #[cfg(target_vendor = "apple")]
     const SEND_SOME_FLAGS: SendFlags = Self::SEND_FLAGS;
 
-    /// macOS can lose a shutdown's wakeup racing a read, leaving the thread asleep for good
-    /// (about 1 in 300, `doc/11-shared-mode.md`, Cost): every long wait looks again this often.
+    /// The shutdown bell wakes both client threads. This interval bounds idle checks and fallback waits.
     pub(in crate::cache::cache_stores::shared) const RECHECK: Duration = Duration::from_secs(1);
 
     /// Conservative IPC stall bound: disconnect if an active peer makes zero socket progress
@@ -189,6 +217,8 @@ impl FrameSocket {
         let socket = Self {
             stream,
             io_timeout: Self::IO_TIMEOUT,
+            read_timeout_ns: Arc::new(AtomicU64::new(Self::RECHECK.as_nanos() as u64)),
+            bell: None,
         };
         #[cfg(target_vendor = "apple")]
         socket.set_write_timeout(Some(Self::RECHECK))?;
@@ -216,6 +246,8 @@ impl FrameSocket {
         Ok(Self {
             stream: self.stream.try_clone()?,
             io_timeout: self.io_timeout,
+            read_timeout_ns: Arc::clone(&self.read_timeout_ns),
+            bell: self.bell.clone(),
         })
     }
 
@@ -236,8 +268,7 @@ impl FrameSocket {
                     IoSlice::advance_slices(&mut unsent, sent);
                     stalled_since = None;
                 }
-                // Buffer full (non-blocking on Linux, write timeout on macOS): wait for room up
-                // to `io_timeout`, rechecking every `RECHECK` so shutdowns wake promptly.
+                // Wait for room until the stall deadline. The client shutdown bell interrupts this wait.
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let since = *stalled_since.get_or_insert_with(Instant::now);
                     let remaining = self.io_timeout.saturating_sub(since.elapsed());
@@ -247,10 +278,14 @@ impl FrameSocket {
                             "shared cache peer stopped reading from the socket",
                         ));
                     }
-                    self.poll(
-                        PollFlags::OUT,
-                        &Self::timespec(remaining.min(Self::RECHECK)),
-                    )?;
+                    let timeout = Self::timespec(remaining.min(Self::RECHECK));
+                    if let Some(bell) = &self.bell {
+                        if !bell.wait_to_retry(self, PollFlags::OUT, Some(&timeout))? {
+                            return Err(io::ErrorKind::BrokenPipe.into());
+                        }
+                    } else {
+                        self.poll(PollFlags::OUT, &timeout)?;
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -338,7 +373,11 @@ impl FrameSocket {
         let result = self.stream.set_read_timeout(timeout);
         #[cfg(target_vendor = "apple")]
         let result = Self::ignore_peer_closed_inval(result);
-        result
+        result?;
+        let nanos = timeout.unwrap_or(Self::RECHECK).as_nanos();
+        self.read_timeout_ns
+            .store(u64::try_from(nanos).unwrap_or(u64::MAX), Ordering::Relaxed);
+        Ok(())
     }
 
     pub(in crate::cache::cache_stores::shared) fn shut_down(&self) {
