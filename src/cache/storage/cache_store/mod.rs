@@ -2,12 +2,14 @@
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
 use super::index::{
-    BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, UncacheableObject,
+    BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, RetiredVersions,
+    UncacheableObject,
 };
 use super::memory::MemoryPool;
 use crate::cache::FileVersionId;
@@ -17,8 +19,8 @@ use crate::cache::read_output::ReadOutput;
 use crate::io::error::Result;
 #[cfg(unix)]
 use crate::io::file_system::FileIdentity;
-use crate::io::sync::Arc;
 use crate::io::sync::atomic::{AtomicBool, Ordering};
+use crate::io::sync::{Arc, Mutex, MutexGuard};
 use disk_writer::{DiskWriter, PendingDisk};
 
 #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
@@ -58,9 +60,13 @@ pub(in crate::cache) struct ObjectCache {
 /// The index and the two tiers it names: what reads and the disk writer share.
 struct Tiers {
     paths: PathTable,
-    blocks: Arc<BlockTable>,
+    blocks: BlockTable,
     memory: Arc<MemoryPool>,
     disk: Option<DiskTier>,
+    /// Serializes retirement and provisional-commit completion on caches without a persistence log
+    /// (giving memory-only and unlogged disk caches the same linearizable retirement fence that
+    /// `PersistenceLog::changes()` provides when `<log>` is configured).
+    retire_lock: Mutex<()>,
     placement: Arc<dyn PlacementPolicy>,
 }
 
@@ -132,15 +138,6 @@ impl ObjectCache {
             )
     }
 
-    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
-    pub(in crate::cache) fn pending_log_prune_scans(&self) -> usize {
-        self.tiers
-            .disk
-            .as_ref()
-            .and_then(|disk| disk.files.log())
-            .map_or(0, super::persistence::PersistenceLog::pending_prune_scans)
-    }
-
     #[cfg(any(all(test, feature = "shuttle"), all(unix, feature = "__fuzz")))]
     pub(in crate::cache) fn new(
         memory_chunks: NonZeroU32,
@@ -184,10 +181,9 @@ impl ObjectCache {
             files.set_paths_capacity(max_paths);
         }
         let kept = disk.as_mut().and_then(CacheFiles::take_kept);
-        let blocks = Arc::new(BlockTable::new());
         let tiers = Arc::new(Tiers {
-            paths: PathTable::with_blocks(max_paths, Arc::clone(&blocks)),
-            blocks,
+            paths: PathTable::with_capacity(max_paths),
+            blocks: BlockTable::new(),
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
             disk: disk.map(|files| DiskTier {
                 pending: Arc::new(PendingDisk::new(
@@ -198,6 +194,7 @@ impl ObjectCache {
                 )),
                 files,
             }),
+            retire_lock: Mutex::new(()),
             placement,
         });
         // Start fallible `DiskWriter` before `tiers.restore(&kept)` calls `placement.on_admit`,
@@ -261,6 +258,11 @@ impl ObjectCache {
     /// Resolves `path` for a read without overwriting an existing committed version in `PathTable`
     /// until remote bytes actually settle. Returns `(file, Some(lease))` when a provisional entry
     /// was staged; `lease` commits on the first settled block and releases automatically on drop.
+    ///
+    /// Cost model: warm `PathTable` hits and log-less misses return without touching `PersistenceLog`;
+    /// only `PathTable` misses on log-backed caches acquire `log.changes()` to atomically re-adopt
+    /// any FIFO-evicted persisted version before staging, with online compaction offloaded to the
+    /// background `DiskWriter`.
     pub(in crate::cache) fn resolve_provisional<'p>(
         &self,
         path: &'p [u8],
@@ -269,7 +271,15 @@ impl ObjectCache {
     ) -> std::result::Result<(CacheableFile<'p>, Option<Arc<ProvisionalRead>>), UncacheableObject>
     {
         let e_tag = PathTable::cacheable(path, e_tag, size)?;
+        if let Some(version) = self.tiers.paths.find(path, e_tag, size) {
+            return Ok((CacheableFile { path, version }, None));
+        }
+        let changes = self.tiers.log_changes();
+        if let Some(log) = &changes {
+            log.adopt_matching(&self.tiers.paths, path, e_tag, size);
+        }
         let (version, staged) = self.tiers.paths.stage_read(path, e_tag, size)?;
+        drop(changes);
         let provisional = staged.then(|| {
             Arc::new(ProvisionalRead {
                 tiers: Arc::clone(&self.tiers),
@@ -399,6 +409,27 @@ impl ObjectCache {
     }
 }
 
+enum ChangesGuard<'a> {
+    Log(super::persistence::LogChanges<'a>),
+    Memory { _guard: MutexGuard<'a, ()> },
+}
+
+impl<'a> ChangesGuard<'a> {
+    fn log(&self) -> Option<&super::persistence::LogChanges<'a>> {
+        match self {
+            Self::Log(log) => Some(log),
+            Self::Memory { .. } => None,
+        }
+    }
+
+    fn log_mut(&mut self) -> Option<&mut super::persistence::LogChanges<'a>> {
+        match self {
+            Self::Log(log) => Some(log),
+            Self::Memory { .. } => None,
+        }
+    }
+}
+
 impl Tiers {
     /// Only disk locations, restored entries, and the disk writer can take this path.
     fn disk(&self) -> &DiskTier {
@@ -414,6 +445,18 @@ impl Tiers {
             .map(|log| log.changes())
     }
 
+    fn changes_lock(&self) -> ChangesGuard<'_> {
+        match self.log_changes() {
+            Some(log) => ChangesGuard::Log(log),
+            None => ChangesGuard::Memory {
+                _guard: self
+                    .retire_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            },
+        }
+    }
+
     pub(super) fn resolve_for_write(
         &self,
         path: &[u8],
@@ -421,44 +464,34 @@ impl Tiers {
         size: u64,
     ) -> std::result::Result<(FileVersion, bool), UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
-        let changes = self.log_changes();
+        let changes = self.changes_lock();
+        if let Some(log) = changes.log() {
+            log.adopt_matching(&self.paths, path, e_tag, size);
+        }
         let (outcome, retired) = self.paths.name_for_write(path, e_tag, size);
-        let scope = if outcome.is_ok() {
-            PathRetirement::ExceptVersion { e_tag, size }
-        } else {
-            PathRetirement::All
-        };
-        let retired = retired.with_logged(changes.as_ref(), path, scope);
-        let publish = match outcome {
-            Ok((version, naming)) if naming.published_now() => Some((path, e_tag, version)),
-            _ => None,
-        };
-        self.retire_versions_locked(retired.as_slice(), changes, publish);
+        let keep = outcome.ok().map(|(version, _)| version.id());
+        self.retire_path_locked(path, PathRetirement::All, keep, retired, changes);
         outcome.map(|(version, naming)| (version, naming.has_fresh_id()))
     }
 
     #[cfg(any(unix, feature = "object-store"))]
     fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
-        let changes = self.log_changes();
-        let retired = self
-            .paths
-            .forget(path, scope)
-            .with_logged(changes.as_ref(), path, scope);
-        self.retire_versions_locked(retired.as_slice(), changes, None);
+        let changes = self.changes_lock();
+        let retired = self.paths.forget(path, scope);
+        self.retire_path_locked(path, scope, None, retired, changes);
     }
 
     #[cfg(any(unix, feature = "object-store"))]
     fn forget_all_paths(&self) {
-        let changes = self.log_changes();
+        let changes = self.changes_lock();
         let mut retired = self.paths.clear();
-        if let Some(log) = &changes {
+        if let Some(log) = changes.log() {
             log.collect_all(&mut retired);
         }
-        self.retire_versions_locked(&retired, changes, None);
+        self.retire_versions_locked(&retired, changes);
     }
 
-    /// Publishes a newly completed write under a fresh `FileVersionId` in place (retiring all
-    /// prior committed and provisional versions of `path`) and records `LogEntry::Path`.
+    /// A fresh write retires every previous ID, even for an identical ETag.
     #[cfg(feature = "object-store")]
     pub(super) fn resolve_fresh_write(
         &self,
@@ -473,27 +506,36 @@ impl Tiers {
             }
             return None;
         };
-        let changes = self.log_changes();
+        let changes = self.changes_lock();
         let (version, retired) = self.paths.replace_for_write(path, e_tag, size, ticket)?;
-        let retired = retired.with_logged(changes.as_ref(), path, PathRetirement::All);
-        self.retire_versions_locked(
-            retired.as_slice(),
-            changes,
-            version.map(|v| (path, e_tag, v)),
-        );
+        self.retire_path_locked(path, PathRetirement::All, None, retired, changes);
         version
     }
 
-    /// Reclaims cached memory and disk chunks for retired `FileVersionId`s, records `Free`
-    /// entries in the persistence log so clean shutdown/restart drops retired versions without
-    /// changing `DiskLog::FORMAT`, and releases `changes` before stepping any woken simulated
-    /// partial victim batch.
-    fn retire_versions_locked(
+    /// Single owner of the one-persisted-ID-per-path invariant across single-path mutations:
+    /// merges any matching persisted ID that FIFO eviction removed from `PathTable` into `retired`
+    /// before retiring memory/disk blocks and updating `<log>` under `changes`.
+    fn retire_path_locked(
         &self,
-        retired: &[FileVersionId],
-        mut changes: Option<super::persistence::LogChanges<'_>>,
-        publish: Option<(&[u8], &str, FileVersion)>,
+        path: &[u8],
+        scope: PathRetirement<'_>,
+        keep: Option<FileVersionId>,
+        mut retired: RetiredVersions,
+        changes: ChangesGuard<'_>,
     ) {
+        if let Some(log) = changes.log() {
+            log.collect_path_with(path, scope, |id| {
+                if Some(id) != keep {
+                    retired.push_unique(id);
+                }
+            });
+        }
+        self.retire_versions_locked(retired.as_slice(), changes);
+    }
+
+    /// Retirement frees disk chunks under the log lock before the writer can reuse them.
+    /// The simulator can run the writer only after the lock release.
+    fn retire_versions_locked(&self, retired: &[FileVersionId], mut changes: ChangesGuard<'_>) {
         for &id in retired {
             self.blocks.remove_version_with(id, |block, location| {
                 // Under Shuttle PCT, each yield demotes this thread so a concurrent stale
@@ -512,54 +554,40 @@ impl Tiers {
                     }
                     Location::Disk(chunk) => {
                         if let Some(held) = self.disk().files.chunks().read(chunk, block) {
-                            self.evict_disk_reader_locked(held, changes.as_mut());
+                            self.evict_disk_reader_locked(held, changes.log_mut());
                         }
                     }
                 }
             });
         }
-        let mut woke_parked_batch = false;
         if let Some(disk) = &self.disk
-            && let Some(log) = changes.as_mut()
+            && let Some(log) = changes.log_mut()
         {
-            // Compaction drops paths without disk blocks. Keep the new ID until record_path
-            // queues it after compaction, under the same lock as the first Add.
-            if !log.retire_versions(
-                retired,
-                &self.paths,
-                publish.map(|(_, _, version)| version.id()),
-                || match disk.pending.hand_off_compaction() {
-                    disk_writer::CompactionHandOff::Inline => true,
-                    disk_writer::CompactionHandOff::Deferred => false,
-                    disk_writer::CompactionHandOff::WokeParkedBatch => {
-                        woke_parked_batch = true;
-                        false
-                    }
-                },
-            ) {
-                disk.files.chunks().close();
-            }
-            if let Some((path, e_tag, version)) = publish {
-                log.record_path(path, e_tag, version, &self.paths);
-            }
-        }
-        drop(changes);
-        if woke_parked_batch {
-            #[cfg(feature = "simulation")]
-            if let Some(disk) = &self.disk {
-                disk.pending.auto_step_if_enabled();
+            match log.retire_versions(&self.paths, retired) {
+                Ok(true) => {
+                    disk.pending.request_compaction();
+                    drop(changes);
+                    disk.pending.auto_step_if_enabled();
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    disk.files.chunks().close();
+                }
             }
         }
     }
 
-    /// Commits a provisional version into `PathTable` and logs `LogEntry::Path` under the log lock
-    /// before its first settled block can enter `BlockTable` or `PendingDisk`.
     fn commit_provisional(&self, path: &[u8], e_tag: &str, version: FileVersion) {
-        let mut changes = self.log_changes();
-        if self.paths.commit_provisional(path, e_tag, version)
-            && let Some(log) = &mut changes
-        {
-            log.record_path(path, e_tag, version, &self.paths);
+        let changes = self.changes_lock();
+        let (committed, retired) = self.paths.commit_provisional(path, e_tag, version);
+        if committed {
+            self.retire_path_locked(
+                path,
+                PathRetirement::All,
+                Some(version.id()),
+                retired,
+                changes,
+            );
         }
     }
 }
@@ -578,7 +606,7 @@ impl std::fmt::Debug for ProvisionalRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProvisionalRead")
             .field("version", &self.version)
-            .field("committed", &self.committed.load(Ordering::Relaxed))
+            .field("committed", &self.committed)
             .finish_non_exhaustive()
     }
 }

@@ -833,6 +833,84 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
         cache.shutdown().await.unwrap();
     });
 
+    // Also verify retiring a newly-logged version while its first chunk PageWrite is in flight
+    // (`pending_io_count() > 0`) discards the completed write on post-IO recheck and never
+    // resurrects it across `<log>` replay.
+    {
+        let sim_race = Simulation::manual(15);
+        let data_v2 = PatternBuilder::bytes(99, BLOCK as usize);
+        let store_race = ReferenceStore::new([
+            ("r".into(), Some("v1".into()), data_a.clone()),
+            ("r".into(), Some("v2".into()), data_v2.clone()),
+        ]);
+        let build_race = || {
+            RemoteCache::builder(store_race.clone())
+                .with_memory_capacity(BLOCK)
+                .with_disk_file("race.cache", 4 * BLOCK)
+                .with_log_file("race.log")
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .with_simulation(&sim_race)
+                .build()
+                .unwrap()
+        };
+        let cache = build_race();
+        let exec = LocalExecutor::new(sim_race.clone());
+        let fr_v1 = cache.open("r", Some("v1".into()), BLOCK);
+        assert_eq!(
+            exec.drive(fr_v1.read(0..4096, None)).unwrap(),
+            data_a.slice(0..4096)
+        );
+        assert!(sim_race.step());
+        assert_eq!(
+            sim_race.pending_io_count(),
+            1,
+            "v1's first chunk PageWrite must be in flight after pre-IO ensure_path + flush"
+        );
+        // Settle v2 from synchronous ReferenceStore (0 sim steps), committing v2 and retiring v1
+        // while v1's PageWrite is still in flight in SimDriver.
+        let fr_v2 = cache.open("r", Some("v2".into()), BLOCK);
+        assert_eq!(
+            exec.drive(fr_v2.read(0..4096, None)).unwrap(),
+            data_v2.slice(0..4096)
+        );
+        assert_eq!(
+            sim_race.pending_io_count(),
+            1,
+            "v1's PageWrite must still be in flight after v2 retires v1"
+        );
+        sim_race.run_until_idle();
+        cache.check_at_rest().unwrap();
+        exec.drive(cache.shutdown()).unwrap();
+        drop((fr_v1, fr_v2, cache));
+        sim_race.run_until_idle();
+
+        let reopened = build_race();
+        let exec_reopened = LocalExecutor::new(sim_race.clone());
+        let reopened_v2 = reopened.open("r", Some("v2".into()), BLOCK);
+        assert_eq!(
+            exec_reopened
+                .drive(reopened_v2.read(0..4096, None))
+                .unwrap(),
+            data_v2.slice(0..4096)
+        );
+        assert_eq!(store_race.gets(), 2, "v2 must recover warm from <log>");
+        let reopened_v1 = reopened.open("r", Some("v1".into()), BLOCK);
+        assert_eq!(
+            exec_reopened
+                .drive(reopened_v1.read(0..4096, None))
+                .unwrap(),
+            data_a.slice(0..4096)
+        );
+        assert_eq!(
+            store_race.gets(),
+            3,
+            "retired in-flight first disk write of v1 must not survive <log> replay"
+        );
+        sim_race.run_until_idle();
+        reopened.check_at_rest().unwrap();
+        exec_reopened.drive(reopened.shutdown()).unwrap();
+    }
+
     // Also verify true mid-flight ENOSPC (free_space drops to 0 after write submission).
     let sim_enospc = Simulation::manual(14);
     let store_enospc = ReferenceStore::new([("d".into(), Some("v1".into()), data_a.clone())]);
@@ -3076,7 +3154,7 @@ mod object_store_dst {
     }
 
     #[test]
-    fn memory_only_mutations_leave_paths_pending() {
+    fn memory_only_mutations_leave_the_log_unchanged() {
         let sim = Simulation::manual(37038);
         let exec = LocalExecutor::new(sim.clone());
         let path = Path::from("target");
@@ -3097,7 +3175,7 @@ mod object_store_dst {
         exec.drive(cache.delete(&path)).unwrap();
         assert_eq!(sim.file_size("objects.log").unwrap(), base);
         exec.drive(cache.shutdown()).unwrap();
-        assert!(sim.file_size("objects.log").unwrap() > base);
+        assert_eq!(sim.file_size("objects.log").unwrap(), base);
     }
 
     #[cfg(feature = "__fuzz")]
@@ -3184,7 +3262,8 @@ mod object_store_dst {
                     .with_memory_capacity(16 * BLOCK)
                     .with_disk_file("data", 40 * BLOCK)
                     .with_log_file("objects.log")
-                    .with_max_log_bytes(1)
+                    // Sixteen Paths fit. The next flush adds 16 Adds and a Free.
+                    .with_max_log_bytes(720)
                     .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Memory))
                     .with_simulation(&sim)
                     .build()
@@ -3216,12 +3295,10 @@ mod object_store_dst {
                 assert!(!sim.has_pending_work());
             }
 
-            // Refill all 16 memory chunks, then trigger 8 evictions so 8 victims sit parked below
-            // the 16-block batch threshold while `spill_to_disk_when_memory_full()` is false.
-            for index in 0..16 {
-                admit(&ram_path(index));
-            }
-            for index in 16..24 {
+            // Auto mode admits the last spill probe after the full batch completes.
+            // Fill the rest of RAM, then park eight victims below the batch threshold.
+            let free_slots = if manual { 16 } else { 15 };
+            for index in 0..free_slots + 8 {
                 admit(&ram_path(index));
             }
             assert!(!sim.has_pending_work());
@@ -3232,19 +3309,12 @@ mod object_store_dst {
             exec.drive(cache.delete(&deleted)).unwrap();
             if manual {
                 let after_delete = log_size();
-                // Retirement defers inline compaction (preserving the 8 parked RAM victims) and
-                // wakes the partial batch so compaction completes as soon as the writer runs.
-                assert!(
-                    after_delete > before,
-                    "deferred inline compaction: {before} -> {after_delete}"
-                );
-                assert!(sim.has_pending_work());
+                assert!(after_delete > before);
+                assert!(sim.step(), "retirement must wake the partial batch");
+                let submitted = log_size();
+                assert!(submitted > after_delete);
                 sim.run_until_idle();
-                let compacted = log_size();
-                assert!(
-                    compacted < after_delete,
-                    "partial batch compacted log: {after_delete} -> {compacted}"
-                );
+                assert!(log_size() < submitted);
             } else {
                 // Auto-stepping drains the woken partial batch after dropping the log lock.
                 assert!(!sim.has_pending_work());
@@ -3254,7 +3324,11 @@ mod object_store_dst {
             drop(cache);
             let reopened = build();
             // 15 surviving initial disk blocks + 8 flushed partial-batch victims = 23 disk blocks.
-            assert_eq!(reopened.check_at_rest().unwrap().len(), 23);
+            assert_eq!(
+                reopened.check_at_rest().unwrap().len(),
+                23,
+                "manual={manual}"
+            );
             assert_eq!(exec.drive(reopened.known_size(&deleted)), None);
             assert_eq!(exec.drive(reopened.known_size(&disk_path(1))), Some(3));
             exec.drive(reopened.shutdown()).unwrap();
@@ -3309,15 +3383,15 @@ mod object_store_dst {
             drop(read);
             drop(file);
             exec.drive(cache.admit_committed(&target, Some("new".into()), [new.clone()]));
-            let after = sim.file_size("objects.log").unwrap();
-            assert!(after < before, "{before} -> {after}");
-            assert_eq!(after == 0, fault.is_some());
             if fault.is_none() {
-                // A different batch flushes the promoted block's Add before the crash.
+                assert!(sim.file_size("objects.log").unwrap() > before);
+                assert!(sim.step());
+                let before_compaction = sim.file_size("objects.log").unwrap();
                 sim.run_until_idle();
-                exec.drive(cache.admit_committed("flush", Some("v1".into()), [old.clone()]));
-                sim.run_until_idle();
+                assert!(sim.file_size("objects.log").unwrap() < before_compaction);
                 cache.check_at_rest().unwrap();
+            } else {
+                assert_eq!(sim.file_size("objects.log").unwrap(), 0);
             }
             sim.crash_process();
             drop(cache);
@@ -3340,7 +3414,7 @@ mod object_store_dst {
 
     #[cfg(feature = "__fuzz")]
     #[test]
-    fn idle_forget_compacts_before_crash() {
+    fn idle_forget_wakes_writer_for_compaction_before_crash() {
         for tear in [false, true] {
             let sim = Simulation::manual(245);
             let exec = LocalExecutor::new(sim.clone());
@@ -3370,6 +3444,11 @@ mod object_store_dst {
                 sim.tear_next_log_append(9);
             }
             exec.drive(cache.delete(&target)).unwrap();
+            if !tear {
+                assert!(sim.file_size("objects.log").unwrap() > before);
+                assert!(sim.step(), "retirement must wake the idle writer");
+                sim.run_until_idle();
+            }
             let after = sim.file_size("objects.log").unwrap();
             assert!(after < before, "{before} -> {after}");
             assert_eq!(after == 0, tear);
@@ -4121,6 +4200,10 @@ impl TinyClockDstWorkload {
         format!("clock-dst/part-{path_idx:03}-unaligned-default-clock-compaction.parquet")
     }
 
+    fn spill_path(index: u8) -> String {
+        format!("clock-dst/spill-{index:02}-padding-for-online-compaction.parquet")
+    }
+
     fn build_entries() -> Vec<(String, Option<String>, Bytes)> {
         let mut entries = Vec::new();
         for path_idx in 0..Self::PATH_COUNT {
@@ -4134,12 +4217,11 @@ impl TinyClockDstWorkload {
                     PatternBuilder::bytes(tag, size),
                 ));
             }
-            // Extra 4097-byte versions on path 1 so multi-version churn exceeds `max_log_bytes`
-            // within a single 2-RAM + 4-disk session with negligible allocation cost.
+            // Distinct paths fill RAM even when each overwrite frees the old version.
             if path_idx == 1 {
                 for extra_v in 3..=39u8 {
                     entries.push((
-                        path.clone(),
+                        Self::spill_path(extra_v),
                         Some(format!("v{extra_v}")),
                         PatternBuilder::bytes(100 + extra_v, size),
                     ));
@@ -4408,8 +4490,8 @@ impl TinyClockDstWorkload {
                 _ => {
                     // Force a spill from the two RAM slots before the kill.
                     degraded = Self::apply_headroom_phase(&sim, 0);
-                    let path = Self::path_name(1);
                     for n in 3..=18 {
+                        let path = Self::spill_path(n);
                         let version = format!("v{n}");
                         let file = cache.open(&path, Some(version.clone()), Self::object_size(1));
                         let bytes = exec.drive(file.read(0..4097, None)).unwrap();
@@ -4460,15 +4542,15 @@ impl TinyClockDstWorkload {
         assert!(degraded);
         {
             // Reserve three one-block versions for this probe so all three reads miss.
-            let p3 = Self::path_name(1);
+            let p3 = Self::spill_path(39);
             let sz3 = Self::object_size(1);
-            let pin = |version: &str| {
-                let file = cache.open(&p3, Some(version.into()), sz3);
+            let pin = |index| {
+                let file = cache.open(Self::spill_path(index), Some(format!("v{index}")), sz3);
                 drop(exec.drive(file.read(0..sz3, None)).unwrap());
                 file.try_read_memory(0..sz3).expect("resident probe block")
             };
-            let pin1 = pin("v37");
-            let pin2 = pin("v38");
+            let pin1 = pin(37);
+            let pin2 = pin(38);
             let f3a = cache.open(&p3, Some("v39".into()), sz3);
             let f3b = f3a.clone();
             let before = store.gets();
@@ -4482,18 +4564,15 @@ impl TinyClockDstWorkload {
             drop((pin1, pin2));
         }
 
-        // Restore plentiful headroom on both devices, keep a hot RAM-only block (`path 2`, `"v1"`)
-        // resident in RAM while churning `path 1` across `"v3".."v36"` onto disk so online log
-        // compaction (`max_log_bytes = 2048`) runs while a hot RAM-only version coexists with disk
-        // blocks (`A4`).
+        // Restore both devices and keep one hot RAM block across disk compaction.
         let _ = Self::apply_headroom_phase(&sim, 0);
         let hot_path = Self::path_name(2);
         let hot_size = Self::object_size(2);
         let hot_file = cache.open(hot_path.as_str(), Some("v1".into()), hot_size);
         let _ = exec.drive(hot_file.read(0..4097, None)).unwrap();
-        let churn_path = Self::path_name(1);
         let churn_size = Self::object_size(1);
         for extra_v in 3..=36u8 {
+            let churn_path = Self::spill_path(extra_v);
             // Touch hot RAM block before every 1-block cold miss so Clock keeps it in RAM.
             let hot_bytes = exec.drive(hot_file.read(0..4097, None)).unwrap();
             assert_eq!(hot_bytes, store.expected(&hot_path, Some("v1"), 0..4097));
@@ -4513,8 +4592,6 @@ impl TinyClockDstWorkload {
                 prev_log_size = log_size;
             }
         }
-        // Even if compaction retired the pre-compaction RAM-only FileVersionId (`A4`), reading
-        // `hot_file` re-resolves cleanly and caches in RAM without corrupting the rebased log.
         let post_compact = exec.drive(hot_file.read(0..4097, None)).unwrap();
         assert_eq!(post_compact, store.expected(&hot_path, Some("v1"), 0..4097));
         drop(post_compact);

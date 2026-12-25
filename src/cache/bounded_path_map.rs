@@ -462,6 +462,7 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
 
     /// Scans all currently present values using `BBTreeMap::scan`'s shared leaf latches.
     /// Callers must not perform Shuttle synchronization or blocking operations inside `f`.
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(in crate::cache) fn for_each_value(&self, mut f: impl FnMut(&V)) {
         self.entries.scan::<Box<[u8]>, ()>(.., |_, slot| {
             f(&slot.value);
