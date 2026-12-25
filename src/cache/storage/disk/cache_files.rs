@@ -217,7 +217,7 @@ impl CacheFiles {
         self.io.is_current_thread()
     }
 
-    #[cfg(all(unix, test, not(feature = "shuttle")))]
+    #[cfg(all(unix, test, any(not(feature = "shuttle"), feature = "object-store")))]
     pub(in crate::cache) fn pausing_next_read(&self) -> crate::io::backend_loop::ReadPause {
         self.io.pausing_next_read()
     }

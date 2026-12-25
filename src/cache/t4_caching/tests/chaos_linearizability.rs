@@ -3002,10 +3002,15 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
 
         let reopened_owner = build_shared();
         let _ = exec.drive(reopened_owner.head(&p_shared)).unwrap();
+        let pause = reopened_owner
+            .cache_store()
+            .owned()
+            .unwrap()
+            .pausing_next_read();
         let weak_reopened = Arc::downgrade(&reopened_owner.cache_store());
         let owner_dropped_in_wake = Arc::new(AtomicBool::new(false));
         let owner_wake_exec = HostileExecutor::new();
-        let (reopened_slot_fut, reopened_slot_state) =
+        let (mut reopened_slot_fut, reopened_slot_state) =
             DroppableFutureSlot::new(Box::pin(async move {
                 reopened_owner.get_range(&p_shared, 0..MIB).await
             }));
@@ -3018,7 +3023,19 @@ fn hostile_executor_waker_lock_and_last_handle_drop_sweep() {
                 flag.store(weak_check.upgrade().is_none(), Ordering::Release);
             });
         }
-        let outcome = owner_wake_exec.drive(reopened_slot_fut);
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let owner_drive_job = thread::spawn(move || {
+            owner_wake_exec.drive(poll_fn(|cx| {
+                let poll = Pin::new(&mut reopened_slot_fut).poll(cx);
+                if poll.is_pending() {
+                    let _ = parked_tx.send(());
+                }
+                poll
+            }))
+        });
+        parked_rx.recv().unwrap();
+        pause.resume();
+        let outcome = owner_drive_job.join().unwrap();
         assert!(
             outcome.is_none(),
             "warm disk read on reopened owner must wake from IoWorker and drop final owner in arm_on_wake"
