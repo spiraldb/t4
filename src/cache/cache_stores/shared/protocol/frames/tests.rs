@@ -383,3 +383,17 @@ fn landed_bytes_are_the_frames_own() {
     };
     assert!(frame.as_ptr_range().contains(&bytes.as_ptr()));
 }
+
+#[test]
+fn empty_fetch_range_is_malformed() {
+    let mut frame = FrameWriter { frame: Vec::new() };
+    frame.next_step(&NextStep::Fetch(vec![FetchSpec::new(
+        7..7,
+        NonZeroU8::MIN,
+        None,
+    )]));
+    let mut reader = FrameReader::new(frame.frame.into());
+    assert!(
+        matches!(reader.next_step(), Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData)
+    );
+}
