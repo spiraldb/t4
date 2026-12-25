@@ -370,7 +370,7 @@ impl<D: IoDriver> BackendLoop<D> {
         }
     }
 
-    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+    #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
     pub(crate) fn set_read_waker(&mut self, relay: Arc<WakerRelay>) {
         self.read_waker = Some(relay);
     }
