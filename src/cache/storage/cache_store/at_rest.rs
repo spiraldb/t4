@@ -52,7 +52,7 @@ impl AtRestError {
     /// True for wind-down states left by cancelled reads after all caller mutations and shared
     /// session frames have settled (`check_at_rest` does not lock across tables, so concurrent
     /// mutations such as version retirement are not at rest).
-    pub(in crate::cache) fn is_transient(&self) -> bool {
+    pub(super) fn is_transient(&self) -> bool {
         matches!(
             self,
             Self::BlockInFlight | Self::ChunkHeld { .. } | Self::ChunkReleasing { .. }

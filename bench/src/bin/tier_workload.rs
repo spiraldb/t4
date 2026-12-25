@@ -2320,7 +2320,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn straggler_amplification_and_worker_drain() {
+    async fn straggler_amplification() {
         let root = tempfile::tempdir().unwrap();
         let cfg = smoke_config(root.path(), false);
         let res = WorkloadRunner::new(&cfg, ScenarioFilter::SimulatedNetwork)
