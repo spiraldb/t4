@@ -863,8 +863,8 @@ fn warm_remote_hint_tracks_rollback_and_fifo_eviction() {
             block_on(cache.admit_committed(path, Some(tag.into()), [Bytes::from(vec![byte])]))
         };
         let original = admit("p", "a", 1);
-        let first = original.version_hint.get().unwrap();
         assert_eq!(original.try_read_memory(0..1).unwrap()[0], 1);
+        let first = original.version_hint.get().unwrap();
         let stale = original.clone();
         admit("p", "b", 2);
         assert!(original.try_read_memory(0..1).is_none());
