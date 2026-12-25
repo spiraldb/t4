@@ -217,7 +217,7 @@ impl LiveVersionIds {
 
     #[inline]
     fn contains(&self, id: FileVersionId) -> bool {
-        self.0.read(&id.get(), |_, _| ()).is_some()
+        self.0.contains_key(&id.get())
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
@@ -619,18 +619,29 @@ impl PathTable {
     }
 
     /// The log lock protects the persisted identity until both indexes publish it.
-    pub(in crate::cache::storage) fn adopt(&self, path: &[u8], e_tag: &str, version: FileVersion) {
+    pub(in crate::cache::storage) fn adopt(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        version: FileVersion,
+    ) -> Option<FileVersion> {
         let _guard = self.lock_provisional();
         self.paths.get_or_replace_with(
             path,
-            |_| Some(()),
+            |existing| {
+                Some(
+                    existing
+                        .is_version(e_tag, version.size())
+                        .then_some(version),
+                )
+            },
             || {
                 (
                     FileEntry::new(version.id(), path, e_tag, version.size()),
-                    (),
+                    Some(version),
                 )
             },
-        );
+        )
     }
 
     #[inline]

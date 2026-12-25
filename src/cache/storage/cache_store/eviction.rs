@@ -129,8 +129,11 @@ impl Tiers {
             if victims.is_empty() {
                 return None;
             }
+            let mut changes = self.log_changes();
             for chunk in victims {
-                self.evict_from_disk(chunk);
+                if let Some(victim) = files.chunks().pin_for_eviction(chunk) {
+                    self.evict_disk_reader_locked(victim, changes.as_mut());
+                }
             }
         }
         files.chunks().allocate()
@@ -160,8 +163,8 @@ impl Tiers {
                 (VictimAction::ToDisk, Some(disk)) => {
                     if let Some(held) = self.memory.pin_for_eviction(victim.chunk()) {
                         if disk.files.log().is_some_and(|log| {
-                            !log.knows_version(held.block().file_version())
-                                && !self.paths.contains_id(held.block().file_version())
+                            !self.paths.contains_id(held.block().file_version())
+                                && !log.knows_version(held.block().file_version())
                         }) {
                             unpublished_any |= self.evict_memory_reader(held);
                             continue;
@@ -223,8 +226,8 @@ impl Tiers {
                 PendingWrite::Landed(landed) => DiskMove::Landed(landed),
             };
             if files.log().is_some_and(|log| {
-                !log.knows_version(moving.block().file_version())
-                    && !self.paths.contains_id(moving.block().file_version())
+                !self.paths.contains_id(moving.block().file_version())
+                    && !log.knows_version(moving.block().file_version())
             }) {
                 self.discard_unwritten(moving);
                 continue;
@@ -402,6 +405,7 @@ impl Tiers {
         }
     }
 
+    #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn evict_from_disk(&self, chunk: ChunkId) -> bool {
         let Some(victim) = self.disk().files.chunks().pin_for_eviction(chunk) else {
             return false;

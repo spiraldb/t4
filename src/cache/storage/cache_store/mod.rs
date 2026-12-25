@@ -275,8 +275,11 @@ impl ObjectCache {
             return Ok((CacheableFile { path, version }, None));
         }
         let changes = self.tiers.log_changes();
-        if let Some(log) = &changes {
-            log.adopt_matching(&self.tiers.paths, path, e_tag, size);
+        if let Some(version) = changes
+            .as_ref()
+            .and_then(|log| log.adopt_matching(&self.tiers.paths, path, e_tag, size))
+        {
+            return Ok((CacheableFile { path, version }, None));
         }
         let (version, staged) = self.tiers.paths.stage_read(path, e_tag, size)?;
         drop(changes);
