@@ -36,6 +36,14 @@ impl LocatedRun {
 }
 
 impl LocatedRun {
+    pub(super) fn has_target(&self, blocks: Range<u32>) -> bool {
+        let offset =
+            |index: u32| (index.saturating_sub(self.first) as usize).min(self.sources.len());
+        self.sources[offset(blocks.start)..offset(blocks.end)]
+            .iter()
+            .any(|source| matches!(source, BlockSource::Remote | BlockSource::InFlight { .. }))
+    }
+
     pub(in crate::cache) fn planned_by(
         &self,
         policy: &dyn ReadPolicy,

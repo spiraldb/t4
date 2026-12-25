@@ -56,9 +56,9 @@ pub(in crate::cache) struct TierWork<'c> {
     file: CacheableFile<'c>,
     range: Range<u64>,
     intent: Option<ReadIntent>,
-    /// In order, with gaps where an earlier round served the read: one run, so no GET of one
-    /// run widens to blocks another has claimed.
-    unlocated: Vec<PlannedBlock>,
+    /// A cursor keeps sparse runs in order without repeated copies of the tail.
+    blocks: Vec<PlannedBlock>,
+    next: usize,
     page_reads: Vec<(DiskChunkReader<'c>, BoxFuture<'c, Result<()>>)>,
     promotions: Vec<(DiskChunkReader<'c>, PlannedBlock)>,
     waits: Vec<(PlannedBlock, Arc<BlockFetch>)>,
@@ -79,41 +79,77 @@ impl<'c> TierWork<'c> {
             file,
             range,
             intent,
-            unlocated,
+            blocks: unlocated,
+            next: 0,
             page_reads: Vec::new(),
             promotions: Vec::new(),
             waits: Vec::new(),
         }
     }
 
-    /// Takes the round's hits; the run is `None` if it leaves nothing to fetch. Once a round:
-    /// later calls find no blocks.
+    // A source takes at most five bytes on the wire. Limit both dense runs and sparse retries.
+    const MAX_LOCATED_SPAN: u32 = 65_536;
+    const MAX_LOCATED_GAP: u32 = 256;
+
+    fn next_run(&mut self) -> Option<Range<usize>> {
+        let start = self.next;
+        let first = self.blocks.get(start)?.key().index();
+        let mut last = first;
+        for block in &self.blocks[start..] {
+            let index = block.key().index();
+            if index - first >= Self::MAX_LOCATED_SPAN || index - last > Self::MAX_LOCATED_GAP {
+                break;
+            }
+            last = index;
+            self.next += 1;
+        }
+        Some(start..self.next)
+    }
+
+    /// Skip runs that need no policy decision. A bypass-only read needs no plan exchange.
     pub(in crate::cache) fn locate(&mut self, read: &mut PartialRead) -> Result<Option<HeldRun>> {
-        let blocks = std::mem::take(&mut self.unlocated);
-        let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
-            return Ok(None);
-        };
-        let first = first.key().index();
-        let span = (last.key().index() - first + 1) as usize;
+        let mut bypass = None;
+        let mut held = None;
+        while let Some(blocks) = self.next_run() {
+            held = self.locate_run(read, blocks, &mut bypass)?;
+            if held.is_some() {
+                break;
+            }
+        }
+        if let Some(finished) = bypass {
+            read.fetches.push(finished.into_fetch());
+        }
+        Ok(held)
+    }
+
+    fn locate_run(
+        &mut self,
+        read: &mut PartialRead,
+        blocks: Range<usize>,
+        bypass: &mut Option<BypassRun>,
+    ) -> Result<Option<HeldRun>> {
+        let first = self.blocks[blocks.start].key().index();
+        let last = self.blocks[blocks.end - 1].key().index();
+        let span = (last - first + 1) as usize;
         // A gap is a memory hit to the policy: the read holds its bytes already.
         let mut sources = vec![BlockSource::Memory; span];
         let mut remote: Vec<_> = std::iter::repeat_with(|| None).take(span).collect();
         let cache = self.cache;
-        let mut bypass: Option<BypassRun> = None;
-        for block in &blocks {
+        for i in blocks.clone() {
+            let block = self.blocks[i];
             let context = self.context(block.key(), true);
             let at = (block.key().index() - first) as usize;
-            let located = cache.locate(block, &context);
+            let located = cache.locate(&block, &context);
             if matches!(located, Located::Bypass) {
                 read.note_bypassed(block.key().index());
-                match &mut bypass {
+                match bypass {
                     Some(run) => {
-                        if !run.extend(block) {
-                            let finished = std::mem::replace(run, BypassRun::of(block));
+                        if !run.extend(&block) {
+                            let finished = std::mem::replace(run, BypassRun::of(&block));
                             read.fetches.push(finished.into_fetch());
                         }
                     }
-                    None => bypass = Some(BypassRun::of(block)),
+                    None => *bypass = Some(BypassRun::of(&block)),
                 }
                 continue;
             }
@@ -122,15 +158,15 @@ impl<'c> TierWork<'c> {
             }
             (sources[at], remote[at]) = match located {
                 Located::Memory(reader) => {
-                    self.take_memory_hit(read, block, reader)?;
+                    self.take_memory_hit(read, &block, reader)?;
                     (BlockSource::Memory, None)
                 }
                 Located::Disk(reader) => {
-                    self.take_disk_hit(read, block, reader)?;
+                    self.take_disk_hit(read, &block, reader)?;
                     (BlockSource::Disk, None)
                 }
                 Located::Landed(bytes) => {
-                    read.place_landed(block, bytes)?;
+                    read.place_landed(&block, bytes)?;
                     (BlockSource::Memory, None)
                 }
                 Located::InFlight(fetch) => (
@@ -146,15 +182,12 @@ impl<'c> TierWork<'c> {
                 Located::Bypass => unreachable!("bypass handled above"),
             };
         }
-        if let Some(finished) = bypass.take() {
-            read.fetches.push(finished.into_fetch());
-        }
         if remote.iter().all(Option::is_none) {
             return Ok(None);
         }
         let located = LocatedRun {
             first,
-            asked: Self::asked_within(read.bytes(), &blocks),
+            asked: Self::asked_within(read.bytes(), &self.blocks[blocks.clone()]),
             sources,
         };
         Ok(Some(HeldRun {
@@ -180,20 +213,23 @@ impl<'c> TierWork<'c> {
         let first = run.first;
         let located = run.located(&self.file, self.intent);
         let default;
-        let gets = if located.validate(gets).is_some_and(|validated| {
-            !validated
-                .block_ranges()
-                .any(|blocks| read.overlaps_bypass(blocks))
-        }) {
+        let gets = if let Some(validated) = located.validate(gets) {
+            read.fetches.reserve(validated.block_ranges().count());
             gets
         } else {
             default = FetchRuns::default().plan(&located);
             &default
         };
+        // Only the outer runs can widen past the read. A GET must not claim another run's blocks.
+        let left = if blocks.start == 0 { 0 } else { first };
+        let right = if blocks.end == self.blocks.len() {
+            located.file_blocks()
+        } else {
+            located.blocks().end
+        };
         for get in gets.gets() {
-            let fetched = get
-                .blocks()
-                .map(|index| match located.source(index) {
+            read.plan_get(get, left..right, &run, |index| {
+                match located.source(index) {
                     Some(BlockSource::Memory | BlockSource::Disk) => FetchBlockPlan::dropped(),
                     Some(BlockSource::Remote | BlockSource::InFlight { .. }) => remote
                         [(index - first) as usize]
@@ -203,12 +239,10 @@ impl<'c> TierWork<'c> {
                     None => {
                         cache.widened_block(&self.file, &self.range, self.intent, index, get.race())
                     }
-                })
-                .collect();
-            read.fetches
-                .push(PlannedFetch::new(&read.version, get, fetched));
+                }
+            });
         }
-        for block in &blocks {
+        for block in &self.blocks[blocks] {
             let at = (block.key().index() - first) as usize;
             if let Some(RemoteBlock::InFlight(fetch)) = remote[at].take() {
                 self.waits.push((*block, fetch));
@@ -346,6 +380,8 @@ impl<'c> TierWork<'c> {
                 }
             }
         }
+        // WaitBatch preserves input order. Every unvisited block follows the waited prefix.
+        retry.extend_from_slice(&self.blocks[self.next..]);
         Ok(BlocksToFetch(retry))
     }
 
@@ -418,7 +454,7 @@ impl BypassRun {
 /// A located run and the claims on its remote blocks, held until its GETs are taken.
 pub(in crate::cache) struct HeldRun {
     located: LocatedRun,
-    blocks: Vec<PlannedBlock>,
+    blocks: Range<usize>,
     remote: Vec<Option<RemoteBlock>>,
 }
 
@@ -451,5 +487,297 @@ impl RemoteBlock {
                 FetchBlockPlan::new(BlockFate::Asked(fetch.admit()), Some(racer))
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    use shuttle::future::block_on;
+
+    use super::super::test_policy::TestPolicy;
+    use super::*;
+    use crate::cache::BLOCK_SIZE_U64 as MIB;
+    use crate::cache::policy::{IoEvent, LocatedRead, PlannedGet};
+    use crate::io::test_schedule::TestSchedule;
+
+    struct Bridge;
+
+    impl ReadPolicy for Bridge {
+        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+            let plan = ReadPlan::new(vec![
+                PlannedGet::new(5..6, NonZeroU8::new(3).unwrap()),
+                PlannedGet::new(0..4, NonZeroU8::new(2).unwrap())
+                    .with_late_race(Duration::from_millis(25)),
+                PlannedGet::new(4..5, NonZeroU8::new(4).unwrap())
+                    .with_late_race(Duration::from_millis(10)),
+            ]);
+            assert!(read.accepts(&plan));
+            plan
+        }
+
+        fn on_io(&self, _: &IoEvent<'_>) {}
+    }
+
+    #[test]
+    fn bypass_preserves_policy_order_splits_and_races_now_and_on_retry() {
+        TestSchedule::once(|| {
+            for retry in [false, true] {
+                let policy = Arc::new(TestPolicy::new());
+                let cache =
+                    ObjectCache::new(NonZeroU32::new(4).unwrap(), None, policy.clone()).unwrap();
+                let file = cache.resolve(b"bridge", Some("v1"), 6 * MIB).unwrap();
+                let key = |i| BlockKey::new(file.version.id(), i);
+                let claims =
+                    [1, 3, 4, 5].map(|i| cache.in_flight.claim(key(i), Admit::Memory).unwrap());
+                policy.set_admit(Admit::Bypass);
+                let range = 500..6 * MIB;
+                let (mut read, mut work) = cache.start_read(&file, range.clone(), None, &Bridge);
+                let mut held = work.locate(&mut read).unwrap().unwrap();
+                assert_eq!(read.fetches(), [500..MIB, 2 * MIB..3 * MIB]);
+                for i in [0, 2] {
+                    assert!(cache.in_flight.get(key(i)).is_none());
+                }
+                let data: Vec<_> = (0..6)
+                    .flat_map(|i| std::iter::repeat_n(i, MIB as usize))
+                    .collect();
+                for fetch in read.fetches() {
+                    let bytes = &data[fetch.start as usize..fetch.end as usize];
+                    block_on(cache.take_fetched(&mut read, fetch, bytes)).unwrap();
+                }
+                if retry {
+                    work.take_gets(&mut read, held, &ReadPlan::default());
+                    drop(claims);
+                    let left = block_on(work.finish(&mut read, None)).unwrap();
+                    policy.set_admit(Admit::Memory);
+                    work = cache.retry(&file, range, None, left, &Bridge);
+                    held = work.locate(&mut read).unwrap().unwrap();
+                }
+                let gets = held.run().planned_by(&Bridge, &file, None);
+                work.take_gets(&mut read, held, &gets);
+                let planned: Vec<_> = read
+                    .fetches
+                    .iter()
+                    .map(|f| (f.bytes.clone(), f.race.get(), f.late))
+                    .collect();
+                let late = Some(Duration::from_millis(25));
+                assert_eq!(
+                    planned,
+                    [
+                        (5 * MIB..6 * MIB, 3, None),
+                        (MIB..2 * MIB, 2, late),
+                        (3 * MIB..4 * MIB, 2, late),
+                        (4 * MIB..5 * MIB, 4, Some(Duration::from_millis(10))),
+                    ]
+                );
+                for fetch in read.fetches() {
+                    let bytes = &data[fetch.start as usize..fetch.end as usize];
+                    block_on(cache.take_fetched(&mut read, fetch, bytes)).unwrap();
+                }
+                assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+                assert_eq!(read.into_bytes().unwrap(), data[500..]);
+                for i in 0..6 {
+                    assert_eq!(
+                        cache.tiers.blocks.get(key(i)).is_some(),
+                        !matches!(i, 0 | 2)
+                    );
+                }
+                cache.check_at_rest().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn dense_runs_stop_at_the_span_limit_and_skip_a_bypass_only_prefix() {
+        TestSchedule::once(|| {
+            let policy = Arc::new(TestPolicy::new());
+            policy.set_admit(Admit::Bypass);
+            let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
+            let last = TierWork::MAX_LOCATED_SPAN + 1;
+            let size = (u64::from(last) + 1) * MIB;
+            let file = cache.resolve(b"dense", Some("v1"), size).unwrap();
+            let reads = FetchRuns::default();
+            let (mut read, mut work) = cache.start_read(&file, 17..size, None, &reads);
+            // Keep the block after the boundary in flight so that only the last run needs a plan.
+            let _claim = cache
+                .in_flight
+                .claim(BlockKey::new(file.version.id(), last), Admit::Memory)
+                .unwrap();
+            let held = work.locate(&mut read).unwrap().unwrap();
+            assert_eq!(held.run().first, TierWork::MAX_LOCATED_SPAN);
+            assert_eq!(held.run().sources.len(), 2);
+            assert_eq!(read.fetches.len(), 1);
+            assert_eq!(read.fetches[0].bytes, 17..size - MIB);
+        });
+    }
+
+    #[test]
+    fn sparse_retry_keeps_abandoned_waits_before_the_unvisited_tail() {
+        TestSchedule::once(|| {
+            let policy = Arc::new(TestPolicy::new());
+            let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
+            let far = 1_000_000;
+            let size = (u64::from(far) + 1) * MIB;
+            let file = cache.resolve(b"sparse", Some("v1"), size).unwrap();
+            let reads = FetchRuns::default();
+            // Only the first and last blocks remain. No file-sized plan or output allocation.
+            let blocks = [0, far]
+                .into_iter()
+                .flat_map(|i| {
+                    cache
+                        .tiers
+                        .blocks
+                        .plan_read(file.version, file.version.block_range(i))
+                        .into_blocks()
+                })
+                .collect();
+            let mut read = PartialRead::deferred(file.version, 0..size);
+            let mut work = cache.retry(&file, 0..size, None, BlocksToFetch(blocks), &reads);
+            let claim = cache
+                .in_flight
+                .claim(BlockKey::new(file.version.id(), 0), Admit::Memory)
+                .unwrap();
+            let held = work.locate(&mut read).unwrap().unwrap();
+            assert_eq!(held.run().sources.len(), 1);
+            work.take_gets(&mut read, held, &ReadPlan::default());
+            drop(claim);
+            let left = block_on(work.finish(&mut read, None)).unwrap();
+            assert_eq!(
+                left.0.iter().map(|b| b.key().index()).collect::<Vec<_>>(),
+                [0, far]
+            );
+
+            let mut work = cache.retry(&file, 0..size, None, left, &reads);
+            for i in [0, far] {
+                let held = work.locate(&mut read).unwrap().unwrap();
+                assert_eq!(held.run().sources, [BlockSource::Remote]);
+                assert_eq!(held.run().asked, file.version.block_range(i));
+                let plan = ReadPlan::new(vec![PlannedGet::once(i..i + 1)]);
+                work.take_gets(&mut read, held, &plan);
+                let left = block_on(work.finish(&mut read, None)).unwrap();
+                assert_eq!(left.is_empty(), i == far);
+                work = cache.retry(&file, 0..size, None, left, &reads);
+            }
+            assert_eq!(read.fetches(), [0..MIB, size - MIB..size]);
+            drop(read);
+            cache.check_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    fn bypass_carving_drops_fragments_without_remote_or_raced_targets() {
+        struct SpanZeroToFour;
+        impl ReadPolicy for SpanZeroToFour {
+            fn plan(&self, _read: &LocatedRead<'_>) -> ReadPlan {
+                ReadPlan::new(vec![PlannedGet::once(0..4)])
+            }
+
+            fn on_io(&self, _: &IoEvent<'_>) {}
+        }
+
+        TestSchedule::once(|| {
+            let policy = Arc::new(TestPolicy::new());
+            let cache =
+                ObjectCache::new(NonZeroU32::new(4).unwrap(), None, policy.clone()).unwrap();
+            let file = cache
+                .resolve(b"warm_fragment", Some("v1"), 4 * MIB)
+                .unwrap();
+            let data: Vec<_> = (0..4)
+                .flat_map(|i| std::iter::repeat_n(i, MIB as usize))
+                .collect();
+
+            // Warm block 1 in memory before issuing a 0..4 read where blocks 0 and 2 bypass.
+            policy.set_admit(Admit::Memory);
+            let reads = FetchRuns::default();
+            let (mut warm_read, warm_work) = cache
+                .start_planned_read(&file, MIB..2 * MIB, None, &reads)
+                .unwrap();
+            block_on(cache.take_fetched(
+                &mut warm_read,
+                MIB..2 * MIB,
+                &data[MIB as usize..2 * MIB as usize],
+            ))
+            .unwrap();
+            assert!(
+                block_on(warm_work.finish(&mut warm_read, None))
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Pre-claim block 3 in flight so round 1 bypasses blocks 0 and 2 while block 1 hits RAM;
+            // then retry block 3 with `SpanZeroToFour` so carving `0..4` produces `[1..2, 3..4]`.
+            let claim3 = cache
+                .in_flight
+                .claim(BlockKey::new(file.version.id(), 3), Admit::Memory)
+                .unwrap();
+            policy.set_admit(Admit::Bypass);
+            let (mut read, mut work) = cache.start_read(&file, 0..4 * MIB, None, &SpanZeroToFour);
+            let held = work.locate(&mut read).unwrap().unwrap();
+            assert_eq!(read.fetches(), [0..MIB, 2 * MIB..3 * MIB]);
+            for fetch in read.fetches() {
+                let bytes = &data[fetch.start as usize..fetch.end as usize];
+                block_on(cache.take_fetched(&mut read, fetch, bytes)).unwrap();
+            }
+            work.take_gets(&mut read, held, &ReadPlan::default());
+            drop(claim3);
+            let left = block_on(work.finish(&mut read, None)).unwrap();
+
+            policy.set_admit(Admit::Memory);
+            let mut work = cache.retry(&file, 0..4 * MIB, None, left, &SpanZeroToFour);
+            let held = work.locate(&mut read).unwrap().unwrap();
+            let gets = held.run().planned_by(&SpanZeroToFour, &file, None);
+            work.take_gets(&mut read, held, &gets);
+            // The carved `1..2` fragment covers no remote or raced block and must be dropped.
+            assert_eq!(
+                read.fetches().as_slice(),
+                std::slice::from_ref(&(3 * MIB..4 * MIB))
+            );
+            block_on(cache.take_fetched(
+                &mut read,
+                3 * MIB..4 * MIB,
+                &data[3 * MIB as usize..4 * MIB as usize],
+            ))
+            .unwrap();
+            assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+            assert_eq!(read.into_bytes().unwrap(), data);
+            cache.check_at_rest().unwrap();
+        });
+    }
+
+    #[test]
+    fn runs_stay_merged_at_the_gap_limit_and_split_past_it() {
+        TestSchedule::once(|| {
+            let policy = Arc::new(TestPolicy::new());
+            let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
+            let reads = FetchRuns::default();
+            for (second, expected_span) in [
+                (
+                    TierWork::MAX_LOCATED_GAP,
+                    TierWork::MAX_LOCATED_GAP as usize + 1,
+                ),
+                (TierWork::MAX_LOCATED_GAP + 1, 1),
+            ] {
+                let size = (u64::from(second) + 1) * MIB;
+                let file = cache.resolve(b"gap_bound", Some("v1"), size).unwrap();
+                let blocks = [0, second]
+                    .into_iter()
+                    .flat_map(|i| {
+                        cache
+                            .tiers
+                            .blocks
+                            .plan_read(file.version, file.version.block_range(i))
+                            .into_blocks()
+                    })
+                    .collect();
+                let mut read = PartialRead::deferred(file.version, 0..size);
+                let mut work = cache.retry(&file, 0..size, None, BlocksToFetch(blocks), &reads);
+                let held = work.locate(&mut read).unwrap().unwrap();
+                assert_eq!(held.run().sources.len(), expected_span);
+                drop((held, work, read));
+                cache.check_at_rest().unwrap();
+            }
+        });
     }
 }

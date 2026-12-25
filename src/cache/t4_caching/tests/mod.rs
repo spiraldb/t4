@@ -2977,7 +2977,7 @@ fn clock_policy_with_bypass_below_routes_small_cold_reads_exact_and_caches_warm_
 
 #[cfg(feature = "shuttle")]
 #[test]
-fn bypass_rejects_read_policy_plan_overlapping_bypassed_block() {
+fn bypass_carves_read_policy_plan_around_bypassed_block() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
@@ -3006,8 +3006,8 @@ fn bypass_rejects_read_policy_plan_overlapping_bypassed_block() {
         assert_eq!(bytes, data.slice(range.start as usize..range.end as usize));
         assert!(agrees_with_its_offset(&bytes, range.start));
 
-        // The overlapping 0..2 plan is rejected; fallback fetches only block 1 whole alongside
-        // block 0's exact bypass GET.
+        // The overlapping 0..2 plan is carved around bypassed block 0, fetching block 1 whole
+        // alongside block 0's exact bypass GET.
         let mut asked = inner.take_asked();
         asked.sort_by_key(|item| format!("{item:?}"));
         let mut expected = vec![bounded(500..MIB), bounded(MIB..2 * MIB)];
