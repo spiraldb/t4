@@ -300,63 +300,15 @@ impl CallerPins {
         0
     }
 
-    #[cfg(all(
-        not(all(loom, test)),
-        any(miri, all(feature = "shuttle", any(test, t4_simulated)))
-    ))]
-    pub(super) fn current_stripe() -> usize {
-        use std::hash::{Hash, Hasher};
-
-        struct ThreadHasher(u64);
-        impl Hasher for ThreadHasher {
-            fn finish(&self) -> u64 {
-                self.0
-            }
-
-            fn write(&mut self, bytes: &[u8]) {
-                for &b in bytes {
-                    self.0 = self.0.rotate_left(8) ^ u64::from(b);
-                }
-            }
-        }
-
-        let mut hasher = ThreadHasher(0);
-        crate::io::sync::thread::current().id().hash(&mut hasher);
-        Self::mix_thread_id(hasher.finish())
-    }
-
-    #[cfg(not(any(
-        all(loom, test),
-        miri,
-        all(feature = "shuttle", any(test, t4_simulated))
-    )))]
-    #[inline]
-    pub(super) fn current_stripe() -> usize {
-        #[cfg(unix)]
-        #[allow(clippy::unnecessary_cast)]
-        // SAFETY: `pthread_self` has no preconditions and returns the calling thread's handle.
-        let id = (unsafe { libc::pthread_self() } as usize) as u64;
-        #[cfg(windows)]
-        let id = {
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn GetCurrentThreadId() -> u32;
-            }
-            // SAFETY: `GetCurrentThreadId` reads the calling thread's TEB with no preconditions.
-            u64::from(unsafe { GetCurrentThreadId() })
-        };
-        Self::mix_thread_id(id)
-    }
-
     #[cfg(not(all(loom, test)))]
     #[inline]
-    fn mix_thread_id(mut id: u64) -> usize {
-        id ^= id >> 30;
-        id = id.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        id ^= id >> 27;
-        id = id.wrapping_mul(0x94d0_49bb_1331_11eb);
-        id ^= id >> 31;
-        (id as usize) & (Self::STRIPE_COUNT - 1)
+    pub(super) fn current_stripe() -> usize {
+        let anchor = 0u8;
+        let sp = (&raw const anchor) as usize;
+        let mixed = (sp >> 21)
+            .wrapping_add((sp >> 14) << 1)
+            .wrapping_add((sp >> 12) << 1);
+        mixed & (Self::STRIPE_COUNT - 1)
     }
 
     /// Resets per-generation warming hints when `ChunkTable::allocate` hands out a fresh lease.
@@ -402,6 +354,7 @@ impl CallerPins {
 
     /// Fast path for `MemoryPool::read`: acquires a stripe-local hold on `chunk` for `block` with
     /// zero shared cache-line writes when `chunk` is already in `STRIPED` mode.
+    #[cfg(test)]
     #[inline]
     pub(super) fn try_acquire_striped(
         &self,
@@ -414,7 +367,7 @@ impl CallerPins {
     }
 
     #[inline]
-    fn try_acquire_striped_on(
+    pub(super) fn try_acquire_striped_on(
         &self,
         stripe_idx: usize,
         chunk: ChunkId,
@@ -1149,51 +1102,6 @@ mod tests {
                 });
                 assert_eq!(table_holds[id as usize].load(Ordering::Acquire), 0);
             }
-        });
-    }
-
-    #[cfg(not(loom))]
-    #[test]
-    fn current_stripe_stays_constant_across_stack_pages_and_spreads_threads() {
-        #[inline(never)]
-        fn stripe_across_stack_pages(remaining_pages: usize) -> usize {
-            let page = std::hint::black_box([0xA5u8; 4096]);
-            let here = CallerPins::current_stripe();
-            if remaining_pages > 0 {
-                assert_eq!(
-                    stripe_across_stack_pages(remaining_pages - 1),
-                    here,
-                    "stripe changed across a 4 KiB stack frame boundary ({})",
-                    page[0]
-                );
-            }
-            std::hint::black_box(&page);
-            here
-        }
-
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let shallow = CallerPins::current_stripe();
-            assert_eq!(stripe_across_stack_pages(6), shallow);
-
-            let handles: Vec<_> = (0..8)
-                .map(|_| {
-                    crate::io::sync::thread::spawn(|| {
-                        let top = CallerPins::current_stripe();
-                        assert_eq!(stripe_across_stack_pages(6), top);
-                        top
-                    })
-                })
-                .collect();
-            let mut distinct = std::collections::BTreeSet::from([shallow]);
-            for handle in handles {
-                let stripe = handle.join().unwrap();
-                assert!(stripe < CallerPins::STRIPE_COUNT);
-                distinct.insert(stripe);
-            }
-            assert!(
-                distinct.len() >= 4,
-                "expected 9 threads to spread across >= 4 stripes, got {distinct:?}"
-            );
         });
     }
 

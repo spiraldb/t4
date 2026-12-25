@@ -105,7 +105,9 @@ impl MemoryPool {
         block: BlockKey,
     ) -> Option<MemoryChunkReader<'_>> {
         let inner = &self.inner;
-        let acquired = inner.caller_pins.try_acquire_striped(
+        let stripe = CallerPins::current_stripe();
+        let acquired = inner.caller_pins.try_acquire_striped_on(
+            stripe,
             chunk,
             block,
             |c| inner.table.has_published_flag(c),
@@ -121,7 +123,7 @@ impl MemoryPool {
                 },
             });
         }
-        self.read_from_table(chunk, block)
+        self.read_from_table_on_stripe(chunk, block, stripe as u8)
     }
 
     pub(in crate::cache) fn read_from_table(
@@ -129,11 +131,21 @@ impl MemoryPool {
         chunk: ChunkId,
         block: BlockKey,
     ) -> Option<MemoryChunkReader<'_>> {
+        self.read_from_table_on_stripe(chunk, block, CallerPins::current_stripe() as u8)
+    }
+
+    fn read_from_table_on_stripe(
+        &self,
+        chunk: ChunkId,
+        block: BlockKey,
+        stripe: u8,
+    ) -> Option<MemoryChunkReader<'_>> {
         let inner = &self.inner;
-        Some(MemoryChunkReader {
+        Some(MemoryChunkReader::from_table_on_stripe(
             inner,
-            hold: ReaderHold::Table(inner.table.pin_block(chunk, block)?),
-        })
+            inner.table.pin_block(chunk, block)?,
+            stripe,
+        ))
     }
 
     pub(in crate::cache) fn pin_for_eviction(
@@ -141,10 +153,10 @@ impl MemoryPool {
         chunk: ChunkId,
     ) -> Option<MemoryChunkReader<'_>> {
         let inner = &self.inner;
-        Some(MemoryChunkReader {
+        Some(MemoryChunkReader::from_table(
             inner,
-            hold: ReaderHold::Table(inner.table.pin(chunk)?),
-        })
+            inner.table.pin(chunk)?,
+        ))
     }
 }
 
@@ -179,10 +191,7 @@ impl<'pool> MemoryChunkWriter<'pool> {
 
     #[cfg(test)]
     pub(in crate::cache) fn publish(self, block: BlockKey) -> MemoryChunkReader<'pool> {
-        MemoryChunkReader {
-            inner: self.inner,
-            hold: ReaderHold::Table(self.lease.publish(block)),
-        }
+        MemoryChunkReader::from_table(self.inner, self.lease.publish(block))
     }
 
     pub(in crate::cache) fn lend_for_read(
@@ -245,15 +254,15 @@ impl<'pool> LentMemoryChunk<'pool> {
             "a lent chunk publishes with its lent page length"
         );
         drop(filled);
-        MemoryChunkReader {
-            inner: self.inner,
-            hold: ReaderHold::Table(self.lease.publish_with_len(block, self.len)),
-        }
+        MemoryChunkReader::from_table(self.inner, self.lease.publish_with_len(block, self.len))
     }
 }
 
 enum ReaderHold<'pool> {
-    Table(ChunkPin<'pool>),
+    Table {
+        pin: ChunkPin<'pool>,
+        stripe: u8,
+    },
     Striped {
         chunk: ChunkId,
         block: BlockKey,
@@ -266,11 +275,30 @@ pub(in crate::cache) struct MemoryChunkReader<'pool> {
     hold: ReaderHold<'pool>,
 }
 
+impl<'pool> MemoryChunkReader<'pool> {
+    #[inline]
+    fn from_table(inner: &'pool Arc<PoolInner>, pin: ChunkPin<'pool>) -> Self {
+        Self::from_table_on_stripe(inner, pin, CallerPins::current_stripe() as u8)
+    }
+
+    #[inline]
+    fn from_table_on_stripe(
+        inner: &'pool Arc<PoolInner>,
+        pin: ChunkPin<'pool>,
+        stripe: u8,
+    ) -> Self {
+        Self {
+            inner,
+            hold: ReaderHold::Table { pin, stripe },
+        }
+    }
+}
+
 impl MemoryChunkReader<'_> {
     #[inline]
     pub(in crate::cache) fn chunk(&self) -> ChunkId {
         match &self.hold {
-            ReaderHold::Table(pin) => pin.chunk(),
+            ReaderHold::Table { pin, .. } => pin.chunk(),
             ReaderHold::Striped { chunk, .. } => *chunk,
         }
     }
@@ -278,7 +306,7 @@ impl MemoryChunkReader<'_> {
     #[inline]
     pub(in crate::cache) fn block(&self) -> BlockKey {
         match &self.hold {
-            ReaderHold::Table(pin) => pin.block(),
+            ReaderHold::Table { pin, .. } => pin.block(),
             ReaderHold::Striped { block, .. } => *block,
         }
     }
@@ -290,7 +318,7 @@ impl MemoryChunkReader<'_> {
     ) -> AlignedBuf {
         let chunk = self.chunk();
         let (hold, len): (OwnedChunkHold<MemoryPool>, NonZeroU32) = match &self.hold {
-            ReaderHold::Table(pin) => (pin.hold_owned(pool), pin.initialized_len()),
+            ReaderHold::Table { pin, .. } => (pin.hold_owned(pool), pin.initialized_len()),
             ReaderHold::Striped { .. } => (
                 self.inner.table.hold_owned_pinned(chunk, pool),
                 self.inner.table.initialized_len(chunk),
@@ -316,7 +344,7 @@ impl MemoryChunkReader<'_> {
         self,
         range: Range<usize>,
     ) -> std::result::Result<Bytes, Self> {
-        PinnedMemorySlice::try_pin(self, range, CallerPins::current_stripe)
+        PinnedMemorySlice::try_pin(self, range)
     }
 
     pub(in crate::cache) fn unpublish(&self) -> bool {
@@ -357,11 +385,10 @@ unsafe impl Sync for PinnedMemorySlice {}
 
 impl PinnedMemorySlice {
     #[inline]
-    fn try_pin<'p>(
-        reader: MemoryChunkReader<'p>,
+    fn try_pin(
+        reader: MemoryChunkReader<'_>,
         range: Range<usize>,
-        current_stripe: impl FnOnce() -> usize,
-    ) -> std::result::Result<Bytes, MemoryChunkReader<'p>> {
+    ) -> std::result::Result<Bytes, MemoryChunkReader<'_>> {
         assert!(
             range.start <= range.end && range.end <= BLOCK_SIZE,
             "{range:?} lies within a chunk"
@@ -373,12 +400,14 @@ impl PinnedMemorySlice {
         let chunk = reader.chunk();
         let (stripe, donate) = match &reader.hold {
             ReaderHold::Striped { stripe, .. } => (*stripe, true),
-            ReaderHold::Table(pin) => match Self::promote(reader.inner, pin, current_stripe) {
-                PromoteOutcome::AdoptedUnstriped => (CallerPins::UNSTRIPED_SLICE, true),
-                PromoteOutcome::AdoptedAndStriped { stripe } => (stripe, true),
-                PromoteOutcome::JoinedExisting { stripe } => (stripe, false),
-                PromoteOutcome::Exhausted => return Err(reader),
-            },
+            ReaderHold::Table { pin, stripe } => {
+                match Self::promote(reader.inner, pin, usize::from(*stripe)) {
+                    PromoteOutcome::AdoptedUnstriped => (CallerPins::UNSTRIPED_SLICE, true),
+                    PromoteOutcome::AdoptedAndStriped { stripe } => (stripe, true),
+                    PromoteOutcome::JoinedExisting { stripe } => (stripe, false),
+                    PromoteOutcome::Exhausted => return Err(reader),
+                }
+            }
         };
         // Only a join leaves a temporary table pin for the reader to release.
         if donate {
@@ -396,15 +425,11 @@ impl PinnedMemorySlice {
     }
 
     #[cold]
-    fn promote(
-        inner: &Arc<PoolInner>,
-        pin: &ChunkPin<'_>,
-        current_stripe: impl FnOnce() -> usize,
-    ) -> PromoteOutcome {
+    fn promote(inner: &Arc<PoolInner>, pin: &ChunkPin<'_>, stripe: usize) -> PromoteOutcome {
         inner.caller_pins.try_promote_or_join(
             pin.chunk(),
             pin.block(),
-            current_stripe(),
+            stripe,
             |c| inner.table.has_published_flag(c),
             |_| {
                 // Publish the pool share before any stripe can accept readers.
@@ -667,12 +692,57 @@ mod tests {
     }
 
     fn enable_stripe(pool: &Arc<MemoryPool>, chunk: ChunkId, block: BlockKey, stripe: usize) {
-        let reader = pool.read_from_table(chunk, block).unwrap();
+        let reader = pool
+            .read_from_table_on_stripe(chunk, block, stripe as u8)
+            .unwrap();
         drop(
-            PinnedMemorySlice::try_pin(reader, 0..1, || stripe)
+            reader
+                .try_into_bytes(0..1)
                 .ok()
                 .expect("stripe setup must succeed"),
         );
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn promotion_across_stack_pages_enables_the_stripe_probed_by_read() {
+        #[inline(never)]
+        fn pin_across_stack_pages(reader: MemoryChunkReader<'_>, pages: usize) -> Bytes {
+            let page = std::hint::black_box([0u8; PAGE_SIZE]);
+            let bytes = if pages == 0 {
+                reader.try_into_bytes(0..1).ok().unwrap()
+            } else {
+                pin_across_stack_pages(reader, pages - 1)
+            };
+            std::hint::black_box(&page);
+            bytes
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let pool = Arc::new(pool(2));
+            let block = BlockKey::new(FileVersionId::new(1), 0);
+            let chunk = publish(&pool, block);
+            drop(
+                pool.read(chunk, block)
+                    .unwrap()
+                    .try_into_bytes(0..1)
+                    .ok()
+                    .unwrap(),
+            );
+
+            for depth in 1..=3 {
+                pool.inner.drain_chunk(chunk);
+                let reader = pool.read(chunk, block).unwrap();
+                assert!(matches!(reader.hold, ReaderHold::Table { .. }));
+                let slice = pin_across_stack_pages(reader, depth);
+                let next = pool.read(chunk, block).unwrap();
+                assert!(
+                    matches!(next.hold, ReaderHold::Striped { .. }),
+                    "promotion {depth} stack pages deeper must enable the stripe probed by read()"
+                );
+                drop((slice, next));
+            }
+        });
     }
 
     // Resume a reader that saw STRIPE_ENABLED before a possible eviction.
