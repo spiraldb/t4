@@ -1,21 +1,18 @@
 use super::region::RegionDescriptor;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 use std::fs::File;
-use std::io::Read;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-use std::io::{IoSlice, IoSliceMut};
+use std::io::IoSlice;
+use std::io::Read;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 use std::mem::MaybeUninit;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::time::Duration;
 
 use bytes::Bytes;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage,
-};
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage};
 
 use super::frame_socket::FrameSocket;
 use super::frames::{ClientFrame, FrameReader, PROTOCOL_VERSION};
@@ -36,18 +33,7 @@ impl Hello {
     pub(in crate::cache::cache_stores::shared) const FRAME_BYTES: usize = 8 + 1 + 4 + 4 + 1;
 
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-    const MOST_DESCRIPTORS: usize = 2;
-
-    #[cfg(all(
-        target_os = "linux",
-        not(all(feature = "shuttle", any(test, t4_simulated)))
-    ))]
-    const RECEIVE_FLAGS: RecvFlags = RecvFlags::CMSG_CLOEXEC;
-    #[cfg(all(
-        not(target_os = "linux"),
-        not(all(feature = "shuttle", any(test, t4_simulated)))
-    ))]
-    const RECEIVE_FLAGS: RecvFlags = RecvFlags::empty();
+    const MOST_DESCRIPTORS: usize = FrameSocket::MAX_HANDSHAKE_DESCRIPTORS;
 
     pub(in crate::cache::cache_stores::shared) fn new(version: u32, cache_file: OpenFile) -> Self {
         Self {
@@ -125,29 +111,12 @@ impl Hello {
         let mut frame = [0; Self::FRAME_BYTES];
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         let descriptors = {
-            let mut space =
-                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(Self::MOST_DESCRIPTORS))];
-            let mut control = RecvAncillaryBuffer::new(&mut space);
-            let received = rustix::net::recvmsg(
-                socket,
-                &mut [IoSliceMut::new(&mut frame)],
-                &mut control,
-                Self::RECEIVE_FLAGS,
-            )
-            .map_err(std::io::Error::from)?;
-            // Drain every received descriptor into `OwnedFd` before any early return so
-            // `MSG_CTRUNC` or EOF closes any descriptors the kernel already installed.
-            let mut descriptors: Vec<OwnedFd> = Vec::new();
-            for message in control.drain() {
-                if let RecvAncillaryMessage::ScmRights(sent) = message {
-                    descriptors.extend(sent);
-                }
-            }
-            if received.bytes == 0 {
+            let (bytes, descriptors) = socket.receive_with_descriptors(&mut frame)?;
+            let descriptors = descriptors
+                .filter(|fds| fds.len() <= Self::MOST_DESCRIPTORS)
+                .ok_or_else(|| FrameReader::malformed("hello: more than two descriptors"))?;
+            if bytes == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
-            }
-            if received.flags.contains(ReturnFlags::CTRUNC) {
-                return Err(FrameReader::malformed("hello: more than two descriptors"));
             }
             // Set at once after the receive, but a process started meanwhile could still inherit them.
             #[cfg(all(
@@ -158,7 +127,7 @@ impl Hello {
                 rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC)
                     .map_err(std::io::Error::from)?;
             }
-            (&*socket).read_exact(&mut frame[received.bytes..])?;
+            (&*socket).read_exact(&mut frame[bytes..])?;
             descriptors
         };
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
@@ -226,60 +195,22 @@ impl Hello {
 
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
-    use std::io::{IoSlice, Read};
-    use std::mem::MaybeUninit;
-    use std::os::fd::AsFd;
-    use std::os::unix::net::UnixStream;
+    use std::io::Read;
 
-    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage};
-
-    use super::Hello;
-    use crate::cache::cache_stores::shared::protocol::frame_socket::FrameSocket;
+    use super::{FrameSocket, Hello};
     use crate::cache::cache_stores::shared::protocol::frames::{ClientFrame, PROTOCOL_VERSION};
 
     #[test]
     fn receive_closes_all_received_descriptors_on_ctrunc() {
-        let (client, owner) = UnixStream::pair().unwrap();
-        let owner = FrameSocket::new(owner).unwrap();
-
-        let (mut peer1, sent1) = UnixStream::pair().unwrap();
-        let (mut peer2, sent2) = UnixStream::pair().unwrap();
-        let (mut peer3, sent3) = UnixStream::pair().unwrap();
-        for peer in [&peer1, &peer2, &peer3] {
-            peer.set_nonblocking(true).unwrap();
-        }
-
         let frame = ClientFrame::Hello {
             version: PROTOCOL_VERSION,
             region: true,
         }
         .encode();
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        let fds = [sent1.as_fd(), sent2.as_fd(), sent3.as_fd()];
-        assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
-        rustix::net::sendmsg(
-            &client,
-            &[IoSlice::new(&frame)],
-            &mut control,
-            FrameSocket::SEND_FLAGS,
-        )
-        .unwrap();
-        // Close sender copies so only any leaked owner copies could keep the peers open.
-        drop((sent1, sent2, sent3));
-
-        assert!(
-            Hello::receive(&owner).is_err(),
-            "3 descriptors must trigger MSG_CTRUNC error"
-        );
-
-        let mut buf = [0_u8; 1];
-        for (idx, peer) in [&mut peer1, &mut peer2, &mut peer3].into_iter().enumerate() {
-            assert_eq!(
-                peer.read(&mut buf).unwrap(),
-                0,
-                "descriptor {idx} leaked after MSG_CTRUNC"
-            );
+        for count in [3, 32, FrameSocket::MAX_TEST_SCM_RIGHTS] {
+            let (owner, mut reader) = FrameSocket::with_pipe_writers(&frame, count);
+            assert!(Hello::receive(&owner).is_err());
+            assert!(matches!(reader.read(&mut [0]), Ok(0)), "pipe writer leaked");
         }
     }
 }
