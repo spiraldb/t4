@@ -47,7 +47,7 @@ pub(in crate::cache) type PathRetirement<'a> = PathRetirementScope<&'a str>;
 
 impl<S: AsRef<str>> PathRetirementScope<S> {
     #[cfg(unix)]
-    pub(in crate::cache) fn as_ref(&self) -> PathRetirement<'_> {
+    pub(in crate::cache) fn borrowed(&self) -> PathRetirement<'_> {
         match self {
             Self::All => PathRetirementScope::All,
             Self::OnlyETag(e_tag) => PathRetirementScope::OnlyETag(e_tag.as_ref()),

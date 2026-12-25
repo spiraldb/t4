@@ -73,7 +73,7 @@ impl KnownFile {
         self.meta == told.meta && (told.attributes.is_none() || self.attributes == told.attributes)
     }
 
-    pub(super) fn tells_as_much_as_answer(&self, location: &Path, answer: &GetResult) -> bool {
+    fn tells_as_much_as_answer(&self, location: &Path, answer: &GetResult) -> bool {
         let meta = &self.meta;
         meta.location == *location
             && meta.last_modified == answer.meta.last_modified
@@ -122,8 +122,8 @@ enum KnownEntry {
         /// An earlier matching `open_listed` or former `Verified` file whose `verified_obs`
         /// stays live across refreshes with the same `(e_tag, size)`.
         listed: Option<Arc<KnownFile>>,
-        /// Construction sets this flag. `clear_displaced` clears it once so that
-        /// `Drop` does not clear a retained file's observation again.
+        /// `clear_displaced` clears this flag before `Drop` so that `Drop` does not
+        /// zero `verified_obs` on a file that the replacement entry retains.
         live: bool,
     },
     /// Caller-supplied metadata from `open_listed`: satisfies HEAD-free `If-Match` reads on

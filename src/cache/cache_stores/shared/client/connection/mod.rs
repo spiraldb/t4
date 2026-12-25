@@ -1,6 +1,6 @@
 use crate::io::sync::Mutex;
 use crate::io::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use crate::io::sync::thread::{self, JoinHandle};
+use crate::io::sync::thread;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -37,7 +37,6 @@ pub(in crate::cache) struct OwnerConnection {
     open_reads: AtomicUsize,
     number: u64,
     outgoing: std::sync::Arc<FrameSender>,
-    reader: Option<JoinHandle<()>>,
 }
 
 impl OwnerConnection {
@@ -189,7 +188,8 @@ impl OwnerConnection {
             #[cfg(test)]
             traffic: std::sync::Arc::clone(&traffic),
         };
-        let reader = thread::Builder::new()
+        // Detach the reader. It can wake a task whose executor lock the caller holds at drop.
+        thread::Builder::new()
             .name("t4-client-reader".into())
             .spawn(move || reader.run())?;
         Ok(Self {
@@ -203,7 +203,6 @@ impl OwnerConnection {
             open_reads: AtomicUsize::new(0),
             number,
             outgoing,
-            reader: Some(reader),
         })
     }
 
@@ -410,8 +409,6 @@ impl Drop for OwnerConnection {
     fn drop(&mut self) {
         // The sender, a field, stops its writer as it drops after.
         self.socket.shut_down();
-        // Detach the reader: it can wake a task whose executor lock the caller holds.
-        let _ = self.reader.take();
     }
 }
 

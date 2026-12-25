@@ -168,7 +168,7 @@ impl<'c> ClientReads<'c> {
                         "forget path: past path table bounds",
                     ));
                 }
-                self.cache.forget_path(&path, scope.as_ref());
+                self.cache.forget_path(&path, scope.borrowed());
                 Ok(())
             }
             ClientFrame::ForgetAllPaths => {

@@ -327,7 +327,7 @@ fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
 
     struct DropConnectionOnWake {
         connection: Mutex<Option<std::sync::Arc<OwnerConnection>>>,
-        done: crate::io::sync::mpsc::Sender<(thread::ThreadId, bool)>,
+        done: crate::io::sync::mpsc::Sender<(thread::Thread, bool)>,
     }
 
     impl Wake for DropConnectionOnWake {
@@ -340,7 +340,7 @@ fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
             drop(connection);
             let _ = self
                 .done
-                .send((thread::current().id(), std::thread::panicking()));
+                .send((thread::current(), std::thread::panicking()));
         }
     }
 
@@ -367,12 +367,6 @@ fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
             )
             .unwrap(),
         );
-        let reader_id = connection
-            .reader
-            .as_ref()
-            .expect("reader thread spawned")
-            .thread()
-            .id();
         let weak_connection = std::sync::Arc::downgrade(&connection);
 
         let (done_tx, done_rx) = crate::io::sync::mpsc::channel();
@@ -410,7 +404,7 @@ fn dropping_last_owner_connection_from_reader_waker_does_not_self_join() {
             .recv()
             .expect("OwnerConnection::drop on t4-client-reader must not self-join or panic");
 
-        assert_eq!(woke_on, reader_id);
+        assert_eq!(woke_on.name(), Some("t4-client-reader"));
         assert!(!panicking);
         assert!(weak_connection.upgrade().is_none());
 
