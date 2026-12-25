@@ -879,3 +879,156 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
         ));
     });
 }
+
+#[test]
+fn write_and_failed_read_buffers_drop_before_waker_runs_on_both_wake_paths() {
+    use crate::io::io_task::{FileWriteTask, PageWrite};
+    use crate::io::waker_relay::WakerRelay;
+
+    struct ImmediateDriver(VecDeque<CompletionEvent>);
+
+    impl IoDriver for ImmediateDriver {
+        fn available_submission_slots(&mut self) -> usize {
+            8
+        }
+
+        fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
+            let (user_data, result) = match entry {
+                SubmissionEntry::Read { user_data, .. } => (user_data, -5),
+                SubmissionEntry::Write {
+                    buf_len, user_data, ..
+                } => (user_data, i32::try_from(buf_len).unwrap()),
+            };
+            self.0.push_back(CompletionEvent { user_data, result });
+            Ok(())
+        }
+
+        fn submit(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn unsubmitted(&mut self) -> usize {
+            0
+        }
+
+        fn pop_completion(&mut self) -> Option<CompletionEvent> {
+            self.0.pop_front()
+        }
+
+        fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) {}
+    }
+
+    struct ObserveDroppedOnWake {
+        buf_dropped: StdArc<AtomicBool>,
+        saw_dropped_at_wake: StdArc<AtomicBool>,
+    }
+
+    impl std::task::Wake for ObserveDroppedOnWake {
+        fn wake(self: StdArc<Self>) {
+            self.saw_dropped_at_wake
+                .store(self.buf_dropped.load(Ordering::Acquire), Ordering::Release);
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        for relayed in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let read_dropped = StdArc::new(AtomicBool::new(false));
+            let read_saw = StdArc::new(AtomicBool::new(false));
+            let write_dropped = StdArc::new(AtomicBool::new(false));
+            let write_saw = StdArc::new(AtomicBool::new(false));
+
+            let relay = relayed.then(|| Arc::new(WakerRelay::inline()));
+            let mut read = FileReadTask::submit(
+                &tx,
+                relay.clone(),
+                #[cfg(feature = "simulation")]
+                None,
+                DropTracker::tracked_buf(StdArc::clone(&read_dropped)),
+                FilePosition::new(0, 0),
+            )
+            .unwrap();
+            let mut write = FileWriteTask::submit(
+                &tx,
+                #[cfg(feature = "simulation")]
+                None,
+                vec![PageWrite {
+                    buf: DropTracker::tracked_buf(StdArc::clone(&write_dropped)),
+                    at: FilePosition::new(0, 0),
+                }],
+            )
+            .unwrap();
+            // Also queue an over-depth request to cover `WorkerRequest::fail` buffer release before wake.
+            let over_dropped = StdArc::new(AtomicBool::new(false));
+            let over_saw = StdArc::new(AtomicBool::new(false));
+            let mut over_write = FileWriteTask::submit(
+                &tx,
+                #[cfg(feature = "simulation")]
+                None,
+                vec![
+                    PageWrite {
+                        buf: DropTracker::tracked_buf(StdArc::clone(&over_dropped)),
+                        at: FilePosition::new(0, 0),
+                    },
+                    PageWrite {
+                        buf: AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+                        at: FilePosition::new(0, 4096),
+                    },
+                    PageWrite {
+                        buf: AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+                        at: FilePosition::new(0, 8192),
+                    },
+                ],
+            )
+            .unwrap();
+            drop(tx);
+
+            let read_waker = Waker::from(StdArc::new(ObserveDroppedOnWake {
+                buf_dropped: StdArc::clone(&read_dropped),
+                saw_dropped_at_wake: StdArc::clone(&read_saw),
+            }));
+            let write_waker = Waker::from(StdArc::new(ObserveDroppedOnWake {
+                buf_dropped: StdArc::clone(&write_dropped),
+                saw_dropped_at_wake: StdArc::clone(&write_saw),
+            }));
+            let over_waker = Waker::from(StdArc::new(ObserveDroppedOnWake {
+                buf_dropped: StdArc::clone(&over_dropped),
+                saw_dropped_at_wake: StdArc::clone(&over_saw),
+            }));
+            assert!(
+                Pin::new(&mut read)
+                    .poll(&mut Context::from_waker(&read_waker))
+                    .is_pending()
+            );
+            assert!(
+                Pin::new(&mut write)
+                    .poll(&mut Context::from_waker(&write_waker))
+                    .is_pending()
+            );
+            assert!(
+                Pin::new(&mut over_write)
+                    .poll(&mut Context::from_waker(&over_waker))
+                    .is_pending()
+            );
+
+            let mut backend = BackendLoop::new(2, rx, ImmediateDriver(VecDeque::new()));
+            if let Some(relay) = relay {
+                backend.set_read_waker(relay);
+            }
+            backend.run();
+
+            assert!(
+                read_saw.load(Ordering::Acquire),
+                "failed read buffer must drop before wake (relayed={relayed})"
+            );
+            assert!(
+                write_saw.load(Ordering::Acquire),
+                "write page buffer must drop before wake (relayed={relayed})"
+            );
+            assert!(
+                over_saw.load(Ordering::Acquire),
+                "rejected write buffer must drop before wake (relayed={relayed})"
+            );
+        }
+    });
+}

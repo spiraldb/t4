@@ -88,28 +88,14 @@ pub(crate) struct DeferredCompletion(DeferredCompletionKind);
 
 enum DeferredCompletionKind {
     Inflight(InflightRequest),
-    InflightError(InflightRequest, Error),
     RequestError(WorkerRequest, Error),
 }
 
 impl DeferredCompletion {
-    pub(crate) fn complete(self) {
+    pub(crate) fn complete(self, read_wakers: Option<&mut Vec<Waker>>) {
         match self.0 {
-            DeferredCompletionKind::Inflight(request) => request.complete(),
-            DeferredCompletionKind::InflightError(request, err) => request.complete_with_error(err),
-            DeferredCompletionKind::RequestError(request, err) => request.fail(err),
-        }
-    }
-
-    fn complete_taking_read_waker(self) -> Option<Waker> {
-        match self.0 {
-            DeferredCompletionKind::Inflight(request) => request.complete_taking_read_waker(),
-            DeferredCompletionKind::InflightError(request, err) => {
-                request.complete_with_error_taking_read_waker(err)
-            }
-            DeferredCompletionKind::RequestError(request, err) => {
-                request.fail_taking_read_waker(err)
-            }
+            DeferredCompletionKind::Inflight(request) => request.complete(read_wakers),
+            DeferredCompletionKind::RequestError(request, err) => request.fail(err, read_wakers),
         }
     }
 }
@@ -165,84 +151,19 @@ impl InflightRequest {
         }
     }
 
-    /// Buffers not handed back drop before the caller wakes, so what they held (a write's chunks)
-    /// is free once its future is ready.
-    fn complete(self) {
+    fn complete(self, read_wakers: Option<&mut Vec<Waker>>) {
         match self.kind {
             InflightRequestKind::Read {
                 buf,
                 done,
                 completion,
                 ..
-            } => match self.error {
-                Some(err) => {
-                    drop(buf);
-                    completion.complete(Err(err));
-                }
-                None => completion.complete(Ok((buf, done))),
-            },
-            InflightRequestKind::Write { pages, completion } => {
-                drop(pages);
-                match self.error {
-                    Some(err) => completion.complete(Err(err)),
-                    None => completion.complete(Ok(())),
-                }
-            }
-        }
-    }
-
-    fn complete_with_error(self, err: Error) {
-        match self.kind {
-            InflightRequestKind::Read {
-                buf, completion, ..
             } => {
-                drop(buf);
-                completion.complete(Err(err));
+                completion.complete_read(buf, self.error.map_or(Ok(done), Err), read_wakers);
             }
             InflightRequestKind::Write { pages, completion } => {
                 drop(pages);
-                completion.complete(Err(err));
-            }
-        }
-    }
-
-    fn complete_taking_read_waker(self) -> Option<Waker> {
-        match self.kind {
-            InflightRequestKind::Read {
-                buf,
-                done,
-                completion,
-                ..
-            } => match self.error {
-                Some(err) => {
-                    drop(buf);
-                    completion.complete_taking_waker(Err(err))
-                }
-                None => completion.complete_taking_waker(Ok((buf, done))),
-            },
-            InflightRequestKind::Write { pages, completion } => {
-                drop(pages);
-                match self.error {
-                    Some(err) => completion.complete(Err(err)),
-                    None => completion.complete(Ok(())),
-                }
-                None
-            }
-        }
-    }
-
-    fn complete_with_error_taking_read_waker(self, err: Error) -> Option<Waker> {
-        match self.kind {
-            InflightRequestKind::Read {
-                buf, completion, ..
-            } => {
-                drop(buf);
-                completion.complete_taking_waker(Err(err))
-            }
-            InflightRequestKind::Write { pages, completion } => {
-                drop(pages);
-                completion.complete(Err(err));
-                None
+                completion.complete(self.error.map_or(Ok(()), Err));
             }
         }
     }
@@ -449,7 +370,7 @@ impl<D: IoDriver> BackendLoop<D> {
         }
     }
 
-    #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
+    #[cfg(any(unix, test, all(feature = "shuttle", t4_simulated)))]
     pub(crate) fn set_read_waker(&mut self, relay: Arc<WakerRelay>) {
         self.read_waker = Some(relay);
     }
@@ -469,11 +390,9 @@ impl<D: IoDriver> BackendLoop<D> {
             )));
     }
 
-    fn defer_inflight_error(&mut self, request: InflightRequest, err: Error) {
-        self.deferred
-            .push(DeferredCompletion(DeferredCompletionKind::InflightError(
-                request, err,
-            )));
+    fn defer_inflight_error(&mut self, mut request: InflightRequest, err: Error) {
+        request.error = Some(err);
+        self.defer_inflight(request);
     }
 
     fn defer_request_error(&mut self, request: WorkerRequest, err: Error) {
@@ -487,28 +406,24 @@ impl<D: IoDriver> BackendLoop<D> {
         if self.deferred.is_empty() {
             return;
         }
-        if self.read_waker.is_some() {
-            for completion in self.deferred.drain(..) {
-                if let Some(waker) = completion.complete_taking_read_waker() {
-                    self.ready_read_wakers.push(waker);
+        let mut batch = self
+            .read_waker
+            .as_ref()
+            .map(|_| &mut self.ready_read_wakers);
+        for completion in self.deferred.drain(..) {
+            completion.complete(batch.as_deref_mut());
+        }
+        if let Some(relay) = &self.read_waker {
+            match self.ready_read_wakers.len() {
+                0 => {}
+                1 => relay.wake(self.ready_read_wakers.pop().expect("single ready waker")),
+                n => {
+                    let batch = std::mem::replace(
+                        &mut self.ready_read_wakers,
+                        Vec::with_capacity(n.min(self.queue_depth)),
+                    );
+                    relay.wake_all(batch);
                 }
-            }
-            if let Some(relay) = &self.read_waker {
-                match self.ready_read_wakers.len() {
-                    0 => {}
-                    1 => relay.wake(self.ready_read_wakers.pop().expect("single ready waker")),
-                    n => {
-                        let batch = std::mem::replace(
-                            &mut self.ready_read_wakers,
-                            Vec::with_capacity(n.min(self.queue_depth)),
-                        );
-                        relay.wake_all(batch);
-                    }
-                }
-            }
-        } else {
-            for completion in self.deferred.drain(..) {
-                completion.complete();
             }
         }
     }
@@ -948,6 +863,10 @@ impl<D: IoDriver> BackendLoop<D> {
         if self.inflight_requests.is_empty() {
             return;
         }
+        // Reap already-ready completions first. For `SimDriver`, `unsubmitted()` equals all
+        // remaining unexecuted entries after this pre-poll, so the loop below never calls
+        // `SimDriver::wait_for_progress` (which would execute an unsubmitted entry) during drop.
+        self.poll_completions(false);
         let untaken = self.driver.unsubmitted();
         while self.driver_operations_in_flight() > untaken {
             self.driver.wait_for_progress(None);

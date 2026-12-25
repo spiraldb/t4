@@ -39,11 +39,36 @@ impl<T> PendingCompletion<T> {
         }
     }
 
-    pub(super) fn complete_taking_waker(mut self, result: Result<T>) -> Option<Waker> {
+    fn complete_taking_waker(mut self, result: Result<T>) -> Option<Waker> {
         self.relay = None;
         self.completion
             .take()
             .and_then(|completion| completion.complete_taking_waker(result))
+    }
+}
+
+impl PendingReadCompletion {
+    pub(super) fn complete_read(
+        self,
+        buf: AlignedBuf,
+        result: Result<usize>,
+        read_wakers: Option<&mut Vec<Waker>>,
+    ) {
+        // Release a failed read's buffer before the caller can observe the error.
+        let result = match result {
+            Ok(done) => Ok((buf, done)),
+            Err(err) => {
+                drop(buf);
+                Err(err)
+            }
+        };
+        if let Some(batch) = read_wakers {
+            if let Some(waker) = self.complete_taking_waker(result) {
+                batch.push(waker);
+            }
+        } else {
+            self.complete(result);
+        }
     }
 }
 
@@ -252,37 +277,18 @@ impl WorkerRequest {
         }
     }
 
-    pub(super) fn fail(self, err: Error) {
+    pub(super) fn fail(self, err: Error, read_wakers: Option<&mut Vec<Waker>>) {
         match self {
             Self::Read {
                 buf, completion, ..
             } => {
-                drop(buf);
-                completion.complete(Err(err));
+                completion.complete_read(buf, Err(err), read_wakers);
             }
             Self::Write {
                 writes, completion, ..
             } => {
                 drop(writes);
                 completion.complete(Err(err));
-            }
-        }
-    }
-
-    pub(super) fn fail_taking_read_waker(self, err: Error) -> Option<Waker> {
-        match self {
-            Self::Read {
-                buf, completion, ..
-            } => {
-                drop(buf);
-                completion.complete_taking_waker(Err(err))
-            }
-            Self::Write {
-                writes, completion, ..
-            } => {
-                drop(writes);
-                completion.complete(Err(err));
-                None
             }
         }
     }
@@ -305,16 +311,17 @@ impl WorkerRequest {
         let op_count = self.op_count();
         #[cfg(feature = "simulation")]
         if let Some(sim) = sim {
-            self.set_submission_seq(sim.reserve_submission_seqs(op_count));
+            self.set_submission_seq(sim.reserve_send(op_count));
         }
         #[cfg(not(feature = "simulation"))]
         let _ = &mut self;
-        tx.send(self).map_err(|_| Error::worker_disconnected())?;
-        #[cfg(feature = "simulation")]
-        if let Some(sim) = sim {
-            sim.on_send(op_count);
-        }
-        Ok(())
+        tx.send(self).map_err(|_| {
+            #[cfg(feature = "simulation")]
+            if let Some(sim) = sim {
+                sim.cancel_send(op_count);
+            }
+            Error::worker_disconnected()
+        })
     }
 }
 
