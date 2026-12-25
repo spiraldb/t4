@@ -20,7 +20,7 @@ runs:
   using: composite
   steps:
     - name: Install Nix
-      uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       with:
         # Determinate Nix 3.25.0 enables `provenance` by default (10 columns in `ValidPaths`),
         # which breaks cache-nix-action v7.0.2's hardcoded 9-column `merge.sql` on every cache
