@@ -62,20 +62,17 @@ impl<'c> ClientRead<'c> {
         let output = number.lend_output(output);
         let asked = range.clone();
         let read = number.number;
-        let (started, finish) = owner.send_calls(
-            |call| ClientFrame::StartRead {
-                call,
-                read,
-                path: Bytes::copy_from_slice(path),
-                e_tag: e_tag.to_owned(),
-                size,
-                range,
-                intent,
-                output,
-            },
-            |call| ClientFrame::Finish { call, read },
-        )?;
-        match started.await? {
+        let (started, finish) = owner.send_start_read(read, |call| ClientFrame::StartRead {
+            call,
+            read,
+            path: Bytes::copy_from_slice(path),
+            e_tag: e_tag.to_owned(),
+            size,
+            range,
+            intent,
+            output,
+        })?;
+        match started.for_read(read, reads).await? {
             OwnerFrame::Started { version, next, .. } => {
                 let read = Self {
                     number: std::sync::Arc::new(number),
@@ -102,7 +99,8 @@ impl<'c> ClientRead<'c> {
     async fn take_gets(&self, plan: ReadPlan) -> Result<Vec<FetchSpec>> {
         let read = self.number.number;
         let answer = (self.number.owner)
-            .call(|call| ClientFrame::TakeGets { call, read, plan })
+            .send_call(|call| ClientFrame::TakeGets { call, read, plan })?
+            .for_read(read, self.reads)
             .await?;
         match answer {
             OwnerFrame::Next {
@@ -126,7 +124,7 @@ impl<'c> ClientRead<'c> {
     }
 
     async fn finish(self, finish: WaitingCall) -> Result<BoxedRoundEnd<'c>> {
-        match finish.await? {
+        match finish.for_read(self.number.number, self.reads).await? {
             OwnerFrame::Retry { next, .. } => {
                 let (owner, read) = (&self.number.owner, self.number.number);
                 let finish = owner.send_deferred_call(|call| ClientFrame::Finish { call, read })?;
@@ -285,6 +283,6 @@ impl Drop for ReadNumber {
             .tell(&[ClientFrame::EndRead { read: self.number }]);
         // Release the client-side read slot only after `EndRead` is queued on the ordered socket
         // ahead of any subsequent `StartRead`.
-        self.owner.release_read();
+        self.owner.release_read(self.number);
     }
 }

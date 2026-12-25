@@ -19,12 +19,15 @@ pub enum ReadIntent {
 
 /// Hooks take `&self`: a policy brings its own state and concurrency.
 pub trait ReadPolicy: Send + Sync {
-    /// GETs covering each remote block once, within the file; they may widen, split or merge runs.
-    /// A block in flight they may cover only by racing it with more requests than it has.
+    /// GETs covering each remote block in `read` once, within the file; they may widen, split or
+    /// merge runs. Large or sparse reads are planned one bounded sub-run at a time, with widening
+    /// clamped between adjacent sub-runs. A block in flight may be covered only by racing it with
+    /// more requests than it has.
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan;
 
-    /// In shared mode, the client reader thread can call this hook. Disconnect and failover join that thread.
-    /// This hook must not wait for locks that callers hold across cache teardown or reads.
+    /// In shared mode, the task polling the read delivers its disk events in wire order; if the
+    /// caller drops or cancels the read early, remaining queued disk events are discarded without
+    /// synthesizing a terminal event.
     fn on_io(&self, event: &IoEvent<'_>);
 }
 
@@ -65,7 +68,7 @@ impl<'r> LocatedRead<'r> {
         self.file_size
     }
 
-    /// The file's bytes the read asked for, clamped to the file.
+    /// The file's bytes the read asked for within this located run, clamped to the file.
     pub fn asked(&self) -> Range<u64> {
         self.asked.clone()
     }

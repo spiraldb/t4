@@ -408,10 +408,8 @@ impl<T> CacheBuilder<T> {
         tiers.set_simulation(self.simulation.clone());
         #[cfg(unix)]
         let cache_store: Arc<dyn CacheStore> = if self.sharing {
-            let reads = Arc::clone(&reads);
             Arc::new(SharedCacheStore::open(
                 tiers,
-                reads,
                 Self::OWNER_WAIT,
                 clock.clone(),
                 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]

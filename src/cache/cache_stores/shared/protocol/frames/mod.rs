@@ -12,7 +12,7 @@ use crate::io::error::{Error, Result};
 
 /// `Hello` and `Welcome` stay the same in every version, so that peers of different versions
 /// learn each other's; a version that needs more handshake adds frames after the welcome.
-pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 7;
+pub(in crate::cache::cache_stores::shared) const PROTOCOL_VERSION: u32 = 8;
 
 /// A read's bytes come back in one frame, which holds 2 GiB, or in a span of a 1 GiB region: a
 /// client asks for no more, and its owner serves no more.
@@ -132,6 +132,7 @@ pub(in crate::cache::cache_stores::shared) enum OwnerFrame {
         read: u64,
     },
     DiskRead {
+        read: u64,
         drive: u32,
         bytes: u32,
         phase: IoPhase,
@@ -193,6 +194,18 @@ impl ClientFrame {
     const FORGET_ALL_PATHS: u8 = 12;
 
     const MAGIC: [u8; 4] = *b"t4sh";
+
+    /// A FIFO round trip independent of any read or fetch.
+    #[cfg(any(
+        feature = "object-store",
+        not(all(feature = "shuttle", any(test, t4_simulated)))
+    ))]
+    pub(in crate::cache::cache_stores::shared) fn sync_barrier(call: u64) -> Self {
+        Self::KnownSize {
+            call,
+            path: Bytes::new(),
+        }
+    }
 
     pub(in crate::cache::cache_stores::shared) fn encode(&self) -> Vec<u8> {
         match self {
@@ -439,11 +452,13 @@ impl OwnerFrame {
             }
             Self::Ended { read } => FrameWriter::numbered(Self::ENDED, *read),
             Self::DiskRead {
+                read,
                 drive,
                 bytes,
                 phase,
             } => {
                 let mut frame = FrameWriter::new(Self::DISK_READ);
+                frame.u64(*read);
                 frame.u32(*drive);
                 frame.u32(*bytes);
                 frame.phase(phase);
@@ -498,6 +513,7 @@ impl OwnerFrame {
             },
             Self::ENDED => Self::Ended { read: frame.u64()? },
             Self::DISK_READ => Self::DiskRead {
+                read: frame.u64()?,
                 drive: frame.u32()?,
                 bytes: frame.u32()?,
                 phase: frame.phase()?,
