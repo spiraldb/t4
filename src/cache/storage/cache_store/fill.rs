@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 
-use crate::cache::policy::{Admit, Tier};
+use crate::cache::policy::Admit;
 use crate::cache::read_output::{OutputFill, ReadOutput};
 use crate::cache::storage::in_flight::FetchClaim;
-use crate::cache::storage::index::{FileVersion, Location};
+use crate::cache::storage::index::FileVersion;
 use crate::cache::storage::memory::LentMemoryChunk;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, FileVersionId};
 use crate::io::aligned_buf::AlignedBuf;
@@ -161,19 +161,7 @@ impl ObjectCache {
     fn cache_landed(&self, key: BlockKey, landing: Landing<'_>) {
         match landing {
             Landing::Memory { chunk, lent } => {
-                // Published before the index names it: a read that finds the entry finds it open.
-                let reader = lent.publish(chunk, key);
-                let location = Location::Memory(reader.chunk());
-                if self.tiers.blocks.insert_if_absent(key, location) {
-                    if self.tiers.confirm_chunk_published(key, location) {
-                        self.tiers
-                            .placement
-                            .on_admit(Tier::Memory, reader.chunk(), key);
-                    }
-                } else {
-                    // Another fetch cached it first; the chunk goes back when `reader` drops.
-                    reader.unpublish();
-                }
+                self.tiers.publish_memory(&lent.publish(chunk, key), None);
             }
             Landing::Due(_) | Landing::Disk(_) | Landing::Passing(_) | Landing::Nowhere => {}
         }
@@ -548,7 +536,7 @@ mod tests {
     fn concurrent_eviction_during_cache_landed_leaves_no_stale_index_entry() {
         use crate::cache::ChunkId;
         use crate::cache::policy::{
-            BlockRead, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, VictimAction,
+            BlockRead, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, Tier, VictimAction,
         };
         use crate::io::sync::{Arc, thread};
 

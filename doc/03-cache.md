@@ -172,10 +172,22 @@ table.
    Every read hook receives the `BlockKey`, file size, path, requested range,
    optional `ReadIntent`, and `asked` flag.
 
-   Some victims cannot move to disk because of a full queue, low drive
-   headroom, or a failed write. `t4` returns those victims to the policy via
-   `on_admit`, so policies that clear tracking state on selection never leak
-   chunks.
+   CLOCK clears the occupancy bit when it selects a memory victim. The queue
+   stores the chunk and its `BlockKey` without a pin. A return to CLOCK calls
+   `on_admit` only if the same block still owns the published memory chunk.
+
+   - If the queue is full and the disk can accept a block, `t4` returns the victim.
+   - If no disk chunk is available, the victim waits for the batch result.
+     A successful batch returns the victim to CLOCK.
+   - If a closed queue rejects a victim, `t4` evicts it from memory.
+     Disk closure or low drive headroom also causes eviction.
+     If a write or log flush fails, `t4` unpublishes and evicts all memory
+     victims in the batch, even those without a disk chunk.
+     This frees memory for new blocks.
+   - If the writer panics, `t4` evicts victims still in the queue. If an active
+     batch unwinds or is canceled, `t4` returns its unresolved victims under
+     `catch_foreign_unwind`. If the policy panics, `t4` evicts the block
+     with `drop_memory_block`.
 
    In memory-only mode (`disk_chunks() == None`), `Admit::Disk` degrades to
    `Admit::Discard` and `VictimAction::ToDisk` degrades to `VictimAction::Drop`.
@@ -209,9 +221,14 @@ table.
    Each tier has a `ChunkTable` indexed by `ChunkId` that stores each chunk's
    owner (`BlockKey`) and active holder count. Holders include zero-copy
    `PinnedMemorySlice` references, readers, writers, and in-flight I/O. A chunk
-   returns to the free bitmap only when its holder count reaches zero. Eviction
-   and promotion update `BlockTable` conditionally (`BlockTable::replace_if`,
-   `BlockTable::remove_if`) so stale operations never overwrite newer entries.
+   returns to the free bitmap only when its holder count reaches zero.
+
+   A fill inserts a block only if the key is absent. A move replaces only the
+   pinned source. If the index rejects the destination, `t4` unpublishes it.
+   Otherwise, `t4` unpublishes the displaced source and checks the destination
+   before it releases the pin. If eviction already closed the destination,
+   `t4` removes the entry only if it still names that chunk. If the cache uses
+   a log, `t4` releases the log lock before it calls the policy.
 
 ### Persistence
 
