@@ -2405,6 +2405,25 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
             assert_ne!(mismatch.version().id(), old_id);
             assert!(lease.is_some());
             drop(lease);
+
+            // Overlapping cold reads across an overwrite (`r1` < `r2`): `r1` settling first must
+            // keep `r2` staged so `r2` subsequently commits, replaces `r1`, and retires `r1`'s blocks.
+            policy.set_admit(Admit::Memory);
+            let (r1, lease1) = cache
+                .resolve_provisional(b"over", Some("v1"), 4096)
+                .unwrap();
+            let (r2, lease2) = cache.resolve_provisional(b"over", Some("v2"), MIB).unwrap();
+            assert!(r1.version().id() < r2.version().id());
+            lease1.unwrap().commit();
+            read_through(&cache, &r1, &bytes[..4096], 0..4096);
+            assert!(location(&cache, &r1, 0).is_some());
+            lease2.unwrap().commit();
+            read_through(&cache, &r2, &bytes, 0..MIB);
+            assert_eq!(location(&cache, &r1, 0), None);
+            assert_eq!(
+                cache.tiers.paths.find(b"over", "v2", MIB),
+                Some(r2.version())
+            );
             cache.check_at_rest().unwrap();
         }
 

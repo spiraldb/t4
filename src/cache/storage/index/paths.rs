@@ -519,33 +519,40 @@ impl ProvisionalVersions {
         });
     }
 
-    fn forget_with(
+    fn retire_matching(
         &mut self,
         path: &[u8],
-        scope: PathRetirement<'_>,
+        mut matches: impl FnMut(&FileEntry) -> bool,
         mut on_retired: impl FnMut(FileVersionId),
     ) {
         self.note_mutation(path);
-        if self.entries.is_empty() {
-            return;
-        }
-        if matches!(scope, PathRetirement::All) {
-            if let Some(entries) = self.entries.remove(path) {
-                for staged in entries {
-                    on_retired(staged.entry.id);
-                }
-            }
-            return;
-        }
         self.update_path(path, |entries| {
             entries.retain(|staged| {
-                let drop_it = scope.matches(&staged.entry);
+                let drop_it = matches(&staged.entry);
                 if drop_it {
                     on_retired(staged.entry.id);
                 }
                 !drop_it
             });
         });
+    }
+
+    fn forget_with(
+        &mut self,
+        path: &[u8],
+        scope: PathRetirement<'_>,
+        on_retired: impl FnMut(FileVersionId),
+    ) {
+        self.retire_matching(path, |entry| scope.matches(entry), on_retired);
+    }
+
+    fn retire_before(
+        &mut self,
+        path: &[u8],
+        newer_id: FileVersionId,
+        on_retired: impl FnMut(FileVersionId),
+    ) {
+        self.retire_matching(path, |entry| entry.id < newer_id, on_retired);
     }
 
     #[cfg(any(unix, test, feature = "object-store"))]
@@ -809,7 +816,7 @@ impl PathTable {
         Ok((version, true))
     }
 
-    /// The first successful fetch publishes its version and retires all competitors.
+    /// The first successful fetch publishes its version and retires older competitors.
     pub(in crate::cache::storage) fn commit_provisional(
         &self,
         path: &[u8],
@@ -835,7 +842,7 @@ impl PathTable {
             || (taken, true),
         );
         if committed {
-            provisional.forget_with(path, PathRetirement::All, |id| retired.push(id));
+            provisional.retire_before(path, version.id(), |id| retired.push(id));
         }
         (committed, retired)
     }
@@ -1229,14 +1236,21 @@ mod tests {
             assert!(!table.commit_provisional(b"a", "v1", v1_a).0);
             assert_eq!(table.find(b"a", "v2", 200), Some(v2));
 
-            // Staging genuinely new `v3` and committing replaces `v2` once bytes land.
+            // Staging genuinely new `v3` and committing replaces `v2` and retires older staged
+            // competitors (`older.id() < v3.id()`) while preserving newer concurrent cold reads
+            // (`newer.id() > v3.id()`) so causal overwrites still advance when `newer` settles.
+            let (older, _) = table.stage_read(b"a", "older", 150).unwrap();
+            let (v3_pre, is_prov) = table.stage_read(b"a", "v3_pre", 250).unwrap();
+            assert!(is_prov);
             let (v3, is_prov) = table.stage_read(b"a", "v3", 300).unwrap();
             assert!(is_prov);
-            let (competitor, _) = table.stage_read(b"a", "late", 700).unwrap();
+            let (committed, retired) = table.commit_provisional(b"a", "v3_pre", v3_pre);
+            assert!(committed);
+            assert_eq!(retired.as_slice(), &[v2.id(), older.id()]);
+            assert!(!table.commit_provisional(b"a", "older", older).0);
             let (committed, retired) = table.commit_provisional(b"a", "v3", v3);
             assert!(committed);
-            assert_eq!(retired.as_slice(), &[v2.id(), competitor.id()]);
-            assert!(!table.commit_provisional(b"a", "late", competitor).0);
+            assert_eq!(retired.as_slice(), &[v3_pre.id()]);
             assert!(!table.commit_provisional(b"a", "v3", v3).0);
             assert_eq!(table.find(b"a", "v3", 300), Some(v3));
             #[cfg(any(unix, feature = "object-store"))]
