@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(sim.pending_io_count(), 2);
         assert!(sim.has_pending_work());
         assert!(write.as_mut().poll(&mut cx).is_pending());
-        sim.step();
+        assert!(sim.step());
         assert!(matches!(write.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
         assert_eq!(sim.pending_io_count(), 0);
         assert!(!sim.has_pending_work());

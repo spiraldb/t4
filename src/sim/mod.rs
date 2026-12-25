@@ -510,14 +510,16 @@ impl SimIoWorkerSlot {
             .store(backend.total_pending_ops(), Ordering::Release);
     }
 
-    fn intake(&self) {
+    fn intake(&self) -> bool {
         let Some(mut backend) = self.slot.checkout() else {
-            return;
+            return false;
         };
         let mut deferred = Vec::new();
         self.sync_backend(&mut backend, &mut deferred);
         self.slot.checkin(backend);
+        let completed = !deferred.is_empty();
         Self::complete_deferred(deferred);
+        completed
     }
 
     fn inflight_seqs(&self) -> Vec<u64> {
@@ -707,7 +709,7 @@ impl SimCore {
     }
 
     pub(crate) fn step(&self) -> bool {
-        self.intake_all_workers();
+        let intaked_completions = self.intake_all_workers();
 
         // Advance a cooperative DiskWriter first when it has a ready batch or a woken batch future,
         // so its write submissions enter SimDriver before I/O completion ordering runs.
@@ -719,7 +721,7 @@ impl SimCore {
             }
         }
 
-        self.step_one_io()
+        self.step_one_io() || intaked_completions
     }
 
     pub(crate) fn run_until_idle(&self) -> usize {
@@ -738,8 +740,8 @@ impl SimCore {
     /// Safe to invoke from inside `FileReadTask::poll` / `FileWriteTask::poll` in auto mode.
     pub(crate) fn drain_io_workers(&self) {
         self.run_bounded("drain_io_workers", || {
-            self.intake_all_workers();
-            self.step_one_io()
+            let intaked_completions = self.intake_all_workers();
+            self.step_one_io() || intaked_completions
         });
     }
 
@@ -772,10 +774,12 @@ impl SimCore {
         chosen_slot.execute_at(chosen_index)
     }
 
-    fn intake_all_workers(&self) {
+    fn intake_all_workers(&self) -> bool {
+        let mut completed = false;
         for slot in self.snapshot_workers() {
-            slot.intake();
+            completed |= slot.intake();
         }
+        completed
     }
 
     fn snapshot_workers(&self) -> Vec<Arc<SimIoWorkerSlot>> {
