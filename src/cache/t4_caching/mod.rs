@@ -588,7 +588,7 @@ impl<B> Cache<B> {
     #[cfg(all(feature = "__fuzz", feature = "object-store"))]
     fn check_at_rest(&self) -> Result<Vec<(Tier, ChunkId)>, String> {
         match self.cache_store.owned() {
-            Some(cache) => cache.check_at_rest(),
+            Some(cache) => cache.check_at_rest().map_err(|error| error.to_string()),
             None => Err("a client holds no cache: its owner does".to_owned()),
         }
     }

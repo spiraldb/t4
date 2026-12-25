@@ -17,8 +17,8 @@ use vstd::prelude::*;
 use super::write_staging::StagedWrite;
 use crate::cache::bounded_path_map::ObservedPathMap;
 use crate::cache::cache_stores::CacheStore;
-use crate::cache::storage::{AdmissionTickets, FileVersion, PathRetirement};
-use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::cache::storage::{AdmissionGate, AdmissionTickets, FileVersion, PathRetirement};
+use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 /// What one answer of the store told of a file.
@@ -399,11 +399,7 @@ impl ObservationFence {
 pub(super) struct KnownFiles {
     metas: ObservedPathMap<KnownEntry>,
     cache_store: Weak<dyn CacheStore>,
-    writes: Mutex<AdmissionTickets>,
-    /// Number of active `WriteAdmissionGuard`s in flight, modified strictly under `writes`; `0`
-    /// lets duplicate metadata answers take the lock-free fast path without missing ticket
-    /// revocations.
-    active_admissions: AtomicUsize,
+    writes: AdmissionGate,
     /// A write, removal, or compatible error on a caller hint advances this counter
     /// under `writes`. Cold probes share the counter across all paths.
     epoch: AtomicU64,
@@ -414,8 +410,7 @@ impl KnownFiles {
         Self {
             metas: ObservedPathMap::new_observed(capacity),
             cache_store,
-            writes: Mutex::new(AdmissionTickets::default()),
-            active_admissions: AtomicUsize::new(0),
+            writes: AdmissionGate::default(),
             epoch: AtomicU64::new(0),
         }
     }
@@ -519,7 +514,7 @@ impl KnownFiles {
         before: &KnownBeforeSnapshot,
     ) -> bool {
         let key = Self::key(location);
-        if self.active_admissions.load(Ordering::SeqCst) == 0
+        if self.writes.no_active_admissions()
             && self.metas.read(key, |entry| {
                 entry.tells_nothing_new(|file| file.tells_as_much_as_answer(location, answer))
             }) == Some(true)
@@ -534,7 +529,7 @@ impl KnownFiles {
     /// The observation fence rejects late answers after a contradiction or eviction.
     pub(super) fn remember(&self, told: &Arc<KnownFile>, before: &KnownBeforeSnapshot) {
         let key = Self::key(&told.meta.location);
-        if self.active_admissions.load(Ordering::SeqCst) == 0
+        if self.writes.no_active_admissions()
             && self.metas.read(key, |entry| {
                 entry.tells_nothing_new(|file| file.tells_as_much(told))
             }) == Some(true)
@@ -546,7 +541,7 @@ impl KnownFiles {
 
     fn remember_slow(&self, told: &Arc<KnownFile>, before: &KnownBeforeSnapshot) -> bool {
         let key = Self::key(&told.meta.location);
-        let mut writes = self.lock_writes();
+        let mut writes = self.writes.lock();
         writes.note_mutation(key);
         let mut installed_file = None;
         let mut promoted_listed = None;
@@ -635,7 +630,7 @@ impl KnownFiles {
     }
 
     pub(super) fn remember_listed(&self, file: Arc<KnownFile>) -> Arc<KnownFile> {
-        let writes = self.lock_writes();
+        let writes = self.writes.lock();
         let key = Self::key(&file.meta.location);
         let kept = self.metas.read(key, |entry| match entry {
             KnownEntry::Verified { file: kept, .. } => Some(Arc::clone(kept)),
@@ -659,13 +654,13 @@ impl KnownFiles {
         location: &'a Path,
     ) -> WriteAdmissionGuard<'a> {
         let key = Self::key(location);
-        let mut writes = self.lock_writes();
+        let mut writes = self.writes.lock();
         let ticket = writes.begin(key);
         let cache_ticket = self
             .cache_store
             .upgrade()
             .and_then(|store| store.begin_write_admission(key).map(|ct| (store, ct)));
-        self.active_admissions.fetch_add(1, Ordering::SeqCst);
+        self.writes.started(&writes);
         drop(writes);
         WriteAdmissionGuard {
             known: self,
@@ -686,7 +681,7 @@ impl KnownFiles {
         size: u64,
     ) -> Option<FileVersion> {
         let key = Self::key(location);
-        let mut writes = self.lock_writes();
+        let mut writes = self.writes.lock();
         let ticket_current = writes.complete(key, ticket);
         let removed = self.change_meta(&writes, key, None);
         let version = match (ticket_current, cache_ticket) {
@@ -704,7 +699,7 @@ impl KnownFiles {
             self.retire_cache_paths(Some((key, PathRetirement::All)));
         }
         self.epoch.fetch_add(1, Ordering::Release);
-        self.active_admissions.fetch_sub(1, Ordering::SeqCst);
+        self.writes.finished(&writes);
         drop(writes);
         drop(removed);
         version
@@ -742,7 +737,7 @@ impl KnownFiles {
     }
 
     fn forget_write(&self, location: &Path, retirement: Option<PathRetirement<'_>>) {
-        let mut writes = self.lock_writes();
+        let mut writes = self.writes.lock();
         let removed = self.apply_path_invalidation(
             &mut writes,
             Self::key(location),
@@ -754,7 +749,7 @@ impl KnownFiles {
     }
 
     fn forget_in_flight<'p>(&self, clear_all: bool, paths: impl IntoIterator<Item = &'p Path>) {
-        let mut writes = self.lock_writes();
+        let mut writes = self.writes.lock();
         if clear_all {
             writes.note_clear_all();
             self.metas.retain(|_, _| false);
@@ -830,7 +825,7 @@ impl KnownFiles {
             _ => PathRetirement::All,
         };
         let key = Self::key(location);
-        let mut writes = self.lock_writes();
+        let mut writes = self.writes.lock();
         let kept_state = self.metas.read(key, |entry| {
             let failed = conditions.check_preconditions(&entry.file().meta).err();
             let stale = failed.map(|failed| discriminant(&failed)) != Some(discriminant(error));
@@ -950,10 +945,6 @@ impl KnownFiles {
         if let Some(store) = self.cache_store.upgrade() {
             store.sync_forgets().await;
         }
-    }
-
-    fn lock_writes(&self) -> MutexGuard<'_, AdmissionTickets> {
-        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(all(unix, test))]
@@ -1161,8 +1152,8 @@ impl Drop for WriteAdmissionGuard<'_> {
         if let Some((store, _)) = self.cache_ticket.take() {
             store.cancel_write_admission(self.key);
         }
-        let mut writes = self.known.lock_writes();
-        self.known.active_admissions.fetch_sub(1, Ordering::SeqCst);
+        let mut writes = self.known.writes.lock();
+        self.known.writes.finished(&writes);
         writes.cancel(self.key);
     }
 }
@@ -1484,7 +1475,7 @@ mod unit_tests {
                     .finish_write_admission(&valid_path, &store, ticket, cache_ticket, "ok-v1", 64)
                     .is_some()
             );
-            assert_eq!(known.active_admissions.load(Ordering::SeqCst), 0);
+            assert!(known.writes.no_active_admissions());
         });
     }
 
@@ -1642,7 +1633,7 @@ mod shuttle_unit_tests {
                 let reader_v1 = Arc::clone(&v1);
                 let reader_path = path.clone();
                 let reader = shuttle::thread::spawn(move || {
-                    if reader_known.active_admissions.load(Ordering::SeqCst) == 0 {
+                    if reader_known.writes.no_active_admissions() {
                         assert!(
                             !reader_v1.is_live_verified(),
                             "zero admissions must imply retirement of v1"

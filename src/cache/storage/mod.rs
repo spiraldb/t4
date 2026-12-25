@@ -21,9 +21,12 @@ pub(in crate::cache) use cache_store::{
 #[cfg(unix)]
 pub(in crate::cache) use in_flight::WaitDeadline;
 pub(in crate::cache) use in_flight::WaitTimer;
-#[cfg(feature = "object-store")]
-pub(in crate::cache) use index::AdmissionTickets;
 #[cfg(unix)]
 pub(in crate::cache) use index::PathRetirementScope;
+#[cfg(feature = "object-store")]
+pub(in crate::cache) use index::{AdmissionGate, AdmissionTickets};
 pub(in crate::cache) use index::{FileVersion, PathRetirement, PathTable};
 pub(in crate::cache) use persistence::PersistenceLog;
+
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+pub(in crate::cache) use cache_store::AtRestError;

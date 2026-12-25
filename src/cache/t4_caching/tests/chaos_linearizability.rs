@@ -80,8 +80,8 @@ impl ChaosYield {
 
 /// Precomputed self-identifying payloads across paths and version indices.
 ///
-/// Every 8-byte word at `offset = 8 * word_idx` encodes `(path_idx, catalog_ver, word_idx)` so any
-/// slice of >= 16 bytes identifies its exact `(path_idx, catalog_ver)` in O(1) and checks the full
+/// Every 8-byte word at `offset = 8 * word_idx` encodes `(path_idx, version_index, word_idx)` so any
+/// slice of >= 16 bytes identifies its exact `(path_idx, version_index)` in O(1) and checks the full
 /// byte range against torn or mixed-version reads.
 struct VersionCatalog {
     paths: Vec<Path>,
@@ -101,28 +101,31 @@ impl VersionCatalog {
         for path_idx in 0..Self::NUM_PATHS {
             let mut per_path = Vec::with_capacity(Self::MAX_VERSIONS + 1);
             per_path.push(Bytes::new());
-            for catalog_ver in 1..=Self::MAX_VERSIONS {
-                let len = Self::SIZES[(path_idx + catalog_ver) % Self::SIZES.len()];
-                per_path.push(Self::encode_payload(path_idx, catalog_ver as u16, len));
+            for version_index in 1..=Self::MAX_VERSIONS {
+                let len = Self::SIZES[(path_idx + version_index) % Self::SIZES.len()];
+                per_path.push(Self::encode_payload(path_idx, version_index as u16, len));
             }
             versions.push(per_path);
         }
         Arc::new(Self { paths, versions })
     }
 
-    fn encode_payload(path_idx: usize, catalog_ver: u16, len: usize) -> Bytes {
+    fn encode_payload(path_idx: usize, version_index: u16, len: usize) -> Bytes {
         debug_assert_eq!(len % 8, 0);
         let mut buf = Vec::with_capacity(len);
-        let ver_bytes = catalog_ver.to_le_bytes();
+        let version_bytes = version_index.to_le_bytes();
         for word_idx in 0..(len / 8) {
             let word = word_idx as u32;
             let w = word.to_le_bytes();
-            let check_lo = (path_idx as u8).wrapping_mul(37).wrapping_add(ver_bytes[0]) ^ w[0];
-            let check_hi = ver_bytes[1].wrapping_mul(53).wrapping_add(w[1]) ^ w[2];
+            let check_lo = (path_idx as u8)
+                .wrapping_mul(37)
+                .wrapping_add(version_bytes[0])
+                ^ w[0];
+            let check_hi = version_bytes[1].wrapping_mul(53).wrapping_add(w[1]) ^ w[2];
             buf.extend_from_slice(&[
                 path_idx as u8,
-                ver_bytes[0],
-                ver_bytes[1],
+                version_bytes[0],
+                version_bytes[1],
                 w[0],
                 w[1],
                 w[2],
@@ -143,11 +146,11 @@ impl VersionCatalog {
             .position(|candidate| candidate == location)
     }
 
-    fn payload(&self, path_idx: usize, catalog_ver: usize) -> &Bytes {
-        &self.versions[path_idx][catalog_ver]
+    fn payload(&self, path_idx: usize, version_index: usize) -> &Bytes {
+        &self.versions[path_idx][version_index]
     }
 
-    fn decode_catalog_version(&self, path_idx: usize, range_start: u64, slice: &[u8]) -> PayloadId {
+    fn decode_payload_id(&self, path_idx: usize, range_start: u64, slice: &[u8]) -> PayloadId {
         assert!(
             slice.len() >= 16,
             "chaos read slices are >= 16 bytes so an aligned 8-byte word is always covered"
@@ -155,19 +158,19 @@ impl VersionCatalog {
         let align_pad = ((8 - (range_start % 8)) % 8) as usize;
         let word = &slice[align_pad..align_pad + 8];
         let decoded_path = usize::from(word[0]);
-        let decoded_ver = usize::from(u16::from_le_bytes([word[1], word[2]]));
+        let decoded_version = usize::from(u16::from_le_bytes([word[1], word[2]]));
         assert!(
             decoded_path < Self::NUM_PATHS,
             "invalid source path for {path_idx}"
         );
         assert!(
-            (1..=Self::MAX_VERSIONS).contains(&decoded_ver),
-            "corrupted catalog version tag {decoded_ver} at offset {range_start} for path {path_idx}"
+            (1..=Self::MAX_VERSIONS).contains(&decoded_version),
+            "corrupted catalog version tag {decoded_version} at offset {range_start} for path {path_idx}"
         );
         // Copies preserve the source word. The destination history must include this payload.
         PayloadId {
             path_idx: decoded_path,
-            version: decoded_ver,
+            version: decoded_version,
         }
     }
 
@@ -178,8 +181,8 @@ impl VersionCatalog {
         actual: &[u8],
     ) -> PayloadId {
         let range_start = requested_range.as_ref().map_or(0, |r| r.start);
-        let catalog_ver = self.decode_catalog_version(path_idx, range_start, actual);
-        let expected_full = self.payload(catalog_ver.path_idx, catalog_ver.version);
+        let payload_id = self.decode_payload_id(path_idx, range_start, actual);
+        let expected_full = self.payload(payload_id.path_idx, payload_id.version);
         let start = usize::try_from(range_start).expect("offset fits usize");
         let expected_end = match requested_range {
             Some(req) => usize::try_from(req.end)
@@ -191,33 +194,33 @@ impl VersionCatalog {
         assert_eq!(
             actual.len(),
             expected_len,
-            "truncated or oversized slice on path {path_idx} catalog_ver {catalog_ver:?}: got {} bytes, expected {expected_len}",
+            "truncated or oversized slice on path {path_idx} payload_id {payload_id:?}: got {} bytes, expected {expected_len}",
             actual.len()
         );
         let end = start + actual.len();
         assert_eq!(
             actual,
             &expected_full[start..end],
-            "torn or corrupted bytes in {start}..{end} for path {path_idx} catalog_ver {catalog_ver:?}"
+            "torn or corrupted bytes in {start}..{end} for path {path_idx} payload_id {payload_id:?}"
         );
-        catalog_ver
+        payload_id
     }
 
     fn verify_ranges(&self, path_idx: usize, ranges: &[Range<u64>], slices: &[Bytes]) -> PayloadId {
         assert_eq!(ranges.len(), slices.len());
-        let mut common_ver = None;
+        let mut common_payload = None;
         for (req, slice) in ranges.iter().zip(slices) {
-            let ver = self.verify_slice(path_idx, Some(req.clone()), slice);
-            if let Some(first_ver) = common_ver {
+            let payload_id = self.verify_slice(path_idx, Some(req.clone()), slice);
+            if let Some(first_payload) = common_payload {
                 assert_eq!(
-                    ver, first_ver,
-                    "get_ranges mixed catalog versions {first_ver:?} and {ver:?} on path {path_idx}"
+                    payload_id, first_payload,
+                    "get_ranges mixed catalog versions {first_payload:?} and {payload_id:?} on path {path_idx}"
                 );
             } else {
-                common_ver = Some(ver);
+                common_payload = Some(payload_id);
             }
         }
-        common_ver.expect("non-empty ranges")
+        common_payload.expect("non-empty ranges")
     }
 }
 
@@ -249,7 +252,7 @@ struct PathHistory {
     last_get_seq: Option<u64>,
     current_seq: Option<u64>,
     last_origin: Option<MutationOrigin>,
-    next_catalog_ver: usize,
+    next_version_index: usize,
     by_seq: BTreeMap<u64, VersionRecord>,
     retired_below_byte_seq: u64,
     retired_below_meta_seq: [u64; LinearizabilityOracle::MAX_ACTORS],
@@ -283,11 +286,11 @@ impl LinearizabilityOracle {
 
     fn allocate_next_payload(&self, path_idx: usize) -> (usize, Bytes) {
         let mut hist = self.lock_path(path_idx);
-        hist.next_catalog_ver = (hist.next_catalog_ver % VersionCatalog::MAX_VERSIONS) + 1;
-        let catalog_ver = hist.next_catalog_ver;
+        hist.next_version_index = (hist.next_version_index % VersionCatalog::MAX_VERSIONS) + 1;
+        let version_index = hist.next_version_index;
         drop(hist);
-        let bytes = self.catalog().payload(path_idx, catalog_ver).clone();
-        (catalog_ver, bytes)
+        let bytes = self.catalog().payload(path_idx, version_index).clone();
+        (version_index, bytes)
     }
 
     fn highest_seq(&self, path_idx: usize) -> u64 {
@@ -386,16 +389,10 @@ impl LinearizabilityOracle {
         floor_byte_seq: u64,
         context: &str,
     ) {
-        let catalog_ver = self
+        let payload_id = self
             .catalog()
             .verify_slice(path_idx, requested_range, bytes);
-        self.verify_payload(
-            path_idx,
-            catalog_ver,
-            expected_etag,
-            floor_byte_seq,
-            context,
-        );
+        self.verify_payload(path_idx, payload_id, expected_etag, floor_byte_seq, context);
     }
 
     fn verify_payload(
@@ -426,8 +423,8 @@ impl LinearizabilityOracle {
         floor_byte_seq: u64,
         context: &str,
     ) {
-        let catalog_ver = self.catalog().verify_ranges(path_idx, ranges, slices);
-        self.verify_payload(path_idx, catalog_ver, None, floor_byte_seq, context);
+        let payload_id = self.catalog().verify_ranges(path_idx, ranges, slices);
+        self.verify_payload(path_idx, payload_id, None, floor_byte_seq, context);
     }
 
     fn verify_meta(&self, idx: usize, meta: &ObjectMeta, floor: u64, context: &str) -> Attributes {
@@ -790,13 +787,11 @@ impl ChaosObjectStore {
                 .get_opts(location, GetOptions::new().with_head(true))
                 .now_or_never()
                 .expect("InMemory head is immediate")?;
-            let catalog_ver = oracle
-                .catalog()
-                .decode_catalog_version(path_idx, 0, &sample);
+            let payload_id = oracle.catalog().decode_payload_id(path_idx, 0, &sample);
             oracle.record_store_put(
                 path_idx,
                 VersionRecord {
-                    payload: catalog_ver,
+                    payload: payload_id,
                     meta: answer.meta,
                     attributes: answer.attributes,
                 },
@@ -1279,7 +1274,7 @@ impl AtRestCheck {
                 Ok(_) => return,
                 // A read cancelled mid-flight (`cancel_after_polls`) leaves its `AlignedBuf`
                 // (`OwnedChunkHold`) in `BackendLoop` until the driver finishes the read.
-                Err(error) if error.ends_with(" is held") => {
+                Err(error) if error.is_transient_chunk_hold() => {
                     #[cfg(feature = "shuttle")]
                     thread::yield_now();
                     #[cfg(not(feature = "shuttle"))]
@@ -1655,6 +1650,60 @@ struct RetainedRead {
     original: VersionRecord,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChaosOp {
+    Get,
+    ConditionalRead,
+    GetRange,
+    GetRanges,
+    Head,
+    List,
+    OpenAndRead,
+    ReadListed,
+    Put,
+    Delete,
+    WriteBehind,
+    DeleteBehind,
+    CancelMidPoll,
+    Copy,
+    Retain,
+    TimestampRead,
+    ChangeEncoding,
+    RaceCallerHints,
+    ResumeRetained,
+}
+
+impl ChaosOp {
+    // Preserve the operation order for replay of workload seeds.
+    const RANDOM: [Self; 17] = [
+        Self::Get,
+        Self::ConditionalRead,
+        Self::GetRange,
+        Self::GetRanges,
+        Self::Head,
+        Self::List,
+        Self::OpenAndRead,
+        Self::ReadListed,
+        Self::Put,
+        Self::Delete,
+        Self::WriteBehind,
+        Self::DeleteBehind,
+        Self::CancelMidPoll,
+        Self::Copy,
+        Self::Retain,
+        Self::TimestampRead,
+        Self::ChangeEncoding,
+    ];
+
+    fn from_random_index(index: usize) -> Self {
+        Self::RANDOM[index]
+    }
+
+    fn touches_other_paths(self) -> bool {
+        matches!(self, Self::List | Self::CancelMidPoll | Self::Copy)
+    }
+}
+
 struct ChaosWorker {
     retained: Option<RetainedRead>,
     worker_id: usize,
@@ -1891,15 +1940,15 @@ impl ChaosWorker {
         // Start on one path so even short schedules race a cold HEAD and LIST
         // against caller hints and conditional responses. Other workers then mix in writes.
         let (path_idx, op) = match (step, self.worker_id) {
-            (0, 0) => (0, 5),
-            (0, 1) => (0, 4),
-            (0, 2) => (0, 17),
+            (0, 0) => (0, ChaosOp::List),
+            (0, 1) => (0, ChaosOp::Head),
+            (0, 2) => (0, ChaosOp::RaceCallerHints),
             _ if self.retained.is_some() && self.rng.chance(3, 4) => {
-                (self.retained.as_ref().unwrap().idx, 18)
+                (self.retained.as_ref().unwrap().idx, ChaosOp::ResumeRetained)
             }
             _ => (
                 (self.rng.below(VersionCatalog::NUM_PATHS) + step) % VersionCatalog::NUM_PATHS,
-                self.rng.below(17),
+                ChaosOp::from_random_index(self.rng.below(ChaosOp::RANDOM.len())),
             ),
         };
         let path = self.oracle.catalog().path(path_idx).clone();
@@ -1908,14 +1957,14 @@ impl ChaosWorker {
         // Track overlap without serialization. Lists and copies can affect other paths.
         let touched = || {
             (0..VersionCatalog::NUM_PATHS)
-                .filter(|&idx| idx == path_idx || matches!(op, 5 | 12 | 13))
+                .filter(|&idx| idx == path_idx || op.touches_other_paths())
         };
         for idx in touched() {
             self.oracle.enter_step(idx);
         }
         match op {
-            // 0: Full `get`
-            0 => {
+            // Full `get`
+            ChaosOp::Get => {
                 let (floor_bytes, floor_meta) = self.oracle.floors(actor_id, path_idx);
                 let res = self.exec.drive(async {
                     let ans = store.get(&path).await?;
@@ -1937,7 +1986,7 @@ impl ChaosWorker {
                     Self::assert_allowed_transient_error(res.unwrap_err());
                 }
             }
-            1 => {
+            ChaosOp::ConditionalRead => {
                 self.conditional_read(
                     store,
                     actor_id,
@@ -1951,8 +2000,8 @@ impl ChaosWorker {
                     ][self.rng.below(3)],
                 );
             }
-            // 2: `get_range` (including ranges crossing 1 MiB when file is multi-block)
-            2 => {
+            // `get_range` (including ranges crossing 1 MiB when file is multi-block)
+            ChaosOp::GetRange => {
                 let (floor_bytes, _) = self.oracle.floors(actor_id, path_idx);
                 let range = match self.rng.below(4) {
                     0 => 64..2048,
@@ -1985,8 +2034,8 @@ impl ChaosWorker {
                     Err(err) => Self::assert_allowed_transient_error(err),
                 }
             }
-            // 3: `get_ranges` across two sub-ranges
-            3 => {
+            // `get_ranges` across two sub-ranges
+            ChaosOp::GetRanges => {
                 let (floor_bytes, _) = self.oracle.floors(actor_id, path_idx);
                 let ranges = [0..256, 4096..4608];
                 let res = self.exec.drive(store.get_ranges(&path, &ranges));
@@ -2003,9 +2052,9 @@ impl ChaosWorker {
                     Err(err) => Self::assert_allowed_transient_error(err),
                 }
             }
-            4 => self.head(store, actor_id, path_idx),
-            // 5: `list` (and occasionally `list_with_delimiter`)
-            5 => {
+            ChaosOp::Head => self.head(store, actor_id, path_idx),
+            // `list` (and occasionally `list_with_delimiter`)
+            ChaosOp::List => {
                 let floors: [u64; VersionCatalog::NUM_PATHS] =
                     std::array::from_fn(|idx| self.oracle.floors(actor_id, idx).1);
                 if self.rng.chance(1, 3) {
@@ -2036,8 +2085,8 @@ impl ChaosWorker {
                     }
                 }
             }
-            // 6: `open` + `FileHandle::read`
-            6 => {
+            // `open` + `FileHandle::read`
+            ChaosOp::OpenAndRead => {
                 let (floor_bytes, floor_meta) = self.oracle.floors(actor_id, path_idx);
                 let res = self.exec.drive(async {
                     let handle = store.open(&path).await?;
@@ -2066,16 +2115,16 @@ impl ChaosWorker {
                     Err(err) => Self::assert_allowed_transient_error(err),
                 }
             }
-            7 => {
+            ChaosOp::ReadListed => {
                 let (floor, _) = self.oracle.floors(actor_id, path_idx);
                 let hint = self.oracle.pick_known_meta(path_idx, self.rng.chance(1, 2));
                 self.read_handle(&store.open_listed(hint), path_idx, floor);
             }
-            // 8: Local `store.put` (with attributes half the time)
-            8 => {
+            // Local `store.put` (with attributes half the time)
+            ChaosOp::Put => {
                 let seq_before = self.oracle.highest_seq(path_idx);
-                let (catalog_ver, payload) = self.oracle.allocate_next_payload(path_idx);
-                let opts: PutOptions = if catalog_ver.is_multiple_of(2) {
+                let (version_index, payload) = self.oracle.allocate_next_payload(path_idx);
+                let opts: PutOptions = if version_index.is_multiple_of(2) {
                     Attributes::from_iter([(
                         Attribute::ContentEncoding,
                         if self.worker_id.is_multiple_of(2) {
@@ -2094,24 +2143,24 @@ impl ChaosWorker {
                 self.oracle
                     .note_completed_local_mutation(actor_id, path_idx, seq_before);
             }
-            // 9: Local `store.delete`
-            9 => {
+            // Local `store.delete`
+            ChaosOp::Delete => {
                 let seq_before = self.oracle.highest_seq(path_idx);
                 let _ = self.exec.drive(store.delete(&path));
                 self.oracle
                     .note_completed_local_mutation(actor_id, path_idx, seq_before);
             }
-            // 10: External `write_behind`
-            10 => {
+            // External `write_behind`
+            ChaosOp::WriteBehind => {
                 let (_, payload) = self.oracle.allocate_next_payload(path_idx);
                 self.chaos.write_behind(&path, payload);
             }
-            // 11: External `delete_behind`
-            11 => {
+            // External `delete_behind`
+            ChaosOp::DeleteBehind => {
                 self.chaos.delete_behind(&path);
             }
-            // 12: Mid-poll `cancel_after_polls(1..=3)` under `HostileExecutor` task lock
-            12 => {
+            // Mid-poll `cancel_after_polls(1..=3)` under `HostileExecutor` task lock
+            ChaosOp::CancelMidPoll => {
                 let polls = 1 + self.rng.below(3);
                 let (floor_bytes, _) = self.oracle.floors(actor_id, path_idx);
                 if self.rng.chance(2, 3) {
@@ -2134,15 +2183,15 @@ impl ChaosWorker {
                         .cancel_after_polls(store.list(None).try_collect::<Vec<_>>(), polls);
                 }
             }
-            13 => {
+            ChaosOp::Copy => {
                 let to = (path_idx + 1 + self.rng.below(VersionCatalog::NUM_PATHS - 1))
                     % VersionCatalog::NUM_PATHS;
                 self.copy(store, actor_id, path_idx, to);
             }
-            14 => self.retain(store, actor_id, path_idx),
-            15 => self.timestamp_read(store, actor_id, path_idx),
-            16 => self.chaos.change_encoding(path_idx),
-            17 => {
+            ChaosOp::Retain => self.retain(store, actor_id, path_idx),
+            ChaosOp::TimestampRead => self.timestamp_read(store, actor_id, path_idx),
+            ChaosOp::ChangeEncoding => self.chaos.change_encoding(path_idx),
+            ChaosOp::RaceCallerHints => {
                 let (_, payload) = self.oracle.allocate_next_payload(0);
                 self.chaos
                     .write_behind(self.oracle.catalog().path(0), payload);
@@ -2171,11 +2220,10 @@ impl ChaosWorker {
                 }
                 self.head(store, actor_id, path_idx);
             }
-            18 => {
+            ChaosOp::ResumeRetained => {
                 let retained = self.retained.take().unwrap();
                 self.resume(store, actor_id, retained);
             }
-            _ => unreachable!(),
         }
         for idx in touched() {
             self.oracle.leave_step(idx);
@@ -2433,7 +2481,7 @@ fn chaos_proxy_contract_violations_and_mid_stream_errors_never_poison_cache() {
                 .expect("fault-free read after proxy errors must succeed");
             assert_eq!(clean_v1, v1);
             assert_eq!(
-                catalog.decode_catalog_version(0, 0, &clean_v1),
+                catalog.decode_payload_id(0, 0, &clean_v1),
                 PayloadId {
                     path_idx: 0,
                     version: 1

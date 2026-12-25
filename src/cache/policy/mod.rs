@@ -176,6 +176,16 @@ pub enum Tier {
     Disk,
 }
 
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+impl Tier {
+    pub(in crate::cache) const fn name(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskHit {
     Stay,
