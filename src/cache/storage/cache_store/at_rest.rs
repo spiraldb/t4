@@ -3,6 +3,7 @@
     any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
 ))]
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 #[cfg(all(
     feature = "object-store",
@@ -18,6 +19,7 @@ use super::ObjectCache;
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::ChunkId;
 use crate::cache::policy::Tier;
+use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::index::Location;
 
 /// Expected bytes for a persisted block range (`None` for unknown versions, and for locally
@@ -32,15 +34,33 @@ pub type VersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes
 pub(in crate::cache) enum AtRestError {
     BlockInFlight,
     ChunkHeld { tier: Tier, chunk: ChunkId },
+    ChunkReleasing { tier: Tier, chunk: ChunkId },
     Invariant(String),
 }
 
 impl AtRestError {
-    #[cfg(test)]
-    pub(in crate::cache) fn is_transient_chunk_hold(&self) -> bool {
-        matches!(self, Self::ChunkHeld { .. })
+    pub(super) fn from_chunk(tier: Tier, error: ChunkAtRestError) -> Self {
+        match error {
+            ChunkAtRestError::Held(chunk) => Self::ChunkHeld { tier, chunk },
+            ChunkAtRestError::Releasing(chunk) => Self::ChunkReleasing { tier, chunk },
+            ChunkAtRestError::Invariant(message) => {
+                Self::Invariant(format!("{} {message}", tier.name()))
+            }
+        }
+    }
+
+    /// True for wind-down states left by cancelled reads after all caller mutations and shared
+    /// session frames have settled (`check_at_rest` does not lock across tables, so concurrent
+    /// mutations such as version retirement are not at rest).
+    pub(super) fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::BlockInFlight | Self::ChunkHeld { .. } | Self::ChunkReleasing { .. }
+        )
     }
 }
+
+impl std::error::Error for AtRestError {}
 
 impl std::fmt::Display for AtRestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -48,6 +68,9 @@ impl std::fmt::Display for AtRestError {
             Self::BlockInFlight => f.write_str("a block is still in flight"),
             Self::ChunkHeld { tier, chunk } => {
                 write!(f, "{} {chunk:?} is held", tier.name())
+            }
+            Self::ChunkReleasing { tier, chunk } => {
+                write!(f, "{} {chunk:?} is releasing", tier.name())
             }
             Self::Invariant(message) => f.write_str(message),
         }
@@ -116,9 +139,46 @@ impl ObjectCache {
         Ok(())
     }
 
-    pub(in crate::cache) fn check_at_rest(
+    /// Waits for cancelled-read fetches and I/O holds to drain once caller mutations and shared
+    /// session frames have settled, failing immediately on `AtRestError::Invariant`.
+    pub(in crate::cache) fn wait_until_at_rest(
         &self,
-    ) -> std::result::Result<Vec<(Tier, ChunkId)>, AtRestError> {
+        timeout: Duration,
+    ) -> Result<Vec<(Tier, ChunkId)>, AtRestError> {
+        let start = Instant::now();
+        loop {
+            match self.check_at_rest() {
+                Err(error) if error.is_transient() && start.elapsed() < timeout => {
+                    crate::io::sync::thread::yield_now();
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Bounded-yield Shuttle counterpart to [`Self::wait_until_at_rest`]; requires caller
+    /// mutations and shared session frames to have settled, failing fast on `Invariant`.
+    #[cfg(all(
+        feature = "shuttle",
+        any(
+            test,
+            all(unix, feature = "object-store", feature = "__fuzz", t4_simulated)
+        )
+    ))]
+    pub(in crate::cache) fn yield_until_at_rest(
+        &self,
+        max_yields: u32,
+    ) -> Result<Vec<(Tier, ChunkId)>, AtRestError> {
+        for _ in 0..max_yields {
+            match self.check_at_rest() {
+                Err(error) if error.is_transient() => crate::io::sync::thread::yield_now(),
+                result => return result,
+            }
+        }
+        self.check_at_rest()
+    }
+
+    pub(in crate::cache) fn check_at_rest(&self) -> Result<Vec<(Tier, ChunkId)>, AtRestError> {
         self.wait_for_disk_writes();
         self.tiers
             .paths
@@ -127,9 +187,17 @@ impl ObjectCache {
         if !self.in_flight.is_empty() {
             return Err(AtRestError::BlockInFlight);
         }
-        let mut memory = self.tiers.memory.blocks_at_rest()?;
+        let mut memory = self
+            .tiers
+            .memory
+            .blocks_at_rest()
+            .map_err(|error| AtRestError::from_chunk(Tier::Memory, error))?;
         let mut disk = match &self.tiers.disk {
-            Some(disk) => disk.files.chunks().blocks_at_rest()?,
+            Some(disk) => disk
+                .files
+                .chunks()
+                .blocks_at_rest()
+                .map_err(|error| AtRestError::from_chunk(Tier::Disk, error))?,
             None => Vec::new(),
         };
         let mut in_use = Vec::new();

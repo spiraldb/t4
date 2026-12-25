@@ -3,10 +3,16 @@ use std::sync::PoisonError;
 
 use super::free_chunks::FreeChunks;
 use crate::cache::{BLOCK_SIZE, BlockKey, ChunkId};
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
-use crate::cache::{policy::Tier, storage::AtRestError};
 use crate::io::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
+
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+#[derive(Debug)]
+pub(in crate::cache::storage) enum ChunkAtRestError {
+    Held(ChunkId),
+    Releasing(ChunkId),
+    Invariant(String),
+}
 
 pub(in crate::cache::storage) struct ChunkTable {
     free: Mutex<FreeChunks>,
@@ -40,8 +46,7 @@ impl ChunkTable {
     #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
     pub(in crate::cache::storage) fn blocks_at_rest(
         &self,
-        tier: Tier,
-    ) -> Result<Vec<Option<BlockKey>>, AtRestError> {
+    ) -> Result<Vec<Option<BlockKey>>, ChunkAtRestError> {
         let free = self.free_chunks();
         (0..self.chunk_count())
             .map(ChunkId::new)
@@ -50,17 +55,21 @@ impl ChunkTable {
                 // Acquire: sees the owner its writer published.
                 let state = slot.state.load(Ordering::Acquire);
                 if state & Self::READERS != 0 {
-                    return Err(AtRestError::ChunkHeld { tier, chunk });
+                    return Err(ChunkAtRestError::Held(chunk));
                 }
-                let name = tier.name();
                 match (state & Self::PUBLISHED != 0, free.is_free(chunk)) {
                     (true, false) if state & Self::ACTIVE != 0 => Ok(Some(slot.owner())),
                     (false, true) if state & Self::ACTIVE == 0 => Ok(None),
-                    (true, true) => Err(AtRestError::Invariant(format!(
-                        "{name} {chunk:?} holds a block, yet is free"
+                    // `unpin_slot` dropped the last reader of an unpublished chunk and is waiting
+                    // on `self.free` to clear `ACTIVE` and return the chunk to `FreeChunks`.
+                    (false, false) if state == Self::ACTIVE => {
+                        Err(ChunkAtRestError::Releasing(chunk))
+                    }
+                    (true, true) => Err(ChunkAtRestError::Invariant(format!(
+                        "{chunk:?} holds a block, yet is free"
                     ))),
-                    _ => Err(AtRestError::Invariant(format!(
-                        "{name} {chunk:?} is taken, though it holds no block and nothing holds it"
+                    _ => Err(ChunkAtRestError::Invariant(format!(
+                        "{chunk:?} is taken, though it holds no block and nothing holds it"
                     ))),
                 }
             })
@@ -69,7 +78,8 @@ impl ChunkTable {
 
     /// Only as the cache opens, before anything else holds a chunk.
     pub(in crate::cache::storage) fn restore(&self, chunk: ChunkId, block: BlockKey) {
-        self.free_chunks().take(chunk);
+        let mut free = self.free_chunks();
+        free.take(chunk);
         let slot = self.slot(chunk);
         slot.set_owner(block);
         slot.set_initialized_len(Self::FULL_CHUNK_LEN);
@@ -87,12 +97,15 @@ impl ChunkTable {
     }
 
     pub(in crate::cache::storage) fn allocate(&self) -> Option<ChunkLease<'_>> {
-        let chunk = self.free_chunks().allocate()?;
-        // Preserve any transient speculative `pin` count concurrently unwinding on this slot.
+        let mut free = self.free_chunks();
+        let chunk = free.allocate()?;
+        // Set `ACTIVE` while holding `free` so `blocks_at_rest` never observes `!is_free` with
+        // `state == 0`, while preserving any transient speculative `pin` count unwinding on slot.
         let prev = self
             .slot(chunk)
             .state
             .fetch_add(Self::ACTIVE | 1, Ordering::Relaxed);
+        drop(free);
         assert_eq!(prev & !Self::READERS, 0, "{chunk:?} allocated while active");
         assert!(
             prev & Self::READERS < Self::READERS / 2,
@@ -234,13 +247,15 @@ impl ChunkTable {
             0,
             "{chunk:?} released more than held"
         );
-        if state == (Self::ACTIVE | 1)
-            && slot
+        if state == (Self::ACTIVE | 1) {
+            let mut free = self.free_chunks();
+            if slot
                 .state
                 .compare_exchange(Self::ACTIVE, 0, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
-        {
-            self.free_chunks().free(chunk);
+            {
+                free.free(chunk);
+            }
         }
     }
 
@@ -949,6 +964,75 @@ mod loom_tests {
                 assert_eq!(policy.pick_memory_victims(1).len(), 1);
                 drop(live);
             }
+        });
+    }
+}
+
+#[cfg(all(test, not(loom), any(feature = "shuttle", feature = "__fuzz")))]
+mod at_rest_tests {
+    use super::*;
+    use crate::cache::FileVersionId;
+
+    #[test]
+    fn blocks_at_rest_distinguishes_held_releasing_and_both_invariant_corruptions() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let table = ChunkTable::new(1);
+            let chunk = ChunkId::new(0);
+            let key = BlockKey::new(FileVersionId::new(1), 0);
+
+            let lease = table.allocate().unwrap();
+            std::mem::forget(lease);
+            assert!(matches!(
+                table.blocks_at_rest(),
+                Err(ChunkAtRestError::Held(c)) if c == chunk
+            ));
+
+            // Simulate the pre-lock window in `unpin_slot`: `READERS == 0`, `ACTIVE == 1`, `!is_free`.
+            table
+                .slot(chunk)
+                .state
+                .store(ChunkTable::ACTIVE, Ordering::Release);
+            assert!(matches!(
+                table.blocks_at_rest(),
+                Err(ChunkAtRestError::Releasing(c)) if c == chunk
+            ));
+
+            // Corrupted `!is_free` with `state == 0` is a hard `Invariant`.
+            table.slot(chunk).state.store(0, Ordering::Release);
+            assert!(matches!(
+                table.blocks_at_rest(),
+                Err(ChunkAtRestError::Invariant(msg)) if msg.contains("holds no block")
+            ));
+
+            // Corrupted `PUBLISHED` while `is_free` is a hard `Invariant`.
+            table.free_chunks().free(chunk);
+            table.slot(chunk).set_owner(key);
+            table.slot(chunk).state.store(
+                ChunkTable::PUBLISHED | ChunkTable::ACTIVE,
+                Ordering::Release,
+            );
+            assert!(matches!(
+                table.blocks_at_rest(),
+                Err(ChunkAtRestError::Invariant(msg)) if msg.contains("yet is free")
+            ));
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn concurrent_allocate_and_drop_never_reports_invariant_at_rest() {
+        crate::io::test_schedule::TestSchedule::iterations(256, || {
+            let table = Arc::new(ChunkTable::new(1));
+            let worker_table = Arc::clone(&table);
+            let worker = crate::io::sync::thread::spawn(move || {
+                drop(worker_table.allocate().unwrap());
+            });
+            crate::io::sync::thread::yield_now();
+            if let Err(ChunkAtRestError::Invariant(message)) = table.blocks_at_rest() {
+                panic!("concurrent allocate/drop reported false invariant: {message}");
+            }
+            worker.join().unwrap();
+            assert_eq!(table.blocks_at_rest().unwrap(), vec![None]);
         });
     }
 }

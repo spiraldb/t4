@@ -238,6 +238,15 @@ impl T4Caching {
         self.inner.check_at_rest()
     }
 
+    #[cfg(feature = "__fuzz")]
+    #[doc(hidden)]
+    pub fn wait_until_at_rest(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
+        self.inner.wait_until_at_rest(timeout)
+    }
+
     /// For the fuzz target, not part of the API.
     #[cfg(feature = "__fuzz")]
     #[doc(hidden)]

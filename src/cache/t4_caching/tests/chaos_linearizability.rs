@@ -1257,34 +1257,15 @@ impl AtRestCheck {
     fn verify(store: &T4Caching) {
         let cache_store = store.cache_store();
         let owned = cache_store.owned().expect("active store owns the cache");
+        #[cfg(not(any(feature = "shuttle", feature = "__fuzz")))]
         owned.wait_for_disk_writes();
-        #[cfg(any(feature = "shuttle", feature = "__fuzz"))]
-        Self::wait_until_at_rest(owned);
-    }
-
-    #[cfg(any(feature = "shuttle", feature = "__fuzz"))]
-    fn wait_until_at_rest(owned: &crate::cache::storage::ObjectCache) {
         #[cfg(feature = "shuttle")]
-        const MAX_WAITS: usize = 1_000;
-        #[cfg(not(feature = "shuttle"))]
-        const MAX_WAITS: usize = 5_000;
-
-        for _ in 0..MAX_WAITS {
-            match owned.check_at_rest() {
-                Ok(_) => return,
-                // A read cancelled mid-flight (`cancel_after_polls`) leaves its `AlignedBuf`
-                // (`OwnedChunkHold`) in `BackendLoop` until the driver finishes the read.
-                Err(error) if error.is_transient_chunk_hold() => {
-                    #[cfg(feature = "shuttle")]
-                    thread::yield_now();
-                    #[cfg(not(feature = "shuttle"))]
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(error) => panic!("cache failed check_at_rest: {error}"),
-            }
-        }
         owned
-            .check_at_rest()
+            .yield_until_at_rest(1_000)
+            .unwrap_or_else(|error| panic!("cache did not quiesce for check_at_rest: {error}"));
+        #[cfg(all(not(feature = "shuttle"), feature = "__fuzz"))]
+        owned
+            .wait_until_at_rest(Duration::from_secs(5))
             .unwrap_or_else(|error| panic!("cache did not quiesce for check_at_rest: {error}"));
     }
 }

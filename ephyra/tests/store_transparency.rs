@@ -10,7 +10,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -810,16 +810,9 @@ impl CachedStore {
     }
 
     fn assert_at_rest(&self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match self.cache().check_at_rest() {
-                Ok(_) => return,
-                Err(error) if Instant::now() > deadline => {
-                    panic!("cache failed check_at_rest: {error}");
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(1)),
-            }
-        }
+        self.cache()
+            .wait_until_at_rest(Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("cache failed check_at_rest: {error}"));
     }
 
     async fn stored(&self, name: ObjectName) -> Option<ObjectMeta> {

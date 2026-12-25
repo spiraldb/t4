@@ -28,5 +28,5 @@ pub(in crate::cache) use index::{AdmissionGate, AdmissionTickets};
 pub(in crate::cache) use index::{FileVersion, PathRetirement, PathTable, VersionHint};
 pub(in crate::cache) use persistence::PersistenceLog;
 
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+#[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
 pub(in crate::cache) use cache_store::AtRestError;

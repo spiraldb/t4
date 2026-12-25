@@ -13,11 +13,11 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
 
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+use super::chunks::ChunkAtRestError;
 use super::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier, OwnedChunkHold};
 use crate::PAGE_SIZE;
 use crate::cache::{BLOCK_SIZE, BlockKey, ChunkId};
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
-use crate::cache::{policy::Tier, storage::AtRestError};
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::io::sync::Arc;
@@ -83,14 +83,14 @@ impl MemoryPool {
     }
 
     #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
-    pub(in crate::cache) fn blocks_at_rest(
+    pub(in crate::cache::storage) fn blocks_at_rest(
         &self,
-    ) -> std::result::Result<Vec<Option<BlockKey>>, AtRestError> {
+    ) -> std::result::Result<Vec<Option<BlockKey>>, ChunkAtRestError> {
         // Release any idle striped holds before inspecting `ChunkTable` at rest.
         for id in 0..self.chunk_count() {
             self.inner.drain_chunk(ChunkId::new(id));
         }
-        self.inner.table.blocks_at_rest(Tier::Memory)
+        self.inner.table.blocks_at_rest()
     }
 
     pub(in crate::cache) fn allocate(&self) -> Option<MemoryChunkWriter<'_>> {

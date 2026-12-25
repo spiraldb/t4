@@ -5,10 +5,10 @@ use std::num::NonZeroU32;
 use vstd::prelude::*;
 
 use super::CacheFileOwner;
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier};
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId};
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
-use crate::cache::{policy::Tier, storage::AtRestError};
 use crate::io::error::{Error, Result};
 use crate::io::io_task::FilePosition;
 use crate::io::sync::Arc;
@@ -39,10 +39,10 @@ impl DiskChunks {
     }
 
     #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
-    pub(in crate::cache) fn blocks_at_rest(
+    pub(in crate::cache::storage) fn blocks_at_rest(
         &self,
-    ) -> std::result::Result<Vec<Option<BlockKey>>, AtRestError> {
-        self.table.blocks_at_rest(Tier::Disk)
+    ) -> std::result::Result<Vec<Option<BlockKey>>, ChunkAtRestError> {
+        self.table.blocks_at_rest()
     }
 
     pub(in crate::cache) fn restore(&self, chunk: ChunkId, block: BlockKey) {

@@ -7,6 +7,7 @@ use futures_util::task::noop_waker_ref;
 use super::*;
 use crate::cache::FileVersionId;
 use crate::cache::cache_stores::VersionIdSource;
+use crate::io::sync::mpsc;
 
 const MIB: u64 = 1 << 20;
 const ONE: NonZeroU8 = NonZeroU8::MIN;
@@ -581,13 +582,6 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
         }
     }
 
-    struct FlagWaker(std::sync::atomic::AtomicBool);
-    impl std::task::Wake for FlagWaker {
-        fn wake(self: std::sync::Arc<Self>) {
-            self.0.store(true, std::sync::atomic::Ordering::Release);
-        }
-    }
-
     crate::io::test_schedule::TestSchedule::once(|| {
         // TurnSlot::hand isolates a panicking waker so subsequent waiters still receive turns.
         let capped = queue(2 * MIB, 0);
@@ -596,8 +590,7 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
         let mut second = capped.turn(file(2), 0..MIB, ONE, false, None).boxed();
 
         let panic_waker = Waker::from(std::sync::Arc::new(PanicWaker));
-        let flag = std::sync::Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
-        let flag_waker = Waker::from(std::sync::Arc::clone(&flag));
+        let (sibling_waker, woke) = SignalWaker::channel();
         assert!(
             first
                 .as_mut()
@@ -607,16 +600,13 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
         assert!(
             second
                 .as_mut()
-                .poll(&mut Context::from_waker(&flag_waker))
+                .poll(&mut Context::from_waker(&sibling_waker))
                 .is_pending()
         );
 
         drop(blocker);
-        wait_for_flag(&flag.0);
-        assert!(
-            flag.0.load(std::sync::atomic::Ordering::Acquire),
-            "sibling waiter must still be woken after an earlier waker panics"
-        );
+        woke.recv_timeout(Duration::from_secs(2))
+            .expect("sibling waiter must still be woken after an earlier waker panics");
         let first = sent(polled(&mut first).expect("first turn handed"));
         let second = sent(polled(&mut second).expect("second turn handed"));
         drop((first, second));
@@ -639,8 +629,7 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
         let mut j0 = joined(polled(&mut p0).unwrap()).bytes().boxed();
         let mut j1 = joined(polled(&mut p1).unwrap()).bytes().boxed();
 
-        let flag2 = std::sync::Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
-        let flag2_waker = Waker::from(std::sync::Arc::clone(&flag2));
+        let (joined_waker, woke) = SignalWaker::channel();
         assert!(
             j0.as_mut()
                 .poll(&mut Context::from_waker(&panic_waker))
@@ -648,17 +637,14 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
         );
         assert!(
             j1.as_mut()
-                .poll(&mut Context::from_waker(&flag2_waker))
+                .poll(&mut Context::from_waker(&joined_waker))
                 .is_pending()
         );
 
         let mut all = body(3 * MIB);
         parts.take_front(&mut all);
-        wait_for_flag(&flag2.0);
-        assert!(
-            flag2.0.load(std::sync::atomic::Ordering::Acquire),
-            "second joined part must still be woken after first joined waker panics"
-        );
+        woke.recv_timeout(Duration::from_secs(2))
+            .expect("second joined part must still be woken after first joined waker panics");
         assert!(polled(&mut j0).unwrap().is_some());
         assert!(polled(&mut j1).unwrap().is_some());
         drop((place, parts));
@@ -666,14 +652,18 @@ fn panicking_waker_is_isolated_in_turn_slot_and_handoff() {
     });
 }
 
-fn wait_for_flag(flag: &std::sync::atomic::AtomicBool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !flag.load(std::sync::atomic::Ordering::Acquire) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for waker notification"
-        );
-        crate::io::sync::thread::yield_now();
+struct SignalWaker(mpsc::Sender<()>);
+
+impl SignalWaker {
+    fn channel() -> (Waker, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        (Waker::from(std::sync::Arc::new(Self(tx))), rx)
+    }
+}
+
+impl std::task::Wake for SignalWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        let _ = self.0.send(());
     }
 }
 
@@ -790,14 +780,6 @@ fn blocked_first_waker_does_not_prevent_second_admitted_turn_delivery() {
         }
     }
 
-    struct FlagWaker(std::sync::atomic::AtomicBool);
-
-    impl std::task::Wake for FlagWaker {
-        fn wake(self: std::sync::Arc<Self>) {
-            self.0.store(true, std::sync::atomic::Ordering::Release);
-        }
-    }
-
     crate::io::test_schedule::TestSchedule::check(|| {
         let capped = queue(2 * MIB, 0);
         let blocker = at_once(&capped, file(9), 0..2 * MIB);
@@ -810,8 +792,7 @@ fn blocked_first_waker_does_not_prevent_second_admitted_turn_delivery() {
             entered: entered_tx,
             release: crate::io::sync::Mutex::new(release_rx),
         }));
-        let second_woke = std::sync::Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
-        let second_waker = Waker::from(std::sync::Arc::clone(&second_woke));
+        let (second_waker, woke) = SignalWaker::channel();
         assert!(
             first
                 .as_mut()
@@ -839,11 +820,8 @@ fn blocked_first_waker_does_not_prevent_second_admitted_turn_delivery() {
 
         release_tx.send(()).unwrap();
         releaser.join().unwrap();
-        wait_for_flag(&second_woke.0);
-        assert!(
-            second_woke.0.load(std::sync::atomic::Ordering::Acquire),
-            "second waker runs once first waker returns"
-        );
+        woke.recv_timeout(Duration::from_secs(2))
+            .expect("second waker runs once first waker returns");
         let first_turn = sent(polled(&mut first).expect("first admitted turn"));
         drop((first_turn, second_turn));
         assert_eq!(capped.in_flight(), 0);
@@ -852,14 +830,12 @@ fn blocked_first_waker_does_not_prevent_second_admitted_turn_delivery() {
 
 #[test]
 fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct Observe(Arc<TurnSlot>, AtomicBool);
+    struct Observe(Arc<TurnSlot>, mpsc::Sender<bool>);
 
     impl std::task::Wake for Observe {
         fn wake(self: std::sync::Arc<Self>) {
-            self.1
-                .store(self.0.state().turn.is_some(), Ordering::SeqCst);
+            let stored = self.0.state().turn.is_some();
+            let _ = self.1.send(stored);
         }
     }
 
@@ -875,8 +851,8 @@ fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
             let state = q.state();
             Arc::clone(&state.waiting[&state.order[1]].turn)
         };
-        let observer = std::sync::Arc::new(Observe(slot, AtomicBool::new(false)));
-        let waker = Waker::from(observer.clone());
+        let (tx, observed) = mpsc::channel();
+        let waker = Waker::from(std::sync::Arc::new(Observe(slot, tx)));
         assert!(
             third
                 .as_mut()
@@ -892,9 +868,8 @@ fn cancelled_earlier_waiter_does_not_reenter_before_sibling_turn_is_stored() {
         assert_eq!(turns.len(), 2);
         drop(first);
         q.hand_all(turns);
-        wait_for_flag(&observer.1);
         assert!(
-            observer.1.load(Ordering::SeqCst),
+            observed.recv_timeout(Duration::from_secs(2)).unwrap(),
             "third waker ran before second turn was stored"
         );
         drop(blocker);
@@ -932,26 +907,19 @@ fn repeated_cancellations_behind_blocked_front_waiter_keep_order_bounded() {
 #[cfg(not(any(feature = "shuttle", loom)))]
 #[test]
 fn permit_dropped_under_task_lock_does_not_deadlock_or_starve_second_notification() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc as StdArc, Mutex as StdMutex, mpsc};
     use std::task::{Context, Wake, Waker};
 
     struct TaskWaker {
         lock: StdArc<StdMutex<()>>,
         entered: mpsc::Sender<()>,
-        acquired: AtomicBool,
+        acquired: mpsc::Sender<()>,
     }
     impl Wake for TaskWaker {
         fn wake(self: StdArc<Self>) {
             let _ = self.entered.send(());
             let _guard = self.lock.lock().unwrap();
-            self.acquired.store(true, Ordering::Release);
-        }
-    }
-    struct MarkWaker(AtomicBool);
-    impl Wake for MarkWaker {
-        fn wake(self: StdArc<Self>) {
-            self.0.store(true, Ordering::Release);
+            let _ = self.acquired.send(());
         }
     }
 
@@ -970,14 +938,13 @@ fn permit_dropped_under_task_lock_does_not_deadlock_or_starve_second_notificatio
 
     let task_lock = StdArc::new(StdMutex::new(()));
     let (entered_tx, entered_rx) = mpsc::channel();
-    let first_state = StdArc::new(TaskWaker {
+    let (acquired_tx, acquired_rx) = mpsc::channel();
+    let first_waker = Waker::from(StdArc::new(TaskWaker {
         lock: StdArc::clone(&task_lock),
         entered: entered_tx,
-        acquired: AtomicBool::new(false),
-    });
-    let first_waker = Waker::from(StdArc::clone(&first_state));
-    let second_mark = StdArc::new(MarkWaker(AtomicBool::new(false)));
-    let second_waker = Waker::from(StdArc::clone(&second_mark));
+        acquired: acquired_tx,
+    }));
+    let (second_waker, second_woke) = SignalWaker::channel();
 
     assert!(
         first
@@ -1015,8 +982,8 @@ fn permit_dropped_under_task_lock_does_not_deadlock_or_starve_second_notificatio
     release_lock_tx.send(()).unwrap();
     releaser.join().unwrap();
 
-    wait_for_flag(&first_state.acquired);
-    wait_for_flag(&second_mark.0);
+    acquired_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    second_woke.recv_timeout(Duration::from_secs(2)).unwrap();
     let first_turn = sent(polled(&mut first).expect("first turn stored synchronously"));
     drop((first_turn, second_turn));
     assert_eq!(q.in_flight(), 0);

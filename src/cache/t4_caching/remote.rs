@@ -90,10 +90,16 @@ impl RemoteCache {
     pub fn check_at_rest(
         &self,
     ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
-        match self.inner.cache_store.local_cache() {
-            Some(cache) => cache.check_at_rest().map_err(|error| error.to_string()),
-            None => Err("a client holds no cache: its owner does".to_owned()),
-        }
+        self.inner.check_at_rest()
+    }
+
+    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[doc(hidden)]
+    pub fn wait_until_at_rest(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
+        self.inner.wait_until_at_rest(timeout)
     }
 
     /// Admits an object's bytes to the cache after the caller writes them to remote storage.
