@@ -25,3 +25,8 @@ pub(super) use frames::{
 };
 pub(super) use handshake::Hello;
 pub(super) use region::{ClientRegion, OwnerRegion, RegionSpan, SpanName};
+
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+mod shutdown_wake;
+#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+pub(super) use shutdown_wake::{ShutdownBell, ShutdownWake};
