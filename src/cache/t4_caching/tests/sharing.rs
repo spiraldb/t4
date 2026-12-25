@@ -1416,6 +1416,57 @@ fn first_size_probe_after_takeover_waits_for_local_retirement() {
 }
 
 #[test]
+fn a_list_retires_the_old_version_before_it_returns_the_new_metadata() {
+    use futures_util::TryStreamExt;
+
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
+        let owner = build();
+        let client = build();
+        let sibling = build();
+        for method in 0..3 {
+            let prefix = Path::from(format!("list-{method}"));
+            let path = prefix.clone().join("object");
+            let bytes = file_bytes(64, method);
+            put(inner.as_ref(), &path, &bytes);
+            let stale = listed(&inner, &path);
+            assert_eq!(read_listed(&owner, &stale, 0..64), bytes);
+            assert_eq!(block_on(client.head(&path)).unwrap(), stale);
+            block_on(client.cache_store().sync_forgets());
+            assert_eq!(block_on(owner.known_size(&path)), Some(64));
+            put(inner.as_ref(), &path, &file_bytes(128, method + 1));
+            let fresh = match method {
+                0 => block_on(client.list(Some(&prefix)).try_next())
+                    .unwrap()
+                    .unwrap(),
+                1 => block_on(
+                    client
+                        .list_with_offset(Some(&prefix), &prefix.clone().join("a"))
+                        .try_next(),
+                )
+                .unwrap()
+                .unwrap(),
+                _ => block_on(client.list_with_delimiter(Some(&prefix)))
+                    .unwrap()
+                    .objects
+                    .pop()
+                    .unwrap(),
+            };
+            assert_ne!(fresh.e_tag, stale.e_tag);
+            assert_eq!(client.unconfirmed_client_retirements(), 0);
+            assert_eq!(block_on(owner.known_size(&path)), None);
+            assert!(matches!(
+                block_on(sibling.open_listed(stale).read(0..64, None)),
+                Err(object_store::Error::Precondition { .. })
+            ));
+        }
+    });
+}
+
+#[test]
 fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_reconnect() {
     use futures_util::TryStreamExt;
 
@@ -1438,24 +1489,23 @@ fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_recon
         let listed_a: Vec<_> =
             block_on(client.list(Some(&Path::from("listed-a"))).try_collect()).unwrap();
         assert_eq!(listed_a.len(), 320);
-        assert_eq!(client.unconfirmed_client_retirements(), 320);
-
-        // An RPC on the same connection confirms and drains all 320 queued retirements.
-        assert_eq!(block_on(client.known_size(&Path::from("probe"))), None);
         assert_eq!(client.unconfirmed_client_retirements(), 0);
 
-        // Queue >256 unconfirmed listing observations right before the owner disconnects;
-        // reconnecting must coalesce them without sending `ForgetAllPaths` or wiping warm files.
+        // A duplicate list needs no IPC.
+        let before = old.socket_bytes();
+        let repeated: Vec<_> =
+            block_on(client.list(Some(&Path::from("listed-a"))).try_collect()).unwrap();
+        assert_eq!(listed_a, repeated);
+        assert_eq!(old.socket_bytes(), before);
+
+        // Replay a batch of unconfirmed paths on the next connection.
+        let store = client.cache_store();
         for idx in 0..320usize {
-            put(
-                inner.as_ref(),
-                &Path::from(format!("listed-b/{idx:04}")),
-                &file_bytes(32, 2),
+            store.forget_path(
+                format!("listed-b/{idx:04}").as_bytes(),
+                crate::cache::storage::PathRetirement::All,
             );
         }
-        let listed_b: Vec<_> =
-            block_on(client.list(Some(&Path::from("listed-b"))).try_collect()).unwrap();
-        assert_eq!(listed_b.len(), 320);
         assert_eq!(client.unconfirmed_client_retirements(), 320);
 
         drop(first);
@@ -1469,7 +1519,7 @@ fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_recon
         assert_eq!(
             block_on(client.known_size(&keep)),
             Some(64),
-            "reconnecting after >256 listed paths must preserve warm files on the new owner"
+            "reconnecting after 320 path retirements must preserve warm files on the new owner"
         );
         assert_eq!(block_on(next.known_size(&keep)), Some(64));
         assert_eq!(client.unconfirmed_client_retirements(), 0);
@@ -1519,5 +1569,63 @@ fn client_invalidation_revokes_owners_delayed_write_through_admission() {
             Err(object_store::Error::Precondition { .. })
         ));
         assert_eq!(get_range(&client, &path, 0..4096), v2);
+    });
+}
+
+#[test]
+fn panicking_policy_releases_read_queue_and_keeps_connection_healthy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct PanicOnce(Arc<AtomicBool>, Arc<Mutex<Vec<Heard>>>);
+    impl ReadPolicy for PanicOnce {
+        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+            FetchRuns::default().plan(read)
+        }
+
+        fn on_io(&self, event: &IoEvent<'_>) {
+            if !self.0.swap(true, Ordering::SeqCst) {
+                panic!("the policy panics on its first disk event");
+            }
+            self.1.lock().unwrap().push(Heard::of(event));
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let path = Path::from("on_disk");
+        let data = file_bytes(MIB, 4);
+        let on_disk = |inner: &Arc<CountingStore>| {
+            sharing_builder(inner, &dir, &transport)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+        };
+        let (owner, _, owners_meta) = process(&path, &data, on_disk);
+        let panicked = Arc::new(AtomicBool::new(false));
+        let heard: Arc<Mutex<Vec<Heard>>> = Arc::default();
+        let (client, _clients, clients_meta) = process(&path, &data, |inner| {
+            on_disk(inner).with_read_policy(PanicOnce(panicked.clone(), heard.clone()))
+        });
+        assert_eq!(read_listed(&owner, &owners_meta, 0..MIB), data);
+
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_listed(&client, &clients_meta, 0..MIB)
+        }));
+        assert!(first.is_err(), "the policy's panic reaches the caller");
+        let connection = client.cache_store().owner_connection().unwrap();
+        assert_eq!(connection.open_read_count(), 0);
+        #[cfg(feature = "shuttle")]
+        assert!(connection.calls_waiting().is_empty());
+        assert!(!connection.owner_gone());
+
+        assert_eq!(read_listed(&client, &clients_meta, 0..MIB), data);
+        let disk_read = |phase| Heard::DiskRead {
+            drive: 0,
+            bytes: MIB as u32,
+            phase,
+        };
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [disk_read("started"), disk_read("finished")]
+        );
+        assert_eq!(connection.open_read_count(), 0);
     });
 }

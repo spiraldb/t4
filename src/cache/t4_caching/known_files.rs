@@ -941,13 +941,25 @@ impl KnownFiles {
         before: KnownBeforeSnapshot,
         listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        const READY_BATCH: usize = 1024;
         let known = Arc::clone(self);
         listed
-            .inspect(move |listed| {
-                if let Ok(meta) = listed {
-                    known.remember(&Arc::new(KnownFile::from(meta.clone())), &before);
+            .ready_chunks(READY_BATCH)
+            .then(move |batch| {
+                let known = Arc::clone(&known);
+                async move {
+                    let mut remembered_any = false;
+                    for meta in batch.iter().flatten() {
+                        known.remember(&Arc::new(KnownFile::from(meta.clone())), &before);
+                        remembered_any = true;
+                    }
+                    if remembered_any {
+                        known.sync_forgets().await;
+                    }
+                    futures_util::stream::iter(batch)
                 }
             })
+            .flatten()
             .boxed()
     }
 

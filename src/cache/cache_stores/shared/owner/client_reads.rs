@@ -508,6 +508,7 @@ impl Outbox {
 
 /// It plans nothing: the storage half never asks it, as the client plans.
 struct ForwardedDiskReads {
+    read: u64,
     outbox: Outbox,
 }
 
@@ -519,6 +520,7 @@ impl ReadPolicy for ForwardedDiskReads {
     fn on_io(&self, event: &IoEvent<'_>) {
         if let Io::DiskRead { drive, bytes } = *event.io() {
             self.outbox.send(OwnerFrame::DiskRead {
+                read: self.read,
                 drive,
                 bytes,
                 phase: event.phase(),
@@ -600,6 +602,7 @@ impl<'c> ServedRead<'c> {
             return;
         }
         let reads = ForwardedDiskReads {
+            read: self.end.read,
             outbox: self.outbox.clone(),
         };
         let output_span = output.as_ref().map(|&(_, span)| span);

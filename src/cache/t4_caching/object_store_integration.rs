@@ -875,6 +875,7 @@ impl ObjectStore for T4Caching {
             let told = Arc::new(KnownFile::from(meta.clone()));
             self.inner.backend.known.remember(&told, &before);
         }
+        self.inner.backend.known.sync_forgets().await;
         Ok(listed)
     }
 

@@ -47,7 +47,7 @@ pub(in crate::cache) struct SharedCacheStore {
     hand_off: Mutex<HandOff>,
     /// Lock order: `hand_off` -> `retirements` -> `client` -> `FrameSender`.
     #[cfg(feature = "object-store")]
-    retirements: Mutex<ClientRetirements>,
+    retirements: Arc<Mutex<ClientRetirements>>,
 }
 
 struct OwnedCache {
@@ -58,7 +58,6 @@ struct OwnedCache {
 
 struct HandOff {
     tiers: TierSettings,
-    reads: Arc<dyn ReadPolicy>,
     next_try: Duration,
     connections: u64,
 }
@@ -76,7 +75,6 @@ impl SharedCacheStore {
     /// is up.
     pub(in crate::cache) fn open(
         tiers: TierSettings,
-        reads: Arc<dyn ReadPolicy>,
         wait: Duration,
         clock: crate::io::time::Clock,
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] transport: protocol::Transport,
@@ -90,10 +88,9 @@ impl SharedCacheStore {
             owned: OnceLock::new(),
             client: RwLock::new(None),
             #[cfg(feature = "object-store")]
-            retirements: Mutex::new(ClientRetirements::new(retirement_capacity)),
+            retirements: ClientRetirements::new(retirement_capacity),
             hand_off: Mutex::new(HandOff {
                 tiers,
-                reads,
                 next_try: clock.now(),
                 connections: 0,
             }),
@@ -207,11 +204,11 @@ impl SharedCacheStore {
         }
         hand_off.connections += 1;
         let first_file = hand_off.tiers.first_file();
-        let reads = Arc::clone(&hand_off.reads);
         let Some(owner) = OwnerConnection::connect(
             hand_off.tiers.file_system(),
             first_file,
-            reads,
+            #[cfg(feature = "object-store")]
+            Arc::clone(&self.retirements),
             hand_off.connections,
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             &self.transport,
@@ -278,25 +275,6 @@ impl SharedCacheStore {
     }
 
     #[cfg(feature = "object-store")]
-    fn prepare_owner(&self, owner: &OwnerConnection) -> u64 {
-        self.retirements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .flush_pending_to(owner)
-    }
-
-    #[cfg(feature = "object-store")]
-    fn confirm_owner(&self, conn_id: u64, confirmed_gen: u64) {
-        if confirmed_gen == 0 {
-            return;
-        }
-        self.retirements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .confirm(conn_id, confirmed_gen);
-    }
-
-    #[cfg(feature = "object-store")]
     fn has_unconfirmed_retirements(&self) -> bool {
         !self
             .retirements
@@ -344,8 +322,8 @@ impl SharedCacheStore {
 }
 
 #[cfg(feature = "object-store")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FlushedWatermark {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetirementReceipt {
     connection: u64,
     generation: u64,
 }
@@ -359,7 +337,7 @@ struct ClientRetirements {
     overflowed_at_gen: Option<u64>,
     paths: HashMap<Box<[u8]>, (u64, protocol::OwnedPathRetirement)>,
     generation: u64,
-    flushed: Option<FlushedWatermark>,
+    flushed: Option<RetirementReceipt>,
 }
 
 #[cfg(feature = "object-store")]
@@ -368,14 +346,14 @@ impl ClientRetirements {
     /// `FrameSender::MAX_QUEUED_BYTES = 32 MiB`).
     const MAX_COALESCED_REPLAY_BYTES: usize = 8 << 20;
 
-    fn new(capacity: usize) -> Self {
-        Self {
+    fn new(capacity: usize) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
             capacity: capacity.max(1),
             overflowed_at_gen: None,
             paths: HashMap::new(),
             generation: 0,
             flushed: None,
-        }
+        }))
     }
 
     fn is_empty(&self) -> bool {
@@ -426,56 +404,49 @@ impl ClientRetirements {
 
     fn try_flush_eager(&mut self, owner: &OwnerConnection, frame: &protocol::ClientFrame) {
         let connection = owner.number();
-        let expected = FlushedWatermark {
+        let expected = RetirementReceipt {
             connection,
             generation: self.generation - 1,
         };
         if self.flushed == Some(expected) && owner.try_tell_uncongested(frame) {
-            self.flushed = Some(FlushedWatermark {
+            self.flushed = Some(RetirementReceipt {
                 connection,
                 generation: self.generation,
             });
         }
     }
 
-    fn flush_pending_to(&mut self, owner: &OwnerConnection) -> u64 {
+    fn flush_pending_to(&mut self, owner: &OwnerConnection) -> Option<RetirementReceipt> {
         let connection = owner.number();
         if self
             .flushed
-            .is_some_and(|flushed| connection < flushed.connection)
+            .is_some_and(|last| last.connection > connection)
         {
-            return 0;
+            return None;
         }
-        if self.is_empty() {
-            self.flushed = Some(FlushedWatermark {
-                connection,
-                generation: self.generation,
-            });
-            return 0;
-        }
-        let since_gen = match self.flushed {
-            Some(flushed) if flushed.connection == connection => {
-                if flushed.generation == self.generation {
-                    return flushed.generation;
-                }
-                flushed.generation
-            }
-            _ => 0,
+        let receipt = RetirementReceipt {
+            connection,
+            generation: self.generation,
         };
-        if self
-            .overflowed_at_gen
-            .is_some_and(|at_gen| at_gen > since_gen)
-        {
+        if self.flushed != Some(receipt) {
+            let since = self
+                .flushed
+                .filter(|last| last.connection == connection)
+                .map_or(0, |last| last.generation);
+            self.replay_since(owner, since);
+            self.flushed = Some(receipt);
+        }
+        (!self.is_empty()).then_some(receipt)
+    }
+
+    fn replay_since(&self, owner: &OwnerConnection, since: u64) {
+        if self.overflowed_at_gen.is_some_and(|at| at > since) {
             owner.forget_all_paths();
-            self.flushed = Some(FlushedWatermark {
-                connection,
-                generation: self.generation,
-            });
-            return self.generation;
+            return;
         }
         let mut wire = Vec::new();
         for (path, (entry_gen, scope)) in &self.paths {
-            if *entry_gen <= since_gen {
+            if *entry_gen <= since {
                 continue;
             }
             let encoded = protocol::ClientFrame::ForgetPath {
@@ -485,36 +456,27 @@ impl ClientRetirements {
             .encode();
             if wire.len() + encoded.len() > Self::MAX_COALESCED_REPLAY_BYTES {
                 owner.forget_all_paths();
-                self.flushed = Some(FlushedWatermark {
-                    connection,
-                    generation: self.generation,
-                });
-                return self.generation;
+                return;
             }
             wire.extend_from_slice(&encoded);
         }
         owner.tell_encoded(wire);
-        self.flushed = Some(FlushedWatermark {
-            connection,
-            generation: self.generation,
-        });
-        self.generation
     }
 
-    fn confirm(&mut self, connection: u64, confirmed_gen: u64) {
-        if !self.flushed.is_some_and(|flushed| {
-            flushed.connection == connection && confirmed_gen <= flushed.generation
+    fn confirm(&mut self, receipt: RetirementReceipt) {
+        if !self.flushed.is_some_and(|last| {
+            last.connection == receipt.connection && receipt.generation <= last.generation
         }) {
             return;
         }
         if self
             .overflowed_at_gen
-            .is_some_and(|at_gen| at_gen <= confirmed_gen)
+            .is_some_and(|at| at <= receipt.generation)
         {
             self.overflowed_at_gen = None;
         }
         self.paths
-            .retain(|_, (entry_gen, _)| *entry_gen > confirmed_gen);
+            .retain(|_, (generation, _)| *generation > receipt.generation);
     }
 
     fn flush_to_local(&mut self, cache: &ObjectCache) {
@@ -526,7 +488,7 @@ impl ClientRetirements {
             }
         }
         self.clear();
-        self.flushed = Some(FlushedWatermark {
+        self.flushed = Some(RetirementReceipt {
             connection: u64::MAX,
             generation: self.generation,
         });
@@ -538,7 +500,6 @@ impl CacheStore for SharedCacheStore {
         self.owned.get().map(|owned| &**owned.store.cache())
     }
 
-    /// Through an owner, `reads` goes unused: the owner tells the connection's read policy.
     fn start_read<'s>(
         &'s self,
         path: &'s [u8],
@@ -551,14 +512,8 @@ impl CacheStore for SharedCacheStore {
         match self.server() {
             Server::Owned(store) => store.start_read(path, e_tag, size, range, intent, reads),
             Server::Owner(owner) => Box::pin(async move {
-                #[cfg(feature = "object-store")]
-                let (conn_id, sent_gen) = (owner.number(), self.prepare_owner(&owner));
                 let round =
                     ClientRead::start(owner, path, e_tag, size, range, intent, reads).await?;
-                #[cfg(feature = "object-store")]
-                if round.is_some() {
-                    self.confirm_owner(conn_id, sent_gen);
-                }
                 Ok(round.map(|round| Box::new(round) as Box<dyn ReadRound<'s> + 's>))
             }),
             Server::NoOwner => Box::pin(std::future::ready(Ok(None))),
@@ -569,17 +524,9 @@ impl CacheStore for SharedCacheStore {
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         match self.server() {
             Server::Owned(store) => Box::pin(std::future::ready(store.cache().known_size(path))),
-            Server::Owner(owner) => Box::pin(async move {
-                // `OwnerConnection::known_size` skips the RPC on oversized paths, so return before
-                // flushing or confirming `ClientRetirements`.
-                if path.len() > crate::cache::storage::PathTable::MAX_PATH_LEN {
-                    return None;
-                }
-                let sent_gen = self.prepare_owner(&owner);
-                let size = owner.known_size(path).await.ok()?;
-                self.confirm_owner(owner.number(), sent_gen);
-                size
-            }),
+            Server::Owner(owner) => {
+                Box::pin(async move { owner.known_size(path).await.ok().flatten() })
+            }
             Server::NoOwner => Box::pin(std::future::ready(None)),
         }
     }
@@ -610,9 +557,7 @@ impl CacheStore for SharedCacheStore {
                 let Server::Owner(owner) = self.server_with_handoff(true) else {
                     return;
                 };
-                let sent_gen = self.prepare_owner(&owner);
-                if owner.known_size(&[]).await.is_ok() {
-                    self.confirm_owner(owner.number(), sent_gen);
+                if owner.sync_barrier().await.is_ok() {
                     return;
                 }
                 self.clear_gone(&owner);
