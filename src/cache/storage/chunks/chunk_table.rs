@@ -3,6 +3,8 @@ use std::sync::PoisonError;
 
 use super::free_chunks::FreeChunks;
 use crate::cache::{BLOCK_SIZE, BlockKey, ChunkId};
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+use crate::cache::{policy::Tier, storage::AtRestError};
 use crate::io::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
@@ -38,7 +40,8 @@ impl ChunkTable {
     #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
     pub(in crate::cache::storage) fn blocks_at_rest(
         &self,
-    ) -> Result<Vec<Option<BlockKey>>, String> {
+        tier: Tier,
+    ) -> Result<Vec<Option<BlockKey>>, AtRestError> {
         let free = self.free_chunks();
         (0..self.chunk_count())
             .map(ChunkId::new)
@@ -47,15 +50,18 @@ impl ChunkTable {
                 // Acquire: sees the owner its writer published.
                 let state = slot.state.load(Ordering::Acquire);
                 if state & Self::READERS != 0 {
-                    return Err(format!("{chunk:?} is held"));
+                    return Err(AtRestError::ChunkHeld { tier, chunk });
                 }
+                let name = tier.name();
                 match (state & Self::PUBLISHED != 0, free.is_free(chunk)) {
                     (true, false) if state & Self::ACTIVE != 0 => Ok(Some(slot.owner())),
                     (false, true) if state & Self::ACTIVE == 0 => Ok(None),
-                    (true, true) => Err(format!("{chunk:?} holds a block, yet is free")),
-                    _ => Err(format!(
-                        "{chunk:?} is taken, though it holds no block and nothing holds it"
-                    )),
+                    (true, true) => Err(AtRestError::Invariant(format!(
+                        "{name} {chunk:?} holds a block, yet is free"
+                    ))),
+                    _ => Err(AtRestError::Invariant(format!(
+                        "{name} {chunk:?} is taken, though it holds no block and nothing holds it"
+                    ))),
                 }
             })
             .collect()

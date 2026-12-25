@@ -28,6 +28,32 @@ use crate::cache::storage::index::Location;
 ))]
 pub type VersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes> + 'a;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::cache) enum AtRestError {
+    BlockInFlight,
+    ChunkHeld { tier: Tier, chunk: ChunkId },
+    Invariant(String),
+}
+
+impl AtRestError {
+    #[cfg(test)]
+    pub(in crate::cache) fn is_transient_chunk_hold(&self) -> bool {
+        matches!(self, Self::ChunkHeld { .. })
+    }
+}
+
+impl std::fmt::Display for AtRestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BlockInFlight => f.write_str("a block is still in flight"),
+            Self::ChunkHeld { tier, chunk } => {
+                write!(f, "{} {chunk:?} is held", tier.name())
+            }
+            Self::Invariant(message) => f.write_str(message),
+        }
+    }
+}
+
 impl ObjectCache {
     /// A build after a kill now would serve each block the log names from the chunk it names:
     /// that chunk must hold what `expected` gives for the block's version and range.
@@ -73,19 +99,14 @@ impl ObjectCache {
 
     pub(in crate::cache) fn check_at_rest(
         &self,
-    ) -> std::result::Result<Vec<(Tier, ChunkId)>, String> {
+    ) -> std::result::Result<Vec<(Tier, ChunkId)>, AtRestError> {
         self.wait_for_disk_writes();
         if !self.in_flight.is_empty() {
-            return Err("a block is still in flight".to_owned());
+            return Err(AtRestError::BlockInFlight);
         }
-        let mut memory =
-            (self.tiers.memory.blocks_at_rest()).map_err(|error| format!("memory {error}"))?;
+        let mut memory = self.tiers.memory.blocks_at_rest()?;
         let mut disk = match &self.tiers.disk {
-            Some(disk) => disk
-                .files
-                .chunks()
-                .blocks_at_rest()
-                .map_err(|error| format!("disk {error}"))?,
+            Some(disk) => disk.files.chunks().blocks_at_rest()?,
             None => Vec::new(),
         };
         let mut in_use = Vec::new();
@@ -100,23 +121,25 @@ impl ObjectCache {
                 .get_mut(chunk.index() as usize)
                 .and_then(Option::take);
             if held != Some(block) {
-                return Err(format!(
+                return Err(AtRestError::Invariant(format!(
                     "{block:?} is at {location:?}, which holds {held:?}"
-                ));
+                )));
             }
         }
-        for (tier, chunks) in [("memory", memory), ("disk", disk)] {
+        for (tier, chunks) in [(Tier::Memory, memory), (Tier::Disk, disk)] {
             if let Some((index, block)) = (0..)
                 .zip(chunks)
                 .find_map(|(index, block)| Some((index, block?)))
             {
-                return Err(format!(
-                    "{tier} chunk {index} holds {block:?}, which no entry names"
-                ));
+                return Err(AtRestError::Invariant(format!(
+                    "{} chunk {index} holds {block:?}, which no entry names",
+                    tier.name()
+                )));
             }
         }
         #[cfg(any(test, feature = "__fuzz"))]
-        self.check_policy_occupied_at_rest(&in_use)?;
+        self.check_policy_occupied_at_rest(&in_use)
+            .map_err(AtRestError::Invariant)?;
         Ok(in_use)
     }
 

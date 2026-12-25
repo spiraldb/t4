@@ -73,6 +73,8 @@ impl WriterLifecycle {
 
 #[derive(Default)]
 struct DiskQueue {
+    #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
+    on_wait: Option<mpsc::Sender<()>>,
     blocks: Vec<PendingWrite>,
     active: bool,
     flush_partial: bool,
@@ -112,6 +114,13 @@ enum EnqueueOutcome {
 }
 
 impl DiskQueue {
+    #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
+    fn signal_wait(&mut self) {
+        if let Some(signal) = self.on_wait.take() {
+            signal.send(()).unwrap();
+        }
+    }
+
     fn request_stop(&mut self) {
         if self.lifecycle == WriterLifecycle::Running {
             self.lifecycle = WriterLifecycle::Stopping;
@@ -365,7 +374,11 @@ impl PendingDisk {
                     return Some(blocks);
                 }
                 (QueueBatch::Stopped, _) => return None,
-                (QueueBatch::Empty, _) => queue = self.changed.wait(queue).unwrap(),
+                (QueueBatch::Empty, _) => {
+                    #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
+                    queue.signal_wait();
+                    queue = self.changed.wait(queue).unwrap();
+                }
             }
         }
     }
@@ -540,6 +553,8 @@ impl PendingDisk {
                 && queue.lifecycle != WriterLifecycle::Panicked
                 && !queue.blocks.is_empty())
         {
+            #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
+            queue.signal_wait();
             queue = self.changed.wait(queue).unwrap();
         }
     }
@@ -952,6 +967,62 @@ mod tests {
         fn wake(self: std::sync::Arc<Self>) {
             let _ = self.0.send(thread::current().name().map(str::to_owned));
         }
+    }
+
+    #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
+    #[test]
+    fn compaction_wakes_a_partial_batch_and_keeps_it_active_until_complete() {
+        let pending = Arc::new(PendingDisk::new(
+            16,
+            NonZeroU32::new(2).unwrap(),
+            #[cfg(feature = "simulation")]
+            None,
+        ));
+        let key = BlockKey::new(FileVersionId::new(1), 0);
+        assert!(matches!(
+            pending.enqueue_victim(ChunkId::new(0), key),
+            VictimEnqueue::Queued
+        ));
+        let timeout = std::time::Duration::from_secs(5);
+        // The signal under the queue lock prevents hand-off before the worker waits.
+        let (parked, wait) = mpsc::channel();
+        pending.queue.lock().unwrap().on_wait = Some(parked.clone());
+        let worker = Arc::clone(&pending);
+        let (taken, ready) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let batch = worker.take_batch().unwrap();
+            taken.send(batch.len()).unwrap();
+        });
+        wait.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            pending.hand_off_compaction(),
+            CompactionHandOff::WokeParkedBatch
+        ));
+        assert_eq!(ready.recv_timeout(timeout).unwrap(), 1);
+        writer.join().unwrap();
+
+        assert!(matches!(
+            pending.hand_off_compaction(),
+            CompactionHandOff::Deferred
+        ));
+        assert!(!pending.completed());
+        {
+            let mut queue = pending.queue.lock().unwrap();
+            assert!(queue.active);
+            queue.on_wait = Some(parked);
+        }
+        let observer = Arc::clone(&pending);
+        let (idle, done) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            observer.wait_for_idle();
+            idle.send(()).unwrap();
+        });
+        wait.recv_timeout(timeout).unwrap();
+        assert!(done.is_empty());
+        assert!(pending.completed());
+        done.recv_timeout(timeout).unwrap();
+        waiter.join().unwrap();
+        assert!(!pending.queue.lock().unwrap().active);
     }
 
     #[test]

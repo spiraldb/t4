@@ -279,6 +279,27 @@ fn answer_of(version: &Version, head: bool) -> (Option<String>, Attributes, Byte
 }
 
 #[test]
+fn verified_if_match_body_fetches_attributes_after_list() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let version = Version::new("1", Some("tag"), "gzip", 1);
+        store.hold(Some(&version));
+        // Keep the bytes, then replace the metadata with a LIST answer without attributes.
+        read(&cache, false);
+        forget(&cache);
+        list(&cache);
+        let path = OneFileStore::path();
+        store.take_asked();
+
+        let options = GetOptions::new().with_if_match(Some("tag"));
+        let answer = block_on(cache.get_opts(&path, options)).unwrap();
+        assert_eq!(answer.attributes, answer_of(&version, false).1);
+        assert_eq!(block_on(answer.bytes()).unwrap(), version.data);
+        assert_eq!(store.take_asked(), [Asked::Head]);
+    });
+}
+
+#[test]
 fn a_late_head_does_not_replace_a_listing_made_since_it_was_sent() {
     TestSchedule::once(|| {
         let (_dir, cache, store) = cached();

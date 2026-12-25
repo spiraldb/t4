@@ -7,7 +7,7 @@
 | Layer | Target / bug class | Local command | CI schedule |
 | --- | --- | --- | --- |
 | **Verus** | Arithmetic, range, bitmap, plan-validation, and log-replay invariants | `cargo verus focus --features verus` | PR, `merge_group`, push to `main` (`.#proofs`) |
-| **Loom** | Weak-memory atomic orderings in `ChunkTable`, `CallerPins`, `MemoryPool`, `BellLatch`, `IoTask`, and `WakerRelay` | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib loom` | PR, `merge_group`, push to `main` (`.#loom`) |
+| **Loom** | Weak-memory atomic orderings in `ChunkTable`, `CallerPins`, `MemoryPool`, `AdmissionGate`, `BellLatch`, `IoTask`, and `WakerRelay` | `RUSTFLAGS="--cfg loom" cargo test --locked --no-default-features --lib loom` | PR, `merge_group`, push to `main` (`.#loom`) |
 | **Miri** | Undefined behavior, aliasing, and alignment in pure-Rust unit tests | CI-only (see [Miri](#undefined-behavior-checking-miri)) | PR, `merge_group`, push to `main` (`miri` job) |
 | **Shuttle** | Multi-threaded races and deadlocks under Probabilistic Concurrency Testing (PCT) schedules (`12-seeded-concurrency-tests.md`) | `cargo test --locked --features shuttle` | PR and push to `main` (Linux + macOS). `merge_group` (Linux). Nightly fresh seeds |
 | **Deterministic simulation (`t4::sim`)** | Zero-thread virtual clock, I/O reordering, disk/log faults, crash, and reboot | `cargo test --locked --features simulation,__fuzz --test simulation_dst` | PR, `merge_group`, push to `main` (Linux, macOS, Windows). Nightly 4096-seed sweep |
@@ -81,6 +81,7 @@ Shuttle schedules threads under sequential consistency. To catch missing `Acquir
 
 - `ChunkTable` and `ClockPolicy` (`src/cache/storage/chunks/chunk_table.rs`, `src/cache/policy/clock/mod.rs`): tests check concurrent publish, pin, unpublish, reallocation ownership and free-count accounting, unindex-then-pinned-evict retirement against stale refills and tier moves, and `ClockPolicy` victim visibility across retirement and refill.
 - `CallerPins` and `MemoryPool` (`src/cache/storage/memory/caller_pins.rs`, `src/cache/storage/memory/mod.rs`): tests check `UNSTRIPED -> STRIPED` promotion Dekker fences, single-winner stripe-drain release, bounded chunk reclamation, and raw-`Arc` `PoolInner` drop lifetime across speculative reads.
+- `AdmissionGate` (`src/cache/storage/index/paths.rs`): checks that observing zero active write admissions publishes the slot retirement completed before decrementing `active_admissions`.
 - `SessionWaker` / `BellLatch` (`src/cache/cache_stores/shared/owner/session_waker.rs`): tests check the Store-Load wakeup protocol between single or dual producer threads and the owner session consumer.
 - `IoTask` and `WakerRelay` (`src/io/io_task.rs`, `src/io/waker_relay.rs`): tests check waker replacement, cancellation, disconnect delivery, and relay teardown races.
 

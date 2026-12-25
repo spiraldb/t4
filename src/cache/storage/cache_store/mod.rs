@@ -23,6 +23,8 @@ use disk_writer::{DiskWriter, PendingDisk};
 
 #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
 mod at_rest;
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+pub(in crate::cache) use at_rest::AtRestError;
 mod disk_writer;
 mod eviction;
 mod fill;

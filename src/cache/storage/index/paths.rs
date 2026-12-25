@@ -224,14 +224,15 @@ struct ProvisionalEntry {
     refs: usize,
 }
 
-#[cfg(feature = "object-store")]
+#[cfg(any(feature = "object-store", all(loom, test)))]
 struct AdmissionTrack {
     active: usize,
     latest_ticket: u64,
 }
 
-#[cfg(feature = "object-store")]
+#[cfg(any(feature = "object-store", all(loom, test)))]
 impl AdmissionTrack {
+    #[cfg(feature = "object-store")]
     fn cancel(&mut self) -> bool {
         self.active -= 1;
         self.active == 0
@@ -253,6 +254,7 @@ impl AdmissionTrack {
         (current, empty)
     }
 
+    #[cfg(feature = "object-store")]
     fn note_mutation(&mut self, next_ticket: &mut u64) {
         *next_ticket += 1;
         self.latest_ticket = *next_ticket;
@@ -261,7 +263,7 @@ impl AdmissionTrack {
 
 /// Monotonic write-admission ticket tracker fencing in-flight write-through admissions against
 /// concurrent or subsequent path mutations and full-table clears.
-#[cfg(feature = "object-store")]
+#[cfg(any(feature = "object-store", all(loom, test)))]
 #[derive(Default)]
 pub(in crate::cache) struct AdmissionTickets {
     next_ticket: u64,
@@ -269,7 +271,7 @@ pub(in crate::cache) struct AdmissionTickets {
     tracks: HashMap<Box<[u8]>, AdmissionTrack>,
 }
 
-#[cfg(feature = "object-store")]
+#[cfg(any(feature = "object-store", all(loom, test)))]
 impl AdmissionTickets {
     pub(in crate::cache) fn begin(&mut self, path: &[u8]) -> u64 {
         self.next_ticket += 1;
@@ -289,6 +291,7 @@ impl AdmissionTickets {
         ticket
     }
 
+    #[cfg(feature = "object-store")]
     pub(in crate::cache) fn cancel(&mut self, path: &[u8]) {
         if let Some(track) = self.tracks.get_mut(path)
             && track.cancel()
@@ -308,15 +311,45 @@ impl AdmissionTickets {
         current
     }
 
+    #[cfg(feature = "object-store")]
     pub(in crate::cache) fn note_mutation(&mut self, path: &[u8]) {
         if let Some(track) = self.tracks.get_mut(path) {
             track.note_mutation(&mut self.next_ticket);
         }
     }
 
+    #[cfg(feature = "object-store")]
     pub(in crate::cache) fn note_clear_all(&mut self) {
         self.next_ticket += 1;
         self.last_clear_all = self.next_ticket;
+    }
+}
+
+/// The ticket lock serializes count changes. A zero count lets duplicate
+/// metadata answers bypass the lock after the writer retires the old slot.
+#[cfg(any(feature = "object-store", all(loom, test)))]
+#[derive(Default)]
+pub(in crate::cache) struct AdmissionGate {
+    tickets: Mutex<AdmissionTickets>,
+    active_admissions: crate::io::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(feature = "object-store", all(loom, test)))]
+impl AdmissionGate {
+    pub(in crate::cache) fn lock(&self) -> MutexGuard<'_, AdmissionTickets> {
+        self.tickets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(in crate::cache) fn started(&self, _tickets: &MutexGuard<'_, AdmissionTickets>) {
+        self.active_admissions.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(in crate::cache) fn finished(&self, _tickets: &MutexGuard<'_, AdmissionTickets>) {
+        self.active_admissions.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub(in crate::cache) fn no_active_admissions(&self) -> bool {
+        self.active_admissions.load(Ordering::SeqCst) == 0
     }
 }
 
@@ -1487,6 +1520,40 @@ mod tests {
                     FileVersionId::new(40),
                 ]
             );
+        });
+    }
+}
+
+#[cfg(all(loom, test, not(feature = "shuttle")))]
+mod loom_tests {
+    use super::*;
+
+    #[test]
+    fn loom_admission_zero_publishes_slot_retirement() {
+        loom::model(|| {
+            let gate = Arc::new(AdmissionGate::default());
+            let live_v1 = Arc::new(AtomicBool::new(true));
+            // Start with an active ticket so `no_active_admissions()` can only observe zero
+            // after `finished()` decrements the count, pinning the release-acquire publication
+            // edge from slot retirement before `finished()` to lock-free readers.
+            let ticket = {
+                let mut tickets = gate.lock();
+                let ticket = tickets.begin(b"a");
+                gate.started(&tickets);
+                ticket
+            };
+            let writer_gate = Arc::clone(&gate);
+            let writer_slot = Arc::clone(&live_v1);
+            let writer = loom::thread::spawn(move || {
+                let mut tickets = writer_gate.lock();
+                assert!(tickets.complete(b"a", ticket));
+                writer_slot.store(false, Ordering::Release);
+                writer_gate.finished(&tickets);
+            });
+            if gate.no_active_admissions() {
+                assert!(!live_v1.load(Ordering::Acquire));
+            }
+            writer.join().unwrap();
         });
     }
 }

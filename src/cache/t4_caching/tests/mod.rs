@@ -2451,7 +2451,13 @@ fn warm_single_chunk_file_handle_read_is_zero_copy_and_aligned() {
                 .check_at_rest()
                 .expect_err("zero-copy Bytes holds chunk pin until dropped");
             assert!(
-                held.contains("memory") && held.contains("is held"),
+                matches!(
+                    held,
+                    crate::cache::storage::AtRestError::ChunkHeld {
+                        tier: Tier::Memory,
+                        ..
+                    }
+                ),
                 "{held}"
             );
             drop(bytes);
@@ -2631,7 +2637,13 @@ fn try_read_memory_serves_single_and_multi_block_ram_hits_aligned() {
                     .check_at_rest()
                     .expect_err("single-block try_read_memory pins chunk zero-copy until dropped");
                 assert!(
-                    held.contains("memory") && held.contains("is held"),
+                    matches!(
+                        held,
+                        crate::cache::storage::AtRestError::ChunkHeld {
+                            tier: Tier::Memory,
+                            ..
+                        }
+                    ),
                     "{held}"
                 );
             } else {
@@ -3402,7 +3414,6 @@ fn shortened_log_in_read_only_dir_starts_cold_and_never_serves_reused_chunk_byte
 #[cfg(feature = "shuttle")]
 mod attributes;
 mod bounded_paths;
-#[cfg(feature = "shuttle")]
 mod late_answers;
 #[cfg(not(feature = "shuttle"))]
 #[test]

@@ -629,12 +629,12 @@ fn the_check_at_rest_finds_held_free_and_unnamed_chunks() {
 
         let reader = cache.tiers.memory.read(chunk, key(&file, 0)).unwrap();
         let held = cache.check_at_rest().unwrap_err();
-        assert!(held.contains("is held"), "{held}");
+        assert!(held.is_transient_chunk_hold(), "{held}");
         // Evicted, and its entry not yet dropped.
         assert!(reader.unpublish());
         drop(reader);
         let named = cache.check_at_rest().unwrap_err();
-        assert!(named.contains("which holds None"), "{named}");
+        assert!(named.to_string().contains("which holds None"), "{named}");
         assert!(
             cache
                 .tiers
@@ -652,7 +652,10 @@ fn the_check_at_rest_finds_held_free_and_unnamed_chunks() {
                 .publish(key(&file, 0)),
         );
         let unnamed = cache.check_at_rest().unwrap_err();
-        assert!(unnamed.contains("which no entry names"), "{unnamed}");
+        assert!(
+            unnamed.to_string().contains("which no entry names"),
+            "{unnamed}"
+        );
     });
 }
 

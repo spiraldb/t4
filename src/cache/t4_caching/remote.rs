@@ -90,7 +90,7 @@ impl RemoteCache {
         &self,
     ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
         match self.inner.cache_store.local_cache() {
-            Some(cache) => cache.check_at_rest(),
+            Some(cache) => cache.check_at_rest().map_err(|error| error.to_string()),
             None => Err("a client holds no cache: its owner does".to_owned()),
         }
     }
