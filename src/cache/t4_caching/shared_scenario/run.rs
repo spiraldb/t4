@@ -496,12 +496,12 @@ impl<'s> ScenarioRun<'s> {
     fn check_quiet(&self, step: usize, after: &SharedOperation) {
         self.check_model();
         let mut unsettled = None;
+        self.ticker.progressed();
         for _ in 0..Self::SETTLE_ROUNDS {
             unsettled = self.unsettled();
             if unsettled.is_none() {
                 break;
             }
-            self.ticker.progressed();
             thread::yield_now();
         }
         if let Some(unsettled) = unsettled {
