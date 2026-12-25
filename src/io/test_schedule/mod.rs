@@ -2,10 +2,7 @@
 //! from this file or from the caller, who prints it, so every failure replays.
 #[cfg(all(test, feature = "shuttle"))]
 use shuttle::scheduler::PctScheduler;
-#[cfg(all(
-    feature = "shuttle",
-    any(t4_simulated, all(unix, test, feature = "object-store"))
-))]
+#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 use shuttle::scheduler::RandomScheduler;
 #[cfg(all(test, feature = "shuttle"))]
 use shuttle::scheduler::{ReplayScheduler, Scheduler};
@@ -44,7 +41,7 @@ impl TestSchedule {
     }
 
     /// A fuzz input is one run from its own seed, so that it replays exactly.
-    #[cfg(all(feature = "shuttle", t4_simulated))]
+    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
     pub(crate) fn fuzzed(seed: u64, test: impl Fn() + Send + Sync + 'static) {
         shuttle::Runner::new(RandomScheduler::new_from_seed(seed, 1), Self::config()).run(test);
     }
@@ -117,5 +114,45 @@ impl TestSchedule {
         let mut config = shuttle::Config::new();
         config.stack_size = 512 * 1024;
         config
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    use super::TestSchedule;
+    use crate::io::sync::thread;
+
+    #[test]
+    fn fuzzed_schedules_vary_across_seeds() {
+        let mut distinct = HashSet::new();
+        for seed in 0..16 {
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&trace);
+            TestSchedule::fuzzed(seed, move || {
+                let mut handles = Vec::new();
+                for worker in 0..3_u8 {
+                    let recorded = Arc::clone(&recorded);
+                    handles.push(thread::spawn(move || {
+                        for step in 0..4_u8 {
+                            recorded.lock().unwrap().push((worker, step));
+                            thread::yield_now();
+                        }
+                    }));
+                }
+                for handle in handles {
+                    handle.join().unwrap();
+                }
+            });
+            let order = std::mem::take(&mut *trace.lock().unwrap());
+            distinct.insert(order);
+        }
+        assert!(
+            distinct.len() >= 8,
+            "fuzzed seeds must explore distinct schedules, saw only {} unique orderings",
+            distinct.len()
+        );
     }
 }

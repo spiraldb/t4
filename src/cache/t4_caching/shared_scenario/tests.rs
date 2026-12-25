@@ -732,3 +732,29 @@ fn arbtest_shared_schedules() {
     }
     eprintln!("checked {count} shared schedules");
 }
+
+#[test]
+fn three_processes_start_before_the_virtual_deadline() {
+    // Regression for nightly shared_mode fuzzing: under `RandomScheduler` (`TestSchedule::fuzzed`),
+    // seed 174 previously jumped virtual time by 10 s while `OwnerListener` was still runnable.
+    for seed in (0..16).chain([174, 0x57bf_0283, 0x0dc8_2a31]) {
+        let scenario = SharedScenario::new(
+            roomy(3, 2),
+            vec![
+                WriteBehind {
+                    file: 0,
+                    size: Some(64),
+                },
+                Read {
+                    process: 1,
+                    read: whole(0),
+                },
+                Read {
+                    process: 2,
+                    read: whole(0),
+                },
+            ],
+        );
+        crate::io::test_schedule::TestSchedule::fuzzed(seed, move || scenario.play());
+    }
+}

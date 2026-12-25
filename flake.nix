@@ -282,7 +282,7 @@
                     log="$(mktemp)"
                     trap 'rm -f "$log"' EXIT
                     set -o pipefail
-                    cargoWithProfile test ${loomArgs.cargoExtraArgs} --lib loom 2>&1 | tee "$log"
+                    cargoWithProfile test ${loomArgs.cargoExtraArgs} --lib ::loom_ 2>&1 | tee "$log"
                     awk '
                       /test result: ok\. [0-9]+ passed;/ {
                         found = 1
@@ -291,8 +291,8 @@
                         passed += line + 0
                       }
                       END {
-                        if (!found || passed < 27) {
-                          printf "loom check: expected at least 27 passed tests, saw %d\n", passed > "/dev/stderr"
+                        if (!found || passed != 27) {
+                          printf "loom check: expected exactly 27 passed tests, saw %d\n", passed > "/dev/stderr"
                           exit 1
                         }
                       }
@@ -309,8 +309,22 @@
                     log="$(mktemp)"
                     trap 'rm -f "$log"' EXIT
                     set -o pipefail
+                    grep -Fq 'verusVersion = "${verusVersion}"' Cargo.toml || {
+                      echo "Cargo.toml must name the Verus release for its vstd pin" >&2
+                      exit 1
+                    }
+                    test "${(builtins.fromTOML (builtins.readFile ./Cargo.toml)).dependencies.vstd.version}" = "=0.0.0-2026-11-01-0251" || {
+                      echo "Unexpected vstd pin for Verus ${verusVersion}" >&2
+                      exit 1
+                    }
+                    if grep -Przl --include='*.rs' '\b(?:external_body|assume_specification|axiom\s+fn)\b|verifier\s*(?:::|\()\s*external|(?<![.\w])(?:assume\s*\(|admit\s*\(\s*\))' src; then
+                      echo "Unapproved proof bypass in src" >&2
+                      exit 1
+                    else
+                      test "$?" -eq 1 || exit 1
+                    fi
                     cargo verus focus ${verusArgs.cargoExtraArgs} 2>&1 | tee "$log"
-                    awk -v min_verified=122 '
+                    awk -v expected_verified=127 '
                       /verification results:: [0-9]+ verified, [0-9]+ errors/ {
                         found = 1
                         line = $0
@@ -328,8 +342,8 @@
                           printf "proofs check: Verus reported %d errors\n", errors > "/dev/stderr"
                           exit 1
                         }
-                        if (verified < min_verified) {
-                          printf "proofs check: only %d verified items (expected at least %d)\n", verified, min_verified > "/dev/stderr"
+                        if (verified != expected_verified) {
+                          printf "proofs check: %d verified items (expected %d)\n", verified, expected_verified > "/dev/stderr"
                           exit 1
                         }
                       }
