@@ -890,11 +890,11 @@ impl FrameReader {
             1 => {
                 let fetches = (0..self.u32()?)
                     .map(|_| {
-                        Ok(FetchSpec::new(
-                            self.range()?,
-                            self.race()?,
-                            self.late_race()?,
-                        ))
+                        let bytes = self.range()?;
+                        if bytes.is_empty() {
+                            return Err(Self::malformed("empty fetch range"));
+                        }
+                        Ok(FetchSpec::new(bytes, self.race()?, self.late_race()?))
                     })
                     .collect::<Result<_>>()?;
                 Ok(NextStep::Fetch(fetches))

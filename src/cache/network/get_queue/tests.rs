@@ -1167,3 +1167,210 @@ mod joined_wakes {
         assert_eq!(queue.in_flight(), 0);
     }
 }
+
+#[test]
+fn an_empty_waiter_never_indexes_itself() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let queue = queue(8, 8);
+        let busy = at_once(&queue, file(1), 0..9);
+        let mut empty = queue.turn(file(1), 4..4, ONE, true, None).boxed();
+        assert!(polled(&mut empty).is_none());
+        assert!(queue.state().by_start.is_empty());
+        assert!(queue.state().by_end.is_empty());
+        drop(busy);
+        let (_, parts) = sent(polled(&mut empty).unwrap());
+        assert_eq!(parts.start(), None);
+        assert_eq!(queue.in_flight(), 0);
+    });
+}
+
+#[test]
+fn huge_races_saturate_and_high_offsets_merge_by_length() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let queue = queue(8, 8);
+        let end = u64::MAX;
+        let (busy, _) = sent(
+            queue
+                .turn(file(1), 0..end, NonZeroU8::MAX, true, None)
+                .now_or_never()
+                .unwrap(),
+        );
+        assert_eq!(queue.in_flight(), end);
+        let mut high = queue.turn(file(1), end - 4..end, ONE, true, None).boxed();
+        let mut low = queue
+            .turn(file(1), end - 8..end - 4, ONE, true, None)
+            .boxed();
+        assert!(polled(&mut high).is_none());
+        assert!(polled(&mut low).is_none());
+        drop(busy);
+        let (place, parts) = sent(polled(&mut high).unwrap());
+        assert_eq!(parts.start(), Some(end - 8));
+        assert_eq!(queue.in_flight(), 8);
+        drop(joined(polled(&mut low).unwrap()));
+        drop(place);
+        assert_eq!(queue.in_flight(), 0);
+    });
+}
+
+#[test]
+fn tiny_fragments_switch_to_one_contiguous_buffer() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let queue = queue(1024, 1024);
+        let busy = at_once(&queue, file(2), 0..1024);
+        let mut low = queue.turn(file(1), 0..900, ONE, true, None).boxed();
+        let mut high = queue.turn(file(1), 900..904, ONE, true, None).boxed();
+        assert!(polled(&mut low).is_none());
+        assert!(polled(&mut high).is_none());
+        drop(busy);
+        let (_place, mut parts) = sent(polled(&mut high).unwrap());
+        let expected = body(904);
+        for i in 0..898 {
+            parts.take_front(&mut expected.slice(i..i + 1));
+            if let Some(part) = parts.parts.front() {
+                assert!(part.pieces.len() < 256);
+                if i == 254 {
+                    assert_eq!(part.pieces[0].as_ptr(), expected.as_ptr());
+                }
+            }
+        }
+        let mut straddling = expected.slice(898..904);
+        parts.take_front(&mut straddling);
+        assert_eq!(straddling, expected.slice(900..904));
+        let received = joined(polled(&mut low).unwrap())
+            .bytes()
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, [expected.slice(0..900)]);
+    });
+}
+
+// Only small ranges can merge. Their offsets increase, so a FIFO scan finds
+// adjacent neighbors without the queue's two indexes.
+#[cfg(not(any(feature = "shuttle", loom)))]
+#[test]
+fn arbtest_queue_admission_and_delivery() {
+    struct Request<'a> {
+        bytes: Range<u64>,
+        cost: u64,
+        merge: bool,
+        turn: BoxFuture<'a, crate::Result<GetTurn>>,
+    }
+
+    const CAP: u64 = 32;
+    const LIMIT: u64 = 24;
+    arbtest::arbtest(|u| {
+        let queue = Arc::new(GetQueue::new(
+            NonZeroU64::new(CAP).unwrap(),
+            LIMIT,
+            u.arbitrary()?,
+            true,
+        ));
+        let mut pending = VecDeque::<Request>::new();
+        let mut active = vec![(at_once(&queue, file(2), 0..CAP).0, CAP)];
+        let mut cursor = 0u64;
+        let operations = u.bytes(u.len().min(128))?;
+        for op in operations
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(std::iter::repeat(None))
+        {
+            match op {
+                None if active.is_empty() => break,
+                None => drop(active.pop()),
+                Some(code) if code % 5 == 0 && !active.is_empty() => {
+                    drop(active.swap_remove(usize::from(code / 5) % active.len()));
+                }
+                Some(code) if code % 5 == 1 && !pending.is_empty() => {
+                    drop(pending.remove(usize::from(code / 5) % pending.len()));
+                }
+                Some(code) => {
+                    let len = match code & 15 {
+                        15 => u64::MAX,
+                        n => u64::from(n),
+                    };
+                    let requests = if code & 32 == 0 {
+                        ONE
+                    } else {
+                        NonZeroU8::new(2 + code / 64).unwrap()
+                    };
+                    let allow = code & 16 == 0;
+                    let bytes = cursor..cursor.saturating_add(len);
+                    cursor += if len == u64::MAX { 1 } else { len.max(1) };
+                    let cost = u128::from(bytes.end - bytes.start) * u128::from(requests.get());
+                    let turn = queue
+                        .try_turn(file(1), bytes.clone(), requests, allow, None)
+                        .boxed();
+                    pending.push_back(Request {
+                        bytes,
+                        cost: u64::try_from(cost).unwrap_or(u64::MAX),
+                        merge: allow && requests == ONE && len != 0,
+                        turn,
+                    });
+                }
+            }
+
+            let mut used: u128 = active.iter().map(|(_, cost)| u128::from(*cost)).sum();
+            while let Some(head) = pending.front() {
+                let start = head.bytes.start;
+                let mut end = head.bytes.end;
+                let mut cost = head.cost;
+                let mut count = 1;
+                if head.merge {
+                    for next in pending.iter().skip(1) {
+                        if !next.merge || next.bytes.start != end || next.bytes.end - start > LIMIT
+                        {
+                            break;
+                        }
+                        end = next.bytes.end;
+                        cost = end - start;
+                        count += 1;
+                    }
+                }
+                if used != 0 && used + u128::from(cost) > u128::from(CAP) {
+                    break;
+                }
+                let mut group = pending.drain(..count);
+                let mut sender = group.next_back().unwrap();
+                let (place, mut parts) = sent(polled(&mut sender.turn).unwrap().unwrap());
+                assert_eq!(parts.start(), (count > 1).then_some(start));
+                if count > 1 {
+                    assert!(end - start <= LIMIT);
+                    let payload = body(end - start);
+                    let width = usize::from(op.unwrap_or(0) % 7 + 1);
+                    let mut remainder = Vec::new();
+                    for chunk in payload.chunks(width) {
+                        let mut piece = Bytes::copy_from_slice(chunk);
+                        parts.take_front(&mut piece);
+                        remainder.extend_from_slice(&piece);
+                    }
+                    assert_eq!(remainder, payload[(sender.bytes.start - start) as usize..]);
+                    for mut member in group {
+                        let get = joined(polled(&mut member.turn).unwrap().unwrap());
+                        let pieces = get.bytes().now_or_never().unwrap().unwrap();
+                        let range = (member.bytes.start - start) as usize
+                            ..(member.bytes.end - start) as usize;
+                        assert_eq!(concatenated(pieces), payload.slice(range));
+                    }
+                }
+                active.push((place, cost));
+                used += u128::from(cost);
+            }
+            for request in &mut pending {
+                assert!(
+                    polled(&mut request.turn).is_none(),
+                    "a waiter passed the FIFO head"
+                );
+            }
+            assert_eq!(queue.waiting(), pending.len());
+            assert_eq!(u128::from(queue.in_flight()), used);
+            assert!(
+                used <= u128::from(CAP) || active.iter().filter(|(_, cost)| *cost > 0).count() == 1
+            );
+        }
+        assert!(pending.is_empty());
+        assert_eq!((queue.waiting(), queue.in_flight()), (0, 0));
+        Ok(())
+    });
+}
