@@ -733,11 +733,17 @@ mod tests {
             for depth in 1..=3 {
                 pool.inner.drain_chunk(chunk);
                 let reader = pool.read(chunk, block).unwrap();
-                assert!(matches!(reader.hold, ReaderHold::Table { .. }));
+                let ReaderHold::Table {
+                    stripe: probed_stripe,
+                    ..
+                } = reader.hold
+                else {
+                    panic!("drained chunk must take a table hold");
+                };
                 let slice = pin_across_stack_pages(reader, depth);
-                let next = pool.read(chunk, block).unwrap();
+                let next = read_after_probe(&pool, chunk, block, usize::from(probed_stripe));
                 assert!(
-                    matches!(next.hold, ReaderHold::Striped { .. }),
+                    next.is_some(),
                     "promotion {depth} stack pages deeper must enable the stripe probed by read()"
                 );
                 drop((slice, next));
