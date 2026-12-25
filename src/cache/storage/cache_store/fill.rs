@@ -19,7 +19,8 @@ use super::partial_read::{BlockFate, FetchBlockPlan, PartialRead, PlannedFetch};
 use super::{ObjectCache, ProvisionalRead};
 
 impl ObjectCache {
-    pub(in crate::cache) fn receive(
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    pub(super) fn receive(
         &self,
         read: &mut PartialRead,
         fetch: Range<u64>,
@@ -29,13 +30,32 @@ impl ObjectCache {
             .iter()
             .position(|planned| planned.bytes == fetch)
             .expect("a fetch is one the read planned, taken once");
+        let planned = read.fetches.remove(at);
+        self.prepare_fetch(read, planned)
+    }
+
+    pub(in crate::cache) fn prepare_fetches(
+        &self,
+        read: &mut PartialRead,
+    ) -> Result<Vec<FetchedBlocks<'_>>> {
+        std::mem::take(&mut read.fetches)
+            .into_iter()
+            .map(|fetch| self.prepare_fetch(read, fetch))
+            .collect()
+    }
+
+    fn prepare_fetch(
+        &self,
+        read: &mut PartialRead,
+        planned: PlannedFetch,
+    ) -> Result<FetchedBlocks<'_>> {
         let PlannedFetch {
+            bytes: fetch,
             race,
             late,
             first,
             blocks: planned,
-            ..
-        } = read.fetches.remove(at);
+        } = planned;
         let blocks = if planned.len() == 1 {
             let FetchBlockPlan { fate, claim } =
                 planned.into_iter().next().expect("single planned block");

@@ -317,7 +317,7 @@ impl<'s> InProcessRound<'s> {
         })
     }
 
-    /// Takes the round's hits; the run is `None` if it leaves nothing to fetch.
+    /// Returns the next run that needs a plan.
     pub(in crate::cache::cache_stores) fn locate(&mut self) -> Result<Option<HeldRun>> {
         self.work.locate(&mut self.read)
     }
@@ -329,14 +329,12 @@ impl<'s> InProcessRound<'s> {
     pub(in crate::cache::cache_stores) fn into_fetches(
         mut self,
     ) -> Result<(Vec<FetchedBlocks<'s>>, FetchingRound<'s>)> {
-        let fetches = (self.read.fetches().into_iter())
-            .map(|fetch| self.cache.receive(&mut self.read, fetch))
-            .collect::<Result<_>>()?;
+        let fetches = self.cache.prepare_fetches(&mut self.read)?;
         Ok((fetches, FetchingRound(self)))
     }
 
     fn plan_gets_by_policy(mut self) -> Result<RoundFetches<'s>> {
-        if let Some(held) = self.locate()? {
+        while let Some(held) = self.locate()? {
             let gets = held.run().planned_by(self.reads, &self.file, self.intent);
             self.take_gets(held, &gets);
         }
@@ -490,6 +488,109 @@ mod tests {
                 1,
                 "FnOnce placement maker runs at most once"
             );
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn fragmented_fetch_transfer_releases_every_claim_on_output_error() {
+        use super::InProcessRound;
+        use crate::cache::BLOCK_SIZE_U64 as MIB;
+        use crate::cache::policy::{FetchRuns, PlannedGet, ReadPlan};
+        use crate::cache::storage::ObjectCache;
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
+            let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
+            let file = cache.resolve(b"fragmented", Some("v1"), 64 * MIB).unwrap();
+            let reads = FetchRuns::default();
+            let plan = ReadPlan::new((0..64).map(|i| PlannedGet::once(i..i + 1)).collect());
+            for fail in [false, true] {
+                let mut round =
+                    InProcessRound::start(&cache, None, &reads, file, None, MIB..2 * MIB, None);
+                let held = round.locate().unwrap().unwrap();
+                round.take_gets(held, &plan);
+                if fail {
+                    // The first widened GET needs no output. The second GET must borrow pages.
+                    round.read.fail_output_allocation();
+                    assert!(matches!(
+                        round.into_fetches(),
+                        Err(crate::Error::InvalidArgument("read range overflows u64"))
+                    ));
+                } else {
+                    let (fetches, mut round) = round.into_fetches().unwrap();
+                    assert!(
+                        round
+                            .0
+                            .cache
+                            .prepare_fetches(&mut round.0.read)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    assert_eq!(fetches.len(), 64);
+                    for (i, fetch) in (0u64..).zip(fetches) {
+                        assert_eq!(fetch.range(), i * MIB..(i + 1) * MIB);
+                    }
+                }
+                cache.check_at_rest().unwrap();
+            }
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn in_process_plans_both_sparse_runs_without_cross_run_widening() {
+        use super::{FetchingRound, InProcessRound, RoundEnd};
+        use crate::cache::BLOCK_SIZE_U64 as MIB;
+        use crate::cache::policy::{
+            FetchRuns, IoEvent, LocatedRead, PlannedGet, ReadPlan, ReadPolicy,
+        };
+        use crate::cache::storage::ObjectCache;
+        use shuttle::future::block_on;
+
+        struct Widen;
+        impl ReadPolicy for Widen {
+            fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+                assert_eq!(read.blocks().len(), 1);
+                ReadPlan::new(vec![PlannedGet::once(0..read.file_blocks())])
+            }
+
+            fn on_io(&self, _: &IoEvent<'_>) {}
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
+            let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
+            let size = 258 * MIB;
+            let file = cache.resolve(b"sparse", Some("v1"), size).unwrap();
+            let reads = FetchRuns::default();
+            let leaders = [0..MIB, size - MIB..size].map(|range| {
+                cache
+                    .start_planned_read(&file, range, None, &reads)
+                    .unwrap()
+            });
+            let mut round = InProcessRound::start(&cache, None, &Widen, file, None, 0..size, None);
+            let held = round.locate().unwrap().unwrap();
+            let plan = held.run().planned_by(&reads, &file, None);
+            round.take_gets(held, &plan);
+            // Only the two waits affect retry selection. Skip the interior payload.
+            round.read.clear_fetches();
+            drop(leaders);
+            let RoundEnd::Retry(next) = block_on(FetchingRound(round).ended()).unwrap() else {
+                panic!("both abandoned blocks need a retry");
+            };
+            let planned = next.plan_gets_by_policy().unwrap();
+            let ranges: Vec<_> = planned.fetches.iter().map(|fetch| fetch.range()).collect();
+            assert_eq!(ranges, [0..MIB, size - MIB..size]);
+            for mut fetch in planned.fetches {
+                block_on(fetch.land(bytes::Bytes::from(vec![7; MIB as usize]))).unwrap();
+                block_on(fetch.finish()).unwrap();
+            }
+            assert!(matches!(
+                block_on(planned.ended).unwrap(),
+                RoundEnd::Served(_)
+            ));
+            cache.check_at_rest().unwrap();
         });
     }
 }

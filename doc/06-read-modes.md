@@ -120,14 +120,28 @@ PVLDB 16(11), 2023) establish five constraints:
    discarded, `t4` fetched 144.8 GiB for 56.6 GiB of distinct blocks before
    discarded blocks shared in-flight fetches.
 
-3. **One `ReadPlan` covers each read round.** `ReadPolicy::plan` receives a
-   `LocatedRead` containing the file path, file size, requested byte range,
-   `ReadIntent`, and each block's `BlockSource` (`Memory`, `Disk`, `Remote`,
-   or `InFlight { requests }`). The returned `ReadPlan` contains non-empty,
-   disjoint `PlannedGet` ranges within the file that cover every `Remote`
-   block once. A plan may widen past the read, split a contiguous run into
-   multiple GETs, or merge runs across resident hits. It may cover an
-   `InFlight` block only when `race` exceeds `requests`.
+3. **Each run that needs remote work gets its own `ReadPlan`.**
+   `TierWork` limits a run to 65,536 blocks. It starts a new run if two
+   consecutive unresolved block indices differ by more than 256. These limits
+   bound the source array in memory and in each shared-mode plan frame.
+
+   `ReadPolicy::plan` receives a `LocatedRead` with the file path and size.
+   It also receives the requested range within the run, the `ReadIntent`,
+   and a `BlockSource` for each block. A valid plan covers each `Remote`
+   block once with nonempty, disjoint GETs within the file. A GET can cover
+   an `InFlight` block only if `race` exceeds `requests`.
+
+   A policy can split a run or merge GETs across hits. The cache limits
+   wider GETs so that one run cannot claim another run's blocks in the same
+   round. The cache reports requested bypass blocks as `Memory` and reserves
+   their exact byte ranges across retries. It splits each valid GET around
+   those blocks and preserves the policy order, `race`, and `late_race`.
+   It drops a split fragment if the fragment contains no remote or raced
+   block.
+
+   In-process reads plan all runs in one round. A shared owner requests
+   one plan per round and returns the remaining blocks with any retries.
+   A round with only hits or bypasses needs no plan exchange.
 
 4. **Immediate racing sends all requests together.** `PlannedGet::new(blocks,
    race)` sends `race` identical requests concurrently and takes the first
