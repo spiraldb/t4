@@ -348,6 +348,9 @@ struct PinnedMemorySlice {
     len: u32,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<PinnedMemorySlice>() == 24);
+
 // SAFETY: The pin keeps the pool live and excludes writers. PoolInner is Send + Sync.
 unsafe impl Send for PinnedMemorySlice {}
 unsafe impl Sync for PinnedMemorySlice {}
