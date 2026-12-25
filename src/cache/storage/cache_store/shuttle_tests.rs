@@ -793,7 +793,7 @@ fn holding_zero_copy_bytes_across_fills_and_evictions_on_small_pool_never_deadlo
 
         // Hold Bytes for both resident blocks before concurrent fills and evictions run.
         let held_a = cache
-            .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+            .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None, None)
             .unwrap();
         assert_eq!(
             held_a.as_ptr() as usize,
@@ -801,7 +801,7 @@ fn holding_zero_copy_bytes_across_fills_and_evictions_on_small_pool_never_deadlo
             "first held block is zero-copy"
         );
         let held_b = cache
-            .try_read_resident_block(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+            .try_read_resident_block(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None, None)
             .unwrap();
         assert_eq!(
             cache.tiers.memory.caller_pinned_chunks(),
@@ -847,7 +847,7 @@ fn dropping_zero_copy_bytes_concurrently_with_fills_and_evictions_never_corrupts
         let chunk_a = memory_chunk(&cache, &a).unwrap();
 
         let held_a = cache
-            .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+            .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None, None)
             .unwrap();
         assert_eq!(
             held_a.as_ptr() as usize,
@@ -857,7 +857,8 @@ fn dropping_zero_copy_bytes_concurrently_with_fills_and_evictions_never_corrupts
 
         let dropper = spawn(&cache, move |cache| {
             // Concurrent readers and drops race with eviction and chunk reuse.
-            let second_a = cache.try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None);
+            let second_a =
+                cache.try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None, None);
             assert_eq!(held_a, contents(b"a"));
             drop(held_a);
             if let Some(second_a) = second_a {
@@ -865,7 +866,7 @@ fn dropping_zero_copy_bytes_concurrently_with_fills_and_evictions_never_corrupts
                 drop(second_a);
             }
             if let Some(hit_b) =
-                cache.try_read_resident_block(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+                cache.try_read_resident_block(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None, None)
             {
                 assert_eq!(hit_b, contents(b"b"));
             }
@@ -1095,7 +1096,7 @@ fn try_read_memory_racing_eviction_and_reuse_returns_exact_bytes_or_none() {
         join_all([
             spawn(&cache, move |cache| read(cache, &b, true)),
             spawn(&cache, move |cache| {
-                if let Some(bytes) = cache.try_read_memory(b"a", "v1", FILE_SIZE, 5..40) {
+                if let Some(bytes) = cache.try_read_memory(b"a", "v1", FILE_SIZE, 5..40, None) {
                     assert_eq!(bytes, &contents(b"a")[5..40]);
                     assert_eq!(bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64, 5);
                 }
@@ -1221,19 +1222,19 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         assert_eq!(read_once(&cache, &a), 1);
         assert_eq!(
             cache
-                .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .unwrap(),
             contents(b"a")
         );
         assert_eq!(read_once(&cache, &b), 1);
         assert!(
             cache
-                .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .is_none()
         );
         assert_eq!(
             cache
-                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .unwrap(),
             contents(b"b")
         );
@@ -1248,12 +1249,12 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         assert_eq!(bypass.into_bytes().unwrap(), &contents(b"c")[8..40]);
         assert!(
             cache
-                .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .is_none()
         );
         assert_eq!(
             cache
-                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .unwrap(),
             contents(b"b")
         );
@@ -1299,12 +1300,12 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         join_all([first, second]);
         assert!(
             cache
-                .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .is_none()
         );
         assert_eq!(
             cache
-                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .unwrap(),
             contents(b"b")
         );
@@ -1471,7 +1472,7 @@ fn multi_block_try_read_resident_block_serves_ram_hits_aligned_and_bails_on_evic
         // 4 KiB page-offset alignment.
         let range = 137..2 * mib + 200;
         let hit = cache
-            .try_read_resident_block(b"multi", "v1", size, range.clone(), None)
+            .try_read_resident_block(b"multi", "v1", size, range.clone(), None, None)
             .expect("all blocks resident in RAM");
         assert_eq!(hit, &data[range.start as usize..range.end as usize]);
         assert_eq!(
@@ -1491,9 +1492,14 @@ fn multi_block_try_read_resident_block_serves_ram_hits_aligned_and_bails_on_evic
         let expected = data[range.start as usize..range.end as usize].to_vec();
         let reader_range = range.clone();
         let reader = spawn(&cache, move |cache| {
-            if let Some(bytes) =
-                cache.try_read_resident_block(b"multi", "v1", size, reader_range.clone(), None)
-            {
+            if let Some(bytes) = cache.try_read_resident_block(
+                b"multi",
+                "v1",
+                size,
+                reader_range.clone(),
+                None,
+                None,
+            ) {
                 assert_eq!(bytes, expected);
                 assert_eq!(
                     bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
@@ -1512,7 +1518,7 @@ fn multi_block_try_read_resident_block_serves_ram_hits_aligned_and_bails_on_evic
         join_all([reader, mover]);
         assert!(
             cache
-                .try_read_resident_block(b"multi", "v1", size, range, None)
+                .try_read_resident_block(b"multi", "v1", size, range, None, None)
                 .is_none(),
             "first block spilled to disk must bail out of RAM fast path"
         );

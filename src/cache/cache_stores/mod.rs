@@ -9,7 +9,7 @@ use super::FileVersionId;
 use super::policy::{ReadIntent, ReadPolicy};
 #[cfg(feature = "object-store")]
 use super::storage::FileVersion;
-use super::storage::ObjectCache;
+use super::storage::{ObjectCache, VersionHint};
 use crate::io::error::Result;
 
 mod in_process;
@@ -59,9 +59,10 @@ pub(super) trait CacheStore: Send + Sync {
         size: u64,
         range: Range<u64>,
         intent: Option<ReadIntent>,
+        hint: &VersionHint,
     ) -> Option<Bytes> {
         self.local_cache()?
-            .try_read_resident_block(path, e_tag, size, range, intent)
+            .try_read_resident_block(path, e_tag, size, range, intent, Some(hint))
     }
 
     fn start_read<'s>(
@@ -80,9 +81,10 @@ pub(super) trait CacheStore: Send + Sync {
         e_tag: &str,
         size: u64,
         range: Range<u64>,
+        hint: &VersionHint,
     ) -> Option<Bytes> {
         self.local_cache()?
-            .try_read_memory(path, e_tag, size, range)
+            .try_read_memory(path, e_tag, size, range, Some(hint))
     }
 
     #[cfg(feature = "object-store")]

@@ -848,6 +848,35 @@ fn admit_committed_serves_single_multi_block_and_empty_objects_with_zero_gets() 
     );
 }
 
+#[test]
+fn warm_remote_hint_tracks_rollback_and_fifo_eviction() {
+    #[cfg(feature = "shuttle")]
+    use shuttle::future::block_on;
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let source = TestStorage::new(|_, _, _| panic!("unexpected remote read"));
+        let cache = RemoteCache::builder(source)
+            .with_memory_capacity(4 << 20)
+            .with_max_tracked_paths(1)
+            .build()
+            .unwrap();
+        let admit = |path: &str, tag: &str, byte| {
+            block_on(cache.admit_committed(path, Some(tag.into()), [Bytes::from(vec![byte])]))
+        };
+        let original = admit("p", "a", 1);
+        assert_eq!(original.try_read_memory(0..1).unwrap()[0], 1);
+        let first = original.version_hint.get().unwrap();
+        let stale = original.clone();
+        admit("p", "b", 2);
+        assert!(original.try_read_memory(0..1).is_none());
+        admit("p", "a", 1);
+        assert_eq!(stale.try_read_memory(0..1).unwrap()[0], 1);
+        assert_ne!(stale.version_hint.get().unwrap(), first);
+        assert_eq!(block_on(stale.read(0..1, None)).unwrap()[0], 1);
+        admit("q", "a", 3);
+        assert!(stale.try_read_memory(0..1).is_none());
+    });
+}
+
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn admit_committed_replaces_prior_version_including_with_empty_object() {
