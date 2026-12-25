@@ -20,8 +20,8 @@ use crate::cache::ChunkId;
 use crate::cache::policy::Tier;
 use crate::cache::storage::index::Location;
 
-/// A version's bytes over a range, from its path, e-tag and size; `None` for a version the store
-/// never held.
+/// Expected bytes for a persisted block range (`None` for unknown versions, and for locally
+/// retired versions when the caller models retirement).
 #[cfg(all(
     feature = "object-store",
     any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
@@ -65,7 +65,16 @@ impl ObjectCache {
         &self,
         expected: &VersionBytes<'_>,
     ) -> Result<(), String> {
+        self.check_replay_bytes(expected).await?;
         self.wait_for_disk_writes();
+        self.check_replay_bytes(expected).await
+    }
+
+    #[cfg(all(
+        feature = "object-store",
+        any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
+    ))]
+    async fn check_replay_bytes(&self, expected: &VersionBytes<'_>) -> Result<(), String> {
         let Some(disk) = &self.tiers.disk else {
             return Ok(());
         };
@@ -86,10 +95,20 @@ impl ObjectCache {
                 let start = u64::from(index) * BLOCK_SIZE_U64;
                 let range = start..size.min(start + BLOCK_SIZE_U64);
                 let want = expected(version.path(), version.e_tag(), size, range)
-                    .ok_or_else(|| format!("{}: a version the store never held", named()))?;
+                    .ok_or_else(|| format!("{}: unknown or locally retired version", named()))?;
                 let held = (disk.files.read_whole_chunk(chunk).await)
                     .map_err(|error| format!("{}: {error}", named()))?;
                 if held.as_slice()[..want.len()] != want[..] {
+                    // A writer can flush Free and reuse this chunk between replay and read.
+                    // Reject the mismatch if the log still names the same block.
+                    if log.replay().is_some_and(|now| {
+                        now.versions().iter().all(|v| {
+                            v.version() != version.version()
+                                || !v.blocks().contains(&(index, chunk))
+                        })
+                    }) {
+                        continue;
+                    }
                     return Err(format!("{} holds other bytes", named()));
                 }
             }

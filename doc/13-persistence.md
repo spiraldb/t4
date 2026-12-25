@@ -84,6 +84,11 @@ pending disk writes and seal the log (`AppendState::Sealed`).
    (`/proc/sys/kernel/random/boot_id` on Linux, `kern.bootsessionuuid` on
    macOS). Opening a cache replays the log only if the boot ID matches.
 
+   Sync-free appends require the kernel page cache for the mounted filesystem
+   to survive process exit within one `boot_id`. A forced filesystem shutdown
+   or journal abort can discard dirty pages without a reboot. The guarantee
+   excludes these events.
+
    After any host reboot (planned or unplanned), the cache starts cold. Desktop
    hosts such as Studio terminate without dropping the cache
    (`archive/10-spiral-integration.md`, decision 7), so cross-reboot syncs
@@ -116,11 +121,16 @@ pending disk writes and seal the log (`AppendState::Sealed`).
      against the worker. In simulation mode (`--features simulation`), `Drop`
      simulates process termination and skips draining and flushing. Only
      `shutdown().await` performs a clean shutdown in simulation mode.
-   - **Startup rebase:** When a new cache opens and replays a valid log, it
-     writes a fresh base file stamped with the current boot ID (`<log>.tmp`
-     renamed over `<log>`) before writing any chunk. When replay fails or no
-     log exists, it claims the cache files with a new owner ID (decision 13)
-     and writes an empty base.
+   - **Startup rebase.** Each build checks the log against the old owner
+     stamps under the file locks. It then stamps all files with one fresh
+     owner ID, even after a warm restart, writes the valid block locations
+     (or an empty base) under that ID to `<log>.tmp`, and renames `<log>.tmp`
+     over `<log>` before any chunk can be reused. An offline copy or hard link
+     of a previous build's log retains the old ID and can no longer claim
+     reused chunks (copying or hard-linking `<log>` while the cache is running
+     violates exclusive file ownership). If the process dies or `<log>.tmp`
+     fails to publish between `claim` and `rename`, the old `<log>` mismatches
+     the new owner stamp and the next build falls back to a cold start.
 
 7. **Replay enforces strict format and Verus-verified chunk invariants.**
    `LogBase::FORMAT = 2` (`b"t4 disk\n"`) and `DiskLog::FORMAT = 2`
@@ -247,14 +257,14 @@ pending disk writes and seal the log (`AppendState::Sealed`).
     `CacheFileOwner::PAGE + chunks_per_file * 1 MiB`:
     - **Leading owner page (offset 0, 4 KiB):** The page starts with a
       24-byte stamp `[b"t4 owner", owner_id]` where `owner_id` is 16 random
-      bytes. Any cold build stamps fresh owners on all files before writing
-      any chunk and records each file's owner in `LogBase`.
+      bytes. Each build records the new ID in the owner pages and in
+      `LogBase` if persistence is active.
     - **At open:** After taking `flock`, `CacheFiles::open_file` verifies that
       each pathname still resolves to the locked inode and fails `build` if the
       path was replaced during open. If every file has length at least
       `expected_len` and matches the `LogBase` owner stamp on its leading page
-      (`CacheFileOwner::of`), replay proceeds; otherwise the cache claims all
-      files with a fresh owner and starts cold.
+      (`CacheFileOwner::of`), replay proceeds. Otherwise the cache starts cold.
+      Both paths rotate the owner ID before chunk reuse (decision 6).
     - **While open:** The running cache (or shared-mode owner) must exclusively
       own its cache files. No other process may write, truncate, or replace
       them while open: `t4` does not detect external modifications at runtime.
