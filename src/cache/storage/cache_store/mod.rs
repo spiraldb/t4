@@ -77,6 +77,11 @@ impl ObjectCache {
         }
     }
 
+    #[cfg(all(unix, test, feature = "object-store"))]
+    pub(in crate::cache) fn pausing_next_read(&self) -> crate::io::backend_loop::ReadPause {
+        self.tiers.disk().files.pausing_next_read()
+    }
+
     pub(in crate::cache) fn with_in_flight_wait_timeout(
         mut self,
         timeout: Option<Duration>,
