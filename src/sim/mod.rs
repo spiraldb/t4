@@ -134,7 +134,7 @@ impl Simulation {
         self.core.clock.sleep(duration)
     }
 
-    /// Returns the number of in-flight simulated async disk read/write operations waiting to run.
+    /// Counts queued and in-flight disk operations without any change to the schedule.
     pub fn pending_io_count(&self) -> usize {
         self.core.pending_io_count()
     }
@@ -431,7 +431,7 @@ impl<T: SimAborted> SimSlot<T> {
         (!state.aborted).then(|| state.item.take()).flatten()
     }
 
-    fn checkin(&self, item: T) -> bool {
+    fn checkin(&self, item: T) {
         let to_abort = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.aborted {
@@ -443,9 +443,6 @@ impl<T: SimAborted> SimSlot<T> {
         };
         if let Some(item) = to_abort {
             item.abort_item();
-            false
-        } else {
-            true
         }
     }
 
@@ -495,18 +492,7 @@ struct SimIoWorkerSlot {
 impl SimIoWorkerSlot {
     fn complete_deferred(deferred: Vec<DeferredCompletion>) {
         for completion in deferred {
-            completion.complete();
-        }
-    }
-
-    fn reset_counts(&self) {
-        self.queued_in_channel.store(0, Ordering::Release);
-        self.inflight_ops.store(0, Ordering::Release);
-    }
-
-    fn checkin(&self, backend: BackendLoop<SimDriver>) {
-        if !self.slot.checkin(backend) {
-            self.reset_counts();
+            completion.complete(None);
         }
     }
 
@@ -530,7 +516,7 @@ impl SimIoWorkerSlot {
         };
         let mut deferred = Vec::new();
         self.sync_backend(&mut backend, &mut deferred);
-        self.checkin(backend);
+        self.slot.checkin(backend);
         Self::complete_deferred(deferred);
     }
 
@@ -548,13 +534,14 @@ impl SimIoWorkerSlot {
         if ran {
             self.sync_backend(&mut backend, &mut deferred);
         }
-        self.checkin(backend);
+        self.slot.checkin(backend);
         Self::complete_deferred(deferred);
         ran
     }
 
     fn abort(&self) {
-        self.reset_counts();
+        // The scheduler already detached this slot. Concurrent sends and intake still own
+        // their count adjustments, so a reset here can cause subtraction from zero.
         self.slot.abort();
     }
 
@@ -567,12 +554,7 @@ type SimWriterSlot = SimSlot<Box<dyn SimWriterTask>>;
 
 impl SimWriterSlot {
     fn has_runnable_work(&self) -> bool {
-        let Some(task) = self.checkout() else {
-            return false;
-        };
-        let runnable = task.has_runnable_work();
-        self.checkin(task);
-        runnable
+        self.inspect(|task| task.is_some_and(|task| task.has_runnable_work()))
     }
 
     fn step(&self) -> bool {
@@ -603,12 +585,14 @@ pub(crate) struct SimWorkerNotify {
 }
 
 impl SimWorkerNotify {
-    pub(crate) fn reserve_submission_seqs(&self, op_count: usize) -> u64 {
+    pub(crate) fn reserve_send(&self, op_count: usize) -> u64 {
+        // Intake can subtract the count as soon as the channel publishes the request.
+        self.queued_in_channel.fetch_add(op_count, Ordering::AcqRel);
         self.core.reserve_submission_seqs(op_count)
     }
 
-    pub(crate) fn on_send(&self, op_count: usize) {
-        self.queued_in_channel.fetch_add(op_count, Ordering::AcqRel);
+    pub(crate) fn cancel_send(&self, op_count: usize) {
+        self.queued_in_channel.fetch_sub(op_count, Ordering::AcqRel);
     }
 
     pub(crate) fn auto_drain_io_if_enabled(&self) {
@@ -708,7 +692,6 @@ impl SimCore {
     }
 
     pub(crate) fn pending_io_count(&self) -> usize {
-        self.intake_all_workers();
         self.snapshot_workers()
             .iter()
             .map(|slot| slot.pending_count())

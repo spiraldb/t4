@@ -160,10 +160,9 @@ impl IoDriver for SimDriver {
         Ok(())
     }
 
-    /// No OS kernel DMA is ever active on simulated buffers, so `BackendLoop::drop`
-    /// never blocks waiting on unexecuted operations.
+    // Only execute_at takes an operation. All other entries can still be discarded.
     fn unsubmitted(&mut self) -> usize {
-        usize::MAX
+        self.inflight.len()
     }
 
     fn pop_completion(&mut self) -> Option<CompletionEvent> {
@@ -184,9 +183,70 @@ mod tests {
 
     use super::*;
     use crate::io::aligned_buf::AlignedBuf;
+    use crate::io::backend_loop::BackendLoop;
     use crate::io::file_system::FileSystem;
+    use crate::io::io_task::{FileWriteTask, PageWrite};
+    use crate::io::io_worker::IoWorker;
     use crate::sim::Simulation;
     use crate::{PAGE_SIZE, PAGE_SIZE_NZ_U32, PAGE_SIZE_U32, PAGE_SIZE_U64};
+
+    fn page(offset: u64) -> PageWrite {
+        PageWrite {
+            buf: AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            at: FilePosition::new(0, offset),
+        }
+    }
+
+    #[test]
+    fn drop_reaps_ready_writes_and_discards_unexecuted_writes() {
+        let sim = Simulation::manual(17);
+        let fs = sim.file_system();
+        let file = fs.open_cache_file(Path::new("mixed.cache"), false).unwrap();
+        let driver = SimDriver::new(Arc::clone(sim.core()), vec![file.into_sim().unwrap()], 3);
+        let (tx, rx) = mpsc::channel();
+        let mut backend = BackendLoop::new(3, rx, driver);
+        assert_eq!(backend.driver_mut().unsubmitted(), 0);
+        let pending = FileWriteTask::submit(
+            &tx,
+            None,
+            vec![page(PAGE_SIZE_U64), page(2 * PAGE_SIZE_U64)],
+        )
+        .unwrap();
+        let ready = FileWriteTask::submit(&tx, None, vec![page(0)]).unwrap();
+        let mut deferred = Vec::new();
+        assert_eq!(backend.intake_submissions(&mut deferred), 3);
+        assert!(deferred.is_empty());
+        assert_eq!(backend.driver_mut().unsubmitted(), 3);
+        assert!(backend.driver_mut().execute_at(2));
+        assert_eq!(backend.driver_mut().unsubmitted(), 2);
+
+        drop(backend);
+        pollster::block_on(ready).unwrap();
+        assert!(pollster::block_on(pending).is_err());
+        assert_eq!(sim.io_stats().chunk_writes(), 1);
+        assert_eq!(sim.read_file("mixed.cache").unwrap().len(), PAGE_SIZE);
+    }
+
+    #[test]
+    fn inspection_does_not_deliver_a_queued_rejection() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let sim = Simulation::manual(18);
+        let fs = sim.file_system();
+        let file = fs.open_cache_file(Path::new("queue.cache"), false).unwrap();
+        let worker = IoWorker::new(NonZeroU32::MIN, vec![file]).unwrap();
+        let mut write = std::pin::pin!(worker.write(vec![page(0), page(PAGE_SIZE_U64)]).unwrap());
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = format!("{sim:?}");
+        assert_eq!(sim.pending_io_count(), 2);
+        assert!(sim.has_pending_work());
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        sim.step();
+        assert!(matches!(write.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        assert_eq!(sim.pending_io_count(), 0);
+        assert!(!sim.has_pending_work());
+    }
 
     #[test]
     fn raw_pointer_writes_short_transfers_sparse_reads_and_discard_are_sound() {

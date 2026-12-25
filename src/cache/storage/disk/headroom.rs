@@ -163,18 +163,12 @@ impl MonitoredDrive {
     }
 }
 
-/// Cache files are sized, never preallocated, so a block goes to disk only while every distinct
-/// filesystem keeps room for it after subtracting outstanding sparse batch reservations.
-///
-/// Holding a cloned descriptor for every cache file also retains each file's open-file-description
-/// `flock` until `DriveHeadroom` drops, even if the I/O worker exits early.
+/// Each distinct filesystem must have space for a block plus all outstanding batch reservations.
 pub(super) struct DriveHeadroom {
     /// One entry per distinct underlying filesystem device (deduplicated via `FileIdentity::device`).
     drives: Vec<MonitoredDrive>,
     /// Maps cache file index (`FilePosition::file()`) to its index in `drives`.
     file_to_drive: Vec<usize>,
-    /// Cloned descriptors for cache files deduplicated onto an existing `MonitoredDrive`.
-    _locks: Vec<OpenFile>,
     keep_free: u64,
 }
 
@@ -186,19 +180,16 @@ impl DriveHeadroom {
         let mut drives = Vec::new();
         let mut drive_devices = Vec::new();
         let mut file_to_drive = Vec::with_capacity(opened.len());
-        let mut locks = Vec::new();
 
         for file in opened {
-            let cloned = file.try_clone()?;
             let device = file.identity().ok().map(FileIdentity::device);
             let drive_idx = if let Some(dev) = device
                 && let Some(existing) = drive_devices.iter().position(|&d| d == Some(dev))
             {
-                locks.push(cloned);
                 existing
             } else {
                 let idx = drives.len();
-                drives.push(MonitoredDrive::new(cloned));
+                drives.push(MonitoredDrive::new(file.try_clone()?));
                 drive_devices.push(device);
                 idx
             };
@@ -208,7 +199,6 @@ impl DriveHeadroom {
         Ok(Self {
             drives,
             file_to_drive,
-            _locks: locks,
             keep_free: Self::KEEP_FREE,
         })
     }
@@ -304,26 +294,16 @@ mod tests {
 
     #[cfg(not(feature = "shuttle"))]
     #[test]
-    fn retains_flocks_deduplicates_device_and_enforces_batch_reservations() {
+    fn deduplicates_device_and_enforces_batch_reservations() {
         let dir = tempfile::tempdir().unwrap();
         let (path_a, path_b) = (dir.path().join("a"), dir.path().join("b"));
         let fs = FileSystem::default();
         let file_a = fs.open_cache_file(&path_a, false).unwrap();
         let file_b = fs.open_cache_file(&path_b, false).unwrap();
-        file_a.try_lock().unwrap();
-        file_b.try_lock().unwrap();
 
         let mut headroom = DriveHeadroom::of(&[file_a, file_b]).unwrap();
         assert_eq!(headroom.drives.len(), 1);
         assert_eq!(headroom.file_to_drive, [0, 0]);
-
-        // Both open-file-description flocks remain held after the worker descriptors close.
-        let (probe_a, probe_b) = (
-            fs.open_existing(&path_a, true).unwrap(),
-            fs.open_existing(&path_b, true).unwrap(),
-        );
-        assert!(matches!(probe_a.try_lock(), Err(crate::Error::Busy)));
-        assert!(matches!(probe_b.try_lock(), Err(crate::Error::Busy)));
 
         // Tight 66 MiB drive: block 0 on file 0 reserves 1 MiB, block 1 on sibling file 1 declines.
         let simulated_disk = Arc::new(AtomicU64::new(DriveHeadroom::KEEP_FREE));
@@ -385,10 +365,6 @@ mod tests {
             drop(ample);
             assert_eq!(headroom.drives[0].state.lock().unwrap().reserved_bytes, 0);
         }
-
-        drop(headroom);
-        probe_a.try_lock().expect("file a flock releases on drop");
-        probe_b.try_lock().expect("file b flock releases on drop");
     }
 
     #[test]
