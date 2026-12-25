@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use super::BLOCK_SIZE_U64;
-#[cfg(all(feature = "__fuzz", feature = "object-store"))]
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
 use super::ChunkId;
 #[cfg(unix)]
 use super::cache_stores::SharedCacheStore;
@@ -15,7 +15,7 @@ use super::cache_stores::{
     TierSettings,
 };
 use super::network::{Network, RangeReader, Sleep};
-#[cfg(all(feature = "__fuzz", feature = "object-store"))]
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
 use super::policy::Tier;
 use super::policy::{
     FetchRuns, PlacementPolicy, RaceStragglers, ReadIntent, ReadPolicy, TierSizes,
@@ -586,10 +586,17 @@ impl<B> Cache<B> {
         .await
     }
 
-    #[cfg(all(feature = "__fuzz", feature = "object-store"))]
+    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
     fn check_at_rest(&self) -> Result<Vec<(Tier, ChunkId)>, String> {
-        match self.cache_store.owned() {
-            Some(cache) => cache.check_at_rest().map_err(|error| error.to_string()),
+        self.wait_until_at_rest(Duration::ZERO)
+    }
+
+    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    fn wait_until_at_rest(&self, timeout: Duration) -> Result<Vec<(Tier, ChunkId)>, String> {
+        match self.cache_store.local_cache() {
+            Some(cache) => cache
+                .wait_until_at_rest(timeout)
+                .map_err(|error| error.to_string()),
             None => Err("a client holds no cache: its owner does".to_owned()),
         }
     }

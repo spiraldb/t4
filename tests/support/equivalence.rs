@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::join_all;
@@ -35,7 +35,10 @@ pub type ExpectedVersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Opti
 /// hooks; non-`__fuzz` test builds pass [`NoopCacheInspector`].
 pub trait CacheInspector {
     fn abandon_persistence(cache: &T4Caching);
-    fn check_at_rest(cache: &T4Caching) -> Option<Result<Vec<(Tier, ChunkId)>, String>>;
+    fn wait_until_at_rest(
+        cache: &T4Caching,
+        timeout: Duration,
+    ) -> Option<Result<Vec<(Tier, ChunkId)>, String>>;
     async fn check_what_a_kill_keeps(
         cache: &T4Caching,
         expected: &ExpectedVersionBytes<'_>,
@@ -49,7 +52,10 @@ pub struct NoopCacheInspector;
 impl CacheInspector for NoopCacheInspector {
     fn abandon_persistence(_cache: &T4Caching) {}
 
-    fn check_at_rest(_cache: &T4Caching) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
+    fn wait_until_at_rest(
+        _cache: &T4Caching,
+        _timeout: Duration,
+    ) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
         None
     }
 
@@ -351,18 +357,12 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
-    /// Retries: a read given up on may leave I/O in flight, holding its chunks until it's done.
     fn at_rest(&self, after: &Op) -> Option<Vec<(Tier, ChunkId)>> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match I::check_at_rest(self.cache())? {
-                Ok(in_use) => return Some(in_use),
-                Err(error) if Instant::now() > deadline => {
-                    panic!("after {after:?}, the cache is out of step: {error}")
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(1)),
-            }
-        }
+        I::wait_until_at_rest(self.cache(), Duration::from_secs(5)).map(|result| {
+            result.unwrap_or_else(|error| {
+                panic!("after {after:?}, the cache is out of step: {error}")
+            })
+        })
     }
 
     /// The cache gives each victim it doesn't free back to the policy.

@@ -20,8 +20,11 @@ impl CacheInspector for FuzzInspector {
         cache.abandon_persistence();
     }
 
-    fn check_at_rest(cache: &T4Caching) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
-        Some(cache.check_at_rest())
+    fn wait_until_at_rest(
+        cache: &T4Caching,
+        timeout: std::time::Duration,
+    ) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
+        Some(cache.wait_until_at_rest(timeout))
     }
 
     async fn check_what_a_kill_keeps(

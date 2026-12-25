@@ -618,6 +618,22 @@ fn a_new_version_reads_none_of_the_old_ones_blocks() {
 }
 
 #[test]
+fn wait_until_at_rest_allows_a_fetch_to_finish() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let cache = ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap();
+        let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
+        let claim = cache.in_flight.claim(key(&file, 0), Admit::Memory).unwrap();
+        let error = cache.wait_until_at_rest(Duration::ZERO).unwrap_err();
+        assert_eq!(error, AtRestError::BlockInFlight);
+        assert!(error.is_transient());
+
+        let worker = crate::io::sync::thread::spawn(move || drop(claim));
+        assert_eq!(cache.wait_until_at_rest(Duration::from_secs(5)), Ok(vec![]));
+        worker.join().unwrap();
+    });
+}
+
+#[test]
 fn the_check_at_rest_finds_held_free_and_unnamed_chunks() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let (cache, _policy) = cache(2, 1);
@@ -629,7 +645,15 @@ fn the_check_at_rest_finds_held_free_and_unnamed_chunks() {
 
         let reader = cache.tiers.memory.read(chunk, key(&file, 0)).unwrap();
         let held = cache.check_at_rest().unwrap_err();
-        assert!(held.is_transient_chunk_hold(), "{held}");
+        assert_eq!(
+            held,
+            AtRestError::ChunkHeld {
+                tier: Tier::Memory,
+                chunk
+            }
+        );
+        assert!(held.is_transient());
+        assert_eq!(cache.wait_until_at_rest(Duration::ZERO), Err(held));
         // Evicted, and its entry not yet dropped.
         assert!(reader.unpublish());
         drop(reader);
@@ -652,10 +676,48 @@ fn the_check_at_rest_finds_held_free_and_unnamed_chunks() {
                 .publish(key(&file, 0)),
         );
         let unnamed = cache.check_at_rest().unwrap_err();
+        assert!(!unnamed.is_transient());
         assert!(
             unnamed.to_string().contains("which no entry names"),
             "{unnamed}"
         );
+    });
+}
+
+#[test]
+fn chunk_invariant_mapping_is_non_transient_and_cancelled_read_buffer_release_quiesces() {
+    use crate::cache::storage::chunks::ChunkAtRestError;
+    use std::num::NonZeroU32;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let held = AtRestError::from_chunk(Tier::Memory, ChunkAtRestError::Held(ChunkId::new(0)));
+        assert!(held.is_transient());
+        let releasing =
+            AtRestError::from_chunk(Tier::Disk, ChunkAtRestError::Releasing(ChunkId::new(1)));
+        assert!(releasing.is_transient());
+        let corrupt = AtRestError::from_chunk(
+            Tier::Memory,
+            ChunkAtRestError::Invariant("corrupt slot".to_owned()),
+        );
+        assert!(
+            !corrupt.is_transient(),
+            "ChunkAtRestError::Invariant must never map to a transient AtRestError"
+        );
+    });
+
+    // Cancelled promotion's lent `AlignedBuf` dropping on a background worker thread concurrently
+    // with `yield_until_at_rest` must never trigger a false `AtRestError::Invariant`.
+    crate::io::test_schedule::TestSchedule::iterations(256, || {
+        let (cache, _policy) = cache(1, 1);
+        let writer = cache.tiers.memory.allocate().unwrap();
+        let (buf, lent) = writer.lend_for_read(
+            &cache.tiers.memory,
+            NonZeroU32::new(crate::PAGE_SIZE as u32).unwrap(),
+        );
+        drop(lent);
+        let releaser = crate::io::sync::thread::spawn(move || drop(buf));
+        assert_eq!(cache.yield_until_at_rest(1_000), Ok(vec![]));
+        releaser.join().unwrap();
     });
 }
 
@@ -1237,9 +1299,16 @@ fn a_memory_admitted_block_evicts_and_drops_victim_when_memory_is_full_and_disk_
     });
 }
 
-struct NoVictimsPolicy;
+#[derive(Default)]
+struct NoVictimsPolicy {
+    occupied_once: Mutex<Option<Vec<ChunkId>>>,
+}
 
 impl PlacementPolicy for NoVictimsPolicy {
+    fn occupied_chunks_at_rest(&self, _tier: Tier) -> Option<Vec<ChunkId>> {
+        self.occupied_once.lock().unwrap().take()
+    }
+
     fn on_memory_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) {}
 
     fn on_disk_hit(&self, _chunk: ChunkId, _read: &BlockRead<'_>) -> DiskHit {
@@ -1262,10 +1331,28 @@ impl PlacementPolicy for NoVictimsPolicy {
 }
 
 #[test]
+fn wait_until_at_rest_returns_the_first_invariant_error() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        // Only the first check sees the invalid bit. A retry hides the error.
+        let policy = Arc::new(NoVictimsPolicy {
+            occupied_once: Mutex::new(Some(vec![ChunkId::new(1)])),
+        });
+        let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
+        let error = cache
+            .wait_until_at_rest(Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            matches!(error, AtRestError::Invariant(message) if message.contains("chunk_count"))
+        );
+        assert_eq!(cache.check_at_rest(), Ok(vec![]));
+    });
+}
+
+#[test]
 fn a_policy_returning_no_victims_does_not_spill_to_disk() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let disk = CacheFiles::in_memory(NonZeroU32::new(8).unwrap(), NonZeroU32::MIN, 2).unwrap();
-        let policy = Arc::new(NoVictimsPolicy);
+        let policy = Arc::new(NoVictimsPolicy::default());
         assert!(!policy.spill_to_disk_when_memory_full());
         let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
 

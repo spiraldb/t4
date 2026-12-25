@@ -232,14 +232,8 @@ impl FuzzedSession {
             Self::assert_reads(&files, &owner, meta, 0..meta.size);
         }
         let owner_cache = cache_store.local_cache().expect("the owner's cache");
-        let mut waits = 0;
-        while let Err(error) = owner_cache.check_at_rest() {
-            waits += 1;
-            assert!(
-                waits < Self::MOST_WAITS,
-                "the owner's cache once quiet: {error}"
-            );
-            thread::yield_now();
+        if let Err(error) = owner_cache.yield_until_at_rest(Self::MOST_WAITS) {
+            panic!("the owner's cache once quiet: {error}");
         }
     }
 

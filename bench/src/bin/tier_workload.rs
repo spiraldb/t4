@@ -2332,16 +2332,28 @@ mod tests {
             .find(|r| r.name == "net_straggler_raced")
             .unwrap();
         assert!(straggler.p99_ns > 0 && straggler.source_gets > straggler.ops);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn indexed_batch_drains_remaining_workers_after_early_error() {
+        use tokio::sync::Barrier;
 
         let completed = Arc::new(AtomicUsize::new(0));
         let c_ref = Arc::clone(&completed);
+        let all_started = Arc::new(Barrier::new(4));
         let err = WorkloadRunner::run_indexed_batch(0..16, 4, move |idx| {
             let c = Arc::clone(&c_ref);
+            let all_started = Arc::clone(&all_started);
             async move {
+                if idx < 4 {
+                    all_started.wait().await;
+                }
                 if idx == 0 {
                     return Err("idx 0 failed".into());
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
                 c.fetch_add(1, Ordering::Relaxed);
                 Ok(idx as u64)
             }

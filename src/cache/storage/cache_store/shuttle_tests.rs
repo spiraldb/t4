@@ -616,11 +616,8 @@ fn a_dropped_eviction_gives_its_victim_back() {
         let _ = cache
             .take_fetched(&mut remote, 0..FILE_SIZE, &contents(b.path))
             .now_or_never();
-        let mut waits = 0;
-        while cache.check_at_rest().is_err() {
-            waits += 1;
-            assert!(waits < 1000, "the dropped write's chunks never went free");
-            thread::yield_now();
+        if let Err(error) = cache.yield_until_at_rest(1000) {
+            panic!("the dropped write's chunks never went free: {error}");
         }
         read(&cache, &c, true);
         if memory_chunk(&cache, &c).is_none() {

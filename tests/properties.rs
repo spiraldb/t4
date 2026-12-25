@@ -1444,16 +1444,9 @@ mod remote_cache_properties {
 
         #[cfg(feature = "__fuzz")]
         fn assert_at_rest(cache: &RemoteCache) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match cache.check_at_rest() {
-                    Ok(_) => return,
-                    Err(error) if Instant::now() > deadline => {
-                        panic!("RemoteCache failed check_at_rest: {error}");
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
-                }
-            }
+            cache
+                .wait_until_at_rest(Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("RemoteCache failed check_at_rest: {error}"));
         }
 
         fn verify_read_outcome(
@@ -1822,6 +1815,15 @@ mod remote_cache_properties {
         }
     }
 
+    struct PeerWake(std::sync::mpsc::SyncSender<()>);
+
+    impl std::task::Wake for PeerWake {
+        fn wake(self: Arc<Self>) {
+            // A single signal covers all peers and all new timers.
+            let _ = self.0.try_send(());
+        }
+    }
+
     #[derive(Default)]
     struct ControlledSleeps {
         gates: Arc<Mutex<Vec<Arc<ManualSleepGate>>>>,
@@ -1831,6 +1833,7 @@ mod remote_cache_properties {
         fn make_sleep(
             &self,
             expected_timeout: Duration,
+            driver: Waker,
         ) -> impl Fn(Duration) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync + 'static
         {
             let gates = Arc::clone(&self.gates);
@@ -1841,19 +1844,18 @@ mod remote_cache_properties {
                 );
                 let gate = ManualSleepGate::new();
                 gates.lock().unwrap().push(Arc::clone(&gate));
+                driver.wake_by_ref();
                 Box::pin(async move {
                     gate.wait().await;
                 })
             }
         }
 
-        fn open_all(&self) -> usize {
-            // Count only new timers. Old timers mask the wait for disk I/O.
+        fn open_all(&self) {
             let snapshot = std::mem::take(&mut *self.gates.lock().unwrap());
             for gate in &snapshot {
                 gate.open();
             }
-            snapshot.len()
         }
     }
 
@@ -2018,6 +2020,8 @@ mod remote_cache_properties {
         fn run(scenario: &StalledPeerScenario) {
             let content = ObjectContent::new(77, scenario.file_size);
             let first_gate = ManualSleepGate::new();
+            let (signal, events) = std::sync::mpsc::sync_channel(1);
+            let driver = Waker::from(Arc::new(PeerWake(signal)));
             let sleeps = ControlledSleeps::default();
             let source = StallFirstRemoteSource::new(
                 content,
@@ -2030,7 +2034,7 @@ mod remote_cache_properties {
                     .with_memory_capacity(scenario.memory_blocks * BLOCK_SIZE)
                     .with_direct_io(false)
                     .with_read_policy(FetchRuns::default())
-                    .with_sleep(sleeps.make_sleep(Self::TIMEOUT))
+                    .with_sleep(sleeps.make_sleep(Self::TIMEOUT, driver.clone()))
                     .with_in_flight_wait_timeout(Self::TIMEOUT);
                 if scenario.tight_network_cap {
                     builder = builder.with_network_rate(BLOCK_SIZE, Duration::from_secs(1));
@@ -2083,53 +2087,42 @@ mod remote_cache_properties {
             let version = (!scenario.immutable).then(|| "v1".to_owned());
             let file = cache.open("stalled-obj", version, scenario.file_size);
 
-            let mut noop_cx = Context::from_waker(Waker::noop());
+            let mut cx = Context::from_waker(&driver);
             let mut stalled_fut = Box::pin(file.read(scenario.stalled_range.clone(), None));
             assert!(
-                stalled_fut.as_mut().poll(&mut noop_cx).is_pending(),
+                stalled_fut.as_mut().poll(&mut cx).is_pending(),
                 "first reader must stall on gated primary GET"
             );
 
-            // Drive all peer readers concurrently, firing 25ms timeout gates whenever peers park
-            // on the stalled `InFlight` claim or wedged `Network` byte cap.
-            let mut peer_futs: Vec<_> = scenario
-                .peer_ranges
-                .iter()
-                .map(|range| Some(Box::pin(file.read(range.clone(), None))))
-                .collect();
-            let mut peer_results: Vec<Option<Bytes>> = vec![None; peer_futs.len()];
-            for _ in 0..64 {
-                let mut pending_any = false;
-                for (idx, slot) in peer_futs.iter_mut().enumerate() {
-                    let Some(fut) = slot.as_mut() else {
-                        continue;
-                    };
-                    match fut.as_mut().poll(&mut noop_cx) {
-                        Poll::Ready(res) => {
-                            peer_results[idx] = Some(res.expect("peer read must recover"));
-                            *slot = None;
-                        }
-                        Poll::Pending => pending_any = true,
-                    }
+            // A peer wake or a new timer permits another poll. Only a hang hits the deadline.
+            let mut peers = pin!(join_all(
+                scenario
+                    .peer_ranges
+                    .iter()
+                    .map(|range| file.read(range.clone(), None))
+            ));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let peer_results = loop {
+                if let Poll::Ready(results) = peers.as_mut().poll(&mut cx) {
+                    break results;
                 }
-                if !pending_any {
-                    break;
-                }
-                let opened = sleeps.open_all();
-                if opened == 0 {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero() && events.recv_timeout(remaining).is_ok(),
+                    "stalled peers did not recover: {scenario:?}"
+                );
+                sleeps.open_all();
+            };
 
             for (range, got) in scenario.peer_ranges.iter().zip(peer_results) {
-                let bytes = got.expect("all peer readers must complete via 25ms stall bypass");
+                let bytes = got.expect("peer read must recover");
                 assert_eq!(bytes.as_ref(), &content.bytes(range.clone())[..]);
                 PageAlignment::assert_offset(&bytes, range.start, "stalled-peer recovery read");
             }
 
             if scenario.resume_stalled {
                 first_gate.open();
-                let _ = sleeps.open_all();
+                sleeps.open_all();
                 let primary = block_on(stalled_fut).expect("resumed stalled reader must succeed");
                 assert_eq!(
                     primary.as_ref(),
@@ -2229,8 +2222,11 @@ mod t4_caching_properties {
             cache.abandon_persistence();
         }
 
-        fn check_at_rest(cache: &t4::T4Caching) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
-            Some(cache.check_at_rest())
+        fn wait_until_at_rest(
+            cache: &t4::T4Caching,
+            timeout: Duration,
+        ) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
+            Some(cache.wait_until_at_rest(timeout))
         }
 
         async fn check_what_a_kill_keeps(
