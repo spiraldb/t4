@@ -1,14 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::PoisonError;
-use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering as StdOrdering};
 
 use super::blocks::BlockTable;
 pub(super) use super::file_version::FileVersion;
 use crate::cache::bounded_path_map::{BoundedPathMap, SlotIndex};
 use crate::cache::storage::persistence::VersionOnDisk;
 use crate::cache::{FileVersionId, InsertOrAbort};
-use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 use bbtree::BBTreeMap;
 
@@ -222,7 +221,7 @@ impl VersionHint {
 /// The map retires the old ID before it replaces a path. A reader that misses
 /// the ID checks the path under its latch. No hint can name a new ID before
 /// the path map publishes it.
-struct LiveVersionIds(BBTreeMap<u64, bool>);
+struct LiveVersionIds(BBTreeMap<u64, ()>);
 
 impl LiveVersionIds {
     fn new() -> Self {
@@ -230,19 +229,15 @@ impl LiveVersionIds {
     }
 
     #[inline]
-    fn get(&self, id: FileVersionId) -> Option<bool> {
-        self.0.get_copied(&id.get())
-    }
-
-    fn mark_ram_only_compacted(&self, id: FileVersionId) {
-        self.0.insert(id.get(), true).or_abort();
+    fn contains(&self, id: FileVersionId) -> bool {
+        self.0.get_copied(&id.get()).is_some()
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    fn entries(&self) -> Vec<(u64, bool)> {
+    fn entries(&self) -> Vec<u64> {
         let mut out = Vec::new();
-        self.0.scan::<u64, ()>(.., |id, ram_only| {
-            out.push((*id, *ram_only));
+        self.0.scan::<u64, ()>(.., |id, ()| {
+            out.push(*id);
             std::ops::ControlFlow::Continue(())
         });
         out
@@ -251,9 +246,7 @@ impl LiveVersionIds {
 
 impl SlotIndex<FileEntry> for LiveVersionIds {
     fn on_insert(&self, entry: &FileEntry) {
-        self.0
-            .insert(entry.id.get(), entry.is_ram_only_compacted())
-            .or_abort();
+        self.0.insert(entry.id.get(), ()).or_abort();
     }
 
     fn on_remove(&self, entry: &FileEntry) {
@@ -265,42 +258,17 @@ struct FileEntry {
     id: FileVersionId,
     e_tag: Box<str>,
     size: u64,
-    /// True only for entries with zero disk blocks that online log compaction preserved because
-    /// they still held resident blocks in `BlockTable`. Uses `std::sync::atomic::AtomicBool`
-    /// because closures inspecting `FileEntry` run inside `bbtree`'s `std` node spinlocks, where
-    /// a `shuttle::sync` yield point would preempt while holding the spinlock.
-    ram_only_compacted: StdAtomicBool,
 }
 
 impl FileEntry {
     fn new(id: FileVersionId, e_tag: Box<str>, size: u64) -> Self {
-        Self {
-            id,
-            e_tag,
-            size,
-            ram_only_compacted: StdAtomicBool::new(false),
-        }
-    }
-
-    #[inline]
-    fn is_ram_only_compacted(&self) -> bool {
-        self.ram_only_compacted.load(StdOrdering::Acquire)
-    }
-
-    #[inline]
-    fn mark_ram_only_compacted(&self) {
-        self.ram_only_compacted.store(true, StdOrdering::Release);
+        Self { id, e_tag, size }
     }
 
     /// Size too: a store that kept an e_tag across a size change would serve wrong bytes.
     #[inline]
     fn is_version(&self, e_tag: &str, size: u64) -> bool {
         &*self.e_tag == e_tag && self.size == size
-    }
-
-    #[inline]
-    fn is_live(&self, live_id: Option<FileVersionId>) -> bool {
-        !self.is_ram_only_compacted() || live_id == Some(self.id)
     }
 }
 
@@ -544,19 +512,16 @@ impl ProvisionalVersions {
         });
     }
 
-    fn retain_from(&mut self, minimum_new_id: u64) {
-        if self.entries.is_empty() {
-            return;
-        }
-        self.entries.retain(|_, entries| {
-            entries.retain(|staged| staged.entry.id.get() >= minimum_new_id);
-            !entries.is_empty()
-        });
-    }
-
-    fn retire_before(&mut self, path: &[u8], newer_id: FileVersionId) {
+    fn retire_before(
+        &mut self,
+        path: &[u8],
+        newer_id: FileVersionId,
+        retired: &mut RetiredVersions,
+    ) {
         self.update_path(path, |entries| {
-            entries.retain(|staged| staged.entry.id >= newer_id);
+            for staged in entries.extract_if(.., |staged| staged.entry.id < newer_id) {
+                retired.push(staged.entry.id);
+            }
         });
     }
 
@@ -598,14 +563,45 @@ impl ProvisionalVersions {
     }
 }
 
+type ActiveCounts = Arc<Mutex<HashMap<FileVersionId, usize>>>;
+
+/// A fill holds this lease until it publishes a block or gives up.
+/// A disk landing takes its own lease before the fill releases its lease.
+pub(in crate::cache) struct ActiveVersion {
+    version: FileVersion,
+    active: Option<ActiveCounts>,
+}
+
+impl ActiveVersion {
+    pub(in crate::cache) fn version(&self) -> FileVersion {
+        self.version
+    }
+}
+
+impl Drop for ActiveVersion {
+    fn drop(&mut self) {
+        let Some(active) = &self.active else { return };
+        let mut active = active.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = self.version.id();
+        let count = active
+            .get_mut(&id)
+            .expect("a live lease owns one reference");
+        *count -= 1;
+        if *count == 0 {
+            active.remove(&id);
+        }
+    }
+}
+
 /// Boxed keys: bbtree keeps their bytes out of its nodes, so long paths change no node size.
 ///
 /// Lock order: `PersistenceLog::changes` -> `provisional` -> `BoundedPathMap::eviction`.
+/// The active count lock nests no other lock.
 pub(in crate::cache) struct PathTable {
     paths: BoundedPathMap<FileEntry, (), LiveVersionIds>,
     provisional: Mutex<ProvisionalVersions>,
+    active: ActiveCounts,
     blocks: Option<Arc<BlockTable>>,
-    has_compacted_ram_entries: AtomicBool,
     next_id: AtomicU64,
 }
 
@@ -628,18 +624,31 @@ impl PathTable {
         Self::build(max_paths, None)
     }
 
-    pub(in crate::cache) fn with_blocks(max_paths: NonZeroUsize, blocks: Arc<BlockTable>) -> Self {
-        Self::build(max_paths, Some(blocks))
-    }
-
-    fn build(max_paths: NonZeroUsize, blocks: Option<Arc<BlockTable>>) -> Self {
+    pub(in crate::cache::storage) fn build(
+        max_paths: NonZeroUsize,
+        blocks: Option<Arc<BlockTable>>,
+    ) -> Self {
         Self {
             paths: BoundedPathMap::with_index(max_paths, LiveVersionIds::new()),
+            active: Arc::default(),
             provisional: Mutex::new(ProvisionalVersions::with_capacity(max_paths.get())),
             blocks,
-            has_compacted_ram_entries: AtomicBool::new(false),
             next_id: AtomicU64::new(0),
         }
+    }
+
+    pub(in crate::cache::storage) fn activate(&self, version: FileVersion) -> ActiveVersion {
+        // Only caches with a persistence log need protection from compaction.
+        let active = self.blocks.as_ref().map(|_| {
+            *self
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(version.id())
+                .or_default() += 1;
+            Arc::clone(&self.active)
+        });
+        ActiveVersion { version, active }
     }
 
     pub(in crate::cache) fn capacity(&self) -> NonZeroUsize {
@@ -651,24 +660,23 @@ impl PathTable {
         self.paths.len()
     }
 
-    #[inline]
-    fn is_entry_live(&self, id: FileVersionId, ram_only_compacted: bool) -> bool {
-        !ram_only_compacted
-            || self
-                .blocks
-                .as_ref()
-                .is_none_or(|blocks| blocks.has_version(id))
-    }
-
-    #[inline]
-    fn live_stored_id(&self, path: &[u8]) -> Option<FileVersionId> {
-        if !self.has_compacted_ram_entries.load(Ordering::Acquire) {
-            return None;
-        }
-        let (id, ram_only) = self
-            .paths
-            .read(path, |entry| (entry.id, entry.is_ram_only_compacted()))?;
-        self.is_entry_live(id, ram_only).then_some(id)
+    /// The caller holds the log lock across lookup and insertion.
+    pub(in crate::cache::storage) fn readopt(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        version: FileVersion,
+    ) {
+        self.paths.get_or_replace_with(
+            path,
+            |_| Some(()),
+            || {
+                (
+                    FileEntry::new(version.id(), e_tag.into(), version.size()),
+                    (),
+                )
+            },
+        );
     }
 
     #[inline]
@@ -685,9 +693,7 @@ impl PathTable {
         let hinted = hint.get();
         if let Some(id) = hinted {
             crate::io::sync::cooperative_yield();
-            if let Some(ram_only) = self.paths.index().get(id)
-                && self.is_entry_live(id, ram_only)
-            {
+            if self.paths.index().contains(id) {
                 return FileVersion::named(id, size);
             }
         }
@@ -704,7 +710,7 @@ impl PathTable {
     pub(in crate::cache) fn check_at_rest(&self) -> Result<(), String> {
         let mut expected = Vec::new();
         self.paths
-            .for_each_value(|entry| expected.push((entry.id.get(), entry.is_ram_only_compacted())));
+            .for_each_value(|entry| expected.push(entry.id.get()));
         expected.sort_unstable();
         let actual = self.paths.index().entries();
         if expected != actual {
@@ -722,17 +728,9 @@ impl PathTable {
         e_tag: &str,
         size: u64,
     ) -> Option<FileVersion> {
-        let (id, ram_only) = self
-            .paths
-            .read(path, |entry| {
-                entry
-                    .is_version(e_tag, size)
-                    .then(|| (entry.id, entry.is_ram_only_compacted()))
-            })
-            .flatten()?;
-        if !self.is_entry_live(id, ram_only) {
-            return None;
-        }
+        let id = self.paths.read(path, |entry| {
+            entry.is_version(e_tag, size).then_some(entry.id)
+        })??;
         FileVersion::named(id, size)
     }
 
@@ -867,38 +865,36 @@ impl PathTable {
         Ok((version, true))
     }
 
-    /// Promotes a staged provisional version into `paths` once remote bytes land, returning `true`
-    /// if this call committed it (so the caller should log `LogEntry::Path` under the log lock).
-    /// Returns `false` if the provisional entry was already committed, superseded by a newer
-    /// published version, invalidated by `forget`, or retired by online compaction.
-    pub(in crate::cache) fn commit_provisional(
+    /// A second lease can observe a version that another lease already committed.
+    pub(in crate::cache::storage) fn commit_provisional(
         &self,
         path: &[u8],
         e_tag: &str,
         version: FileVersion,
-    ) -> bool {
+    ) -> (bool, RetiredVersions) {
+        let mut retired = RetiredVersions::default();
         let mut provisional = self.lock_provisional();
         let Some(taken) = provisional.take(path, |e| {
             e.id == version.id() && e.is_version(e_tag, version.size())
         }) else {
-            return false;
+            return (false, retired);
         };
-        let live_id = self.live_stored_id(path);
-        let committed = self.paths.get_or_replace_with(
-            path,
-            |stored| {
-                ((stored.is_version(e_tag, version.size()) && stored.is_live(live_id))
-                    || stored.id > version.id())
-                .then_some(false)
-            },
-            || (taken, true),
-        );
-        if committed {
-            provisional.note_mutation(path);
-            provisional.retire_before(path, version.id());
+        if self
+            .paths
+            .read(path, |stored| {
+                stored.is_version(e_tag, version.size()) || stored.id > version.id()
+            })
+            .unwrap_or(false)
+        {
+            retired.push(version.id());
+            return (false, retired);
         }
-        drop(provisional);
-        committed
+        if let Some(previous) = self.paths.insert(path, taken) {
+            retired.push(previous.id);
+        }
+        provisional.note_mutation(path);
+        provisional.retire_before(path, version.id(), &mut retired);
+        (true, retired)
     }
 
     /// Drops a staged provisional handle that ended without committing (e.g. `412 Precondition` or
@@ -983,10 +979,7 @@ impl PathTable {
 
     #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
-        let (id, size, ram_only) = self.paths.read(path, |entry| {
-            (entry.id, entry.size, entry.is_ram_only_compacted())
-        })?;
-        self.is_entry_live(id, ram_only).then_some(size)
+        self.paths.read(path, |entry| entry.size)
     }
 
     pub(in crate::cache) fn next_id(&self) -> u64 {
@@ -1007,48 +1000,59 @@ impl PathTable {
         self.next_id.store(next_id, Ordering::Release);
     }
 
-    /// Keeps live disk and RAM versions. Also keeps `keep_new_id` until the caller records its path.
-    /// Drops older provisional IDs so a stalled read cannot log a Path below the replay floor.
-    pub(in crate::cache) fn retain_versions<S: std::hash::BuildHasher>(
+    /// The append lock excludes publication and retirement. Probe blocks outside the path tree latches.
+    pub(in crate::cache::storage) fn retain_versions<S: std::hash::BuildHasher>(
         &self,
         keep: &HashSet<u64, S>,
         keep_new_id: Option<FileVersionId>,
         minimum_new_id: u64,
-    ) {
-        self.lock_provisional().retain_from(minimum_new_id);
+    ) -> (Vec<VersionOnDisk>, Option<FileVersionId>) {
         let retained = |id: FileVersionId| {
             id.get() >= minimum_new_id || keep.contains(&id.get()) || Some(id) == keep_new_id
         };
-        let live_in_blocks: HashSet<u64> = if let Some(blocks) = self.blocks.as_deref() {
-            let mut candidates = Vec::new();
+        let mut live = HashSet::new();
+        if let Some(blocks) = self.blocks.as_deref() {
             self.paths.for_each_value(|entry| {
                 if !retained(entry.id) {
-                    candidates.push(entry.id);
+                    live.insert(entry.id);
                 }
             });
-            candidates
-                .into_iter()
-                .filter(|&id| blocks.has_version(id))
-                .map(FileVersionId::get)
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        if !live_in_blocks.is_empty() {
-            self.has_compacted_ram_entries
-                .store(true, Ordering::Release);
+            // Snapshot leases before the block probe. A fill that drops its last
+            // lease before this snapshot already published its block or gave up.
+            let active: HashSet<_> = self
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .copied()
+                .collect();
+            live.retain(|&id| active.contains(&id) || blocks.has_version(id));
         }
-        self.paths.retain(|_, entry| {
-            if retained(entry.id) {
+        let mut pending = Vec::with_capacity(live.len());
+        self.paths.retain(|path, entry| {
+            if live.contains(&entry.id) {
+                let version =
+                    FileVersion::named(entry.id, entry.size).expect("validated file size");
+                pending.push(VersionOnDisk::new(
+                    path.into(),
+                    entry.e_tag.clone(),
+                    version,
+                    Vec::new(),
+                ));
                 return true;
             }
-            if live_in_blocks.contains(&entry.id.get()) {
-                self.paths.index().mark_ram_only_compacted(entry.id);
-                entry.mark_ram_only_compacted();
-                return true;
-            }
-            false
+            retained(entry.id)
         });
+        let floor = self
+            .lock_provisional()
+            .entries
+            .values()
+            .flatten()
+            .map(|staged| staged.entry.id)
+            .chain(live)
+            .chain(keep_new_id)
+            .min();
+        (pending, floor)
     }
 
     /// `AcqRel` pairs with `next_id`'s `Acquire` load so compaction always observes every id
@@ -1111,17 +1115,18 @@ mod tests {
 
         crate::io::test_schedule::TestSchedule::once(|| {
             let blocks = Arc::new(BlockTable::new());
-            let table = PathTable::with_blocks(NonZeroUsize::MIN, blocks.clone());
+            let table = PathTable::build(NonZeroUsize::MIN, Some(blocks.clone()));
             let hint = VersionHint::new();
             let lookup = || table.find_with_hint(b"p", "a", 1, Some(&hint));
             let first = id_of(&table, "p", "a", 1);
             assert_eq!(lookup().unwrap().id(), first);
             assert_eq!(hint.get(), Some(first));
             blocks.insert(BlockKey::new(first, 0), Location::Memory(ChunkId::new(0)));
-            table.retain_versions(&HashSet::new(), None, table.next_id());
+            let _ = table.retain_versions(&HashSet::new(), None, table.next_id());
             table.check_at_rest().unwrap();
             assert_eq!(lookup().unwrap().id(), first);
             blocks.remove_version(first);
+            let _ = table.retain_versions(&HashSet::new(), None, table.next_id());
             assert!(lookup().is_none());
             assert_eq!(hint.get(), None);
             let second = id_of(&table, "p", "a", 1);
@@ -1274,13 +1279,9 @@ mod tests {
             assert!(is_prov);
             let min_new_id = table.next_id();
             assert!(stalled.id().get() < min_new_id);
-            table.retain_versions(&keep, None, min_new_id);
-
-            assert!(
-                !table.commit_provisional(b"stalled", "v1", stalled),
-                "provisional id below compacted next_id must be retired by retain_versions"
-            );
-            assert_eq!(table.find(b"stalled", "v1", 64), None);
+            let (_, floor) = table.retain_versions(&keep, None, min_new_id);
+            assert_eq!(floor, Some(stalled.id()));
+            assert!(table.commit_provisional(b"stalled", "v1", stalled).0);
 
             assert_eq!(
                 table.find(b"a", "v1", 100).map(FileVersion::id),
@@ -1374,14 +1375,18 @@ mod tests {
 
             table.release_provisional(b"a", "v1", v1_a);
             table.release_provisional(b"a", "v1", v1_b);
-            assert!(!table.commit_provisional(b"a", "v1", v1_a));
+            assert!(!table.commit_provisional(b"a", "v1", v1_a).0);
             assert_eq!(table.find(b"a", "v2", 200), Some(v2));
 
             // Staging genuinely new `v3` and committing replaces `v2` once bytes land.
             let (v3, is_prov) = table.stage_read(b"a", "v3", 300).unwrap();
             assert!(is_prov);
-            assert!(table.commit_provisional(b"a", "v3", v3));
-            assert!(!table.commit_provisional(b"a", "v3", v3));
+            let (published, retired) = table.commit_provisional(b"a", "v3", v3);
+            assert!(published);
+            assert_eq!(retired.as_slice(), &[v2.id()]);
+            let (published, retired) = table.commit_provisional(b"a", "v3", v3);
+            assert!(!published);
+            assert!(retired.as_slice().is_empty());
             assert_eq!(table.find(b"a", "v3", 300), Some(v3));
             #[cfg(any(unix, feature = "object-store"))]
             assert_eq!(table.known_size(b"a"), Some(300));
@@ -1420,7 +1425,7 @@ mod tests {
             let retired = table.forget(b"a", PathRetirement::ExceptETag("v2"));
             assert!(retired.as_slice().contains(&v3.id()) && retired.as_slice().contains(&v4.id()));
             assert_eq!(table.find(b"a", "v3", 300), None);
-            assert!(!table.commit_provisional(b"a", "v4", v4));
+            assert!(!table.commit_provisional(b"a", "v4", v4).0);
             assert_eq!(table.find(b"a", "v4", 400), None);
 
             // `ExceptVersion` retires an entry whose `e_tag` matches when its `size` differs.
@@ -1446,7 +1451,7 @@ mod tests {
             let cleared = table.clear();
             assert!(cleared.contains(&v_b.id()) && cleared.contains(&p_b.id()));
             assert_eq!(table.find(b"b", "v1", 64), None);
-            assert!(!table.commit_provisional(b"b", "v2", p_b));
+            assert!(!table.commit_provisional(b"b", "v2", p_b).0);
 
             // Committing or naming a newer version retires earlier staged provisional reads so a
             // late-settling older read cannot regress the published mapping (even after eviction).
@@ -1454,8 +1459,10 @@ mod tests {
             assert!(is_prov);
             let (newer_v2, is_prov) = table.stage_read(b"d", "v2", 200).unwrap();
             assert!(is_prov && newer_v2.id() > early_v1.id());
-            assert!(table.commit_provisional(b"d", "v2", newer_v2));
-            assert!(!table.commit_provisional(b"d", "v1", early_v1));
+            let (published, retired) = table.commit_provisional(b"d", "v2", newer_v2);
+            assert!(published);
+            assert_eq!(retired.as_slice(), &[early_v1.id()]);
+            assert!(!table.commit_provisional(b"d", "v1", early_v1).0);
             assert_eq!(table.find(b"d", "v2", 200), Some(newer_v2));
             assert_eq!(table.find(b"d", "v1", 100), None);
 
@@ -1465,7 +1472,7 @@ mod tests {
             let (named_e2, naming) = outcome_e2.unwrap();
             assert!(naming.has_fresh_id() && named_e2.id() > early_e1.id());
             assert_eq!(retired_e.as_slice(), &[early_e1.id()]);
-            assert!(!table.commit_provisional(b"e", "v1", early_e1));
+            assert!(!table.commit_provisional(b"e", "v1", early_e1).0);
             assert_eq!(table.find(b"e", "v2", 200), Some(named_e2));
             assert_eq!(
                 table.forget(b"e", PathRetirement::All).as_slice(),
@@ -1500,10 +1507,9 @@ mod tests {
                 Err(UncacheableObject::ProvisionalTableFull)
             );
 
-            // 2. PathTable::with_blocks retains pre-compaction RAM-backed versions across
-            // `retain_versions` until their blocks leave `BlockTable`.
+            // Compaction drops a RAM path on the first pass after its last block leaves.
             let blocks = Arc::new(BlockTable::new());
-            let linked = PathTable::with_blocks(NonZeroUsize::new(8).unwrap(), Arc::clone(&blocks));
+            let linked = PathTable::build(NonZeroUsize::new(8).unwrap(), Some(Arc::clone(&blocks)));
             let ram_v = linked.resolve(b"ram-hot", Some("v1"), 128).unwrap();
             let _ = linked.resolve(b"ram-evicted", Some("v1"), 128).unwrap();
             blocks.insert(
@@ -1516,12 +1522,10 @@ mod tests {
             assert_eq!(linked.find(b"ram-hot", "v1", 128), Some(ram_v));
             assert_eq!(linked.find(b"ram-evicted", "v1", 128), None);
 
-            // Once `ram-hot`'s block is evicted from `BlockTable`, `find` treats it as cold and
-            // `resolve` assigns a fresh `FileVersionId >= min_new`.
             blocks.remove_version(ram_v.id());
+            assert_eq!(linked.find(b"ram-hot", "v1", 128), Some(ram_v));
+            linked.retain_versions(&HashSet::new(), None, min_new);
             assert_eq!(linked.find(b"ram-hot", "v1", 128), None);
-            let fresh_v = linked.resolve(b"ram-hot", Some("v1"), 128).unwrap();
-            assert!(fresh_v.id().get() >= min_new);
         });
     }
 
@@ -1535,7 +1539,7 @@ mod tests {
             // Minting at `MAX` (`2^40 - 1`) succeeds once and advances `next_id` to `LIMIT`.
             let (last, staged) = table.stage_read(b"last", "v1", 64).unwrap();
             assert!(staged && last.id().get() == max_id);
-            assert!(table.commit_provisional(b"last", "v1", last));
+            assert!(table.commit_provisional(b"last", "v1", last).0);
             assert_eq!(table.next_id(), FileVersionId::LIMIT);
 
             // Existing committed hits continue working without minting a new ID.
@@ -1721,6 +1725,7 @@ mod tests {
 #[cfg(all(loom, test, not(feature = "shuttle")))]
 mod loom_tests {
     use super::*;
+    use crate::io::sync::atomic::AtomicBool;
 
     #[test]
     fn loom_admission_zero_publishes_slot_retirement() {

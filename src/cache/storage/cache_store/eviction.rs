@@ -159,14 +159,6 @@ impl Tiers {
                 }
                 (VictimAction::ToDisk, Some(disk)) => {
                     if let Some(held) = self.memory.pin_for_eviction(victim.chunk()) {
-                        if disk
-                            .files
-                            .log()
-                            .is_some_and(|log| !log.knows_version(held.block().file_version()))
-                        {
-                            unpublished_any |= self.evict_memory_reader(held);
-                            continue;
-                        }
                         match disk.pending.enqueue_victim(held.chunk(), held.block()) {
                             super::disk_writer::VictimEnqueue::Queued => {
                                 enqueued_for_disk = true;
@@ -202,6 +194,10 @@ impl Tiers {
     /// write/log failure, memory victims are unpublished and evicted rather than returned to
     /// freeze a full `MemoryPool`.
     pub(super) async fn write_disk_batch(&self, batch: Vec<PendingWrite>) {
+        if batch.is_empty() {
+            self.compact_log_if_needed();
+            return;
+        }
         let mut batch_victims = super::disk_writer::UnwindVictims::new(self, &batch);
         let files = &self.disk().files;
         let mut headroom = files.begin_disk_batch();

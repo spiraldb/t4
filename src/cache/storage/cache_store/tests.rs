@@ -1641,6 +1641,7 @@ fn discarded_block_coalesces_highly_fragmented_pieces_for_waiter() {
 struct TruncationFixture {
     file_system: FileSystem,
     disk_chunks: u32,
+    max_paths: Option<NonZeroUsize>,
 }
 
 impl TruncationFixture {
@@ -1654,6 +1655,7 @@ impl TruncationFixture {
         Self {
             file_system: FileSystem::default(),
             disk_chunks,
+            max_paths: None,
         }
     }
 
@@ -1681,10 +1683,14 @@ impl TruncationFixture {
         }
         let policy = Arc::new(TestPolicy::new());
         policy.set_admit(admit);
-        let cache = ObjectCache::new(
+        let cache = ObjectCache::open(
             NonZeroU32::new(memory_chunks).unwrap(),
-            disk,
+            Some(disk),
             Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+            self.max_paths,
+            crate::io::time::Clock::default(),
+            #[cfg(feature = "simulation")]
+            None,
         )?;
         Ok((cache, policy))
     }
@@ -1963,155 +1969,175 @@ fn online_log_compaction_bounds_log_and_recovers_warm_across_restarts() {
 }
 
 #[test]
-fn pre_compaction_memory_only_version_never_poisons_compacted_log() {
-    let mem_data = vec![0xA5u8; MIB as usize];
-    let stale_data = vec![0x5Au8; MIB as usize];
-    let evictor_data = vec![0x33u8; MIB as usize];
-    let churn_data = vec![0xC3u8; MIB as usize];
-    let sentinel_data = vec![0x99u8; MIB as usize];
+#[cfg(feature = "object-store")]
+fn pending_write_admission_survives_compaction_until_the_last_lease_drops() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let fixture = TruncationFixture::new(4);
+        let (cache, _) = fixture.open_with_max_log_bytes(2, 512, Admit::Disk);
+        let ticket = cache.begin_write_admission(b"target");
+        let admission = cache
+            .begin_admit_written(b"target", "new", 3, Some(ticket))
+            .unwrap();
+        let canceled = cache
+            .begin_admit_written(b"canceled", "new", 3, None)
+            .unwrap();
+        drop(canceled);
+        let churn = cache.resolve(b"churn", Some(&"x".repeat(768)), 3).unwrap();
+        read_through(&cache, &churn, b"abc", 0..3);
+        assert_eq!(cache.known_size(b"canceled"), None);
+        assert_eq!(cache.known_size(b"target"), Some(3));
+        block_on(cache.admit_written_version(
+            b"target",
+            admission.version(),
+            &[bytes::Bytes::from_static(b"new")],
+        ));
+        drop(admission);
+        let file = cache.resolve(b"target", Some("new"), 3).unwrap();
+        memory_chunk(&cache, &file, 0);
+        assert!(read_through(&cache, &file, b"new", 0..3).1.is_empty());
+        cache.check_at_rest().unwrap();
+    });
+}
 
+#[test]
+fn ram_version_spills_both_blocks_after_compaction() {
+    let data = file_bytes(2 * MIB);
     crate::io::test_schedule::TestSchedule::once(move || {
-        for &abandon_on_restart in TruncationFixture::RESTART_MODES {
-            let fixture = TruncationFixture::new(4);
-            let (cache, policy) = fixture.open_with_max_log_bytes(2, 1024, Admit::Memory);
-
-            // 1. Cache `mem-only` in MemoryPool (0 disk blocks) and resolve `stale-landed`.
+        for &abandon in TruncationFixture::RESTART_MODES {
+            let fixture = TruncationFixture::new(8);
+            let (cache, policy) = fixture.open_with_max_log_bytes(2, 512, Admit::Memory);
             policy.set_victim_action(VictimAction::ToDisk);
-            let mem_only_old = cache.resolve(b"mem-only", Some("v1"), MIB).unwrap();
-            let (out, _) = read_through(&cache, &mem_only_old, &mem_data, 0..MIB);
-            assert_eq!(out, mem_data);
+            let hot = cache.resolve(b"hot", Some("v1"), 2 * MIB).unwrap();
+            read_through(&cache, &hot, &data, 0..MIB);
+            let stale = cache.resolve(b"stale", Some("v1"), MIB).unwrap();
+            let (staged, lease) = cache
+                .resolve_provisional(b"staged", Some("v1"), MIB)
+                .unwrap();
+            policy.set_admit(Admit::Disk);
+            let churn = cache
+                .resolve(b"churn", Some(&"x".repeat(768)), MIB)
+                .unwrap();
+            read_through(&cache, &churn, &data, 0..MIB);
+            let log = cache.tiers.disk().files.log().unwrap();
+            assert!(!log.knows_version(stale.version().id()));
+            assert!(log.knows_version(hot.version().id()));
             assert!(matches!(
-                location(&cache, &mem_only_old, 0),
+                location(&cache, &hot, 0),
                 Some(Location::Memory(_))
             ));
-            let stale_landed = cache.resolve(b"stale-landed", Some("v1"), MIB).unwrap();
-
-            // 2. Churn disk-admitted objects until online compaction runs.
-            policy.set_admit(Admit::Disk);
-            let log = cache.tiers.disk().files.log().unwrap();
-            let mut step = 0usize;
-            while log.knows_version(mem_only_old.version().id()) {
-                let name = format!(
-                    "churn/disk-only-{step:04}-padding-to-trigger-compaction-quickly.parquet"
-                );
-                let f = cache.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
-                let (out, _) = read_through(&cache, &f, &churn_data, 0..MIB);
-                assert_eq!(out, churn_data);
-                step += 1;
-                assert!(step < 64, "compaction must fire within 64 disk writes");
-            }
-            assert!(!log.knows_version(mem_only_old.version().id()));
-            assert!(!log.knows_version(stale_landed.version().id()));
-            let compacted_next_id = log.replay().unwrap().next_id();
-
-            // 3a. Evict `mem-only`'s pre-compaction memory chunk via `VictimAction::ToDisk`.
+            lease.unwrap().commit();
+            read_through(&cache, &staged, &data, 0..MIB);
+            disk_chunk(&cache, &staged, 0);
+            read_through(&cache, &hot, &data, MIB..2 * MIB);
+            disk_chunk(&cache, &hot, 1);
             policy.set_admit(Admit::Memory);
-            policy.set_victim_action(VictimAction::ToDisk);
-            for i in 0..2 {
-                let name = format!("mem-evictor-{i}");
-                let f = cache.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
-                let (out, _) = read_through(&cache, &f, &evictor_data, 0..MIB);
-                assert_eq!(out, evictor_data);
+            for name in [b"first", b"other"] {
+                let file = cache.resolve(name, Some("v1"), MIB).unwrap();
+                read_through(&cache, &file, &data, 0..MIB);
             }
-            assert_eq!(
-                location(&cache, &mem_only_old, 0),
-                None,
-                "pre-compaction memory victim must be dropped, never written to disk"
-            );
-
-            // 3b. A pre-compaction DiskMove::Landed serves bytes without poisoning the log.
+            disk_chunk(&cache, &hot, 0);
+            // The next batch flushes the last Add before a simulated crash.
             policy.set_admit(Admit::Disk);
-            let (out, _) = read_through(&cache, &stale_landed, &stale_data, 0..MIB);
-            assert_eq!(out, stale_data);
-            assert_eq!(location(&cache, &stale_landed, 0), None);
-            assert!(log.replay().is_some(), "log still replays cleanly");
-
-            // 3c. Re-resolve `mem-only`: gets fresh id >= compacted.next_id() and spills to disk.
-            let mem_only_fresh = cache.resolve(b"mem-only", Some("v1"), MIB).unwrap();
-            assert!(
-                mem_only_fresh.version().id().get() >= compacted_next_id,
-                "retired path must get a fresh id >= {compacted_next_id}"
-            );
-            let (out, fetches) = read_through(&cache, &mem_only_fresh, &mem_data, 0..MIB);
-            assert_eq!(fetches, [0..MIB]);
-            assert_eq!(out, mem_data);
-            assert!(matches!(
-                location(&cache, &mem_only_fresh, 0),
-                Some(Location::Disk(_))
-            ));
-
             let sentinel = cache.resolve(b"sentinel", Some("v1"), MIB).unwrap();
-            let (out, _) = read_through(&cache, &sentinel, &sentinel_data, 0..MIB);
-            assert_eq!(out, sentinel_data);
-
-            assert!(log.replay().is_some());
+            read_through(&cache, &sentinel, &data, 0..MIB);
+            read_through(&cache, &stale, &data, 0..MIB);
+            assert_eq!(location(&cache, &stale, 0), None);
             cache.check_at_rest().unwrap();
-            TruncationFixture::close_for_restart(cache, abandon_on_restart);
-
-            // 4. Restart and verify `mem-only` recovers warm with 0 fetches.
-            let (restarted, _policy) = fixture.open_with_max_log_bytes(2, 1024, Admit::Memory);
-            let mem_only_after = restarted.resolve(b"mem-only", Some("v1"), MIB).unwrap();
-            let (out, fetches) = read_through(&restarted, &mem_only_after, &mem_data, 0..MIB);
-            assert!(
-                fetches.is_empty(),
-                "abandon={abandon_on_restart}: mem-only must recover warm with 0 fetches"
-            );
-            assert_eq!(out, mem_data);
-            restarted.check_at_rest().unwrap();
+            TruncationFixture::close_for_restart(cache, abandon);
+            let (cache, _) = fixture.open_drives(&["cache"]);
+            let warm = cache.resolve(b"hot", Some("v1"), 2 * MIB).unwrap();
+            assert_eq!(warm.version(), hot.version());
+            let (out, fetches) = read_through(&cache, &warm, &data, 0..2 * MIB);
+            assert!(fetches.is_empty());
+            assert_eq!(out, data);
+            cache.check_at_rest().unwrap();
         }
     });
 }
 
 #[test]
-fn replaced_version_disk_chunk_evicted_after_compaction_keeps_log_replayable() {
-    let v1_data = vec![0x11u8; MIB as usize];
-    let v2_data = vec![0x22u8; MIB as usize];
-    let churn_data = vec![0x44u8; MIB as usize];
-    let final_data = vec![0x88u8; MIB as usize];
-
+fn fifo_miss_reuses_disk_version_across_compaction_and_restart() {
+    let data = file_bytes(2 * MIB);
     crate::io::test_schedule::TestSchedule::once(move || {
-        // 16 disk chunks so compaction fires before `v1_chunk` is evicted.
-        let fixture = TruncationFixture::new(16);
-        let (cache, policy) = fixture.open_with_max_log_bytes(2, 512, Admit::Disk);
-
-        let v1 = cache.resolve(b"target", Some("v1"), MIB).unwrap();
-        let (out, _) = read_through(&cache, &v1, &v1_data, 0..MIB);
-        assert_eq!(out, v1_data);
-        let v1_chunk = disk_chunk(&cache, &v1, 0);
-
-        policy.set_admit(Admit::Memory);
-        let v2 = cache.resolve(b"target", Some("v2"), MIB).unwrap();
-        let (out, _) = read_through(&cache, &v2, &v2_data, 0..MIB);
-        assert_eq!(out, v2_data);
-
-        policy.set_admit(Admit::Disk);
-        let log = cache.tiers.disk().files.log().unwrap();
-        let mut step = 0usize;
-        while log.knows_version(v1.version().id()) {
-            let name = format!(
-                "replace-churn-{step:04}-padding-to-trigger-online-compaction-before-eviction.parquet"
-            );
-            let f = cache.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
-            let (out, _) = read_through(&cache, &f, &churn_data, 0..MIB);
-            assert_eq!(out, churn_data);
-            step += 1;
-            assert!(step < 14, "compaction must fire before disk fills");
-        }
-        assert_eq!(location(&cache, &v1, 0), Some(Location::Disk(v1_chunk)));
-        assert!(cache.tiers.evict_from_disk(v1_chunk));
-
-        let fresh = cache.resolve(b"after-evict", Some("v1"), MIB).unwrap();
-        let (out, _) = read_through(&cache, &fresh, &final_data, 0..MIB);
-        assert_eq!(out, final_data);
-        assert!(log.replay().is_some(), "log must remain replayable");
-        cache.check_at_rest().unwrap();
+        let mut fixture = TruncationFixture::new(8);
+        fixture.max_paths = Some(NonZeroUsize::MIN);
+        let (cache, _) = fixture.open_with_max_log_bytes(1, 512, Admit::Disk);
+        let file = cache.resolve(b"target", Some("v1"), 2 * MIB).unwrap();
+        read_through(&cache, &file, &data, 0..2 * MIB);
+        let check = |cache: &ObjectCache| {
+            assert_eq!(cache.tiers.paths.find(b"target", "v1", 2 * MIB), None);
+            let (warm, lease) = cache
+                .resolve_provisional(b"target", Some("v1"), 2 * MIB)
+                .unwrap();
+            assert!(lease.is_none());
+            assert_eq!(warm.version(), file.version());
+            let (out, fetches) = read_through(cache, &warm, &data, 0..2 * MIB);
+            assert!(fetches.is_empty());
+            assert_eq!(out, data);
+            cache.check_at_rest().unwrap();
+        };
+        cache.resolve(b"evict", Some("v1"), MIB).unwrap();
+        check(&cache);
+        let churn = cache.resolve(b"zz", Some(&"x".repeat(768)), MIB).unwrap();
+        read_through(&cache, &churn, &data, 0..MIB);
+        check(&cache);
         drop(cache);
+        let (cache, _) = fixture.open_drives(&["cache"]);
+        cache.resolve(b"evict", Some("v1"), MIB).unwrap();
+        check(&cache);
+        cache.resolve(b"evict", Some("v1"), MIB).unwrap();
+        assert_eq!(
+            cache
+                .tiers
+                .resolve_for_write(b"target", "v1", 2 * MIB)
+                .map(|(lease, fresh)| (lease.version(), fresh)),
+            Ok((file.version(), false))
+        );
+        cache.resolve(b"evict", Some("v1"), MIB).unwrap();
+        cache.forget_path(b"target", PathRetirement::All);
+        assert!(cache.check_at_rest().unwrap().len() <= 1);
+        assert_ne!(
+            cache
+                .resolve(b"target", Some("v1"), 2 * MIB)
+                .unwrap()
+                .version(),
+            file.version()
+        );
+    });
+}
 
-        let (restarted, _policy) = fixture.open_with_max_log_bytes(2, 512, Admit::Disk);
-        let fresh = restarted.resolve(b"after-evict", Some("v1"), MIB).unwrap();
-        let (out, fetches) = read_through(&restarted, &fresh, &final_data, 0..MIB);
-        assert!(fetches.is_empty(), "restarted cache serves warm");
-        assert_eq!(out, final_data);
+#[test]
+fn provisional_replacement_reclaims_disk_and_rejects_late_ram_blocks() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, policy) = cache(4, 4);
+        policy.set_admit(Admit::Disk);
+        let old = cache.resolve(b"path", Some("old"), 64).unwrap();
+        read_through(&cache, &old, &[1; 64], 0..64);
+        disk_chunk(&cache, &old, 0);
+        policy.set_admit(Admit::Memory);
+        let (late, lease) = cache
+            .resolve_provisional(b"path", Some("late"), 64)
+            .unwrap();
+        let mut read = block_on(cache.read(&late, 0..64, None, &FetchRuns::default()))
+            .unwrap()
+            .with_provisional(lease);
+        cache.resolve(b"path", Some("new"), 64).unwrap();
+        assert_eq!(location(&cache, &old, 0), None);
+        block_on(cache.take_fetched(&mut read, 0..64, &[2; 64])).unwrap();
+        assert_eq!(read.into_bytes().unwrap().as_ref(), &[2; 64]);
+        assert!(cache.check_at_rest().unwrap().is_empty());
+        assert!(
+            cache
+                .tiers
+                .disk()
+                .files
+                .log()
+                .unwrap()
+                .replay()
+                .unwrap()
+                .versions()
+                .is_empty()
+        );
     });
 }
 

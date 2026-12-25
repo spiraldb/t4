@@ -7,7 +7,8 @@ use std::time::Duration;
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
 use super::index::{
-    BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, UncacheableObject,
+    ActiveVersion, BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock,
+    UncacheableObject,
 };
 use super::memory::MemoryPool;
 use crate::cache::FileVersionId;
@@ -185,8 +186,12 @@ impl ObjectCache {
         }
         let kept = disk.as_mut().and_then(CacheFiles::take_kept);
         let blocks = Arc::new(BlockTable::new());
+        let logged_blocks = disk
+            .as_ref()
+            .and_then(CacheFiles::log)
+            .map(|_| Arc::clone(&blocks));
         let tiers = Arc::new(Tiers {
-            paths: PathTable::with_blocks(max_paths, Arc::clone(&blocks)),
+            paths: PathTable::build(max_paths, logged_blocks),
             blocks,
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
             disk: disk.map(|files| DiskTier {
@@ -269,7 +274,15 @@ impl ObjectCache {
     ) -> std::result::Result<(CacheableFile<'p>, Option<Arc<ProvisionalRead>>), UncacheableObject>
     {
         let e_tag = PathTable::cacheable(path, e_tag, size)?;
-        let (version, staged) = self.tiers.paths.stage_read(path, e_tag, size)?;
+        let paths = &self.tiers.paths;
+        let (version, staged) = if let Some(version) = paths.find(path, e_tag, size) {
+            (version, false)
+        } else {
+            let changes = self.tiers.log_changes();
+            self.tiers
+                .readopt_version(changes.as_ref(), path, e_tag, size);
+            paths.stage_read(path, e_tag, size)?
+        };
         let provisional = staged.then(|| {
             Arc::new(ProvisionalRead {
                 tiers: Arc::clone(&self.tiers),
@@ -414,14 +427,29 @@ impl Tiers {
             .map(|log| log.changes())
     }
 
+    fn readopt_version(
+        &self,
+        changes: Option<&super::persistence::LogChanges<'_>>,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) {
+        if let Some(version) = changes.and_then(|log| log.matching_version(path, e_tag, size)) {
+            self.paths.readopt(path, e_tag, version);
+        }
+    }
+
     pub(super) fn resolve_for_write(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
-    ) -> std::result::Result<(FileVersion, bool), UncacheableObject> {
+    ) -> std::result::Result<(ActiveVersion, bool), UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
         let changes = self.log_changes();
+        if self.paths.find(path, e_tag, size).is_none() {
+            self.readopt_version(changes.as_ref(), path, e_tag, size);
+        }
         let (outcome, retired) = self.paths.name_for_write(path, e_tag, size);
         let scope = if outcome.is_ok() {
             PathRetirement::ExceptVersion { e_tag, size }
@@ -433,8 +461,10 @@ impl Tiers {
             Ok((version, naming)) if naming.published_now() => Some((path, e_tag, version)),
             _ => None,
         };
+        let admission =
+            outcome.map(|(version, naming)| (self.paths.activate(version), naming.has_fresh_id()));
         self.retire_versions_locked(retired.as_slice(), changes, publish);
-        outcome.map(|(version, naming)| (version, naming.has_fresh_id()))
+        admission
     }
 
     #[cfg(any(unix, feature = "object-store"))]
@@ -466,7 +496,7 @@ impl Tiers {
         e_tag: &str,
         size: u64,
         ticket: Option<u64>,
-    ) -> Option<FileVersion> {
+    ) -> Option<ActiveVersion> {
         let Ok(e_tag) = PathTable::cacheable(path, Some(e_tag), size) else {
             if ticket.is_some() {
                 self.paths.cancel_write_admission(path);
@@ -475,19 +505,19 @@ impl Tiers {
         };
         let changes = self.log_changes();
         let (version, retired) = self.paths.replace_for_write(path, e_tag, size, ticket)?;
+        let admission = version.map(|version| self.paths.activate(version));
         let retired = retired.with_logged(changes.as_ref(), path, PathRetirement::All);
         self.retire_versions_locked(
             retired.as_slice(),
             changes,
             version.map(|v| (path, e_tag, v)),
         );
-        version
+        admission
     }
 
-    /// Reclaims cached memory and disk chunks for retired `FileVersionId`s, records `Free`
-    /// entries in the persistence log so clean shutdown/restart drops retired versions without
-    /// changing `DiskLog::FORMAT`, and releases `changes` before stepping any woken simulated
-    /// partial victim batch.
+    /// Reclaims retired chunks and logs their frees. A live disk writer takes compaction
+    /// requests even when idle. Release the log lock before the simulator runs the writer
+    /// or drains a partial batch.
     fn retire_versions_locked(
         &self,
         retired: &[FileVersionId],
@@ -518,7 +548,7 @@ impl Tiers {
                 }
             });
         }
-        let mut woke_parked_batch = false;
+        let mut woke_writer = false;
         if let Some(disk) = &self.disk
             && let Some(log) = changes.as_mut()
         {
@@ -531,8 +561,8 @@ impl Tiers {
                 || match disk.pending.hand_off_compaction() {
                     disk_writer::CompactionHandOff::Inline => true,
                     disk_writer::CompactionHandOff::Deferred => false,
-                    disk_writer::CompactionHandOff::WokeParkedBatch => {
-                        woke_parked_batch = true;
+                    disk_writer::CompactionHandOff::WokeWriter => {
+                        woke_writer = true;
                         false
                     }
                 },
@@ -544,7 +574,7 @@ impl Tiers {
             }
         }
         drop(changes);
-        if woke_parked_batch {
+        if woke_writer {
             #[cfg(feature = "simulation")]
             if let Some(disk) = &self.disk {
                 disk.pending.auto_step_if_enabled();
@@ -555,11 +585,13 @@ impl Tiers {
     /// Commits a provisional version into `PathTable` and logs `LogEntry::Path` under the log lock
     /// before its first settled block can enter `BlockTable` or `PendingDisk`.
     fn commit_provisional(&self, path: &[u8], e_tag: &str, version: FileVersion) {
-        let mut changes = self.log_changes();
-        if self.paths.commit_provisional(path, e_tag, version)
-            && let Some(log) = &mut changes
-        {
-            log.record_path(path, e_tag, version, &self.paths);
+        let changes = self.log_changes();
+        let (committed, retired) = self.paths.commit_provisional(path, e_tag, version);
+        if committed {
+            let retired = retired.with_logged(changes.as_ref(), path, PathRetirement::All);
+            self.retire_versions_locked(retired.as_slice(), changes, Some((path, e_tag, version)));
+        } else if !retired.as_slice().is_empty() {
+            self.retire_versions_locked(retired.as_slice(), changes, None);
         }
     }
 }

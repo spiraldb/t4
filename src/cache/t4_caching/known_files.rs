@@ -18,7 +18,7 @@ use super::write_staging::StagedWrite;
 use crate::cache::bounded_path_map::ObservedPathMap;
 use crate::cache::cache_stores::CacheStore;
 use crate::cache::storage::{
-    AdmissionGate, AdmissionTickets, FileVersion, PathRetirement, VersionHint,
+    ActiveVersion, AdmissionGate, AdmissionTickets, PathRetirement, VersionHint,
 };
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
@@ -689,7 +689,7 @@ impl KnownFiles {
         cache_ticket: Option<u64>,
         e_tag: &str,
         size: u64,
-    ) -> Option<FileVersion> {
+    ) -> Option<ActiveVersion> {
         let key = Self::key(location);
         let mut writes = self.writes.lock();
         let ticket_current = writes.complete(key, ticket);
@@ -1107,9 +1107,13 @@ impl<'a> ForgetOnDrop<'a, 1> {
             );
             drop(self);
             let put_result = result?;
-            if let Some(version) = version {
+            if let Some(admission) = version {
                 cache_store
-                    .admit_written_version(location.as_ref().as_bytes(), version, staged.pieces())
+                    .admit_written_version(
+                        location.as_ref().as_bytes(),
+                        admission.version(),
+                        staged.pieces(),
+                    )
                     .await;
             }
             return Ok(put_result);

@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use super::FileVersionId;
 use super::policy::{ReadIntent, ReadPolicy};
 #[cfg(feature = "object-store")]
-use super::storage::FileVersion;
+use super::storage::{ActiveVersion, FileVersion};
 use super::storage::{ObjectCache, VersionHint};
 use crate::io::error::Result;
 
@@ -108,7 +108,7 @@ pub(super) trait CacheStore: Send + Sync {
         e_tag: &str,
         size: u64,
         ticket: Option<u64>,
-    ) -> Option<FileVersion> {
+    ) -> Option<ActiveVersion> {
         self.local_cache()?
             .begin_admit_written(path, e_tag, size, ticket)
     }

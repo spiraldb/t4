@@ -207,11 +207,13 @@ impl<T> CacheBuilder<T> {
     /// Bounds the live path-to-version entries held in the cache's path index and (with
     /// `object-store`) the cached `ObjectMeta` and `Attributes` entries in `T4Caching`.
     ///
-    /// Evicting a path drops only its metadata mapping, leaving its cached data blocks to normal
-    /// tier eviction; a later read of that path (including through an existing handle) resolves a
-    /// fresh version ID and refetches blocks on miss. When unset, the path index defaults to
-    /// `max(65_536, 4 * total_chunks)` and `T4Caching`'s metadata cache defaults to
-    /// [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`); must be greater than 0.
+    /// Path eviction removes metadata. The tiers evict data blocks separately.
+    /// If the persistence log still tracks the same path, ETag, and size on disk,
+    /// the cache reuses the version ID and serves cached blocks without a remote fetch.
+    /// An unpersisted RAM version or a cache without a log needs a fresh ID and a new fetch.
+    ///
+    /// The limit must exceed zero. The path index defaults to `max(65_536, 4 * total_chunks)`.
+    /// The metadata cache defaults to [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`).
     pub fn with_max_tracked_paths(mut self, max_paths: usize) -> Self {
         self.max_tracked_paths = Some(max_paths);
         self

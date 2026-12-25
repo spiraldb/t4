@@ -30,7 +30,7 @@ impl ObjectCache {
         e_tag: &str,
         size: u64,
         ticket: Option<u64>,
-    ) -> Option<FileVersion> {
+    ) -> Option<super::ActiveVersion> {
         self.tiers.resolve_fresh_write(path, e_tag, size, ticket)
     }
 
@@ -59,13 +59,13 @@ impl ObjectCache {
         if !Self::pieces_match_size(pieces, size) {
             return;
         }
-        let Ok((version, fresh_version)) = self.tiers.resolve_for_write(path, e_tag, size) else {
+        let Ok((admission, fresh_version)) = self.tiers.resolve_for_write(path, e_tag, size) else {
             return;
         };
         if pieces.is_empty() {
             return;
         }
-        self.admit_written_version_checked(path, version, pieces, fresh_version)
+        self.admit_written_version_checked(path, admission.version(), pieces, fresh_version)
             .await;
     }
 

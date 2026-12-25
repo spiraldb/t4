@@ -3097,6 +3097,121 @@ mod object_store_dst {
 
     #[cfg(feature = "__fuzz")]
     #[test]
+    fn overwrite_admission_survives_idle_writer_compaction() {
+        for (manual, admit) in [
+            (false, Admit::Memory),
+            (false, Admit::Disk),
+            (true, Admit::Memory),
+            (true, Admit::Disk),
+        ] {
+            let sim = if manual {
+                Simulation::manual(249)
+            } else {
+                Simulation::new(249)
+            };
+            let exec = LocalExecutor::new(sim.clone());
+            let inner = Arc::new(InMemory::new());
+            let target = Path::from("a".repeat(512));
+            let survivor = Path::from("b".repeat(256));
+            let build = || {
+                let builder = T4Caching::builder(inner.clone())
+                    .with_memory_capacity(BLOCK)
+                    .with_disk_file("data", 4 * BLOCK)
+                    .with_log_file("objects.log")
+                    .with_max_log_bytes(880)
+                    .with_write_through()
+                    .with_simulation(&sim);
+                if admit == Admit::Memory {
+                    // The wrapper admits remote reads to disk and writes to RAM.
+                    builder
+                        .with_placement_policy(|sizes| OnAdmitHookPolicy {
+                            inner: FixedPlacementPolicy::new(sizes, Admit::Disk),
+                            on_admit_hook: |_, _, _| {},
+                        })
+                        .build()
+                        .unwrap()
+                } else {
+                    builder
+                        .with_placement_policy(|sizes| {
+                            FixedPlacementPolicy::new(sizes, Admit::Disk)
+                        })
+                        .build()
+                        .unwrap()
+                }
+            };
+            let cache = build();
+            for path in [&target, &survivor] {
+                exec.drive(inner.put(path, Bytes::from_static(b"old").into()))
+                    .unwrap();
+                exec.drive(cache.get_range(path, 0..3)).unwrap();
+                sim.run_until_idle();
+            }
+            let before = sim.file_size("objects.log").unwrap();
+            exec.drive(cache.put(&target, Bytes::from_static(b"new").into()))
+                .unwrap();
+            sim.run_until_idle();
+            assert!(sim.file_size("objects.log").unwrap() < before);
+            assert_eq!(exec.drive(cache.known_size(&target)), Some(3));
+            let file = exec.drive(cache.open(&target)).unwrap();
+            if admit == Admit::Memory {
+                assert_eq!(file.try_read_memory(0..3), Some(Bytes::from_static(b"new")));
+            }
+            drop(file);
+            assert_eq!(cache.check_at_rest().unwrap().len(), 2);
+            exec.drive(cache.shutdown()).unwrap();
+            drop(cache);
+            let reopened = build();
+            assert_eq!(
+                exec.drive(reopened.known_size(&target)),
+                (admit == Admit::Disk).then_some(3)
+            );
+            assert_eq!(exec.drive(reopened.known_size(&survivor)), Some(3));
+            exec.drive(reopened.shutdown()).unwrap();
+        }
+    }
+
+    #[cfg(feature = "__fuzz")]
+    #[test]
+    fn queued_landing_survives_compaction_at_the_end_of_the_active_batch() {
+        let sim = Simulation::manual(248);
+        let exec = LocalExecutor::new(sim.clone());
+        let inner = Arc::new(InMemory::new());
+        let build = || {
+            T4Caching::builder(inner.clone())
+                .with_memory_capacity(BLOCK)
+                .with_disk_file("data", 4 * BLOCK)
+                .with_log_file("objects.log")
+                .with_max_log_bytes(1)
+                .with_write_through()
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .with_simulation(&sim)
+                .build()
+                .unwrap()
+        };
+        let cache = build();
+        let active = Path::from("a".repeat(512));
+        let queued = Path::from("queued");
+        exec.drive(cache.put(&active, Bytes::from_static(b"one").into()))
+            .unwrap();
+        assert!(sim.step());
+        assert_eq!(sim.pending_io_count(), 1);
+        exec.drive(cache.put(&queued, Bytes::from_static(b"two").into()))
+            .unwrap();
+        let before = sim.file_size("objects.log").unwrap();
+        sim.run_until_idle();
+        assert_eq!(exec.drive(cache.known_size(&queued)), Some(3));
+        assert_eq!(cache.check_at_rest().unwrap().len(), 2);
+        assert!(before > 512);
+        exec.drive(cache.shutdown()).unwrap();
+        drop(cache);
+        let reopened = build();
+        assert_eq!(reopened.check_at_rest().unwrap().len(), 2);
+        assert_eq!(exec.drive(reopened.known_size(&queued)), Some(3));
+        exec.drive(reopened.shutdown()).unwrap();
+    }
+
+    #[cfg(feature = "__fuzz")]
+    #[test]
     fn parked_partial_victim_batch_flushes_and_compacts_on_retirement() {
         for manual in [true, false] {
             let sim = if manual {
@@ -3180,8 +3295,16 @@ mod object_store_dst {
             sim.crash_process();
             drop(cache);
             let reopened = build();
-            // 15 surviving initial disk blocks + 8 flushed partial-batch victims = 23 disk blocks.
-            assert_eq!(reopened.check_at_rest().unwrap().len(), 23);
+            // Automatic steps free RAM for the last probe while its read is still staged.
+            // It joins the 15 initial survivors and 8 RAM victims at the next flush.
+            assert_eq!(
+                reopened.check_at_rest().unwrap().len(),
+                23 + usize::from(!manual)
+            );
+            assert_eq!(
+                exec.drive(reopened.known_size(&spill_probe(15))),
+                (!manual).then_some(3)
+            );
             assert_eq!(exec.drive(reopened.known_size(&deleted)), None);
             assert_eq!(exec.drive(reopened.known_size(&disk_path(1))), Some(3));
             exec.drive(reopened.shutdown()).unwrap();
@@ -3196,8 +3319,17 @@ mod object_store_dst {
         let survivor = "b".repeat(256);
         let old = Bytes::from_static(b"old");
         let new = Bytes::from_static(b"new");
-        for fault in [None, Some(0), Some(9)] {
-            let sim = Simulation::manual(244);
+        for (manual, fault) in [
+            (true, None),
+            (false, None),
+            (true, Some(0)),
+            (true, Some(9)),
+        ] {
+            let sim = if manual {
+                Simulation::manual(244)
+            } else {
+                Simulation::new(244)
+            };
             let exec = LocalExecutor::new(sim.clone());
             let source = StragglerSource::new(sim.clone(), new.clone(), &target);
             let build = || {
@@ -3236,12 +3368,18 @@ mod object_store_dst {
             drop(read);
             drop(file);
             exec.drive(cache.admit_committed(&target, Some("new".into()), [new.clone()]));
+            if manual && fault.is_none() {
+                assert!(sim.file_size("objects.log").unwrap() > before);
+                assert!(sim.has_pending_work());
+                sim.run_until_idle();
+            }
             let after = sim.file_size("objects.log").unwrap();
-            assert!(after < before, "{before} -> {after}");
+            // Auto mode also flushes the new Path after the empty compaction batch.
+            if manual {
+                assert!(after < before, "{before} -> {after}");
+            }
             assert_eq!(after == 0, fault.is_some());
             if fault.is_none() {
-                // A different batch flushes the promoted block's Add before the crash.
-                sim.run_until_idle();
                 exec.drive(cache.admit_committed("flush", Some("v1".into()), [old.clone()]));
                 sim.run_until_idle();
                 cache.check_at_rest().unwrap();
@@ -3297,6 +3435,11 @@ mod object_store_dst {
                 sim.tear_next_log_append(9);
             }
             exec.drive(cache.delete(&target)).unwrap();
+            if !tear {
+                assert!(sim.file_size("objects.log").unwrap() > before);
+                assert!(sim.has_pending_work());
+                sim.run_until_idle();
+            }
             let after = sim.file_size("objects.log").unwrap();
             assert!(after < before, "{before} -> {after}");
             assert_eq!(after == 0, tear);
@@ -4381,49 +4524,64 @@ impl TinyClockDstWorkload {
             drop((pin1, pin2));
         }
 
-        // Restore plentiful headroom on both devices, keep a hot RAM-only block (`path 2`, `"v1"`)
-        // resident in RAM while churning `path 1` across `"v3".."v18"` onto disk so online log
-        // compaction (`max_log_bytes = 2048`) runs while a hot RAM-only version coexists with disk
-        // blocks (`A4`).
+        // Start with a cold Clock so earlier faults and promotions do not select the hot victim.
+        exec.drive(cache.shutdown()).unwrap();
+        drop(cache);
+        sim.reboot_host();
+        let cache = build();
+        prev_log_size = sim.file_size("drive0/t4.log").unwrap();
+
+        // Alternate two paths so replacement cannot reuse the same RAM slot on every miss.
         let _ = Self::apply_headroom_phase(&sim, 0);
         let hot_path = Self::path_name(2);
         let hot_size = Self::object_size(2);
         let hot_file = cache.open(hot_path.as_str(), Some("v1".into()), hot_size);
         let _ = exec.drive(hot_file.read(0..4097, None)).unwrap();
-        let churn_path = Self::path_name(1);
-        let churn_size = Self::object_size(1);
-        for extra_v in 3..=18u8 {
-            // Touch hot RAM block before every 1-block cold miss so Clock keeps it in RAM.
-            let hot_bytes = exec.drive(hot_file.read(0..4097, None)).unwrap();
-            assert_eq!(hot_bytes, store.expected(&hot_path, Some("v1"), 0..4097));
-            drop(hot_bytes);
-
-            let ver = format!("v{extra_v}");
+        let before_churn = summary.compactions;
+        for (index, version) in (3..=18u8).flat_map(|v| [(1, v), (4, 1 + v % 2)]) {
+            // Stop touches after compaction so Clock can demote the hot block.
+            if summary.compactions == before_churn {
+                let hot_bytes = exec.drive(hot_file.read(0..4097, None)).unwrap();
+                assert_eq!(hot_bytes, store.expected(&hot_path, Some("v1"), 0..4097));
+            }
+            let churn_path = Self::path_name(index);
+            let churn_size = Self::object_size(index);
+            let ver = format!("v{version}");
             let f = cache.open(churn_path.as_str(), Some(ver.clone()), churn_size);
             let got = exec.drive(f.read(0..churn_size, None)).unwrap();
             assert_eq!(got, store.expected(&churn_path, Some(&ver), 0..churn_size));
             drop(got);
             sim.run_until_idle();
             Self::assert_cache_at_rest(&cache);
-            if let Ok(log_size) = sim.file_size("drive0/t4.log") {
-                if log_size < prev_log_size {
-                    summary.compactions += 1;
+            let log_size = sim.file_size("drive0/t4.log").unwrap();
+            if log_size < prev_log_size {
+                if summary.compactions == before_churn {
+                    assert!(hot_file.try_read_memory(0..4097).is_some());
                 }
-                prev_log_size = log_size;
+                summary.compactions += 1;
             }
+            prev_log_size = log_size;
         }
-        // Even if compaction retired the pre-compaction RAM-only FileVersionId (`A4`), reading
-        // `hot_file` re-resolves cleanly and caches in RAM without corrupting the rebased log.
-        let post_compact = exec.drive(hot_file.read(0..4097, None)).unwrap();
-        assert_eq!(post_compact, store.expected(&hot_path, Some("v1"), 0..4097));
-        drop(post_compact);
-        assert!(hot_file.try_read_memory(0..4097).is_some());
-
-        sim.run_until_idle();
+        assert!(summary.compactions > before_churn);
+        assert!(hot_file.try_read_memory(0..4097).is_none());
         Self::assert_cache_at_rest(&cache);
+        drop(hot_file);
         exec.drive(cache.shutdown()).unwrap();
         drop(cache);
         sim.run_until_idle();
+
+        let reopened = build();
+        let hot = reopened.open(hot_path.as_str(), Some("v1".into()), hot_size);
+        let before = sim.io_stats();
+        let gets = store.gets();
+        let bytes = exec.drive(hot.read(0..4097, None)).unwrap();
+        assert_eq!(bytes, store.expected(&hot_path, Some("v1"), 0..4097));
+        // The fault queue can still contain a read error from the random phase.
+        assert!(sim.io_stats().chunk_reads() > before.chunk_reads());
+        if sim.io_stats().bytes_read() - before.bytes_read() >= BLOCK {
+            assert_eq!(store.gets(), gets);
+        }
+        exec.drive(reopened.shutdown()).unwrap();
 
         let stats = sim.io_stats();
         summary.remote_gets = store.gets();

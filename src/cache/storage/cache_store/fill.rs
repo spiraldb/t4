@@ -59,7 +59,7 @@ impl ObjectCache {
         };
         Ok(FetchedBlocks {
             cache: self,
-            version: read.version,
+            lease: self.tiers.paths.activate(read.version),
             provisional: read.provisional.clone(),
             range: fetch,
             race,
@@ -149,23 +149,44 @@ impl ObjectCache {
 
     /// Ends its fetch once written; reads find it meanwhile, and the queue's room paces the
     /// fetch.
-    async fn write_landed(&self, key: BlockKey, pages: ReadOutput, claim: Option<FetchClaim>) {
+    async fn write_landed(
+        &self,
+        key: BlockKey,
+        pages: ReadOutput,
+        claim: Option<FetchClaim>,
+        version: FileVersion,
+    ) {
         let Some(landed) = LandedBlock::new(key, pages, claim) else {
             return;
         };
+        let landed = landed.with_lease(self.tiers.paths.activate(version));
         if let Err(landed) = self.tiers.disk().pending.enqueue_landed(landed).await {
             self.tiers.leave_uncached(landed);
         }
     }
 
-    fn cache_landed(&self, key: BlockKey, landing: Landing<'_>) {
+    fn cache_landed(
+        &self,
+        key: BlockKey,
+        landing: Landing<'_>,
+        provisional: Option<&ProvisionalRead>,
+    ) {
         match landing {
             Landing::Memory { chunk, lent } => {
                 // Published before the index names it: a read that finds the entry finds it open.
                 let reader = lent.publish(chunk, key);
                 let location = Location::Memory(reader.chunk());
                 if self.tiers.blocks.insert_if_absent(key, location) {
-                    if self.tiers.confirm_chunk_published(key, location) {
+                    // If retirement ran before insertion, its scan missed this block.
+                    // A later retirement sees the index entry and removes it itself.
+                    if provisional.is_some_and(|lease| {
+                        self.tiers
+                            .paths
+                            .find(&lease.path, &lease.e_tag, lease.version.size())
+                            != Some(lease.version)
+                    }) {
+                        self.tiers.evict_memory_reader(reader);
+                    } else if self.tiers.confirm_chunk_published(key, location) {
                         self.tiers
                             .placement
                             .on_admit(Tier::Memory, reader.chunk(), key);
@@ -182,7 +203,7 @@ impl ObjectCache {
 
 pub(in crate::cache) struct FetchedBlocks<'c> {
     cache: &'c ObjectCache,
-    version: FileVersion,
+    lease: super::ActiveVersion,
     provisional: Option<Arc<ProvisionalRead>>,
     /// Whole blocks from a block's start, or exact requested bytes for a bypass fetch.
     range: Range<u64>,
@@ -232,7 +253,7 @@ impl FetchedBlocks<'_> {
     }
 
     pub(in crate::cache) fn file(&self) -> FileVersionId {
-        self.version.id()
+        self.lease.version().id()
     }
 
     pub(in crate::cache) fn race(&self) -> NonZeroU8 {
@@ -287,7 +308,7 @@ impl FetchedBlocks<'_> {
     async fn settle(&mut self, index: usize) {
         // Commit any provisional PathTable entry right before publishing the first settled block
         // (after piece-length validation and full block receipt).
-        if let Some(provisional) = self.provisional.take() {
+        if let Some(provisional) = self.provisional.as_ref() {
             provisional.commit();
         }
         let key = self.key(index);
@@ -303,9 +324,14 @@ impl FetchedBlocks<'_> {
                     claim.passed(passing.into_pieces());
                 }
             }
-            Landing::Disk(pages) => self.cache.write_landed(key, pages, claim).await,
+            Landing::Disk(pages) => {
+                self.cache
+                    .write_landed(key, pages, claim, self.lease.version())
+                    .await
+            }
             landing => {
-                self.cache.cache_landed(key, landing);
+                self.cache
+                    .cache_landed(key, landing, self.provisional.as_deref());
                 // Ends with wherever a tier holds the block, even if another fetch put it there.
                 if let Some(claim) = claim {
                     claim.ended(self.cache.tiers.blocks.get(key));
@@ -324,7 +350,7 @@ impl FetchedBlocks<'_> {
 
     fn key(&self, index: usize) -> BlockKey {
         let number = self.first + u32::try_from(index).expect("a fetch's blocks fit a u32");
-        BlockKey::new(self.version.id(), number)
+        BlockKey::new(self.file(), number)
     }
 
     fn block_len(&self, index: usize) -> usize {
@@ -349,7 +375,7 @@ impl<'c> FetchedBlocks<'c> {
     ) -> Self {
         Self {
             cache,
-            version,
+            lease: cache.tiers.paths.activate(version),
             provisional: None,
             range: 0..version.size(),
             race: NonZeroU8::MIN,
@@ -388,7 +414,7 @@ impl<'c> FetchedBlocks<'c> {
             .collect();
         Self {
             cache,
-            version,
+            lease: cache.tiers.paths.activate(version),
             provisional: None,
             range,
             race: NonZeroU8::MIN,

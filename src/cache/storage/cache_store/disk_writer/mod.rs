@@ -1,5 +1,6 @@
 use std::future::poll_fn;
 use std::num::NonZeroU32;
+use std::sync::PoisonError;
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::Tiers;
@@ -12,7 +13,7 @@ use crate::io::sync::atomic::Ordering;
 #[cfg(test)]
 use crate::io::sync::mpsc;
 use crate::io::sync::thread::{self, Thread, ThreadId};
-use crate::io::sync::{Arc, Condvar, Mutex, catch_foreign_unwind};
+use crate::io::sync::{Arc, Condvar, Mutex, MutexGuard, catch_foreign_unwind};
 use crate::io::waker_relay::WakerRelay;
 
 mod landed_block;
@@ -40,7 +41,7 @@ impl Drop for SlotGuard<'_> {
         let landing = self.landing;
         WakerSlots::clear_locked(
             &mut self.slot,
-            || self.pending.queue.lock().unwrap(),
+            || self.pending.lock_queue(),
             |queue| {
                 if landing {
                     &mut queue.waiting_landings
@@ -57,6 +58,8 @@ enum WriterLifecycle {
     #[default]
     Running,
     Stopping,
+    /// The writer left the queue but still owes shutdown notifications.
+    Drained,
     Finished,
     Panicked,
 }
@@ -64,7 +67,7 @@ enum WriterLifecycle {
 impl WriterLifecycle {
     fn finished_panicked(self) -> Option<bool> {
         match self {
-            Self::Running | Self::Stopping => None,
+            Self::Running | Self::Stopping | Self::Drained => None,
             Self::Finished => Some(false),
             Self::Panicked => Some(true),
         }
@@ -140,8 +143,9 @@ impl DiskQueue {
 
     fn try_take_batch(&mut self, batch_size: usize, max_batch: usize) -> (QueueBatch, Vec<Waker>) {
         let stopping = self.lifecycle != WriterLifecycle::Running;
-        if self.blocks.is_empty() {
+        if self.blocks.is_empty() && !self.compact_after_batch {
             return if stopping {
+                self.lifecycle = WriterLifecycle::Drained;
                 (QueueBatch::Stopped, Vec::new())
             } else {
                 (QueueBatch::Empty, Vec::new())
@@ -150,6 +154,7 @@ impl DiskQueue {
         let drain = stopping || self.needs_partial_batch();
         if drain || self.blocks.len() >= batch_size {
             self.active = true;
+            self.compact_after_batch = false;
             let most = if drain { max_batch } else { batch_size };
             let size = self.blocks.len().min(most);
             let blocks = self.blocks.drain(..size).collect();
@@ -162,7 +167,8 @@ impl DiskQueue {
     }
 
     fn needs_partial_batch(&self) -> bool {
-        (self.flush_partial && !self.blocks.is_empty())
+        self.compact_after_batch
+            || (self.flush_partial && !self.blocks.is_empty())
             || self.blocks.iter().any(PendingWrite::is_landed)
     }
 
@@ -173,7 +179,9 @@ impl DiskQueue {
                 self.blocks.len() >= batch_size || self.needs_partial_batch()
             }
             WriterLifecycle::Stopping => true,
-            WriterLifecycle::Finished | WriterLifecycle::Panicked => false,
+            WriterLifecycle::Drained | WriterLifecycle::Finished | WriterLifecycle::Panicked => {
+                false
+            }
         }
     }
 }
@@ -185,12 +193,12 @@ pub(super) enum VictimEnqueue {
 }
 
 pub(super) enum CompactionHandOff {
-    /// No batch is active or runnable; the caller should compact `<log>` inline.
+    /// The writer exited. The caller compacts the log.
     Inline,
     /// An active or stopping batch will compact `<log>` before going idle.
     Deferred,
-    /// A parked partial victim batch was woken to flush and compact `<log>`.
-    WokeParkedBatch,
+    /// The writer woke for compaction.
+    WokeWriter,
 }
 
 impl PendingDisk {
@@ -231,6 +239,16 @@ impl PendingDisk {
             #[cfg(feature = "simulation")]
             sim,
         }
+    }
+
+    fn lock_queue(&self) -> MutexGuard<'_, DiskQueue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_for_change<'a>(&self, queue: MutexGuard<'a, DiskQueue>) -> MutexGuard<'a, DiskQueue> {
+        self.changed
+            .wait(queue)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
@@ -283,7 +301,7 @@ impl PendingDisk {
     }
 
     pub(super) fn enqueue_victim(&self, chunk: ChunkId, block: BlockKey) -> VictimEnqueue {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.lock_queue();
         if queue.lifecycle != WriterLifecycle::Running {
             return VictimEnqueue::Closed;
         }
@@ -296,7 +314,7 @@ impl PendingDisk {
     }
 
     fn try_push_landed(&self, block: LandedBlock) -> EnqueueOutcome {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.lock_queue();
         let outcome = queue.try_push_landed(block, self.max_batch);
         if matches!(outcome, EnqueueOutcome::Enqueued) {
             self.changed.notify_all();
@@ -334,7 +352,7 @@ impl PendingDisk {
                 return WakerSlots::poll_locked(
                     &mut slot.slot,
                     context,
-                    || self.queue.lock().unwrap(),
+                    || self.lock_queue(),
                     |queue| {
                         let block = landed.take().expect("polled until ready, once");
                         let ready = match queue.try_push_landed(block, self.max_batch) {
@@ -365,7 +383,7 @@ impl PendingDisk {
     /// loses it. Victims wait for a full batch, a compaction hand-off, or for the writer to stop:
     /// a drop writes all.
     fn take_batch(&self) -> Option<Vec<PendingWrite>> {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.lock_queue();
         loop {
             match queue.try_take_batch(self.batch_size, self.max_batch) {
                 (QueueBatch::Ready(blocks), waiting_landings) => {
@@ -377,7 +395,7 @@ impl PendingDisk {
                 (QueueBatch::Empty, _) => {
                     #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
                     queue.signal_wait();
-                    queue = self.changed.wait(queue).unwrap();
+                    queue = self.wait_for_change(queue);
                 }
             }
         }
@@ -385,41 +403,39 @@ impl PendingDisk {
 
     #[cfg(feature = "simulation")]
     fn has_ready_batch(&self) -> bool {
-        self.queue.lock().unwrap().has_ready_work(self.batch_size)
+        self.lock_queue().has_ready_work(self.batch_size)
     }
 
     #[cfg(feature = "simulation")]
     fn try_take_batch(&self) -> QueueBatch {
         let (batch, waiting_landings) = self
-            .queue
-            .lock()
-            .unwrap()
+            .lock_queue()
             .try_take_batch(self.batch_size, self.max_batch);
         self.wake_all(waiting_landings);
         batch
     }
 
     fn mark_stopping(&self) {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.lock_queue();
         queue.request_stop();
         self.changed.notify_all();
     }
 
     fn stop_and_wait_for_writer_finished(&self) -> bool {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.lock_queue();
         queue.request_stop();
         self.changed.notify_all();
         loop {
             if let Some(panicked) = queue.lifecycle.finished_panicked() {
                 return panicked;
             }
-            queue = self.changed.wait(queue).unwrap();
+            queue = self.wait_for_change(queue);
         }
     }
 
     fn finish_writer(&self, panicked: bool) {
         let landing_wakers = {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = self.lock_queue();
             queue.active = false;
             queue.request_stop();
             queue.waiting_landings.take_all()
@@ -431,7 +447,7 @@ impl PendingDisk {
         self.wake_all(landing_wakers);
         self.close_waker();
         let shutdown_wakers = {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = self.lock_queue();
             queue.lifecycle = if panicked {
                 WriterLifecycle::Panicked
             } else {
@@ -444,7 +460,7 @@ impl PendingDisk {
     }
 
     fn take_abandoned_on_panic(&self) -> Vec<PendingWrite> {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.lock_queue();
         queue.active = false;
         queue.request_stop();
         std::mem::take(&mut queue.blocks)
@@ -453,7 +469,7 @@ impl PendingDisk {
     #[cfg(feature = "simulation")]
     fn abort_for_crash(&self) -> Vec<PendingWrite> {
         let (blocks, wakers) = {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = self.lock_queue();
             queue.active = false;
             queue.lifecycle = WriterLifecycle::Finished;
             self.changed.notify_all();
@@ -473,7 +489,7 @@ impl PendingDisk {
         };
         let panicked = poll_fn(|context| {
             loop {
-                if let Some(panicked) = self.queue.lock().unwrap().lifecycle.finished_panicked() {
+                if let Some(panicked) = self.lock_queue().lifecycle.finished_panicked() {
                     return Poll::Ready(panicked);
                 }
                 if self.auto_step_if_enabled() > 0 {
@@ -482,7 +498,7 @@ impl PendingDisk {
                 return WakerSlots::poll_locked(
                     &mut slot.slot,
                     context,
-                    || self.queue.lock().unwrap(),
+                    || self.lock_queue(),
                     |queue| {
                         (
                             queue.lifecycle.finished_panicked(),
@@ -497,35 +513,24 @@ impl PendingDisk {
         panicked
     }
 
-    /// Hands a pending log compaction to `t4-disk-writer` whenever a batch is active or queued,
-    /// waking any parked partial victim batch so deferred compaction always completes in bounded
-    /// time. Returns [`CompactionHandOff::Inline`] only when the writer has neither an active
-    /// batch nor runnable queued blocks.
+    /// An idle writer takes an empty batch for compaction alone.
     pub(super) fn hand_off_compaction(&self) -> CompactionHandOff {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.lock_queue();
         if matches!(
             queue.lifecycle,
-            WriterLifecycle::Finished | WriterLifecycle::Panicked
+            WriterLifecycle::Drained | WriterLifecycle::Finished | WriterLifecycle::Panicked
         ) {
             return CompactionHandOff::Inline;
         }
-        if queue.active {
-            queue.compact_after_batch = true;
+        if std::mem::replace(&mut queue.compact_after_batch, true) || queue.active {
             return CompactionHandOff::Deferred;
         }
-        if queue.blocks.is_empty() {
-            return CompactionHandOff::Inline;
-        }
-        if queue.lifecycle == WriterLifecycle::Running && !queue.flush_partial {
-            queue.flush_partial = true;
-            self.changed.notify_all();
-            return CompactionHandOff::WokeParkedBatch;
-        }
-        CompactionHandOff::Deferred
+        self.changed.notify_all();
+        CompactionHandOff::WokeWriter
     }
 
     fn completed(&self) -> bool {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.lock_queue();
         if std::mem::take(&mut queue.compact_after_batch) {
             return false;
         }
@@ -539,7 +544,7 @@ impl PendingDisk {
     #[cfg(any(all(unix, test), all(test, feature = "shuttle"), feature = "__fuzz"))]
     pub(in crate::cache) fn wait_for_idle(&self) {
         {
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = self.lock_queue();
             if !queue.blocks.is_empty() && queue.lifecycle == WriterLifecycle::Running {
                 queue.flush_partial = true;
                 self.changed.notify_all();
@@ -547,15 +552,15 @@ impl PendingDisk {
         }
         #[cfg(feature = "simulation")]
         self.auto_step_if_enabled();
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.lock_queue();
         while queue.active
             || (queue.lifecycle != WriterLifecycle::Finished
                 && queue.lifecycle != WriterLifecycle::Panicked
-                && !queue.blocks.is_empty())
+                && (!queue.blocks.is_empty() || queue.compact_after_batch))
         {
             #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
             queue.signal_wait();
-            queue = self.changed.wait(queue).unwrap();
+            queue = self.wait_for_change(queue);
         }
     }
 }
@@ -634,7 +639,7 @@ impl DiskWriter {
             DiskWriterMode::Threaded(writer_thread) if thread::current().id() == *writer_thread => {
                 // A shutdown waker can drop the cache after the guard publishes completion.
                 // An earlier callback must leave the files open for the remaining batches.
-                let mut queue = pending.queue.lock().unwrap();
+                let mut queue = pending.lock_queue();
                 let Some(panicked) = queue.lifecycle.finished_panicked() else {
                     queue.request_stop();
                     queue.finalize_on_exit = true;
@@ -842,7 +847,7 @@ impl Tiers {
         };
         let tiers = guard.tiers.as_ref().expect("held while writer runs");
         tiers.write_batches_until_stopped();
-        if guard.pending.queue.lock().unwrap().finalize_on_exit {
+        if guard.pending.lock_queue().finalize_on_exit {
             let _ = tiers.seal_disk();
         }
         drop(guard.tiers.take());
@@ -971,58 +976,82 @@ mod tests {
 
     #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
     #[test]
-    fn compaction_wakes_a_partial_batch_and_keeps_it_active_until_complete() {
-        let pending = Arc::new(PendingDisk::new(
-            16,
-            NonZeroU32::new(2).unwrap(),
+    fn poisoned_queue_still_accepts_shutdown() {
+        let pending = PendingDisk::new(
+            1,
+            NonZeroU32::MIN,
             #[cfg(feature = "simulation")]
             None,
-        ));
-        let key = BlockKey::new(FileVersionId::new(1), 0);
-        assert!(matches!(
-            pending.enqueue_victim(ChunkId::new(0), key),
-            VictimEnqueue::Queued
-        ));
-        let timeout = std::time::Duration::from_secs(5);
-        // The signal under the queue lock prevents hand-off before the worker waits.
-        let (parked, wait) = mpsc::channel();
-        pending.queue.lock().unwrap().on_wait = Some(parked.clone());
-        let worker = Arc::clone(&pending);
-        let (taken, ready) = mpsc::channel();
-        let writer = thread::spawn(move || {
-            let batch = worker.take_batch().unwrap();
-            taken.send(batch.len()).unwrap();
-        });
-        wait.recv_timeout(timeout).unwrap();
-        assert!(matches!(
-            pending.hand_off_compaction(),
-            CompactionHandOff::WokeParkedBatch
-        ));
-        assert_eq!(ready.recv_timeout(timeout).unwrap(), 1);
-        writer.join().unwrap();
+        );
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _queue = pending.lock_queue();
+            panic!("poison the disk queue");
+        }));
+        assert!(poisoned.is_err());
+        pending.mark_stopping();
+        assert!(pending.take_batch().is_none());
+        pending.finish_writer(true);
+        assert!(pending.stop_and_wait_for_writer_finished());
+    }
 
-        assert!(matches!(
-            pending.hand_off_compaction(),
-            CompactionHandOff::Deferred
-        ));
-        assert!(!pending.completed());
-        {
-            let mut queue = pending.queue.lock().unwrap();
-            assert!(queue.active);
-            queue.on_wait = Some(parked);
+    #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
+    #[test]
+    fn compaction_wakes_idle_and_partial_batches_and_waits_for_completion() {
+        for victims in 0..=1 {
+            let pending = Arc::new(PendingDisk::new(
+                16,
+                NonZeroU32::new(2).unwrap(),
+                #[cfg(feature = "simulation")]
+                None,
+            ));
+            if victims == 1 {
+                let key = BlockKey::new(FileVersionId::new(1), 0);
+                assert!(matches!(
+                    pending.enqueue_victim(ChunkId::new(0), key),
+                    VictimEnqueue::Queued
+                ));
+            }
+            let timeout = std::time::Duration::from_secs(5);
+            // The signal under the queue lock prevents hand-off before the worker waits.
+            let (parked, wait) = mpsc::channel();
+            pending.lock_queue().on_wait = Some(parked.clone());
+            let worker = Arc::clone(&pending);
+            let (taken, ready) = mpsc::channel();
+            let writer = thread::spawn(move || {
+                let batch = worker.take_batch().unwrap();
+                taken.send(batch.len()).unwrap();
+            });
+            wait.recv_timeout(timeout).unwrap();
+            assert!(matches!(
+                pending.hand_off_compaction(),
+                CompactionHandOff::WokeWriter
+            ));
+            assert_eq!(ready.recv_timeout(timeout).unwrap(), victims);
+            writer.join().unwrap();
+
+            assert!(matches!(
+                pending.hand_off_compaction(),
+                CompactionHandOff::Deferred
+            ));
+            assert!(!pending.completed());
+            {
+                let mut queue = pending.lock_queue();
+                assert!(queue.active);
+                queue.on_wait = Some(parked);
+            }
+            let observer = Arc::clone(&pending);
+            let (idle, done) = mpsc::channel();
+            let waiter = thread::spawn(move || {
+                observer.wait_for_idle();
+                idle.send(()).unwrap();
+            });
+            wait.recv_timeout(timeout).unwrap();
+            assert!(done.is_empty());
+            assert!(pending.completed());
+            done.recv_timeout(timeout).unwrap();
+            waiter.join().unwrap();
+            assert!(!pending.lock_queue().active);
         }
-        let observer = Arc::clone(&pending);
-        let (idle, done) = mpsc::channel();
-        let waiter = thread::spawn(move || {
-            observer.wait_for_idle();
-            idle.send(()).unwrap();
-        });
-        wait.recv_timeout(timeout).unwrap();
-        assert!(done.is_empty());
-        assert!(pending.completed());
-        done.recv_timeout(timeout).unwrap();
-        waiter.join().unwrap();
-        assert!(!pending.queue.lock().unwrap().active);
     }
 
     #[test]
@@ -1058,7 +1087,7 @@ mod tests {
             };
             returned.ended(None);
             assert!(!pending.has_waker_thread());
-            assert!(pending.queue.lock().unwrap().waiting_landings.is_empty());
+            assert!(pending.lock_queue().waiting_landings.is_empty());
 
             // 3. Once thread creation succeeds, polling a full queue lazily starts
             //    `t4-disk-waker` and dispatches wakeups on that helper thread.
@@ -1183,7 +1212,7 @@ mod tests {
                     assert!(parked.as_mut().poll(&mut wake_cx).is_pending());
                     assert!(pending.has_waker_thread());
 
-                    let mut queue = pending.queue.lock().unwrap();
+                    let mut queue = pending.lock_queue();
                     queue.waiting_landings.take_all()
                 };
                 pending.wake_all(wakers);
@@ -1332,15 +1361,15 @@ mod tests {
         let pending = Arc::clone(&cache.tiers.disk().pending);
         assert!(pollster::block_on(pending.enqueue_landed(make_landed(1))).is_ok());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !pending.queue.lock().unwrap().active && Instant::now() < deadline {
+        while !pending.lock_queue().active && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            pending.queue.lock().unwrap().active,
+            pending.lock_queue().active,
             "t4-disk-writer must take batch 1 and block on paused t4-io-worker"
         );
         assert!(pollster::block_on(pending.enqueue_landed(make_landed(2))).is_ok());
-        assert_eq!(pending.queue.lock().unwrap().blocks.len(), 1);
+        assert_eq!(pending.lock_queue().blocks.len(), 1);
         drop(pending);
 
         // Drop the caller's handle and release `t4-io-worker` + `t4-io-waker` so the waker drops
@@ -1448,7 +1477,7 @@ mod restart_tests {
         let pending = Arc::clone(&cache.cache_store().owned().unwrap().tiers.disk().pending);
         block_on(cache.get_range(&path, 0..MIB)).unwrap();
         block_on(cache.get_range(&path, MIB..2 * MIB)).unwrap();
-        assert_eq!(pending.queue.lock().unwrap().blocks.len(), 1);
+        assert_eq!(pending.lock_queue().blocks.len(), 1);
         send.send(cache).unwrap();
         assert_eq!(
             block_on(pending.wait_for_writer_finished()),

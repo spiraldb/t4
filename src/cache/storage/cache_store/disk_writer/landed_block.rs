@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use super::super::ActiveVersion;
 use crate::cache::BlockKey;
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::in_flight::FetchClaim;
@@ -15,6 +16,7 @@ use crate::io::aligned_buf::AlignedBuf;
 /// fetch in flight lands as many as it brings. Reads that find it share its pages with its write.
 pub(in crate::cache) struct LandedBlock {
     block: BlockKey,
+    lease: Option<ActiveVersion>,
     /// Full page-rounded bytes (`pages` long), keeping full provenance for direct disk writes.
     padded_bytes: Bytes,
     pages: NonZeroU32,
@@ -46,10 +48,16 @@ impl LandedBlock {
         }
         Some(Self {
             block,
+            lease: None,
             padded_bytes,
             pages,
             claim,
         })
+    }
+
+    pub(in super::super) fn with_lease(mut self, lease: ActiveVersion) -> Self {
+        self.lease = Some(lease);
+        self
     }
 
     pub(in crate::cache) fn block(&self) -> BlockKey {
