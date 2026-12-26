@@ -65,6 +65,10 @@ impl MemoryPool {
         self.inner.table.chunk_count()
     }
 
+    pub(in crate::cache::storage) fn is_published(&self, chunk: ChunkId) -> bool {
+        self.inner.table.is_published(chunk)
+    }
+
     #[cfg(test)]
     pub(in crate::cache) fn free_count(&self) -> u32 {
         self.inner.table.free_count()

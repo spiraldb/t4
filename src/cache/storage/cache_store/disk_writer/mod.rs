@@ -5,6 +5,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use super::Tiers;
 use crate::cache::policy::Tier;
 use crate::cache::storage::in_flight::WakerSlots;
+use crate::cache::storage::memory::MemoryChunkReader;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::Result;
 #[cfg(test)]
@@ -75,10 +76,10 @@ impl WriterLifecycle {
 struct DiskQueue {
     #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
     on_wait: Option<mpsc::Sender<()>>,
-    blocks: Vec<PendingWrite>,
+    blocks: Vec<QueuedWrite>,
     active: bool,
     flush_partial: bool,
-    compact_after_batch: bool,
+    compaction_requested: bool,
     finalize_on_exit: bool,
     lifecycle: WriterLifecycle,
     /// Landings waiting for room in the queue; removed on future cancellation.
@@ -86,23 +87,109 @@ struct DiskQueue {
     shutdown_wakers: WakerSlots,
 }
 
-pub(super) enum PendingWrite {
-    /// Picked by the policy, read from its memory chunk.
-    Victim {
-        chunk: ChunkId,
-        block: BlockKey,
-    },
+// The queue owns no pin or reference back to the cache.
+enum QueuedWrite {
+    Victim(ChunkId, BlockKey),
     Landed(LandedBlock),
 }
 
-impl PendingWrite {
-    fn is_landed(&self) -> bool {
-        matches!(self, Self::Landed(_))
+impl QueuedWrite {
+    fn dequeue(self, tiers: &Tiers) -> PendingWrite<'_> {
+        match self {
+            Self::Victim(chunk, block) => PendingWrite::Victim(Victim::new(tiers, chunk, block)),
+            Self::Landed(landed) => PendingWrite::Landed(landed),
+        }
     }
 }
 
-enum QueueBatch {
-    Ready(Vec<PendingWrite>),
+pub(super) enum PendingWrite<'a> {
+    Victim(Victim<'a>),
+    Landed(LandedBlock),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VictimState {
+    Unresolved,
+    Admitting,
+    Resolved,
+}
+
+/// CLOCK clears occupancy on selection. Until the move resolves, cancellation
+/// must restore the bit if the same block still owns the chunk.
+pub(super) struct Victim<'a> {
+    tiers: &'a Tiers,
+    chunk: ChunkId,
+    block: BlockKey,
+    state: VictimState,
+}
+
+impl<'a> Victim<'a> {
+    pub(super) fn new(tiers: &'a Tiers, chunk: ChunkId, block: BlockKey) -> Self {
+        Self {
+            tiers,
+            chunk,
+            block,
+            state: VictimState::Unresolved,
+        }
+    }
+
+    /// Evict a newly published memory block if `on_admit` unwinds before tracking it.
+    pub(super) fn admit_memory(tiers: &'a Tiers, chunk: ChunkId, block: BlockKey) {
+        let mut guard = Self {
+            tiers,
+            chunk,
+            block,
+            state: VictimState::Admitting,
+        };
+        tiers.placement.on_admit(Tier::Memory, chunk, block);
+        guard.state = VictimState::Resolved;
+    }
+
+    pub(super) fn read(&self) -> Option<MemoryChunkReader<'a>> {
+        self.tiers.memory.read(self.chunk, self.block)
+    }
+
+    /// The source moved, closed, or no longer belongs to this block.
+    pub(super) fn resolved(mut self) {
+        self.state = VictimState::Resolved;
+    }
+
+    pub(super) fn evict(self) {
+        self.tiers.drop_memory_block(self.chunk, self.block);
+        self.resolved();
+    }
+
+    pub(super) fn keep_in_memory(mut self) {
+        self.state = VictimState::Admitting;
+        self.return_to_policy();
+        self.resolved();
+    }
+
+    fn return_to_policy(&self) {
+        if let Some(_pin) = self.read() {
+            self.tiers
+                .placement
+                .on_admit(Tier::Memory, self.chunk, self.block);
+        }
+    }
+}
+
+impl Drop for Victim<'_> {
+    fn drop(&mut self) {
+        match self.state {
+            VictimState::Resolved => {}
+            VictimState::Admitting => self.tiers.drop_memory_block(self.chunk, self.block),
+            VictimState::Unresolved => {
+                if catch_foreign_unwind(|| self.return_to_policy()).is_none() {
+                    self.tiers.drop_memory_block(self.chunk, self.block);
+                }
+            }
+        }
+    }
+}
+
+enum QueueBatch<T> {
+    Ready(T),
     Stopped,
     Empty,
 }
@@ -132,27 +219,41 @@ impl DiskQueue {
             return EnqueueOutcome::Stopped(block);
         }
         if self.blocks.len() < max_batch {
-            self.blocks.push(PendingWrite::Landed(block));
+            self.blocks.push(QueuedWrite::Landed(block));
             return EnqueueOutcome::Enqueued;
         }
         EnqueueOutcome::Full(block)
     }
 
-    fn try_take_batch(&mut self, batch_size: usize, max_batch: usize) -> (QueueBatch, Vec<Waker>) {
+    fn drain<'a>(&mut self, tiers: &'a Tiers, count: usize) -> Vec<PendingWrite<'a>> {
+        self.blocks
+            .drain(..count)
+            .map(|entry| entry.dequeue(tiers))
+            .collect()
+    }
+
+    fn try_take_batch<'a>(
+        &mut self,
+        tiers: &'a Tiers,
+        batch_size: usize,
+        max_batch: usize,
+    ) -> (QueueBatch<Vec<PendingWrite<'a>>>, Vec<Waker>) {
         let stopping = self.lifecycle != WriterLifecycle::Running;
-        if self.blocks.is_empty() {
+        if self.blocks.is_empty() && !self.compaction_requested {
             return if stopping {
                 (QueueBatch::Stopped, Vec::new())
             } else {
                 (QueueBatch::Empty, Vec::new())
             };
         }
-        let drain = stopping || self.needs_partial_batch();
+        let drain = std::mem::take(&mut self.compaction_requested)
+            || stopping
+            || self.needs_partial_batch();
         if drain || self.blocks.len() >= batch_size {
             self.active = true;
             let most = if drain { max_batch } else { batch_size };
             let size = self.blocks.len().min(most);
-            let blocks = self.blocks.drain(..size).collect();
+            let blocks = self.drain(tiers, size);
             if self.blocks.is_empty() {
                 self.flush_partial = false;
             }
@@ -163,14 +264,19 @@ impl DiskQueue {
 
     fn needs_partial_batch(&self) -> bool {
         (self.flush_partial && !self.blocks.is_empty())
-            || self.blocks.iter().any(PendingWrite::is_landed)
+            || self
+                .blocks
+                .iter()
+                .any(|entry| matches!(entry, QueuedWrite::Landed(_)))
     }
 
     #[cfg(feature = "simulation")]
     fn has_ready_work(&self, batch_size: usize) -> bool {
         match self.lifecycle {
             WriterLifecycle::Running => {
-                self.blocks.len() >= batch_size || self.needs_partial_batch()
+                self.compaction_requested
+                    || self.blocks.len() >= batch_size
+                    || self.needs_partial_batch()
             }
             WriterLifecycle::Stopping => true,
             WriterLifecycle::Finished | WriterLifecycle::Panicked => false,
@@ -182,15 +288,6 @@ pub(super) enum VictimEnqueue {
     Queued,
     Full,
     Closed,
-}
-
-pub(super) enum CompactionHandOff {
-    /// No batch is active or runnable; the caller should compact `<log>` inline.
-    Inline,
-    /// An active or stopping batch will compact `<log>` before going idle.
-    Deferred,
-    /// A parked partial victim batch was woken to flush and compact `<log>`.
-    WokeParkedBatch,
 }
 
 impl PendingDisk {
@@ -290,7 +387,7 @@ impl PendingDisk {
         if queue.blocks.len() >= self.max_batch {
             return VictimEnqueue::Full;
         }
-        queue.blocks.push(PendingWrite::Victim { chunk, block });
+        queue.blocks.push(QueuedWrite::Victim(chunk, block));
         self.changed.notify_all();
         VictimEnqueue::Queued
     }
@@ -364,10 +461,10 @@ impl PendingDisk {
     /// A landed block goes at once, with whatever else waits: reads find it meanwhile, but a kill
     /// loses it. Victims wait for a full batch, a compaction hand-off, or for the writer to stop:
     /// a drop writes all.
-    fn take_batch(&self) -> Option<Vec<PendingWrite>> {
+    fn take_batch<'a>(&self, tiers: &'a Tiers) -> Option<Vec<PendingWrite<'a>>> {
         let mut queue = self.queue.lock().unwrap();
         loop {
-            match queue.try_take_batch(self.batch_size, self.max_batch) {
+            match queue.try_take_batch(tiers, self.batch_size, self.max_batch) {
                 (QueueBatch::Ready(blocks), waiting_landings) => {
                     drop(queue);
                     self.wake_all(waiting_landings);
@@ -389,12 +486,12 @@ impl PendingDisk {
     }
 
     #[cfg(feature = "simulation")]
-    fn try_take_batch(&self) -> QueueBatch {
-        let (batch, waiting_landings) = self
-            .queue
-            .lock()
-            .unwrap()
-            .try_take_batch(self.batch_size, self.max_batch);
+    fn try_take_batch<'a>(&self, tiers: &'a Tiers) -> QueueBatch<Vec<PendingWrite<'a>>> {
+        let (batch, waiting_landings) =
+            self.queue
+                .lock()
+                .unwrap()
+                .try_take_batch(tiers, self.batch_size, self.max_batch);
         self.wake_all(waiting_landings);
         batch
     }
@@ -443,15 +540,16 @@ impl PendingDisk {
         WakerRelay::wake_inline(shutdown_wakers);
     }
 
-    fn take_abandoned_on_panic(&self) -> Vec<PendingWrite> {
+    fn take_abandoned_on_panic<'a>(&self, tiers: &'a Tiers) -> Vec<PendingWrite<'a>> {
         let mut queue = self.queue.lock().unwrap();
         queue.active = false;
         queue.request_stop();
-        std::mem::take(&mut queue.blocks)
+        let count = queue.blocks.len();
+        queue.drain(tiers, count)
     }
 
     #[cfg(feature = "simulation")]
-    fn abort_for_crash(&self) -> Vec<PendingWrite> {
+    fn abort_for_crash<'a>(&self, tiers: &'a Tiers) -> Vec<PendingWrite<'a>> {
         let (blocks, wakers) = {
             let mut queue = self.queue.lock().unwrap();
             queue.active = false;
@@ -459,7 +557,8 @@ impl PendingDisk {
             self.changed.notify_all();
             let mut wakers = queue.waiting_landings.take_all();
             wakers.extend(queue.shutdown_wakers.take_all());
-            (std::mem::take(&mut queue.blocks), wakers)
+            let count = queue.blocks.len();
+            (queue.drain(tiers, count), wakers)
         };
         self.wake_all(wakers);
         blocks
@@ -497,41 +596,22 @@ impl PendingDisk {
         panicked
     }
 
-    /// Hands a pending log compaction to `t4-disk-writer` whenever a batch is active or queued,
-    /// waking any parked partial victim batch so deferred compaction always completes in bounded
-    /// time. Returns [`CompactionHandOff::Inline`] only when the writer has neither an active
-    /// batch nor runnable queued blocks.
-    pub(super) fn hand_off_compaction(&self) -> CompactionHandOff {
+    /// A request drains parked victims or starts an empty maintenance batch.
+    pub(super) fn request_compaction(&self) {
         let mut queue = self.queue.lock().unwrap();
         if matches!(
             queue.lifecycle,
-            WriterLifecycle::Finished | WriterLifecycle::Panicked
+            WriterLifecycle::Running | WriterLifecycle::Stopping
         ) {
-            return CompactionHandOff::Inline;
-        }
-        if queue.active {
-            queue.compact_after_batch = true;
-            return CompactionHandOff::Deferred;
-        }
-        if queue.blocks.is_empty() {
-            return CompactionHandOff::Inline;
-        }
-        if queue.lifecycle == WriterLifecycle::Running && !queue.flush_partial {
-            queue.flush_partial = true;
+            queue.compaction_requested = true;
             self.changed.notify_all();
-            return CompactionHandOff::WokeParkedBatch;
         }
-        CompactionHandOff::Deferred
     }
 
-    fn completed(&self) -> bool {
+    fn completed(&self) {
         let mut queue = self.queue.lock().unwrap();
-        if std::mem::take(&mut queue.compact_after_batch) {
-            return false;
-        }
         queue.active = false;
         self.changed.notify_all();
-        true
     }
 
     /// Flushes any parked partial victim batch and blocks until no batch is active or queued (or
@@ -551,7 +631,7 @@ impl PendingDisk {
         while queue.active
             || (queue.lifecycle != WriterLifecycle::Finished
                 && queue.lifecycle != WriterLifecycle::Panicked
-                && !queue.blocks.is_empty())
+                && (queue.compaction_requested || !queue.blocks.is_empty()))
         {
             #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
             queue.signal_wait();
@@ -712,7 +792,7 @@ impl Wake for SimWriterWakeFlag {
 #[cfg(feature = "simulation")]
 struct SimDiskWriter {
     tiers: Arc<Tiers>,
-    active_batch: Option<futures_util::future::BoxFuture<'static, ()>>,
+    active_batch: Option<futures_util::future::BoxFuture<'static, QueueBatch<()>>>,
     wake_flag: std::sync::Arc<SimWriterWakeFlag>,
     finished: bool,
 }
@@ -747,44 +827,38 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
         if self.finished {
             return false;
         }
-        if self.active_batch.is_none() {
-            let pending = &self.tiers.disk().pending;
-            match pending.try_take_batch() {
-                QueueBatch::Empty => return false,
-                QueueBatch::Stopped => {
-                    self.finished = true;
-                    pending.finish_writer(false);
-                    return true;
+        // The future owns the Arc. Victims borrow it from dequeue through completion.
+        let flush = self.active_batch.get_or_insert_with(|| {
+            let tiers = Arc::clone(&self.tiers);
+            Box::pin(async move {
+                match tiers.disk().pending.try_take_batch(&tiers) {
+                    QueueBatch::Ready(batch) => {
+                        tiers.write_disk_batch(batch).await;
+                        QueueBatch::Ready(())
+                    }
+                    QueueBatch::Empty => QueueBatch::Empty,
+                    QueueBatch::Stopped => QueueBatch::Stopped,
                 }
-                QueueBatch::Ready(batch) => {
-                    let tiers = Arc::clone(&self.tiers);
-                    self.active_batch =
-                        Some(Box::pin(async move { tiers.write_disk_batch(batch).await }));
-                    self.wake_flag
-                        .0
-                        .store(true, std::sync::atomic::Ordering::Release);
-                }
-            }
-        }
-
-        let Some(flush) = self.active_batch.as_mut() else {
-            return false;
-        };
+            })
+        });
         self.wake_flag
             .0
             .store(false, std::sync::atomic::Ordering::Release);
         let waker = Waker::from(std::sync::Arc::clone(&self.wake_flag));
         let mut context = Context::from_waker(&waker);
-        match flush.as_mut().poll(&mut context) {
-            Poll::Ready(()) => {
-                self.active_batch = None;
-                while !self.tiers.disk().pending.completed() {
-                    self.tiers.compact_log_if_needed();
-                }
-                true
+        let Poll::Ready(outcome) = flush.as_mut().poll(&mut context) else {
+            return true;
+        };
+        self.active_batch = None;
+        match outcome {
+            QueueBatch::Empty => return false,
+            QueueBatch::Stopped => {
+                self.finished = true;
+                self.tiers.disk().pending.finish_writer(false);
             }
-            Poll::Pending => true,
+            QueueBatch::Ready(()) => self.tiers.disk().pending.completed(),
         }
+        true
     }
 
     fn abort(&mut self) {
@@ -794,7 +868,7 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
         self.finished = true;
         self.active_batch = None;
         self.tiers
-            .release_unwritten(self.tiers.disk().pending.abort_for_crash());
+            .release_unwritten(self.tiers.disk().pending.abort_for_crash(&self.tiers));
     }
 
     fn on_panic(&mut self) {
@@ -812,7 +886,7 @@ impl Tiers {
     fn writer_panicked(&self) {
         // Invalidate the log before waiters can observe an idle writer.
         self.fail_disk();
-        self.release_unwritten(self.disk().pending.take_abandoned_on_panic());
+        self.release_unwritten(self.disk().pending.take_abandoned_on_panic(self));
     }
 
     fn run_writer_thread(tiers: Arc<Self>) {
@@ -852,7 +926,7 @@ impl Tiers {
     fn write_batches_until_stopped(&self) {
         let wake = Waker::from(std::sync::Arc::new(WriterWake(thread::current())));
         let pending = &self.disk().pending;
-        while let Some(batch) = pending.take_batch() {
+        while let Some(batch) = pending.take_batch(self) {
             let mut flush = std::pin::pin!(self.write_disk_batch(batch));
             let mut context = Context::from_waker(&wake);
             loop {
@@ -861,33 +935,16 @@ impl Tiers {
                     Poll::Pending => thread::park(),
                 }
             }
-            while !pending.completed() {
-                self.compact_log_if_needed();
-            }
+            pending.completed();
         }
     }
 
-    fn release_unwritten(&self, writes: Vec<PendingWrite>) {
+    fn release_unwritten(&self, writes: Vec<PendingWrite<'_>>) {
         for write in writes {
             match write {
-                PendingWrite::Victim { chunk, block } => {
-                    self.keep_in_memory_on_unwind(chunk, block);
-                }
+                PendingWrite::Victim(victim) => victim.evict(),
                 PendingWrite::Landed(landed) => self.leave_uncached(landed),
             }
-        }
-    }
-
-    /// The policy forgot the chunk when it picked it as a victim: give it back.
-    pub(super) fn keep_in_memory(&self, chunk: ChunkId, block: BlockKey) {
-        if self.memory.read(chunk, block).is_some() {
-            self.placement.on_admit(Tier::Memory, chunk, block);
-        }
-    }
-
-    pub(super) fn keep_in_memory_on_unwind(&self, chunk: ChunkId, block: BlockKey) {
-        if catch_foreign_unwind(|| self.keep_in_memory(chunk, block)).is_none() {
-            self.drop_memory_block(chunk, block);
         }
     }
 
@@ -895,40 +952,6 @@ impl Tiers {
     pub(super) fn leave_uncached(&self, landed: LandedBlock) {
         let location = self.blocks.get(landed.block());
         landed.ended(location);
-    }
-}
-
-pub(super) struct UnwindVictims<'a> {
-    tiers: &'a Tiers,
-    victims: Vec<(ChunkId, BlockKey)>,
-}
-
-impl<'a> UnwindVictims<'a> {
-    pub(super) fn new(tiers: &'a Tiers, batch: &[PendingWrite]) -> Self {
-        let victims = batch
-            .iter()
-            .filter_map(|write| match *write {
-                PendingWrite::Victim { chunk, block } => Some((chunk, block)),
-                PendingWrite::Landed(_) => None,
-            })
-            .collect();
-        Self { tiers, victims }
-    }
-
-    pub(super) fn return_kept(&mut self, kept: Vec<(ChunkId, BlockKey)>) {
-        self.victims = kept;
-        while let Some(&(chunk, block)) = self.victims.last() {
-            self.tiers.keep_in_memory(chunk, block);
-            self.victims.pop();
-        }
-    }
-}
-
-impl Drop for UnwindVictims<'_> {
-    fn drop(&mut self) {
-        for (chunk, block) in self.victims.drain(..) {
-            self.tiers.keep_in_memory_on_unwind(chunk, block);
-        }
     }
 }
 
@@ -953,6 +976,22 @@ mod tests {
     use super::*;
     use crate::cache::FileVersionId;
     use crate::cache::read_output::ReadOutput;
+
+    fn memory_cache() -> super::super::ObjectCache {
+        super::super::ObjectCache::open(
+            NonZeroU32::MIN,
+            None,
+            Arc::new(crate::cache::policy::ClockPolicy::new(
+                NonZeroU32::MIN,
+                None,
+            )),
+            None,
+            crate::io::time::Clock::default(),
+            #[cfg(feature = "simulation")]
+            None,
+        )
+        .unwrap()
+    }
 
     fn landed_block(index: u32) -> LandedBlock {
         let key = BlockKey::new(FileVersionId::new(1), index);
@@ -990,25 +1029,20 @@ mod tests {
         let worker = Arc::clone(&pending);
         let (taken, ready) = mpsc::channel();
         let writer = thread::spawn(move || {
-            let batch = worker.take_batch().unwrap();
+            let cache = memory_cache();
+            let batch = worker.take_batch(&cache.tiers).unwrap();
             taken.send(batch.len()).unwrap();
         });
         wait.recv_timeout(timeout).unwrap();
-        assert!(matches!(
-            pending.hand_off_compaction(),
-            CompactionHandOff::WokeParkedBatch
-        ));
+        pending.request_compaction();
         assert_eq!(ready.recv_timeout(timeout).unwrap(), 1);
         writer.join().unwrap();
 
-        assert!(matches!(
-            pending.hand_off_compaction(),
-            CompactionHandOff::Deferred
-        ));
-        assert!(!pending.completed());
+        pending.request_compaction();
+        pending.completed();
         {
             let mut queue = pending.queue.lock().unwrap();
-            assert!(queue.active);
+            assert!(!queue.active && queue.compaction_requested);
             queue.on_wait = Some(parked);
         }
         let observer = Arc::clone(&pending);
@@ -1019,7 +1053,13 @@ mod tests {
         });
         wait.recv_timeout(timeout).unwrap();
         assert!(done.is_empty());
-        assert!(pending.completed());
+        assert!(
+            pending
+                .take_batch(&memory_cache().tiers)
+                .unwrap()
+                .is_empty()
+        );
+        pending.completed();
         done.recv_timeout(timeout).unwrap();
         waiter.join().unwrap();
         assert!(!pending.queue.lock().unwrap().active);
@@ -1070,7 +1110,8 @@ mod tests {
             assert!(parked.as_mut().poll(&mut wake_cx).is_pending());
             assert!(pending.has_waker_thread());
 
-            let batch = pending.take_batch().expect("queued block 0");
+            let cache = memory_cache();
+            let batch = pending.take_batch(&cache.tiers).expect("queued block 0");
             assert_eq!(batch.len(), 1);
             assert_eq!(rx.recv().unwrap().as_deref(), Some("t4-disk-waker"));
             assert!(matches!(
@@ -1379,10 +1420,14 @@ mod restart_tests {
     use crate::cache::BLOCK_SIZE_U64 as MIB;
     use crate::cache::T4Caching;
     use crate::cache::policy::{
-        Admit, BlockKey, BlockRead, ChunkId, DiskHit, MemoryVictim, PlacementPolicy, Tier,
+        Admit, BlockKey, BlockRead, ChunkId, ClockPolicy, DiskHit, MemoryVictim, PlacementPolicy,
+        Tier,
     };
 
-    struct DiskAdmission<F>(F);
+    struct DiskAdmission<F> {
+        clock: ClockPolicy,
+        on_disk: F,
+    }
 
     impl<F: Fn() + Send + Sync> PlacementPolicy for DiskAdmission<F> {
         fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {}
@@ -1392,12 +1437,14 @@ mod restart_tests {
         fn on_remote_read(&self, _: &BlockRead<'_>) -> Admit {
             Admit::Disk
         }
-        fn on_admit(&self, tier: Tier, _: ChunkId, _: BlockKey) {
-            assert_eq!(tier, Tier::Disk);
-            (self.0)();
+        fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+            self.clock.on_admit(tier, chunk, block);
+            if tier == Tier::Disk {
+                (self.on_disk)();
+            }
         }
-        fn pick_memory_victims(&self, _: usize) -> Vec<MemoryVictim> {
-            Vec::new()
+        fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+            self.clock.pick_memory_victims(count)
         }
         fn pick_disk_victims(&self, _: usize) -> Vec<ChunkId> {
             Vec::new()
@@ -1415,9 +1462,48 @@ mod restart_tests {
             .with_log_file(dir.path().join("log"))
             .with_queue_depth(1)
             .with_direct_io(false)
-            .with_placement_policy(move |_| DiskAdmission(on_admit))
+            .with_placement_policy(move |sizes| DiskAdmission {
+                clock: ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()),
+                on_disk: on_admit,
+            })
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn writer_panic_evicts_victims_still_in_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(InMemory::new());
+        let path = Path::from("disk");
+        block_on(backend.put(&path, Bytes::from_static(b"disk").into())).unwrap();
+        let (entered, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let timeout = Duration::from_secs(5);
+        let cache = open(&dir, &backend, move || {
+            entered.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(timeout).unwrap();
+            panic!("disk admission failed");
+        });
+        let store = cache.cache_store();
+        let owner = store.owned().unwrap();
+        let tiers = &owner.tiers;
+        let file = owner.resolve(b"memory", Some("v1"), 64).unwrap();
+        let block = BlockKey::new(file.version().id(), 0);
+        tiers.publish_memory(&tiers.memory.allocate().unwrap().publish(block), None);
+
+        block_on(cache.get_range(&path, 0..4)).unwrap();
+        ready.recv_timeout(timeout).unwrap();
+        assert!(tiers.allocate_memory().is_none());
+        let pending = &tiers.disk().pending;
+        assert_eq!(pending.queue.lock().unwrap().blocks.len(), 1);
+        assert!(tiers.placement.pick_memory_victims(1).is_empty());
+        release.send(()).unwrap();
+        assert!(block_on(pending.wait_for_writer_finished()));
+
+        assert_eq!(tiers.blocks.get(block), None);
+        assert_eq!(tiers.memory.free_count(), 1);
+        assert!(tiers.placement.pick_memory_victims(1).is_empty());
     }
 
     #[test]

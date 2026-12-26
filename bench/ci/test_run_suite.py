@@ -220,10 +220,10 @@ def make_full_v2_records(
             "cold_point_4k_widen",
             "cold_tail_default_4k",
             "net_coalesce_and_merge",
-            "compaction_path_churn",
+            "compaction_lazy_path_churn",
         ):
             records.append(rec(f"workloads/{wl_case}/p99_ns", 5_000_000.0))
-        records.append(rec("workloads/compaction_path_churn/shutdown_ms", 0.05))
+        records.append(rec("workloads/compaction_lazy_path_churn/shutdown_ms", 0.05))
     if "nvme" in selected:
         for rec_id in sorted(
             run_suite.expected_nvme_ids(smoke=smoke, include_competitors=include_competitors)
@@ -334,7 +334,7 @@ def run_cli_compare(
 
 class TestExpectedIdContracts(unittest.TestCase):
     def test_independent_expected_sets_match_schema_v2_delta(self) -> None:
-        self.assertEqual(run_suite.WORKLOAD_SCHEMA_VERSION, 2)
+        self.assertEqual(run_suite.WORKLOAD_SCHEMA_VERSION, 3)
         self.assertEqual(
             run_suite.EXPECTED_MICRO_IDS_BY_BENCH["cache_paths"],
             FE898A0_CACHE_PATHS_IDS
@@ -359,6 +359,9 @@ class TestExpectedIdContracts(unittest.TestCase):
             f"workloads/{case}/{m}"
             for case in FE898A0_RETIRED_WORKLOAD_CASES
             for m in ("p50_ns", "p99_ns")
+        } | {
+            f"workloads/compaction_path_churn/{m}"
+            for m in ("gb_per_s", "durable_gb_per_s", "p99_ns", "shutdown_ms")
         }
         self.assertEqual(run_suite.RETIRED_BENCHMARK_IDS, expected_retired)
         self.assertTrue(run_suite.RETIRED_BENCHMARK_IDS.isdisjoint(run_suite.EXPECTED_WORKLOAD_IDS))
@@ -712,12 +715,55 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         summary, md = run_suite.compare_payloads(fe898a0_base, v2_head)
         self.assertEqual(summary["regressions"], 0)
         self.assertEqual(summary["missing"], 0)
-        self.assertEqual(summary["retired"], 12)
-        # 6 new cache_paths + 2 new shared_reads + 2 new cpu_s_per_gb + 4 new QD=1 nvme records.
-        self.assertEqual(summary["new"], 14)
+        self.assertEqual(summary["retired"], 16)
+        # 6 new cache_paths + 2 new shared_reads + 2 new cpu_s_per_gb + 4 new QD=1 nvme + 4 lazy churn records.
+        self.assertEqual(summary["new"], 18)
         self.assertGreater(summary["gated_compared"], 50)
-        self.assertIn("12 retired", md)
+        self.assertIn("16 retired", md)
         self.assertIn("➖", md)
+
+        # v0.4.0 (schema v2) release-anchor payload with pre-#276 `compaction_path_churn` compares
+        # cleanly against v3 head without comparing 67%-written against 83%-written runs, while
+        # still failing closed if any schema-v2 benchmark is missing from the v0.4.0 anchor.
+        v040_records = [
+            r
+            for r in v2_head["results"]
+            if not r["id"].startswith("workloads/compaction_lazy_path_churn/")
+        ] + [
+            rec("workloads/compaction_path_churn/gb_per_s", 13.84),
+            rec("workloads/compaction_path_churn/durable_gb_per_s", 13.72),
+            rec("workloads/compaction_path_churn/p99_ns", 8_440_000.0),
+            rec("workloads/compaction_path_churn/shutdown_ms", 1.06),
+        ]
+        v040_anchor = make_results_payload(
+            "74187614bf",
+            v040_records,
+            workload_schema_version=2,
+            suite="all",
+            smoke=False,
+            include_competitors=False,
+            allow_missing=True,
+            temp_dirs_retained=True,
+        )
+        self.assertEqual(run_suite.detect_target_schema_version(Path("/nonexistent"), v040_records), 2)
+        v040_summary, _ = run_suite.compare_payloads(v040_anchor, v2_head)
+        self.assertEqual(v040_summary["regressions"], 0)
+        self.assertEqual(v040_summary["missing"], 0)
+        self.assertEqual(v040_summary["retired"], 4)
+        self.assertEqual(v040_summary["new"], 4)
+
+        broken_v040_anchor = make_results_payload(
+            "74187614bf",
+            [r for r in v040_records if r["id"] != "micro/cache_paths/known_files_lookup_64k"],
+            workload_schema_version=2,
+            suite="all",
+            smoke=False,
+            include_competitors=False,
+            allow_missing=True,
+            temp_dirs_retained=True,
+        )
+        with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
+            run_suite.compare_payloads(broken_v040_anchor, v2_head)
 
         # CLI compare with --fail-on-regression returns 0 on Merge Queue transition!
         with tempfile.TemporaryDirectory() as tmp:
@@ -748,7 +794,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             "micro/shared_reads/client_reads_warm_disk/4096",
             "nvme/cold_reads/t4/cpu_s_per_gb",
             "nvme/cold_reads/t4-qd1-4k/p50_ns",
-            "workloads/compaction_path_churn/durable_gb_per_s",
+            "workloads/compaction_lazy_path_churn/durable_gb_per_s",
         ):
             broken_head = make_results_payload(
                 "0400000000",
@@ -779,7 +825,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
 
         broken_v2_base = make_results_payload(
             "0400000001",
-            [r for r in v2_head["results"] if r["id"] != "workloads/compaction_path_churn/durable_gb_per_s"],
+            [r for r in v2_head["results"] if r["id"] != "workloads/compaction_lazy_path_churn/durable_gb_per_s"],
             suite="all",
             smoke=False,
             include_competitors=False,
@@ -811,7 +857,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         in_git_checkout = (CI_DIR.parent.parent / ".git").exists()
         for name, expected_retired in (
             ("c781563-v0.3.2.json", 0),
-            ("ababf10-v0.4.0-rc-i7i.json", 12),
+            ("ababf10-v0.4.0-rc-i7i.json", 16),
         ):
             baseline_path = CI_DIR.parent / "baselines" / name
             if not baseline_path.is_file() and not in_git_checkout:

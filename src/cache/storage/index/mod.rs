@@ -8,6 +8,7 @@ pub(in crate::cache) use blocks::{BlockTable, Location};
 pub(in crate::cache) use file_version::FileVersion;
 #[cfg(unix)]
 pub(in crate::cache) use paths::PathRetirementScope;
+pub(in crate::cache::storage) use paths::RetiredVersions;
 #[cfg(feature = "object-store")]
 pub(in crate::cache) use paths::{AdmissionGate, AdmissionTickets};
 pub(in crate::cache) use paths::{PathRetirement, PathTable, UncacheableObject, VersionHint};

@@ -19,17 +19,15 @@ impl ObjectCache {
         self.tiers.paths.cancel_write_admission(path);
     }
 
-    /// Resolves and publishes `path` under a fresh `FileVersionId` in `PathTable` when `ticket`
-    /// remains unrevoked (retiring any prior committed or provisional version in place and
-    /// queueing `LogEntry::Path` in memory with no disk I/O unless `Free` records are pending)
-    /// before write-through block admission begins.
+    /// A current ticket publishes a fresh version before block admission.
+    /// Retirement flushes any pending frees for a displaced disk version.
     #[cfg(feature = "object-store")]
     pub(in crate::cache) fn begin_admit_written(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
-        ticket: Option<u64>,
+        ticket: u64,
     ) -> Option<FileVersion> {
         self.tiers.resolve_fresh_write(path, e_tag, size, ticket)
     }
@@ -38,11 +36,13 @@ impl ObjectCache {
         let total = pieces
             .iter()
             .try_fold(0u64, |acc, piece| acc.checked_add(piece.len() as u64));
-        debug_assert!(
-            pieces.is_empty() || total == Some(size),
-            "admit_written piece lengths ({total:?}) must equal size ({size})"
-        );
-        pieces.is_empty() || total == Some(size)
+        debug_assert_eq!(total, Some(size));
+        total == Some(size)
+    }
+
+    /// Replace the old version even when the piece limit prevents a block fill.
+    pub(in crate::cache) fn admit_written_metadata(&self, path: &[u8], e_tag: &str, size: u64) {
+        let _ = self.tiers.resolve_for_write(path, e_tag, size);
     }
 
     /// Best-effort write-through admission for an object whose bytes have already been
@@ -62,9 +62,6 @@ impl ObjectCache {
         let Ok((version, fresh_version)) = self.tiers.resolve_for_write(path, e_tag, size) else {
             return;
         };
-        if pieces.is_empty() {
-            return;
-        }
         self.admit_written_version_checked(path, version, pieces, fresh_version)
             .await;
     }
@@ -78,7 +75,7 @@ impl ObjectCache {
         version: FileVersion,
         pieces: &[Bytes],
     ) {
-        if pieces.is_empty() || !Self::pieces_match_size(pieces, version.size()) {
+        if !Self::pieces_match_size(pieces, version.size()) {
             return;
         }
         self.admit_written_version_checked(path, version, pieces, true)
@@ -234,6 +231,17 @@ impl<'a> PieceCursor<'a> {
             return Some(piece.slice(start..end));
         }
         None
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::ObjectCache;
+
+    #[test]
+    #[should_panic]
+    fn nonempty_payload_requires_bytes() {
+        ObjectCache::pieces_match_size(&[], 1);
     }
 }
 

@@ -226,7 +226,7 @@ fn with_no_boot_id_no_log_is_kept_and_an_old_one_is_removed() {
 }
 
 #[test]
-fn online_compaction_triggers_at_max_of_cap_and_base_and_retires_memory_only_paths() {
+fn online_compaction_triggers_at_max_of_cap_and_base_and_preserves_memory_only_paths() {
     use std::num::NonZeroU64;
     use std::os::unix::fs::MetadataExt;
 
@@ -281,9 +281,9 @@ fn online_compaction_triggers_at_max_of_cap_and_base_and_retires_memory_only_pat
     assert!(len_after_compact < len_before_compact);
     assert_ne!(std::fs::metadata(&log_path).unwrap().ino(), inode_before);
 
-    // Memory-only version was omitted from the compacted base and retired from PathTable.
+    // The compacted base omits this path. The live directory keeps it.
     assert!(!log.knows_version(mem_only.id()));
-    assert_eq!(paths.find(b"digest/mem_only", "em", MIB), None);
+    assert_eq!(paths.find(b"digest/mem_only", "em", MIB), Some(mem_only));
 
     // Disk-resident version remains known and in PathTable; next_id >= paths.next_id().
     let last = last_disk_version.unwrap();
@@ -662,159 +662,6 @@ fn write_pending_splits_entries_across_multiple_records_within_body_cap() {
 }
 
 #[test]
-fn slow_writer_prunes_unreferenced_pending_versions_while_preserving_logged_replacements() {
-    let dir = tempfile::tempdir().unwrap();
-    let files = opened(dir.path(), &["slow0", "slow1"]);
-    let log_path = dir.path().join("slow.log");
-    let mut log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
-        .unwrap()
-        .unwrap();
-    log.set_paths_capacity(4);
-    let base = sample_base();
-    log.rebase(Some(&base)).unwrap();
-
-    let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(4).unwrap());
-    paths.resume_ids_at(base.next_id());
-    paths.restore_versions(base.versions());
-    let replaced_path = base.versions()[0].path().to_vec();
-
-    // Replace a logged base path without adding disk chunks, then churn 400 evicted paths while
-    // `DiskWriter` makes zero progress (no flush or compaction).
-    let (v_replaced, named) = paths.name(&replaced_path, "etag-replaced", MIB);
-    assert!(named);
-    log.changes()
-        .record_path(&replaced_path, "etag-replaced", v_replaced, &paths);
-
-    for step in 0..400u32 {
-        let churn = format!("slow-writer/churn-{step:04}.parquet");
-        let (v, named) = paths.name(churn.as_bytes(), "v1", MIB);
-        assert!(named);
-        log.changes().record_path(churn.as_bytes(), "v1", v, &paths);
-        let (pending_len, known_len) = log.pending_metadata_counts();
-        assert!(
-            pending_len < 132 && known_len < 140,
-            "step={step}: pending={pending_len}, known={known_len}"
-        );
-    }
-
-    // Flushing and replaying must still retire `replaced_path`'s pre-replacement base chunks.
-    log.changes().flush().unwrap();
-    let replayed = log.replay().expect("pruned pending log replays cleanly");
-    assert!(
-        replayed
-            .versions()
-            .iter()
-            .all(|v| v.path() != replaced_path.as_slice()),
-        "replacement Path entry for logged base path must survive pending pruning"
-    );
-}
-
-#[test]
-fn pending_metadata_pruning_scales_with_retained_entries_and_bounds_scans() {
-    let dir = tempfile::tempdir().unwrap();
-
-    // 1. Warm restart with 255 persisted versions + capacity 256 + 512 discarded paths:
-    // pruning threshold must advance past the 256 retained live entries so 512 reads perform at
-    // most 2 pruning scans (amortized O(1) work per miss) and request zero compactions.
-    {
-        let files = opened(dir.path(), &["warm_cache"]);
-        let mut log = PersistenceLog::at(
-            &FileSystem::default(),
-            &dir.path().join("warm.log"),
-            &files,
-            256,
-        )
-        .unwrap()
-        .unwrap();
-        log.set_paths_capacity(256);
-        let base = LogBase::new(
-            255,
-            (0..255)
-                .map(|i| on_disk(format!("base-{i:03}").as_bytes(), i, MIB, &[(0, i as u32)]))
-                .collect(),
-        );
-        log.rebase(Some(&base)).unwrap();
-        let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(256).unwrap());
-        paths.resume_ids_at(base.next_id());
-        paths.restore_versions(base.versions());
-        for i in 0..512u32 {
-            let p = format!("discard-{i:03}");
-            let (v, _) = paths.name(p.as_bytes(), "tag", MIB);
-            log.changes().record_path(p.as_bytes(), "tag", v, &paths);
-        }
-        assert_eq!(log.pending_prune_scans(), 2);
-        assert_eq!(log.pending_metadata_counts(), (256, 511));
-        assert!(!log.compact_if_needed(&paths).unwrap());
-        assert_eq!(log.replay().unwrap(), base);
-    }
-
-    // 2. Replacing 256 persisted base paths under a tiny PathTable capacity (2) + 128 discards:
-    // retained replacement entries must expand `next_prune_len` geometrically instead of scanning
-    // on every subsequent `record_path`.
-    {
-        let files = opened(dir.path(), &["replace_cache"]);
-        let mut log = PersistenceLog::at(
-            &FileSystem::default(),
-            &dir.path().join("replace.log"),
-            &files,
-            512,
-        )
-        .unwrap()
-        .unwrap();
-        log.set_paths_capacity(2);
-        let base = LogBase::new(
-            512,
-            (0..512)
-                .map(|i| on_disk(format!("base-{i:03}").as_bytes(), i, MIB, &[(0, i as u32)]))
-                .collect(),
-        );
-        log.rebase(Some(&base)).unwrap();
-        let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(2).unwrap());
-        paths.resume_ids_at(base.next_id());
-        paths.restore_versions(base.versions());
-        for i in 0..256u32 {
-            let p = format!("base-{i:03}");
-            let (v, _) = paths.name(p.as_bytes(), "new", MIB);
-            log.changes().record_path(p.as_bytes(), "new", v, &paths);
-        }
-        for i in 0..128u32 {
-            let p = format!("discard-{i:03}");
-            let (v, _) = paths.name(p.as_bytes(), "tag", MIB);
-            log.changes().record_path(p.as_bytes(), "tag", v, &paths);
-        }
-        assert!(
-            log.pending_prune_scans() <= 4,
-            "expected <= 4 scans across 384 record_path calls, got {}",
-            log.pending_prune_scans()
-        );
-        log.changes().flush_for_batch(&paths, &[]).unwrap();
-        assert_eq!(log.replay().unwrap().versions().len(), 256);
-
-        let mut ids = Vec::new();
-        for i in 0..4u32 {
-            let p = format!("disk-{i:03}");
-            let (v, _) = paths.name(p.as_bytes(), "tag", MIB);
-            log.changes().record_path(p.as_bytes(), "tag", v, &paths);
-            ids.push(v.id().get());
-        }
-        for i in 0..4u64 {
-            log.changes()
-                .free(FileVersionId::new(i), ChunkId::new(i as u32));
-        }
-        log.changes().flush_for_batch(&paths, &ids).unwrap();
-        for (i, id) in ids.iter().enumerate() {
-            assert!(log.knows_version(FileVersionId::new(*id)));
-            log.changes().add(
-                crate::cache::BlockKey::new(FileVersionId::new(*id), 0),
-                ChunkId::new(i as u32),
-            );
-        }
-        log.finish_and_seal().unwrap();
-        assert_eq!(log.replay().unwrap().versions().len(), 260);
-    }
-}
-
-#[test]
 fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_versions() {
     use std::num::NonZeroU64;
 
@@ -841,11 +688,11 @@ fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_vers
             let tag = format!("{i:03}");
             let (v, _) = paths.name(b"x", &tag, MIB);
             let mut changes = log.changes();
-            changes.record_path(b"x", &tag, v, &paths);
+            changes.path(b"x", &tag, v);
             if let Some(id) = old {
                 changes.free(id, ChunkId::new(n));
             }
-            changes.flush_for_batch(&paths, &[v.id().get()]).unwrap();
+            changes.flush().unwrap();
             changes.add(crate::cache::BlockKey::new(v.id(), 0), ChunkId::new(n));
             old = Some(v.id());
             drop(changes);
@@ -874,11 +721,11 @@ fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_vers
             let tag = format!("{i:03}");
             let (v, _) = paths.name(b"x", &tag, MIB);
             let mut changes = log.changes();
-            changes.record_path(b"x", &tag, v, &paths);
+            changes.path(b"x", &tag, v);
             if let Some(id) = old {
                 changes.free(id, ChunkId::new(0));
             }
-            changes.flush_for_batch(&paths, &[v.id().get()]).unwrap();
+            changes.flush().unwrap();
             changes.add(crate::cache::BlockKey::new(v.id(), 0), ChunkId::new(0));
             old = Some(v.id());
             drop(changes);
@@ -925,11 +772,11 @@ fn logged_paths_bound_triggers_compaction_on_large_base_with_small_paths_capacit
         let name = format!("distinct-{i:04}");
         let (v, _) = paths.name(name.as_bytes(), "v1", MIB);
         let mut changes = log.changes();
-        changes.record_path(name.as_bytes(), "v1", v, &paths);
+        changes.path(name.as_bytes(), "v1", v);
         if let Some(id) = old {
             changes.free(id, ChunkId::new(n));
         }
-        changes.flush_for_batch(&paths, &[v.id().get()]).unwrap();
+        changes.flush().unwrap();
         changes.add(crate::cache::BlockKey::new(v.id(), 0), ChunkId::new(n));
         old = Some(v.id());
         drop(changes);
@@ -982,11 +829,11 @@ fn large_multi_path_base_with_small_paths_capacity_amortizes_path_compaction() {
         let name = format!("churn-{i:04}");
         let (v, _) = paths.name(name.as_bytes(), "v1", MIB);
         let mut changes = log.changes();
-        changes.record_path(name.as_bytes(), "v1", v, &paths);
+        changes.path(name.as_bytes(), "v1", v);
         if let Some(id) = old {
             changes.free(id, ChunkId::new(base_count));
         }
-        changes.flush_for_batch(&paths, &[v.id().get()]).unwrap();
+        changes.flush().unwrap();
         changes.add(
             crate::cache::BlockKey::new(v.id(), 0),
             ChunkId::new(base_count),
@@ -1040,8 +887,7 @@ fn mark_failed_releases_pending_metadata_and_latches_failure() {
     let paths = PathTable::new();
     paths.resume_ids_at(sample_base().next_id());
     let (pending_v, _) = paths.name(b"digest/unflushed", "v1", MIB);
-    log.changes()
-        .record_path(b"digest/unflushed", "v1", pending_v, &paths);
+    log.changes().path(b"digest/unflushed", "v1", pending_v);
     assert!(log.pending_metadata_counts().0 > 0);
 
     log.mark_failed();
@@ -1050,8 +896,7 @@ fn mark_failed_releases_pending_metadata_and_latches_failure() {
     assert!(log.replay().is_none());
 
     let (after_v, _) = paths.name(b"digest/after", "v1", MIB);
-    log.changes()
-        .record_path(b"digest/after", "v1", after_v, &paths);
+    log.changes().path(b"digest/after", "v1", after_v);
     assert_eq!(log.pending_metadata_counts(), (0, 0));
     assert!(log.finish_and_seal().is_err());
     assert!(log.replay().is_none());

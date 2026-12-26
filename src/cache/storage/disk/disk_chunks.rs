@@ -33,6 +33,10 @@ impl DiskChunks {
         self.table.chunk_count()
     }
 
+    pub(in crate::cache::storage) fn is_published(&self, chunk: ChunkId) -> bool {
+        self.table.is_published(chunk)
+    }
+
     #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache) fn free_count(&self) -> u32 {
         self.table.free_count()

@@ -221,7 +221,7 @@ fn replay_rejects_impossible_ownership_and_reused_version_ids() {
         vec![LogEntry::Free(4)],
         vec![LogEntry::Free(0), LogEntry::Free(0)],
         vec![LogFixture::path(1, b"b")],
-        vec![LogFixture::path(2, b"b")],
+        vec![LogFixture::path(2, b"b"), LogFixture::path(2, b"c")],
         vec![LogFixture::path(3, b"b"), LogFixture::path(3, b"c")],
         vec![LogFixture::path(
             3,
@@ -237,6 +237,10 @@ fn replay_rejects_impossible_ownership_and_reused_version_ids() {
     for entries in impossible {
         assert_eq!(fixture.replay(&fixture.with_entries(&entries)), None);
     }
+    let late = fixture.with_entries(&[LogFixture::path(2, b"b"), LogFixture::add(2, 0, 1)]);
+    let replayed = fixture.replay(&late).unwrap();
+    assert_eq!(replayed.next_id(), 3);
+    assert_eq!(replayed.versions()[1].version().id().get(), 2);
     let largest = fixture.with_entries(&[LogFixture::path(FileVersionId::LIMIT - 1, b"b")]);
     assert_eq!(
         fixture.replay(&largest).unwrap().next_id(),

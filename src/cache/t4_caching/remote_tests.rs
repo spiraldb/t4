@@ -1025,6 +1025,43 @@ fn admit_committed_multi_piece_preserves_alignment_across_blocks_and_ignores_emp
     assert_eq!(source.get_count(), 0);
 }
 
+#[test]
+fn empty_payload_and_piece_overflow_both_replace_resident_bytes() {
+    #[cfg(feature = "shuttle")]
+    use shuttle::future::block_on;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let source = TestStorage::new(|_, _, _| panic!("admission must not fetch bytes"));
+        let cache = RemoteCache::builder(source)
+            .with_memory_capacity(4 << 20)
+            .build()
+            .unwrap();
+        for count in [0, 16_385] {
+            let old = block_on(cache.admit_committed(
+                "file",
+                Some("old".into()),
+                [Bytes::from_static(b"old")],
+            ));
+            assert_eq!(old.try_read_memory(0..3), Some(Bytes::from_static(b"old")));
+            let pieces = std::iter::repeat_n(Bytes::from_static(b"x"), count);
+            let new = block_on(cache.admit_committed("file", Some("new".into()), pieces));
+            assert_eq!(new.size(), count as u64);
+            assert_eq!(old.try_read_memory(0..3), None);
+            assert_eq!(new.try_read_memory(0..1), None);
+            #[cfg(any(unix, feature = "object-store"))]
+            assert_eq!(
+                cache
+                    .inner
+                    .cache_store
+                    .local_cache()
+                    .unwrap()
+                    .known_size(b"file"),
+                Some(count as u64)
+            );
+        }
+    });
+}
+
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn admit_committed_caps_retained_pieces_and_falls_back_cleanly() {

@@ -145,6 +145,41 @@ fn assert_retire_racing_old_read(cache: &Arc<ObjectCache>, old: CacheableFile<'s
 }
 
 #[test]
+fn concurrent_fetches_wait_for_the_shared_commit_to_retire_the_previous_version() {
+    for distinct_leases in [false, true] {
+        explore(move || {
+            let cache = memory_only_cache();
+            let old = resolve(&cache, b"a");
+            read(&cache, &old, true);
+            let leases: Vec<_> = if distinct_leases {
+                (0..2)
+                    .map(|_| {
+                        cache
+                            .resolve_provisional(b"a", Some("v2"), FILE_SIZE)
+                            .unwrap()
+                            .1
+                            .unwrap()
+                    })
+                    .collect()
+            } else {
+                let (_, lease) = cache
+                    .resolve_provisional(b"a", Some("v2"), FILE_SIZE)
+                    .unwrap();
+                let lease = lease.unwrap();
+                vec![Arc::clone(&lease), lease]
+            };
+            join_all(leases.into_iter().map(|lease| {
+                spawn(&cache, move |cache| {
+                    lease.commit();
+                    assert_eq!(location(cache, &old), None);
+                    assert_eq!(cache.tiers.memory.free_count(), 1);
+                })
+            }));
+        });
+    }
+}
+
+#[test]
 fn retire_racing_old_read_keeps_index_consistent() {
     explore(|| {
         // A refill of v1 must reuse the same memory chunk that retirement saw.
@@ -502,6 +537,74 @@ fn a_read_racing_eviction_from_disk_and_reuse_reads_its_bytes_or_reads_remote() 
 }
 
 #[test]
+fn a_full_queue_returns_only_the_unqueued_victim_to_clock() {
+    TestSchedule::once(|| {
+        let (disk, pause) = paused_disk(1, 3);
+        let chunks = NonZeroU32::new(3).unwrap();
+        let policy = Arc::new(ClockPolicy::new(chunks, chunks));
+        let cache = ObjectCache::new(chunks, disk, policy.clone()).unwrap();
+        for path in [b"a", b"b", b"c"] {
+            read(&cache, &resolve(&cache, path), true);
+        }
+        // One write owns the worker and one fills the queue.
+        assert!(cache.tiers.allocate_memory().is_none());
+        pause.wait_until_started();
+        assert!(cache.tiers.allocate_memory().is_none());
+        assert_eq!(
+            policy.occupied_chunks_at_rest(Tier::Memory).unwrap(),
+            [ChunkId::new(2)]
+        );
+        assert!(cache.tiers.allocate_memory().is_none());
+        assert_eq!(
+            policy.occupied_chunks_at_rest(Tier::Memory).unwrap(),
+            [ChunkId::new(2)]
+        );
+
+        pause.resume();
+        cache.wait_for_disk_writes();
+        assert_eq!(cache.tiers.memory.free_count(), 2);
+        assert_eq!(
+            policy.occupied_chunks_at_rest(Tier::Memory).unwrap(),
+            [ChunkId::new(2)]
+        );
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn fills_and_moves_race_eviction_and_reuse_of_both_single_chunk_tiers() {
+    TestSchedule::iterations(128, || {
+        let (cache, policy) = cache(1, 1);
+        let (a, b) = (resolve(&cache, b"a"), resolve(&cache, b"b"));
+        read(&cache, &a, true);
+        let chunk = policy.pick_memory_victims(1)[0].chunk();
+        policy.set_disk_hit(DiskHit::Promote);
+        policy.set_admit(Admit::Disk);
+        assert!(
+            cache
+                .tiers
+                .disk()
+                .pending
+                .enqueue(chunk, BlockKey::new(a.version().id(), 0))
+        );
+        join_all([
+            spawn(&cache, move |cache| read(cache, &a, true)),
+            spawn(&cache, move |cache| read(cache, &b, true)),
+            spawn(&cache, move |cache| {
+                cache.tiers.evict_from_memory(chunk);
+                cache.tiers.evict_from_disk(ChunkId::new(0));
+                read(cache, &b, true);
+            }),
+        ]);
+        cache.wait_for_disk_writes();
+        for file in [&a, &b] {
+            read(&cache, file, false);
+        }
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
 fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
     explore(|| {
         let (disk, pause) = paused_disk(4, 1);
@@ -519,10 +622,9 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
         assert!(
             cache
                 .tiers
-                .write_disk_batch(vec![super::disk_writer::PendingWrite::Victim {
-                    chunk: chunk_a,
-                    block: key_a,
-                }])
+                .write_disk_batch(vec![super::disk_writer::PendingWrite::Victim(
+                    super::disk_writer::Victim::new(&cache.tiers, chunk_a, key_a)
+                )])
                 .now_or_never()
                 .is_none()
         );
