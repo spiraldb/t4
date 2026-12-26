@@ -82,10 +82,13 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      abandons on drop or failure). The storage half keeps `Location`,
      `PlannedBlock`, chunk allocation, and eviction private. The fetch half
      sees only `BlocksToFetch` on retries.
-   - **Disk read reporting:** Each read supplies its caller's `ReadPolicy` to
-     `ObjectCache::start_read` and `ObjectCache::retry`. When serving a
-     client, the owner records drive-read `IoEvent` notifications and sends
-     them back as `OwnerFrame::DiskRead` frames.
+   - **Disk events.** The owner sends the read number with each
+     `OwnerFrame::DiskRead`. The client reader queues up to 4096 events per
+     active read and wakes its task through `WakerRelay`. The task calls
+     `ReadPolicy::on_io` in wire order as it polls each read RPC. It delivers
+     all events before the corresponding reply reaches the caller. A blocked
+     callback leaves the socket reader free to process other replies and
+     release spans. The client discards late events after `EndRead`.
    - **Placement policy:** `PlacementPolicy` executes exclusively inside the
      owner. Each read's `ReadIntent` travels with `StartRead`.
 
@@ -166,12 +169,22 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      - `ForgetPath` and `ForgetAllPaths` retire matching entries (or all
        entries) in the owner's `PathTable` and persistence log in wire order
        after flushing any earlier unpolled `StartRead`s from the same batch.
-       `SharedCacheStore` keeps an RPC-confirmed, coalescing client retirement
-       outbox (up to `with_max_tracked_paths`, degrading to `ForgetAllPaths` on
-       overflow), draining entries once an RPC on the same FIFO connection
-       confirms the owner processed them and replaying any unconfirmed entries
-       at the head of a newly connected `OwnerConnection` or takeover
-       `ObjectCache` before publishing it.
+       The client combines retirements by path up to `with_max_tracked_paths`.
+       On overflow, it records `ForgetAllPaths`. A new connection replays
+       unconfirmed retirements before the first request. If the client takes
+       ownership, it applies those retirements before it serves reads.
+
+       After local admission, the client attaches the connection number and
+       retirement generation to the call. A valid `StartRead` or `KnownSize`
+       reply confirms that generation on that connection. This includes
+       `Uncacheable` and a size reply with no match. A local refusal or
+       disconnect confirms nothing.
+
+       Both `list` and `list_with_offset` synchronize retirements once per
+       ready batch before yielding its items. The client synchronizes once per
+       `list_with_delimiter` result. If retirements remain, an empty-path
+       `KnownSize` request acts as a barrier. Otherwise, the client sends no
+       request.
      - `Failed` reports a cache error, so the client reads from the remote
        store instead.
      - Reads over 1 GiB (`MOST_READ_BYTES`) bypass shared mode on the client,
@@ -245,7 +258,7 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      owner. On transient refusal (owner starting or shutting down), it
      retries `flock` and `connect` every `10 ms` up to `CacheBuilder::OWNER_WAIT`
      (`10 s`) before returning `Error::Busy`.
-   - **Handshake (`PROTOCOL_VERSION = 7`):** Both sides apply a 5-second read
+   - **Handshake (`PROTOCOL_VERSION = 8`):** Both sides apply a 5-second read
      timeout (`Hello::WAIT`) during the handshake. The client sends a
      fixed-size `Hello` frame (`Hello::FRAME_BYTES`) plus `SCM_RIGHTS`
      descriptors for its open read-write handle on the first cache file and
@@ -264,12 +277,13 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      checks the cache file identity (`fstat`) and write access (`F_GETFL`), and
      replies with `Welcome { version, region }`.
 
-     `Hello` and `Welcome` stay wire-stable across protocol versions so
-     mismatched peers learn each other's version and fail with `Error::Busy`
-     instead of waiting 10 seconds. Version 7 rejects earlier peers (version 5
-     closed premature disconnect span release, version 6 refined read caps, and
-     version 7 adds `ForgetPath` / `ForgetAllPaths` path retirement). The
-     owner's tier settings and placement policy govern the cache while it
+     The `Hello` and `Welcome` formats stay stable across protocol versions.
+     Peers with different versions fail with `Error::Busy` at the handshake.
+     Version 8 adds the read number to `DiskRead` and rejects earlier peers.
+     Version 7 introduced `ForgetPath` and `ForgetAllPaths`. Version 6 refined
+     read limits. Version 5 fixed premature span release on disconnect.
+
+     The owner's tier settings and placement policy govern the cache while it
      lives. A client's tier settings apply only if it later takes over
      ownership.
 
@@ -418,7 +432,7 @@ baseline.
 | `src/cache/cache_stores/shared/spin_wait.rs` | `SpinWait::BEFORE_SLEEP` (100 µs spin before sleep) |
 | `src/cache/cache_stores/shared/owner/` | `OwnerListener`, `Acceptor` (peer UID check, `MAX_LIVE_SESSIONS`), `ClientSession`, `client_reads.rs`, `session_waker.rs`, `simulated_waker.rs` |
 | `src/cache/cache_stores/shared/client/` | `OwnerConnection`, `WaitingCall`, `LentSpans`, `OwnerFramesShutdown`, `read.rs`, `fetch.rs` |
-| `src/cache/cache_stores/shared/protocol/frames/` | Wire framing (`PROTOCOL_VERSION = 7`) and validation |
+| `src/cache/cache_stores/shared/protocol/frames/` | Wire framing (`PROTOCOL_VERSION = 8`) and validation |
 | `src/cache/cache_stores/shared/protocol/frame_socket/` | `FrameSocket` (Unix and simulated), `FrameReceiver`, `FrameSender` |
 | `src/cache/cache_stores/shared/protocol/address.rs`, `simulated_address.rs` | Owner socket addressing and peer UID verification (`admit_peer`) |
 | `src/cache/cache_stores/shared/protocol/handshake.rs` | `Hello`, `SCM_RIGHTS` descriptor passing, `CLOEXEC`, and admission checks |

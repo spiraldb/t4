@@ -19,12 +19,15 @@ pub enum ReadIntent {
 
 /// Hooks take `&self`: a policy brings its own state and concurrency.
 pub trait ReadPolicy: Send + Sync {
-    /// GETs covering each remote block once, within the file; they may widen, split or merge runs.
-    /// A block in flight they may cover only by racing it with more requests than it has.
+    /// GETs covering each remote block in `read` once, within the file; they may widen, split or
+    /// merge runs. Large or sparse reads are planned one bounded sub-run at a time, with widening
+    /// clamped between adjacent sub-runs. A block in flight may be covered only by racing it with
+    /// more requests than it has.
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan;
 
-    /// In shared mode, the client reader thread can call this hook. Disconnect and failover join that thread.
-    /// This hook must not wait for locks that callers hold across cache teardown or reads.
+    /// In shared mode, the task polling the read delivers its disk events in wire order; if the
+    /// caller drops or cancels the read early, remaining queued disk events are discarded without
+    /// synthesizing a terminal event.
     fn on_io(&self, event: &IoEvent<'_>);
 }
 
@@ -65,7 +68,7 @@ impl<'r> LocatedRead<'r> {
         self.file_size
     }
 
-    /// The file's bytes the read asked for, clamped to the file.
+    /// The file's bytes the read asked for within this located run, clamped to the file.
     pub fn asked(&self) -> Range<u64> {
         self.asked.clone()
     }
@@ -103,7 +106,7 @@ impl<'r> LocatedRead<'r> {
 
     /// Validates a policy's plan against the located blocks in `O(gets log gets + sources)` time,
     /// regardless of how wide a client's GET ranges are (fuzzed: `shared_owner`).
-    pub(in crate::cache) fn validate(&self, plan: &ReadPlan) -> Option<ValidatedReadPlan> {
+    pub(in crate::cache) fn accepts(&self, plan: &ReadPlan) -> bool {
         let mut gets: Vec<VerifiedGet> = plan
             .gets()
             .iter()
@@ -114,12 +117,7 @@ impl<'r> LocatedRead<'r> {
             })
             .collect();
         gets.sort_unstable_by_key(|get| get.start);
-        ValidatedReadPlan::validate(gets, self.first, self.sources, self.file_blocks())
-    }
-
-    #[cfg(test)]
-    pub(in crate::cache) fn accepts(&self, plan: &ReadPlan) -> bool {
-        self.validate(plan).is_some()
+        ValidatedReadPlan::validate(gets, self.first, self.sources, self.file_blocks()).is_some()
     }
 
     pub fn remote_runs(&self) -> impl Iterator<Item = Range<u32>> + '_ {
@@ -156,8 +154,8 @@ struct VerifiedGet {
 }
 
 #[cfg_attr(verus_only, verus_verify)]
-#[derive(Debug)]
-pub(in crate::cache) struct ValidatedReadPlan {
+struct ValidatedReadPlan {
+    #[cfg_attr(not(verus_only), allow(dead_code))]
     gets: Vec<VerifiedGet>,
 }
 
@@ -310,12 +308,6 @@ impl ValidatedReadPlan {
         }
 
         Some(Self { gets })
-    }
-}
-
-impl ValidatedReadPlan {
-    pub(in crate::cache) fn block_ranges(&self) -> impl Iterator<Item = Range<u32>> + '_ {
-        self.gets.iter().map(|get| get.start..get.end)
     }
 }
 
@@ -862,14 +854,14 @@ mod tests {
 
             let default_plan = FetchRuns::default().plan(&located);
             assert!(
-                located.validate(&default_plan).is_some(),
+                located.accepts(&default_plan),
                 "FetchRuns::default() produced an invalid plan {default_plan:?} for {located:?}"
             );
 
             let race = NonZeroU8::new(u.int_in_range(1u8..=4)?).unwrap();
             let raced_plan = FetchRuns::racing_footers(race).plan(&located);
             assert!(
-                located.validate(&raced_plan).is_some(),
+                located.accepts(&raced_plan),
                 "FetchRuns::racing_footers({race}) produced an invalid plan {raced_plan:?} for {located:?}"
             );
             Ok(())

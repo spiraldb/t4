@@ -853,6 +853,53 @@ fn a_read_longer_than_a_client_asks_fails_at_once() {
     });
 }
 
+#[cfg(feature = "shuttle")]
+#[test]
+fn only_a_wire_reply_confirms_retirements_even_if_the_owner_refuses_the_read() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        let store = client.cache_store();
+        let policy = FetchRuns::default();
+        store.forget_path(b"old", crate::cache::storage::PathRetirement::All);
+        let before = socket_bytes(&client).0;
+        let long = vec![0; PathTable::MAX_PATH_LEN + 1];
+        assert_eq!(block_on(store.known_size(&long)), None);
+        for (path, size) in [(&long[..], 1), (&b"x"[..], MOST_READ_BYTES + 1)] {
+            assert!(
+                block_on(store.start_read(path, "v", size, 0..size, None, &policy))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(socket_bytes(&client).0, before);
+        assert_eq!(store.unconfirmed_retirements(), 1);
+
+        // Fill the owner's provisional versions for one path. The client still admits the read.
+        let owned = owner.cache_store();
+        let cache = owned.local_cache().unwrap();
+        let versions: Vec<_> = (0..64)
+            .map(|i| {
+                cache
+                    .resolve_provisional(b"x", Some(&format!("e{i}")), 1)
+                    .unwrap()
+                    .1
+                    .unwrap()
+            })
+            .collect();
+        assert!(
+            block_on(store.start_read(b"x", "overflow", 1, 0..1, None, &policy))
+                .unwrap()
+                .is_none()
+        );
+        assert!(socket_bytes(&client).0 > before);
+        assert_eq!(store.unconfirmed_retirements(), 0);
+        drop(versions);
+    });
+}
+
 #[test]
 fn an_oversized_e_tag_bypasses_client_ipc_and_is_refused_by_owner() {
     crate::io::test_schedule::TestSchedule::check(|| {
@@ -1393,7 +1440,10 @@ fn the_owner_serves_a_clients_hits_and_tells_it_of_its_disk_reads() {
             .iter()
             .map(|news| match news {
                 OwnerFrame::DiskRead {
-                    drive: 0, phase, ..
+                    read: 1,
+                    drive: 0,
+                    phase,
+                    ..
                 } => match phase {
                     IoPhase::Started => "started",
                     IoPhase::Finished { .. } => "finished",
@@ -2216,7 +2266,7 @@ fn stalled_silent_owner_times_out_waiting_call_and_marks_owner_gone() {
         socket,
         frames,
         None,
-        Arc::new(FetchRuns::default()),
+        super::ClientRetirements::new(16),
         1,
         call_timeout,
     )
@@ -2411,7 +2461,7 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
             super::OwnerConnection::connect(
                 &dir.file_system,
                 &path,
-                Arc::new(FetchRuns::default()),
+                super::ClientRetirements::new(16),
                 1,
                 &dir.transport,
             )
@@ -2502,7 +2552,7 @@ fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
             client.socket,
             client.frames,
             None,
-            Arc::new(FetchRuns::default()),
+            super::ClientRetirements::new(16),
             2,
             timeout,
         )

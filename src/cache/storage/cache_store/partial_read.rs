@@ -14,6 +14,7 @@ use crate::io::sync::Arc;
 
 use super::ProvisionalRead;
 use super::fill::FetchedOutput;
+use super::located_run::LocatedRun;
 
 #[derive(Debug)]
 enum ReadDestination {
@@ -80,14 +81,36 @@ impl PartialRead {
         }
     }
 
-    pub(super) fn overlaps_bypass(&self, blocks: Range<u32>) -> bool {
-        if self.bypassed.is_empty() {
-            return false;
+    /// A bypass reservation lasts across retries. Each piece keeps the original GET's race settings.
+    pub(super) fn plan_get(
+        &mut self,
+        get: &PlannedGet,
+        bounds: Range<u32>,
+        run: &LocatedRun,
+        mut plan_block: impl FnMut(u32) -> FetchBlockPlan,
+    ) {
+        let blocks = get.blocks();
+        let mut start = blocks.start.max(bounds.start);
+        let end = blocks.end.min(bounds.end);
+        let at = self.bypassed.partition_point(|&index| index < start);
+        let cuts = self.bypassed[at..]
+            .iter()
+            .copied()
+            .take_while(|&index| index < end);
+        for stop in cuts.chain(std::iter::once(end)) {
+            let part = start..stop;
+            start = stop + 1;
+            if part.is_empty() {
+                continue;
+            }
+            // Keep standalone policy GETs. Discard a cut fragment if it lost all its targets.
+            if part != blocks && !run.has_target(part.clone()) {
+                continue;
+            }
+            let fetched = part.clone().map(&mut plan_block).collect();
+            self.fetches
+                .push(PlannedFetch::new(&self.version, get, part, fetched));
         }
-        let at = self.bypassed.partition_point(|&index| index < blocks.start);
-        self.bypassed
-            .get(at)
-            .is_some_and(|&index| index < blocks.end)
     }
 
     pub(in crate::cache) fn bytes(&self) -> Range<u64> {
@@ -99,11 +122,22 @@ impl PartialRead {
         }
     }
 
-    pub(in crate::cache) fn fetches(&self) -> Vec<Range<u64>> {
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::cache) fn clear_fetches(&mut self) {
+        self.fetches.clear();
+    }
+
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    pub(super) fn fetches(&self) -> Vec<Range<u64>> {
         self.fetches
             .iter()
             .map(|planned| planned.bytes.clone())
             .collect()
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::cache) fn fail_output_allocation(&mut self) {
+        self.destination = ReadDestination::Deferred(0..u64::MAX);
     }
 
     pub(super) fn output_mut(&mut self) -> Result<&mut ReadOutput> {
@@ -220,12 +254,12 @@ pub(super) struct PlannedFetch {
 }
 
 impl PlannedFetch {
-    pub(super) fn new(
+    fn new(
         version: &FileVersion,
         get: &PlannedGet,
+        range: Range<u32>,
         blocks: Vec<FetchBlockPlan>,
     ) -> Self {
-        let range = get.blocks();
         Self {
             bytes: version.block_range(range.start).start..version.block_range(range.end - 1).end,
             race: get.race(),

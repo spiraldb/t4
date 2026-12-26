@@ -201,6 +201,7 @@ fn owner_frames() -> Vec<OwnerFrame> {
         },
     ];
     frames.extend(phases.map(|phase| OwnerFrame::DiskRead {
+        read: u64::MAX - 1,
         drive: 2,
         bytes: 256 << 10,
         phase,
