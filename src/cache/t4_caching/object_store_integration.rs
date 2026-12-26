@@ -17,8 +17,6 @@ use object_store::{
 use super::known_files::{
     ForgetOnDrop, InFlightDeletes, KnownFile, KnownFiles, ObservedFileStream,
 };
-#[cfg(all(unix, test))]
-use super::test_support::ManualGate;
 use super::write_staging::{MultipartStaging, WriteStagingBudget};
 use super::{Cache, CacheBuilder};
 use crate::cache::network::RangeReader;
@@ -243,11 +241,6 @@ impl T4Caching {
     #[cfg(all(unix, test, feature = "shuttle"))]
     pub(super) fn unconfirmed_client_retirements(&self) -> usize {
         self.inner.cache_store.unconfirmed_retirements()
-    }
-
-    #[cfg(all(unix, test))]
-    pub(super) fn pause_next_admission(&self) -> (Arc<ManualGate>, Arc<ManualGate>) {
-        self.inner.backend.known.pause_next_admission()
     }
 
     fn range_crosses_eof(range: &GetRange, size: u64) -> bool {

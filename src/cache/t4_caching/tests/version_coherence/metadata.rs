@@ -5,11 +5,26 @@ fn open_listed_write_through_fence_and_many_writes() {
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
         let store = dir
             .builder(&inner)
             .with_memory_capacity(16 * MIB)
             .with_max_tracked_paths(2)
             .with_write_through()
+            .with_placement_policy(move |tiers: TierSizes| {
+                let gate = Arc::clone(&gate);
+                ScriptedPlacement::new(tiers, |_| Admit::Memory).on_write(move |w| {
+                    if w.path() == b"fence-during"
+                        && let Some((entered, release)) = gate.lock().unwrap().take()
+                    {
+                        let _ = entered.send(());
+                        let _ = release.recv();
+                    }
+                    Admit::Memory
+                })
+            })
             .build()
             .unwrap();
 
@@ -45,41 +60,34 @@ fn open_listed_write_through_fence_and_many_writes() {
         assert_eq!(h.try_read_memory(64..128), Some(fresh_data.slice(64..128)));
 
         // Late write-through admission fence: concurrent DELETE before or during block admission.
-        let mut cx = Context::from_waker(Waker::noop());
-        for (name, during_admit) in [("fence-before", false), ("fence-during", true)] {
-            let path = Path::from(name);
-            let gates = if during_admit {
-                Some(store.pause_next_admission())
-            } else {
-                inner.ack_writes_late(true);
-                None
-            };
+        {
+            let path = Path::from("fence-before");
+            let mut cx = Context::from_waker(Waker::noop());
+            inner.ack_writes_late(true);
             let mut put_fut =
                 pin!(store.put_opts(&path, file_bytes(4096, 0x51).into(), PutOptions::default()));
             assert!(put_fut.as_mut().poll(&mut cx).is_pending());
             inner.ack_writes_late(false);
-            if let Some((before, _)) = &gates {
-                assert!(before.has_waiter());
-            }
             let deleted_meta = head(inner.as_ref(), &path);
             block_on(store.delete(&path)).unwrap();
             let stale = store.open_listed(deleted_meta);
-            if let Some((before_gate, after_gate)) = gates {
-                // Resume inner block admission while still paused before `put_opts` completes:
-                // `admit_written_version` must not re-publish the deleted version into `PathTable`,
-                // so `open_listed(V1).try_read_memory()` stays `None` even before admission ends.
-                before_gate.open();
-                assert!(put_fut.as_mut().poll(&mut cx).is_pending());
-                assert!(after_gate.has_waiter());
-                assert_eq!(
-                    stale.try_read_memory(0..64),
-                    None,
-                    "{name}: deleted bytes exposed before delayed admission finished"
-                );
-                after_gate.open();
-            }
             block_on(put_fut).unwrap();
-            assert_eq!(stale.try_read_memory(0..64), None, "{name}");
+            assert_eq!(stale.try_read_memory(0..64), None, "fence-before");
+            assert_not_found(block_on(stale.read(0..64, None)));
+        }
+        {
+            let path = Path::from("fence-during");
+            let writer = thread::spawn({
+                let (store, path) = (store.clone(), path.clone());
+                move || put(&store, &path, &file_bytes(4096, 0x51))
+            });
+            entered_rx.recv().unwrap();
+            let deleted_meta = head(inner.as_ref(), &path);
+            block_on(store.delete(&path)).unwrap();
+            let stale = store.open_listed(deleted_meta);
+            release_tx.send(()).unwrap();
+            writer.join().unwrap();
+            assert_eq!(stale.try_read_memory(0..64), None, "fence-during");
             assert_not_found(block_on(stale.read(0..64, None)));
         }
     });

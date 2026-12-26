@@ -23,8 +23,9 @@ use shuttle::future::{block_on, yield_now};
 use super::test_support::{CountingWaker, ManualGate};
 use super::*;
 use crate::cache::policy::{
-    Admit, BlockKey, BlockRead, ChunkId, ClockPolicy, DiskHit, FetchRuns, FixedPlacementPolicy, Io,
-    IoEvent, IoPhase, LocatedRead, MemoryVictim, PlannedGet, ReadPlan, Tier,
+    Admit, BlockKey, BlockRead, BlockWrite, ChunkId, ClockPolicy, DiskHit, FetchRuns,
+    FixedPlacementPolicy, Io, IoEvent, IoPhase, LocatedRead, MemoryVictim, PlannedGet, ReadPlan,
+    Tier,
 };
 
 const MIB: u64 = BLOCK_SIZE_U64;
@@ -670,9 +671,11 @@ fn agrees_with_its_offset(bytes: &Bytes, offset: u64) -> bool {
     bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64 == offset % crate::PAGE_SIZE_U64
 }
 
-struct ScriptedPlacement<F, P = ClockPolicy> {
+struct ScriptedPlacement<F, P = ClockPolicy, W = fn(&BlockWrite<'_>) -> Admit, A = fn(Tier)> {
     inner: P,
     decide: F,
+    write: W,
+    admit: A,
 }
 
 impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync> ScriptedPlacement<F, ClockPolicy> {
@@ -686,12 +689,44 @@ impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync> ScriptedPlacement<F, ClockPol
 
 impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync, P: PlacementPolicy> ScriptedPlacement<F, P> {
     fn wrapping(inner: P, decide: F) -> Self {
-        Self { inner, decide }
+        Self {
+            inner,
+            decide,
+            write: |_| Admit::Memory,
+            admit: |_| {},
+        }
     }
 }
 
-impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync, P: PlacementPolicy> PlacementPolicy
-    for ScriptedPlacement<F, P>
+impl<F, P, W, A> ScriptedPlacement<F, P, W, A> {
+    fn on_write<W2: Fn(&BlockWrite<'_>) -> Admit + Send + Sync>(
+        self,
+        write: W2,
+    ) -> ScriptedPlacement<F, P, W2, A> {
+        ScriptedPlacement {
+            inner: self.inner,
+            decide: self.decide,
+            write,
+            admit: self.admit,
+        }
+    }
+
+    fn after_admit<A2: Fn(Tier) + Send + Sync>(self, admit: A2) -> ScriptedPlacement<F, P, W, A2> {
+        ScriptedPlacement {
+            inner: self.inner,
+            decide: self.decide,
+            write: self.write,
+            admit,
+        }
+    }
+}
+
+impl<
+    F: Fn(&BlockRead<'_>) -> Admit + Send + Sync,
+    P: PlacementPolicy,
+    W: Fn(&BlockWrite<'_>) -> Admit + Send + Sync,
+    A: Fn(Tier) + Send + Sync,
+> PlacementPolicy for ScriptedPlacement<F, P, W, A>
 {
     fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
         self.inner.on_memory_hit(chunk, read);
@@ -705,8 +740,13 @@ impl<F: Fn(&BlockRead<'_>) -> Admit + Send + Sync, P: PlacementPolicy> Placement
         (self.decide)(read)
     }
 
+    fn on_write(&self, write: &BlockWrite<'_>) -> Admit {
+        (self.write)(write)
+    }
+
     fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
         self.inner.on_admit(tier, chunk, block);
+        (self.admit)(tier);
     }
 
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
