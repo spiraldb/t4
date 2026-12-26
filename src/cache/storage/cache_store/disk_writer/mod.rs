@@ -1492,7 +1492,7 @@ mod tests {
         {
             let noop = Waker::noop();
             let mut cx = Context::from_waker(noop);
-            let mut trigger = Box::pin(cache.tiers.disk().files.write_batch(vec![PageWrite {
+            let mut trigger = pin!(cache.tiers.disk().files.write_batch(vec![PageWrite {
                 buf: lent,
                 at: FilePosition::new(0, 3 * mib + crate::PAGE_SIZE_U64),
             }]));
