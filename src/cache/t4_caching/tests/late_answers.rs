@@ -279,6 +279,27 @@ fn answer_of(version: &Version, head: bool) -> (Option<String>, Attributes, Byte
 }
 
 #[test]
+fn verified_if_match_body_fetches_attributes_after_list() {
+    TestSchedule::once(|| {
+        let (_dir, cache, store) = cached();
+        let version = Version::new("1", Some("tag"), "gzip", 1);
+        store.hold(Some(&version));
+        // Keep the bytes, then replace the metadata with a LIST answer without attributes.
+        read(&cache, false);
+        forget(&cache);
+        list(&cache);
+        let path = OneFileStore::path();
+        store.take_asked();
+
+        let options = GetOptions::new().with_if_match(Some("tag"));
+        let answer = block_on(cache.get_opts(&path, options)).unwrap();
+        assert_eq!(answer.attributes, answer_of(&version, false).1);
+        assert_eq!(block_on(answer.bytes()).unwrap(), version.data);
+        assert_eq!(store.take_asked(), [Asked::Head]);
+    });
+}
+
+#[test]
 fn a_late_head_does_not_replace_a_listing_made_since_it_was_sent() {
     TestSchedule::once(|| {
         let (_dir, cache, store) = cached();
@@ -510,28 +531,34 @@ fn a_condition_that_rules_out_the_version_kept_forgets_it() {
 #[test]
 fn a_rejected_range_answer_cannot_supply_attributes_to_a_later_head() {
     TestSchedule::once(|| {
-        let (_dir, cache, store) = cached();
-        let old = Version::new("1", Some("same"), "gzip", 1);
-        let new = Version::new("2", Some("same"), "zstd", 1);
-        let path = OneFileStore::path();
-        store.hold(Some(&old));
-        list(&cache);
-        let handle = block_on(cache.open(&path)).unwrap();
+        for through_handle in [false, true] {
+            let (_dir, cache, store) = cached();
+            let old = Version::new("1", Some("same"), "gzip", 1);
+            let new = Version::new("2", Some("same"), "zstd", 1);
+            let path = OneFileStore::path();
+            store.hold(Some(&old));
+            list(&cache);
+            let handle = block_on(cache.open(&path)).unwrap();
 
-        let meanwhile = cache.clone();
-        let behind = Arc::clone(&store);
-        let changed = new.clone();
-        store.once_answered(move || {
-            behind.hold(Some(&changed));
-            let options = GetOptions::new().with_if_match(Some("other"));
-            let result = block_on(meanwhile.get_opts(&OneFileStore::path(), options));
-            assert!(matches!(
-                result,
-                Err(object_store::Error::Precondition { .. })
-            ));
-        });
-        assert_eq!(block_on(handle.read(0..16, None)).unwrap()[0], 1);
-        assert_eq!(read(&cache, true), answer_of(&new, true));
+            let meanwhile = cache.clone();
+            let behind = Arc::clone(&store);
+            let changed = new.clone();
+            store.once_answered(move || {
+                behind.hold(Some(&changed));
+                let options = GetOptions::new().with_if_match(Some("other"));
+                let result = block_on(meanwhile.get_opts(&OneFileStore::path(), options));
+                assert!(matches!(
+                    result,
+                    Err(object_store::Error::Precondition { .. })
+                ));
+            });
+            if through_handle {
+                assert_eq!(block_on(handle.read(0..16, None)).unwrap()[0], 1);
+            } else {
+                assert_eq!(read(&cache, false), answer_of(&old, false));
+            }
+            assert_eq!(read(&cache, true), answer_of(&new, true));
+        }
     });
 }
 

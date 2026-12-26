@@ -21,12 +21,14 @@ use super::model::{Content, Model, Version};
 use crate::cache::BLOCK_SIZE_U64;
 use crate::io::sync::{Arc, Mutex};
 
+type FetchCounts = Arc<Mutex<BTreeMap<(String, u64), u32>>>;
+
 #[derive(Debug, Default)]
 pub(super) struct Remote {
     store: InMemory,
     /// Each version put, by e-tag, with its file.
     versions: Mutex<BTreeMap<String, (usize, Version)>>,
-    fetched: Mutex<BTreeMap<(String, u64), u32>>,
+    fetched: FetchCounts,
 }
 
 impl Remote {
@@ -99,14 +101,11 @@ impl Remote {
         (*stored_file == file).then(|| version.content())
     }
 
-    fn count_fetch(&self, options: &GetOptions, got: &GetResult) {
-        let Some(e_tag) = &options.if_match else {
-            return;
-        };
-        let blocks = got.range.start / BLOCK_SIZE_U64..got.range.end.div_ceil(BLOCK_SIZE_U64);
-        let mut fetched = self.fetched.lock().unwrap();
-        for block in blocks {
-            *fetched.entry((e_tag.clone(), block)).or_default() += 1;
+    pub(super) fn process_store(&self) -> ProcessStore {
+        ProcessStore {
+            store: self.store.clone(),
+            fetched: Arc::clone(&self.fetched),
+            gate: Mutex::default(),
         }
     }
 }
@@ -114,7 +113,8 @@ impl Remote {
 /// A process's store: the remote, its GETs held while the script says.
 #[derive(Debug)]
 pub(super) struct ProcessStore {
-    remote: Arc<Remote>,
+    store: InMemory,
+    fetched: FetchCounts,
     gate: Mutex<Gate>,
 }
 
@@ -125,10 +125,14 @@ struct Gate {
 }
 
 impl ProcessStore {
-    pub(super) fn new(remote: &Arc<Remote>) -> Self {
-        Self {
-            remote: Arc::clone(remote),
-            gate: Mutex::new(Gate::default()),
+    fn count_fetch(&self, options: &GetOptions, got: &GetResult) {
+        let Some(e_tag) = &options.if_match else {
+            return;
+        };
+        let blocks = got.range.start / BLOCK_SIZE_U64..got.range.end.div_ceil(BLOCK_SIZE_U64);
+        let mut fetched = self.fetched.lock().unwrap();
+        for block in blocks {
+            *fetched.entry((e_tag.clone(), block)).or_default() += 1;
         }
     }
 
@@ -166,7 +170,7 @@ impl ProcessStore {
 
 impl fmt::Display for ProcessStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a process's view of {}", self.remote.store)
+        write!(f, "a process's view of {}", self.store)
     }
 }
 
@@ -178,7 +182,7 @@ impl ObjectStore for ProcessStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.remote.store.put_opts(location, payload, opts).await
+        self.store.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
@@ -186,7 +190,7 @@ impl ObjectStore for ProcessStore {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.remote.store.put_multipart_opts(location, opts).await
+        self.store.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
@@ -197,12 +201,8 @@ impl ObjectStore for ProcessStore {
         if !options.head {
             self.pass().await;
         }
-        let got = self
-            .remote
-            .store
-            .get_opts(location, options.clone())
-            .await?;
-        self.remote.count_fetch(&options, &got);
+        let got = self.store.get_opts(location, options.clone()).await?;
+        self.count_fetch(&options, &got);
         Ok(got)
     }
 
@@ -210,15 +210,15 @@ impl ObjectStore for ProcessStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.remote.store.delete_stream(locations)
+        self.store.delete_stream(locations)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.remote.store.list(prefix)
+        self.store.list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.remote.store.list_with_delimiter(prefix).await
+        self.store.list_with_delimiter(prefix).await
     }
 
     async fn copy_opts(
@@ -227,6 +227,6 @@ impl ObjectStore for ProcessStore {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.remote.store.copy_opts(from, to, options).await
+        self.store.copy_opts(from, to, options).await
     }
 }

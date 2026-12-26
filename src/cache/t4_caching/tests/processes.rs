@@ -69,17 +69,20 @@ impl Markers {
         std::fs::rename(aside, self.dir.join(name)).unwrap();
     }
 
-    fn wait_for(&self, name: &str) -> String {
-        loop {
-            if let Ok(what) = std::fs::read_to_string(self.dir.join(name)) {
-                return what;
-            }
-            std::thread::yield_now();
-        }
-    }
-
-    fn said(&self, name: &str) -> String {
-        self.wait_for(name)
+    fn wait_for(&self, child: &mut ChildProcess, name: &str) -> String {
+        let path = self.dir.join(name);
+        let mut value = None;
+        wait_until(
+            || {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    panic!("child exited with {status} before {name}");
+                }
+                value = std::fs::read_to_string(&path).ok();
+                value.is_some()
+            },
+            name,
+        );
+        value.unwrap()
     }
 }
 
@@ -193,7 +196,7 @@ fn an_owner_killed_mid_read_leaves_its_client_the_cache() {
     let dir = tempfile::tempdir().unwrap();
     let markers = Markers::new(dir.path());
     let mut owner = ChildProcess::spawn("owner", dir.path());
-    markers.said("owning");
+    markers.wait_for(&mut owner, "owning");
     let client = SharedProcess::start(dir.path());
     assert!(!client.owns());
     let open = client.store.gate_next_get();
@@ -224,8 +227,8 @@ fn a_client_finds_an_owner_of_another_tmpdir() {
     let dir = tempfile::tempdir().unwrap();
     let temp_dir = tempfile::tempdir().unwrap();
     let markers = Markers::new(dir.path());
-    let _owner = ChildProcess::spawn_with_temp_dir("owner", dir.path(), temp_dir.path());
-    markers.said("owning");
+    let mut owner = ChildProcess::spawn_with_temp_dir("owner", dir.path(), temp_dir.path());
+    markers.wait_for(&mut owner, "owning");
 
     let client = SharedProcess::start(dir.path());
     assert!(!client.owns());
@@ -239,7 +242,7 @@ fn a_client_killed_holding_a_claim_hands_it_to_its_waiter() {
     let owner = SharedProcess::start(dir.path());
     assert!(owner.owns());
     let mut client = ChildProcess::spawn("stalled-client", dir.path());
-    markers.said("get-out");
+    markers.wait_for(&mut client, "get-out");
 
     let read = owner.read_on_thread(0..MIB);
     wait_until(
@@ -264,12 +267,12 @@ fn eight_processes_starting_at_once_fetch_each_block_once() {
         .map(|index| ChildProcess::spawn(&format!("reader-{index}"), dir.path()))
         .collect();
     let roles: Vec<String> = (0..8)
-        .map(|index| markers.said(&format!("role-{index}")))
+        .map(|index| markers.wait_for(&mut readers[index], &format!("role-{index}")))
         .collect();
     let fetched: u64 = (0..8)
         .map(|index| {
             markers
-                .said(&format!("fetched-{index}"))
+                .wait_for(&mut readers[index], &format!("fetched-{index}"))
                 .parse::<u64>()
                 .unwrap()
         })
@@ -423,17 +426,17 @@ fn kills_during_fills_promotions_and_evictions_keep_only_coherent_logged_blocks(
         let dir = tempfile::tempdir().unwrap();
         let markers = Markers::new(dir.path());
         let mut child = ChildProcess::spawn("persistence-load", dir.path());
-        loop {
-            let progress: Vec<usize> = markers
-                .said("progress")
-                .split(',')
-                .map(|value| value.parse().unwrap())
-                .collect();
-            if progress[0] >= cut && progress[1] > 0 && progress[2] > 0 {
-                break;
-            }
-            std::thread::yield_now();
-        }
+        wait_until(
+            || {
+                let progress: Vec<usize> = markers
+                    .wait_for(&mut child, "progress")
+                    .split(',')
+                    .map(|value| value.parse().unwrap())
+                    .collect();
+                progress[0] >= cut && progress[1] > 0 && progress[2] > 0
+            },
+            "the child wrote enough records",
+        );
         child.kill();
         let kept = crate::cache::storage::ObjectCache::replay_log(
             &dir.path().join("cache.log"),

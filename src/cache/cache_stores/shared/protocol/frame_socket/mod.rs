@@ -4,12 +4,12 @@ use crate::io::sync::{
     Arc as SyncArc, Condvar, Mutex, MutexGuard,
     thread::{self, JoinHandle},
 };
+use crate::io::waker_relay::WakerRelay;
 use bytes::{Buf, Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::sync::{Arc, PoisonError};
-use std::task::Poll;
 use std::time::Duration;
 
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
@@ -34,6 +34,11 @@ pub(in crate::cache::cache_stores::shared) struct FrameReceiver {
 }
 
 impl FrameReceiver {
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    fn share_shutdown(&mut self, sender: &FrameSocket) {
+        self.socket.share_shutdown(sender);
+    }
+
     const READ_AHEAD: usize = 64 << 10;
 
     const LENGTH: usize = size_of::<u64>();
@@ -210,6 +215,21 @@ pub(in crate::cache::cache_stores::shared) struct FrameSender {
 }
 
 impl FrameSender {
+    pub(in crate::cache::cache_stores::shared) fn share_shutdown_and_relay(
+        &self,
+        frames: &mut FrameReceiver,
+    ) -> Arc<WakerRelay> {
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        frames.share_shutdown(&self.queue.socket);
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        let _ = frames;
+        Arc::clone(&self.queue.relay)
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn close(&self) {
+        self.queue.state().close(&self.queue);
+    }
+
     /// A frame takes a few µs to send: an owner not reading for this long is busy, or stuck.
     pub(in crate::cache::cache_stores::shared) const SEND_WAIT: Duration =
         Duration::from_micros(200);
@@ -238,11 +258,21 @@ impl FrameSender {
         socket.set_write_timeout(Some(wait))?;
         #[cfg(not(target_vendor = "apple"))]
         let _ = wait;
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        let (socket, wake) = {
+            let (wake, bell) = super::ShutdownWake::pair()?;
+            (socket.with_shutdown_bell(Arc::new(bell)), wake)
+        };
         let queue = Arc::new(SenderQueue {
+            relay: Arc::new(WakerRelay::new("t4-ipc-waker")),
             socket,
             max_frames,
             max_bytes,
-            state: Mutex::default(),
+            state: Mutex::new(SenderState {
+                #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+                wake,
+                ..SenderState::default()
+            }),
             waiting: Condvar::new(),
         });
         let writing = Arc::clone(&queue);
@@ -262,31 +292,12 @@ impl FrameSender {
         target_os = "linux"
     ))]
     pub(in crate::cache::cache_stores::shared) fn has_pending_frames(&self) -> bool {
-        let state = self.queue.state();
-        state.writing || !state.frames.is_empty()
+        self.queue.state().has_pending_frames()
     }
 
     pub(in crate::cache::cache_stores::shared) fn send(&self, frames: Vec<Vec<u8>>) {
-        let frames = VecDeque::from(frames);
-        let bytes: usize = frames.iter().map(Vec::len).sum();
-        {
-            let mut state = self.queue.state();
-            if state.closed {
-                return;
-            }
-            if !state.frames.is_empty() || state.writing {
-                if !state.can_queue(frames.len(), bytes, &self.queue) {
-                    state.close(&self.queue);
-                    return;
-                }
-                state.push_back_all(frames, bytes);
-                self.queue.waiting.notify_one();
-                return;
-            }
-            // The socket is this caller's till it has sent: others queue meanwhile, unheld.
-            state.writing = true;
-        }
-        self.finish_direct_send(frames, bytes);
+        let bytes = frames.iter().map(Vec::len).sum();
+        self.submit(self.queue.state(), frames.into(), bytes);
     }
 
     /// Sends `frame` immediately only when the sender queue is below its bulk congestion
@@ -297,86 +308,142 @@ impl FrameSender {
         &self,
         frame: Vec<u8>,
     ) -> bool {
-        let len = frame.len();
-        {
-            let mut state = self.queue.state();
-            if state.closed || !state.can_queue_bulk(1, len, &self.queue) {
-                return false;
-            }
-            if !state.frames.is_empty() || state.writing {
-                state.push_back_all(VecDeque::from([frame]), len);
-                self.queue.waiting.notify_one();
-                return true;
-            }
-            state.writing = true;
+        let bytes = frame.len();
+        let state = self.queue.state();
+        if !state.has_bulk_room(&self.queue, bytes) {
+            return false;
         }
-        self.finish_direct_send(VecDeque::from([frame]), len);
+        self.submit(state, VecDeque::from([frame]), bytes);
         true
     }
 
-    /// Waits for bulk queue room below half the sender cap before queueing `frame`, leaving
-    /// headroom for control frames so large inline `Land` streams never disconnect healthy peers.
+    /// Bulk sends leave half of the queue free for control frames.
     pub(in crate::cache::cache_stores::shared) async fn send_backpressured(&self, frame: Vec<u8>) {
-        let mut pending_frame = Some(frame);
-        let mut waiter = RoomWaiter(None);
-        poll_fn(|cx| {
-            loop {
-                let frame_len = pending_frame.as_ref().expect("polled after ready").len();
+        let bytes = frame.len();
+        loop {
+            let waiter = {
                 let mut state = self.queue.state();
-                if state.closed {
-                    let prev = waiter.0.take();
-                    drop(state);
-                    if let Some(prev) = prev {
-                        prev.cancel();
-                    }
-                    pending_frame = None;
-                    return Poll::Ready(());
+                if state.has_bulk_room(&self.queue, bytes) {
+                    self.submit(state, VecDeque::from([frame]), bytes);
+                    return;
                 }
-                if !state.can_queue_bulk(1, frame_len, &self.queue) {
-                    let completion = match &waiter.0 {
-                        Some(existing) => SyncArc::clone(existing),
-                        None => {
-                            let fresh = SyncArc::new(TaskCompletion::new());
-                            state.room_waiters.push(SyncArc::clone(&fresh));
-                            waiter.0 = Some(SyncArc::clone(&fresh));
-                            fresh
-                        }
-                    };
-                    drop(state);
-                    if completion.poll_result(cx).is_ready() {
-                        waiter.0 = None;
-                        continue;
-                    }
-                    return Poll::Pending;
-                }
-                let prev = waiter.0.take();
-                let frame = pending_frame.take().expect("checked Some");
-                if !state.frames.is_empty() || state.writing {
-                    state.push_back_all(VecDeque::from([frame]), frame_len);
-                    self.queue.waiting.notify_one();
-                    drop(state);
-                    if let Some(prev) = prev {
-                        prev.cancel();
-                    }
-                    return Poll::Ready(());
-                }
-                state.writing = true;
-                drop(state);
-                if let Some(prev) = prev {
-                    prev.cancel();
-                }
-                self.finish_direct_send(VecDeque::from([frame]), frame_len);
-                return Poll::Ready(());
+                let Some(waiter) = state.wait_for_room(&self.queue) else {
+                    return;
+                };
+                waiter
+            };
+            if waiter.wait(&self.queue.relay).await.is_err() {
+                self.close();
+                return;
             }
-        })
-        .await;
+        }
     }
 
-    fn finish_direct_send(&self, mut frames: VecDeque<Vec<u8>>, mut bytes: usize) {
+    fn submit(
+        &self,
+        mut state: MutexGuard<'_, SenderState>,
+        frames: VecDeque<Vec<u8>>,
+        bytes: usize,
+    ) {
+        let Some(mut frames) = state.start_send(&self.queue, frames, bytes) else {
+            return;
+        };
+        drop(state);
         let sent = self.queue.socket.send_some(frames.make_contiguous());
-        let mut state = self.queue.state();
-        state.writing = false;
-        if state.closed {
+        self.queue
+            .state()
+            .finish_direct_send(&self.queue, frames, bytes, sent);
+    }
+}
+
+impl Drop for FrameSender {
+    fn drop(&mut self) {
+        // A writer blocked on a socket its peer doesn't read fails.
+        self.close();
+        if let Some(writer) = self.writer.take()
+            && thread::current().id() != writer.thread().id()
+        {
+            let _ = writer.join();
+        }
+        self.queue.relay.close();
+    }
+}
+
+struct RoomWaiter(SyncArc<TaskCompletion<()>>);
+
+impl RoomWaiter {
+    async fn wait(self, relay: &WakerRelay) -> crate::Result<()> {
+        if !self.0.is_ready() {
+            relay.try_start()?;
+        }
+        poll_fn(|cx| self.0.poll_result(cx)).await
+    }
+}
+
+impl Drop for RoomWaiter {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct SenderQueue {
+    relay: Arc<WakerRelay>,
+    socket: FrameSocket,
+    max_frames: usize,
+    max_bytes: usize,
+    state: Mutex<SenderState>,
+    waiting: Condvar,
+}
+
+#[derive(Default)]
+struct SenderState {
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    wake: super::ShutdownWake,
+    frames: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    writing: bool,
+    closed: bool,
+    room_waiters: Vec<SyncArc<TaskCompletion<()>>>,
+}
+
+impl SenderState {
+    fn has_pending_frames(&self) -> bool {
+        self.writing || !self.frames.is_empty()
+    }
+
+    /// Only the caller that claims the idle socket takes frames out of the lock.
+    fn start_send(
+        &mut self,
+        queue: &SenderQueue,
+        frames: VecDeque<Vec<u8>>,
+        bytes: usize,
+    ) -> Option<VecDeque<Vec<u8>>> {
+        if self.closed {
+            return None;
+        }
+        if !self.has_pending_frames() {
+            self.writing = true;
+            return Some(frames);
+        }
+        if self.can_queue(frames.len(), bytes, queue) {
+            self.frames.extend(frames);
+            self.queued_bytes += bytes;
+            queue.waiting.notify_one();
+        } else {
+            self.close(queue);
+        }
+        None
+    }
+
+    fn finish_direct_send(
+        &mut self,
+        queue: &SenderQueue,
+        mut frames: VecDeque<Vec<u8>>,
+        mut bytes: usize,
+        sent: io::Result<usize>,
+    ) {
+        self.writing = false;
+        if self.closed {
             return;
         }
         match sent {
@@ -395,67 +462,36 @@ impl FrameSender {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) => {
                 // The peer has gone: the reader sees it too.
-                state.close(&self.queue);
+                self.close(queue);
                 return;
             }
         }
         if !frames.is_empty() {
-            if !state.can_queue(frames.len(), bytes, &self.queue) {
-                state.close(&self.queue);
+            if !self.can_queue(frames.len(), bytes, queue) {
+                self.close(queue);
                 return;
             }
             // What didn't fit goes first, before what others queued meanwhile.
-            state.push_front_all(frames, bytes);
+            self.push_front_all(frames, bytes);
         }
-        if !state.frames.is_empty() {
-            self.queue.waiting.notify_one();
-        }
-    }
-}
-
-impl Drop for FrameSender {
-    fn drop(&mut self) {
-        // A writer blocked on a socket its peer doesn't read fails.
-        self.queue.state().close(&self.queue);
-        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-        if let Some(writer) = self.writer.take()
-            && thread::current().id() != writer.thread().id()
-        {
-            let _ = writer.join();
-        }
-        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        let _ = self.writer.take();
-    }
-}
-
-struct RoomWaiter(Option<SyncArc<TaskCompletion<()>>>);
-
-impl Drop for RoomWaiter {
-    fn drop(&mut self) {
-        if let Some(waiter) = self.0.take() {
-            waiter.cancel();
+        if !self.frames.is_empty() {
+            queue.waiting.notify_one();
         }
     }
-}
 
-struct SenderQueue {
-    socket: FrameSocket,
-    max_frames: usize,
-    max_bytes: usize,
-    state: Mutex<SenderState>,
-    waiting: Condvar,
-}
+    fn wait_for_room(&mut self, queue: &SenderQueue) -> Option<RoomWaiter> {
+        if self.closed {
+            return None;
+        }
+        if self.frames.is_empty() {
+            self.close(queue);
+            return None;
+        }
+        let waiter = SyncArc::new(TaskCompletion::new());
+        self.room_waiters.push(SyncArc::clone(&waiter));
+        Some(RoomWaiter(waiter))
+    }
 
-#[derive(Default)]
-struct SenderState {
-    frames: VecDeque<Vec<u8>>,
-    queued_bytes: usize,
-    writing: bool,
-    closed: bool,
-    room_waiters: Vec<SyncArc<TaskCompletion<()>>>,
-}
-
-impl SenderState {
     fn can_queue(
         &self,
         incoming_frames: usize,
@@ -472,30 +508,18 @@ impl SenderState {
                 .is_some_and(|total| total <= queue.max_bytes)
     }
 
-    fn can_queue_bulk(
-        &self,
-        incoming_frames: usize,
-        incoming_bytes: usize,
-        queue: &SenderQueue,
-    ) -> bool {
-        if self.frames.is_empty() {
-            return self.can_queue(incoming_frames, incoming_bytes, queue);
+    fn has_bulk_room(&self, queue: &SenderQueue, bytes: usize) -> bool {
+        if self.closed {
+            return false;
         }
-        let bulk_frames = (queue.max_frames / 2).max(1);
-        let bulk_bytes = (queue.max_bytes / 2).max(1);
-        self.frames
-            .len()
-            .checked_add(incoming_frames)
-            .is_some_and(|total| total <= bulk_frames)
+        if self.frames.is_empty() {
+            return self.can_queue(1, bytes, queue);
+        }
+        self.frames.len() < (queue.max_frames / 2).max(1)
             && self
                 .queued_bytes
-                .checked_add(incoming_bytes)
-                .is_some_and(|total| total <= bulk_bytes)
-    }
-
-    fn push_back_all(&mut self, frames: VecDeque<Vec<u8>>, bytes: usize) {
-        self.frames.extend(frames);
-        self.queued_bytes += bytes;
+                .checked_add(bytes)
+                .is_some_and(|total| total <= (queue.max_bytes / 2).max(1))
     }
 
     fn push_front_all(&mut self, frames: VecDeque<Vec<u8>>, bytes: usize) {
@@ -505,15 +529,37 @@ impl SenderState {
         self.queued_bytes += bytes;
     }
 
-    fn drain_all(&mut self) -> (Vec<Vec<u8>>, Vec<SyncArc<TaskCompletion<()>>>) {
+    fn writer_must_wait(&self) -> bool {
+        !self.closed && (self.frames.is_empty() || self.writing)
+    }
+
+    fn take_batch(&mut self) -> Option<Vec<Vec<u8>>> {
+        if self.closed {
+            return None;
+        }
+        self.writing = true;
         self.queued_bytes = 0;
-        let frames = self.frames.drain(..).collect();
-        let waiters = std::mem::take(&mut self.room_waiters);
-        (frames, waiters)
+        Some(self.frames.drain(..).collect())
+    }
+
+    fn take_room_waiters(&mut self) -> Vec<SyncArc<TaskCompletion<()>>> {
+        std::mem::take(&mut self.room_waiters)
+    }
+
+    fn finish_batch(&mut self, queue: &SenderQueue, sent: io::Result<()>) {
+        self.writing = false;
+        if sent.is_err() {
+            self.close(queue);
+        }
     }
 
     fn close(&mut self, queue: &SenderQueue) {
+        if self.closed {
+            return;
+        }
         self.closed = true;
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        self.wake.wake();
         self.frames.clear();
         self.queued_bytes = 0;
         queue.waiting.notify_one();
@@ -522,39 +568,34 @@ impl SenderState {
 }
 
 impl SenderQueue {
-    fn wake_room_waiters(waiters: Vec<SyncArc<TaskCompletion<()>>>) {
+    fn wake_room_waiters(&self, waiters: Vec<SyncArc<TaskCompletion<()>>>) {
         for waiter in waiters {
-            waiter.complete(Ok(()));
+            if let Some(waker) = waiter.complete_taking_waker(Ok(())) {
+                self.relay.wake(waker);
+            }
         }
     }
 
     fn write_waiting(&self) {
         let mut state = self.state();
         loop {
-            while !state.closed && (state.frames.is_empty() || state.writing) {
+            while state.writer_must_wait() {
                 state = self
                     .waiting
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            if state.closed {
-                // Only the writer wakes foreign tasks, even if a caller closed the queue.
-                let waiters = std::mem::take(&mut state.room_waiters);
-                drop(state);
-                Self::wake_room_waiters(waiters);
-                return;
-            }
-            state.writing = true;
-            let (frames, waiters) = state.drain_all();
+            let batch = state.take_batch();
+            let waiters = state.take_room_waiters();
             drop(state);
-            Self::wake_room_waiters(waiters);
+            // The writer releases room waiters even if the sender closed.
+            self.wake_room_waiters(waiters);
+            let Some(frames) = batch else {
+                return;
+            };
             let sent = self.socket.send_all(&frames);
             state = self.state();
-            state.writing = false;
-            if sent.is_err() {
-                // The peer has gone: the reader sees it too.
-                state.close(self);
-            }
+            state.finish_batch(self, sent);
         }
     }
 
@@ -776,7 +817,7 @@ mod tests {
 
     #[cfg(not(feature = "shuttle"))]
     #[test]
-    fn writer_wakes_bulk_waiter_on_overflow_or_peer_close() {
+    fn relay_wakes_bulk_waiter_on_overflow_or_peer_close() {
         use std::sync::{Arc, mpsc};
         use std::task::{Context, Wake, Waker};
         use std::thread;
@@ -815,12 +856,145 @@ mod tests {
             } else {
                 drop(stalled_peer);
             }
-            assert_eq!(
+            assert_ne!(
                 rx.recv_timeout(Duration::from_secs(3)).unwrap(),
                 sender.writer.as_ref().unwrap().thread().id()
             );
             assert!(bulk.as_mut().poll(&mut cx).is_ready());
         }
+    }
+
+    #[test]
+    fn send_failures_close_the_socket_and_wake_room_waiters() {
+        use crate::io::sync::atomic::{AtomicBool, Ordering};
+        use crate::io::waker_relay::WakerRelay;
+        use std::io::ErrorKind;
+        use std::sync::Arc;
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Debug)]
+        enum Failure {
+            BrokenPipe,
+            RemainderOverflow,
+            Batch,
+        }
+
+        struct Woke(AtomicBool);
+        impl Wake for Woke {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            for failure in [
+                Failure::BrokenPipe,
+                Failure::RemainderOverflow,
+                Failure::Batch,
+            ] {
+                #[cfg(not(feature = "shuttle"))]
+                let (socket, _peer) = {
+                    let (a, b) = UnixStream::pair().unwrap();
+                    (FrameSocket::new(a).unwrap(), b)
+                };
+                #[cfg(feature = "shuttle")]
+                let (socket, _peer) = FrameSocket::pair().unwrap();
+                let mut sender =
+                    FrameSender::start_with_limits(socket, FrameSender::SEND_WAIT, 1, 1).unwrap();
+                let writer = sender.writer.take().unwrap();
+                let queue = &sender.queue;
+                // Hold the socket and fill the queue behind the active write.
+                let direct = {
+                    let mut state = queue.state();
+                    let frames = state.start_send(queue, [vec![1]].into(), 1).unwrap();
+                    if matches!(failure, Failure::Batch) {
+                        state.finish_direct_send(
+                            queue,
+                            frames,
+                            1,
+                            Err(ErrorKind::WouldBlock.into()),
+                        );
+                        state.take_batch().unwrap().into()
+                    } else {
+                        frames
+                    }
+                };
+                sender.send(vec![vec![2]]);
+                let woke = Arc::new(Woke(AtomicBool::new(false)));
+                let waker = WakerRelay::inline_safe_waker(Waker::from(woke.clone()));
+                let mut cx = Context::from_waker(&waker);
+                let mut bulk = std::pin::pin!(sender.send_backpressured(vec![3]));
+                assert!(bulk.as_mut().poll(&mut cx).is_pending());
+
+                let mut state = queue.state();
+                match failure {
+                    Failure::BrokenPipe => state.finish_direct_send(
+                        queue,
+                        direct,
+                        1,
+                        Err(ErrorKind::BrokenPipe.into()),
+                    ),
+                    Failure::RemainderOverflow => state.finish_direct_send(
+                        queue,
+                        direct,
+                        1,
+                        Err(ErrorKind::WouldBlock.into()),
+                    ),
+                    Failure::Batch => state.finish_batch(queue, Err(ErrorKind::BrokenPipe.into())),
+                }
+                assert!(state.closed, "{failure:?}");
+                drop(state);
+                writer.join().unwrap();
+                assert!(woke.0.load(Ordering::Acquire), "{failure:?}");
+                assert!(bulk.as_mut().poll(&mut cx).is_ready(), "{failure:?}");
+            }
+        });
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn direct_send_remainder_precedes_queued_and_backpressured_frames() {
+        use futures_util::task::noop_waker_ref;
+        use std::task::Context;
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            #[cfg(not(feature = "shuttle"))]
+            let (socket, peer) = {
+                let (a, b) = UnixStream::pair().unwrap();
+                (FrameSocket::new(a).unwrap(), b)
+            };
+            #[cfg(feature = "shuttle")]
+            let (socket, peer) = FrameSocket::pair().unwrap();
+            let sender =
+                FrameSender::start_with_limits(socket, FrameSender::SEND_WAIT, 4, 8).unwrap();
+            assert!(sender.try_send_uncongested(vec![0]));
+
+            // Hold a direct write across concurrent submissions. Only its first byte fits.
+            let queue = &sender.queue;
+            let direct = queue
+                .state()
+                .start_send(queue, [vec![1, 2]].into(), 2)
+                .unwrap();
+            sender.send(vec![vec![3, 4]]);
+            assert!(sender.try_send_uncongested(vec![5]));
+            assert!(!sender.try_send_uncongested(vec![6]));
+            let mut bulk = std::pin::pin!(sender.send_backpressured(vec![7]));
+            let mut cx = Context::from_waker(noop_waker_ref());
+            assert!(bulk.as_mut().poll(&mut cx).is_pending());
+            assert!(bulk.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(queue.state().room_waiters.len(), 1);
+            queue.state().finish_direct_send(queue, direct, 2, Ok(1));
+
+            #[cfg(not(feature = "shuttle"))]
+            pollster::block_on(bulk);
+            #[cfg(feature = "shuttle")]
+            shuttle::future::block_on(bulk);
+            let mut received = [0; 6];
+            (&peer).read_exact(&mut received).unwrap();
+            assert_eq!(received, [0, 2, 3, 4, 5, 7]);
+            sender.close();
+            assert!(!sender.try_send_uncongested(vec![8]));
+        });
     }
 
     #[test]
@@ -877,6 +1051,31 @@ mod tests {
             for (idx, piece) in received.chunks_exact(chunk_len).enumerate() {
                 assert!(piece.iter().all(|&b| b == idx as u8));
             }
+        });
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn oversized_backpressured_send_closes_empty_queue_without_parking() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            #[cfg(not(feature = "shuttle"))]
+            let (socket, _peer) = {
+                let (a, b) = UnixStream::pair().unwrap();
+                (FrameSocket::new(a).unwrap(), b)
+            };
+            #[cfg(feature = "shuttle")]
+            let (socket, _peer) = FrameSocket::pair().unwrap();
+
+            let sender =
+                FrameSender::start_with_limits(socket, FrameSender::SEND_WAIT, 4, 8).unwrap();
+            #[cfg(not(feature = "shuttle"))]
+            pollster::block_on(sender.send_backpressured(vec![0; 9]));
+            #[cfg(feature = "shuttle")]
+            shuttle::future::block_on(sender.send_backpressured(vec![0; 9]));
+
+            let state = sender.queue.state();
+            assert!(state.closed);
+            assert!(state.room_waiters.is_empty());
         });
     }
 }

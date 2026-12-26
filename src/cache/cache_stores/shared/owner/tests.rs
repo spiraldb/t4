@@ -110,7 +110,9 @@ mod acceptor_and_session_tests {
     use rustix::fs::Uid;
     use rustix::process::geteuid;
 
-    use super::super::{AcceptWake, Acceptor, ClientSession, OwnerListener, Session, SessionWaker};
+    use super::super::{
+        Acceptor, ClientSession, OwnerListener, Session, SessionWaker, ShutdownWake,
+    };
     use crate::cache::cache_stores::shared::protocol::{
         ClientFrame, FrameReceiver, FrameSocket, OwnerFrame,
     };
@@ -150,7 +152,7 @@ mod acceptor_and_session_tests {
     struct AcceptorFixture {
         sock: std::path::PathBuf,
         stopping: std::sync::Arc<AtomicBool>,
-        wake: AcceptWake,
+        wake: ShutdownWake,
         sessions: std::sync::Arc<Mutex<Vec<Session>>>,
         acceptor: Acceptor,
     }
@@ -166,12 +168,12 @@ mod acceptor_and_session_tests {
             let sock = dir.path().join(name);
             let listener = UnixListener::bind(&sock).unwrap();
             listener.set_nonblocking(true).unwrap();
-            let (wake, bell) = AcceptWake::pair().unwrap();
+            let (wake, bell) = ShutdownWake::pair().unwrap();
             let stopping = std::sync::Arc::new(AtomicBool::new(false));
             let sessions: std::sync::Arc<Mutex<Vec<Session>>> = std::sync::Arc::default();
             let acceptor = Acceptor {
                 listener,
-                bell,
+                bell: std::sync::Arc::new(bell),
                 user,
                 max_live_sessions,
                 stopping: std::sync::Arc::clone(&stopping),
@@ -246,6 +248,47 @@ mod acceptor_and_session_tests {
         stopping.store(true, Ordering::Release);
         wake.wake();
         accept_thread.join().unwrap();
+    }
+
+    #[test]
+    fn the_listener_bell_interrupts_a_stalled_session_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache();
+        let AcceptorFixture {
+            sock,
+            stopping,
+            mut wake,
+            sessions,
+            acceptor,
+        } = AcceptorFixture::new(&dir, &cache, "stalled.sock", geteuid(), 1);
+        let accept_thread = thread::spawn(move || acceptor.run());
+        let mut client = UnixStream::connect(sock).unwrap();
+        bound_eof_wait(&client);
+        wait_until(|| !lock_sessions(&sessions).is_empty());
+        let socket = lock_sessions(&sessions)[0].socket.upgrade().unwrap();
+        let (sent, result) = std::sync::mpsc::channel();
+        let writer = thread::spawn(move || {
+            sent.send(socket.send_all(&[vec![0; 8 << 20]])).unwrap();
+        });
+        client.read_exact(&mut [0]).unwrap();
+        stopping.store(true, Ordering::Release);
+        wake.wake();
+        // Keep both socket ends open. Only the shared bell can interrupt this send and the
+        // session thread's handshake receive.
+        let error = result
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        writer.join().unwrap();
+        accept_thread.join().unwrap();
+        lock_sessions(&sessions)
+            .pop()
+            .unwrap()
+            .thread
+            .join()
+            .unwrap();
+        drop(client);
     }
 
     #[test]
@@ -349,8 +392,9 @@ mod acceptor_and_session_tests {
             .expect("accept thread must wake via pre-allocated descriptor without connecting");
 
         // End-to-end `OwnerListener::drop` wakes without needing a reachable socket file.
-        let owner_listener =
-            OwnerListener::listen(Arc::clone(&cache), FileIdentity::new(7, 42)).unwrap();
+        let owner_listener = OwnerListener::listen(Arc::clone(&cache), FileIdentity::new(7, 42))
+            .unwrap()
+            .unwrap();
         owner_listener.address.remove();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -776,6 +820,7 @@ fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
             #[cfg(feature = "shuttle")]
             &super::Transport::default(),
         )
+        .unwrap()
         .unwrap();
         let address = Arc::clone(&listener.address);
         *policy.owner.lock().unwrap() = Some(listener);
@@ -821,7 +866,7 @@ fn a_session_can_drop_the_owner_while_a_sibling_needs_its_policy_lock() {
 
 #[cfg(feature = "object-store")]
 #[test]
-fn batched_starts_register_in_wire_order_before_forget() {
+fn batched_starts_resolve_after_retirement_without_republishing_the_old_version() {
     use super::{ClientReads, OwnerFrame};
     use crate::cache::cache_stores::shared::protocol::OwnedPathRetirement;
     use crate::cache::policy::ClockPolicy;
@@ -856,6 +901,7 @@ fn batched_starts_register_in_wire_order_before_forget() {
             intent: None,
             output: None,
         };
+        let old = cache.resolve(b"b", Some("v1"), 4096).unwrap().version();
         reads.take(start(1, b"a")).unwrap();
         reads.take(start(2, b"b")).unwrap();
         reads
@@ -864,9 +910,14 @@ fn batched_starts_register_in_wire_order_before_forget() {
                 scope: OwnedPathRetirement::All,
             })
             .unwrap();
+        // Another session or the owner can stage `"b"` before this session runs its tasks; the
+        // retired `read 2` must bypass the cache rather than coalesce onto the new version.
+        let (staged, staged_lease) = cache.resolve_provisional(b"b", Some("v1"), 4096).unwrap();
+        assert_ne!(staged.version(), old);
         reads.take(start(3, b"b")).unwrap();
         reads.take(start(4, b"a")).unwrap();
         reads.run(&mut Context::from_waker(std::task::Waker::noop()));
+        drop(staged_lease);
         let frames = reads.take_outgoing().unwrap();
         let version = |id| {
             frames
@@ -877,7 +928,11 @@ fn batched_starts_register_in_wire_order_before_forget() {
                 })
                 .unwrap()
         };
-        assert_ne!(version(2), version(3));
+        assert!(
+            frames.contains(&OwnerFrame::Uncacheable { call: 2 }),
+            "retired StartRead must bypass the cache: {frames:?}"
+        );
+        assert_eq!(version(3), staged.version());
         assert_eq!(version(1), version(4));
     });
 }
@@ -934,6 +989,29 @@ fn client_reads_caps_open_reads_and_heap_output_bytes() {
         assert_eq!(
             reads.take_outgoing().unwrap(),
             vec![OwnerFrame::Ended { read: 1 }]
+        );
+
+        // Uncacheable 16 MiB `output: None` reads return `Uncacheable` immediately without reserving heap budget.
+        reads
+            .take(ClientFrame::StartRead {
+                call: 99,
+                read: 99,
+                path: bytes::Bytes::from_static(b"a"),
+                e_tag: "v1".into(),
+                size: u64::MAX,
+                range: 0..(16 << 20),
+                intent: None,
+                output: None,
+            })
+            .unwrap();
+        assert_eq!(
+            reads.take_outgoing().unwrap(),
+            vec![OwnerFrame::Uncacheable { call: 99 }]
+        );
+        reads.take(ClientFrame::EndRead { read: 99 }).unwrap();
+        assert_eq!(
+            reads.take_outgoing().unwrap(),
+            vec![OwnerFrame::Ended { read: 99 }]
         );
 
         // Two 16 MiB `output: None` reads saturate the 32 MiB cap; a third is refused until one ends.

@@ -34,16 +34,38 @@ impl Drop for DropTracker {
     }
 }
 
-struct PanicOnSecondSubmitDriver {
+struct PanicOnSecondSubmitDriver<F> {
     queued: Vec<(u64, u32)>,
     taken: Vec<(u64, u32)>,
     completed: VecDeque<CompletionEvent>,
     submits: usize,
-    taken_buf_dropped: StdArc<AtomicBool>,
-    drained_while_buffer_alive: StdArc<AtomicBool>,
+    on_drain: Option<F>,
 }
 
-impl IoDriver for PanicOnSecondSubmitDriver {
+impl<F> PanicOnSecondSubmitDriver<F> {
+    fn new(on_drain: F) -> Self {
+        Self {
+            queued: Vec::new(),
+            taken: Vec::new(),
+            completed: VecDeque::new(),
+            submits: 0,
+            on_drain: Some(on_drain),
+        }
+    }
+}
+
+impl FileReadTask {
+    fn zeroed_page(tx: &mpsc::Sender<WorkerRequest>, offset: u64) -> Self {
+        Self::new(
+            tx.clone(),
+            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            FilePosition::new(0, offset),
+        )
+        .unwrap()
+    }
+}
+
+impl<F: FnOnce()> IoDriver for PanicOnSecondSubmitDriver<F> {
     fn available_submission_slots(&mut self) -> usize {
         // Submit one entry per batch so the first enters `taken` before the second panics.
         usize::from(self.queued.is_empty())
@@ -81,12 +103,7 @@ impl IoDriver for PanicOnSecondSubmitDriver {
         // During unwind (`BackendLoop::drop`), kernel-taken buffers must still be alive until
         // their completions are reaped.
         if self.submits >= 2 && !self.taken.is_empty() {
-            assert!(
-                !self.taken_buf_dropped.load(Ordering::Acquire),
-                "kernel-taken DMA buffer was dropped before completion"
-            );
-            self.drained_while_buffer_alive
-                .store(true, Ordering::Release);
+            self.on_drain.take().unwrap()();
             for (user_data, buf_len) in self.taken.drain(..) {
                 self.completed.push_back(CompletionEvent {
                     user_data,
@@ -133,14 +150,13 @@ fn drop_drains_kernel_taken_operations_before_dropping_buffers() {
         .unwrap();
         drop(tx);
 
-        let driver = PanicOnSecondSubmitDriver {
-            queued: Vec::new(),
-            taken: Vec::new(),
-            completed: VecDeque::new(),
-            submits: 0,
-            taken_buf_dropped: StdArc::clone(&taken_dropped),
-            drained_while_buffer_alive: StdArc::clone(&drained_while_buffer_alive),
-        };
+        let driver = PanicOnSecondSubmitDriver::new(|| {
+            assert!(
+                !taken_dropped.load(Ordering::Acquire),
+                "kernel-taken DMA buffer was dropped before completion"
+            );
+            drained_while_buffer_alive.store(true, Ordering::Release);
+        });
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             BackendLoop::new(8, rx, driver).run();
         }));
@@ -192,91 +208,15 @@ fn drop_drains_kernel_taken_operations_before_dropping_buffers() {
 
 #[test]
 fn concurrent_send_during_backend_drop_never_leaves_pending_future() {
-    struct EnqueueDuringTeardownDriver {
-        queued: Vec<(u64, u32)>,
-        taken: Vec<(u64, u32)>,
-        completed: VecDeque<CompletionEvent>,
-        late_tx: Option<mpsc::Sender<WorkerRequest>>,
-        late_task: StdArc<std::sync::Mutex<Option<FileReadTask>>>,
-        submits: usize,
-    }
-
-    impl IoDriver for EnqueueDuringTeardownDriver {
-        fn available_submission_slots(&mut self) -> usize {
-            usize::from(self.queued.is_empty())
-        }
-
-        fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
-            if let SubmissionEntry::Read {
-                buf_len, user_data, ..
-            } = entry
-            {
-                self.queued.push((user_data, buf_len));
-            }
-            Ok(())
-        }
-
-        fn submit(&mut self) -> Result<()> {
-            self.submits += 1;
-            if self.submits == 2 {
-                panic!("driver panicked during second submit");
-            }
-            self.taken.append(&mut self.queued);
-            Ok(())
-        }
-
-        fn unsubmitted(&mut self) -> usize {
-            self.queued.len()
-        }
-
-        fn pop_completion(&mut self) -> Option<CompletionEvent> {
-            self.completed.pop_front()
-        }
-
-        fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
-            if self.submits < 2 {
-                return;
-            }
-            // Simulate a concurrent caller enqueuing onto `tx` while `BackendLoop::drop`
-            // is running `drain_submitted()`, right before `receiver` drops.
-            if let Some(tx) = self.late_tx.take() {
-                let late_buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
-                let task = FileReadTask::new(tx, late_buf, FilePosition::new(0, 8192)).unwrap();
-                *self.late_task.lock().unwrap() = Some(task);
-            }
-            for (user_data, len) in self.taken.drain(..) {
-                self.completed.push_back(CompletionEvent {
-                    user_data,
-                    result: i32::try_from(len).unwrap(),
-                });
-            }
-        }
-    }
-
     crate::io::test_schedule::TestSchedule::once(|| {
         let (tx, rx) = mpsc::channel();
-        let mut first = FileReadTask::new(
-            tx.clone(),
-            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
-            FilePosition::new(0, 0),
-        )
-        .unwrap();
-        let mut second = FileReadTask::new(
-            tx.clone(),
-            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
-            FilePosition::new(0, 4096),
-        )
-        .unwrap();
+        let mut first = FileReadTask::zeroed_page(&tx, 0);
+        let mut second = FileReadTask::zeroed_page(&tx, 4096);
 
-        let late_task = StdArc::new(std::sync::Mutex::new(None));
-        let driver = EnqueueDuringTeardownDriver {
-            queued: Vec::new(),
-            taken: Vec::new(),
-            completed: VecDeque::new(),
-            late_tx: Some(tx.clone()),
-            late_task: StdArc::clone(&late_task),
-            submits: 0,
-        };
+        let mut late_task = None;
+        let driver = PanicOnSecondSubmitDriver::new(|| {
+            late_task = Some(FileReadTask::zeroed_page(&tx, 8192));
+        });
 
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             BackendLoop::new(4, rx, driver).run();
@@ -292,11 +232,7 @@ fn concurrent_send_during_backend_drop_never_leaves_pending_future() {
             Pin::new(&mut second).poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Err(_))
         ));
-        let mut late = late_task
-            .lock()
-            .unwrap()
-            .take()
-            .expect("late task enqueued during teardown");
+        let mut late = late_task.expect("late task enqueued during teardown");
         assert!(
             matches!(
                 Pin::new(&mut late).poll(&mut Context::from_waker(Waker::noop())),
@@ -628,24 +564,9 @@ impl IoDriver for GatedProgressDriver {
 fn backpressure_wait_for_progress_omits_request_rx() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let (tx, rx) = mpsc::channel();
-        let mut first = FileReadTask::new(
-            tx.clone(),
-            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
-            FilePosition::new(0, 0),
-        )
-        .unwrap();
-        let mut second = FileReadTask::new(
-            tx.clone(),
-            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
-            FilePosition::new(0, 4096),
-        )
-        .unwrap();
-        let mut third = FileReadTask::new(
-            tx.clone(),
-            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
-            FilePosition::new(0, 8192),
-        )
-        .unwrap();
+        let mut first = FileReadTask::zeroed_page(&tx, 0);
+        let mut second = FileReadTask::zeroed_page(&tx, 4096);
+        let mut third = FileReadTask::zeroed_page(&tx, 8192);
 
         let (driver, wait_rx, release_tx) = GatedProgressDriver::new(1);
         let backend = crate::io::sync::thread::spawn(move || BackendLoop::new(1, rx, driver).run());
@@ -693,12 +614,7 @@ fn backpressure_wait_for_progress_omits_request_rx() {
 fn disconnected_sender_finish_in_flight_omits_request_rx() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let (tx, rx) = mpsc::channel();
-        let mut inflight = FileReadTask::new(
-            tx.clone(),
-            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
-            FilePosition::new(0, 0),
-        )
-        .unwrap();
+        let mut inflight = FileReadTask::zeroed_page(&tx, 0);
         drop(tx);
 
         // `queue_depth = 2` leaves a free submission slot so only channel disconnect suppresses
@@ -730,12 +646,7 @@ fn disconnected_sender_finish_in_flight_omits_request_rx() {
 #[test]
 fn live_sender_drop_transitions_wait_for_progress_to_none() {
     let (tx, rx) = mpsc::channel();
-    let mut inflight = FileReadTask::new(
-        tx.clone(),
-        AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
-        FilePosition::new(0, 0),
-    )
-    .unwrap();
+    let mut inflight = FileReadTask::zeroed_page(&tx, 0);
 
     let (driver, wait_rx, release_tx) = GatedProgressDriver::new(2);
     let backend = crate::io::sync::thread::spawn(move || BackendLoop::new(2, rx, driver).run());
@@ -929,12 +840,7 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
             FilePosition::new(0, 0),
         )
         .unwrap();
-        let mut unaligned_short_read = FileReadTask::new(
-            tx.clone(),
-            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
-            FilePosition::new(0, 0),
-        )
-        .unwrap();
+        let mut unaligned_short_read = FileReadTask::zeroed_page(&tx, 0);
         let mut short_direct_write =
             submit_write(&tx, AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(), 8192);
         drop(tx);
@@ -971,5 +877,158 @@ fn backend_loop_resumes_partial_reads_and_writes_and_handles_eof_and_write_zero(
             Pin::new(&mut short_direct_write).poll(noop),
             Poll::Ready(Err(Error::Io(err))) if err.kind() == std::io::ErrorKind::WriteZero
         ));
+    });
+}
+
+#[test]
+fn write_and_failed_read_buffers_drop_before_waker_runs_on_both_wake_paths() {
+    use crate::io::io_task::{FileWriteTask, PageWrite};
+    use crate::io::waker_relay::WakerRelay;
+
+    struct ImmediateDriver(VecDeque<CompletionEvent>);
+
+    impl IoDriver for ImmediateDriver {
+        fn available_submission_slots(&mut self) -> usize {
+            8
+        }
+
+        fn push(&mut self, entry: SubmissionEntry) -> Result<()> {
+            let (user_data, result) = match entry {
+                SubmissionEntry::Read { user_data, .. } => (user_data, -5),
+                SubmissionEntry::Write {
+                    buf_len, user_data, ..
+                } => (user_data, i32::try_from(buf_len).unwrap()),
+            };
+            self.0.push_back(CompletionEvent { user_data, result });
+            Ok(())
+        }
+
+        fn submit(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn unsubmitted(&mut self) -> usize {
+            0
+        }
+
+        fn pop_completion(&mut self) -> Option<CompletionEvent> {
+            self.0.pop_front()
+        }
+
+        fn wait_for_progress(&mut self, _: Option<&mpsc::Receiver<WorkerRequest>>) {}
+    }
+
+    struct ObserveDroppedOnWake {
+        buf_dropped: StdArc<AtomicBool>,
+        saw_dropped_at_wake: StdArc<AtomicBool>,
+    }
+
+    impl std::task::Wake for ObserveDroppedOnWake {
+        fn wake(self: StdArc<Self>) {
+            self.saw_dropped_at_wake
+                .store(self.buf_dropped.load(Ordering::Acquire), Ordering::Release);
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        for relayed in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let read_dropped = StdArc::new(AtomicBool::new(false));
+            let read_saw = StdArc::new(AtomicBool::new(false));
+            let write_dropped = StdArc::new(AtomicBool::new(false));
+            let write_saw = StdArc::new(AtomicBool::new(false));
+
+            let relay = relayed.then(|| Arc::new(WakerRelay::inline()));
+            let mut read = FileReadTask::submit(
+                &tx,
+                relay.clone(),
+                #[cfg(feature = "simulation")]
+                None,
+                DropTracker::tracked_buf(StdArc::clone(&read_dropped)),
+                FilePosition::new(0, 0),
+            )
+            .unwrap();
+            let mut write = FileWriteTask::submit(
+                &tx,
+                #[cfg(feature = "simulation")]
+                None,
+                vec![PageWrite {
+                    buf: DropTracker::tracked_buf(StdArc::clone(&write_dropped)),
+                    at: FilePosition::new(0, 0),
+                }],
+            )
+            .unwrap();
+            // Also queue an over-depth request to cover `WorkerRequest::fail` buffer release before wake.
+            let over_dropped = StdArc::new(AtomicBool::new(false));
+            let over_saw = StdArc::new(AtomicBool::new(false));
+            let mut over_write = FileWriteTask::submit(
+                &tx,
+                #[cfg(feature = "simulation")]
+                None,
+                vec![
+                    PageWrite {
+                        buf: DropTracker::tracked_buf(StdArc::clone(&over_dropped)),
+                        at: FilePosition::new(0, 0),
+                    },
+                    PageWrite {
+                        buf: AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+                        at: FilePosition::new(0, 4096),
+                    },
+                    PageWrite {
+                        buf: AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+                        at: FilePosition::new(0, 8192),
+                    },
+                ],
+            )
+            .unwrap();
+            drop(tx);
+
+            let read_waker = Waker::from(StdArc::new(ObserveDroppedOnWake {
+                buf_dropped: StdArc::clone(&read_dropped),
+                saw_dropped_at_wake: StdArc::clone(&read_saw),
+            }));
+            let write_waker = Waker::from(StdArc::new(ObserveDroppedOnWake {
+                buf_dropped: StdArc::clone(&write_dropped),
+                saw_dropped_at_wake: StdArc::clone(&write_saw),
+            }));
+            let over_waker = Waker::from(StdArc::new(ObserveDroppedOnWake {
+                buf_dropped: StdArc::clone(&over_dropped),
+                saw_dropped_at_wake: StdArc::clone(&over_saw),
+            }));
+            assert!(
+                Pin::new(&mut read)
+                    .poll(&mut Context::from_waker(&read_waker))
+                    .is_pending()
+            );
+            assert!(
+                Pin::new(&mut write)
+                    .poll(&mut Context::from_waker(&write_waker))
+                    .is_pending()
+            );
+            assert!(
+                Pin::new(&mut over_write)
+                    .poll(&mut Context::from_waker(&over_waker))
+                    .is_pending()
+            );
+
+            let mut backend = BackendLoop::new(2, rx, ImmediateDriver(VecDeque::new()));
+            if let Some(relay) = relay {
+                backend.set_read_waker(relay);
+            }
+            backend.run();
+
+            assert!(
+                read_saw.load(Ordering::Acquire),
+                "failed read buffer must drop before wake (relayed={relayed})"
+            );
+            assert!(
+                write_saw.load(Ordering::Acquire),
+                "write page buffer must drop before wake (relayed={relayed})"
+            );
+            assert!(
+                over_saw.load(Ordering::Acquire),
+                "rejected write buffer must drop before wake (relayed={relayed})"
+            );
+        }
     });
 }

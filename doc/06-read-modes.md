@@ -120,14 +120,28 @@ PVLDB 16(11), 2023) establish five constraints:
    discarded, `t4` fetched 144.8 GiB for 56.6 GiB of distinct blocks before
    discarded blocks shared in-flight fetches.
 
-3. **One `ReadPlan` covers each read round.** `ReadPolicy::plan` receives a
-   `LocatedRead` containing the file path, file size, requested byte range,
-   `ReadIntent`, and each block's `BlockSource` (`Memory`, `Disk`, `Remote`,
-   or `InFlight { requests }`). The returned `ReadPlan` contains non-empty,
-   disjoint `PlannedGet` ranges within the file that cover every `Remote`
-   block once. A plan may widen past the read, split a contiguous run into
-   multiple GETs, or merge runs across resident hits. It may cover an
-   `InFlight` block only when `race` exceeds `requests`.
+3. **Each run that needs remote work gets its own `ReadPlan`.**
+   `TierWork` limits a run to 65,536 blocks. It starts a new run if two
+   consecutive unresolved block indices differ by more than 256. These limits
+   bound the source array in memory and in each shared-mode plan frame.
+
+   `ReadPolicy::plan` receives a `LocatedRead` with the file path and size.
+   It also receives the requested range within the run, the `ReadIntent`,
+   and a `BlockSource` for each block. A valid plan covers each `Remote`
+   block once with nonempty, disjoint GETs within the file. A GET can cover
+   an `InFlight` block only if `race` exceeds `requests`.
+
+   A policy can split a run or merge GETs across hits. The cache limits
+   wider GETs so that one run cannot claim another run's blocks in the same
+   round. The cache reports requested bypass blocks as `Memory` and reserves
+   their exact byte ranges across retries. It splits each valid GET around
+   those blocks and preserves the policy order, `race`, and `late_race`.
+   It drops a split fragment if the fragment contains no remote or raced
+   block.
+
+   In-process reads plan all runs in one round. A shared owner requests
+   one plan per round and returns the remaining blocks with any retries.
+   A round with only hits or bypasses needs no plan exchange.
 
 4. **Immediate racing sends all requests together.** `PlannedGet::new(blocks,
    race)` sends `race` identical requests concurrently and takes the first
@@ -248,23 +262,34 @@ PVLDB 16(11), 2023) establish five constraints:
     does not delay straggler recovery.
 
     `CacheBuilder::with_waiting_gets_merged(up_to)` defaults to 4 MiB
-    (`CacheBuilder::DEFAULT_MERGED_UP_TO`), matching
-    `FetchRuns::NORMAL_GET_MOST`. Queued single-racer GETs for adjacent byte
-    ranges of the same file version merge into one GET up to
-    `min(up_to, cap)`. The queue waits until room exists for the merged span.
-    The waiter owning the last range sends the combined GET and passes
-    received slices to its peers. If the sender fails or cancels, peers
-    re-enter the queue. Setting `with_waiting_gets_merged(0)` disables
-    merging.
+    (`CacheBuilder::DEFAULT_MERGED_UP_TO`). This limit equals
+    `FetchRuns::NORMAL_GET_MOST`. The queue can merge adjacent single-request
+    GETs for the same file version up to `min(up_to, cap)`. The queue keeps
+    GETs with a late race separate from GETs without one. Without
+    `with_sleep`, the queue treats every `late_race` as `None`.
+
+    The queue waits until the full span fits. The merged GET uses the
+    shortest late race delay, even if `RaceStragglers` changes its trigger
+    between plans. The waiter with the highest byte range sends the GET and
+    passes received slices to its peers. If the sender fails or cancels,
+    peers re-enter the queue.
+    `with_waiting_gets_merged(0)` disables merges.
 
     **Stall recovery (`CacheBuilder::with_in_flight_wait_timeout`):**
     - `GetQueue` tracks per-`ActiveGet` progress counters. `note_progress`
       increments a GET's counter whenever body bytes land after time to first
       byte (TTFB).
-    - A waiting turn that arms its timeout snapshots all unfrozen active GETs
-      and their progress counters. When `timeout` elapses, `GetQueue` freezes
-      only snapshotted GETs whose counters did not advance during that
-      window. A slow sibling GET therefore never hides a stalled GET.
+    - The queue samples each active GET once per stall interval. Each waiter
+      has its own timer. The first waiter to observe a full `timeout` for
+      the current interval ends that interval.
+      The queue freezes only GETs whose counters stayed constant for the
+      full interval. A GET that starts mid-interval gets its first sample
+      at the next interval.
+    - If one waiter stays queued and polls its timer on time, the queue
+      freezes a stalled GET in less than `3 × timeout`. The stall can start
+      just after a sample. The waiter that ends that interval can leave.
+      Its peer then waits for its stale timer to expire before it starts a
+      full `timeout` for the next interval.
     - A frozen GET keeps its HTTP stream open, but admission stops counting
       its bytes. When a frozen GET resumes streaming, it re-adds its byte
       cost to the active total. The cap therefore acts as a soft admission

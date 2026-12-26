@@ -28,71 +28,14 @@ use client_reads::ClientReads;
 use session_waker::SessionWaker;
 
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-struct AcceptWake {
-    notify: Option<UnixStream>,
-}
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-struct AcceptBell {
-    wait: UnixStream,
-}
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-impl AcceptWake {
-    fn pair() -> std::io::Result<(Self, AcceptBell)> {
-        let (notify, wait) = UnixStream::pair()?;
-        #[cfg(target_vendor = "apple")]
-        rustix::net::sockopt::set_socket_nosigpipe(&notify, true)?;
-        notify.set_nonblocking(true)?;
-        wait.set_nonblocking(true)?;
-        Ok((
-            Self {
-                notify: Some(notify),
-            },
-            AcceptBell { wait },
-        ))
-    }
-
-    fn wake(&mut self) {
-        if let Some(notify) = self.notify.take() {
-            let _ = rustix::net::send(&notify, &[1], FrameSocket::SEND_FLAGS);
-            drop(notify);
-        }
-    }
-}
-
-#[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-impl AcceptBell {
-    fn wait_ready(&self, listener: &UnixListener) -> std::io::Result<bool> {
-        let mut ready = [
-            rustix::event::PollFd::new(listener, rustix::event::PollFlags::IN),
-            rustix::event::PollFd::new(&self.wait, rustix::event::PollFlags::IN),
-        ];
-        loop {
-            match rustix::event::poll(&mut ready, None) {
-                Err(rustix::io::Errno::INTR) => {}
-                Ok(_) => return Ok(ready[1].revents().is_empty()),
-                Err(error) => return Err(std::io::Error::from(error)),
-            }
-        }
-    }
-
-    fn wait_backoff(&self, duration: std::time::Duration) {
-        let mut ready = [rustix::event::PollFd::new(
-            &self.wait,
-            rustix::event::PollFlags::IN,
-        )];
-        let timeout = FrameSocket::timespec(duration);
-        let _ = rustix::event::poll(&mut ready, Some(&timeout));
-    }
-}
+use super::protocol::{ShutdownBell, ShutdownWake};
 
 /// The file lock must outlive the sessions and the removal of the socket address.
 pub(super) struct OwnerListener {
     address: Arc<OwnerAddress>,
     cache: Arc<ObjectCache>,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-    wake: AcceptWake,
+    wake: ShutdownWake,
     stopping: std::sync::Arc<AtomicBool>,
     sessions: std::sync::Arc<Mutex<Vec<Session>>>,
     accepting: Option<JoinHandle<()>>,
@@ -103,44 +46,69 @@ impl OwnerListener {
         cache: Arc<ObjectCache>,
         first_file: FileIdentity,
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] transport: &Transport,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
+        struct UnlinkGuard(Option<Arc<OwnerAddress>>);
+
+        impl Drop for UnlinkGuard {
+            fn drop(&mut self) {
+                if let Some(address) = self.0.take() {
+                    address.remove();
+                }
+            }
+        }
+
         let address = OwnerAddress::of(
             first_file,
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             transport,
         )?;
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        let (wake, bell) = AcceptWake::pair()?;
-        let listener = address.listen()?;
+        let (wake, bell) = ShutdownWake::pair()?;
+        let listener = match address.listen() {
+            Ok(listener) => listener,
+            // A different user can claim the Linux abstract name before the file owner.
+            #[cfg(all(
+                target_os = "linux",
+                not(all(feature = "shuttle", any(test, t4_simulated)))
+            ))]
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let address = Arc::new(address);
+        let mut unlink = UnlinkGuard(Some(Arc::clone(&address)));
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         listener.set_nonblocking(true)?;
-        let acceptor = Acceptor {
-            listener,
-            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-            bell,
-            user: rustix::process::geteuid(),
-            max_live_sessions: Acceptor::MAX_LIVE_SESSIONS,
-            stopping: std::sync::Arc::default(),
-            sessions: std::sync::Arc::default(),
-            cache: Arc::clone(&cache),
-            first_file,
-        };
-        let (stopping, sessions) = (
-            std::sync::Arc::clone(&acceptor.stopping),
-            std::sync::Arc::clone(&acceptor.sessions),
-        );
+        let stopping = std::sync::Arc::default();
+        let sessions = std::sync::Arc::default();
+        let worker_stopping = std::sync::Arc::clone(&stopping);
+        let worker_sessions = std::sync::Arc::clone(&sessions);
+        let worker_cache = Arc::clone(&cache);
         let accepting = thread::Builder::new()
             .name("t4-owner".into())
-            .spawn(move || acceptor.run())?;
-        Ok(Self {
-            address: Arc::new(address),
+            .spawn(move || {
+                Acceptor {
+                    listener,
+                    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+                    bell: std::sync::Arc::new(bell),
+                    user: rustix::process::geteuid(),
+                    max_live_sessions: Acceptor::MAX_LIVE_SESSIONS,
+                    stopping: worker_stopping,
+                    sessions: worker_sessions,
+                    cache: worker_cache,
+                    first_file,
+                }
+                .run();
+            })?;
+        let _ = unlink.0.take();
+        Ok(Some(Self {
+            address,
             cache,
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
             wake,
             stopping,
             sessions,
             accepting: Some(accepting),
-        })
+        }))
     }
 
     /// A session's socket is gone once its thread has dropped it, the last of its reads with it.
@@ -210,7 +178,7 @@ struct Session {
 struct Acceptor {
     listener: UnixListener,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-    bell: AcceptBell,
+    bell: std::sync::Arc<ShutdownBell>,
     user: rustix::fs::Uid,
     max_live_sessions: usize,
     stopping: std::sync::Arc<AtomicBool>,
@@ -257,7 +225,11 @@ impl Acceptor {
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    match self.bell.wait_ready(&self.listener) {
+                    match self.bell.wait_to_retry(
+                        &self.listener,
+                        rustix::event::PollFlags::IN,
+                        None,
+                    ) {
                         Ok(true) => {}
                         Ok(false) => return None,
                         Err(error) => return Some(Err(error)),
@@ -296,6 +268,8 @@ impl Acceptor {
             let Some(mut sessions) = self.session_slot() else {
                 continue;
             };
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            let socket = socket.with_shutdown_bell(std::sync::Arc::clone(&self.bell));
             let socket = std::sync::Arc::new(socket);
             let shut = std::sync::Arc::downgrade(&socket);
             let session = ClientSession {
@@ -434,12 +408,18 @@ impl ClientSession {
                     Ok(false) => {
                         return Self::drain_closing_retirements(frames, &mut reads, &mut context);
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        frames.check_incomplete_frame(Self::MOST_CLIENT_FRAME_BYTES)?;
+                    }
                     Err(error) => {
                         let _ = Self::drain_closing_retirements(frames, &mut reads, &mut context);
                         return Err(error.into());
                     }
                 }
             } else {
+                if self.stopping.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 frames.check_incomplete_frame(Self::MOST_CLIENT_FRAME_BYTES)?;
             }
         }

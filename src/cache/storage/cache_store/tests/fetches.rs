@@ -1,0 +1,388 @@
+use super::*;
+
+#[test]
+fn fetched_bytes_land_in_pieces_of_any_size() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, _policy) = cache(4, 1);
+        let size = 2 * MIB + MIB / 2;
+        let data = file_bytes(size);
+        let file = cache.resolve(b"a", Some("v1"), size).unwrap();
+        let mut read =
+            block_on(cache.read(&file, 100..size - 100, None, &FetchRuns::default())).unwrap();
+        assert_eq!(read.fetches(), [0..size]);
+        let mut blocks = cache.receive(&mut read, 0..size).unwrap();
+        let mut at: usize = 0;
+        for len in [1, 4095, 100_000, MIB as usize, usize::MAX] {
+            let end = at.saturating_add(len).min(data.len());
+            block_on(blocks.land(&data[at..end])).unwrap();
+            at = end;
+        }
+        block_on(blocks.finish()).unwrap();
+        assert_eq!(read.into_bytes().unwrap(), data[100..size as usize - 100]);
+        let (out, fetches) = read_through(&cache, &file, &data, 0..size);
+        assert!(fetches.is_empty(), "every block cached");
+        assert_eq!(out, data);
+    });
+}
+
+#[test]
+fn a_fetch_bringing_more_than_it_holds_is_refused() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, _policy) = cache(1, 1);
+        let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
+        let mut read = block_on(cache.read(&file, 0..MIB, None, &FetchRuns::default())).unwrap();
+        let mut blocks = cache.receive(&mut read, 0..MIB).unwrap();
+        assert!(block_on(blocks.land(&file_bytes(MIB + 1)[..])).is_err());
+    });
+}
+
+#[test]
+fn a_fetch_cut_short_caches_nothing() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, _policy) = cache(1, 1);
+        let data = file_bytes(MIB);
+        let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
+
+        let mut read = block_on(cache.read(&file, 0..MIB, None, &FetchRuns::default())).unwrap();
+        let mut blocks = cache.receive(&mut read, 0..MIB).unwrap();
+        block_on(blocks.land(&data[..MIB as usize / 2])).unwrap();
+        assert!(block_on(blocks.finish()).is_err());
+        assert!(location(&cache, &file, 0).is_none());
+
+        let mut read = block_on(cache.read(&file, 0..MIB, None, &FetchRuns::default())).unwrap();
+        let mut blocks = cache.receive(&mut read, 0..MIB).unwrap();
+        block_on(blocks.land(&data[..MIB as usize / 2])).unwrap();
+        drop(blocks);
+        assert!(location(&cache, &file, 0).is_none());
+        assert_eq!(cache.tiers.memory.free_count(), 1);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_read_waits_for_a_block_another_is_fetching() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, _policy) = cache(2, 1);
+        let reads = FetchRuns::default();
+        let data = file_bytes(MIB);
+        let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
+        let mut fetching = block_on(cache.read(&file, 0..MIB, None, &reads)).unwrap();
+        assert_eq!(fetching.fetches(), [0..MIB]);
+        let (mut waiting, work) = cache
+            .start_planned_read(&file, 10..20, None, &reads)
+            .unwrap();
+        assert_eq!(waiting.fetches(), [], "no second fetch");
+
+        block_on(cache.take_fetched(&mut fetching, 0..MIB, &data)).unwrap();
+        let left = block_on(work.finish(&mut waiting, None)).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(waiting.into_bytes().unwrap(), data[10..20]);
+        assert_eq!(fetching.into_bytes().unwrap(), data);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_read_waiting_for_a_fetch_given_up_on_fetches_the_block_itself() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, _policy) = cache(2, 1);
+        let reads = FetchRuns::default();
+        let data = file_bytes(MIB);
+        let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
+        let given_up = block_on(cache.read(&file, 0..MIB, None, &reads)).unwrap();
+        let (mut waiting, work) = cache
+            .start_planned_read(&file, 0..MIB, None, &reads)
+            .unwrap();
+        drop(given_up);
+
+        let retry = block_on(work.finish(&mut waiting, None)).unwrap();
+        assert_eq!(retry.len(), 1, "the fetch ended without the block");
+        let work = cache
+            .retry_planned(&mut waiting, &file, 0..MIB, None, retry, &reads)
+            .unwrap();
+        assert_eq!(waiting.fetches(), [0..MIB]);
+        block_on(cache.take_fetched(&mut waiting, 0..MIB, &data)).unwrap();
+        let left = block_on(work.finish(&mut waiting, None)).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(waiting.into_bytes().unwrap(), data);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+/// A plan asked of the policy: the blocks it saw and each one's source.
+type HeardPlan = (Range<u32>, Vec<Option<BlockSource>>);
+
+#[derive(Default)]
+struct HeardPlans(Mutex<Vec<HeardPlan>>);
+
+impl ReadPolicy for HeardPlans {
+    fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+        let sources = read.blocks().map(|block| read.source(block)).collect();
+        self.0.lock().unwrap().push((read.blocks(), sources));
+        FetchRuns::default().plan(read)
+    }
+
+    fn on_io(&self, _event: &IoEvent<'_>) {}
+}
+
+#[test]
+fn a_retry_of_blocks_apart_is_planned_once() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, _policy) = cache(4, 1);
+        let reads = FetchRuns::default();
+        let data = file_bytes(3 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 3 * MIB).unwrap();
+        read_through(&cache, &file, &data, MIB..2 * MIB);
+        let given_up = block_on(cache.read(&file, 0..3 * MIB, None, &reads)).unwrap();
+        let (mut waiting, work) = cache
+            .start_planned_read(&file, 0..3 * MIB, None, &reads)
+            .unwrap();
+        drop(given_up);
+
+        let retry = block_on(work.finish(&mut waiting, None)).unwrap();
+        assert_eq!(retry.len(), 2, "blocks 0 and 2");
+        let heard = HeardPlans::default();
+        let work = cache
+            .retry_planned(&mut waiting, &file, 0..3 * MIB, None, retry, &heard)
+            .unwrap();
+        let (memory, remote) = (Some(BlockSource::Memory), Some(BlockSource::Remote));
+        assert_eq!(
+            *heard.0.lock().unwrap(),
+            [(0..3, vec![remote, memory, remote])]
+        );
+        assert_eq!(waiting.fetches(), [0..MIB, 2 * MIB..3 * MIB]);
+        for fetch in [0..MIB, 2 * MIB..3 * MIB] {
+            let fetched = &data[fetch.start as usize..fetch.end as usize];
+            block_on(cache.take_fetched(&mut waiting, fetch, fetched)).unwrap();
+        }
+        let left = block_on(work.finish(&mut waiting, None)).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(waiting.into_bytes().unwrap(), data);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_racing_read_joins_a_fetch_in_flight() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, _policy) = cache(2, 1);
+        let data = file_bytes(MIB);
+        let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
+        let mut first = block_on(cache.read(&file, 0..MIB, None, &RacesInFlight)).unwrap();
+        let mut racing = block_on(cache.read(&file, 0..MIB, None, &RacesInFlight)).unwrap();
+        assert_eq!(racing.fetches(), [0..MIB], "raced, not waited for");
+        let fetch = cache.in_flight.get(key(&file, 0)).unwrap();
+        assert_eq!(fetch.requests(), 3, "one in flight, two racing it");
+
+        block_on(cache.take_fetched(&mut racing, 0..MIB, &data)).unwrap();
+        assert!(
+            cache.in_flight.get(key(&file, 0)).is_none(),
+            "the first to land ends the fetch"
+        );
+        block_on(cache.take_fetched(&mut first, 0..MIB, &data)).unwrap();
+        assert_eq!(fetch.requests(), 0);
+        assert_eq!(cache.tiers.memory.free_count(), 1, "one copy cached");
+        assert_eq!(first.into_bytes().unwrap(), data);
+        assert_eq!(racing.into_bytes().unwrap(), data);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_plan_taken_that_the_cache_cant_carry_out_fetches_as_the_default() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, _policy) = cache(4, 1);
+        let reads = FetchRuns::default();
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+        let (mut read, mut work) = cache.start_read(&file, 0..2 * MIB, None, &reads);
+
+        let held = work.locate(&mut read).unwrap().unwrap();
+        assert_eq!(held.run().planned_by(&reads, &file, None).gets().len(), 1);
+        work.take_gets(&mut read, held, &ReadPlan::default());
+        assert!(work.locate(&mut read).unwrap().is_none());
+        assert_eq!(read.fetches(), [0..2 * MIB], "the default's GET");
+
+        block_on(cache.take_fetched(&mut read, 0..2 * MIB, &data)).unwrap();
+        assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+        assert_eq!(read.into_bytes().unwrap(), data);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn bypass_fetches_exact_range_and_leaves_cache_empty() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, policy) = cache(2, 2);
+        policy.set_admit(Admit::Bypass);
+        let size = 2 * MIB + 400;
+        let data = file_bytes(size);
+        let file = cache.resolve(b"a", Some("v1"), size).unwrap();
+
+        for range in [100..500, MIB - 200..MIB + 200, 2 * MIB + 10..2 * MIB + 350] {
+            let (out, fetches) = read_through(&cache, &file, &data, range.clone());
+            assert_eq!(out, data[range.start as usize..range.end as usize]);
+            assert_eq!(fetches, [range]);
+        }
+        assert_eq!(cache.tiers.memory.free_count(), 2);
+        assert_eq!(cache.tiers.disk().files.free_chunk_count(), 2);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn bypass_widened_blocks_are_dropped_without_claiming_in_flight() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, policy) = cache(2, 2);
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+
+        // Widen block 0's GET to cover block 1 too, while policy bypasses block 1.
+        struct WidenAll;
+        impl ReadPolicy for WidenAll {
+            fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+                ReadPlan::new(vec![PlannedGet::once(0..read.file_blocks())])
+            }
+            fn on_io(&self, _event: &IoEvent<'_>) {}
+        }
+
+        let (mut read, mut work) = cache.start_read(&file, 0..MIB, None, &WidenAll);
+        let held = work.locate(&mut read).unwrap().unwrap();
+        policy.set_admit(Admit::Bypass);
+        let gets = held.run().planned_by(&WidenAll, &file, None);
+        work.take_gets(&mut read, held, &gets);
+        assert!(
+            cache.in_flight.get(key(&file, 1)).is_none(),
+            "bypassed widened block claims no in-flight slot"
+        );
+        let fetches = read.fetches();
+        assert_eq!(fetches, [0..2 * MIB]);
+        block_on(cache.take_fetched(&mut read, 0..2 * MIB, &data)).unwrap();
+        block_on(work.finish(&mut read, None)).unwrap();
+        assert_eq!(read.into_bytes().unwrap(), data[..MIB as usize]);
+        assert!(location(&cache, &file, 0).is_some());
+        assert_eq!(
+            location(&cache, &file, 1),
+            None,
+            "widened bypass not cached"
+        );
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn bypass_hits_block_cached_between_plan_and_locate() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, policy) = cache(2, 2);
+        let data = file_bytes(MIB);
+        let file = cache.resolve(b"a", Some("v1"), MIB).unwrap();
+
+        // Plan a read while block 0 is cold (PlannedBlock.location() is None).
+        let reads = FetchRuns::default();
+        let (mut read, mut work) = cache.start_read(&file, 100..500, None, &reads);
+
+        // Meanwhile, another read fills and caches block 0 into RAM and leaves in_flight.
+        let (warm, _) = read_through(&cache, &file, &data, 0..MIB);
+        assert_eq!(warm, data);
+        memory_chunk(&cache, &file, 0);
+
+        // Locate with Admit::Bypass rechecks the index and serves from RAM with zero GETs.
+        policy.set_admit(Admit::Bypass);
+        assert!(work.locate(&mut read).unwrap().is_none());
+        assert_eq!(read.fetches(), Vec::<Range<u64>>::new());
+        assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+        assert_eq!(read.into_bytes().unwrap(), data[100..500]);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn bypass_survives_retry_and_carves_widening_around_previously_bypassed_block() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, policy) = cache(2, 2);
+        let data = file_bytes(2 * MIB);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+
+        // Always tries to widen to 0..2, even on retry when only block 1 is remote.
+        struct WidenToTwo;
+        impl ReadPolicy for WidenToTwo {
+            fn plan(&self, _read: &LocatedRead<'_>) -> ReadPlan {
+                ReadPlan::new(vec![PlannedGet::once(0..2)])
+            }
+            fn on_io(&self, _event: &IoEvent<'_>) {}
+        }
+
+        // Another reader holds an in-flight claim on block 1 that will be abandoned.
+        let default_reads = FetchRuns::default();
+        let (other_read, _other_work) = cache
+            .start_planned_read(&file, MIB..2 * MIB, None, &default_reads)
+            .unwrap();
+        assert_eq!(other_read.fetches(), [MIB..2 * MIB]);
+
+        // Round 1: block 0 bypasses (500..MIB), block 1 waits on the in-flight claim.
+        policy.set_admit(Admit::Bypass);
+        let (mut read, work) = cache
+            .start_planned_read(&file, 500..2 * MIB, None, &WidenToTwo)
+            .unwrap();
+        assert_eq!(read.fetches(), [500..MIB]);
+        block_on(cache.take_fetched(&mut read, 500..MIB, &data[500..MIB as usize])).unwrap();
+
+        // Abandon the other reader's in-flight claim on block 1 -> triggers Retry for block 1.
+        drop(other_read);
+        let retry = block_on(work.finish(&mut read, None)).unwrap();
+        assert_eq!(retry.len(), 1);
+
+        // Round 2: policy admits block 1 to Memory, WidenToTwo plans 0..2 over the previously
+        // bypassed block 0 -> carved around block 0 so only 1..2 is fetched.
+        policy.set_admit(Admit::Memory);
+        let work = cache
+            .retry_planned(&mut read, &file, 500..2 * MIB, None, retry, &WidenToTwo)
+            .unwrap();
+        assert_eq!(read.fetches(), [MIB..2 * MIB]);
+        block_on(cache.take_fetched(&mut read, MIB..2 * MIB, &data[MIB as usize..])).unwrap();
+        assert!(block_on(work.finish(&mut read, None)).unwrap().is_empty());
+
+        assert_eq!(read.into_bytes().unwrap(), data[500..]);
+        assert_eq!(location(&cache, &file, 0), None, "block 0 never cached");
+        memory_chunk(&cache, &file, 1);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn discarded_block_coalesces_highly_fragmented_pieces_for_waiter() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, policy) = cache(2, 1);
+        policy.set_admit(Admit::Discard);
+        let reads = FetchRuns::default();
+        let size = 4096u64;
+        let data = bytes::Bytes::from(file_bytes(size));
+        let file = cache.resolve(b"fragmented", Some("v1"), size).unwrap();
+
+        let mut fetching = block_on(cache.read(&file, 0..10, None, &reads)).unwrap();
+        assert_eq!(fetching.fetches(), [0..size]);
+        let (mut waiting, work) = cache
+            .start_planned_read(&file, 13..size, None, &reads)
+            .unwrap();
+        assert_eq!(waiting.fetches(), [], "waiter shares the in-flight fetch");
+
+        // Land more than 256 tiny pieces to exercise Passing's coalescing fallback.
+        let mut blocks = cache.receive(&mut fetching, 0..size).unwrap();
+        let mut at = 0usize;
+        while at < data.len() {
+            let end = (at + 10).min(data.len());
+            block_on(blocks.land(data.slice(at..end))).unwrap();
+            at = end;
+        }
+        block_on(blocks.finish()).unwrap();
+
+        let left = block_on(work.finish(&mut waiting, None)).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(fetching.into_bytes().unwrap(), data.slice(0..10));
+        let waiter_bytes = waiting.into_bytes().unwrap();
+        assert_eq!(waiter_bytes, data.slice(13..size as usize));
+        assert_eq!(waiter_bytes.as_ptr() as usize % crate::PAGE_SIZE, 13);
+        assert_eq!(location(&cache, &file, 0), None, "discarded, not cached");
+        cache.check_at_rest().unwrap();
+    });
+}

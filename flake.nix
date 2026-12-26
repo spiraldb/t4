@@ -150,10 +150,54 @@
 
             doCheck = true;
           });
+          deslopPleaseVersion = "0.3.0";
+          deslopPleaseArtifact =
+            {
+              x86_64-linux = {
+                target = "x86_64-unknown-linux-musl";
+                hash = "sha256-4URzzHXHB9v7J3zs68M2uojeJ0Et/FNNppskUTrJhnY=";
+              };
+              aarch64-darwin = {
+                target = "aarch64-apple-darwin";
+                hash = "sha256-WJoLxHlTASc6PVyXMjG/ntLO0JcPVZcg7rkfdX+NyEc=";
+              };
+            }
+            .${system};
+          deslop-please = pkgs.stdenvNoCC.mkDerivation {
+            pname = "deslop-please";
+            version = deslopPleaseVersion;
+
+            src = pkgs.fetchurl {
+              url = "https://github.com/deterministic-machines/deslop-please/releases/download/v${deslopPleaseVersion}/deslop-please-${deslopPleaseArtifact.target}-v${deslopPleaseVersion}.tar.gz";
+              hash = deslopPleaseArtifact.hash;
+            };
+
+            dontUnpack = true;
+            strictDeps = true;
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/bin"
+              tar -xzf "$src" -C "$out/bin" deslop-please
+              chmod +x "$out/bin/deslop-please"
+              runHook postInstall
+            '';
+          };
           ciChecks =
             let
               craneLib = (crane.mkLib pkgs).overrideToolchain ciRustToolchain;
               src = craneLib.cleanCargoSource ./.;
+              deslopSrc = pkgs.lib.cleanSourceWith {
+                src = ./.;
+                filter =
+                  path: type:
+                  let
+                    rel = pkgs.lib.removePrefix "${toString ./.}/" (toString path);
+                  in
+                  rel == ".deslop-please.allow"
+                  || pkgs.lib.hasPrefix "bench/ci" rel
+                  || (craneLib.filterCargoSources path type);
+              };
               commonArgs = {
                 inherit src;
                 strictDeps = true;
@@ -211,17 +255,19 @@
                 }
               );
 
-              # bench (with query-bench), ephyra and fuzz compile nowhere else in CI. Type-checked only, but for
-              # ephyra's tests: a fixed seed, so that a PR fails on its own changes, for two or three minutes.
+              # Type-checks bench (including query-bench), ephyra, and fuzz, and runs query-bench,
+              # t4's Linux non-io_uring GenericIoDriver tests, and ephyra's fixed-seed suite.
               workspaceArgs = commonArgs // {
                 pname = "t4-workspace";
                 cargoExtraArgs = "--locked --offline --workspace --all-features";
-                # bindgen's libclang and C headers, for bench's Vortex (vortex-io's custom-labels).
+                # Provides libclang and C headers for workspace C/FFI build scripts.
                 nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
                 doCheck = false;
                 buildPhaseCargoCommand = ''
                   cargoWithProfile check --locked --offline --workspace --all-targets --all-features
+                  cargoWithProfile test --locked --offline --package t4-bench --features query-bench --all-targets
                   cargoWithProfile check --locked --offline --package t4 --no-default-features --features object-store --all-targets
+                  cargoWithProfile test --locked --offline --package t4 --no-default-features --features object-store --lib
                   RUSTFLAGS="--cfg t4_simulated" cargoWithProfile check --locked --offline --package t4-fuzz --bins
                   EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargoWithProfile test --locked --offline --package t4-ephyra
                 '';
@@ -245,6 +291,25 @@
                 cargoExtraArgs = "--all";
                 doInstallCargoArtifacts = false;
               };
+              deslop =
+                pkgs.runCommand "t4-deslop"
+                  {
+                    nativeBuildInputs = [ deslop-please ];
+                  }
+                  ''
+                    cd "${deslopSrc}"
+                    deslop-please --allow .deslop-please.allow --target x86_64-unknown-linux-gnu
+                    deslop-please --allow .deslop-please.allow --target aarch64-apple-darwin
+                    deslop-please --allow .deslop-please.allow --target x86_64-pc-windows-msvc
+                    deslop-please --allow .deslop-please.allow --no-default-features
+                    deslop-please --allow .deslop-please.allow --features simulation
+                    deslop-please --allow .deslop-please.allow --features shuttle
+                    deslop-please --allow .deslop-please.allow --all-features
+                    deslop-please --allow .deslop-please.allow --target x86_64-pc-windows-msvc --all-features
+                    RUSTFLAGS="--cfg loom" deslop-please --allow .deslop-please.allow --no-default-features
+                    RUSTFLAGS="--cfg t4_simulated" deslop-please --allow .deslop-please.allow --all-features
+                    touch "$out"
+                  '';
               clippy = craneLib.cargoClippy (
                 checkArgs
                 // {
@@ -282,7 +347,7 @@
                     log="$(mktemp)"
                     trap 'rm -f "$log"' EXIT
                     set -o pipefail
-                    cargoWithProfile test ${loomArgs.cargoExtraArgs} --lib loom 2>&1 | tee "$log"
+                    cargoWithProfile test ${loomArgs.cargoExtraArgs} --lib ::loom_ 2>&1 | tee "$log"
                     awk '
                       /test result: ok\. [0-9]+ passed;/ {
                         found = 1
@@ -291,8 +356,8 @@
                         passed += line + 0
                       }
                       END {
-                        if (!found || passed < 26) {
-                          printf "loom check: expected at least 26 passed tests, saw %d\n", passed > "/dev/stderr"
+                        if (!found || passed != 27) {
+                          printf "loom check: expected exactly 27 passed tests, saw %d\n", passed > "/dev/stderr"
                           exit 1
                         }
                       }
@@ -309,8 +374,22 @@
                     log="$(mktemp)"
                     trap 'rm -f "$log"' EXIT
                     set -o pipefail
+                    grep -Fq 'verusVersion = "${verusVersion}"' Cargo.toml || {
+                      echo "Cargo.toml must name the Verus release for its vstd pin" >&2
+                      exit 1
+                    }
+                    test "${(builtins.fromTOML (builtins.readFile ./Cargo.toml)).dependencies.vstd.version}" = "=0.0.0-2026-11-01-0251" || {
+                      echo "Unexpected vstd pin for Verus ${verusVersion}" >&2
+                      exit 1
+                    }
+                    if grep -Przl --include='*.rs' '\b(?:external_body|assume_specification|axiom\s+fn)\b|verifier\s*(?:::|\()\s*external|(?<![.\w])(?:assume\s*\(|admit\s*\(\s*\))' src; then
+                      echo "Unapproved proof bypass in src" >&2
+                      exit 1
+                    else
+                      test "$?" -eq 1 || exit 1
+                    fi
                     cargo verus focus ${verusArgs.cargoExtraArgs} 2>&1 | tee "$log"
-                    awk -v min_verified=122 '
+                    awk -v expected_verified=125 '
                       /verification results:: [0-9]+ verified, [0-9]+ errors/ {
                         found = 1
                         line = $0
@@ -328,8 +407,8 @@
                           printf "proofs check: Verus reported %d errors\n", errors > "/dev/stderr"
                           exit 1
                         }
-                        if (verified < min_verified) {
-                          printf "proofs check: only %d verified items (expected at least %d)\n", verified, min_verified > "/dev/stderr"
+                        if (verified != expected_verified) {
+                          printf "proofs check: %d verified items (expected %d)\n", verified, expected_verified > "/dev/stderr"
                           exit 1
                         }
                       }
@@ -368,6 +447,7 @@
                       || rel == ".github/workflows/benchmarks.yml"
                       || rel == ".github/workflows/benchmarks-trigger.yml"
                       || pkgs.lib.hasPrefix "bench/ci" rel
+                      || pkgs.lib.hasPrefix "bench/baselines" rel
                       || (craneLib.filterCargoSources path type);
                   };
                   cargoArtifacts = benchSmokeArtifacts;
@@ -399,13 +479,14 @@
           checks = ciChecks;
 
           packages = ciChecks // {
-            inherit verus verusfmt;
+            inherit deslop-please verus verusfmt;
           };
 
           # The root crate's checks only; benchmark and editor tools stay below.
           devShells.ci = pkgs.mkShell {
             packages = [
               ciRustToolchain
+              deslop-please
               verus
             ];
           };
@@ -424,6 +505,7 @@
               pkgs.cargo-fuzz
               llvmPackages.llvm
               pkgs.cargo-binutils
+              deslop-please
               verus
               verusfmt
               # fio, for the drives' baseline (doc/04); Python for plots.

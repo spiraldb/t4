@@ -2,6 +2,7 @@
 //! clock; shuttle's PCT picks the interleaving. The multi-process counterpart of the
 //! `cache_equivalence` fuzz target (`fuzz/README.md`).
 
+mod generate;
 mod model;
 mod remote;
 mod run;
@@ -11,7 +12,6 @@ mod ticker;
 
 use object_store::{GetOptions, GetRange, ObjectStore};
 
-use crate::cache::BLOCK_SIZE_U64;
 use model::{Answer, Model};
 use remote::Remote;
 use run::ScenarioRun;
@@ -120,10 +120,6 @@ pub struct ScenarioRead {
 }
 
 impl SharedScenario {
-    /// A file is eight blocks at most: whole reads of two make a disk batch, which a memory tier
-    /// of 16 chunks or more writes only once full.
-    const MOST_FILE_BYTES: u64 = 8 * BLOCK_SIZE_U64;
-
     pub fn new(settings: SharedSettings, operations: Vec<SharedOperation>) -> Self {
         Self {
             settings,
@@ -288,10 +284,12 @@ impl ScenarioRead {
             Ok(got) => got,
             Err(error) => return Self::classify_error(&error),
         };
+        let size = got.meta.size;
         let e_tag = got.meta.e_tag.clone();
         let range = got.range.clone();
         match got.bytes().await {
             Ok(bytes) => Answer::Bytes {
+                size,
                 range,
                 bytes,
                 e_tag,

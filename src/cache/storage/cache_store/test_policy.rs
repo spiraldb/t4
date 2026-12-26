@@ -92,7 +92,9 @@ impl PlacementPolicy for TestPolicy {
 
     fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
         self.hear(Heard::Admit(tier, chunk, block));
-        self.queue(tier).lock().unwrap().push_back(chunk);
+        let mut queue = self.queue(tier).lock().unwrap();
+        queue.retain(|&old| old != chunk);
+        queue.push_back(chunk);
     }
 
     fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
@@ -105,6 +107,12 @@ impl PlacementPolicy for TestPolicy {
 
     fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
         self.pop(Tier::Disk, count)
+    }
+
+    fn occupied_chunks_at_rest(&self, tier: Tier) -> Option<Vec<ChunkId>> {
+        // Use the same FIFO for victim selection and occupancy checking; direct evictions can
+        // leave a stale superset candidate until that chunk's next admission.
+        Some(self.queued(tier))
     }
 }
 

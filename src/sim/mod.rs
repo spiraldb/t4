@@ -12,7 +12,6 @@
 //! [`Simulation::set_manual_stepping`]) and drive progress explicitly with [`Simulation::step`],
 //! [`Simulation::run_until_idle`], and [`Simulation::advance_time`].
 
-mod clock;
 mod driver;
 mod faults;
 mod rng;
@@ -21,15 +20,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
-pub(crate) use clock::SimClock;
-pub(crate) use driver::SimDriver;
-pub(crate) use faults::LogAppendFault;
+use crate::io::file_system::LogAppendFault;
+use crate::io::time::SimClock;
+use driver::{SimDriver, SimIoState};
 pub use faults::{IoCompletionOrder, SimIoStats};
 
 use faults::{ChunkReadFault, ChunkWriteFault, FaultQueue};
@@ -37,7 +36,9 @@ use rng::SimRng;
 
 use crate::io::backend_loop::{BackendLoop, DeferredCompletion};
 use crate::io::error::Error;
-use crate::io::file_system::{FileSystem, InMemoryDisk};
+use crate::io::file_system::{FileSystem, InMemoryDisk, SimHost, SimOpenFile};
+use crate::io::io_task::{SimTaskHandle, SimTaskNotify, WorkerRequest};
+use crate::io::sync::mpsc;
 use crate::io::time::Clock;
 
 /// Cooperative background writer task hosted by a [`Simulation`] without an OS thread.
@@ -90,9 +91,8 @@ impl Simulation {
             seed,
             clock: SimClock::default(),
             disk: Arc::new(Mutex::new(InMemoryDisk::new(seed, initial_boot_id))),
-            faults: Mutex::new(FaultQueue::default()),
+            io: Arc::new(SimIoState::new()),
             manual_stepping: AtomicBool::new(manual_stepping),
-            next_submission_seq: AtomicU64::new(1),
             scheduler: Mutex::new(SimScheduler::new(rng)),
         });
         Self { core }
@@ -134,7 +134,7 @@ impl Simulation {
         self.core.clock.sleep(duration)
     }
 
-    /// Returns the number of in-flight simulated async disk read/write operations waiting to run.
+    /// Counts queued and in-flight disk operations without any change to the schedule.
     pub fn pending_io_count(&self) -> usize {
         self.core.pending_io_count()
     }
@@ -311,7 +311,10 @@ impl Simulation {
     }
 
     pub(crate) fn file_system(&self) -> FileSystem {
-        FileSystem::from_sim(Arc::clone(&self.core.disk), Arc::clone(&self.core))
+        FileSystem::with_host(
+            Arc::clone(&self.core.disk),
+            Arc::clone(&self.core) as Arc<dyn SimHost>,
+        )
     }
 }
 
@@ -319,9 +322,8 @@ pub(crate) struct SimCore {
     seed: u64,
     clock: SimClock,
     disk: Arc<Mutex<InMemoryDisk>>,
-    faults: Mutex<FaultQueue>,
+    io: Arc<SimIoState>,
     manual_stepping: AtomicBool,
-    next_submission_seq: AtomicU64,
     scheduler: Mutex<SimScheduler>,
 }
 
@@ -431,7 +433,7 @@ impl<T: SimAborted> SimSlot<T> {
         (!state.aborted).then(|| state.item.take()).flatten()
     }
 
-    fn checkin(&self, item: T) -> bool {
+    fn checkin(&self, item: T) {
         let to_abort = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.aborted {
@@ -443,9 +445,6 @@ impl<T: SimAborted> SimSlot<T> {
         };
         if let Some(item) = to_abort {
             item.abort_item();
-            false
-        } else {
-            true
         }
     }
 
@@ -476,7 +475,7 @@ impl SimAborted for BackendLoop<SimDriver> {
         self.abort_all(err, &mut deferred);
         // Drop the backend (closing its receiver) before running user wakers and dropping buffers.
         drop(self);
-        SimIoWorkerSlot::complete_deferred(deferred);
+        DeferredCompletion::complete_all(deferred);
     }
 }
 
@@ -493,23 +492,6 @@ struct SimIoWorkerSlot {
 }
 
 impl SimIoWorkerSlot {
-    fn complete_deferred(deferred: Vec<DeferredCompletion>) {
-        for completion in deferred {
-            completion.complete();
-        }
-    }
-
-    fn reset_counts(&self) {
-        self.queued_in_channel.store(0, Ordering::Release);
-        self.inflight_ops.store(0, Ordering::Release);
-    }
-
-    fn checkin(&self, backend: BackendLoop<SimDriver>) {
-        if !self.slot.checkin(backend) {
-            self.reset_counts();
-        }
-    }
-
     fn sync_backend(
         &self,
         backend: &mut BackendLoop<SimDriver>,
@@ -524,14 +506,16 @@ impl SimIoWorkerSlot {
             .store(backend.total_pending_ops(), Ordering::Release);
     }
 
-    fn intake(&self) {
+    fn intake(&self) -> bool {
         let Some(mut backend) = self.slot.checkout() else {
-            return;
+            return false;
         };
         let mut deferred = Vec::new();
         self.sync_backend(&mut backend, &mut deferred);
-        self.checkin(backend);
-        Self::complete_deferred(deferred);
+        self.slot.checkin(backend);
+        let completed = !deferred.is_empty();
+        DeferredCompletion::complete_all(deferred);
+        completed
     }
 
     fn inflight_seqs(&self) -> Vec<u64> {
@@ -548,13 +532,14 @@ impl SimIoWorkerSlot {
         if ran {
             self.sync_backend(&mut backend, &mut deferred);
         }
-        self.checkin(backend);
-        Self::complete_deferred(deferred);
+        self.slot.checkin(backend);
+        DeferredCompletion::complete_all(deferred);
         ran
     }
 
     fn abort(&self) {
-        self.reset_counts();
+        // The scheduler already detached this slot. Concurrent sends and intake still own
+        // their count adjustments, so a reset here can cause subtraction from zero.
         self.slot.abort();
     }
 
@@ -567,12 +552,7 @@ type SimWriterSlot = SimSlot<Box<dyn SimWriterTask>>;
 
 impl SimWriterSlot {
     fn has_runnable_work(&self) -> bool {
-        let Some(task) = self.checkout() else {
-            return false;
-        };
-        let runnable = task.has_runnable_work();
-        self.checkin(task);
-        runnable
+        self.inspect(|task| task.is_some_and(|task| task.has_runnable_work()))
     }
 
     fn step(&self) -> bool {
@@ -596,29 +576,30 @@ impl SimWriterSlot {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct SimWorkerNotify {
+struct SimWorkerNotify {
     core: Arc<SimCore>,
     queued_in_channel: Arc<AtomicUsize>,
 }
 
-impl SimWorkerNotify {
-    pub(crate) fn reserve_submission_seqs(&self, op_count: usize) -> u64 {
+impl SimTaskNotify for SimWorkerNotify {
+    fn reserve_send(&self, op_count: usize) -> u64 {
+        // Intake can subtract the count as soon as the channel publishes the request.
+        self.queued_in_channel.fetch_add(op_count, Ordering::AcqRel);
         self.core.reserve_submission_seqs(op_count)
     }
 
-    pub(crate) fn on_send(&self, op_count: usize) {
-        self.queued_in_channel.fetch_add(op_count, Ordering::AcqRel);
+    fn cancel_send(&self, op_count: usize) {
+        self.queued_in_channel.fetch_sub(op_count, Ordering::AcqRel);
     }
 
-    pub(crate) fn auto_drain_io_if_enabled(&self) {
+    fn auto_drain_io_if_enabled(&self) {
         if !self.core.is_manual_stepping() {
             self.core.drain_io_workers();
         }
     }
 }
 
-pub(crate) struct SimIoWorkerRegistration {
+struct SimIoWorkerRegistration {
     core: Arc<SimCore>,
     worker_id: u64,
 }
@@ -626,6 +607,29 @@ pub(crate) struct SimIoWorkerRegistration {
 impl Drop for SimIoWorkerRegistration {
     fn drop(&mut self) {
         self.core.unregister_io_worker(self.worker_id);
+    }
+}
+
+impl SimHost for SimCore {
+    fn clock_now(&self) -> Duration {
+        self.clock.now()
+    }
+
+    fn take_log_append_fault(&self) -> Option<LogAppendFault> {
+        self.faults().take_log_append()
+    }
+
+    fn start_io_worker(
+        self: Arc<Self>,
+        files: Vec<SimOpenFile>,
+        queue_depth: usize,
+        rx: mpsc::Receiver<WorkerRequest>,
+    ) -> (Box<dyn Send + Sync>, SimTaskHandle) {
+        let epoch = files[0].process_epoch();
+        let driver = SimDriver::new(Arc::clone(&self.io), files, queue_depth);
+        let backend = BackendLoop::new(queue_depth, rx, driver);
+        let (registration, notify) = self.register_io_worker(epoch, backend);
+        (Box::new(registration), Arc::new(notify))
     }
 }
 
@@ -642,12 +646,11 @@ impl SimCore {
         self.disk().process_epoch() == epoch
     }
 
-    pub(crate) fn reserve_submission_seqs(&self, count: usize) -> u64 {
-        self.next_submission_seq
-            .fetch_add(count as u64, Ordering::AcqRel)
+    fn reserve_submission_seqs(&self, count: usize) -> u64 {
+        self.io.reserve_submission_seqs(count)
     }
 
-    pub(crate) fn register_io_worker(
+    fn register_io_worker(
         self: &Arc<Self>,
         epoch: u64,
         backend: BackendLoop<SimDriver>,
@@ -708,7 +711,6 @@ impl SimCore {
     }
 
     pub(crate) fn pending_io_count(&self) -> usize {
-        self.intake_all_workers();
         self.snapshot_workers()
             .iter()
             .map(|slot| slot.pending_count())
@@ -724,7 +726,7 @@ impl SimCore {
     }
 
     pub(crate) fn step(&self) -> bool {
-        self.intake_all_workers();
+        let intaked_completions = self.intake_all_workers();
 
         // Advance a cooperative DiskWriter first when it has a ready batch or a woken batch future,
         // so its write submissions enter SimDriver before I/O completion ordering runs.
@@ -736,7 +738,7 @@ impl SimCore {
             }
         }
 
-        self.step_one_io()
+        self.step_one_io() || intaked_completions
     }
 
     pub(crate) fn run_until_idle(&self) -> usize {
@@ -755,8 +757,8 @@ impl SimCore {
     /// Safe to invoke from inside `FileReadTask::poll` / `FileWriteTask::poll` in auto mode.
     pub(crate) fn drain_io_workers(&self) {
         self.run_bounded("drain_io_workers", || {
-            self.intake_all_workers();
-            self.step_one_io()
+            let intaked_completions = self.intake_all_workers();
+            self.step_one_io() || intaked_completions
         });
     }
 
@@ -789,10 +791,12 @@ impl SimCore {
         chosen_slot.execute_at(chosen_index)
     }
 
-    fn intake_all_workers(&self) {
+    fn intake_all_workers(&self) -> bool {
+        let mut completed = false;
         for slot in self.snapshot_workers() {
-            slot.intake();
+            completed |= slot.intake();
         }
+        completed
     }
 
     fn snapshot_workers(&self) -> Vec<Arc<SimIoWorkerSlot>> {
@@ -807,14 +811,7 @@ impl SimCore {
         // Rotate boot_id (when rebooting), advance process_epoch, release simulated flocks,
         // and detach dead writers/workers BEFORE any abort callback or waker executes.
         let next_boot_id = rotate_boot_id.then(|| self.scheduler().rng.next_uuid());
-        let crashed_epoch = {
-            let mut disk = self.disk();
-            let crashed_epoch = disk.crash_process();
-            if let Some(boot_id) = next_boot_id {
-                disk.set_boot_id(boot_id);
-            }
-            crashed_epoch
-        };
+        let crashed_epoch = self.disk().crash_process(next_boot_id);
 
         let (dead_writers, dead_workers) = {
             let mut scheduler = self.scheduler();
@@ -834,25 +831,12 @@ impl SimCore {
         }
     }
 
-    pub(crate) fn clock_now(&self) -> Duration {
-        self.clock.now()
-    }
-
-    pub(crate) fn take_log_append_fault(&self) -> Option<LogAppendFault> {
-        self.faults().take_log_append()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn disk_arc(&self) -> &Arc<Mutex<InMemoryDisk>> {
-        &self.disk
-    }
-
     fn disk(&self) -> MutexGuard<'_, InMemoryDisk> {
         self.disk.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn faults(&self) -> MutexGuard<'_, FaultQueue> {
-        self.faults.lock().unwrap_or_else(PoisonError::into_inner)
+    fn faults(&self) -> MutexGuard<'_, FaultQueue> {
+        self.io.faults()
     }
 
     fn scheduler(&self) -> MutexGuard<'_, SimScheduler> {

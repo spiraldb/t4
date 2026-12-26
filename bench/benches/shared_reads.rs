@@ -33,7 +33,12 @@ const WARM_DISK_BLOCKS: u64 = 24;
 const WARM_DISK_BYTES: u64 = WARM_DISK_BLOCKS << 20;
 
 const READ_BYTES: [u64; 2] = [4 << 10, 1 << 20];
-const HOT_RAM_SAMPLE_SIZE: u32 = 16;
+/// Pool 5 live `HotFile` fixtures and run 64 single-block hits per sample (~11 µs, >350× ARM
+/// `CNTVCT_EL0` 30 ns timer precision), matching `cache_paths::warm_ram_read` so `owner_reads_hot`
+/// and `unshared_reads_hot` rotate across independent `mimalloc`/L2 physical-page placements
+/// instead of locking all 100 samples onto a single post-`WarmDiskFile` fixture layout.
+const HOT_RAM_FIXTURES: usize = 5;
+const HOT_RAM_SAMPLE_SIZE: u32 = 64;
 const WARM_DISK_SAMPLE_SIZE: u32 = WARM_DISK_BLOCKS as u32;
 
 struct BenchTempDir;
@@ -237,16 +242,40 @@ impl WarmDiskFile {
     }
 }
 
+struct HotFilePool {
+    fixtures: [HotFile; HOT_RAM_FIXTURES],
+    next: Cell<usize>,
+}
+
+impl HotFilePool {
+    fn new() -> Self {
+        Self {
+            fixtures: std::array::from_fn(|_| HotFile::new()),
+            next: Cell::new(0),
+        }
+    }
+
+    fn next(&self) -> &HotFile {
+        let index = self.next.get();
+        self.next.set((index + 1) % self.fixtures.len());
+        &self.fixtures[index]
+    }
+}
+
 #[divan::bench(args = READ_BYTES, sample_size = HOT_RAM_SAMPLE_SIZE)]
 fn unshared_reads_hot(bencher: Bencher, len: u64) {
-    let hot = HotFile::new();
-    bencher.bench_local(|| HotFile::read(&hot.unshared, len));
+    let pool = HotFilePool::new();
+    bencher
+        .with_inputs(|| &pool.next().unshared)
+        .bench_local_values(|file| HotFile::read(file, len));
 }
 
 #[divan::bench(args = READ_BYTES, sample_size = HOT_RAM_SAMPLE_SIZE)]
 fn owner_reads_hot(bencher: Bencher, len: u64) {
-    let hot = HotFile::new();
-    bencher.bench_local(|| HotFile::read(&hot.through_owner, len));
+    let pool = HotFilePool::new();
+    bencher
+        .with_inputs(|| &pool.next().through_owner)
+        .bench_local_values(|file| HotFile::read(file, len));
 }
 
 #[divan::bench(args = READ_BYTES)]

@@ -1,0 +1,275 @@
+use super::*;
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn only_a_wire_reply_confirms_retirements_even_if_the_owner_refuses_the_read() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        let store = client.cache_store();
+        let policy = FetchRuns::default();
+        store.forget_path(b"old", crate::cache::storage::PathRetirement::All);
+        let before = socket_bytes(&client).0;
+        let long = vec![0; PathTable::MAX_PATH_LEN + 1];
+        assert_eq!(block_on(store.known_size(&long)), None);
+        for (path, size) in [(&long[..], 1), (&b"x"[..], MOST_READ_BYTES + 1)] {
+            assert!(
+                block_on(store.start_read(path, "v", size, 0..size, None, &policy))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(socket_bytes(&client).0, before);
+        assert_eq!(store.unconfirmed_retirements(), 1);
+
+        // Fill the owner's provisional versions for one path. The client still admits the read.
+        let owned = owner.cache_store();
+        let cache = owned.local_cache().unwrap();
+        let versions: Vec<_> = (0..64)
+            .map(|i| {
+                cache
+                    .resolve_provisional(b"x", Some(&format!("e{i}")), 1)
+                    .unwrap()
+                    .1
+                    .unwrap()
+            })
+            .collect();
+        assert!(
+            block_on(store.start_read(b"x", "overflow", 1, 0..1, None, &policy))
+                .unwrap()
+                .is_none()
+        );
+        assert!(socket_bytes(&client).0 > before);
+        assert_eq!(store.unconfirmed_retirements(), 0);
+        drop(versions);
+    });
+}
+
+#[test]
+fn forget_path_and_forget_all_paths_retire_owner_paths_in_wire_order_and_validate_bounds() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        use super::protocol::OwnedPathRetirement;
+
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (_a_bytes, a_meta) = put_file(&inner, &Path::from("a"), MIB);
+        let (_b_bytes, b_meta) = put_file(&inner, &Path::from("b"), 2 * MIB);
+        let owner = shared(&inner, &dir).build().unwrap();
+        assert_eq!(read_listed(&owner, &a_meta, 0..64).unwrap().len(), 64);
+        assert_eq!(read_listed(&owner, &b_meta, 0..64).unwrap().len(), 64);
+
+        let mut client = RawClient::admitted(&dir);
+        let a_tag = a_meta.e_tag.clone().unwrap();
+
+        // Non-matching scopes preserve `"a"`.
+        for non_matching in [
+            OwnedPathRetirement::OnlyETag("other".into()),
+            OwnedPathRetirement::ExceptETag(a_tag.clone().into()),
+            OwnedPathRetirement::ExceptVersion {
+                e_tag: a_tag.clone().into(),
+                size: MIB,
+            },
+        ] {
+            client.send(&ClientFrame::ForgetPath {
+                path: Box::from(&b"a"[..]),
+                scope: non_matching,
+            });
+            client.send(&ClientFrame::KnownSize {
+                call: 1,
+                path: Bytes::from_static(b"a"),
+            });
+            assert_eq!(
+                client.answer(),
+                OwnerFrame::KnownSize {
+                    call: 1,
+                    size: Some(MIB),
+                }
+            );
+        }
+
+        // Matching `OnlyETag` retires `"a"` ahead of a pipelined `KnownSize` in wire order.
+        client.send(&ClientFrame::ForgetPath {
+            path: Box::from(&b"a"[..]),
+            scope: OwnedPathRetirement::OnlyETag(a_tag.into()),
+        });
+        client.send(&ClientFrame::KnownSize {
+            call: 2,
+            path: Bytes::from_static(b"a"),
+        });
+        assert_eq!(
+            client.answer(),
+            OwnerFrame::KnownSize {
+                call: 2,
+                size: None,
+            }
+        );
+
+        // A retirement in the same batch bypasses the earlier start so it cannot publish `c`
+        // or coalesce onto a newer version.
+        let (_c_bytes, c_meta) = put_file(&inner, &Path::from("c"), 4096);
+        let batch = [
+            start_read(9, &c_meta, 0..4096).encode(),
+            ClientFrame::ForgetPath {
+                path: Box::from(&b"c"[..]),
+                scope: OwnedPathRetirement::All,
+            }
+            .encode(),
+            ClientFrame::KnownSize {
+                call: 3,
+                path: Bytes::from_static(b"c"),
+            }
+            .encode(),
+        ]
+        .concat();
+        client.socket.send(&batch).unwrap();
+        let first = client.answer();
+        let second = client.answer();
+        assert!([&first, &second].contains(&&OwnerFrame::Uncacheable { call: 900 }));
+        assert!([&first, &second].contains(&&OwnerFrame::KnownSize {
+            call: 3,
+            size: None
+        }));
+        client.send(&ClientFrame::EndRead { read: 9 });
+        assert_eq!(client.answer(), OwnerFrame::Ended { read: 9 });
+        client.send(&ClientFrame::KnownSize {
+            call: 4,
+            path: Bytes::from_static(b"c"),
+        });
+        assert_eq!(
+            client.answer(),
+            OwnerFrame::KnownSize {
+                call: 4,
+                size: None,
+            },
+            "ForgetPath after StartRead must prevent publishing c"
+        );
+
+        // `ForgetAllPaths` clears `"b"` as well.
+        client.send(&ClientFrame::ForgetAllPaths);
+        client.send(&ClientFrame::KnownSize {
+            call: 5,
+            path: Bytes::from_static(b"b"),
+        });
+        assert_eq!(
+            client.answer(),
+            OwnerFrame::KnownSize {
+                call: 5,
+                size: None,
+            }
+        );
+
+        // Raw `ForgetPath` exceeding `PathTable::MAX_PATH_LEN` or `MAX_ETAG_LEN` closes session.
+        client.send(&ClientFrame::ForgetPath {
+            path: vec![b'x'; PathTable::MAX_PATH_LEN + 1].into_boxed_slice(),
+            scope: OwnedPathRetirement::All,
+        });
+        assert!(client.closed());
+
+        let mut bad_etag = RawClient::admitted(&dir);
+        bad_etag.send(&ClientFrame::ForgetPath {
+            path: Box::from(&b"a"[..]),
+            scope: OwnedPathRetirement::OnlyETag("e".repeat(PathTable::MAX_ETAG_LEN + 1).into()),
+        });
+        assert!(bad_etag.closed());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn sync_forgets_probes_a_live_successor_during_read_backoff() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let first = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        drop(first);
+        wait_until(|| owner_gone(&client));
+        let holder = T4Caching::builder(inner.clone())
+            .with_memory_capacity(MIB)
+            .with_disk_file(dir.path().join("cache"), 8 * MIB)
+            .with_test_file_system(dir.file_system.clone())
+            .build()
+            .unwrap();
+        let store = client.cache_store();
+        store.forget_all_paths();
+        block_on(store.sync_forgets());
+        assert_eq!(store.unconfirmed_retirements(), 1);
+        drop(holder);
+
+        let successor = shared(&inner, &dir).build().unwrap();
+        let sibling = shared(&inner, &dir).build().unwrap();
+        let owned = successor.cache_store();
+        owned
+            .local_cache()
+            .unwrap()
+            .resolve(b"old", Some("v1"), 42)
+            .unwrap();
+        assert_eq!(block_on(sibling.cache_store().known_size(b"old")), Some(42));
+        assert_eq!(block_on(store.known_size(b"old")), None);
+        assert!(store.owner_connection().is_none());
+        block_on(store.sync_forgets());
+        assert_eq!(store.unconfirmed_retirements(), 0);
+        assert_eq!(block_on(sibling.cache_store().known_size(b"old")), None);
+    });
+}
+
+#[test]
+fn client_shutdown_replays_retirements_and_disconnects_from_the_successor() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let first = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        drop(first);
+        wait_until(|| owner_gone(&client));
+        let store = client.cache_store();
+        store.forget_path(b"old", crate::cache::storage::PathRetirement::All);
+        let successor = shared(&inner, &dir).build().unwrap();
+        let owned = successor.cache_store();
+        let cache = owned.local_cache().unwrap();
+        cache.resolve(b"old", Some("v1"), 42).unwrap();
+        cache.resolve(b"keep", Some("v2"), 84).unwrap();
+        block_on(client.shutdown()).unwrap();
+        assert!(store.owner_connection().is_none());
+        assert_eq!(cache.known_size(b"old"), None);
+        assert_eq!(cache.known_size(b"keep"), Some(84));
+        assert_eq!(block_on(store.known_size(b"keep")), None);
+        assert!(store.owner_connection().is_none());
+        #[cfg(feature = "shuttle")]
+        {
+            assert_eq!(store.unconfirmed_retirements(), 0);
+            wait_until(|| owned.live_sessions() == 0);
+        }
+        block_on(client.shutdown()).unwrap();
+        block_on(successor.shutdown()).unwrap();
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn concurrent_forget_during_takeover_applies_to_local_owner() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let first = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        drop(first);
+        wait_until(|| owner_gone(&client));
+        let store = client.cache_store();
+        store.forget_path(b"seed", crate::cache::storage::PathRetirement::All);
+        let forgetting = Arc::clone(&store);
+        let forgetter = crate::io::sync::thread::spawn(move || {
+            for _ in 0..8 {
+                forgetting.forget_all_paths();
+                crate::io::sync::cooperative_yield();
+            }
+        });
+        block_on(store.sync_forgets());
+        forgetter.join().unwrap();
+        block_on(store.sync_forgets());
+        assert!(store.local_cache().is_some(), "client took over ownership");
+        assert_eq!(store.unconfirmed_retirements(), 0);
+    });
+}

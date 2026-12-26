@@ -39,11 +39,36 @@ impl<T> PendingCompletion<T> {
         }
     }
 
-    pub(super) fn complete_taking_waker(mut self, result: Result<T>) -> Option<Waker> {
+    fn complete_taking_waker(mut self, result: Result<T>) -> Option<Waker> {
         self.relay = None;
         self.completion
             .take()
             .and_then(|completion| completion.complete_taking_waker(result))
+    }
+}
+
+impl PendingReadCompletion {
+    pub(super) fn complete_read(
+        self,
+        buf: AlignedBuf,
+        result: Result<usize>,
+        read_wakers: Option<&mut Vec<Waker>>,
+    ) {
+        // Release a failed read's buffer before the caller can observe the error.
+        let result = match result {
+            Ok(done) => Ok((buf, done)),
+            Err(err) => {
+                drop(buf);
+                Err(err)
+            }
+        };
+        if let Some(batch) = read_wakers {
+            if let Some(waker) = self.complete_taking_waker(result) {
+                batch.push(waker);
+            }
+        } else {
+            self.complete(result);
+        }
     }
 }
 
@@ -118,7 +143,7 @@ impl<T> TaskCompletion<T> {
         }
     }
 
-    pub(super) fn complete_taking_waker(&self, result: Result<T>) -> Option<Waker> {
+    pub(crate) fn complete_taking_waker(&self, result: Result<T>) -> Option<Waker> {
         match std::mem::replace(
             &mut *self
                 .inner
@@ -252,37 +277,18 @@ impl WorkerRequest {
         }
     }
 
-    pub(super) fn fail(self, err: Error) {
+    pub(super) fn fail(self, err: Error, read_wakers: Option<&mut Vec<Waker>>) {
         match self {
             Self::Read {
                 buf, completion, ..
             } => {
-                drop(buf);
-                completion.complete(Err(err));
+                completion.complete_read(buf, Err(err), read_wakers);
             }
             Self::Write {
                 writes, completion, ..
             } => {
                 drop(writes);
                 completion.complete(Err(err));
-            }
-        }
-    }
-
-    pub(super) fn fail_taking_read_waker(self, err: Error) -> Option<Waker> {
-        match self {
-            Self::Read {
-                buf, completion, ..
-            } => {
-                drop(buf);
-                completion.complete_taking_waker(Err(err))
-            }
-            Self::Write {
-                writes, completion, ..
-            } => {
-                drop(writes);
-                completion.complete(Err(err));
-                None
             }
         }
     }
@@ -299,29 +305,40 @@ impl WorkerRequest {
     fn send(
         mut self,
         tx: &mpsc::Sender<Self>,
-        #[cfg(feature = "simulation")] sim: Option<&crate::sim::SimWorkerNotify>,
+        #[cfg(feature = "simulation")] sim: Option<&dyn SimTaskNotify>,
     ) -> Result<()> {
         #[cfg(feature = "simulation")]
         let op_count = self.op_count();
         #[cfg(feature = "simulation")]
         if let Some(sim) = sim {
-            self.set_submission_seq(sim.reserve_submission_seqs(op_count));
+            self.set_submission_seq(sim.reserve_send(op_count));
         }
         #[cfg(not(feature = "simulation"))]
         let _ = &mut self;
-        tx.send(self).map_err(|_| Error::worker_disconnected())?;
-        #[cfg(feature = "simulation")]
-        if let Some(sim) = sim {
-            sim.on_send(op_count);
-        }
-        Ok(())
+        tx.send(self).map_err(|_| {
+            #[cfg(feature = "simulation")]
+            if let Some(sim) = sim {
+                sim.cancel_send(op_count);
+            }
+            Error::worker_disconnected()
+        })
     }
 }
+
+#[cfg(feature = "simulation")]
+pub(crate) trait SimTaskNotify: Send + Sync {
+    fn reserve_send(&self, op_count: usize) -> u64;
+    fn cancel_send(&self, op_count: usize);
+    fn auto_drain_io_if_enabled(&self);
+}
+
+#[cfg(feature = "simulation")]
+pub(crate) type SimTaskHandle = std::sync::Arc<dyn SimTaskNotify>;
 
 struct WorkerTask<T> {
     completion: Option<Arc<TaskCompletion<T>>>,
     #[cfg(feature = "simulation")]
-    sim: Option<crate::sim::SimWorkerNotify>,
+    sim: Option<SimTaskHandle>,
 }
 
 impl<T> WorkerTask<T> {
@@ -336,14 +353,14 @@ impl<T> WorkerTask<T> {
     fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
         relay: Option<Arc<WakerRelay>>,
-        #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
+        #[cfg(feature = "simulation")] sim: Option<SimTaskHandle>,
         make_request: impl FnOnce(PendingCompletion<T>) -> WorkerRequest,
     ) -> Result<Self> {
         let completion = Arc::new(TaskCompletion::new());
         make_request(PendingCompletion::new(Arc::clone(&completion), relay)).send(
             tx,
             #[cfg(feature = "simulation")]
-            sim.as_ref(),
+            sim.as_deref(),
         )?;
         Ok(Self {
             completion: Some(completion),
@@ -405,7 +422,7 @@ impl FileReadTask {
     pub(crate) fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
         relay: Option<Arc<WakerRelay>>,
-        #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
+        #[cfg(feature = "simulation")] sim: Option<SimTaskHandle>,
         buf: AlignedBuf,
         at: FilePosition,
     ) -> Result<Self> {
@@ -443,7 +460,7 @@ impl FileWriteTask {
     /// Sends now, not on first poll, so the channel's order is the callers', not the poll order.
     pub(crate) fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
-        #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
+        #[cfg(feature = "simulation")] sim: Option<SimTaskHandle>,
         writes: Vec<PageWrite>,
     ) -> Result<Self> {
         Ok(Self(WorkerTask::submit(
@@ -598,42 +615,11 @@ mod tests {
 
 #[cfg(all(loom, test, not(feature = "shuttle")))]
 mod loom_tests {
+    use super::*;
+    use crate::io::waker_relay::loom_tests::CountingWaker;
+    use loom::thread;
     use std::io::ErrorKind;
     use std::sync::Arc as StdArc;
-    use std::task::Wake;
-
-    use loom::sync::atomic::{AtomicUsize, Ordering};
-    use loom::thread;
-
-    use super::*;
-
-    struct CountingWaker {
-        wakes: AtomicUsize,
-    }
-
-    impl CountingWaker {
-        fn new() -> (StdArc<Self>, Waker) {
-            let tracker = StdArc::new(Self {
-                wakes: AtomicUsize::new(0),
-            });
-            let waker = Waker::from(StdArc::clone(&tracker));
-            (tracker, waker)
-        }
-
-        fn wakes(&self) -> usize {
-            self.wakes.load(Ordering::Acquire)
-        }
-    }
-
-    impl Wake for CountingWaker {
-        fn wake(self: StdArc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &StdArc<Self>) {
-            self.wakes.fetch_add(1, Ordering::AcqRel);
-        }
-    }
 
     #[test]
     fn loom_poll_waker_replacement_races_complete_without_lost_wakeup() {

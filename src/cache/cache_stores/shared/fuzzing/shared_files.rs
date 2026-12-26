@@ -13,7 +13,7 @@ use crate::io::sync::Arc;
 
 /// Each byte is a function of its path and offset, so that a client lands a fetch's true bytes
 /// knowing only its range, whichever version it named.
-pub(super) struct SharedFiles {
+pub(in crate::cache) struct SharedFiles {
     store: Arc<InMemory>,
     metas: Vec<ObjectMeta>,
     /// Each file's, made once: a read is checked against a slice of them.
@@ -31,7 +31,7 @@ impl SharedFiles {
     ];
     const READ_BY_BOTH: usize = 2;
 
-    pub(super) fn put() -> Self {
+    pub(in crate::cache) fn put() -> Self {
         let store = Arc::new(InMemory::new());
         let (metas, bytes) = Self::FILES
             .iter()
@@ -50,7 +50,7 @@ impl SharedFiles {
         }
     }
 
-    pub(super) fn store(&self) -> Arc<dyn ObjectStore> {
+    pub(in crate::cache) fn store(&self) -> Arc<dyn ObjectStore> {
         Arc::clone(&self.store) as Arc<dyn ObjectStore>
     }
 
@@ -76,7 +76,7 @@ impl SharedFiles {
         }
     }
 
-    pub(super) fn read_by_both(&self) -> &[ObjectMeta] {
+    pub(in crate::cache) fn read_by_both(&self) -> &[ObjectMeta] {
         &self.metas[..Self::READ_BY_BOTH]
     }
 
@@ -91,7 +91,7 @@ impl SharedFiles {
     }
 
     /// Whether `read` is the bytes of `meta`'s file over `range`.
-    pub(super) fn hold(&self, meta: &ObjectMeta, range: Range<u64>, read: &[u8]) -> bool {
+    pub(in crate::cache) fn hold(&self, meta: &ObjectMeta, range: Range<u64>, read: &[u8]) -> bool {
         let file = (self.metas.iter())
             .position(|held| held.location == meta.location)
             .expect("a file the store holds");

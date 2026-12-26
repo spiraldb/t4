@@ -45,32 +45,33 @@ pending disk writes and seal the log (`AppendState::Sealed`).
    It advances `next_id` past every `Path` entry so version IDs never repeat
    within a cache lifecycle (`03-cache.md`, decision 5).
 
-3. **Disk writes run in ordered batches, one batch at a time.** `PendingDisk`
-   queues memory victims and landed disk buffers for background batching
-   (decision 9). Each batch executes in a fixed four-step order:
-   1. Allocate disk chunks (evicting existing disk chunks if needed).
-   2. Prune unreferenced pending path entries (`flush_for_batch`) and append
-      a record containing all pending `Free` and `Path` entries before
-      writing any chunk.
-   3. Submit all chunk writes for the batch and await completion.
-   4. Publish each written chunk to the index and queue its `Add` entry.
-      Those `Add` entries flush with the next batch's record, or at
-      compaction or shutdown. Steady-state overhead stays at one `write()`
-      per batch.
+3. **The disk writer records a path at its first disk write.** The
+   live path directory and the log share a version ID. Only the log tracks
+   disk ownership. A version that stays in RAM adds no `Path` record.
 
-   This ordering guarantees that the log names a chunk only after its data
-   write completes and emits `Free` before any chunk is overwritten. When a
-   local mutation (`put`, `delete`, `forget_path`, or `replace_for_write`)
-   retires a version tracked by the log while `Free` records are pending
-   (whether freed at retirement or during an earlier promotion or disk
-   eviction), `PersistenceLog` flushes pending `Free` records to the OS page
-   cache (`write_pending()`, without `fsync`) before returning, so a same-boot
-   `SIGKILL` or shared-owner takeover never resurrects retired disk blocks;
-   cold writes and memory-only workloads emit no `Free` and issue no syscall.
-   Failed writes and blocks already cached by a racing fetch emit no `Add` and
-   need no `Free`. `Tiers::commit_provisional`, `Tiers::resolve_for_write`, and
-   `Tiers::resolve_fresh_write` queue `Path` entries under the same append lock
-   that `Add` entries take, so no `Add` can precede its `Path`.
+   The writer processes one batch at a time.
+
+   1. The writer allocates chunks and evicts disk blocks as necessary.
+   2. Under the log lock, the writer looks up each unknown ID in `PathTable`.
+      It discards blocks for absent IDs. It queues a `Path` for each new
+      ID and flushes all pending records before any chunk overwrite.
+   3. The writer submits the data writes and waits for completion.
+   4. Under the same log lock, the writer checks each ID again. It publishes
+      each successful, live block and queues its `Add`. The next batch,
+      compaction, or shutdown flushes these entries.
+
+   FIFO eviction removes a path from `PathTable`. The log still knows the
+   ID, so later blocks can use it. A read or ordinary write with the same
+   path, ETag, and size restores the ID from the log.
+
+   Each path has at most one live ID in the log. A new commit retires all
+   other IDs for the path, even if the replacement stays in RAM. A fresh
+   write always allocates a new ID. Retirement includes IDs that FIFO
+   eviction removed from the directory.
+
+   Retirement flushes all pending `Free` records for a known ID to the OS
+   page cache before it returns. This includes earlier frees from promotion
+   or eviction. A same-boot restart cannot restore those retired blocks.
 
 4. **Appends never call `fsync`.** After a process dies, the OS page cache
    retains appended log bytes, and completed direct-I/O chunk writes are
@@ -83,6 +84,11 @@ pending disk writes and seal the log (`AppendState::Sealed`).
    ordering in decision 3. The log header therefore records the host boot UUID
    (`/proc/sys/kernel/random/boot_id` on Linux, `kern.bootsessionuuid` on
    macOS). Opening a cache replays the log only if the boot ID matches.
+
+   Sync-free appends require the kernel page cache for the mounted filesystem
+   to survive process exit within one `boot_id`. A forced filesystem shutdown
+   or journal abort can discard dirty pages without a reboot. The guarantee
+   excludes these events.
 
    After any host reboot (planned or unplanned), the cache starts cold. Desktop
    hosts such as Studio terminate without dropping the cache
@@ -116,11 +122,16 @@ pending disk writes and seal the log (`AppendState::Sealed`).
      against the worker. In simulation mode (`--features simulation`), `Drop`
      simulates process termination and skips draining and flushing. Only
      `shutdown().await` performs a clean shutdown in simulation mode.
-   - **Startup rebase:** When a new cache opens and replays a valid log, it
-     writes a fresh base file stamped with the current boot ID (`<log>.tmp`
-     renamed over `<log>`) before writing any chunk. When replay fails or no
-     log exists, it claims the cache files with a new owner ID (decision 13)
-     and writes an empty base.
+   - **Startup rebase.** Each build checks the log against the old owner
+     stamps under the file locks. It then stamps all files with one fresh
+     owner ID, even after a warm restart, writes the valid block locations
+     (or an empty base) under that ID to `<log>.tmp`, and renames `<log>.tmp`
+     over `<log>` before any chunk can be reused. An offline copy or hard link
+     of a previous build's log retains the old ID and can no longer claim
+     reused chunks (copying or hard-linking `<log>` while the cache is running
+     violates exclusive file ownership). If the process dies or `<log>.tmp`
+     fails to publish between `claim` and `rename`, the old `<log>` mismatches
+     the new owner stamp and the next build falls back to a cold start.
 
 7. **Replay enforces strict format and Verus-verified chunk invariants.**
    `LogBase::FORMAT = 2` (`b"t4 disk\n"`) and `DiskLog::FORMAT = 2`
@@ -138,9 +149,9 @@ pending disk writes and seal the log (`AppendState::Sealed`).
    - Base and record decoding enforce `PathTable::MAX_PATH_LEN` (`1024`
      bytes), `PathTable::MAX_ETAG_LEN` (`1024` bytes), valid UTF-8 ETags,
      ascending unique paths in `LogBase`, and valid block ranges.
-   - `ReplayChunks` (verified end-to-end by Verus) enforces version-ID
-     monotonicity. It rejects any `Add` targeting an occupied chunk or
-     unknown version and any `Free` targeting a free chunk.
+   - `ReplayChunks` keeps `next_id` above all recorded IDs.
+     Replay rejects an `Add` for an occupied chunk or an unknown version.
+     It rejects a `Free` for a free chunk.
    - Startup replay (`DiskLog::replay`) stops before a truncated final record
      header or body because `SIGKILL` can tear the final append. Any checksum
      mismatch, zero length, unknown entry tag, or invariant violation triggers
@@ -148,13 +159,14 @@ pending disk writes and seal the log (`AppendState::Sealed`).
      prefix is unsafe because the corrupt record or a later record might hold
      a `Free` entry for an overwritten chunk.
 
-8. **Online compaction bounds log size and tracked paths.** Without
-   compaction, writing 100 MiB/s for a month would accumulate ~6 GiB of log
-   records. Each MiB written adds ~25 bytes, and each new version adds ~150
-   bytes. Between disk-writer batches (and during path retirement when the
-   disk writer has no queued or active batch), under the append lock,
-   `PersistenceLog::compact_if_needed` rebases the log whenever any of three
-   triggers fires:
+8. **The disk writer compacts the live log.** The writer checks the
+   thresholds between batches. If retirement crosses a threshold, it
+   requests compaction and wakes the writer. The writer drains partial
+   batches and can compact an empty queue before shutdown. Only the writer
+   rewrites the live log under the append lock.
+
+   Any of these conditions triggers compaction.
+
    - `appended_bytes >= max_log_bytes.max(base_bytes)` (`max_log_bytes`
      defaults to `64 MiB`, `CacheBuilder::DEFAULT_MAX_LOG_BYTES`). Taking
      `max(base_bytes)` amortizes base rewrites against appended records.
@@ -166,24 +178,17 @@ pending disk writes and seal the log (`AppendState::Sealed`).
      small relative to a block-heavy base, this bound takes precedence over
      `base_bytes` amortization.
 
-   Between flushes, `LogChanges::record_path` prunes unreferenced pending
-   path entries in memory (`prune_unreferenced_pending`). Pruning runs
-   whenever `pending.len()` reaches `next_prune_len`, which expands
-   geometrically from `pending_allowance` (clamped to `64..=4096`).
+   The writer flushes pending entries and checks the file length against
+   `base_bytes + appended_bytes`. It calls `DiskLog::replay_complete`,
+   which rejects a torn tail. It writes `<log>.tmp` and checks that
+   `<log>` still names the open file. It renames `<log>.tmp` over `<log>`.
+   The cache must own both paths exclusively because POSIX `rename` cannot
+   check the destination identity atomically.
 
-   Compaction flushes pending entries, checks the exact file length
-   `base_bytes + appended_bytes` on the open descriptor, and runs
-   `DiskLog::replay_complete` (rejecting any torn tail). It writes
-   `<log>.tmp` and checks that `<log>` still resolves to the open
-   descriptor's identity. It then renames `<log>.tmp` over `<log>` and
-   retires omitted versions from `PathTable` under the same lock. Because
-   POSIX `rename` has no destination compare-and-swap, the running cache must
-   exclusively own `<log>` and `<log>.tmp`.
-
-   Pre-compaction victims or landings belonging to retired versions are
-   discarded rather than written. Any compaction error calls `mark_failed()`
-   (truncating the open `<log>` descriptor to zero bytes) and closes disk
-   writes so subsequent mutations cannot resurrect retired blocks on restart.
+   The new base contains only versions with disk blocks. Compaction leaves
+   `PathTable` and provisional reads intact. A later disk write can record
+   an omitted ID again. A compaction error invalidates the log and closes
+   disk writes.
    On a length mismatch, destination swap, or corrupt live log, compaction also
    clears leading cache-file owner stamps
    (`CacheFileOwner::clear_leading_owners`).
@@ -220,13 +225,12 @@ pending disk writes and seal the log (`AppendState::Sealed`).
     persistence log. Clients keep no log. The next owner replays the log on
     takeover (`11-shared-mode.md`, decision 7).
 
-11. **Replay forbids version ID reuse, while a fresh start may reuse lost
-    IDs.** A `Path` entry may replace an existing path in record order.
-    Replay still forbids reusing any version ID already present in the base
-    or earlier records, or any ID below the base's `next_id`. IDs wasted by
-    racing resolves or lost to a `SIGKILL` may be allocated again after a
-    restart. Version IDs are scoped to one cache instance
-    (`11-shared-mode.md`, decision 7).
+11. **Replay rejects duplicate IDs.** Every base ID must be below
+    `base.next_id`. A later `Path` can name any unused ID below
+    `FileVersionId::LIMIT`. For example, a RAM victim can reach disk
+    after compaction records a higher ID. Replay advances `next_id` to
+    the maximum of its current value and the new ID plus one.
+    A restart can reuse IDs that never reached the log.
 
 12. **Persistence fails closed on any log error.** Any failed log append
     latches `AppendState::Failed`, clears pending metadata, invalidates `<log>`,
@@ -247,14 +251,14 @@ pending disk writes and seal the log (`AppendState::Sealed`).
     `CacheFileOwner::PAGE + chunks_per_file * 1 MiB`:
     - **Leading owner page (offset 0, 4 KiB):** The page starts with a
       24-byte stamp `[b"t4 owner", owner_id]` where `owner_id` is 16 random
-      bytes. Any cold build stamps fresh owners on all files before writing
-      any chunk and records each file's owner in `LogBase`.
+      bytes. Each build records the new ID in the owner pages and in
+      `LogBase` if persistence is active.
     - **At open:** After taking `flock`, `CacheFiles::open_file` verifies that
       each pathname still resolves to the locked inode and fails `build` if the
       path was replaced during open. If every file has length at least
       `expected_len` and matches the `LogBase` owner stamp on its leading page
-      (`CacheFileOwner::of`), replay proceeds; otherwise the cache claims all
-      files with a fresh owner and starts cold.
+      (`CacheFileOwner::of`), replay proceeds. Otherwise the cache starts cold.
+      Both paths rotate the owner ID before chunk reuse (decision 6).
     - **While open:** The running cache (or shared-mode owner) must exclusively
       own its cache files. No other process may write, truncate, or replace
       them while open: `t4` does not detect external modifications at runtime.
@@ -345,14 +349,14 @@ files. Stage 2 removed those syncs.
 |---|---|---|
 | `src/cache/storage/persistence/mod.rs` | `LogBase` format 2 encoding and strict decoding | 2, 7 |
 | `src/cache/storage/persistence/log/` | `DiskLog` format 2 framing, `BootId`, record replay, Verus-verified `ReplayChunks` | 5, 7, 11 |
-| `src/cache/storage/persistence/log_file.rs` | `PersistenceLog`, `BasePaths`, pending-path pruning, online compaction, `finish_and_seal`, `mark_failed` | 6, 8, 12 |
+| `src/cache/storage/persistence/log_file.rs` | `PersistenceLog`, `BasePaths`, disk path registration, online compaction, `finish_and_seal`, `mark_failed` | 6, 8, 12 |
 | `src/cache/storage/persistence/replay_oracle.rs` | `CommittedLogPrefixes` and mutation oracle for fuzzing and unit tests | 7 |
-| `src/cache/storage/disk/owner.rs` | Leading 4 KiB owner-page stamp (`CacheFileOwner`) | 13 |
+| `src/cache/storage/cache_file_owner.rs` | Leading 4 KiB owner-page stamp (`CacheFileOwner`) | 13 |
 | `src/cache/storage/disk/headroom.rs` | `DriveHeadroom` amortized `fstatvfs` checks and atomic batch space reservations | 13 |
-| `src/cache/storage/disk/cache_files.rs` | `CacheFiles` open/replay/claim flow and startup pathname/owner verification | 6, 13, 14 |
-| `src/cache/storage/cache_store/restart.rs` | `Tiers::restore`, `ObjectCache::shutdown`, `Drop` drain and failure latching | 6, 12 |
-| `src/cache/storage/cache_store/disk_writer/` | `PendingDisk`, `t4-disk-writer`, lazy `t4-disk-waker`, `LandedBlock` | 3, 9 |
-| `src/cache/storage/cache_store/eviction.rs` | `write_disk_batch`, log ordering, batch headroom reservations, and per-chunk eviction (`evict_disk_reader`) | 3, 12, 13 |
+| `src/cache/storage/disk/cache_files.rs` | `CacheFiles` open/replay/claim flow, chunk-and-log lifecycle lockstep, and startup pathname/owner verification | 6, 12, 13, 14 |
+| `src/cache/storage/cache_store/mod.rs` | `Tiers::restore_blocks`, `ObjectCache::shutdown`, and path/version retirement | 6, 12 |
+| `src/cache/storage/cache_store/disk_writer/` | `PendingDisk`, `t4-disk-writer`, lazy `t4-disk-waker`, `LandedBlock`, `write_disk_batch` (`batch.rs`), and `Drop` drain | 3, 6, 9, 12, 13 |
+| `src/cache/storage/cache_store/publication.rs` | Unified block publication and per-chunk eviction (`evict_disk_reader`) | 3, 12 |
 | `src/cache/t4_caching/shutdown_tests.rs` | Multi-waker and writer-panic teardown tests for `shutdown().await` and `Drop` | 6, 9, 12 |
 | `tests/simulation_dst.rs` | Seeded deterministic crash, torn-write, compaction-fault, and reboot tests (`14-simulation-and-verification.md`) | 5, 7, 8, 13 |
 | `bench/src/bin/disk_restart.rs`, `bench/disk_restart/` | Restart and log-replay benchmark | Measurements |

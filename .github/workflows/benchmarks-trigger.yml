@@ -1,8 +1,7 @@
 # Polls `main` once per day (06:17 UTC) and once per week (Sunday 07:17 UTC) to dispatch
 # `benchmarks.yml` with both parent/last-green `compare_base` and same-host `anchor_ref=latest-release`
 # cumulative drift protection. Transient infra failures on `main` are retried on the next schedule
-# tick instead of permanently suppressing daily verification, while `last_sha` never advances past
-# a failed run.
+# tick. A reachable `v*` release sets a floor for `compare_base` even after a failed run.
 
 name: Benchmarks Trigger
 
@@ -34,6 +33,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
       - name: Dispatch benchmarks if main moved or needs cumulative release-anchor check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -118,6 +122,17 @@ jobs:
             return 1
           }
 
+          git fetch --tags --force origin main
+          release_tag="$(git describe --tags --abbrev=0 --match 'v*' "${head_sha}" 2>/dev/null || true)"
+          release_sha=""
+          if [[ -n "${release_tag}" ]]; then
+            release_sha="$(git rev-parse --verify --quiet "${release_tag}^{commit}" || true)"
+          fi
+          if [[ "${release_sha}" == "${head_sha}" ]]; then
+            echo "main HEAD ${head_sha} is already at latest release ${release_tag}; skipping self-comparison."
+            exit 0
+          fi
+
           if [[ "${mode}" == "anchor" ]]; then
             anchor_done="$(find_successful_sha "${anchor_full_suite_filter}" "${head_sha}")"
             if [[ -n "${anchor_done}" ]]; then
@@ -143,6 +158,12 @@ jobs:
           last_sha="$(find_successful_sha "${paired_full_suite_filter}" "" "${head_sha}")"
           if [[ -z "${last_sha}" ]]; then
             last_sha="$(find_successful_sha "${any_gated_full_suite_filter}" "" "${head_sha}")"
+          fi
+
+          if [[ -n "${release_sha}" && "${last_sha}" != "${release_sha}" ]] &&
+             { [[ -z "${last_sha}" ]] || git merge-base --is-ancestor "${last_sha}" "${release_sha}" 2>/dev/null; }; then
+            echo "Clamp last_sha ${last_sha:-<none>} forward to latest release ${release_tag} (${release_sha})."
+            last_sha="${release_sha}"
           fi
 
           # Daily mode: when a prior reference `last_sha` exists, require a commit-over-commit

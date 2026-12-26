@@ -269,6 +269,30 @@ impl RestartBench {
         Ok(())
     }
 
+    /// Drain fill writeback outside both timers while keeping clean pages warm for replay.
+    fn quiesce_fill_writes(&self) -> Result<(), Error> {
+        let log = self.log_path();
+        for path in self.cache_files.iter().chain([&log]) {
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            file.sync_all()?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+
+                // Drain filesystem journal work before the first timed log rename.
+                // SAFETY: `file` owns a valid open descriptor for the duration of the call.
+                if unsafe { libc::syncfs(file.as_raw_fd()) } == -1 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn build_with<P: PlacementPolicy + 'static>(
         &self,
         policy: impl FnOnce(TierSizes) -> P + Send + 'static,
@@ -513,6 +537,9 @@ impl RestartBench {
             let start = Instant::now();
             drop(cache);
             let dropped = start.elapsed();
+            if restart == 1 {
+                self.quiesce_fill_writes()?;
+            }
             let log_bytes = self.log_bytes();
             if restart == 1 && self.churn_blocks > 0 {
                 self.verify_churn_fill()?;
@@ -671,6 +698,37 @@ mod tests {
             "/tmp/o.csv",
         ]);
         assert_eq!(shorthand.effective_churn_blocks(), 8);
+    }
+
+    #[tokio::test]
+    async fn multi_directory_replay_quiesces_and_rebases_without_refetches() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let args = test_args(
+            vec![first.path().to_owned(), second.path().to_owned()],
+            4,
+            2,
+        );
+        let bench = Arc::new(RestartBench::new(&args));
+        let mut rows = Vec::new();
+        bench
+            .run(args.restarts, args.in_flight, |row| {
+                rows.push(row);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].restart, "first");
+        assert_eq!(rows[1].restart, "1");
+        assert_eq!(rows[2].restart, "2");
+        assert_eq!(rows[3].restart, "no-log");
+        assert!(rows[1].log_bytes > rows[2].log_bytes);
+        assert!(rows[2].log_bytes > 0);
+        assert_eq!(rows[1].gets_after_build, 0);
+        assert_eq!(rows[2].gets_after_build, 0);
+        assert_eq!(rows[3].gets_after_build, 1);
     }
 
     #[tokio::test]

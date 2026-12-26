@@ -4,10 +4,7 @@ use std::task::Wake;
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
-use rustix::event::{PollFd, PollFlags, Timespec};
-
 use crate::cache::cache_stores::shared::protocol::FrameSocket;
-use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 use crate::io::sync::atomic::{AtomicBool, Ordering};
 
 struct BellLatch {
@@ -73,51 +70,18 @@ impl SessionWaker {
         poll_incoming: bool,
         wait_limit: Option<Duration>,
     ) -> io::Result<bool> {
-        let socket_flags = if poll_incoming {
-            PollFlags::IN
-        } else {
-            // Darwin XNU ignores descriptors polled with empty `events`; `POLLHUP` wakes on peer
-            // closure on both Linux and macOS without waking on unread bytes while backpressured.
-            PollFlags::HUP
-        };
-        let mut ready = [
-            PollFd::new(socket, socket_flags),
-            PollFd::new(&self.bell, PollFlags::IN),
-        ];
-        let now = Timespec::default();
-        let woke = !self.idle.load(Ordering::Relaxed)
-            && SpinWait::BEFORE_SLEEP.until(|| Self::poll(&mut ready, &now))?;
-        let timed_out = if !woke {
-            let timeout = match wait_limit {
-                Some(limit) if limit < FrameSocket::RECHECK => Timespec {
-                    tv_sec: limit.as_secs().try_into().expect("smaller than RECHECK"),
-                    tv_nsec: limit.subsec_nanos().into(),
-                },
-                _ => FrameSocket::recheck(),
-            };
-            !Self::poll(&mut ready, &timeout)?
-        } else {
-            false
-        };
+        let spin_first = !self.idle.load(Ordering::Relaxed);
+        let (timed_out, bell_ready, socket_ready) =
+            socket.poll_with_wake(&self.bell, poll_incoming, spin_first, wait_limit)?;
         self.idle.store(timed_out, Ordering::Relaxed);
-        let [socket, bell] = ready.map(|ready| !ready.revents().is_empty());
-        if bell {
+        if bell_ready {
             // A bell drained whenever it rang never holds a byte when it hasn't: no spin.
             let mut rung = [0; 64];
             while matches!((&self.bell).read(&mut rung), Ok(read) if read > 0) {}
         }
         // Wakes from here on ring again; those before are the session's to run next.
         self.latch.rearm();
-        Ok(socket)
-    }
-
-    fn poll(ready: &mut [PollFd<'_>], timeout: &Timespec) -> io::Result<bool> {
-        loop {
-            match rustix::event::poll(ready, Some(timeout)) {
-                Err(rustix::io::Errno::INTR) => {}
-                polled => return Ok(polled? > 0),
-            }
-        }
+        Ok(socket_ready)
     }
 }
 

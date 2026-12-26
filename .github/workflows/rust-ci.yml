@@ -66,6 +66,19 @@ jobs:
       - name: Check on pinned stable Rust
         run: cargo check --locked -p t4 --all-targets
 
+      - name: Check tests in the published crate
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          rm -rf target/package
+          cargo package --locked --allow-dirty --no-verify -p t4
+          unpacked=$(mktemp -d)
+          tar -xzf "target/package/t4-${version}.crate" -C "$unpacked" --strip-components=1
+          CARGO_TARGET_DIR="$PWD/target" cargo check --manifest-path "$unpacked/Cargo.toml" --tests --locked
+          CARGO_TARGET_DIR="$PWD/target" cargo check --manifest-path "$unpacked/Cargo.toml" --no-default-features --tests --locked
+
+      - name: Run deslop-please
+        run: nix build -L .#deslop
+
   # Runs on PRs, merge_group batches, and `push` to `main` so batched merges cannot break macOS.
   # Loom and Verus proofs are OS-independent and run in `ci` on Linux.
   macos:
@@ -195,7 +208,7 @@ jobs:
           run_miri_profile default
           run_miri_profile simulation --features simulation
 
-  # The only job that compiles bench, ephyra and fuzz. A new lockfile makes it build DataFusion and
+  # The workspace job compiles bench, ephyra and fuzz. A new lockfile makes it build DataFusion and
   # Vortex, so it checks only when the PR changes a manifest, the lockfile, a crate's source,
   # the flake or the CI files.
   workspace:
@@ -240,7 +253,7 @@ jobs:
         if: steps.paths.outputs.changed
         uses: ./.github/actions/nix
 
-      - name: Check every crate and target, and run the ephyra tests
+      - name: Check every crate and target, and run query-bench, non-io_uring, and ephyra tests
         if: steps.paths.outputs.changed
         run: nix build -L .#workspace
 
@@ -259,7 +272,7 @@ jobs:
         include:
           - os: ubuntu-latest
             dependencies: >-
-              .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
+              .#deslop-please .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
               .#loom.cargoArtifacts .#workspace.cargoArtifacts .#bench-smoke.cargoArtifacts
               .#devShells.x86_64-linux.miri.inputDerivation
           # macOS only runs tests, clippy, and shuttle (which shares clippy's cargoArtifacts);

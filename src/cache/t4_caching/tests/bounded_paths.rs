@@ -218,8 +218,7 @@ fn bounded_path_table_and_known_files_under_churn_and_discard_compaction() {
 
         let payload = file_bytes(4096, 17);
 
-        // 1. High path churn under Admit::Discard (zero disk block writes): PathTable, KnownFiles,
-        // and PersistenceLog's pending / known_versions all stay bounded and wake DiskWriter.
+        // Discarded reads use bounded metadata and leave the log empty.
         for i in 0..160usize {
             let path = Path::from(format!("discard-churn/object-{i:04}.parquet"));
             put(inner.as_ref(), &path, &payload);
@@ -231,11 +230,7 @@ fn bounded_path_table_and_known_files_under_churn_and_discard_compaction() {
         let cache_store = store.cache_store();
         let owned = cache_store.owned().unwrap();
         owned.wait_for_disk_writes();
-        let (pending_len, known_versions_len) = owned.pending_log_metadata_counts();
-        assert!(
-            pending_len < 68 && known_versions_len < 68,
-            "unreferenced discarded paths must prune in RAM: pending={pending_len}, known={known_versions_len}"
-        );
+        assert_eq!(owned.pending_log_metadata_counts(), (0, 0));
 
         // 2. Repeated local put/delete forget churn keeps KnownFiles queue O(capacity).
         let hot = Path::from("forget-churn");
@@ -301,6 +296,35 @@ fn bounded_path_table_and_known_files_under_churn_and_discard_compaction() {
 }
 
 #[test]
+fn warm_handle_misses_after_fifo_eviction_and_store_overwrite() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let store = dir
+            .builder(&inner)
+            .with_max_tracked_paths(1)
+            .build()
+            .unwrap();
+        let path = Path::from("a");
+        let other = Path::from("b");
+        let bytes = file_bytes(4096, 1);
+        put(inner.as_ref(), &path, &bytes);
+        put(inner.as_ref(), &other, &bytes);
+        let handle = block_on(store.open(&path)).unwrap();
+        assert_eq!(block_on(handle.read(0..4096, None)).unwrap(), bytes);
+        assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
+        assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
+        assert_eq!(get_range(&store, &other, 0..4096), bytes);
+        put(inner.as_ref(), &path, &file_bytes(4096, 2));
+        assert_eq!(handle.try_read_memory(0..4096), None);
+        assert!(matches!(
+            block_on(handle.read(0..4096, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+    });
+}
+
+#[test]
 fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let dir = CacheDirectory::new();
@@ -324,9 +348,13 @@ fn bounded_local_overwrite_eviction_stale_open_listed_and_epoch_protection() {
         put(inner.as_ref(), &path_b, &b_bytes);
         assert_eq!(get_range(&store, &path_a, 0..4096), a1_bytes);
 
+        let original = block_on(store.open(&path_a)).unwrap();
+        assert_eq!(original.try_read_memory(0..64), Some(a1_bytes.slice(0..64)));
+
         // Overwrite A -> A2 through `T4Caching`, cache Verified(A2) via HEAD(A), then evict A2
         // from KnownFiles via HEAD(B) under cap 1.
         block_on(store.put(&path_a, a2_bytes.clone().into())).unwrap();
+        assert_eq!(original.try_read_memory(0..64), None);
         let meta_a2 = block_on(store.head(&path_a)).unwrap();
         assert_ne!(meta_a1.e_tag, meta_a2.e_tag);
         block_on(store.head(&path_b)).unwrap();
@@ -867,14 +895,15 @@ fn bounded_restart_with_smaller_max_tracked_paths_preserves_warm_blocks_and_vers
             }
             assert_eq!(inner.take_asked(), Vec::<Asked>::new());
 
-            // Evicted paths transparently re-resolve with fresh `FileVersionId >= 5`, triggering
-            // real online compaction without colliding with restored blocks.
+            // A FIFO miss restores the persisted ID without a remote GET.
             for i in [1usize, 2, 0] {
                 let out =
                     block_on(reopened.open_listed(metas[i].clone()).read(0..MIB, None)).unwrap();
                 owned.wait_for_disk_writes();
                 assert_eq!(out, payloads[i]);
             }
+            assert!(inner.take_asked().is_empty());
+            assert_eq!(owned.pending_log_metadata_counts(), (0, 5));
             #[cfg(feature = "shuttle")]
             owned.check_at_rest().unwrap();
         }
@@ -1008,11 +1037,7 @@ fn bounded_discard_churn_over_large_persisted_base_does_not_rewrite_log() {
                     (initial_ino, initial_len),
                     "discarded path churn at step {i} must not rewrite or grow the persisted base"
                 );
-                let (pending_len, known_len) = owned.pending_log_metadata_counts();
-                assert!(
-                    pending_len <= 130 && known_len <= 256 + 130,
-                    "step {i}: pending={pending_len}, known={known_len}"
-                );
+                assert_eq!(owned.pending_log_metadata_counts(), (0, 256));
             }
         }
     }
@@ -1036,7 +1061,7 @@ fn bounded_discard_churn_over_large_persisted_base_does_not_rewrite_log() {
 
 #[cfg(not(feature = "shuttle"))]
 #[test]
-fn bounded_mixed_disk_and_discard_after_warm_restart_bounds_prune_scans() {
+fn discarded_reads_leave_disk_metadata_unchanged_after_restart() {
     let discard_or_disk = |sizes| {
         ScriptedPlacement::wrapping(FixedPlacementPolicy::new(sizes, Admit::Disk), |r| {
             if r.path().starts_with(b"discard-") {
@@ -1081,22 +1106,13 @@ fn bounded_mixed_disk_and_discard_after_warm_restart_bounds_prune_scans() {
         assert_eq!(owned.pending_log_metadata_counts(), (0, 254));
         put_and_read(&second, Path::from("disk-new"));
         owned.wait_for_disk_writes();
-        let scans_before = owned.pending_log_prune_scans();
+        let before = owned.pending_log_metadata_counts();
+        assert_eq!(before, (1, 255));
         for i in 0..512 {
             put_and_read(&second, Path::from(format!("discard-{i:03}")));
         }
         owned.wait_for_disk_writes();
-        let scans_during_discards = owned.pending_log_prune_scans() - scans_before;
-        assert_eq!(
-            scans_during_discards, 2,
-            "expected exactly 2 pending prune scans across 512 discarded reads"
-        );
-        let (pending_len, known_len) = owned.pending_log_metadata_counts();
-        assert_eq!(
-            (pending_len, known_len),
-            (258, 512),
-            "1 pending Add + 256 live Paths + 1 unpruned Path after the 2nd scan at step 510"
-        );
+        assert_eq!(owned.pending_log_metadata_counts(), before);
     }
 
     let third = build(1024);
@@ -1110,8 +1126,7 @@ fn bounded_mixed_disk_and_discard_after_warm_restart_bounds_prune_scans() {
         assert!(inner.take_asked().is_empty());
     }
 
-    // Near-threshold check on a fresh cold cache: 255 disk writes + 256 discards + 512 additional
-    // discards with writer barriers after every read must still scan at most twice.
+    // Repeat with a fresh cache and a writer barrier after each read.
     let fresh_dir = CacheDirectory::new();
     let live = fresh_dir
         .holding(T4Caching::builder(
@@ -1135,16 +1150,12 @@ fn bounded_mixed_disk_and_discard_after_warm_restart_bounds_prune_scans() {
         put_and_read(&live, Path::from(format!("discard-{i:03}")));
         live_owned.wait_for_disk_writes();
     }
-    let before_additional = live_owned.pending_log_prune_scans();
+    let before = live_owned.pending_log_metadata_counts();
     for i in 256..768 {
         put_and_read(&live, Path::from(format!("discard-{i:03}")));
         live_owned.wait_for_disk_writes();
     }
-    let additional_scans = live_owned.pending_log_prune_scans() - before_additional;
-    assert_eq!(
-        additional_scans, 2,
-        "expected exactly 2 prune scans across 512 near-threshold discards"
-    );
+    assert_eq!(live_owned.pending_log_metadata_counts(), before);
 }
 
 #[test]
@@ -1180,17 +1191,17 @@ fn bounded_evicted_replacement_retires_spilling_older_memory_victim_across_resta
             // 1. Read `a` (`v0` = b"old") into one of the 2 memory chunks (`DiskWriter` idle).
             assert_eq!(get_range(&first, &path_a, 0..3), Bytes::from_static(b"old"));
 
-            // While `Verified(meta_old)` is cached for `a`, `open_listed` keeps the verified entry.
+            // The new hint pins the handle but leaves the old verified metadata intact.
             put(inner.as_ref(), &path_a, &Bytes::from_static(b"new"));
             let meta_new = block_on(inner.head(&path_a)).unwrap();
             assert_ne!(meta_old.e_tag, meta_new.e_tag);
             assert_eq!(
                 first.open_listed(meta_new.clone()).meta().e_tag,
-                meta_old.e_tag
+                meta_new.e_tag
             );
+            assert_eq!(block_on(first.head(&path_a)).unwrap(), meta_old);
 
-            // 2. Evict `a` from capacity-1 `KnownFiles` via `head(b)`, then read `a`'s new version
-            // (`v1` = b"new") into the second memory chunk while `v0` still resides in memory.
+            // Evict the old metadata and read the replacement into RAM.
             block_on(first.head(&path_b)).unwrap();
             let handle_new = first.open_listed(meta_new);
             assert_ne!(handle_new.meta().e_tag, meta_old.e_tag);
@@ -1199,18 +1210,13 @@ fn bounded_evicted_replacement_retires_spilling_older_memory_victim_across_resta
                 Bytes::from_static(b"new")
             );
 
-            // 3. Read `b` and `c` to evict `v1` from capacity-1 `PathTable` and spill `v0` from
-            // memory to disk (`flush_for_batch` runs with `v0` in `batch_versions` while `v1` is
-            // already evicted from `PathTable`).
+            // Evict the replacement from the path table and apply memory pressure.
             assert_eq!(get_range(&first, &path_b, 0..3), Bytes::from_static(b"bbb"));
             assert_eq!(get_range(&first, &path_c, 0..3), Bytes::from_static(b"ccc"));
             first.cache_store().owned().unwrap().wait_for_disk_writes();
         }
 
-        // 4. Restart with larger path capacity (8) so replay does not evict `a` by capacity:
-        // `v1`'s `LogEntry::Path` must have survived batch pruning so `v0` is retired on replay,
-        // causing stale `open_listed(meta_old)` + `If-Match(etag_old)` to miss the cache and fail
-        // with `Precondition` rather than resurrecting `b"old"`.
+        // The RAM replacement must retire the old bytes before restart.
         let restarted = build(8);
         restarted.open_listed(meta_old);
         let stale_if_match = block_on(restarted.get_opts(

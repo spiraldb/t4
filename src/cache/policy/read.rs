@@ -19,10 +19,15 @@ pub enum ReadIntent {
 
 /// Hooks take `&self`: a policy brings its own state and concurrency.
 pub trait ReadPolicy: Send + Sync {
-    /// GETs covering each remote block once, within the file; they may widen, split or merge runs.
-    /// A block in flight they may cover only by racing it with more requests than it has.
+    /// GETs covering each remote block in `read` once, within the file; they may widen, split or
+    /// merge runs. Large or sparse reads are planned one bounded sub-run at a time, with widening
+    /// clamped between adjacent sub-runs. A block in flight may be covered only by racing it with
+    /// more requests than it has.
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan;
 
+    /// In shared mode, the task polling the read delivers its disk events in wire order; if the
+    /// caller drops or cancels the read early, remaining queued disk events are discarded without
+    /// synthesizing a terminal event.
     fn on_io(&self, event: &IoEvent<'_>);
 }
 
@@ -46,7 +51,7 @@ impl<'r> LocatedRead<'r> {
         sources: &'r [BlockSource],
     ) -> Self {
         Self {
-            path: crate::cache::RemoteFile::policy_path(path),
+            path: crate::cache::CachePath::logical_path(path),
             file_size,
             asked,
             intent,
@@ -63,7 +68,7 @@ impl<'r> LocatedRead<'r> {
         self.file_size
     }
 
-    /// The file's bytes the read asked for, clamped to the file.
+    /// The file's bytes the read asked for within this located run, clamped to the file.
     pub fn asked(&self) -> Range<u64> {
         self.asked.clone()
     }
@@ -101,7 +106,7 @@ impl<'r> LocatedRead<'r> {
 
     /// Validates a policy's plan against the located blocks in `O(gets log gets + sources)` time,
     /// regardless of how wide a client's GET ranges are (fuzzed: `shared_owner`).
-    pub(in crate::cache) fn validate(&self, plan: &ReadPlan) -> Option<ValidatedReadPlan> {
+    pub(in crate::cache) fn accepts(&self, plan: &ReadPlan) -> bool {
         let mut gets: Vec<VerifiedGet> = plan
             .gets()
             .iter()
@@ -112,12 +117,7 @@ impl<'r> LocatedRead<'r> {
             })
             .collect();
         gets.sort_unstable_by_key(|get| get.start);
-        ValidatedReadPlan::validate(gets, self.first, self.sources, self.file_blocks())
-    }
-
-    #[cfg(test)]
-    pub(in crate::cache) fn accepts(&self, plan: &ReadPlan) -> bool {
-        self.validate(plan).is_some()
+        ValidatedReadPlan::validate(gets, self.first, self.sources, self.file_blocks()).is_some()
     }
 
     pub fn remote_runs(&self) -> impl Iterator<Item = Range<u32>> + '_ {
@@ -154,8 +154,8 @@ struct VerifiedGet {
 }
 
 #[cfg_attr(verus_only, verus_verify)]
-#[derive(Debug)]
-pub(in crate::cache) struct ValidatedReadPlan {
+struct ValidatedReadPlan {
+    #[cfg_attr(not(verus_only), allow(dead_code))]
     gets: Vec<VerifiedGet>,
 }
 
@@ -308,12 +308,6 @@ impl ValidatedReadPlan {
         }
 
         Some(Self { gets })
-    }
-}
-
-impl ValidatedReadPlan {
-    pub(in crate::cache) fn block_ranges(&self) -> impl Iterator<Item = Range<u32>> + '_ {
-        self.gets.iter().map(|get| get.start..get.end)
     }
 }
 
@@ -742,8 +736,6 @@ mod tests {
 
     #[test]
     fn accepts_matches_bitmap_oracle_directly() {
-        use t4_models::{ModelBlockSource, ReadPlanOracle};
-
         arbtest::arbtest(|u| {
             let total_blocks = u.int_in_range(0u32..=12)?;
             let file_size = if total_blocks == 0 {
@@ -761,27 +753,62 @@ mod tests {
             } else {
                 u.int_in_range(0..=total_blocks - first)? as usize
             };
-            let mut model_sources = Vec::with_capacity(len);
             let mut sources = Vec::with_capacity(len);
             for _ in 0..len {
-                let (ms, bs) = match u.choose_index(4)? {
-                    0 => (ModelBlockSource::Memory, BlockSource::Memory),
-                    1 => (ModelBlockSource::Disk, BlockSource::Disk),
-                    2 => (ModelBlockSource::Remote, BlockSource::Remote),
-                    _ => {
-                        let requests = u.int_in_range(1u32..=4)?;
-                        (
-                            ModelBlockSource::InFlight { requests },
-                            BlockSource::InFlight { requests },
-                        )
-                    }
-                };
-                model_sources.push(ms);
-                sources.push(bs);
+                sources.push(match u.choose_index(4)? {
+                    0 => BlockSource::Memory,
+                    1 => BlockSource::Disk,
+                    2 => BlockSource::Remote,
+                    _ => BlockSource::InFlight {
+                        requests: u.int_in_range(1..=4)?,
+                    },
+                });
             }
-            let oracle = ReadPlanOracle::new(file_size, first, model_sources);
-            let candidate = oracle.arbitrary_candidate_plan(u)?;
-            let expected = oracle.accepts_bitmap(&candidate);
+            // Start with exact coverage or a blank plan. Mix in arbitrary intervals
+            // to test overlap, races, invalid bounds and incomplete coverage.
+            let mut gets = Vec::new();
+            if u.arbitrary()? {
+                for (block, source) in (first..).zip(&sources) {
+                    if *source == BlockSource::Remote {
+                        gets.push(PlannedGet::new(block..block + 1, NonZeroU8::MIN));
+                    }
+                }
+                gets.reverse();
+            }
+            for _ in 0..u.int_in_range(0..=4)? {
+                let start = u.int_in_range(0..=total_blocks)?;
+                let end = if u.ratio(1, 10)? {
+                    u32::MAX
+                } else {
+                    u.int_in_range(0..=total_blocks + 1)?
+                };
+                let race = NonZeroU8::new(u.int_in_range(1..=5)?).unwrap();
+                gets.push(PlannedGet::new(start..end, race));
+            }
+            let mut covered = vec![false; total_blocks as usize];
+            let expected = gets.iter().all(|get| {
+                let blocks = get.blocks();
+                if blocks.is_empty() || blocks.end > total_blocks {
+                    return false;
+                }
+                for block in blocks {
+                    if std::mem::replace(&mut covered[block as usize], true) {
+                        return false;
+                    }
+                    let source = block
+                        .checked_sub(first)
+                        .and_then(|i| sources.get(i as usize));
+                    if let Some(BlockSource::InFlight { requests }) = source
+                        && *requests >= u32::from(get.race().get())
+                    {
+                        return false;
+                    }
+                }
+                true
+            }) && sources
+                .iter()
+                .enumerate()
+                .all(|(i, source)| *source != BlockSource::Remote || covered[first as usize + i]);
 
             let range_start = (u64::from(first) * MIB).min(file_size);
             let range_end = (u64::from(first + len as u32) * MIB).min(file_size);
@@ -793,17 +820,8 @@ mod tests {
                 first,
                 &sources,
             );
-            let plan = ReadPlan::new(
-                candidate
-                    .iter()
-                    .map(|get| PlannedGet::new(get.blocks(), get.race()))
-                    .collect(),
-            );
-            assert_eq!(
-                located.accepts(&plan),
-                expected,
-                "oracle={oracle:?} candidate={candidate:?}"
-            );
+            let plan = ReadPlan::new(gets);
+            assert_eq!(located.accepts(&plan), expected, "{sources:?} {plan:?}");
             Ok(())
         })
         .budget_ms(100);
@@ -860,14 +878,14 @@ mod tests {
 
             let default_plan = FetchRuns::default().plan(&located);
             assert!(
-                located.validate(&default_plan).is_some(),
+                located.accepts(&default_plan),
                 "FetchRuns::default() produced an invalid plan {default_plan:?} for {located:?}"
             );
 
             let race = NonZeroU8::new(u.int_in_range(1u8..=4)?).unwrap();
             let raced_plan = FetchRuns::racing_footers(race).plan(&located);
             assert!(
-                located.validate(&raced_plan).is_some(),
+                located.accepts(&raced_plan),
                 "FetchRuns::racing_footers({race}) produced an invalid plan {raced_plan:?} for {located:?}"
             );
             Ok(())

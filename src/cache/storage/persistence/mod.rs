@@ -1,14 +1,14 @@
+mod layout;
 mod log;
 mod log_file;
-#[cfg(all(unix, any(all(test, not(feature = "shuttle")), feature = "__fuzz")))]
+#[cfg(all(unix, feature = "__fuzz"))]
 mod replay_oracle;
 
 use std::collections::HashSet;
 
-use log_file::CacheLayout;
-pub(in crate::cache) use log_file::LogChanges;
-pub(in crate::cache) use log_file::PersistenceLog;
-#[cfg(all(unix, any(all(test, not(feature = "shuttle")), feature = "__fuzz")))]
+use layout::CacheLayout;
+pub(in crate::cache::storage) use log_file::{LogChanges, PersistenceLog};
+#[cfg(all(unix, feature = "__fuzz"))]
 pub(in crate::cache::storage) use replay_oracle::CommittedLogPrefixes;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub(in crate::cache::storage) use replay_oracle::LogMutation;
@@ -76,6 +76,15 @@ impl LogBase {
             "LogBase versions must be strictly ascending by path"
         );
         Self { next_id, versions }
+    }
+
+    pub(in crate::cache::storage) fn restore_paths(&self, paths: &PathTable) {
+        paths.restore_versions(
+            self.next_id(),
+            self.versions
+                .iter()
+                .map(|v| (v.path(), v.e_tag(), v.version())),
+        );
     }
 
     pub(in crate::cache) fn next_id(&self) -> u64 {

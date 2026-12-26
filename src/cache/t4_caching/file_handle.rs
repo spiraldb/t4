@@ -2,11 +2,12 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use object_store::path::Path;
 use object_store::{Extensions, ObjectMeta};
 
-use super::T4Caching;
 use super::known_files::KnownFile;
-use super::object_store_integration::ObjectRead;
+use super::object_store_integration::{ObjectBackend, ObjectRead};
+use super::{Cache, T4Caching};
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 use crate::io::sync::Arc;
@@ -17,31 +18,44 @@ use crate::io::sync::Arc;
 /// range `GET`s to the inner store, which can observe concurrent overwrites.
 #[derive(Clone, Debug)]
 pub struct FileHandle {
-    store: T4Caching,
+    store: Cache<ObjectBackend>,
     file: Arc<KnownFile>,
-    /// Monotonic fast-path witness (`store.can_probe_local_cache_directly()` at open time): once a
-    /// process owns the local `ObjectCache`, it stays the local owner for its entire lifetime,
-    /// avoiding per-hit dyn vtable dispatch on memory hits.
-    direct_local_owner: bool,
+}
+
+impl T4Caching {
+    /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
+    pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
+        let file = self.known_file(location).await?;
+        Ok(FileHandle::new(self.handle_cache(), file))
+    }
+
+    /// Opens `listed` without a `HEAD`. The handle reuses verified metadata only
+    /// if the ETag and size match. A different hint leaves the verified entry
+    /// intact until a conditional read confirms the change.
+    ///
+    /// Without an `e_tag`, reads bypass the cache and send range `GET`s with no condition,
+    /// because the object can change between them.
+    ///
+    /// A write through this [`T4Caching`] makes it stop trusting older `listed` metadata for
+    /// that path. That memory lasts only as long as this instance: a restart or another
+    /// instance does not have it.
+    ///
+    /// A `get_opts` with `If-Match` that the cache serves returns the object's [`Attributes`](object_store::Attributes)
+    /// if an earlier `GET` or `HEAD` returned them, and empty attributes otherwise. It asks
+    /// the store for attributes only if a list through the cache named the file.
+    pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
+        let file = self.remember_listed(listed);
+        FileHandle::new(self.handle_cache(), file)
+    }
 }
 
 impl FileHandle {
-    pub(super) fn new(store: T4Caching, file: Arc<KnownFile>) -> Self {
-        let direct_local_owner = store.can_probe_local_cache_directly();
-        Self {
-            store,
-            file,
-            direct_local_owner,
-        }
+    fn new(store: Cache<ObjectBackend>, file: Arc<KnownFile>) -> Self {
+        Self { store, file }
     }
 
     pub fn meta(&self) -> &ObjectMeta {
         self.file.meta()
-    }
-
-    #[inline]
-    fn is_local_owner(&self) -> bool {
-        self.direct_local_owner || self.store.can_probe_local_cache_directly()
     }
 
     /// Synchronously reads `range` of the file (clamped to its end, as [`Self::read`] does) if
@@ -54,9 +68,7 @@ impl FileHandle {
     ///
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
-        if !self.is_local_owner() {
-            return None;
-        }
+        let cache = self.store.local_cache()?;
         let meta = self.file.meta();
         let e_tag = meta.e_tag.as_deref()?;
         let size = meta.size;
@@ -65,7 +77,7 @@ impl FileHandle {
         }
         let range = range.start..range.end.min(size);
         let path = meta.location.as_ref().as_bytes();
-        self.store.try_read_memory_cached(path, e_tag, size, range)
+        cache.try_read_memory(path, e_tag, size, range, Some(self.file.version_hint()))
     }
 
     /// `range` of the file, clamped to its end. The bytes' address agrees with their file offset
@@ -75,10 +87,8 @@ impl FileHandle {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
-        let range = T4Caching::bounded_bytes_of(range, self.file.meta().size)?;
-        if self.is_local_owner()
-            && let Some(bytes) = self.try_read_resident_block(range.clone(), intent)
-        {
+        let range = ObjectRead::bounded_bytes_of(range, self.file.meta().size)?;
+        if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
             return Ok(bytes);
         }
         self.read_miss(range, intent).await
@@ -100,7 +110,11 @@ impl FileHandle {
 
     #[cold]
     fn can_read_cache_on_miss(&self) -> bool {
-        self.file.is_live_verified() || self.store.can_read_cache(self.file.meta())
+        // A detached hint can stage a provisional read without displacing the verified version.
+        // A superseded handle still fetches only the requested range from the store.
+        self.file.is_detached_hint()
+            || self.file.is_live_verified()
+            || self.store.can_read_cache(self.file.meta())
     }
 
     #[inline]
@@ -109,11 +123,18 @@ impl FileHandle {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> Option<Bytes> {
+        let cache = self.store.local_cache()?;
         let meta = self.file.meta();
         let e_tag = meta.e_tag.as_deref()?;
         let path = meta.location.as_ref().as_bytes();
-        self.store
-            .try_read_resident_block(path, e_tag, meta.size, range, intent)
+        cache.try_read_resident_block(
+            path,
+            e_tag,
+            meta.size,
+            range,
+            intent,
+            Some(self.file.version_hint()),
+        )
     }
 
     async fn read_slow(

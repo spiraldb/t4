@@ -90,6 +90,10 @@ impl NetworkModel {
         self
     }
 
+    fn has_stragglers(&self) -> bool {
+        self.straggler.is_some()
+    }
+
     fn extra_delay(&self, request_number: u64) -> (Duration, bool) {
         if let Some(straggler) = self.straggler {
             let delay = straggler.delay_for(request_number);
@@ -229,7 +233,7 @@ impl ObjectStore for SimulatedStore {
             (Bytes::new(), issued + self.network.first_byte)
         } else {
             let bytes = result.bytes().await?;
-            let is_hedged_retry = self.network.straggler.is_some() && {
+            let is_hedged_retry = self.network.has_stragglers() && {
                 let active = self
                     .in_flight_stragglers
                     .lock()

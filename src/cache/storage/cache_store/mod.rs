@@ -2,27 +2,32 @@
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
 use super::index::{
-    BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, UncacheableObject,
+    BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, ReadPlan,
+    RetiredVersions, UncacheableObject,
 };
 use super::memory::MemoryPool;
-use crate::cache::FileVersionId;
-use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
+#[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
+use super::persistence::LogBase;
+use super::persistence::VersionOnDisk;
+use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy, Tier};
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
+use crate::cache::{BlockKey, FileVersionId};
 use crate::io::error::Result;
-#[cfg(unix)]
-use crate::io::file_system::FileIdentity;
-use crate::io::sync::Arc;
 use crate::io::sync::atomic::{AtomicBool, Ordering};
-use disk_writer::{DiskWriter, PendingDisk};
+use crate::io::sync::{Arc, Mutex, MutexGuard};
+use disk_writer::{DiskTier, DiskWriter};
 
 #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
 mod at_rest;
+#[cfg(all(test, feature = "shuttle"))]
+pub(in crate::cache) use at_rest::AtRestError;
 mod disk_writer;
 mod eviction;
 mod fill;
@@ -31,12 +36,10 @@ mod fuzzing;
 mod locate;
 mod located_run;
 mod partial_read;
-mod restart;
+mod publication;
 mod tier_work;
 mod write_through;
 
-#[cfg(all(feature = "__fuzz", feature = "object-store"))]
-pub use at_rest::VersionBytes;
 pub(in crate::cache) use fill::FetchedBlocks;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use fuzzing::{FuzzedLogBase, FuzzedLogEntry, FuzzedLogRecords, FuzzedVersion};
@@ -56,23 +59,27 @@ pub(in crate::cache) struct ObjectCache {
 /// The index and the two tiers it names: what reads and the disk writer share.
 struct Tiers {
     paths: PathTable,
-    blocks: Arc<BlockTable>,
+    blocks: BlockTable,
     memory: Arc<MemoryPool>,
     disk: Option<DiskTier>,
+    /// Serializes retirement and provisional-commit completion on caches without a persistence log
+    /// (giving memory-only and unlogged disk caches the same linearizable retirement fence that
+    /// `PersistenceLog::changes()` provides when `<log>` is configured).
+    retire_lock: Mutex<()>,
     placement: Arc<dyn PlacementPolicy>,
-}
-
-struct DiskTier {
-    files: CacheFiles,
-    pending: Arc<PendingDisk>,
 }
 
 impl ObjectCache {
     #[cfg(any(all(unix, test), all(test, feature = "shuttle"), feature = "__fuzz"))]
     pub(in crate::cache) fn wait_for_disk_writes(&self) {
         if let Some(disk) = &self.tiers.disk {
-            disk.pending.wait_for_idle();
+            disk.wait_for_idle();
         }
+    }
+
+    #[cfg(all(unix, test, feature = "object-store"))]
+    pub(in crate::cache) fn pausing_next_read(&self) -> crate::io::backend_loop::ReadPause {
+        self.tiers.disk().files.pausing_next_read()
     }
 
     pub(in crate::cache) fn with_in_flight_wait_timeout(
@@ -123,20 +130,7 @@ impl ObjectCache {
         self.tiers
             .disk
             .as_ref()
-            .and_then(|disk| disk.files.log())
-            .map_or(
-                (0, 0),
-                super::persistence::PersistenceLog::pending_metadata_counts,
-            )
-    }
-
-    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
-    pub(in crate::cache) fn pending_log_prune_scans(&self) -> usize {
-        self.tiers
-            .disk
-            .as_ref()
-            .and_then(|disk| disk.files.log())
-            .map_or(0, super::persistence::PersistenceLog::pending_prune_scans)
+            .map_or((0, 0), |disk| disk.files.pending_log_metadata_counts())
     }
 
     #[cfg(any(all(test, feature = "shuttle"), all(unix, feature = "__fuzz")))]
@@ -175,31 +169,30 @@ impl ObjectCache {
         }
         let disk_chunks = disk
             .as_ref()
-            .map_or(0, |files| files.chunks().chunk_count() as usize);
+            .map_or(0, |files| files.chunk_count() as usize);
         let max_paths = max_tracked_paths
             .unwrap_or_else(|| Self::default_tracked_paths(memory_chunks, disk_chunks));
-        if let Some(files) = &mut disk {
-            files.set_paths_capacity(max_paths);
-        }
-        let kept = disk.as_mut().and_then(CacheFiles::take_kept);
-        let blocks = Arc::new(BlockTable::new());
+        let paths = PathTable::with_capacity(max_paths);
+        let kept = disk
+            .as_mut()
+            .map(|files| files.restore_paths(&paths))
+            .unwrap_or_default();
         let tiers = Arc::new(Tiers {
-            paths: PathTable::with_blocks(max_paths, Arc::clone(&blocks)),
-            blocks,
+            paths,
+            blocks: BlockTable::new(),
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
-            disk: disk.map(|files| DiskTier {
-                pending: Arc::new(PendingDisk::new(
+            disk: disk.map(|files| {
+                DiskTier::new(
+                    files,
                     memory_chunks.get(),
-                    files.queue_depth(),
                     #[cfg(feature = "simulation")]
                     sim.as_ref().map(|(sim, _)| sim.clone()),
-                )),
-                files,
+                )
             }),
+            retire_lock: Mutex::new(()),
             placement,
         });
-        // Start fallible `DiskWriter` before `tiers.restore(&kept)` calls `placement.on_admit`,
-        // so a spawn failure never mutates a retained `PlacementPolicy`.
+        // A failed writer start must leave the shared placement policy intact.
         let writer = if tiers.disk.is_some() {
             #[cfg(feature = "simulation")]
             let writer = match sim {
@@ -221,10 +214,50 @@ impl ObjectCache {
             in_flight: Arc::default(),
             writer,
         };
-        if let Some(kept) = kept {
-            cache.tiers.restore(&kept);
-        }
+        cache.tiers.restore_blocks(&kept);
         Ok(cache)
+    }
+
+    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
+    pub(in crate::cache) fn replay_log(
+        log: &std::path::Path,
+        first: &std::path::Path,
+        chunks: u32,
+    ) -> Option<LogBase> {
+        let file_system = crate::io::file_system::FileSystem::default();
+        let file = file_system.open_existing(first, false).unwrap();
+        super::persistence::PersistenceLog::at(&file_system, log, &[file], chunks)
+            .unwrap()?
+            .replay()
+    }
+
+    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
+    pub(in crate::cache) fn flush_persistence_log(&self) {
+        if let Some(disk) = &self.tiers.disk {
+            disk.files.flush_log();
+        }
+    }
+
+    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
+    pub(in crate::cache) fn abandon_persistence(&self) {
+        if let Some(disk) = &self.tiers.disk {
+            disk.files.abandon_log();
+        }
+    }
+
+    #[cfg(any(unix, feature = "object-store"))]
+    pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
+        self.tiers.paths.known_size(path)
+    }
+
+    /// Cleanly drains pending disk writes, closes the disk tier for new writes, and flushes
+    /// remaining persistence log records. Idempotent with [`Drop`].
+    pub(in crate::cache) async fn shutdown(&self) -> crate::Result<()> {
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        writer.shutdown().await?;
+        self.tiers.disk().files.seal()
     }
 
     pub(in crate::cache) fn default_tracked_paths(
@@ -234,12 +267,6 @@ impl ObjectCache {
         let total_chunks = (memory_chunks.get() as usize).saturating_add(disk_chunks);
         let default = PathTable::DEFAULT_MIN_CAPACITY.max(total_chunks.saturating_mul(4));
         NonZeroUsize::new(default).expect("default tracked paths is non-zero")
-    }
-
-    /// Names its owner's address (`doc/11-shared-mode.md`, decision 6).
-    #[cfg(unix)]
-    pub(in crate::cache) fn first_file(&self) -> Option<FileIdentity> {
-        self.tiers.disk.as_ref()?.files.first_file()
     }
 
     #[cfg(all(test, any(unix, feature = "shuttle")))]
@@ -259,6 +286,11 @@ impl ObjectCache {
     /// Resolves `path` for a read without overwriting an existing committed version in `PathTable`
     /// until remote bytes actually settle. Returns `(file, Some(lease))` when a provisional entry
     /// was staged; `lease` commits on the first settled block and releases automatically on drop.
+    ///
+    /// Cost model: warm `PathTable` hits and log-less misses return without touching `PersistenceLog`;
+    /// only `PathTable` misses on log-backed caches acquire `log.changes()` to atomically re-adopt
+    /// any FIFO-evicted persisted version before staging, with online compaction offloaded to the
+    /// background `DiskWriter`.
     pub(in crate::cache) fn resolve_provisional<'p>(
         &self,
         path: &'p [u8],
@@ -267,7 +299,18 @@ impl ObjectCache {
     ) -> std::result::Result<(CacheableFile<'p>, Option<Arc<ProvisionalRead>>), UncacheableObject>
     {
         let e_tag = PathTable::cacheable(path, e_tag, size)?;
+        if let Some(version) = self.tiers.paths.find(path, e_tag, size) {
+            return Ok((CacheableFile { path, version }, None));
+        }
+        let changes = self.tiers.log_changes();
+        if let Some(version) = changes
+            .as_ref()
+            .and_then(|log| log.adopt_matching(&self.tiers.paths, path, e_tag, size))
+        {
+            return Ok((CacheableFile { path, version }, None));
+        }
         let (version, staged) = self.tiers.paths.stage_read(path, e_tag, size)?;
+        drop(changes);
         let provisional = staged.then(|| {
             Arc::new(ProvisionalRead {
                 tiers: Arc::clone(&self.tiers),
@@ -278,6 +321,11 @@ impl ObjectCache {
             })
         });
         Ok((CacheableFile { path, version }, provisional))
+    }
+
+    #[cfg(all(test, feature = "object-store"))]
+    pub(in crate::cache) fn write_admission_tracks(&self) -> usize {
+        self.tiers.paths.write_admission_tracks()
     }
 
     #[cfg(any(unix, feature = "object-store"))]
@@ -297,7 +345,7 @@ impl ObjectCache {
         intent: Option<ReadIntent>,
         reads: &'c dyn ReadPolicy,
     ) -> (PartialRead, TierWork<'c>) {
-        let plan = self.tiers.blocks.plan_read(file.version, range.clone());
+        let plan = ReadPlan::new(&self.tiers.blocks, file.version, range.clone());
         let read = PartialRead::deferred(file.version, plan.bytes());
         let work = TierWork::new(self, reads, *file, range, intent, plan.into_blocks());
         (read, work)
@@ -312,7 +360,7 @@ impl ObjectCache {
         reads: &'c dyn ReadPolicy,
         output: impl FnOnce(Range<u64>) -> Result<ReadOutput>,
     ) -> Result<(PartialRead, TierWork<'c>)> {
-        let plan = self.tiers.blocks.plan_read(file.version, range.clone());
+        let plan = ReadPlan::new(&self.tiers.blocks, file.version, range.clone());
         let read = PartialRead::into_output(file.version, output(plan.bytes())?);
         let work = TierWork::new(self, reads, *file, range, intent, plan.into_blocks());
         Ok((read, work))
@@ -397,7 +445,50 @@ impl ObjectCache {
     }
 }
 
+enum ChangesGuard<'a> {
+    Log(super::persistence::LogChanges<'a>),
+    Memory { _guard: MutexGuard<'a, ()> },
+}
+
+impl<'a> ChangesGuard<'a> {
+    fn log(&self) -> Option<&super::persistence::LogChanges<'a>> {
+        match self {
+            Self::Log(log) => Some(log),
+            Self::Memory { .. } => None,
+        }
+    }
+
+    fn log_mut(&mut self) -> Option<&mut super::persistence::LogChanges<'a>> {
+        match self {
+            Self::Log(log) => Some(log),
+            Self::Memory { .. } => None,
+        }
+    }
+}
+
+impl Drop for ObjectCache {
+    fn drop(&mut self) {
+        if let Some(writer) = &self.writer {
+            writer.stop();
+        }
+    }
+}
+
 impl Tiers {
+    /// Replay checks that each chunk occurs once and belongs to this tier.
+    fn restore_blocks(&self, versions: &[VersionOnDisk]) {
+        for on_disk in versions {
+            let version = on_disk.version();
+            for &(index, chunk) in on_disk.blocks() {
+                let key = BlockKey::new(version.id(), index);
+                self.disk().files.restore_chunk(chunk, key);
+                let placed = self.blocks.install(key, None, Location::Disk(chunk));
+                assert!(placed, "a base names a block once");
+                self.placement.on_admit(Tier::Disk, chunk, key);
+            }
+        }
+    }
+
     /// Only disk locations, restored entries, and the disk writer can take this path.
     fn disk(&self) -> &DiskTier {
         self.disk
@@ -406,10 +497,19 @@ impl Tiers {
     }
 
     fn log_changes(&self) -> Option<super::persistence::LogChanges<'_>> {
-        self.disk
-            .as_ref()
-            .and_then(|disk| disk.files.log())
-            .map(|log| log.changes())
+        self.disk.as_ref().and_then(|disk| disk.files.log_changes())
+    }
+
+    fn changes_lock(&self) -> ChangesGuard<'_> {
+        match self.log_changes() {
+            Some(log) => ChangesGuard::Log(log),
+            None => ChangesGuard::Memory {
+                _guard: self
+                    .retire_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            },
+        }
     }
 
     pub(super) fn resolve_for_write(
@@ -419,79 +519,76 @@ impl Tiers {
         size: u64,
     ) -> std::result::Result<(FileVersion, bool), UncacheableObject> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size)?;
-        let changes = self.log_changes();
+        let changes = self.changes_lock();
+        if let Some(log) = changes.log() {
+            log.adopt_matching(&self.paths, path, e_tag, size);
+        }
         let (outcome, retired) = self.paths.name_for_write(path, e_tag, size);
-        let scope = if outcome.is_ok() {
-            PathRetirement::ExceptVersion { e_tag, size }
-        } else {
-            PathRetirement::All
-        };
-        let retired = retired.with_logged(changes.as_ref(), path, scope);
-        let publish = match outcome {
-            Ok((version, naming)) if naming.published_now() => Some((path, e_tag, version)),
-            _ => None,
-        };
-        self.retire_versions_locked(retired.as_slice(), changes, publish);
+        let keep = outcome.ok().map(|(version, _)| version.id());
+        self.retire_path_locked(path, PathRetirement::All, keep, retired, changes);
         outcome.map(|(version, naming)| (version, naming.has_fresh_id()))
     }
 
     #[cfg(any(unix, feature = "object-store"))]
     fn forget_path(&self, path: &[u8], scope: PathRetirement<'_>) {
-        let changes = self.log_changes();
-        let retired = self
-            .paths
-            .forget(path, scope)
-            .with_logged(changes.as_ref(), path, scope);
-        self.retire_versions_locked(retired.as_slice(), changes, None);
+        let changes = self.changes_lock();
+        let retired = self.paths.forget(path, scope);
+        self.retire_path_locked(path, scope, None, retired, changes);
     }
 
     #[cfg(any(unix, feature = "object-store"))]
     fn forget_all_paths(&self) {
-        let changes = self.log_changes();
+        let changes = self.changes_lock();
         let mut retired = self.paths.clear();
-        if let Some(log) = &changes {
+        if let Some(log) = changes.log() {
             log.collect_all(&mut retired);
         }
-        self.retire_versions_locked(&retired, changes, None);
+        self.retire_versions_locked(&retired, changes);
     }
 
-    /// Publishes a newly completed write under a fresh `FileVersionId` in place (retiring all
-    /// prior committed and provisional versions of `path`) and records `LogEntry::Path`.
+    /// A fresh write retires every previous ID, even for an identical ETag.
     #[cfg(feature = "object-store")]
     pub(super) fn resolve_fresh_write(
         &self,
         path: &[u8],
         e_tag: &str,
         size: u64,
-        ticket: Option<u64>,
+        ticket: u64,
     ) -> Option<FileVersion> {
         let Ok(e_tag) = PathTable::cacheable(path, Some(e_tag), size) else {
-            if ticket.is_some() {
-                self.paths.cancel_write_admission(path);
-            }
+            self.paths.cancel_write_admission(path);
             return None;
         };
-        let changes = self.log_changes();
+        let changes = self.changes_lock();
         let (version, retired) = self.paths.replace_for_write(path, e_tag, size, ticket)?;
-        let retired = retired.with_logged(changes.as_ref(), path, PathRetirement::All);
-        self.retire_versions_locked(
-            retired.as_slice(),
-            changes,
-            version.map(|v| (path, e_tag, v)),
-        );
+        self.retire_path_locked(path, PathRetirement::All, None, retired, changes);
         version
     }
 
-    /// Reclaims cached memory and disk chunks for retired `FileVersionId`s, records `Free`
-    /// entries in the persistence log so clean shutdown/restart drops retired versions without
-    /// changing `DiskLog::FORMAT`, and releases `changes` before stepping any woken simulated
-    /// partial victim batch.
-    fn retire_versions_locked(
+    /// Single owner of the one-persisted-ID-per-path invariant across single-path mutations:
+    /// merges any matching persisted ID that FIFO eviction removed from `PathTable` into `retired`
+    /// before retiring memory/disk blocks and updating `<log>` under `changes`.
+    fn retire_path_locked(
         &self,
-        retired: &[FileVersionId],
-        mut changes: Option<super::persistence::LogChanges<'_>>,
-        publish: Option<(&[u8], &str, FileVersion)>,
+        path: &[u8],
+        scope: PathRetirement<'_>,
+        keep: Option<FileVersionId>,
+        mut retired: RetiredVersions,
+        changes: ChangesGuard<'_>,
     ) {
+        if let Some(log) = changes.log() {
+            log.collect_path_with(path, scope, |id| {
+                if Some(id) != keep {
+                    retired.push_unique(id);
+                }
+            });
+        }
+        self.retire_versions_locked(retired.as_slice(), changes);
+    }
+
+    /// Retirement frees disk chunks under the log lock before the writer can reuse them.
+    /// The simulator can run the writer only after the lock release.
+    fn retire_versions_locked(&self, retired: &[FileVersionId], mut changes: ChangesGuard<'_>) {
         for &id in retired {
             self.blocks.remove_version_with(id, |block, location| {
                 // Under Shuttle PCT, each yield demotes this thread so a concurrent stale
@@ -509,55 +606,33 @@ impl Tiers {
                         }
                     }
                     Location::Disk(chunk) => {
-                        if let Some(held) = self.disk().files.chunks().read(chunk, block) {
-                            self.evict_disk_reader_locked(held, changes.as_mut());
+                        if let Some(held) = self.disk().files.read_chunk_handle(chunk, block) {
+                            self.evict_disk_reader_locked(held, changes.log_mut());
                         }
                     }
                 }
             });
         }
-        let mut woke_parked_batch = false;
         if let Some(disk) = &self.disk
-            && let Some(log) = changes.as_mut()
+            && disk
+                .files
+                .retire_logged_versions(changes.log_mut(), &self.paths, retired)
         {
-            // Compaction drops paths without disk blocks. Keep the new ID until record_path
-            // queues it after compaction, under the same lock as the first Add.
-            if !log.retire_versions(
-                retired,
-                &self.paths,
-                publish.map(|(_, _, version)| version.id()),
-                || match disk.pending.hand_off_compaction() {
-                    disk_writer::CompactionHandOff::Inline => true,
-                    disk_writer::CompactionHandOff::Deferred => false,
-                    disk_writer::CompactionHandOff::WokeParkedBatch => {
-                        woke_parked_batch = true;
-                        false
-                    }
-                },
-            ) {
-                disk.files.chunks().close();
-            }
-            if let Some((path, e_tag, version)) = publish {
-                log.record_path(path, e_tag, version, &self.paths);
-            }
-        }
-        drop(changes);
-        if woke_parked_batch {
-            #[cfg(feature = "simulation")]
-            if let Some(disk) = &self.disk {
-                disk.pending.auto_step_if_enabled();
-            }
+            disk.request_compaction(changes);
         }
     }
 
-    /// Commits a provisional version into `PathTable` and logs `LogEntry::Path` under the log lock
-    /// before its first settled block can enter `BlockTable` or `PendingDisk`.
     fn commit_provisional(&self, path: &[u8], e_tag: &str, version: FileVersion) {
-        let mut changes = self.log_changes();
-        if self.paths.commit_provisional(path, e_tag, version)
-            && let Some(log) = &mut changes
-        {
-            log.record_path(path, e_tag, version, &self.paths);
+        let changes = self.changes_lock();
+        let (committed, retired) = self.paths.commit_provisional(path, e_tag, version);
+        if committed {
+            self.retire_path_locked(
+                path,
+                PathRetirement::All,
+                Some(version.id()),
+                retired,
+                changes,
+            );
         }
     }
 }
@@ -576,7 +651,7 @@ impl std::fmt::Debug for ProvisionalRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProvisionalRead")
             .field("version", &self.version)
-            .field("committed", &self.committed.load(Ordering::Relaxed))
+            .field("committed", &self.committed)
             .finish_non_exhaustive()
     }
 }

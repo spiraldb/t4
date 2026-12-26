@@ -401,7 +401,7 @@ impl ReplayChunks {
         self.insert_block(version, index, chunk.index(), self.minimum_new_id)
     }
 
-    #[cfg_attr(verus_only, verus_spec(applied =>
+    #[cfg_attr(verus_only, verus_spec(
         requires
             old(self).wf(),
         ensures
@@ -410,23 +410,16 @@ impl ReplayChunks {
             final(self).chunk_count == old(self).chunk_count,
             final(self).chunks@ == old(self).chunks@,
             final(self).blocks@ == old(self).blocks@,
-            applied <==> version.id().get() >= old(self).minimum_new_id,
-            applied ==> {
-                &&& old(self).next_id <= final(self).next_id <= FileVersionId::LIMIT
-                &&& version.id().get() < final(self).next_id
-            },
-            !applied ==> final(self).next_id == old(self).next_id,
+            old(self).next_id <= final(self).next_id <= FileVersionId::LIMIT,
+            version.id().get() < final(self).next_id,
     ))]
-    fn apply_path(&mut self, version: FileVersion) -> bool {
+    fn apply_path(&mut self, version: FileVersion) {
+        // A RAM version can reach disk for the first time after a newer base.
         let id = version.id().get();
-        if id < self.minimum_new_id {
-            return false;
-        }
         let candidate = id + 1;
         if candidate > self.next_id {
             self.next_id = candidate;
         }
-        true
     }
 
     #[cfg_attr(verus_only, verus_spec(added =>
@@ -548,9 +541,10 @@ impl LogReplay {
         match entry {
             LogEntry::Path(version) => {
                 let id = version.version.id().get();
-                if self.versions.contains_key(&id) || !self.chunks.apply_path(version.version) {
+                if self.versions.contains_key(&id) {
                     return None;
                 }
+                self.chunks.apply_path(version.version);
                 self.paths.insert(version.path.clone(), id);
                 self.versions.insert(id, version);
             }

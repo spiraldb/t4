@@ -1,0 +1,278 @@
+#[cfg(feature = "shuttle")]
+use super::protocol::FrameSocket as UnixStream;
+use crate::io::sync::mpsc;
+use std::io::Write;
+use std::num::NonZeroU8;
+use std::ops::Range;
+#[cfg(not(feature = "shuttle"))]
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use bytes::Bytes;
+use object_store::ObjectMeta;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+#[cfg(not(feature = "shuttle"))]
+use pollster::block_on;
+use rustix::fs::Uid;
+use rustix::process::geteuid;
+#[cfg(feature = "shuttle")]
+use shuttle::future::block_on;
+
+use super::protocol::{
+    ClientFrame, ClientRegion, FetchSpec, FrameReceiver, FrameSender, FrameSocket, Hello,
+    MOST_READ_BYTES, NextStep, OwnerAddress, OwnerFrame, PROTOCOL_VERSION, SpanName,
+};
+use super::{ClientRead, ClientRetirements, OwnerConnection, OwnerListener, protocol};
+use crate::cache::policy::{
+    Admit, BlockSource, FetchRuns, FixedPlacementPolicy, IoPhase, PlannedGet, ReadPlan,
+};
+use crate::cache::read_output::ReadOutput;
+use crate::cache::storage::{FileVersion, LocatedRun, PathTable};
+use crate::cache::{FileVersionId, T4Caching, T4CachingBuilder};
+use crate::io::file_system::{FileIdentity, FileSystem, OpenFile};
+use crate::io::sync::Arc;
+
+mod backpressure;
+mod frames;
+mod handshake;
+mod ownership;
+mod reads;
+mod regions;
+mod retirements;
+
+const MIB: u64 = 1 << 20;
+
+fn shared(inner: &Arc<InMemory>, dir: &TestDirectory) -> T4CachingBuilder {
+    let builder = T4Caching::builder(Arc::clone(inner) as Arc<dyn ObjectStore>)
+        .with_memory_capacity(4 * MIB)
+        .with_disk_file(dir.path().join("cache"), 8 * MIB)
+        .with_log_file(dir.path().join("cache.log"))
+        .with_multiprocess_sharing();
+    #[cfg(feature = "shuttle")]
+    let builder = (builder.with_test_transport(dir.transport.clone()))
+        .with_test_file_system(dir.file_system.clone());
+    builder
+}
+
+/// No deadline: shuttle fails a schedule that stalls here.
+fn wait_until(done: impl Fn() -> bool) {
+    while !done() {
+        crate::io::sync::thread::yield_now();
+    }
+}
+
+fn owner_gone(store: &T4Caching) -> bool {
+    store
+        .cache_store()
+        .owner_connection()
+        .expect("a client")
+        .owner_gone()
+}
+
+struct RawClient {
+    socket: FrameSocket,
+    frames: FrameReceiver,
+    news: Vec<OwnerFrame>,
+}
+
+impl RawClient {
+    fn admitted(dir: &TestDirectory) -> Self {
+        Self::admitted_with(dir, None)
+    }
+
+    fn admitted_with_region(dir: &TestDirectory) -> (Self, std::sync::Arc<ClientRegion>) {
+        let region = ClientRegion::make().unwrap();
+        (Self::admitted_with(dir, Some(&region)), region)
+    }
+
+    fn admitted_with(dir: &TestDirectory, region: Option<&std::sync::Arc<ClientRegion>>) -> Self {
+        let cache_file = (dir.file_system)
+            .open_existing(&dir.path().join("cache"), true)
+            .unwrap();
+        let address = OwnerAddress::of(
+            cache_file.identity().unwrap(),
+            #[cfg(feature = "shuttle")]
+            &dir.transport,
+        )
+        .unwrap();
+        let socket = FrameSocket::new(address.connect(geteuid()).unwrap()).unwrap();
+        let mut hello = Hello::new(PROTOCOL_VERSION, cache_file);
+        if let Some(region) = region {
+            #[cfg(not(feature = "shuttle"))]
+            let descriptor = region.descriptor().try_clone_to_owned().unwrap();
+            #[cfg(feature = "shuttle")]
+            let descriptor = region.descriptor();
+            hello = hello.with_region(descriptor);
+        }
+        hello.send(&socket).unwrap();
+        let mut client = Self {
+            frames: FrameReceiver::new(socket.try_clone().unwrap()),
+            socket,
+            news: Vec::new(),
+        };
+        let version = PROTOCOL_VERSION;
+        let region = region.is_some();
+        assert_eq!(client.answer(), OwnerFrame::Welcome { version, region });
+        client
+    }
+
+    /// A round trip fences earlier frames; an unexpected end fails immediately.
+    fn quiet(&mut self) -> bool {
+        self.send(&ClientFrame::KnownSize {
+            call: u64::MAX,
+            path: Bytes::new(),
+        });
+        matches!(self.answer(), OwnerFrame::KnownSize { call: u64::MAX, .. })
+    }
+
+    fn send(&self, frame: &ClientFrame) {
+        self.socket.send(&frame.encode()).unwrap();
+    }
+
+    fn answer(&mut self) -> OwnerFrame {
+        loop {
+            let body = self.frames.receive(FrameSocket::MOST_BYTES).unwrap();
+            let frame = OwnerFrame::decode(body.expect("an answer, not a close")).unwrap();
+            if !matches!(frame, OwnerFrame::DiskRead { .. }) {
+                return frame;
+            }
+            self.news.push(frame);
+        }
+    }
+
+    fn closed(&mut self) -> bool {
+        loop {
+            match self.frames.receive(FrameSocket::MOST_BYTES) {
+                Ok(Some(_)) => {}
+                Ok(None) => return true,
+                Err(error) => {
+                    use std::io::ErrorKind::{TimedOut, WouldBlock};
+                    return !matches!(error.kind(), WouldBlock | TimedOut);
+                }
+            }
+        }
+    }
+
+    fn start_remote_read(
+        &mut self,
+        read: u64,
+        finish: u64,
+        meta: &ObjectMeta,
+        range: Range<u64>,
+        span: Option<SpanName>,
+    ) {
+        let start = match span {
+            Some(span) => start_read_into(read, meta, range, span),
+            None => start_read(read, meta, range),
+        };
+        self.send(&start);
+        self.send(&ClientFrame::Finish { call: finish, read });
+        assert!(matches!(self.answer(), OwnerFrame::Started { .. }));
+        self.send(&ClientFrame::TakeGets {
+            call: read * 100 + 1,
+            read,
+            plan: ReadPlan::new(vec![PlannedGet::once(0..1)]),
+        });
+        assert!(matches!(self.answer(), OwnerFrame::Next { .. }));
+    }
+}
+
+fn put_file(inner: &InMemory, path: &Path, size: u64) -> (Bytes, ObjectMeta) {
+    let data = Bytes::from((0..size).map(|at| (at % 251) as u8).collect::<Vec<_>>());
+    block_on(inner.put(path, data.clone().into())).unwrap();
+    (data, block_on(inner.head(path)).unwrap())
+}
+
+fn start_read(read: u64, meta: &ObjectMeta, range: Range<u64>) -> ClientFrame {
+    ClientFrame::StartRead {
+        call: read * 100,
+        read,
+        path: Bytes::copy_from_slice(meta.location.as_ref().as_bytes()),
+        e_tag: meta.e_tag.clone().unwrap(),
+        size: meta.size,
+        range,
+        intent: None,
+        output: None,
+    }
+}
+
+fn start_read_into(
+    read: u64,
+    meta: &ObjectMeta,
+    range: Range<u64>,
+    output: SpanName,
+) -> ClientFrame {
+    let ClientFrame::StartRead {
+        call,
+        read,
+        path,
+        e_tag,
+        size,
+        range,
+        intent,
+        ..
+    } = start_read(read, meta, range)
+    else {
+        unreachable!("a start");
+    };
+    ClientFrame::StartRead {
+        call,
+        read,
+        path,
+        e_tag,
+        size,
+        range,
+        intent,
+        output: Some(output),
+    }
+}
+
+fn read_listed(
+    store: &T4Caching,
+    meta: &ObjectMeta,
+    range: Range<u64>,
+) -> object_store::Result<Bytes> {
+    let result = block_on(store.open_listed(meta.clone()).read(range, None));
+    if let Some(cache) = store.cache_store().owned() {
+        cache.wait_for_disk_writes();
+    }
+    result
+}
+
+fn socket_bytes(cache: &T4Caching) -> (u64, u64) {
+    cache
+        .cache_store()
+        .owner_connection()
+        .expect("a client")
+        .socket_bytes()
+}
+
+/// Where the test's caches keep their files: under shuttle, on a simulated disk they share.
+struct TestDirectory {
+    #[cfg(not(feature = "shuttle"))]
+    directory: tempfile::TempDir,
+    file_system: FileSystem,
+    #[cfg(feature = "shuttle")]
+    transport: super::protocol::Transport,
+}
+impl TestDirectory {
+    fn new() -> Self {
+        Self {
+            #[cfg(not(feature = "shuttle"))]
+            directory: tempfile::tempdir().unwrap(),
+            file_system: FileSystem::default(),
+            #[cfg(feature = "shuttle")]
+            transport: Default::default(),
+        }
+    }
+    fn path(&self) -> &std::path::Path {
+        #[cfg(not(feature = "shuttle"))]
+        let path = self.directory.path();
+        #[cfg(feature = "shuttle")]
+        let path = std::path::Path::new("/simulated");
+        path
+    }
+}

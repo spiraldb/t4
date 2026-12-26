@@ -9,13 +9,13 @@ use shuttle::future::block_on;
 
 use super::test_policy::{RacesInFlight, TestPolicy};
 use super::{CacheableFile, ObjectCache};
-use crate::cache::policy::{Admit, ClockPolicy, DiskHit, FetchRuns, PlacementPolicy};
+use crate::cache::policy::{Admit, ClockPolicy, DiskHit, FetchRuns, PlacementPolicy, Tier};
 use crate::cache::storage::CacheFiles;
 use crate::cache::storage::index::Location;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::file_system::{FileSystem, WritePause};
 use crate::io::io_worker::IoWorker;
-use crate::io::sync::{Arc, thread};
+use crate::io::sync::{Arc, Barrier, thread};
 
 /// Enough to tell files apart, little to copy.
 const FILE_SIZE: u64 = 64;
@@ -79,6 +79,7 @@ fn read_fetching(cache: &ObjectCache, file: &CacheableFile<'static>, fill: bool)
     );
     if fill {
         block_on(cache.take_fetched(&mut read, 0..FILE_SIZE, &contents(file.path))).unwrap();
+        assert_eq!(read.into_bytes().unwrap(), contents(file.path));
     }
     cache.wait_for_disk_writes();
     true
@@ -114,6 +115,7 @@ fn spawn<T: Send + 'static>(
 }
 
 fn join_all<T>(handles: impl IntoIterator<Item = thread::JoinHandle<T>>) -> Vec<T> {
+    let handles: Vec<_> = handles.into_iter().collect();
     handles
         .into_iter()
         .map(|handle| handle.join().unwrap())
@@ -139,7 +141,113 @@ fn assert_retire_racing_old_read(cache: &Arc<ObjectCache>, old: CacheableFile<'s
         }),
     ]);
     cache.wait_for_disk_writes();
+    assert_eq!(location(cache, &old), None, "a retired block survived");
     cache.check_at_rest().unwrap();
+}
+
+#[test]
+fn concurrent_fetches_wait_for_the_shared_commit_to_retire_the_previous_version() {
+    for distinct_leases in [false, true] {
+        explore(move || {
+            let cache = memory_only_cache();
+            let old = resolve(&cache, b"a");
+            read(&cache, &old, true);
+            let leases: Vec<_> = if distinct_leases {
+                (0..2)
+                    .map(|_| {
+                        cache
+                            .resolve_provisional(b"a", Some("v2"), FILE_SIZE)
+                            .unwrap()
+                            .1
+                            .unwrap()
+                    })
+                    .collect()
+            } else {
+                let (_, lease) = cache
+                    .resolve_provisional(b"a", Some("v2"), FILE_SIZE)
+                    .unwrap();
+                let lease = lease.unwrap();
+                vec![Arc::clone(&lease), lease]
+            };
+            join_all(leases.into_iter().map(|lease| {
+                spawn(&cache, move |cache| {
+                    lease.commit();
+                    assert_eq!(location(cache, &old), None);
+                    assert_eq!(cache.tiers.memory.free_count(), 1);
+                })
+            }));
+        });
+    }
+}
+
+#[test]
+fn retirement_rejects_late_memory_and_unlogged_disk_publications() {
+    TestSchedule::once(|| {
+        let (disk, pause) = paused_disk(1, 1);
+        let policy = Arc::new(TestPolicy::new());
+        policy.set_admit(Admit::Disk);
+        let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
+        let old = resolve(&cache, b"a");
+        let mut read =
+            block_on(cache.read(&old, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+        block_on(cache.take_fetched(&mut read, 0..FILE_SIZE, &contents(old.path))).unwrap();
+        pause.wait_until_started();
+        let tiers = &cache.tiers;
+        tiers.resolve_for_write(b"a", "v2", FILE_SIZE).unwrap();
+        pause.resume();
+        cache.wait_for_disk_writes();
+        assert_eq!(location(&cache, &old), None);
+        assert_eq!(tiers.disk().files.free_chunk_count(), 1);
+        assert!(
+            !tiers
+                .disk()
+                .files
+                .can_persist_version(&tiers.paths, old.version().id())
+        );
+
+        let key = BlockKey::new(old.version().id(), 0);
+        tiers.publish_memory(&tiers.memory.allocate().unwrap().publish(key), None);
+        assert_eq!(location(&cache, &old), None);
+        assert_eq!(tiers.memory.free_count(), 1);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn retirement_races_the_first_memory_install() {
+    // Pre-allocate the published chunk before racing so `publish_memory` and `forget_path` start
+    // neck-and-neck across the 2-step `live()` -> `install` -> `still_live` window, rather than
+    // spending Shuttle steps inside `MemoryPool::allocate` while retirement finishes first.
+    for seed in 0..512_u64 {
+        crate::io::test_schedule::TestSchedule::fuzzed(
+            0x57bf_0283_u64.wrapping_add(seed),
+            move || {
+                let cache = memory_only_cache();
+                let old = resolve(&cache, b"a");
+                let key = BlockKey::new(old.version().id(), 0);
+                let publisher_cache = Arc::clone(&cache);
+                let publisher = crate::io::sync::thread::spawn(move || {
+                    let reader = publisher_cache
+                        .tiers
+                        .memory
+                        .allocate()
+                        .unwrap()
+                        .publish(key);
+                    crate::io::sync::cooperative_yield();
+                    publisher_cache.tiers.publish_memory(&reader, None);
+                });
+                // Let the publisher finish allocation and park right before `publish_memory` on a
+                // fraction of schedules, while also exploring interleavings from thread start.
+                if seed % 2 == 0 {
+                    crate::io::sync::cooperative_yield();
+                }
+                let retirer = spawn_retire(&cache);
+                join_all([retirer, publisher]);
+                assert_eq!(location(&cache, &old), None);
+                cache.check_at_rest().unwrap();
+            },
+        );
+    }
 }
 
 #[test]
@@ -179,7 +287,6 @@ fn retire_racing_a_move_to_disk_leaves_no_retired_block() {
             cache
                 .tiers
                 .disk()
-                .pending
                 .enqueue(chunk, BlockKey::new(a.version().id(), 0));
             cache.wait_for_disk_writes();
         });
@@ -216,6 +323,8 @@ fn concurrent_reads_of_one_remote_block_fetch_it_once() {
         let fetched =
             join_all((0..3).map(|_| spawn(&cache, move |cache| read_fetching(cache, &a, true))));
         assert_eq!(fetched.into_iter().filter(|&fetched| fetched).count(), 1);
+        assert_eq!(cache.tiers.memory.free_count(), 1);
+        assert!(!read_fetching(&cache, &a, false));
         cache.check_at_rest().unwrap();
     });
 }
@@ -226,9 +335,30 @@ fn concurrent_reads_of_one_discarded_block_take_its_bytes_from_its_fetch() {
         let (cache, policy) = cache(2, 1);
         policy.set_admit(Admit::Discard);
         let a = resolve(&cache, b"a");
-        let fetched =
-            join_all((0..3).map(|_| spawn(&cache, move |cache| read_fetching(cache, &a, true))));
-        assert!(fetched.contains(&true), "one fetched it");
+        let runs = FetchRuns::default();
+        let mut owner = block_on(cache.read(&a, 0..FILE_SIZE, None, &runs)).unwrap();
+        let fetches = owner.fetches();
+        assert_eq!(fetches.len(), 1);
+        assert_eq!(fetches[0], 0..FILE_SIZE);
+        // Both waiters must join before the owner can finish and discard the block.
+        let ready = Arc::new(Barrier::new(3));
+        let waiters = [(); 2].map(|_| {
+            let ready = Arc::clone(&ready);
+            spawn(&cache, move |cache| {
+                let runs = FetchRuns::default();
+                let mut waiter = std::pin::pin!(cache.read(&a, 0..FILE_SIZE, None, &runs));
+                assert!(waiter.as_mut().now_or_never().is_none());
+                ready.wait();
+                let read = block_on(waiter).unwrap();
+                assert!(read.fetches().is_empty());
+                assert_eq!(read.into_bytes().unwrap(), contents(a.path));
+            })
+        });
+        ready.wait();
+        let expected = contents(a.path);
+        block_on(cache.take_fetched(&mut owner, 0..FILE_SIZE, &expected)).unwrap();
+        assert_eq!(owner.into_bytes().unwrap(), expected);
+        join_all(waiters);
         assert_eq!(location(&cache, &a), None, "nothing cached");
         cache.check_at_rest().unwrap();
     });
@@ -264,19 +394,6 @@ fn fills_bound_for_disk_leave_memory_alone() {
             assert!(disk_chunk(&cache, &file).is_some());
         }
         assert_eq!(cache.tiers.memory.free_count(), 1);
-    });
-}
-
-#[test]
-fn racing_fills_of_one_block_take_one_chunk() {
-    explore(|| {
-        let (cache, _policy) = cache(3, 1);
-        let a = resolve(&cache, b"a");
-        join_all((0..3).map(|_| spawn(&cache, move |cache| read(cache, &a, true))));
-        cache.check_at_rest().unwrap();
-        assert_eq!(cache.tiers.memory.free_count(), 2);
-        read(&cache, &a, false);
-        assert!(memory_chunk(&cache, &a).is_some());
     });
 }
 
@@ -359,7 +476,6 @@ fn a_read_racing_a_move_to_disk_reads_its_bytes() {
                 cache
                     .tiers
                     .disk()
-                    .pending
                     .enqueue(chunk, BlockKey::new(a.version().id(), 0))
             );
             cache.wait_for_disk_writes();
@@ -382,7 +498,6 @@ fn a_move_racing_an_eviction_from_memory_keeps_the_tiers_in_step() {
                 cache
                     .tiers
                     .disk()
-                    .pending
                     .enqueue(chunk, BlockKey::new(a.version().id(), 0))
             );
             cache.wait_for_disk_writes();
@@ -413,7 +528,6 @@ fn concurrent_requests_to_move_one_block_leave_one_disk_copy() {
                     cache
                         .tiers
                         .disk()
-                        .pending
                         .enqueue(chunk, BlockKey::new(a.version().id(), 0))
                 );
                 cache.wait_for_disk_writes();
@@ -422,7 +536,7 @@ fn concurrent_requests_to_move_one_block_leave_one_disk_copy() {
         assert!(disk_chunk(&cache, &a).is_some());
         cache.check_at_rest().unwrap();
         assert_eq!(
-            cache.tiers.disk().files.chunks().free_count(),
+            cache.tiers.disk().files.free_chunk_count(),
             1,
             "one copy on disk"
         );
@@ -447,7 +561,6 @@ fn concurrent_requests_to_move_distinct_blocks_use_distinct_disk_chunks() {
                             cache
                                 .tiers
                                 .disk()
-                                .pending
                                 .enqueue(chunk, BlockKey::new(file.version().id(), 0))
                         );
                         cache.wait_for_disk_writes();
@@ -461,7 +574,7 @@ fn concurrent_requests_to_move_distinct_blocks_use_distinct_disk_chunks() {
         assert!(!read_fetching(&cache, &a, false));
         assert!(!read_fetching(&cache, &b, false));
         cache.check_at_rest().unwrap();
-        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 0);
+        assert_eq!(cache.tiers.disk().files.free_chunk_count(), 0);
     });
 }
 
@@ -490,6 +603,73 @@ fn a_read_racing_eviction_from_disk_and_reuse_reads_its_bytes_or_reads_remote() 
 }
 
 #[test]
+fn a_full_queue_returns_only_the_unqueued_victim_to_clock() {
+    TestSchedule::once(|| {
+        let (disk, pause) = paused_disk(1, 3);
+        let chunks = NonZeroU32::new(3).unwrap();
+        let policy = Arc::new(ClockPolicy::new(chunks, chunks));
+        let cache = ObjectCache::new(chunks, disk, policy.clone()).unwrap();
+        for path in [b"a", b"b", b"c"] {
+            read(&cache, &resolve(&cache, path), true);
+        }
+        // One write owns the worker and one fills the queue.
+        assert!(cache.tiers.allocate_memory().is_none());
+        pause.wait_until_started();
+        assert!(cache.tiers.allocate_memory().is_none());
+        assert_eq!(
+            policy.occupied_chunks_at_rest(Tier::Memory).unwrap(),
+            [ChunkId::new(2)]
+        );
+        assert!(cache.tiers.allocate_memory().is_none());
+        assert_eq!(
+            policy.occupied_chunks_at_rest(Tier::Memory).unwrap(),
+            [ChunkId::new(2)]
+        );
+
+        pause.resume();
+        cache.wait_for_disk_writes();
+        assert_eq!(cache.tiers.memory.free_count(), 2);
+        assert_eq!(
+            policy.occupied_chunks_at_rest(Tier::Memory).unwrap(),
+            [ChunkId::new(2)]
+        );
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn fills_and_moves_race_eviction_and_reuse_of_both_single_chunk_tiers() {
+    TestSchedule::iterations(128, || {
+        let (cache, policy) = cache(1, 1);
+        let (a, b) = (resolve(&cache, b"a"), resolve(&cache, b"b"));
+        read(&cache, &a, true);
+        let chunk = policy.pick_memory_victims(1)[0].chunk();
+        policy.set_disk_hit(DiskHit::Promote);
+        policy.set_admit(Admit::Disk);
+        assert!(
+            cache
+                .tiers
+                .disk()
+                .enqueue(chunk, BlockKey::new(a.version().id(), 0))
+        );
+        join_all([
+            spawn(&cache, move |cache| read(cache, &a, true)),
+            spawn(&cache, move |cache| read(cache, &b, true)),
+            spawn(&cache, move |cache| {
+                cache.tiers.evict_from_memory(chunk);
+                cache.tiers.evict_from_disk(ChunkId::new(0));
+                read(cache, &b, true);
+            }),
+        ]);
+        cache.wait_for_disk_writes();
+        for file in [&a, &b] {
+            read(&cache, file, false);
+        }
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
 fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
     explore(|| {
         let (disk, pause) = paused_disk(4, 1);
@@ -507,10 +687,9 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
         assert!(
             cache
                 .tiers
-                .write_disk_batch(vec![super::disk_writer::PendingWrite::Victim {
-                    chunk: chunk_a,
-                    block: key_a,
-                }])
+                .write_disk_batch(vec![super::disk_writer::PendingWrite::Victim(
+                    cache.tiers.memory_placement().victim(chunk_a, key_a)
+                )])
                 .now_or_never()
                 .is_none()
         );
@@ -524,19 +703,22 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
         );
         assert!(cache.tiers.memory.allocate().is_none());
         assert_eq!(
-            cache.tiers.disk().files.chunks().free_count(),
+            cache.tiers.disk().files.free_chunk_count(),
             0,
             "the I/O still holds its destination"
         );
         assert!(cache.tiers.allocate_disk().is_none());
 
-        assert!(cache.tiers.disk().pending.enqueue(chunk_b, key_b));
+        assert!(cache.tiers.disk().enqueue(chunk_b, key_b));
         cache.wait_for_disk_writes();
         assert_eq!(memory_chunk(&cache, &b), Some(chunk_b));
-        assert_eq!(policy.queued(crate::cache::policy::Tier::Memory), [chunk_b]);
+        assert_eq!(
+            policy.occupied_chunks_at_rest(Tier::Memory).unwrap(),
+            [chunk_b]
+        );
         pause.resume();
         let mut waits = 0;
-        while cache.tiers.disk().files.chunks().free_count() != 1
+        while cache.tiers.disk().files.free_chunk_count() != 1
             || cache.tiers.memory.free_count() != 1
         {
             waits += 1;
@@ -544,7 +726,7 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
             thread::yield_now();
         }
         assert_eq!(policy.pick_memory_victims(1).len(), 1);
-        assert!(cache.tiers.disk().pending.enqueue(chunk_b, key_b));
+        assert!(cache.tiers.disk().enqueue(chunk_b, key_b));
         cache.wait_for_disk_writes();
         assert!(!read_fetching(&cache, &b, false));
         assert!(disk_chunk(&cache, &b).is_some());
@@ -601,11 +783,8 @@ fn a_dropped_eviction_gives_its_victim_back() {
         let _ = cache
             .take_fetched(&mut remote, 0..FILE_SIZE, &contents(b.path))
             .now_or_never();
-        let mut waits = 0;
-        while cache.check_at_rest().is_err() {
-            waits += 1;
-            assert!(waits < 1000, "the dropped write's chunks never went free");
-            thread::yield_now();
+        if let Err(error) = cache.yield_until_at_rest(1000) {
+            panic!("the dropped write's chunks never went free: {error}");
         }
         read(&cache, &c, true);
         if memory_chunk(&cache, &c).is_none() {
@@ -670,14 +849,18 @@ fn two_promotions_of_one_block_leave_one_copy() {
         join_all((0..2).map(|_| spawn(&cache, move |cache| read(cache, &a, false))));
         cache.check_at_rest().unwrap();
         assert!(memory_chunk(&cache, &a).is_some());
-        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 1);
+        assert_eq!(cache.tiers.disk().files.free_chunk_count(), 1);
     });
+}
+
+fn memory_only_cache() -> Arc<ObjectCache> {
+    Arc::new(ObjectCache::new(NonZeroU32::MIN, None, Arc::new(TestPolicy::new())).unwrap())
 }
 
 #[test]
 fn racing_resolutions_of_one_version_share_one_id() {
     explore(|| {
-        let (cache, _policy) = cache(1, 1);
+        let cache = memory_only_cache();
         let ids =
             join_all((0..3).map(|_| spawn(&cache, |cache| resolve(cache, b"a").version().id())));
         assert!(ids.iter().all(|&id| id == ids[0]), "{ids:?}");
@@ -688,7 +871,7 @@ fn racing_resolutions_of_one_version_share_one_id() {
 #[test]
 fn racing_resolutions_of_two_versions_never_share_an_id() {
     explore(|| {
-        let (cache, _policy) = cache(1, 1);
+        let cache = memory_only_cache();
         let resolved = join_all(["v1", "v2", "v1"].into_iter().map(|e_tag| {
             spawn(&cache, move |cache| {
                 let file = cache.resolve(b"a", Some(e_tag), FILE_SIZE).unwrap();
@@ -771,7 +954,7 @@ fn fills_bound_for_disk_land_beside_a_one_chunk_memory_until_the_queue_is_full()
         for (_, file) in &files {
             assert!(disk_chunk(&cache, file).is_some());
         }
-        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 32 - 18);
+        assert_eq!(cache.tiers.disk().files.free_chunk_count(), 32 - 18);
         cache.check_at_rest().unwrap();
     });
 }
@@ -793,7 +976,7 @@ fn holding_zero_copy_bytes_across_fills_and_evictions_on_small_pool_never_deadlo
 
         // Hold Bytes for both resident blocks before concurrent fills and evictions run.
         let held_a = cache
-            .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+            .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None, None)
             .unwrap();
         assert_eq!(
             held_a.as_ptr() as usize,
@@ -801,7 +984,7 @@ fn holding_zero_copy_bytes_across_fills_and_evictions_on_small_pool_never_deadlo
             "first held block is zero-copy"
         );
         let held_b = cache
-            .try_read_resident_block(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+            .try_read_resident_block(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None, None)
             .unwrap();
         assert_eq!(
             cache.tiers.memory.caller_pinned_chunks(),
@@ -847,7 +1030,7 @@ fn dropping_zero_copy_bytes_concurrently_with_fills_and_evictions_never_corrupts
         let chunk_a = memory_chunk(&cache, &a).unwrap();
 
         let held_a = cache
-            .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+            .try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None, None)
             .unwrap();
         assert_eq!(
             held_a.as_ptr() as usize,
@@ -857,7 +1040,8 @@ fn dropping_zero_copy_bytes_concurrently_with_fills_and_evictions_never_corrupts
 
         let dropper = spawn(&cache, move |cache| {
             // Concurrent readers and drops race with eviction and chunk reuse.
-            let second_a = cache.try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None);
+            let second_a =
+                cache.try_read_resident_block(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None, None);
             assert_eq!(held_a, contents(b"a"));
             drop(held_a);
             if let Some(second_a) = second_a {
@@ -865,7 +1049,7 @@ fn dropping_zero_copy_bytes_concurrently_with_fills_and_evictions_never_corrupts
                 drop(second_a);
             }
             if let Some(hit_b) =
-                cache.try_read_resident_block(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
+                cache.try_read_resident_block(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None, None)
             {
                 assert_eq!(hit_b, contents(b"b"));
             }
@@ -901,7 +1085,7 @@ fn concurrent_memory_fills_fall_back_to_disk_without_dropping_blocks() {
         cache.check_at_rest().unwrap();
 
         let cached_chunks = (2 - cache.tiers.memory.free_count())
-            + (8 - cache.tiers.disk().files.chunks().free_count());
+            + (8 - cache.tiers.disk().files.free_chunk_count());
         assert_eq!(cached_chunks, 6, "each block cached once, none dropped");
         for file in files {
             assert!(!read_fetching(&cache, &file, false), "hit on pass 2");
@@ -964,7 +1148,7 @@ fn concurrent_same_block_fills_racing_memory_eviction_cache_once() {
         assert!(disk_chunk(&cache, &b).is_some());
         assert_eq!(cache.tiers.memory.free_count(), 1);
         assert_eq!(
-            cache.tiers.disk().files.chunks().free_count(),
+            cache.tiers.disk().files.free_chunk_count(),
             2,
             "a and b each admitted once, no double-caching"
         );
@@ -1079,7 +1263,7 @@ fn memory_fallback_to_disk_serves_reads_while_queued_and_caches_once() {
         assert!(disk_chunk(&cache, &a).is_some());
         assert!(disk_chunk(&cache, &b).is_some());
         assert_eq!(cache.tiers.memory.free_count(), 1);
-        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 2);
+        assert_eq!(cache.tiers.disk().files.free_chunk_count(), 2);
         assert!(!read_fetching(&cache, &a, false));
         assert!(!read_fetching(&cache, &b, false));
         cache.check_at_rest().unwrap();
@@ -1095,7 +1279,7 @@ fn try_read_memory_racing_eviction_and_reuse_returns_exact_bytes_or_none() {
         join_all([
             spawn(&cache, move |cache| read(cache, &b, true)),
             spawn(&cache, move |cache| {
-                if let Some(bytes) = cache.try_read_memory(b"a", "v1", FILE_SIZE, 5..40) {
+                if let Some(bytes) = cache.try_read_memory(b"a", "v1", FILE_SIZE, 5..40, None) {
                     assert_eq!(bytes, &contents(b"a")[5..40]);
                     assert_eq!(bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64, 5);
                 }
@@ -1135,7 +1319,7 @@ fn concurrent_bypass_and_caching_reads_agree_with_file_bytes() {
             }),
             spawn(&cache, move |cache| read(cache, &b, true)),
         ]);
-        cache.tiers.disk().pending.wait_for_idle();
+        cache.tiers.disk().wait_for_idle();
         cache.check_at_rest().unwrap();
     });
 }
@@ -1221,19 +1405,19 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         assert_eq!(read_once(&cache, &a), 1);
         assert_eq!(
             cache
-                .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .unwrap(),
             contents(b"a")
         );
         assert_eq!(read_once(&cache, &b), 1);
         assert!(
             cache
-                .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"a", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .is_none()
         );
         assert_eq!(
             cache
-                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .unwrap(),
             contents(b"b")
         );
@@ -1248,12 +1432,12 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         assert_eq!(bypass.into_bytes().unwrap(), &contents(b"c")[8..40]);
         assert!(
             cache
-                .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .is_none()
         );
         assert_eq!(
             cache
-                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .unwrap(),
             contents(b"b")
         );
@@ -1299,12 +1483,12 @@ fn memory_only_cache_handles_to_disk_victims_bypass_and_full_memory_fallback() {
         join_all([first, second]);
         assert!(
             cache
-                .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"c", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .is_none()
         );
         assert_eq!(
             cache
-                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE)
+                .try_read_memory(b"b", "v1", FILE_SIZE, 0..FILE_SIZE, None)
                 .unwrap(),
             contents(b"b")
         );
@@ -1471,7 +1655,7 @@ fn multi_block_try_read_resident_block_serves_ram_hits_aligned_and_bails_on_evic
         // 4 KiB page-offset alignment.
         let range = 137..2 * mib + 200;
         let hit = cache
-            .try_read_resident_block(b"multi", "v1", size, range.clone(), None)
+            .try_read_resident_block(b"multi", "v1", size, range.clone(), None, None)
             .expect("all blocks resident in RAM");
         assert_eq!(hit, &data[range.start as usize..range.end as usize]);
         assert_eq!(
@@ -1491,9 +1675,14 @@ fn multi_block_try_read_resident_block_serves_ram_hits_aligned_and_bails_on_evic
         let expected = data[range.start as usize..range.end as usize].to_vec();
         let reader_range = range.clone();
         let reader = spawn(&cache, move |cache| {
-            if let Some(bytes) =
-                cache.try_read_resident_block(b"multi", "v1", size, reader_range.clone(), None)
-            {
+            if let Some(bytes) = cache.try_read_resident_block(
+                b"multi",
+                "v1",
+                size,
+                reader_range.clone(),
+                None,
+                None,
+            ) {
                 assert_eq!(bytes, expected);
                 assert_eq!(
                     bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
@@ -1505,14 +1694,13 @@ fn multi_block_try_read_resident_block_serves_ram_hits_aligned_and_bails_on_evic
             let _ = cache
                 .tiers
                 .disk()
-                .pending
                 .enqueue(chunk0, BlockKey::new(file.version().id(), 0));
             cache.wait_for_disk_writes();
         });
         join_all([reader, mover]);
         assert!(
             cache
-                .try_read_resident_block(b"multi", "v1", size, range, None)
+                .try_read_resident_block(b"multi", "v1", size, range, None, None)
                 .is_none(),
             "first block spilled to disk must bail out of RAM fast path"
         );

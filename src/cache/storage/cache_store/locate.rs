@@ -7,13 +7,13 @@ use crate::cache::policy::{Admit, BlockRead, ReadIntent};
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::disk::DiskChunkReader;
 use crate::cache::storage::in_flight::{BlockFetch, FetchClaim};
-use crate::cache::storage::index::{FileVersion, Location, PathTable, PlannedBlock};
+use crate::cache::storage::index::{FileVersion, Location, PathTable, PlannedBlock, VersionHint};
 use crate::cache::storage::memory::MemoryChunkReader;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 use crate::io::sync::Arc;
 
 use super::partial_read::{BlockFate, FetchBlockPlan};
-use super::{CacheableFile, ObjectCache};
+use super::{CacheableFile, ObjectCache, ReadPlan};
 
 impl ObjectCache {
     /// Synchronously serves `range` if every block it touches is resident in memory (or empty):
@@ -27,9 +27,10 @@ impl ObjectCache {
         size: u64,
         range: Range<u64>,
         intent: Option<ReadIntent>,
+        hint: Option<&VersionHint>,
     ) -> Option<Bytes> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size).ok()?;
-        let version = self.tiers.paths.find(path, e_tag, size)?;
+        let version = self.tiers.paths.find_with_hint(path, e_tag, size, hint)?;
         let end = range.end.min(version.size());
         let start = range.start.min(end);
         if start == end {
@@ -53,8 +54,9 @@ impl ObjectCache {
         e_tag: &str,
         size: u64,
         range: Range<u64>,
+        hint: Option<&VersionHint>,
     ) -> Option<Bytes> {
-        self.try_read_resident_block(path, e_tag, size, range, None)
+        self.try_read_resident_block(path, e_tag, size, range, None, hint)
     }
 
     #[cold]
@@ -71,7 +73,7 @@ impl ObjectCache {
         if !matches!(self.tiers.blocks.get(first_key), Some(Location::Memory(_))) {
             return None;
         }
-        let plan = self.tiers.blocks.plan_read(version, range.clone());
+        let plan = ReadPlan::new(&self.tiers.blocks, version, range.clone());
         let bytes = plan.bytes();
         let blocks = plan.into_blocks();
         if !blocks
@@ -121,7 +123,7 @@ impl ObjectCache {
         let offset = (clamped.start - block_start) as usize;
         let len = (clamped.end - clamped.start) as usize;
         let slice = offset..offset + len;
-        match reader.try_into_bytes(&self.tiers.memory, slice.clone()) {
+        match reader.try_into_bytes(slice.clone()) {
             Ok(bytes) => Some(bytes),
             Err(reader) => Self::copy_pinned_memory_block(reader, clamped, slice),
         }
@@ -229,8 +231,7 @@ impl ObjectCache {
                     .tiers
                     .disk()
                     .files
-                    .chunks()
-                    .read(chunk, key)
+                    .read_chunk_handle(chunk, key)
                     .map(HeldBlock::Disk),
                 None => return HeldBlock::Remote,
             };

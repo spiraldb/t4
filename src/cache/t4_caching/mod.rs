@@ -6,21 +6,22 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use super::BLOCK_SIZE_U64;
-#[cfg(all(feature = "__fuzz", feature = "object-store"))]
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
 use super::ChunkId;
+use super::Sleep;
 #[cfg(unix)]
 use super::cache_stores::SharedCacheStore;
 use super::cache_stores::{
     BoxedRoundEnd, CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches,
     TierSettings,
 };
-use super::network::{Network, RangeReader, Sleep};
-#[cfg(all(feature = "__fuzz", feature = "object-store"))]
+use super::network::{Network, RangeReader};
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
 use super::policy::Tier;
 use super::policy::{
     FetchRuns, PlacementPolicy, RaceStragglers, ReadIntent, ReadPolicy, TierSizes,
 };
-use super::storage::{DiskFile, PathTable};
+use super::storage::{DiskFile, ObjectCache, PathTable};
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
 use bytes::Bytes;
@@ -33,6 +34,10 @@ use futures_util::future::join_all;
 #[derive(Clone)]
 struct Cache<B> {
     backend: B,
+    /// Fast-path handle for in-process caches (`None` in shared mode), declared before
+    /// `cache_store` so any direct reference drops first and avoids per-hit `dyn CacheStore`
+    /// vtable dispatch on memory hits.
+    direct_local_cache: Option<Arc<ObjectCache>>,
     cache_store: Arc<dyn CacheStore>,
     network: Network,
 }
@@ -149,21 +154,22 @@ impl<T> CacheBuilder<T> {
     /// The default read policy's normal GET, so that merging never undoes its split.
     pub const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
     /// Default appended log record bytes before online compaction runs: 64 MiB.
-    pub const DEFAULT_MAX_LOG_BYTES: u64 = 64 << 20;
+    pub const DEFAULT_MAX_LOG_BYTES: u64 = super::storage::CacheFiles::DEFAULT_MAX_LOG_BYTES;
     /// Minimum default tracked path capacity (`65_536`).
     pub const DEFAULT_MIN_TRACKED_PATHS: usize = PathTable::DEFAULT_MIN_CAPACITY;
     /// How long a cache built for sharing tries to reach its owner before `Error::Busy`: an
     /// owner starting or leaving refuses connections a while.
     pub const OWNER_WAIT: Duration = Duration::from_secs(10);
 
-    /// Memory for cached bytes, in whole 1 MiB blocks, one at least. Required.
+    /// The memory capacity must be at least 1 MiB. The cache uses whole 1 MiB blocks.
     pub fn with_memory_capacity(mut self, bytes: u64) -> Self {
         self.memory_capacity = Some(bytes);
         self
     }
 
-    /// Adds a Unix cache file of `capacity` bytes, one per drive. Each file holds as many
-    /// chunks as the smallest has room for.
+    /// Adds a Unix cache file with a capacity of at least 1 MiB, one file per drive.
+    /// The cache stripes blocks equally across files. Each file stores as many whole
+    /// 1 MiB blocks as the smallest file permits. Extra capacity stays unused.
     ///
     /// `build` locks each file and fails if the path is replaced while it opens. A file that was
     /// truncated or replaced since the last run starts the cache cold. While the cache is open, no
@@ -207,11 +213,13 @@ impl<T> CacheBuilder<T> {
     /// Bounds the live path-to-version entries held in the cache's path index and (with
     /// `object-store`) the cached `ObjectMeta` and `Attributes` entries in `T4Caching`.
     ///
-    /// Evicting a path drops only its metadata mapping, leaving its cached data blocks to normal
-    /// tier eviction; a later read of that path (including through an existing handle) resolves a
-    /// fresh version ID and refetches blocks on miss. When unset, the path index defaults to
-    /// `max(65_536, 4 * total_chunks)` and `T4Caching`'s metadata cache defaults to
-    /// [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`); must be greater than 0.
+    /// Path eviction leaves data blocks in their tiers. On a path index miss, a cache
+    /// with a persistence log can recover a matching version ID from the log.
+    /// It can then reuse resident disk blocks without a remote fetch.
+    /// Without a log, a cache allocates a fresh version ID and fetches the blocks again.
+    ///
+    /// The limit must exceed zero. The path index defaults to `max(65_536, 4 * total_chunks)`.
+    /// The metadata cache in `T4Caching` defaults to [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`).
     pub fn with_max_tracked_paths(mut self, max_paths: usize) -> Self {
         self.max_tracked_paths = Some(max_paths);
         self
@@ -319,7 +327,7 @@ impl<T> CacheBuilder<T> {
     }
 
     pub fn build(mut self) -> crate::Result<T> {
-        let memory_chunks = Self::chunks(self.memory_capacity, "cache needs a memory capacity")?;
+        let memory_chunks = Self::chunks(self.memory_capacity)?;
         #[cfg(feature = "simulation")]
         if let Some(sim) = &self.simulation {
             if self.sharing {
@@ -395,23 +403,21 @@ impl<T> CacheBuilder<T> {
             memory_chunks,
             self.disk_files,
             self.log_file,
+            max_log_bytes,
+            max_tracked_paths,
             queue_depth,
             self.direct_io,
             self.placement,
+            clock.clone(),
+            self.in_flight_wait_timeout,
+            self.sleep.clone(),
+            #[cfg(feature = "simulation")]
+            self.simulation,
         );
-        tiers.set_clock(clock.clone());
-        tiers.set_max_log_bytes(max_log_bytes);
-        tiers.set_max_tracked_paths(max_tracked_paths);
-        tiers.set_in_flight_wait_timeout(self.in_flight_wait_timeout);
-        tiers.set_sleep(self.sleep.clone());
-        #[cfg(feature = "simulation")]
-        tiers.set_simulation(self.simulation.clone());
         #[cfg(unix)]
         let cache_store: Arc<dyn CacheStore> = if self.sharing {
-            let reads = Arc::clone(&reads);
             Arc::new(SharedCacheStore::open(
                 tiers,
-                reads,
                 Self::OWNER_WAIT,
                 clock.clone(),
                 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
@@ -440,10 +446,14 @@ impl<T> CacheBuilder<T> {
         }))
     }
 
-    fn chunks(capacity: Option<u64>, missing: &'static str) -> crate::Result<NonZeroU32> {
-        let capacity = capacity.ok_or(crate::Error::InvalidArgument(missing))?;
-        let chunks = (capacity / BLOCK_SIZE_U64).clamp(1, u64::from(u32::MAX));
-        Ok(NonZeroU32::new(chunks as u32).expect("clamped to one at least"))
+    fn chunks(capacity: Option<u64>) -> crate::Result<NonZeroU32> {
+        let capacity = capacity.ok_or(crate::Error::InvalidArgument(
+            "cache needs a memory capacity",
+        ))?;
+        let chunks = (capacity / BLOCK_SIZE_U64).min(u64::from(u32::MAX));
+        NonZeroU32::new(chunks as u32).ok_or(crate::Error::InvalidArgument(
+            "cache memory capacity must be at least one 1 MiB block",
+        ))
     }
 }
 
@@ -471,8 +481,10 @@ impl<T> fmt::Debug for CacheBuilder<T> {
 
 impl<B> Cache<B> {
     fn new(backend: B, cache_store: Arc<dyn CacheStore>, network: Network) -> Self {
+        let direct_local_cache = cache_store.direct_local_cache();
         Self {
             backend,
+            direct_local_cache,
             cache_store,
             network,
         }
@@ -483,82 +495,92 @@ impl<B> Cache<B> {
     }
 
     #[inline]
-    fn try_read_resident_block(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-    ) -> Option<Bytes> {
-        self.cache_store
-            .try_read_resident_block(path, e_tag, size, range, intent)
+    pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
+        match &self.direct_local_cache {
+            Some(cache) => Some(cache),
+            None => self.cache_store.local_cache(),
+        }
     }
 
-    async fn read_through_slow<R: RangeReader>(
-        &self,
-        reader: &R,
-        path: &[u8],
-        e_tag: &str,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "explicit + Send bound avoids rustc higher-ranked Send inference failure across ObjectRead<'a>"
+    )]
+    pub(super) fn read_through_slow<'a, R: RangeReader>(
+        &'a self,
+        reader: &'a R,
+        path: &'a [u8],
+        e_tag: &'a str,
         size: u64,
         range: Range<u64>,
         intent: Option<ReadIntent>,
-    ) -> Result<Option<Bytes>, R::Error> {
-        let started = self
-            .cache_store
-            .start_read(path, e_tag, size, range, intent, self.network.read_policy())
-            .await;
-        let Ok(Some(mut round)) = started else {
-            return Ok(None);
-        };
-        loop {
-            let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {
+    ) -> impl Future<Output = Result<Option<Bytes>, R::Error>> + Send + 'a
+    where
+        B: Sync,
+    {
+        async move {
+            let started = self
+                .cache_store
+                .start_read(path, e_tag, size, range, intent, self.network.read_policy())
+                .await;
+            let Ok(Some(mut round)) = started else {
                 return Ok(None);
             };
-            // The GETs are polled first, so they are sent before the tier work is waited on; each
-            // poll pass polls every remaining active fetch once so sibling invalidations in the
-            // same turn run before any fetch error short-circuits remaining stalled GETs.
-            let ended = match fetches.len() {
-                0 => ended.await,
-                1 => {
-                    let blocks = fetches.into_iter().next().expect("checked single fetch");
-                    let mut fetch = std::pin::pin!(self.network.fetch(reader, blocks));
-                    let mut done = false;
-                    Self::drive_round_fetches(ended, |cx| {
-                        if !done && let Poll::Ready(res) = fetch.as_mut().poll(cx) {
-                            res?;
-                            done = true;
-                        }
-                        Ok(done)
-                    })
-                    .await?
-                }
-                _ => {
-                    let mut fetches: Vec<_> = fetches
-                        .into_iter()
-                        .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
-                        .collect();
-                    Self::drive_round_fetches(ended, |cx| {
-                        let mut first_err = None;
-                        fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
-                            Poll::Ready(Ok(())) => false,
-                            Poll::Ready(Err(err)) => {
-                                first_err.get_or_insert(err);
-                                false
+            loop {
+                let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {
+                    return Ok(None);
+                };
+                // The GETs are polled first, so they are sent before the tier work is waited on; each
+                // poll pass polls every remaining active fetch once so sibling invalidations in the
+                // same turn run before any fetch error short-circuits remaining stalled GETs.
+                let ended = match fetches.len() {
+                    0 => ended.await,
+                    1 => {
+                        let blocks = fetches.into_iter().next().expect("checked single fetch");
+                        let mut fetch = std::pin::pin!(self.network.fetch(reader, blocks));
+                        let mut done = false;
+                        Self::drive_round_fetches(ended, |cx| {
+                            if !done && let Poll::Ready(res) = fetch.as_mut().poll(cx) {
+                                res?;
+                                done = true;
                             }
-                            Poll::Pending => true,
-                        });
-                        first_err.map_or(Ok(fetches.is_empty()), Err)
-                    })
-                    .await?
+                            Ok(done)
+                        })
+                        .await?
+                    }
+                    _ => {
+                        let mut fetches: Vec<_> = fetches
+                            .into_iter()
+                            .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
+                            .collect();
+                        Self::drive_round_fetches(ended, |cx| {
+                            let mut first_err = None;
+                            fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
+                                Poll::Ready(Ok(())) => false,
+                                Poll::Ready(Err(err)) => {
+                                    first_err.get_or_insert(err);
+                                    false
+                                }
+                                Poll::Pending => true,
+                            });
+                            first_err.map_or(Ok(fetches.is_empty()), Err)
+                        })
+                        .await?
+                    }
+                };
+                match ended {
+                    Ok(RoundEnd::Retry(next)) => round = next,
+                    Ok(RoundEnd::Served(output)) => return Ok(output.into_bytes()),
+                    Err(_) => return Ok(None),
                 }
-            };
-            match ended {
-                Ok(RoundEnd::Retry(next)) => round = next,
-                Ok(RoundEnd::Served(output)) => return Ok(output.into_bytes()),
-                Err(_) => return Ok(None),
             }
         }
+    }
+
+    #[cfg(feature = "object-store")]
+    #[inline]
+    pub(super) fn is_local_owner(&self) -> bool {
+        self.local_cache().is_some()
     }
 
     async fn drive_round_fetches<'s, E>(
@@ -585,10 +607,17 @@ impl<B> Cache<B> {
         .await
     }
 
-    #[cfg(all(feature = "__fuzz", feature = "object-store"))]
+    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
     fn check_at_rest(&self) -> Result<Vec<(Tier, ChunkId)>, String> {
-        match self.cache_store.owned() {
-            Some(cache) => cache.check_at_rest(),
+        self.wait_until_at_rest(Duration::ZERO)
+    }
+
+    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    fn wait_until_at_rest(&self, timeout: Duration) -> Result<Vec<(Tier, ChunkId)>, String> {
+        match self.cache_store.local_cache() {
+            Some(cache) => cache
+                .wait_until_at_rest(timeout)
+                .map_err(|error| error.to_string()),
             None => Err("a client holds no cache: its owner does".to_owned()),
         }
     }
@@ -598,7 +627,7 @@ impl<B> Cache<B> {
         &self,
         expected: &super::storage::VersionBytes<'_>,
     ) -> Result<(), String> {
-        match self.cache_store.owned() {
+        match self.cache_store.local_cache() {
             Some(cache) => cache.check_what_a_kill_keeps(expected).await,
             None => Err("a client holds no cache: its owner does".to_owned()),
         }
@@ -606,7 +635,7 @@ impl<B> Cache<B> {
 
     #[cfg(all(feature = "__fuzz", feature = "object-store"))]
     fn abandon_persistence(&self) {
-        if let Some(cache) = self.cache_store.owned() {
+        if let Some(cache) = self.cache_store.local_cache() {
             cache.abandon_persistence();
         }
     }
@@ -637,6 +666,13 @@ mod remote;
     feature = "object-store",
     any(test, all(feature = "__fuzz", t4_simulated))
 ))]
+mod shared_fuzzing;
+#[cfg(all(
+    unix,
+    feature = "shuttle",
+    feature = "object-store",
+    any(test, all(feature = "__fuzz", t4_simulated))
+))]
 mod shared_scenario;
 #[cfg(feature = "object-store")]
 mod write_staging;
@@ -646,6 +682,16 @@ pub use file_handle::FileHandle;
 #[cfg(feature = "object-store")]
 pub use object_store_integration::{T4Caching, T4CachingBuilder};
 pub use remote::{RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use shared_fuzzing::{
+    FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep,
+};
 #[cfg(all(
     unix,
     feature = "__fuzz",

@@ -21,16 +21,6 @@ mod t4_caching;
 ))]
 mod test_waker;
 
-#[cfg(all(
-    unix,
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use cache_stores::{
-    FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep,
-};
 pub use network::{RemoteByteStream, RemoteError, RemoteResult};
 pub use t4_caching::{CacheBuilder, RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
 #[cfg(feature = "object-store")]
@@ -42,7 +32,10 @@ pub use t4_caching::{FileHandle, T4Caching, T4CachingBuilder};
     feature = "object-store",
     t4_simulated
 ))]
-pub use t4_caching::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
+pub use t4_caching::{
+    FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep, ScenarioRead,
+    SharedOperation, SharedScenario, SharedSettings,
+};
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use {
     cache_stores::FuzzedFrame,
@@ -50,10 +43,16 @@ pub use {
 };
 
 use std::fmt;
+use std::time::Duration;
 
+use crate::io::sync::Arc;
 use bbtree::bbtree_map::InsertError;
+use futures_util::future::BoxFuture;
 #[cfg(verus_only)]
 use vstd::prelude::*;
+
+/// The caller's runtime's timer: t4 has no runtime of its own.
+type Sleep = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
 
 // The constants Verus reasons about are literals: it doesn't evaluate shifts.
 #[cfg_attr(verus_only, verus_verify)]
@@ -92,6 +91,22 @@ impl ChunkId {
     ))]
     pub fn index(self) -> u32 {
         self.0
+    }
+}
+
+/// The index, log, and shared protocol preserve raw path bytes.
+/// No UTF-8 path starts with 0xff, so immutable keys differ even from paths with an empty version.
+struct CachePath;
+
+impl CachePath {
+    const IMMUTABLE_PREFIX: &[u8] = &[0xff];
+
+    fn encode_immutable(path: &str) -> Vec<u8> {
+        [Self::IMMUTABLE_PREFIX, path.as_bytes()].concat()
+    }
+
+    fn logical_path(key: &[u8]) -> &[u8] {
+        key.strip_prefix(Self::IMMUTABLE_PREFIX).unwrap_or(key)
     }
 }
 
@@ -300,5 +315,19 @@ mod tests {
     #[should_panic(expected = "block numbers stop")]
     fn block_numbers_stop_below_their_limit() {
         BlockKey::new(FileVersionId::new(0), BlockKey::INDEX_LIMIT);
+    }
+
+    #[test]
+    fn cache_path_encodes_and_strips_immutable_prefix_once() {
+        for path in ["", "a/b.parquet", "\0raw"] {
+            let encoded = CachePath::encode_immutable(path);
+            assert_eq!(encoded[0], 0xff);
+            assert_eq!(CachePath::logical_path(&encoded), path.as_bytes());
+            assert_eq!(CachePath::logical_path(path.as_bytes()), path.as_bytes());
+        }
+        assert_eq!(
+            CachePath::logical_path(&[0xff, 0xff, b'x']),
+            &[0xff, b'x'][..]
+        );
     }
 }

@@ -108,7 +108,7 @@ impl<'a> BlockRead<'a> {
             block,
             file_size,
             read,
-            path: crate::cache::RemoteFile::policy_path(path),
+            path: crate::cache::CachePath::logical_path(path),
             intent,
             asked,
         }
@@ -153,7 +153,7 @@ impl<'a> BlockWrite<'a> {
         Self {
             block,
             file_size,
-            path: crate::cache::RemoteFile::policy_path(path),
+            path: crate::cache::CachePath::logical_path(path),
         }
     }
 
@@ -174,6 +174,16 @@ impl<'a> BlockWrite<'a> {
 pub enum Tier {
     Memory,
     Disk,
+}
+
+#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+impl Tier {
+    pub(in crate::cache) const fn name(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

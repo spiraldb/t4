@@ -7,8 +7,6 @@ use futures_util::future::BoxFuture;
 
 use super::FileVersionId;
 use super::policy::{ReadIntent, ReadPolicy};
-#[cfg(feature = "object-store")]
-use super::storage::FileVersion;
 use super::storage::ObjectCache;
 use crate::io::error::Result;
 
@@ -20,12 +18,11 @@ mod shared;
 pub use shared::FuzzedFrame;
 #[cfg(all(
     unix,
-    feature = "__fuzz",
     feature = "shuttle",
     feature = "object-store",
-    t4_simulated
+    any(test, all(feature = "__fuzz", t4_simulated))
 ))]
-pub use shared::{FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep};
+pub(super) use shared::fuzzing;
 
 #[cfg(unix)]
 use in_process::InProcessRound;
@@ -45,24 +42,16 @@ use shared::OwnerConnection;
 pub(super) use shared::SharedCacheStore;
 
 pub(super) trait CacheStore: Send + Sync {
-    /// The local `ObjectCache` when this process owns it directly (`Some` in-process and on the
-    /// shared-mode owner; `None` on shared-mode clients).
-    fn local_cache(&self) -> Option<&ObjectCache> {
+    /// Clone of the local `Arc<ObjectCache>` when owned unconditionally from open (`Some`
+    /// in-process; `None` in shared mode where ownership can hand off and listener drop order
+    /// precedes the store).
+    fn direct_local_cache(&self) -> Option<crate::io::sync::Arc<ObjectCache>> {
         None
     }
 
-    /// Fast path for a read already resident in a single local memory chunk: no round, no futures, no copy.
-    fn try_read_resident_block(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-    ) -> Option<Bytes> {
-        self.local_cache()?
-            .try_read_resident_block(path, e_tag, size, range, intent)
-    }
+    /// The local `ObjectCache` when this process owns it directly (`Some` in-process and on the
+    /// shared-mode owner; `None` on shared-mode clients).
+    fn local_cache(&self) -> Option<&ObjectCache>;
 
     fn start_read<'s>(
         &'s self,
@@ -74,68 +63,8 @@ pub(super) trait CacheStore: Send + Sync {
         reads: &'s dyn ReadPolicy,
     ) -> BoxFuture<'s, Result<Option<Box<dyn ReadRound<'s> + 's>>>>;
 
-    fn try_read_memory(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-    ) -> Option<Bytes> {
-        self.local_cache()?
-            .try_read_memory(path, e_tag, size, range)
-    }
-
-    #[cfg(feature = "object-store")]
-    fn begin_write_admission(&self, path: &[u8]) -> Option<u64> {
-        Some(self.local_cache()?.begin_write_admission(path))
-    }
-
-    #[cfg(feature = "object-store")]
-    fn cancel_write_admission(&self, path: &[u8]) {
-        if let Some(cache) = self.local_cache() {
-            cache.cancel_write_admission(path);
-        }
-    }
-
-    /// Resolves and publishes `path` in the local `PathTable` when `ticket` remains unrevoked
-    /// before block admission begins. Returns `None` if revoked, uncacheable, or not a local owner.
-    #[cfg(feature = "object-store")]
-    fn begin_admit_written(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        ticket: Option<u64>,
-    ) -> Option<FileVersion> {
-        self.local_cache()?
-            .begin_admit_written(path, e_tag, size, ticket)
-    }
-
-    /// Admits committed bytes directly under a pre-resolved `version` without touching
-    /// `PathTable` again.
-    #[cfg(feature = "object-store")]
-    fn admit_written_version<'s>(
-        &'s self,
-        path: &'s [u8],
-        version: FileVersion,
-        pieces: &'s [Bytes],
-    ) -> BoxFuture<'s, ()> {
-        match self.local_cache() {
-            Some(cache) => Box::pin(cache.admit_written_version(path, version, pieces)),
-            None => Box::pin(std::future::ready(())),
-        }
-    }
-
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>>;
-
-    /// Whether this store owns the local `PathTable` and accepts write-through admissions and
-    /// local path retirement (true in-process and on the shared-mode owner; false on shared-mode
-    /// clients).
-    #[cfg(feature = "object-store")]
-    fn is_local_owner(&self) -> bool {
-        self.local_cache().is_some()
-    }
 
     /// Retires matching entries for `path` from `PathTable` (locally or on the shared-mode owner).
     #[cfg(feature = "object-store")]
@@ -162,18 +91,29 @@ pub(super) trait CacheStore: Send + Sync {
 
     fn shutdown(&self) -> BoxFuture<'_, Result<()>>;
 
+    #[cfg(all(
+        unix,
+        any(test, all(feature = "shuttle", t4_simulated)),
+        any(feature = "object-store", not(feature = "shuttle"))
+    ))]
+    fn shared_role(&self) -> Option<&shared::CacheRole> {
+        None
+    }
+}
+
+impl dyn CacheStore {
     #[cfg(any(
         all(test, not(feature = "shuttle")),
-        all(unix, test, feature = "object-store"),
-        all(feature = "__fuzz", feature = "object-store")
+        all(unix, test, feature = "object-store")
     ))]
-    fn owned(&self) -> Option<&ObjectCache> {
+    pub(super) fn owned(&self) -> Option<&ObjectCache> {
         self.local_cache()
     }
 
     #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
-    fn unconfirmed_retirements(&self) -> usize {
-        0
+    pub(super) fn unconfirmed_retirements(&self) -> usize {
+        self.shared_role()
+            .map_or(0, shared::CacheRole::unconfirmed_retirements)
     }
 
     #[cfg(all(
@@ -182,22 +122,18 @@ pub(super) trait CacheStore: Send + Sync {
         feature = "object-store",
         any(test, t4_simulated)
     ))]
-    fn live_sessions(&self) -> usize {
-        0
+    pub(super) fn live_sessions(&self) -> usize {
+        self.shared_role()
+            .map_or(0, shared::CacheRole::live_sessions)
     }
 
     #[cfg(all(
         unix,
-        any(
-            all(test, not(feature = "shuttle")),
-            all(
-                feature = "object-store",
-                any(test, all(feature = "shuttle", t4_simulated))
-            )
-        )
+        any(test, all(feature = "shuttle", t4_simulated)),
+        any(feature = "object-store", not(feature = "shuttle"))
     ))]
-    fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
-        None
+    pub(super) fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
+        self.shared_role()?.owner_connection()
     }
 }
 
@@ -205,6 +141,12 @@ pub(super) trait CacheStore: Send + Sync {
 pub(super) trait ReadRound<'s>: Send {
     /// Plans the round's GETs with the read's policy and claims the blocks they fetch.
     fn plan_gets(self: Box<Self>) -> BoxFuture<'s, Result<RoundFetches<'s>>>;
+}
+
+impl<'s> dyn ReadRound<'s> + 's {
+    fn boxed(round: impl ReadRound<'s> + 's) -> Box<Self> {
+        Box::new(round)
+    }
 }
 
 pub(super) struct RoundFetches<'s> {
@@ -215,10 +157,44 @@ pub(super) struct RoundFetches<'s> {
     pub(super) ended: BoxFuture<'s, Result<BoxedRoundEnd<'s>>>,
 }
 
+impl<'s> RoundFetches<'s> {
+    // Erase the concrete round and fetch types only at the network boundary.
+    fn new<F, R, O>(
+        fetches: impl IntoIterator<Item = F>,
+        ended: impl Future<Output = Result<RoundEnd<R, O>>> + Send + 's,
+    ) -> Self
+    where
+        F: CacheStoreFetch<'s> + 's,
+        R: ReadRound<'s> + 's,
+        O: ServedOutput + 's,
+    {
+        Self {
+            fetches: fetches
+                .into_iter()
+                .map(|fetch| Box::new(fetch) as Box<dyn CacheStoreFetch<'s> + 's>)
+                .collect(),
+            ended: Box::pin(async move { Ok(ended.await?.boxed()) }),
+        }
+    }
+}
+
 pub(super) enum RoundEnd<Round, Output> {
     /// Blocks it waited for ended uncached: the read fetches them itself.
     Retry(Round),
     Served(Output),
+}
+
+impl<R, O> RoundEnd<R, O> {
+    fn boxed<'s>(self) -> BoxedRoundEnd<'s>
+    where
+        R: ReadRound<'s> + 's,
+        O: ServedOutput + 's,
+    {
+        match self {
+            Self::Retry(round) => RoundEnd::Retry(<dyn ReadRound>::boxed(round)),
+            Self::Served(output) => RoundEnd::Served(Box::new(output)),
+        }
+    }
 }
 
 pub(super) type BoxedRoundEnd<'s> =

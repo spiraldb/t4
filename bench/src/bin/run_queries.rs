@@ -23,8 +23,7 @@ use datafusion::datasource::listing::ListingOptions;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use t4_bench::host_counters::{CgroupMemory, HostCounters, HostProbe, NicCounters, NicProbe};
-use t4_bench::io_latency::{IoLatencies, TakenIoLatencies};
-use t4_bench::replay::LatencySummary;
+use t4_bench::io_latency::{IoLatencies, LatencySummary, TakenIoLatencies};
 use t4_bench::request_cost::{CountedStore, RequestCounter, RequestCounts, RequestPrices};
 use t4_bench::request_trace::{RequestTrace, TracedStore};
 use t4_bench::table_store::{CacheOptions, HttpOptions, StoreHttp, TableLocation};
@@ -468,6 +467,11 @@ impl Benchmark {
         Ok(elapsed)
     }
 
+    fn finish(mut self) -> Result<()> {
+        self.out.flush()?;
+        Ok(())
+    }
+
     fn write(&mut self, row: StepRow) -> Result<()> {
         row.print();
         row.write_csv(&mut self.out, self.args.dollars_per_hour)?;
@@ -506,6 +510,5 @@ async fn main() -> Result<()> {
         Some(runs) => benchmark.run_cold(runs).await?,
         None => benchmark.run_passes().await?,
     }
-    benchmark.out.flush()?;
-    Ok(())
+    benchmark.finish()
 }

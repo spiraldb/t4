@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::ops::ControlFlow;
 use std::sync::PoisonError;
 
 use bbtree::BBTreeMap;
@@ -66,6 +65,21 @@ impl SlotObservation for u64 {
             .max_evicted
             .fetch_max(evicted_obs, Ordering::Release);
     }
+}
+
+/// The eviction mutex serializes index updates. Callbacks can run under a leaf latch
+/// and must never yield or call back into the path map.
+pub(in crate::cache) trait SlotIndex<V> {
+    fn on_insert(&self, value: &V);
+    fn on_remove(&self, value: &V);
+}
+
+impl<V> SlotIndex<V> for () {
+    #[inline]
+    fn on_insert(&self, _value: &V) {}
+
+    #[inline]
+    fn on_remove(&self, _value: &V) {}
 }
 
 struct Slot<V, G = ()> {
@@ -172,7 +186,8 @@ impl EvictionQueue {
 /// Cold mutations hold the eviction mutex, construct values outside `BBTreeMap` leaf latches, and
 /// drop replaced, removed, or evicted values strictly after releasing both leaf latches and the
 /// eviction mutex.
-pub(in crate::cache) struct BoundedPathMap<V, G: SlotObservation = ()> {
+pub(in crate::cache) struct BoundedPathMap<V, G: SlotObservation = (), I = ()> {
+    index: I,
     entries: BBTreeMap<Box<[u8]>, Slot<V, G>>,
     capacity: NonZeroUsize,
     eviction: Mutex<EvictionState>,
@@ -188,16 +203,17 @@ struct EvictionState {
     next_observed_gen: u64,
 }
 
+#[cfg(test)]
 impl<V> BoundedPathMap<V, ()> {
     pub(in crate::cache) fn new(capacity: NonZeroUsize) -> Self {
-        Self::with_observation(capacity)
+        Self::with_index(capacity, ())
     }
 }
 
 #[cfg(any(test, feature = "object-store"))]
 impl<V> ObservedPathMap<V> {
     pub(in crate::cache) fn new_observed(capacity: NonZeroUsize) -> Self {
-        Self::with_observation(capacity)
+        Self::with_index(capacity, ())
     }
 
     /// Highest observation generation assigned so far (advanced on both new insertions and
@@ -268,9 +284,31 @@ impl<V> ObservedPathMap<V> {
     }
 }
 
-impl<V, G: SlotObservation> BoundedPathMap<V, G> {
-    fn with_observation(capacity: NonZeroUsize) -> Self {
+impl<V: Clone> BoundedPathMap<V, (), BBTreeMap<u64, V>> {
+    #[inline]
+    pub(in crate::cache) fn contains_id(&self, id: u64) -> bool {
+        self.index.contains_key(&id)
+    }
+
+    pub(in crate::cache) fn get_by_id(&self, id: u64) -> Option<V> {
+        self.index.read(&id, |_, value| value.clone())
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(in crate::cache) fn id_entries(&self) -> Vec<(u64, V)> {
+        let mut out = Vec::new();
+        self.index.scan::<u64, ()>(.., |id, entry| {
+            out.push((*id, entry.clone()));
+            std::ops::ControlFlow::Continue(())
+        });
+        out
+    }
+}
+
+impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
+    pub(in crate::cache) fn with_index(capacity: NonZeroUsize, index: I) -> Self {
         Self {
+            index,
             entries: BBTreeMap::new(),
             capacity,
             eviction: Mutex::new(EvictionState {
@@ -332,6 +370,7 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
             state.next_observed_gen = state.next_observed_gen.wrapping_add(1);
             let observed_gen = state.next_observed_gen;
             let fifo_gen = observed_gen;
+            self.index.on_insert(&value);
             let previous = self
                 .entries
                 .insert(
@@ -359,7 +398,13 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
     /// duplicate queue entry, while advancing its observation generation.
     pub(in crate::cache) fn insert(&self, key: &[u8], value: V) -> Option<V> {
         let mut state = self.lock_state();
-        let existing_fifo_gen = self.entries.read(key, |_, slot| slot.fifo_gen);
+        let existing_fifo_gen = self.entries.read(key, |_, slot| {
+            self.index.on_remove(&slot.value);
+            slot.fifo_gen
+        });
+        if existing_fifo_gen.is_some() {
+            crate::io::sync::cooperative_yield();
+        }
         let (previous, evicted) =
             self.store_locked_with(&mut state, key, existing_fifo_gen, |_| value);
         drop(state);
@@ -380,9 +425,16 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
         let mut existing_fifo_gen = None;
         if let Some(Some(reused)) = self.entries.read(key, |_, slot| {
             existing_fifo_gen = Some(slot.fifo_gen);
-            reuse(&slot.value)
+            let result = reuse(&slot.value);
+            if result.is_none() {
+                self.index.on_remove(&slot.value);
+            }
+            result
         }) {
             return reused;
+        }
+        if existing_fifo_gen.is_some() {
+            crate::io::sync::cooperative_yield();
         }
         let (value, output) = make_value();
         let (previous, evicted) =
@@ -396,18 +448,11 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
     /// Removes `key` if present, returning any removed value so it drops outside the eviction
     /// mutex.
     pub(in crate::cache) fn remove(&self, key: &[u8]) -> Option<V> {
-        let mut state = self.lock_state();
-        let removed = self.entries.remove(key).map(|slot| {
-            state.live -= 1;
-            slot.value
-        });
-        drop(state);
-        removed
+        self.remove_if(key, |_| true)
     }
 
     /// Removes `key` if present and `matches` returns true, dropping any removed value outside
     /// leaf latches and the eviction mutex.
-    #[cfg(any(unix, test, feature = "object-store"))]
     pub(in crate::cache) fn remove_if(
         &self,
         key: &[u8],
@@ -416,7 +461,13 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
         let mut state = self.lock_state();
         let removed = self
             .entries
-            .remove_if(key, |_, slot| matches(&slot.value))
+            .remove_if(key, |_, slot| {
+                if !matches(&slot.value) {
+                    return false;
+                }
+                self.index.on_remove(&slot.value);
+                true
+            })
             .map(|(_, slot)| {
                 state.live -= 1;
                 slot.value
@@ -427,24 +478,27 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
 
     /// Scans all currently present values using `BBTreeMap::scan`'s shared leaf latches.
     /// Callers must not perform Shuttle synchronization or blocking operations inside `f`.
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(in crate::cache) fn for_each_value(&self, mut f: impl FnMut(&V)) {
         self.entries.scan::<Box<[u8]>, ()>(.., |_, slot| {
             f(&slot.value);
-            ControlFlow::Continue(())
+            std::ops::ControlFlow::Continue(())
         });
     }
 
     /// Retains only entries satisfying `keep`, compacting stale FIFO queue entries if needed and
     /// dropping removed values outside the eviction mutex.
+    #[cfg(any(unix, test, feature = "object-store"))]
     pub(in crate::cache) fn retain(&self, mut keep: impl FnMut(&[u8], &V) -> bool) {
         let mut removed = Vec::new();
         let mut state = self.lock_state();
         let mut to_remove = Vec::new();
         self.entries.scan::<Box<[u8]>, ()>(.., |key, slot| {
             if !keep(key.as_ref(), &slot.value) {
+                self.index.on_remove(&slot.value);
                 to_remove.push((key.clone(), slot.fifo_gen));
             }
-            ControlFlow::Continue(())
+            std::ops::ControlFlow::Continue(())
         });
         for (key, fifo_gen) in to_remove {
             if let Some((_, slot)) = self
@@ -491,7 +545,13 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
             while state.live >= self.capacity.get() {
                 let Some(removed) = state.queue.pop_front_with(|fifo_gen, oldest| {
                     self.entries
-                        .remove_if(oldest, |_, slot| slot.fifo_gen == fifo_gen)
+                        .remove_if(oldest, |_, slot| {
+                            if slot.fifo_gen != fifo_gen {
+                                return false;
+                            }
+                            self.index.on_remove(&slot.value);
+                            true
+                        })
                         .map(|(_, slot)| (slot.observed_gen.into_gen(), slot.value))
                 }) else {
                     break;
@@ -507,6 +567,8 @@ impl<V, G: SlotObservation> BoundedPathMap<V, G> {
         let observed_gen = state.next_observed_gen;
         let fifo_gen = existing_fifo_gen.unwrap_or(observed_gen);
         let value = make(observed_gen);
+        self.index.on_insert(&value);
+        crate::io::sync::cooperative_yield();
         let previous = self
             .entries
             .insert(

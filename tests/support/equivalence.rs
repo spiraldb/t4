@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::join_all;
@@ -35,7 +35,10 @@ pub type ExpectedVersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Opti
 /// hooks; non-`__fuzz` test builds pass [`NoopCacheInspector`].
 pub trait CacheInspector {
     fn abandon_persistence(cache: &T4Caching);
-    fn check_at_rest(cache: &T4Caching) -> Option<Result<Vec<(Tier, ChunkId)>, String>>;
+    fn wait_until_at_rest(
+        cache: &T4Caching,
+        timeout: Duration,
+    ) -> Option<Result<Vec<(Tier, ChunkId)>, String>>;
     async fn check_what_a_kill_keeps(
         cache: &T4Caching,
         expected: &ExpectedVersionBytes<'_>,
@@ -49,7 +52,10 @@ pub struct NoopCacheInspector;
 impl CacheInspector for NoopCacheInspector {
     fn abandon_persistence(_cache: &T4Caching) {}
 
-    fn check_at_rest(_cache: &T4Caching) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
+    fn wait_until_at_rest(
+        _cache: &T4Caching,
+        _timeout: Duration,
+    ) -> Option<Result<Vec<(Tier, ChunkId)>, String>> {
         None
     }
 
@@ -64,6 +70,7 @@ impl CacheInspector for NoopCacheInspector {
 struct PathReadResult {
     outcome: ReadOutcome<Bytes>,
     observed_etag: Option<String>,
+    observed_size: Option<u64>,
     not_found: bool,
 }
 
@@ -124,6 +131,7 @@ impl StoreAdapter {
         PathReadResult {
             outcome: Self::classify_error(error),
             observed_etag: None,
+            observed_size: None,
             not_found: matches!(error, object_store::Error::NotFound { .. }),
         }
     }
@@ -132,11 +140,13 @@ impl StoreAdapter {
         match result {
             Ok(got) => {
                 let observed_etag = got.meta.e_tag.clone();
+                let observed_size = Some(got.meta.size);
                 let range = got.range.clone();
                 match got.bytes().await {
                     Ok(bytes) => PathReadResult {
                         outcome: ReadOutcome::Bytes { range, bytes },
                         observed_etag,
+                        observed_size,
                         not_found: false,
                     },
                     Err(error) => Self::failed_read(&error),
@@ -161,6 +171,7 @@ impl StoreAdapter {
                             bytes,
                         },
                         observed_etag: None,
+                        observed_size: None,
                         not_found: false,
                     }
                 }
@@ -209,7 +220,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             config: scenario.config().clone(),
             store: Arc::new(InMemory::new()),
             cache: None,
-            model: ReferenceStore::new(),
+            model: ReferenceStore::with_log_slot(scenario.config().disk_files().primary()),
             pickable: None,
             pinned: Vec::new(),
             _inspector: PhantomData,
@@ -316,9 +327,9 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             self.check_model().await;
             self.learn_versions().await;
             self.exercise_pinned_handles(step, operation).await;
+            self.check_what_a_kill_keeps(operation).await;
             if let Some(in_use) = self.at_rest(operation) {
                 self.check_policy_can_pick(&in_use, operation);
-                self.check_what_a_kill_keeps(operation).await;
             }
         }
     }
@@ -351,18 +362,12 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
-    /// Retries: a read given up on may leave I/O in flight, holding its chunks until it's done.
     fn at_rest(&self, after: &Op) -> Option<Vec<(Tier, ChunkId)>> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match I::check_at_rest(self.cache())? {
-                Ok(in_use) => return Some(in_use),
-                Err(error) if Instant::now() > deadline => {
-                    panic!("after {after:?}, the cache is out of step: {error}")
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(1)),
-            }
-        }
+        I::wait_until_at_rest(self.cache(), Duration::from_secs(5)).map(|result| {
+            result.unwrap_or_else(|error| {
+                panic!("after {after:?}, the cache is out of step: {error}")
+            })
+        })
     }
 
     /// The cache gives each victim it doesn't free back to the policy.
@@ -466,13 +471,16 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     }
                     Err(error) => {
                         assert!(
+                            matches!(error, object_store::Error::NotFound { .. }),
+                            "{file:?}: head returned unexpected error ({error:?}), the model {:?}",
+                            self.model.file(file)
+                        );
+                        assert!(
                             self.model.allows_head_size(file, None),
                             "{file:?}: head failed ({error:?}), the model {:?}",
                             self.model.file(file)
                         );
-                        if matches!(error, object_store::Error::NotFound { .. }) {
-                            self.model.observe_not_found(file);
-                        }
+                        self.model.observe_not_found(file);
                     }
                 }
             }
@@ -512,7 +520,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     self.config.set_disk_files(on.clone());
                 }
                 self.build().unwrap();
-                self.model.restart();
+                self.model.restart_on(self.config.disk_files().primary());
             }
             Op::GetAtOnce(ref reads) => {
                 let results = join_all(
@@ -544,9 +552,20 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 "{read:?} returned disallowed ETag {e_tag}; the model: {:?}",
                 self.model.file(read.file())
             );
-            let version = self.model.version(&read.file().path_str(), e_tag);
+            let version = self
+                .model
+                .version(&read.file().path_str(), e_tag)
+                .expect("allowed ETag must have a recorded version");
+            if let Some(size) = result.observed_size {
+                assert_eq!(
+                    size,
+                    version.size(),
+                    "{read:?} meta.size {size} disagrees with returned ETag {e_tag} size {}",
+                    version.size()
+                );
+            }
             assert!(
-                result.outcome.matches(version, read.range()),
+                result.outcome.matches(Some(version), read.range()),
                 "{read:?} bytes disagree with returned ETag {e_tag}"
             );
         }
@@ -598,13 +617,16 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     }
                     Err(error) => {
                         assert!(
-                            self.model.file(file).current().is_none(),
-                            "open failed for existing {file:?}; model={:?}",
+                            matches!(error, object_store::Error::NotFound { .. }),
+                            "open returned unexpected error ({error:?}) for {file:?}; model={:?}",
                             self.model.file(file)
                         );
-                        if matches!(error, object_store::Error::NotFound { .. }) {
-                            self.model.observe_not_found(file);
-                        }
+                        assert!(
+                            self.model.allows_head_size(file, None),
+                            "open failed NotFound for existing {file:?}; model={:?}",
+                            self.model.file(file)
+                        );
+                        self.model.observe_not_found(file);
                     }
                 }
             }

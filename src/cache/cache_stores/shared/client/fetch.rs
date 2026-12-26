@@ -7,11 +7,9 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 
 use super::connection::OwnerConnection;
-use super::read::ReadNumber;
+use super::read_number::ReadNumber;
 use crate::cache::BLOCK_SIZE;
-use crate::cache::cache_stores::shared::protocol::{
-    ClientFrame, FetchSpec, OwnerFrame, RegionSpan, SpanName,
-};
+use crate::cache::cache_stores::shared::protocol::{FetchSpec, OwnerFrame, RegionSpan, SpanName};
 use crate::cache::cache_stores::{CacheStoreFetch, FileVersionKey};
 use crate::io::error::{Error, Result};
 
@@ -33,7 +31,7 @@ impl ClientFetch {
         file: FileVersionKey,
     ) -> Self {
         let bytes = spec.bytes();
-        let staged = read.owner().span(bytes.end - bytes.start);
+        let staged = read.stage(bytes.end - bytes.start);
         Self {
             read,
             fetch,
@@ -75,8 +73,6 @@ impl<'c> CacheStoreFetch<'c> for ClientFetch {
 
     fn land(&mut self, mut piece: Bytes) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let (read, fetch) = (self.read.number(), self.fetch);
-            let owner = self.read.owner();
             if let Some(span) = &mut self.staged {
                 let range = self.spec.bytes();
                 let expected = range.end - range.start;
@@ -100,26 +96,14 @@ impl<'c> CacheStoreFetch<'c> for ClientFetch {
                 };
                 if end > start {
                     let staged = SpanName::new(span.name().offset() + start, end - start);
-                    owner
-                        .tell_backpressured(ClientFrame::LandStaged {
-                            read,
-                            fetch,
-                            staged,
-                        })
-                        .await;
+                    self.read.land_staged(self.fetch, staged).await;
                 }
                 return Ok(());
             }
             while !piece.is_empty() {
                 let step = piece.len().min(BLOCK_SIZE);
                 let chunk = piece.split_to(step);
-                owner
-                    .tell_backpressured(ClientFrame::Land {
-                        read,
-                        fetch,
-                        bytes: chunk,
-                    })
-                    .await;
+                self.read.land(self.fetch, chunk).await;
             }
             Ok(())
         })
@@ -129,10 +113,7 @@ impl<'c> CacheStoreFetch<'c> for ClientFetch {
     fn finish(mut self: Box<Self>) -> BoxFuture<'c, Result<()>> {
         Box::pin(async move {
             self.settled = true;
-            let (read, fetch) = (self.read.number(), self.fetch);
-            let answer = (self.read.owner())
-                .call(|call| ClientFrame::Commit { call, read, fetch })
-                .await;
+            let answer = self.read.commit(self.fetch).await;
             match answer {
                 Ok(OwnerFrame::Committed { .. }) | Err(_) => Ok(()),
                 Ok(OwnerFrame::Failed { .. }) => Err(self.wrong_length()),
@@ -145,10 +126,7 @@ impl<'c> CacheStoreFetch<'c> for ClientFetch {
 impl Drop for ClientFetch {
     fn drop(&mut self) {
         if !self.settled {
-            self.read.owner().tell(&[ClientFrame::Abandon {
-                read: self.read.number(),
-                fetch: self.fetch,
-            }]);
+            self.read.abandon(self.fetch);
         }
         // The owner may read the span until it ends the read.
         self.read.finish_fetch(self.staged.take());

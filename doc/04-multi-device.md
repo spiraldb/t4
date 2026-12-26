@@ -99,8 +99,10 @@ Array of Independent Disks).
      `io_uring_enter(0, 0, IORING_ENTER_GETEVENTS, NULL)` (`to_submit = 0`).
      Draining completions therefore never submits queued SQEs whose buffers may
      be dropped. `BackendLoop` parks on `receiver.recv()` when no I/O is in
-     flight, using zero idle CPU. It spins with `spin_loop()` and flushes
-     deferred task work only while kernel I/O is active.
+     flight and parks in `io_uring_enter(..., IORING_ENTER_GETEVENTS)` across
+     all non-empty queue depths (arming a one-shot `eventfd` poll wakeup
+     whenever free submission slots remain), burning zero spin CPU at both
+     `QD = 1` and saturated depths.
    - **Safe DMA drain and `flock` teardown:** On worker shutdown or unwind,
      `BackendLoop::drop` drains all kernel-submitted operations before dropping
      any `AlignedBuf` or `ReadOutput` pages. After `t4-io-worker` joins, the
@@ -384,5 +386,5 @@ striping matters mainly for wide scans.
 | `src/cache/storage/disk/cache_files.rs` | `CacheFiles`: uniform file sizing, startup pathname/owner verification, and `IoWorker` ownership | 2, 3 |
 | `src/cache/storage/disk/disk_chunks.rs` | `DiskChunks`: chunk striping (`c mod n`, offset `CacheFileOwner::PAGE + (c / n) MiB`) | 2 |
 | `src/cache/storage/disk/headroom.rs` | `DriveHeadroom`: deduplicated per-filesystem `64 MiB + 2 MiB` best-effort free-space reserve with amortized probes and atomic batch reservations | 2 |
-| `src/cache/storage/disk/owner.rs` | `CacheFileOwner`: leading 4 KiB owner page | 2 |
+| `src/cache/storage/cache_file_owner.rs` | `CacheFileOwner`: leading 4 KiB owner page | 2 |
 | `src/cache/t4_caching/` | `CacheBuilder::with_disk_file` | 1 |

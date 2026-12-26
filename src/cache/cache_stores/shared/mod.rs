@@ -1,7 +1,7 @@
 #[cfg(feature = "object-store")]
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{OnceLock, PoisonError, TryLockError};
+use std::sync::{OnceLock, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -10,8 +10,10 @@ use super::{CacheStore, InProcessCacheStore, ReadRound, TierSettings};
 use crate::cache::policy::{ReadIntent, ReadPolicy};
 use crate::cache::storage::ObjectCache;
 use crate::io::error::{Error, Result};
+use crate::io::io_task::TaskCompletion;
+#[cfg(feature = "object-store")]
 use crate::io::sync::Arc;
-use crate::io::sync::{Mutex, RwLock};
+use crate::io::sync::{Mutex, RwLock, thread};
 
 mod client;
 #[cfg(all(
@@ -19,18 +21,11 @@ mod client;
     feature = "object-store",
     any(test, all(feature = "__fuzz", t4_simulated))
 ))]
-mod fuzzing;
+pub(in crate::cache) mod fuzzing;
 mod owner;
 mod protocol;
 mod spin_wait;
 
-#[cfg(all(
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use fuzzing::{FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep};
 #[cfg(feature = "__fuzz")]
 pub use protocol::FuzzedFrame;
 
@@ -39,15 +34,98 @@ pub(super) use client::OwnerConnection;
 use owner::OwnerListener;
 
 pub(in crate::cache) struct SharedCacheStore {
+    role: std::sync::Arc<CacheRole>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Read,
+    #[cfg(feature = "object-store")]
+    Size,
+    #[cfg(feature = "object-store")]
+    Barrier,
+}
+
+/// Broadcasts handoff/disconnect completion to Shuttle-aware waiters without ever cloning,
+/// dropping, or waking caller `Waker`s under an internal mutex.
+#[derive(Clone, Default)]
+struct HandoffWait(std::sync::Arc<Mutex<HandoffWaiters>>);
+
+#[derive(Default)]
+struct HandoffWaiters {
+    done: bool,
+    waiters: Vec<std::sync::Arc<TaskCompletion<()>>>,
+}
+
+struct HandoffSignal(HandoffWait);
+
+impl HandoffSignal {
+    fn pair() -> (Self, HandoffWait) {
+        let wait = HandoffWait::default();
+        (Self(wait.clone()), wait)
+    }
+}
+
+impl Drop for HandoffSignal {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+            state.done = true;
+            std::mem::take(&mut state.waiters)
+        };
+        for waiter in waiters {
+            waiter.complete(Ok(()));
+        }
+    }
+}
+
+impl HandoffWait {
+    async fn wait(&self) {
+        struct CancelOnDrop<'a>(Option<&'a TaskCompletion<()>>);
+
+        impl Drop for CancelOnDrop<'_> {
+            fn drop(&mut self) {
+                if let Some(completion) = self.0.take() {
+                    completion.cancel();
+                }
+            }
+        }
+
+        let completion = {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.done {
+                return;
+            }
+            let completion = std::sync::Arc::new(TaskCompletion::new());
+            state.waiters.push(std::sync::Arc::clone(&completion));
+            completion
+        };
+        let mut cancel = CancelOnDrop(Some(&completion));
+        let _ = std::future::poll_fn(|cx| completion.poll_result(cx)).await;
+        cancel.0 = None;
+    }
+}
+
+#[derive(Default)]
+struct HandoffState {
+    active: Option<HandoffWait>,
+    next_try: Duration,
+    closed: bool,
+}
+
+pub(in crate::cache) struct CacheRole {
     #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
     transport: protocol::Transport,
     clock: crate::io::time::Clock,
     owned: OnceLock<OwnedCache>,
     client: RwLock<Option<std::sync::Arc<OwnerConnection>>>,
     hand_off: Mutex<HandOff>,
-    /// Lock order: `hand_off` -> `retirements` -> `client` -> `FrameSender`.
+    state: Mutex<HandoffState>,
+    /// Lock order: `state -> client`, `hand_off -> retirements -> client -> FrameSender`.
+    /// `try_open_local` holds `retirements` across `owned.set` so `record_retirement`'s re-check
+    /// of `local_store()` under `retirements` never misses a concurrent takeover.
     #[cfg(feature = "object-store")]
-    retirements: Mutex<ClientRetirements>,
+    retirements: Arc<Mutex<ClientRetirements>>,
 }
 
 struct OwnedCache {
@@ -58,8 +136,6 @@ struct OwnedCache {
 
 struct HandOff {
     tiers: TierSettings,
-    reads: Arc<dyn ReadPolicy>,
-    next_try: Duration,
     connections: u64,
 }
 
@@ -70,148 +146,289 @@ enum Server<'s> {
 }
 
 impl SharedCacheStore {
-    const RETRY: Duration = Duration::from_millis(10);
-
-    /// An owner starting or leaving refuses connections a while: both are tried until `wait`
-    /// is up.
+    /// A new owner can refuse connections until its listener starts.
     pub(in crate::cache) fn open(
         tiers: TierSettings,
-        reads: Arc<dyn ReadPolicy>,
         wait: Duration,
         clock: crate::io::time::Clock,
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] transport: protocol::Transport,
     ) -> Result<Self> {
         #[cfg(feature = "object-store")]
         let retirement_capacity = tiers.client_retirement_capacity();
-        let store = Self {
+        let store = CacheRole {
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             transport,
-            clock: clock.clone(),
+            clock,
             owned: OnceLock::new(),
             client: RwLock::new(None),
             #[cfg(feature = "object-store")]
-            retirements: Mutex::new(ClientRetirements::new(retirement_capacity)),
+            retirements: ClientRetirements::new(retirement_capacity),
+            state: Mutex::default(),
             hand_off: Mutex::new(HandOff {
                 tiers,
-                reads,
-                next_try: clock.now(),
                 connections: 0,
             }),
         };
-        let deadline = store.clock.now() + wait;
-        let mut hand_off = store.hand_off();
-        while !store.try_once(&mut hand_off)? {
-            if store.clock.now() >= deadline {
+        store.connect_until(wait)?;
+        Ok(Self {
+            role: std::sync::Arc::new(store),
+        })
+    }
+}
+
+impl CacheRole {
+    const RETRY: Duration = Duration::from_millis(10);
+
+    fn connect_until(&self, wait: Duration) -> Result<()> {
+        let deadline = self.clock.now() + wait;
+        let mut hand_off = self.hand_off();
+        while !self.try_once(&mut hand_off)? {
+            if self.clock.now() >= deadline {
                 return Err(Error::Busy);
             }
-            store.clock.wait(Self::RETRY);
+            self.clock.wait(Self::RETRY);
         }
-        drop(hand_off);
-        Ok(store)
+        Ok(())
     }
 
-    fn server(&self) -> Server<'_> {
-        self.server_with_handoff(false)
-    }
-
-    fn server_with_handoff(&self, wait_for_handoff: bool) -> Server<'_> {
-        match self.current() {
-            Server::Owner(owner) if owner.owner_gone() => {
-                self.clear_gone(&owner);
-                drop(owner);
-                self.hand_off_with(wait_for_handoff)
+    async fn server(self: &std::sync::Arc<Self>, probe: Probe) -> Server<'_> {
+        match self.live() {
+            Server::NoOwner => {
+                // An attempt started before `sync_forgets` may have probed before a successor
+                // listened; wait it out and run one fresh barrier probe if no owner resulted.
+                #[cfg(feature = "object-store")]
+                if probe == Probe::Barrier
+                    && let Some(in_flight) = self.active_handoff()
+                {
+                    in_flight.wait().await;
+                    if let server @ (Server::Owned(_) | Server::Owner(_)) = self.live() {
+                        return server;
+                    }
+                }
+                if let Some(done) = self.probe(probe) {
+                    done.wait().await;
+                }
+                self.live()
             }
-            Server::NoOwner => self.hand_off_with(wait_for_handoff),
             server => server,
         }
     }
 
-    fn current(&self) -> Server<'_> {
-        if let Some(owned) = self.owned.get() {
-            return Server::Owned(&owned.store);
+    #[cfg(feature = "object-store")]
+    fn active_handoff(&self) -> Option<HandoffWait> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (!state.closed).then(|| state.active.clone()).flatten()
+    }
+
+    fn local_store(&self) -> Option<&InProcessCacheStore> {
+        self.owned.get().map(|owned| &owned.store)
+    }
+
+    fn live(&self) -> Server<'_> {
+        if let Some(store) = self.local_store() {
+            return Server::Owned(store);
         }
         let client = self.client.read().unwrap_or_else(PoisonError::into_inner);
-        // The cache is owned before the connection drops: a read that finds none finds it owned.
-        if let Some(owned) = self.owned.get() {
-            return Server::Owned(&owned.store);
+        // A takeover can publish the local cache before this read acquires the lock.
+        if let Some(store) = self.local_store() {
+            return Server::Owned(store);
         }
         match client.as_ref() {
-            Some(owner) => Server::Owner(std::sync::Arc::clone(owner)),
-            None => Server::NoOwner,
+            Some(owner) if !owner.owner_gone() => Server::Owner(std::sync::Arc::clone(owner)),
+            _ => Server::NoOwner,
         }
     }
 
-    /// Drops the dead connection (and its 1 GiB region and threads) outside the `RwLock`.
-    fn clear_gone(&self, gone: &std::sync::Arc<OwnerConnection>) {
-        let stale = {
-            let mut client = self.client.write().unwrap_or_else(PoisonError::into_inner);
-            if client
-                .as_ref()
-                .is_some_and(|current| std::sync::Arc::ptr_eq(current, gone))
-            {
-                client.take()
-            } else {
-                None
-            }
-        };
-        drop(stale);
-    }
+    // Only the worker touches the tier settings. Pollers share its completion and never
+    // hold the state lock across replay, a socket handshake, or a thread join.
+    fn probe(self: &std::sync::Arc<Self>, probe: Probe) -> Option<HandoffWait> {
+        struct FinishHandoff {
+            role: std::sync::Arc<CacheRole>,
+            started: Duration,
+            outcome: Option<Result<bool>>,
+            _signal: HandoffSignal,
+        }
 
-    /// Reads pass `wait_for_handoff = false` so they fall back to remote storage instead of
-    /// waiting on another caller's handoff; `sync_forgets` waits for an active handoff while
-    /// still honoring `next_try` backoff after a failed or hung connection attempt.
-    fn hand_off_with(&self, wait_for_handoff: bool) -> Server<'_> {
-        let mut hand_off = if wait_for_handoff {
-            self.hand_off()
-        } else {
-            match self.hand_off.try_lock() {
-                Ok(hand_off) => hand_off,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => return Server::NoOwner,
+        impl Drop for FinishHandoff {
+            fn drop(&mut self) {
+                let after = crate::io::sync::catch_foreign_unwind(|| self.role.clock.now())
+                    .unwrap_or(self.started);
+                let mut state = self
+                    .role
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.active = None;
+                state.next_try = match &self.outcome {
+                    Some(Ok(true)) => after,
+                    Some(Err(_)) | None => after + protocol::Hello::WAIT,
+                    Some(Ok(false))
+                        if after.saturating_sub(self.started) >= protocol::Hello::WAIT =>
+                    {
+                        after + protocol::Hello::WAIT
+                    }
+                    Some(Ok(false)) => after + CacheRole::RETRY,
+                };
             }
-        };
-        // Another caller may have handed off since.
-        match self.current() {
-            Server::NoOwner => {}
-            Server::Owner(owner) if owner.owner_gone() => {
-                self.clear_gone(&owner);
-                drop(owner);
-            }
-            server => return server,
+        }
+
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed || !matches!(self.live(), Server::NoOwner) {
+            return None;
+        }
+        if let Some(active) = &state.active {
+            return (probe != Probe::Read).then(|| active.clone());
         }
         let now = self.clock.now();
-        if now < hand_off.next_try {
-            return Server::NoOwner;
+        #[cfg(feature = "object-store")]
+        let force = probe == Probe::Barrier;
+        #[cfg(not(feature = "object-store"))]
+        let force = false;
+        if !force && now < state.next_try {
+            return None;
         }
-        if let Err(_) | Ok(false) = self.try_once(&mut hand_off) {
-            let after = self.clock.now();
-            let backoff = if after.saturating_sub(now) >= protocol::Hello::WAIT {
-                protocol::Hello::WAIT
-            } else {
-                Self::RETRY
+        let role = std::sync::Arc::clone(self);
+        let (signal, done) = HandoffSignal::pair();
+        // The first read can populate a new local cache. Release it before a remote
+        // handshake. Other reads bypass this attempt and barriers await the full result.
+        let (local, ready) = if probe == Probe::Read {
+            let (local, ready) = HandoffSignal::pair();
+            (Some(local), ready)
+        } else {
+            (None, done.clone())
+        };
+        let spawned = thread::Builder::new()
+            .name("t4-handoff".into())
+            .spawn(move || {
+                let mut finish = FinishHandoff {
+                    role: std::sync::Arc::clone(&role),
+                    started: now,
+                    outcome: None,
+                    _signal: signal,
+                };
+                let stale = role
+                    .client
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                drop(stale);
+                // A user placement policy can panic. Its waiters still need a completion.
+                finish.outcome = crate::io::sync::catch_foreign_unwind(|| {
+                    let mut hand_off = role.hand_off();
+                    if role.try_open_local(&mut hand_off.tiers)? {
+                        return Ok(true);
+                    }
+                    drop(local);
+                    role.try_connect_owner(&mut hand_off)
+                });
+            });
+        if spawned.is_err() {
+            state.next_try = now + Self::RETRY;
+            return None;
+        }
+        state.active = Some(done);
+        Some(ready)
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        let owner = loop {
+            let active = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                match &state.active {
+                    Some(active) => Some(active.clone()),
+                    None => {
+                        state.closed = true;
+                        None
+                    }
+                }
             };
-            hand_off.next_try = after + backoff;
-            return Server::NoOwner;
+            let Some(done) = active else {
+                break self
+                    .client
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+            };
+            done.wait().await;
+        };
+        if let Some(store) = self.local_store() {
+            return store.shutdown().await;
         }
-        self.current()
+        if let Some(owner) = owner {
+            owner.disconnect();
+            let (signal, done) = HandoffSignal::pair();
+            // If thread creation fails, dropping the closure joins `owner` inline.
+            if thread::Builder::new()
+                .name("t4-disconnect".into())
+                .spawn(move || {
+                    drop(owner);
+                    drop(signal);
+                })
+                .is_ok()
+            {
+                done.wait().await;
+            }
+        }
+        Ok(())
     }
 
     fn try_once(&self, hand_off: &mut HandOff) -> Result<bool> {
-        match InProcessCacheStore::open(&mut hand_off.tiers) {
-            Ok(store) => {
-                self.own(store);
-                return Ok(true);
-            }
-            Err(Error::Busy) => {}
-            Err(error) => return Err(error),
+        if self.try_open_local(&mut hand_off.tiers)? {
+            return Ok(true);
         }
+        self.try_connect_owner(hand_off)
+    }
+
+    fn try_open_local(&self, tiers: &mut TierSettings) -> Result<bool> {
+        match InProcessCacheStore::open_with(tiers, |store, first_file| {
+            #[cfg(feature = "object-store")]
+            let mut ret = self
+                .retirements
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(feature = "object-store")]
+            ret.flush_to_local(store);
+            let listener = match first_file {
+                Some(first_file) => OwnerListener::listen(
+                    store.cache_arc(),
+                    first_file,
+                    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+                    &self.transport,
+                )?,
+                None => None,
+            };
+            #[cfg(feature = "object-store")]
+            ret.confirm_local();
+            #[cfg(feature = "object-store")]
+            let guard = ret;
+            #[cfg(not(feature = "object-store"))]
+            let guard = ();
+            Ok((listener, guard))
+        }) {
+            Ok((store, (listener, _ret))) => {
+                crate::io::sync::cooperative_yield();
+                let owned = OwnedCache {
+                    _listener: listener,
+                    store,
+                };
+                if self.owned.set(owned).is_err() {
+                    unreachable!("a process takes the lock once, and owns the cache for good");
+                }
+                Ok(true)
+            }
+            Err(Error::Busy) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn try_connect_owner(&self, hand_off: &mut HandOff) -> Result<bool> {
         hand_off.connections += 1;
-        let first_file = hand_off.tiers.first_file();
-        let reads = Arc::clone(&hand_off.reads);
+        let (file_system, first_file) = hand_off.tiers.owner_socket_target();
         let Some(owner) = OwnerConnection::connect(
-            hand_off.tiers.file_system(),
+            file_system,
             first_file,
-            reads,
+            #[cfg(feature = "object-store")]
+            Arc::clone(&self.retirements),
             hand_off.connections,
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
             &self.transport,
@@ -226,74 +443,14 @@ impl SharedCacheStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         #[cfg(feature = "object-store")]
-        ret.flush_pending_to(&owner);
+        owner.flush_retirements(&mut ret);
         let mut client = self.client.write().unwrap_or_else(PoisonError::into_inner);
-        let previous = client.replace(owner);
-        drop(client);
-        #[cfg(feature = "object-store")]
-        drop(ret);
-        drop(previous);
+        *client = Some(owner);
         Ok(true)
-    }
-
-    fn own(&self, store: InProcessCacheStore) {
-        #[cfg(feature = "object-store")]
-        let mut ret = self
-            .retirements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        #[cfg(feature = "object-store")]
-        ret.flush_to_local(store.cache());
-        let cache = store.cache();
-        // Can't listen: another process holds the address, so own the cache unshared
-        // (`doc/11-shared-mode.md`, decision 6).
-        let listener = cache.first_file().and_then(|first_file| {
-            OwnerListener::listen(
-                Arc::clone(cache),
-                first_file,
-                #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
-                &self.transport,
-            )
-            .ok()
-        });
-        let owned = OwnedCache {
-            _listener: listener,
-            store,
-        };
-        if self.owned.set(owned).is_err() {
-            unreachable!("a process takes the lock once, and owns the cache for good");
-        }
-        let previous = self
-            .client
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        #[cfg(feature = "object-store")]
-        drop(ret);
-        drop(previous);
     }
 
     fn hand_off(&self) -> crate::io::sync::MutexGuard<'_, HandOff> {
         self.hand_off.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    #[cfg(feature = "object-store")]
-    fn prepare_owner(&self, owner: &OwnerConnection) -> u64 {
-        self.retirements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .flush_pending_to(owner)
-    }
-
-    #[cfg(feature = "object-store")]
-    fn confirm_owner(&self, conn_id: u64, confirmed_gen: u64) {
-        if confirmed_gen == 0 {
-            return;
-        }
-        self.retirements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .confirm(conn_id, confirmed_gen);
     }
 
     #[cfg(feature = "object-store")]
@@ -311,8 +468,8 @@ impl SharedCacheStore {
         local_op: impl FnOnce(&InProcessCacheStore),
         record_op: impl FnOnce(&mut ClientRetirements) -> Option<protocol::ClientFrame>,
     ) {
-        if let Some(owned) = self.owned.get() {
-            local_op(&owned.store);
+        if let Some(store) = self.local_store() {
+            local_op(store);
             return;
         }
         // Bind `owner` outside `ret` so `Arc<OwnerConnection>` never drops under `retirements`.
@@ -321,9 +478,9 @@ impl SharedCacheStore {
             .retirements
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(owned) = self.owned.get() {
+        if let Some(store) = self.local_store() {
             drop(ret);
-            local_op(&owned.store);
+            local_op(store);
             return;
         }
         if let Some(frame) = record_op(&mut ret) {
@@ -335,7 +492,7 @@ impl SharedCacheStore {
                 .filter(|owner| !owner.owner_gone())
                 .cloned();
             if let Some(owner) = &live_owner {
-                ret.try_flush_eager(owner, &frame);
+                owner.try_flush_retirement(&mut ret, &frame);
             }
         }
         drop(ret);
@@ -344,22 +501,23 @@ impl SharedCacheStore {
 }
 
 #[cfg(feature = "object-store")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FlushedWatermark {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetirementReceipt {
     connection: u64,
     generation: u64,
 }
 
 /// Outbox enforcing client path-retirement durability across reconnects and client-to-owner
-/// takeover (`try_once` and `own`), draining entries once an RPC on the same FIFO connection
-/// confirms the owner processed them (and flushed any disk `Free` records).
+/// takeover (`try_connect_owner` and `try_open_local`), draining entries once an RPC on the same
+/// FIFO connection confirms the owner processed them (and flushed any disk `Free` records).
 #[cfg(feature = "object-store")]
 struct ClientRetirements {
     capacity: usize,
     overflowed_at_gen: Option<u64>,
     paths: HashMap<Box<[u8]>, (u64, protocol::OwnedPathRetirement)>,
     generation: u64,
-    flushed: Option<FlushedWatermark>,
+    flushed: Option<RetirementReceipt>,
+    confirmed: Option<RetirementReceipt>,
 }
 
 #[cfg(feature = "object-store")]
@@ -368,14 +526,15 @@ impl ClientRetirements {
     /// `FrameSender::MAX_QUEUED_BYTES = 32 MiB`).
     const MAX_COALESCED_REPLAY_BYTES: usize = 8 << 20;
 
-    fn new(capacity: usize) -> Self {
-        Self {
+    fn new(capacity: usize) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
             capacity: capacity.max(1),
             overflowed_at_gen: None,
             paths: HashMap::new(),
             generation: 0,
             flushed: None,
-        }
+            confirmed: None,
+        }))
     }
 
     fn is_empty(&self) -> bool {
@@ -424,58 +583,52 @@ impl ClientRetirements {
         })
     }
 
-    fn try_flush_eager(&mut self, owner: &OwnerConnection, frame: &protocol::ClientFrame) {
-        let connection = owner.number();
-        let expected = FlushedWatermark {
+    fn try_flush_eager(&mut self, connection: u64, send: impl FnOnce() -> bool) {
+        let expected = RetirementReceipt {
             connection,
             generation: self.generation - 1,
         };
-        if self.flushed == Some(expected) && owner.try_tell_uncongested(frame) {
-            self.flushed = Some(FlushedWatermark {
+        if self.flushed == Some(expected) && send() {
+            self.flushed = Some(RetirementReceipt {
                 connection,
                 generation: self.generation,
             });
         }
     }
 
-    fn flush_pending_to(&mut self, owner: &OwnerConnection) -> u64 {
-        let connection = owner.number();
+    fn flush_pending_to(
+        &mut self,
+        connection: u64,
+        send: impl FnOnce(Vec<u8>),
+    ) -> Option<RetirementReceipt> {
         if self
             .flushed
-            .is_some_and(|flushed| connection < flushed.connection)
+            .is_some_and(|last| last.connection > connection)
         {
-            return 0;
+            return None;
         }
-        if self.is_empty() {
-            self.flushed = Some(FlushedWatermark {
-                connection,
-                generation: self.generation,
-            });
-            return 0;
-        }
-        let since_gen = match self.flushed {
-            Some(flushed) if flushed.connection == connection => {
-                if flushed.generation == self.generation {
-                    return flushed.generation;
-                }
-                flushed.generation
-            }
-            _ => 0,
+        let receipt = RetirementReceipt {
+            connection,
+            generation: self.generation,
         };
-        if self
-            .overflowed_at_gen
-            .is_some_and(|at_gen| at_gen > since_gen)
-        {
-            owner.forget_all_paths();
-            self.flushed = Some(FlushedWatermark {
-                connection,
-                generation: self.generation,
-            });
-            return self.generation;
+        if self.flushed != Some(receipt) {
+            let since = self
+                .flushed
+                .filter(|last| last.connection == connection)
+                .map_or(0, |last| last.generation);
+            send(self.replay_since(since));
+            self.flushed = Some(receipt);
+        }
+        (!self.is_empty()).then_some(receipt)
+    }
+
+    fn replay_since(&self, since: u64) -> Vec<u8> {
+        if self.overflowed_at_gen.is_some_and(|at| at > since) {
+            return protocol::ClientFrame::ForgetAllPaths.encode();
         }
         let mut wire = Vec::new();
         for (path, (entry_gen, scope)) in &self.paths {
-            if *entry_gen <= since_gen {
+            if *entry_gen <= since {
                 continue;
             }
             let encoded = protocol::ClientFrame::ForgetPath {
@@ -484,49 +637,44 @@ impl ClientRetirements {
             }
             .encode();
             if wire.len() + encoded.len() > Self::MAX_COALESCED_REPLAY_BYTES {
-                owner.forget_all_paths();
-                self.flushed = Some(FlushedWatermark {
-                    connection,
-                    generation: self.generation,
-                });
-                return self.generation;
+                return protocol::ClientFrame::ForgetAllPaths.encode();
             }
             wire.extend_from_slice(&encoded);
         }
-        owner.tell_encoded(wire);
-        self.flushed = Some(FlushedWatermark {
-            connection,
-            generation: self.generation,
-        });
-        self.generation
+        wire
     }
 
-    fn confirm(&mut self, connection: u64, confirmed_gen: u64) {
-        if !self.flushed.is_some_and(|flushed| {
-            flushed.connection == connection && confirmed_gen <= flushed.generation
-        }) {
+    fn confirm(&mut self, receipt: RetirementReceipt) {
+        let covers = |last: RetirementReceipt| {
+            last.connection == receipt.connection && receipt.generation <= last.generation
+        };
+        if self.confirmed.is_some_and(covers) || !self.flushed.is_some_and(covers) {
             return;
         }
+        self.confirmed = Some(receipt);
         if self
             .overflowed_at_gen
-            .is_some_and(|at_gen| at_gen <= confirmed_gen)
+            .is_some_and(|at| at <= receipt.generation)
         {
             self.overflowed_at_gen = None;
         }
         self.paths
-            .retain(|_, (entry_gen, _)| *entry_gen > confirmed_gen);
+            .retain(|_, (generation, _)| *generation > receipt.generation);
     }
 
-    fn flush_to_local(&mut self, cache: &ObjectCache) {
+    fn flush_to_local(&self, store: &InProcessCacheStore) {
         if self.overflowed_at_gen.is_some() {
-            cache.forget_all_paths();
+            store.forget_all_paths();
         } else {
             for (path, (_, scope)) in &self.paths {
-                cache.forget_path(path, scope.as_ref());
+                store.forget_path(path, scope.as_ref());
             }
         }
+    }
+
+    fn confirm_local(&mut self) {
         self.clear();
-        self.flushed = Some(FlushedWatermark {
+        self.flushed = Some(RetirementReceipt {
             connection: u64::MAX,
             generation: self.generation,
         });
@@ -535,10 +683,9 @@ impl ClientRetirements {
 
 impl CacheStore for SharedCacheStore {
     fn local_cache(&self) -> Option<&ObjectCache> {
-        self.owned.get().map(|owned| &**owned.store.cache())
+        self.role.local_store().and_then(CacheStore::local_cache)
     }
 
-    /// Through an owner, `reads` goes unused: the owner tells the connection's read policy.
     fn start_read<'s>(
         &'s self,
         path: &'s [u8],
@@ -548,45 +695,40 @@ impl CacheStore for SharedCacheStore {
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
     ) -> BoxFuture<'s, Result<Option<Box<dyn ReadRound<'s> + 's>>>> {
-        match self.server() {
-            Server::Owned(store) => store.start_read(path, e_tag, size, range, intent, reads),
-            Server::Owner(owner) => Box::pin(async move {
-                #[cfg(feature = "object-store")]
-                let (conn_id, sent_gen) = (owner.number(), self.prepare_owner(&owner));
-                let round =
-                    ClientRead::start(owner, path, e_tag, size, range, intent, reads).await?;
-                #[cfg(feature = "object-store")]
-                if round.is_some() {
-                    self.confirm_owner(conn_id, sent_gen);
-                }
-                Ok(round.map(|round| Box::new(round) as Box<dyn ReadRound<'s> + 's>))
-            }),
-            Server::NoOwner => Box::pin(std::future::ready(Ok(None))),
+        if let Some(store) = self.role.local_store() {
+            return store.start_read(path, e_tag, size, range, intent, reads);
         }
+        Box::pin(async move {
+            match self.role.server(Probe::Read).await {
+                Server::Owned(store) => {
+                    store
+                        .start_read(path, e_tag, size, range, intent, reads)
+                        .await
+                }
+                Server::Owner(owner) => {
+                    let round =
+                        ClientRead::start(owner, path, e_tag, size, range, intent, reads).await?;
+                    Ok(round.map(<dyn ReadRound>::boxed))
+                }
+                Server::NoOwner => Ok(None),
+            }
+        })
     }
 
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
-        match self.server() {
-            Server::Owned(store) => Box::pin(std::future::ready(store.cache().known_size(path))),
-            Server::Owner(owner) => Box::pin(async move {
-                // `OwnerConnection::known_size` skips the RPC on oversized paths, so return before
-                // flushing or confirming `ClientRetirements`.
-                if path.len() > crate::cache::storage::PathTable::MAX_PATH_LEN {
-                    return None;
-                }
-                let sent_gen = self.prepare_owner(&owner);
-                let size = owner.known_size(path).await.ok()?;
-                self.confirm_owner(owner.number(), sent_gen);
-                size
-            }),
-            Server::NoOwner => Box::pin(std::future::ready(None)),
-        }
+        Box::pin(async move {
+            match self.role.server(Probe::Size).await {
+                Server::Owned(store) => store.known_size(path).await,
+                Server::Owner(owner) => owner.known_size(path).await.ok().flatten(),
+                Server::NoOwner => None,
+            }
+        })
     }
 
     #[cfg(feature = "object-store")]
     fn forget_path(&self, path: &[u8], scope: crate::cache::storage::PathRetirement<'_>) {
-        self.record_retirement(
+        self.role.record_retirement(
             |store| store.forget_path(path, scope),
             |ret| ret.record_path(path, scope),
         );
@@ -594,7 +736,7 @@ impl CacheStore for SharedCacheStore {
 
     #[cfg(feature = "object-store")]
     fn forget_all_paths(&self) {
-        self.record_retirement(
+        self.role.record_retirement(
             |store| store.forget_all_paths(),
             ClientRetirements::record_all,
         );
@@ -603,25 +745,47 @@ impl CacheStore for SharedCacheStore {
     #[cfg(feature = "object-store")]
     fn sync_forgets(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            for _ in 0..2 {
-                if self.owned.get().is_some() || !self.has_unconfirmed_retirements() {
+            if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
+                return;
+            }
+            // Try an existing connection first; force at most one fresh barrier probe per call.
+            if let Server::Owner(owner) = self.role.live() {
+                if owner.sync_barrier().await.is_ok() {
                     return;
                 }
-                let Server::Owner(owner) = self.server_with_handoff(true) else {
-                    return;
-                };
-                let sent_gen = self.prepare_owner(&owner);
-                if owner.known_size(&[]).await.is_ok() {
-                    self.confirm_owner(owner.number(), sent_gen);
-                    return;
-                }
-                self.clear_gone(&owner);
+                owner.disconnect();
+            }
+            if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
+                return;
+            }
+            if let Server::Owner(owner) = self.role.server(Probe::Barrier).await
+                && owner.sync_barrier().await.is_err()
+            {
+                owner.disconnect();
             }
         })
     }
 
+    fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            #[cfg(feature = "object-store")]
+            self.sync_forgets().await;
+            self.role.shutdown().await
+        })
+    }
+
+    #[cfg(all(
+        any(test, all(feature = "shuttle", t4_simulated)),
+        any(feature = "object-store", not(feature = "shuttle"))
+    ))]
+    fn shared_role(&self) -> Option<&CacheRole> {
+        Some(&self.role)
+    }
+}
+
+impl CacheRole {
     #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
-    fn unconfirmed_retirements(&self) -> usize {
+    pub(super) fn unconfirmed_retirements(&self) -> usize {
         let ret = self
             .retirements
             .lock()
@@ -629,19 +793,8 @@ impl CacheStore for SharedCacheStore {
         ret.paths.len() + usize::from(ret.overflowed_at_gen.is_some())
     }
 
-    fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            match self.owned.get() {
-                Some(owned) => owned.store.shutdown().await,
-                None => Err(Error::InvalidArgument(
-                    "multiprocess shared clients do not own the disk tier; call shutdown on the owner",
-                )),
-            }
-        })
-    }
-
     #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
-    fn live_sessions(&self) -> usize {
+    pub(super) fn live_sessions(&self) -> usize {
         let listener = self.owned.get().and_then(|owned| owned._listener.as_ref());
         listener.map_or(0, OwnerListener::live_sessions)
     }
@@ -653,7 +806,7 @@ impl CacheStore for SharedCacheStore {
             any(test, all(feature = "shuttle", t4_simulated))
         )
     ))]
-    fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
+    pub(super) fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
         let client = self.client.read().unwrap_or_else(PoisonError::into_inner);
         client.as_ref().map(std::sync::Arc::clone)
     }
@@ -662,6 +815,70 @@ impl CacheStore for SharedCacheStore {
 #[cfg(all(test, feature = "object-store"))]
 #[allow(dead_code, unused_imports)] // Platform tests use only the handshake fixtures.
 mod tests;
+
+#[cfg(all(test, feature = "object-store"))]
+mod retirement_unit_tests {
+    use super::*;
+    use crate::cache::storage::PathRetirement;
+
+    #[test]
+    fn failed_eager_flush_prevents_later_eager_flush_from_skipping_unsent_generation() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let retirements = ClientRetirements::new(16);
+            let mut retirements = retirements.lock().unwrap();
+            retirements.flush_pending_to(1, |_| {});
+            assert!(retirements.record_path(b"a", PathRetirement::All).is_some());
+            let mut attempted = false;
+            retirements.try_flush_eager(1, || {
+                attempted = true;
+                false
+            });
+            assert!(attempted);
+
+            assert!(retirements.record_path(b"b", PathRetirement::All).is_some());
+            let mut second_sent = false;
+            retirements.try_flush_eager(1, || {
+                second_sent = true;
+                true
+            });
+            assert!(
+                !second_sent,
+                "later eager flush must not mark generation 2 flushed while generation 1 is unsent"
+            );
+
+            let mut replayed = Vec::new();
+            let receipt = retirements
+                .flush_pending_to(1, |wire| replayed = wire)
+                .expect("both generations remain pending");
+            assert!(replayed.windows(1).any(|w| w == b"a"));
+            assert!(replayed.windows(1).any(|w| w == b"b"));
+            retirements.confirm(receipt);
+            assert!(retirements.is_empty());
+        });
+    }
+
+    #[test]
+    fn oversize_coalesced_replay_falls_back_to_forget_all_paths() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let retirements = ClientRetirements::new(16_384);
+            let mut retirements = retirements.lock().unwrap();
+            for idx in 0..8_500usize {
+                let path = format!("p/{idx:05}/{}", "x".repeat(1000));
+                assert!(
+                    retirements
+                        .record_path(path.as_bytes(), PathRetirement::All)
+                        .is_some()
+                );
+            }
+            assert!(
+                retirements.overflowed_at_gen.is_none(),
+                "8,500 entries stay below the 16,384-path capacity so byte cap is what triggers"
+            );
+            let wire = retirements.replay_since(0);
+            assert_eq!(wire, protocol::ClientFrame::ForgetAllPaths.encode());
+        });
+    }
+}
 
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 pub(in crate::cache) use protocol::Transport as TestTransport;

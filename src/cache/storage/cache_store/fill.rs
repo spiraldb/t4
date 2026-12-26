@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 
-use crate::cache::policy::{Admit, Tier};
-use crate::cache::read_output::{OutputFill, ReadOutput};
+use crate::cache::policy::Admit;
+use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::in_flight::FetchClaim;
-use crate::cache::storage::index::{FileVersion, Location};
+use crate::cache::storage::index::FileVersion;
 use crate::cache::storage::memory::LentMemoryChunk;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, FileVersionId};
 use crate::io::aligned_buf::AlignedBuf;
@@ -15,11 +15,12 @@ use crate::io::error::{Error, Result};
 use crate::io::sync::Arc;
 
 use super::disk_writer::LandedBlock;
-use super::partial_read::{BlockFate, FetchBlockPlan, PartialRead, PlannedFetch};
+use super::partial_read::{BlockFate, FetchBlockPlan, FetchedOutput, PartialRead, PlannedFetch};
 use super::{ObjectCache, ProvisionalRead};
 
 impl ObjectCache {
-    pub(in crate::cache) fn receive(
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    pub(super) fn receive(
         &self,
         read: &mut PartialRead,
         fetch: Range<u64>,
@@ -29,13 +30,32 @@ impl ObjectCache {
             .iter()
             .position(|planned| planned.bytes == fetch)
             .expect("a fetch is one the read planned, taken once");
+        let planned = read.fetches.remove(at);
+        self.prepare_fetch(read, planned)
+    }
+
+    pub(in crate::cache) fn prepare_fetches(
+        &self,
+        read: &mut PartialRead,
+    ) -> Result<Vec<FetchedBlocks<'_>>> {
+        std::mem::take(&mut read.fetches)
+            .into_iter()
+            .map(|fetch| self.prepare_fetch(read, fetch))
+            .collect()
+    }
+
+    fn prepare_fetch(
+        &self,
+        read: &mut PartialRead,
+        planned: PlannedFetch,
+    ) -> Result<FetchedBlocks<'_>> {
         let PlannedFetch {
+            bytes: fetch,
             race,
             late,
             first,
             blocks: planned,
-            ..
-        } = read.fetches.remove(at);
+        } = planned;
         let blocks = if planned.len() == 1 {
             let FetchBlockPlan { fate, claim } =
                 planned.into_iter().next().expect("single planned block");
@@ -153,27 +173,13 @@ impl ObjectCache {
         let Some(landed) = LandedBlock::new(key, pages, claim) else {
             return;
         };
-        if let Err(landed) = self.tiers.disk().pending.enqueue_landed(landed).await {
-            self.tiers.leave_uncached(landed);
-        }
+        self.tiers.enqueue_landed(landed).await;
     }
 
     fn cache_landed(&self, key: BlockKey, landing: Landing<'_>) {
         match landing {
             Landing::Memory { chunk, lent } => {
-                // Published before the index names it: a read that finds the entry finds it open.
-                let reader = lent.publish(chunk, key);
-                let location = Location::Memory(reader.chunk());
-                if self.tiers.blocks.insert_if_absent(key, location) {
-                    if self.tiers.confirm_chunk_published(key, location) {
-                        self.tiers
-                            .placement
-                            .on_admit(Tier::Memory, reader.chunk(), key);
-                    }
-                } else {
-                    // Another fetch cached it first; the chunk goes back when `reader` drops.
-                    reader.unpublish();
-                }
+                self.tiers.publish_memory(&lent.publish(chunk, key), None);
             }
             Landing::Due(_) | Landing::Disk(_) | Landing::Passing(_) | Landing::Nowhere => {}
         }
@@ -400,44 +406,6 @@ impl<'c> FetchedBlocks<'c> {
     }
 }
 
-pub(super) struct FetchedOutput {
-    pages: AlignedBuf,
-    fill: OutputFill,
-    start: u64,
-}
-
-impl FetchedOutput {
-    pub(super) fn new(pages: AlignedBuf, fill: OutputFill, start: u64) -> Self {
-        Self { pages, fill, start }
-    }
-
-    pub(super) fn fill_from(mut self, block: Range<u64>, pieces: &[Bytes]) {
-        let mut at = block.start;
-        for piece in pieces {
-            self.copy_in(at, piece);
-            at += piece.len() as u64;
-        }
-        assert_eq!(at, block.end, "the pieces cover the whole block");
-        self.finish();
-    }
-
-    fn copy_in(&mut self, at: u64, bytes: &[u8]) {
-        let end = self.start + self.pages.len() as u64;
-        let overlap = at.max(self.start)..(at + bytes.len() as u64).min(end);
-        if overlap.is_empty() {
-            return;
-        }
-        let from = PartialRead::offset(overlap.start - at);
-        let len = PartialRead::offset(overlap.end - overlap.start);
-        self.fill
-            .copy_in(&mut self.pages, overlap.start, &bytes[from..from + len]);
-    }
-
-    fn finish(self) {
-        self.fill.finish();
-    }
-}
-
 enum Landing<'c> {
     Due(Admit),
     Memory {
@@ -548,7 +516,7 @@ mod tests {
     fn concurrent_eviction_during_cache_landed_leaves_no_stale_index_entry() {
         use crate::cache::ChunkId;
         use crate::cache::policy::{
-            BlockRead, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, VictimAction,
+            BlockRead, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, Tier, VictimAction,
         };
         use crate::io::sync::{Arc, thread};
 

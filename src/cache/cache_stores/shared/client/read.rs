@@ -1,23 +1,20 @@
-use crate::io::sync::Mutex;
 use std::io;
 use std::ops::Range;
-use std::sync::PoisonError;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 
 use super::connection::{OwnerConnection, WaitingCall};
 use super::fetch::ClientFetch;
+use super::read_number::ReadNumber;
 use crate::PAGE_SIZE_U64;
 use crate::cache::cache_stores::shared::protocol::{
-    ClientFrame, FetchSpec, MOST_READ_BYTES, NextStep, OwnerFrame, RegionSpan, SpanName,
+    ClientFrame, FetchSpec, MOST_READ_BYTES, NextStep, OwnerFrame,
 };
-use crate::cache::cache_stores::{
-    BoxedRoundEnd, CacheStoreFetch, FileVersionKey, ReadRound, RoundEnd, RoundFetches, ServedOutput,
-};
-use crate::cache::policy::{ReadIntent, ReadPlan, ReadPolicy};
+use crate::cache::cache_stores::{ReadRound, RoundEnd, RoundFetches, ServedOutput};
+use crate::cache::policy::{ReadIntent, ReadPolicy};
 use crate::cache::read_output::ReadOutput;
-use crate::cache::storage::{CacheableFile, FileVersion, PathTable};
+use crate::cache::storage::{CacheableFile, FileVersion, LocatedRun, PathTable};
 use crate::io::error::{Error, Result};
 
 /// What a client's read keeps from round to round.
@@ -61,21 +58,18 @@ impl<'c> ClientRead<'c> {
             .and_then(|len| owner.span(len));
         let output = number.lend_output(output);
         let asked = range.clone();
-        let read = number.number;
-        let (started, finish) = owner.send_calls(
-            |call| ClientFrame::StartRead {
-                call,
-                read,
-                path: Bytes::copy_from_slice(path),
-                e_tag: e_tag.to_owned(),
-                size,
-                range,
-                intent,
-                output,
-            },
-            |call| ClientFrame::Finish { call, read },
-        )?;
-        match started.await? {
+        let read = number.number();
+        let (started, finish) = owner.send_start_read(read, |call| ClientFrame::StartRead {
+            call,
+            read,
+            path: Bytes::copy_from_slice(path),
+            e_tag: e_tag.to_owned(),
+            size,
+            range,
+            intent,
+            output,
+        })?;
+        match started.for_read(read, reads).await? {
             OwnerFrame::Started { version, next, .. } => {
                 let read = Self {
                     number: std::sync::Arc::new(number),
@@ -99,43 +93,37 @@ impl<'c> ClientRead<'c> {
         }
     }
 
-    async fn take_gets(&self, plan: ReadPlan) -> Result<Vec<FetchSpec>> {
-        let read = self.number.number;
-        let answer = (self.number.owner)
-            .call(|call| ClientFrame::TakeGets { call, read, plan })
-            .await?;
-        match answer {
-            OwnerFrame::Next {
-                next: NextStep::Fetch(specs),
-                ..
-            } => Ok(specs),
-            answer => Err(Self::failed(&answer)),
+    async fn take_gets(&self, mut run: LocatedRun) -> Result<Vec<FetchSpec>> {
+        let file = CacheableFile::named(self.path, self.version);
+        loop {
+            let plan = run.planned_by(self.reads, &file, self.intent);
+            match self.number.take_gets(plan, self.reads).await? {
+                OwnerFrame::Next {
+                    next: NextStep::Plan(next),
+                    ..
+                } => run = next,
+                OwnerFrame::Next {
+                    next: NextStep::Fetch(specs),
+                    ..
+                } => return Ok(specs),
+                answer => return Err(Self::failed(&answer)),
+            }
         }
     }
 
-    fn fetches(&self, specs: Vec<FetchSpec>) -> Vec<Box<dyn CacheStoreFetch<'c> + 'c>> {
-        let file = FileVersionKey::new(self.number.owner.version_ids(), self.version.id());
-        (0..)
-            .zip(specs)
-            .map(|(fetch, spec)| {
-                let read = std::sync::Arc::clone(&self.number);
-                Box::new(ClientFetch::new(read, fetch, spec, file))
-                    as Box<dyn CacheStoreFetch<'c> + 'c>
-            })
-            .collect()
-    }
-
-    async fn finish(self, finish: WaitingCall) -> Result<BoxedRoundEnd<'c>> {
-        match finish.await? {
+    async fn finish(
+        self,
+        finish: WaitingCall,
+    ) -> Result<RoundEnd<ClientRound<'c>, ClientOutput<'c>>> {
+        match finish.for_read(self.number.number(), self.reads).await? {
             OwnerFrame::Retry { next, .. } => {
-                let (owner, read) = (&self.number.owner, self.number.number);
-                let finish = owner.send_deferred_call(|call| ClientFrame::Finish { call, read })?;
+                let finish = self.number.retry_finish()?;
                 let next = ClientRound {
                     read: self,
                     next,
                     finish,
                 };
-                Ok(RoundEnd::Retry(Box::new(next)))
+                Ok(RoundEnd::Retry(next))
             }
             OwnerFrame::Served { bytes, .. } => Ok(self.served(Served::InFrame(bytes))),
             OwnerFrame::ServedInSpan { asked, .. } => Ok(self.served(Served::InSpan(asked))),
@@ -143,8 +131,8 @@ impl<'c> ClientRead<'c> {
         }
     }
 
-    fn served(self, served: Served) -> BoxedRoundEnd<'c> {
-        RoundEnd::Served(Box::new(ClientOutput { read: self, served }))
+    fn served(self, served: Served) -> RoundEnd<ClientRound<'c>, ClientOutput<'c>> {
+        RoundEnd::Served(ClientOutput { read: self, served })
     }
 }
 
@@ -194,9 +182,7 @@ impl<'c> ReadRound<'c> for ClientRound<'c> {
                 NextStep::Plan(run) => {
                     // Cold misses and in-flight waits settle over the network, never in 100 µs.
                     finish.disable_spin();
-                    let file = CacheableFile::named(read.path, read.version);
-                    let gets = run.planned_by(read.reads, &file, read.intent);
-                    read.take_gets(gets).await?
+                    read.take_gets(run).await?
                 }
                 NextStep::Fetch(specs) => {
                     if !specs.is_empty() {
@@ -205,86 +191,12 @@ impl<'c> ReadRound<'c> for ClientRound<'c> {
                     specs
                 }
             };
-            let fetches = read.fetches(specs);
-            let ended = Box::pin(read.finish(finish));
-            Ok(RoundFetches { fetches, ended })
+            let file = read.number.file_key(read.version.id());
+            let number = std::sync::Arc::clone(&read.number);
+            let fetches = (0..).zip(specs).map(|(fetch, spec)| {
+                ClientFetch::new(std::sync::Arc::clone(&number), fetch, spec, file)
+            });
+            Ok(RoundFetches::new(fetches, read.finish(finish)))
         })
-    }
-}
-
-/// Shared by the read and its fetches, the last to drop ends the read: no frame of the read's
-/// may go after its end.
-pub(super) struct ReadNumber {
-    /// Outlives the store's handle, which is replaced once its owner goes.
-    owner: std::sync::Arc<OwnerConnection>,
-    number: u64,
-    output: Mutex<Option<std::sync::Arc<RegionSpan>>>,
-    staged: Mutex<Vec<std::sync::Arc<RegionSpan>>>,
-}
-
-impl ReadNumber {
-    fn try_take(owner: std::sync::Arc<OwnerConnection>) -> Option<Self> {
-        let number = owner.try_take_read_number()?;
-        Some(Self {
-            number,
-            owner,
-            output: Mutex::default(),
-            staged: Mutex::default(),
-        })
-    }
-
-    fn lend_output(&self, output: Option<RegionSpan>) -> Option<SpanName> {
-        let name = output.as_ref().map(RegionSpan::name);
-        *self.output.lock().unwrap_or_else(PoisonError::into_inner) =
-            output.map(std::sync::Arc::new);
-        name
-    }
-
-    fn clone_output(&self) -> Option<std::sync::Arc<RegionSpan>> {
-        self.output
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(std::sync::Arc::clone)
-    }
-
-    pub(super) fn number(&self) -> u64 {
-        self.number
-    }
-
-    pub(super) fn owner(&self) -> &OwnerConnection {
-        &self.owner
-    }
-
-    pub(super) fn finish_fetch(&self, staged: Option<RegionSpan>) {
-        if let Some(span) = staged {
-            self.staged
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(std::sync::Arc::new(span));
-        }
-    }
-}
-
-impl Drop for ReadNumber {
-    fn drop(&mut self) {
-        // Kept before the read ends: the owner's end comes after.
-        let output = self
-            .output
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let mut spans = std::mem::take(
-            self.staged
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        spans.extend(output);
-        self.owner.keep_until_ended(self.number, spans);
-        self.owner
-            .tell(&[ClientFrame::EndRead { read: self.number }]);
-        // Release the client-side read slot only after `EndRead` is queued on the ordered socket
-        // ahead of any subsequent `StartRead`.
-        self.owner.release_read();
     }
 }

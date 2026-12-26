@@ -9,10 +9,10 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 
 use super::{
-    BoxedRoundEnd, CacheStore, CacheStoreFetch, FileVersionKey, ReadRound, RoundEnd, RoundFetches,
-    ServedOutput, VersionIdSource,
+    CacheStore, CacheStoreFetch, FileVersionKey, ReadRound, RoundEnd, RoundFetches, ServedOutput,
+    VersionIdSource,
 };
-use crate::cache::network::Sleep;
+use crate::cache::Sleep;
 use crate::cache::policy::{
     ClockPolicy, PlacementPolicy, ReadIntent, ReadPlan, ReadPolicy, TierSizes,
 };
@@ -22,9 +22,11 @@ use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::WaitDeadline;
 use crate::cache::storage::{
     CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead,
-    PersistenceLog, ProvisionalRead, TierWork, WaitTimer,
+    ProvisionalRead, TierWork, WaitTimer,
 };
 use crate::io::error::{Error, Result};
+#[cfg(unix)]
+use crate::io::file_system::FileIdentity;
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
 
@@ -34,59 +36,70 @@ pub(in crate::cache) type PlacementMaker =
 enum PlacementSource {
     Clock,
     Given(PlacementMaker),
-    /// Built for a failed open attempt; reused if a later takeover retry succeeds.
+    /// Built for a failed open or listener attempt; reused if a later takeover retry succeeds
+    /// (`PlacementPolicy` tolerates stale `on_admit` notifications from the discarded cache).
     Ready(Arc<dyn PlacementPolicy>),
     /// Handed to an opened cache.
     Spent,
 }
 
 pub(in crate::cache) struct TierSettings {
-    clock: Option<crate::io::time::Clock>,
+    clock: crate::io::time::Clock,
     in_flight_wait_timeout: Option<Duration>,
     sleep: Option<Sleep>,
-    file_system: FileSystem,
     #[cfg(feature = "simulation")]
     simulation: Option<crate::sim::Simulation>,
+    max_log_bytes: NonZeroU64,
+    max_tracked_paths: Option<NonZeroUsize>,
+    file_system: FileSystem,
     memory_chunks: NonZeroU32,
     disk_files: Vec<DiskFile>,
     log_file: Option<PathBuf>,
-    max_log_bytes: NonZeroU64,
-    max_tracked_paths: Option<NonZeroUsize>,
     queue_depth: NonZeroU32,
     direct_io: bool,
     placement: PlacementSource,
 }
 
 impl TierSettings {
-    pub(in crate::cache) fn set_clock(&mut self, clock: crate::io::time::Clock) {
-        self.clock = Some(clock);
-    }
-
-    #[cfg(feature = "simulation")]
-    pub(in crate::cache) fn set_simulation(&mut self, simulation: Option<crate::sim::Simulation>) {
-        self.simulation = simulation;
-    }
-
-    pub(in crate::cache) fn set_max_log_bytes(&mut self, max_log_bytes: NonZeroU64) {
-        self.max_log_bytes = max_log_bytes;
-    }
-
-    pub(in crate::cache) fn set_max_tracked_paths(
-        &mut self,
-        max_tracked_paths: Option<NonZeroUsize>,
-    ) {
-        self.max_tracked_paths = max_tracked_paths;
-    }
-
-    pub(in crate::cache) fn set_in_flight_wait_timeout(&mut self, timeout: Option<Duration>) {
-        self.in_flight_wait_timeout = timeout;
-    }
-
-    pub(in crate::cache) fn set_sleep(&mut self, sleep: Option<Sleep>) {
-        self.sleep = sleep;
-    }
-
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "aggregates validated builder settings once so TierSettings needs no cross-module setters"
+    )]
     pub(in crate::cache) fn new(
+        file_system: FileSystem,
+        memory_chunks: NonZeroU32,
+        disk_files: Vec<DiskFile>,
+        log_file: Option<PathBuf>,
+        max_log_bytes: NonZeroU64,
+        max_tracked_paths: Option<NonZeroUsize>,
+        queue_depth: NonZeroU32,
+        direct_io: bool,
+        placement: Option<PlacementMaker>,
+        clock: crate::io::time::Clock,
+        in_flight_wait_timeout: Option<Duration>,
+        sleep: Option<Sleep>,
+        #[cfg(feature = "simulation")] simulation: Option<crate::sim::Simulation>,
+    ) -> Self {
+        Self {
+            clock,
+            in_flight_wait_timeout,
+            sleep,
+            #[cfg(feature = "simulation")]
+            simulation,
+            max_log_bytes,
+            max_tracked_paths,
+            file_system,
+            memory_chunks,
+            disk_files,
+            log_file,
+            queue_depth,
+            direct_io,
+            placement: placement.map_or(PlacementSource::Clock, PlacementSource::Given),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::cache) fn for_test(
         file_system: FileSystem,
         memory_chunks: NonZeroU32,
         disk_files: Vec<DiskFile>,
@@ -95,33 +108,27 @@ impl TierSettings {
         direct_io: bool,
         placement: Option<PlacementMaker>,
     ) -> Self {
-        Self {
-            clock: None,
-            in_flight_wait_timeout: None,
-            sleep: None,
+        Self::new(
             file_system,
-            #[cfg(feature = "simulation")]
-            simulation: None,
             memory_chunks,
             disk_files,
             log_file,
-            max_log_bytes: NonZeroU64::new(PersistenceLog::DEFAULT_MAX_LOG_BYTES)
-                .expect("default max log bytes is non-zero"),
-            max_tracked_paths: None,
+            NonZeroU64::new(CacheFiles::DEFAULT_MAX_LOG_BYTES).expect("nonzero log limit"),
+            None,
             queue_depth,
             direct_io,
-            placement: placement.map_or(PlacementSource::Clock, PlacementSource::Given),
-        }
+            placement,
+            crate::io::time::Clock::default(),
+            None,
+            None,
+            #[cfg(feature = "simulation")]
+            None,
+        )
     }
 
     #[cfg(unix)]
-    pub(super) fn file_system(&self) -> &FileSystem {
-        &self.file_system
-    }
-
-    #[cfg(unix)]
-    pub(super) fn first_file(&self) -> &Path {
-        self.disk_files[0].path()
+    pub(super) fn owner_socket_target(&self) -> (&FileSystem, &Path) {
+        (&self.file_system, self.disk_files[0].path())
     }
 
     #[cfg(all(unix, feature = "object-store"))]
@@ -155,6 +162,91 @@ impl TierSettings {
             self.placement = PlacementSource::Ready(policy);
         }
     }
+
+    fn open_cache(&mut self) -> Result<InProcessCacheStore> {
+        #[cfg(unix)]
+        {
+            self.open_cache_with(|_, _| Ok(())).map(|(store, ())| store)
+        }
+        #[cfg(not(unix))]
+        {
+            let disk = self.open_disk_files()?;
+            let (placement, store) = self.build_store(disk)?;
+            let _ = placement;
+            Ok(store)
+        }
+    }
+
+    fn open_disk_files(&self) -> Result<Option<CacheFiles>> {
+        if self.disk_files.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            CacheFiles::open(
+                &self.file_system,
+                &self.disk_files,
+                self.log_file.as_deref(),
+                self.queue_depth,
+                self.direct_io,
+            )?
+            .with_max_log_bytes(self.max_log_bytes),
+        ))
+    }
+
+    #[cfg(unix)]
+    fn open_cache_with<L>(
+        &mut self,
+        prepare: impl FnOnce(&InProcessCacheStore, Option<FileIdentity>) -> Result<L>,
+    ) -> Result<(InProcessCacheStore, L)> {
+        let disk = self.open_disk_files()?;
+        let first_file = disk.as_ref().and_then(CacheFiles::first_file);
+        let (placement, store) = self.build_store(disk)?;
+        // Run `prepare` while `store` still holds the disk file lock so any listener cleanup
+        // unlinks under the lock and restores the user's placement policy before `store` drops.
+        let prepared = match prepare(&store, first_file) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.restore_placement(placement);
+                return Err(error);
+            }
+        };
+        Ok((store, prepared))
+    }
+
+    fn build_store(
+        &mut self,
+        disk: Option<CacheFiles>,
+    ) -> Result<(Arc<dyn PlacementPolicy>, InProcessCacheStore)> {
+        #[cfg(feature = "simulation")]
+        let open_epoch = self
+            .simulation
+            .as_ref()
+            .map(|sim| (sim.clone(), sim.core().process_epoch()));
+        let disk_chunks = disk.as_ref().map(|files| {
+            NonZeroU32::new(files.chunk_count()).expect("a disk file holds at least one chunk")
+        });
+        let placement = self.take_placement(disk_chunks)?;
+        let cache = match ObjectCache::open(
+            self.memory_chunks,
+            disk,
+            Arc::clone(&placement),
+            self.max_tracked_paths,
+            self.clock.clone(),
+            #[cfg(feature = "simulation")]
+            open_epoch,
+        ) {
+            Ok(cache) => cache.with_in_flight_wait_timeout(self.in_flight_wait_timeout),
+            Err(error) => {
+                self.restore_placement(placement);
+                return Err(error);
+            }
+        };
+        let store = InProcessCacheStore {
+            cache: Arc::new(cache),
+            sleep: self.sleep.clone(),
+        };
+        Ok((placement, store))
+    }
 }
 
 pub(in crate::cache) struct InProcessCacheStore {
@@ -164,59 +256,28 @@ pub(in crate::cache) struct InProcessCacheStore {
 
 impl InProcessCacheStore {
     pub(in crate::cache) fn open(tiers: &mut TierSettings) -> Result<Self> {
-        #[cfg(feature = "simulation")]
-        let open_epoch = tiers
-            .simulation
-            .as_ref()
-            .map(|sim| (sim.clone(), sim.core().process_epoch()));
-        let disk = if tiers.disk_files.is_empty() {
-            None
-        } else {
-            Some(
-                CacheFiles::open(
-                    &tiers.file_system,
-                    &tiers.disk_files,
-                    tiers.log_file.as_deref(),
-                    tiers.queue_depth,
-                    tiers.direct_io,
-                )?
-                .with_max_log_bytes(tiers.max_log_bytes),
-            )
-        };
-        let disk_chunks = disk.as_ref().map(|files| {
-            NonZeroU32::new(files.chunks().chunk_count())
-                .expect("a disk file holds at least one chunk")
-        });
-        let placement = tiers.take_placement(disk_chunks)?;
-        let clock = tiers.clock.clone().unwrap_or_default();
-        let cache = match ObjectCache::open(
-            tiers.memory_chunks,
-            disk,
-            Arc::clone(&placement),
-            tiers.max_tracked_paths,
-            clock,
-            #[cfg(feature = "simulation")]
-            open_epoch,
-        ) {
-            Ok(cache) => cache.with_in_flight_wait_timeout(tiers.in_flight_wait_timeout),
-            Err(error) => {
-                tiers.restore_placement(placement);
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            cache: Arc::new(cache),
-            sleep: tiers.sleep.clone(),
-        })
+        tiers.open_cache()
     }
 
     #[cfg(unix)]
-    pub(super) fn cache(&self) -> &Arc<ObjectCache> {
-        &self.cache
+    pub(super) fn open_with<L>(
+        tiers: &mut TierSettings,
+        prepare: impl FnOnce(&Self, Option<FileIdentity>) -> Result<L>,
+    ) -> Result<(Self, L)> {
+        tiers.open_cache_with(prepare)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn cache_arc(&self) -> Arc<ObjectCache> {
+        Arc::clone(&self.cache)
     }
 }
 
 impl CacheStore for InProcessCacheStore {
+    fn direct_local_cache(&self) -> Option<Arc<ObjectCache>> {
+        Some(Arc::clone(&self.cache))
+    }
+
     fn local_cache(&self) -> Option<&ObjectCache> {
         Some(&self.cache)
     }
@@ -244,8 +305,7 @@ impl CacheStore for InProcessCacheStore {
                 range,
                 intent,
             );
-            let round: Box<dyn ReadRound<'s> + 's> = Box::new(round);
-            Ok(Some(round))
+            Ok(Some(<dyn ReadRound>::boxed(round)))
         })
     }
 
@@ -317,7 +377,7 @@ impl<'s> InProcessRound<'s> {
         })
     }
 
-    /// Takes the round's hits; the run is `None` if it leaves nothing to fetch.
+    /// Returns the next run that needs a plan.
     pub(in crate::cache::cache_stores) fn locate(&mut self) -> Result<Option<HeldRun>> {
         self.work.locate(&mut self.read)
     }
@@ -329,29 +389,17 @@ impl<'s> InProcessRound<'s> {
     pub(in crate::cache::cache_stores) fn into_fetches(
         mut self,
     ) -> Result<(Vec<FetchedBlocks<'s>>, FetchingRound<'s>)> {
-        let fetches = (self.read.fetches().into_iter())
-            .map(|fetch| self.cache.receive(&mut self.read, fetch))
-            .collect::<Result<_>>()?;
+        let fetches = self.cache.prepare_fetches(&mut self.read)?;
         Ok((fetches, FetchingRound(self)))
     }
 
     fn plan_gets_by_policy(mut self) -> Result<RoundFetches<'s>> {
-        if let Some(held) = self.locate()? {
+        while let Some(held) = self.locate()? {
             let gets = held.run().planned_by(self.reads, &self.file, self.intent);
             self.take_gets(held, &gets);
         }
         let (fetches, fetching) = self.into_fetches()?;
-        let fetches = (fetches.into_iter())
-            .map(|blocks| Box::new(blocks) as Box<dyn CacheStoreFetch<'s> + 's>)
-            .collect();
-        let ended = Box::pin(async move {
-            let ended: BoxedRoundEnd<'s> = match fetching.ended().await? {
-                RoundEnd::Retry(next) => RoundEnd::Retry(Box::new(next)),
-                RoundEnd::Served(read) => RoundEnd::Served(Box::new(read)),
-            };
-            Ok(ended)
-        });
-        Ok(RoundFetches { fetches, ended })
+        Ok(RoundFetches::new(fetches, fetching.ended()))
     }
 }
 
@@ -379,31 +427,19 @@ impl<'s> FetchingRound<'s> {
         self,
         wait_timer: Option<WaitTimer<'_>>,
     ) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
-        let InProcessRound {
-            cache,
-            sleep,
-            reads,
-            file,
-            range,
-            intent,
-            mut read,
-            work,
-        } = self.0;
-        let left = work.finish(&mut read, wait_timer).await?;
+        let mut round = self.0;
+        let left = round.work.finish(&mut round.read, wait_timer).await?;
         if left.is_empty() {
-            return Ok(RoundEnd::Served(read));
+            return Ok(RoundEnd::Served(round.read));
         }
-        let work = cache.retry(&file, range.clone(), intent, left, reads);
-        Ok(RoundEnd::Retry(InProcessRound {
-            cache,
-            sleep,
-            reads,
-            file,
-            range,
-            intent,
-            read,
-            work,
-        }))
+        round.work = round.cache.retry(
+            &round.file,
+            round.range.clone(),
+            round.intent,
+            left,
+            round.reads,
+        );
+        Ok(RoundEnd::Retry(round))
     }
 }
 
@@ -460,7 +496,7 @@ mod tests {
         crate::io::test_schedule::TestSchedule::once(|| {
             let calls = Arc::new(AtomicUsize::new(0));
             let made = Arc::clone(&calls);
-            let mut tiers = TierSettings::new(
+            let mut tiers = TierSettings::for_test(
                 FileSystem::default(),
                 NonZeroU32::MAX,
                 Vec::new(),
@@ -490,6 +526,109 @@ mod tests {
                 1,
                 "FnOnce placement maker runs at most once"
             );
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn fragmented_fetch_transfer_releases_every_claim_on_output_error() {
+        use super::InProcessRound;
+        use crate::cache::BLOCK_SIZE_U64 as MIB;
+        use crate::cache::policy::{FetchRuns, PlannedGet, ReadPlan};
+        use crate::cache::storage::ObjectCache;
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
+            let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
+            let file = cache.resolve(b"fragmented", Some("v1"), 64 * MIB).unwrap();
+            let reads = FetchRuns::default();
+            let plan = ReadPlan::new((0..64).map(|i| PlannedGet::once(i..i + 1)).collect());
+            for fail in [false, true] {
+                let mut round =
+                    InProcessRound::start(&cache, None, &reads, file, None, MIB..2 * MIB, None);
+                let held = round.locate().unwrap().unwrap();
+                round.take_gets(held, &plan);
+                if fail {
+                    // The first widened GET needs no output. The second GET must borrow pages.
+                    round.read.fail_output_allocation();
+                    assert!(matches!(
+                        round.into_fetches(),
+                        Err(crate::Error::InvalidArgument("read range overflows u64"))
+                    ));
+                } else {
+                    let (fetches, mut round) = round.into_fetches().unwrap();
+                    assert!(
+                        round
+                            .0
+                            .cache
+                            .prepare_fetches(&mut round.0.read)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    assert_eq!(fetches.len(), 64);
+                    for (i, fetch) in (0u64..).zip(fetches) {
+                        assert_eq!(fetch.range(), i * MIB..(i + 1) * MIB);
+                    }
+                }
+                cache.check_at_rest().unwrap();
+            }
+        });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn in_process_plans_both_sparse_runs_without_cross_run_widening() {
+        use super::{FetchingRound, InProcessRound, RoundEnd};
+        use crate::cache::BLOCK_SIZE_U64 as MIB;
+        use crate::cache::policy::{
+            FetchRuns, IoEvent, LocatedRead, PlannedGet, ReadPlan, ReadPolicy,
+        };
+        use crate::cache::storage::ObjectCache;
+        use shuttle::future::block_on;
+
+        struct Widen;
+        impl ReadPolicy for Widen {
+            fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+                assert_eq!(read.blocks().len(), 1);
+                ReadPlan::new(vec![PlannedGet::once(0..read.file_blocks())])
+            }
+
+            fn on_io(&self, _: &IoEvent<'_>) {}
+        }
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let policy = Arc::new(ClockPolicy::new(NonZeroU32::MIN, None));
+            let cache = ObjectCache::new(NonZeroU32::MIN, None, policy).unwrap();
+            let size = 258 * MIB;
+            let file = cache.resolve(b"sparse", Some("v1"), size).unwrap();
+            let reads = FetchRuns::default();
+            let leaders = [0..MIB, size - MIB..size].map(|range| {
+                cache
+                    .start_planned_read(&file, range, None, &reads)
+                    .unwrap()
+            });
+            let mut round = InProcessRound::start(&cache, None, &Widen, file, None, 0..size, None);
+            let held = round.locate().unwrap().unwrap();
+            let plan = held.run().planned_by(&reads, &file, None);
+            round.take_gets(held, &plan);
+            // Only the two waits affect retry selection. Skip the interior payload.
+            round.read.clear_fetches();
+            drop(leaders);
+            let RoundEnd::Retry(next) = block_on(FetchingRound(round).ended()).unwrap() else {
+                panic!("both abandoned blocks need a retry");
+            };
+            let planned = next.plan_gets_by_policy().unwrap();
+            let ranges: Vec<_> = planned.fetches.iter().map(|fetch| fetch.range()).collect();
+            assert_eq!(ranges, [0..MIB, size - MIB..size]);
+            for mut fetch in planned.fetches {
+                block_on(fetch.land(bytes::Bytes::from(vec![7; MIB as usize]))).unwrap();
+                block_on(fetch.finish()).unwrap();
+            }
+            assert!(matches!(
+                block_on(planned.ended).unwrap(),
+                RoundEnd::Served(_)
+            ));
+            cache.check_at_rest().unwrap();
         });
     }
 }

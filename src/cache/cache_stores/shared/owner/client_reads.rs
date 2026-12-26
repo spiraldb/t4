@@ -25,8 +25,7 @@ use crate::cache::cache_stores::{InProcessRound, RoundEnd};
 use crate::cache::policy::{FetchRuns, Io, IoEvent, LocatedRead, ReadIntent, ReadPlan, ReadPolicy};
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::{
-    CacheableFile, FetchedBlocks, FileVersion, ObjectCache, PathTable, ProvisionalRead,
-    WaitDeadline,
+    FetchedBlocks, FileVersion, ObjectCache, PathRetirement, PathTable, WaitDeadline,
 };
 use crate::io::error::Result;
 use crate::io::waker_relay::WakerRelay;
@@ -82,14 +81,19 @@ impl<'c> ClientReads<'c> {
                 if self.reads.len() >= Self::MAX_OPEN_READS {
                     return Err(FrameReader::malformed("read count: too many open reads"));
                 }
-                let (output, heap_lease) = match (output, &self.region) {
-                    (Some(span), Some(region)) => {
+                if output.is_some() && self.region.is_none() {
+                    return Err(FrameReader::malformed("output: a span of no region"));
+                }
+                if PathTable::cacheable(&path, Some(&e_tag), size).is_err() {
+                    self.refuse(read, OwnerFrame::Uncacheable { call });
+                    return Ok(());
+                }
+                let (output, heap_lease) = match output {
+                    Some(span) => {
+                        let region = self.region.as_ref().expect("checked region presence");
                         (Some((std::sync::Arc::clone(region), span)), None)
                     }
-                    (Some(_), None) => {
-                        return Err(FrameReader::malformed("output: a span of no region"));
-                    }
-                    (None, _) => {
+                    None => {
                         let Some(guard) =
                             Self::heap_output_bytes_for(&range, size).and_then(|bytes| {
                                 HeapOutputGuard::reserve(
@@ -105,15 +109,19 @@ impl<'c> ClientReads<'c> {
                         (None, Some(guard))
                     }
                 };
-                // A later frame in this batch can retire the path before the first poll.
-                let Ok((file, provisional)) =
-                    self.cache.resolve_provisional(&path, Some(&e_tag), size)
-                else {
-                    self.refuse(read, OwnerFrame::Uncacheable { call });
-                    return Ok(());
-                };
-                let version = file.version();
-                let frames = Rc::default();
+                let frames = Rc::new(RefCell::new(ReadFrames {
+                    start: Some(ReadStart {
+                        call,
+                        path,
+                        e_tag,
+                        size,
+                        range,
+                        intent,
+                        output,
+                        retired: false,
+                    }),
+                    ..ReadFrames::default()
+                }));
                 let wait_deadline = self
                     .cache
                     .in_flight_wait_timeout()
@@ -132,17 +140,8 @@ impl<'c> ClientReads<'c> {
                     heap_guard: heap_lease,
                     end: std::sync::Arc::clone(&end),
                 };
-                let start = ReadStart {
-                    call,
-                    path,
-                    version,
-                    provisional,
-                    range,
-                    intent,
-                    output,
-                };
                 let slot = Rc::new(RefCell::new(ReadTaskSlot {
-                    future: Some(served.serve(start).boxed_local()),
+                    future: Some(served.serve().boxed_local()),
                     waker: None,
                     inline_waker: None,
                 }));
@@ -168,10 +167,12 @@ impl<'c> ClientReads<'c> {
                         "forget path: past path table bounds",
                     ));
                 }
+                self.retire_starts(Some(&path), scope.as_ref());
                 self.cache.forget_path(&path, scope.as_ref());
                 Ok(())
             }
             ClientFrame::ForgetAllPaths => {
+                self.retire_starts(None, PathRetirement::All);
                 self.cache.forget_all_paths();
                 Ok(())
             }
@@ -194,6 +195,18 @@ impl<'c> ClientReads<'c> {
                     .ok_or_else(Self::no_read)?
                     .deliver(frame)?;
                 Ok(())
+            }
+        }
+    }
+
+    // The path table fences active reads. A start in this batch has no table entry yet.
+    fn retire_starts(&self, path: Option<&[u8]>, scope: PathRetirement<'_>) {
+        for inbox in self.reads.values() {
+            let mut frames = inbox.frames.borrow_mut();
+            if let Some(start) = &mut frames.start
+                && path.is_none_or(|path| path == start.path)
+            {
+                start.retired |= scope.matches_meta(&start.e_tag, start.size);
             }
         }
     }
@@ -442,6 +455,7 @@ impl ReadInbox<'_> {
 
 #[derive(Default)]
 struct ReadFrames {
+    start: Option<ReadStart>,
     queued: VecDeque<QueuedClientFrame>,
     waker: Option<Waker>,
 }
@@ -508,6 +522,7 @@ impl Outbox {
 
 /// It plans nothing: the storage half never asks it, as the client plans.
 struct ForwardedDiskReads {
+    read: u64,
     outbox: Outbox,
 }
 
@@ -519,6 +534,7 @@ impl ReadPolicy for ForwardedDiskReads {
     fn on_io(&self, event: &IoEvent<'_>) {
         if let Io::DiskRead { drive, bytes } = *event.io() {
             self.outbox.send(OwnerFrame::DiskRead {
+                read: self.read,
                 drive,
                 bytes,
                 phase: event.phase(),
@@ -530,8 +546,9 @@ impl ReadPolicy for ForwardedDiskReads {
 struct ReadStart {
     call: u64,
     path: Bytes,
-    version: FileVersion,
-    provisional: Option<crate::io::sync::Arc<ProvisionalRead>>,
+    e_tag: String,
+    size: u64,
+    retired: bool,
     range: Range<u64>,
     intent: Option<ReadIntent>,
     output: Option<(std::sync::Arc<OwnerRegion>, SpanName)>,
@@ -575,17 +592,31 @@ struct ServedRead<'c> {
 }
 
 impl<'c> ServedRead<'c> {
-    async fn serve(mut self, start: ReadStart) {
+    async fn serve(mut self) {
         let ReadStart {
             call,
             path,
-            version,
-            provisional,
+            e_tag,
+            size,
+            retired,
             range,
             intent,
             output,
-        } = start;
-        let file = CacheableFile::named(&path, version);
+        } = self
+            .frames
+            .borrow_mut()
+            .start
+            .take()
+            .expect("one start per read");
+        if retired {
+            self.outbox.send(OwnerFrame::Uncacheable { call });
+            return;
+        }
+        let Ok((file, provisional)) = self.cache.resolve_provisional(&path, Some(&e_tag), size)
+        else {
+            self.outbox.send(OwnerFrame::Uncacheable { call });
+            return;
+        };
         // Of a version of any size the client names: planned, its blocks alone would take the
         // owner's memory, then its output more.
         let in_span = output.is_some();
@@ -600,6 +631,7 @@ impl<'c> ServedRead<'c> {
             return;
         }
         let reads = ForwardedDiskReads {
+            read: self.end.read,
             outbox: self.outbox.clone(),
         };
         let output_span = output.as_ref().map(|&(_, span)| span);
@@ -705,22 +737,23 @@ impl<'c> ServedRead<'c> {
     async fn plan(
         &self,
         round: &mut InProcessRound<'_>,
-        answer: StepAnswer,
+        mut answer: StepAnswer,
         finish: &mut Option<u64>,
     ) -> Option<StepAnswer> {
-        match round.locate() {
-            Ok(Some(held)) => {
-                self.outbox
-                    .send(answer.with(NextStep::Plan(held.run().clone())));
-                let (call, plan) = self.run_gets(finish).await?;
-                round.take_gets(held, &plan);
-                Some(StepAnswer::Next { call })
-            }
-            Ok(None) => Some(answer),
-            Err(_) => {
-                self.fail(answer, *finish);
-                None
-            }
+        loop {
+            let held = match round.locate() {
+                Ok(Some(held)) => held,
+                Ok(None) => return Some(answer),
+                Err(_) => {
+                    self.fail(answer, *finish);
+                    return None;
+                }
+            };
+            self.outbox
+                .send(answer.with(NextStep::Plan(held.run().clone())));
+            let (call, plan) = self.run_gets(finish).await?;
+            round.take_gets(held, &plan);
+            answer = StepAnswer::Next { call };
         }
     }
 

@@ -6,6 +6,8 @@ use std::time::Duration;
 use super::*;
 use crate::cache::policy::FixedPlacementPolicy;
 
+mod timeouts;
+
 fn process(
     path: &Path,
     data: &Bytes,
@@ -887,284 +889,6 @@ fn a_clients_bypass_read_fetches_exact_range_and_uses_owner_hits() {
 }
 
 #[test]
-fn stalled_owner_claim_times_out_for_remote_client_without_calling_sleep_on_session_thread() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
-        let path = Path::from("stalled_shared");
-        let data = file_bytes(MIB, 32);
-
-        let (owner, owners, owners_meta) = process(&path, &data, |inner| {
-            sharing_builder(inner, &dir, &transport)
-                .with_read_policy(FetchRuns::default())
-                .with_sleep(|_| panic!("owner Sleep must never run on t4-session"))
-                .with_in_flight_wait_timeout(Duration::from_millis(50))
-        });
-        let (client, clients, clients_meta) = process(&path, &data, |inner| {
-            sharing_builder(inner, &dir, &transport).with_read_policy(FetchRuns::default())
-        });
-        assert!(client.cache_store().owner_connection().is_some());
-
-        let first_gate = Arc::new(ManualGate::default());
-        let gate_for_body = Arc::clone(&first_gate);
-        owners.next_body(move |bytes| {
-            Box::pin(stream::unfold(Some(bytes), move |pending| {
-                let gate = Arc::clone(&gate_for_body);
-                async move {
-                    let bytes = pending?;
-                    gate.wait().await;
-                    Some((Ok(bytes), None))
-                }
-            }))
-        });
-
-        let owner_file = owner.open_listed(owners_meta);
-        let mut stalled = Box::pin(owner_file.read(0..MIB, None));
-        let waker = futures_util::task::noop_waker_ref();
-        let mut cx = std::task::Context::from_waker(waker);
-        assert!(stalled.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(owners.gets_out_now(), 1);
-
-        let (client_done, client_read) = mpsc::channel();
-        let client_handle = crate::io::sync::thread::spawn(move || {
-            let _ = client_done.send(read_listed(&client, &clients_meta, 0..MIB));
-        });
-
-        let owner_store = owner.cache_store();
-        let owned = owner_store.owned().unwrap();
-        wait_until(
-            || owned.waiting_reads() == 1,
-            "the remote client registered on the stalled claim",
-        );
-        assert!(client_read.try_recv().is_err());
-
-        transport.clock().advance(Duration::from_millis(50));
-        assert_eq!(client_read.recv().unwrap(), data);
-        client_handle.join().unwrap();
-        assert_eq!(clients.take_asked(), [bounded(0..MIB)]);
-
-        first_gate.open();
-        assert_eq!(block_on(stalled).unwrap(), data);
-        owned.check_at_rest().unwrap();
-    });
-}
-
-#[test]
-fn stalled_owner_over_thirty_blocks_times_out_for_remote_client() {
-    let blocks = 36u64;
-    let len = blocks * MIB;
-    let data = file_bytes(len, 33);
-    crate::io::test_schedule::TestSchedule::iterations(16, move || {
-        let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
-        let path = Path::from("stalled_shared_36");
-
-        let (owner, owners, owners_meta) = process(&path, &data, |inner| {
-            sharing_builder(inner, &dir, &transport)
-                .with_memory_capacity(40 * MIB)
-                .with_read_policy(FetchRuns::default())
-                .with_sleep(|_| panic!("owner Sleep must never run on t4-session"))
-                .with_in_flight_wait_timeout(Duration::from_millis(50))
-        });
-        let (client, clients, clients_meta) = process(&path, &data, |inner| {
-            sharing_builder(inner, &dir, &transport)
-                .with_memory_capacity(40 * MIB)
-                .with_read_policy(FetchRuns::default())
-        });
-        assert!(client.cache_store().owner_connection().is_some());
-
-        let first_gate = Arc::new(ManualGate::default());
-        let gate_for_body = Arc::clone(&first_gate);
-        owners.next_body(move |bytes| {
-            Box::pin(stream::unfold(Some(bytes), move |pending| {
-                let gate = Arc::clone(&gate_for_body);
-                async move {
-                    let bytes = pending?;
-                    gate.wait().await;
-                    Some((Ok(bytes), None))
-                }
-            }))
-        });
-
-        let owner_file = owner.open_listed(owners_meta);
-        let mut stalled = Box::pin(owner_file.read(0..len, Some(ReadIntent::Throughput)));
-        let waker = futures_util::task::noop_waker_ref();
-        let mut cx = std::task::Context::from_waker(waker);
-        assert!(stalled.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(owners.gets_out_now(), 1);
-
-        let (client_done, client_read) = mpsc::channel();
-        let client_handle = crate::io::sync::thread::spawn(move || {
-            let file = client.open_listed(clients_meta);
-            let bytes = block_on(file.read(0..len, Some(ReadIntent::Throughput))).unwrap();
-            let _ = client_done.send(bytes);
-        });
-
-        let owner_store = owner.cache_store();
-        let owned = owner_store.owned().unwrap();
-        wait_until(
-            || owned.waiting_reads() == blocks as usize,
-            "the remote client registered on all 36 stalled claims",
-        );
-        assert!(client_read.try_recv().is_err());
-
-        transport.clock().advance(Duration::from_millis(50));
-        assert_eq!(client_read.recv().unwrap(), data);
-        client_handle.join().unwrap();
-        assert_eq!(clients.take_asked(), [bounded(0..len)]);
-
-        first_gate.open();
-        assert_eq!(block_on(stalled).unwrap(), data);
-        owned.check_at_rest().unwrap();
-    });
-}
-
-#[test]
-fn client_only_timeout_waits_under_unbounded_owner_then_governs_after_takeover() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let dir = CacheDirectory::new();
-        let transport = crate::cache::cache_stores::TestTransport::default();
-        let path1 = Path::from("before_takeover");
-        let data1 = file_bytes(MIB, 34);
-        let path2 = Path::from("after_takeover");
-        let data2 = file_bytes(MIB, 35);
-
-        let (owner, owners, owners_meta) = process(&path1, &data1, |inner| {
-            sharing_builder(inner, &dir, &transport).with_read_policy(FetchRuns::default())
-        });
-        let (client, clients, clients_meta) = process(&path1, &data1, |inner| {
-            sharing_builder(inner, &dir, &transport)
-                .with_read_policy(FetchRuns::default())
-                .with_sleep(|_| panic!("owner Sleep must never run on t4-session"))
-                .with_in_flight_wait_timeout(Duration::from_millis(50))
-        });
-        assert!(reads_through_an_owner(&client));
-
-        // Phase 1: owner has no timeout, so the client's shared block wait does not time out.
-        let first_gate = Arc::new(ManualGate::default());
-        let gate_for_first = Arc::clone(&first_gate);
-        owners.next_body(move |bytes| {
-            Box::pin(stream::unfold(Some(bytes), move |pending| {
-                let gate = Arc::clone(&gate_for_first);
-                async move {
-                    let bytes = pending?;
-                    gate.wait().await;
-                    Some((Ok(bytes), None))
-                }
-            }))
-        });
-
-        let owner_file = owner.open_listed(owners_meta);
-        let mut stalled1 = Box::pin(owner_file.read(0..MIB, None));
-        let waker = futures_util::task::noop_waker_ref();
-        let mut cx = std::task::Context::from_waker(waker);
-        assert!(stalled1.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(owners.gets_out_now(), 1);
-
-        let (client_done, client_read) = mpsc::channel();
-        let client_for_read = client.clone();
-        let clients_meta_for_read = clients_meta.clone();
-        let client_handle = crate::io::sync::thread::spawn(move || {
-            let _ = client_done.send(read_listed(
-                &client_for_read,
-                &clients_meta_for_read,
-                0..MIB,
-            ));
-        });
-
-        let owner_store = owner.cache_store();
-        let owned = owner_store.owned().unwrap();
-        wait_until(
-            || owned.waiting_reads() == 1,
-            "the client registered on the unbounded owner's claim",
-        );
-
-        transport.clock().advance(Duration::from_millis(200));
-        for _ in 0..8 {
-            thread::yield_now();
-        }
-        assert!(
-            client_read.try_recv().is_err(),
-            "client-only timeout must not fire while active owner has no timeout"
-        );
-        assert_eq!(owned.waiting_reads(), 1);
-        assert_eq!(clients.take_asked(), Vec::<Asked>::new());
-
-        first_gate.open();
-        assert_eq!(block_on(stalled1).unwrap(), data1);
-        assert_eq!(client_read.recv().unwrap(), data1);
-        client_handle.join().unwrap();
-        assert_eq!(clients.take_asked(), Vec::<Asked>::new());
-
-        // Phase 2: original owner drops and client takes over; its timeout now governs shared waits.
-        drop(owner_file);
-        drop(owner_store);
-        drop(owner);
-        wait_until(
-            || {
-                transport.clock().advance(Duration::from_millis(10));
-                assert_eq!(read_listed(&client, &clients_meta, 0..MIB), data1);
-                owns(&client)
-            },
-            "client takes over cache ownership",
-        );
-
-        put(clients.as_ref(), &path2, &data2);
-        let new_owner_meta = listed(&clients, &path2);
-        let (second_client, second_clients, _) = process(&path1, &data1, |inner| {
-            sharing_builder(inner, &dir, &transport).with_read_policy(FetchRuns::default())
-        });
-        put(second_clients.as_ref(), &path2, &data2);
-        let second_meta = listed(&second_clients, &path2);
-        assert_eq!(
-            new_owner_meta.e_tag, second_meta.e_tag,
-            "same file version across new owner and second client"
-        );
-        assert!(reads_through_an_owner(&second_client));
-
-        let second_gate = Arc::new(ManualGate::default());
-        let gate_for_second = Arc::clone(&second_gate);
-        clients.next_body(move |bytes| {
-            Box::pin(stream::unfold(Some(bytes), move |pending| {
-                let gate = Arc::clone(&gate_for_second);
-                async move {
-                    let bytes = pending?;
-                    gate.wait().await;
-                    Some((Ok(bytes), None))
-                }
-            }))
-        });
-
-        let new_owner_file = client.open_listed(new_owner_meta);
-        let mut stalled2 = Box::pin(new_owner_file.read(0..MIB, None));
-        assert!(stalled2.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(clients.gets_out_now(), 1);
-
-        let (second_done, second_read) = mpsc::channel();
-        let second_handle = crate::io::sync::thread::spawn(move || {
-            let _ = second_done.send(read_listed(&second_client, &second_meta, 0..MIB));
-        });
-
-        let new_owner_store = client.cache_store();
-        let new_owned = new_owner_store.owned().unwrap();
-        wait_until(
-            || new_owned.waiting_reads() == 1,
-            "the second client registered on the new owner's stalled claim",
-        );
-        assert!(second_read.try_recv().is_err());
-
-        transport.clock().advance(Duration::from_millis(50));
-        assert_eq!(second_read.recv().unwrap(), data2);
-        second_handle.join().unwrap();
-        assert_eq!(second_clients.take_asked(), [bounded(0..MIB)]);
-
-        second_gate.open();
-        assert_eq!(block_on(stalled2).unwrap(), data2);
-        new_owned.check_at_rest().unwrap();
-    });
-}
-
-#[test]
 fn late_client_provisional_commit_does_not_regress_newer_published_version() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let dir = CacheDirectory::new();
@@ -1446,6 +1170,57 @@ fn first_size_probe_after_takeover_waits_for_local_retirement() {
 }
 
 #[test]
+fn a_list_retires_the_old_version_before_it_returns_the_new_metadata() {
+    use futures_util::TryStreamExt;
+
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
+        let owner = build();
+        let client = build();
+        let sibling = build();
+        for method in 0..3 {
+            let prefix = Path::from(format!("list-{method}"));
+            let path = prefix.clone().join("object");
+            let bytes = file_bytes(64, method);
+            put(inner.as_ref(), &path, &bytes);
+            let stale = listed(&inner, &path);
+            assert_eq!(read_listed(&owner, &stale, 0..64), bytes);
+            assert_eq!(block_on(client.head(&path)).unwrap(), stale);
+            block_on(client.cache_store().sync_forgets());
+            assert_eq!(block_on(owner.known_size(&path)), Some(64));
+            put(inner.as_ref(), &path, &file_bytes(128, method + 1));
+            let fresh = match method {
+                0 => block_on(client.list(Some(&prefix)).try_next())
+                    .unwrap()
+                    .unwrap(),
+                1 => block_on(
+                    client
+                        .list_with_offset(Some(&prefix), &prefix.clone().join("a"))
+                        .try_next(),
+                )
+                .unwrap()
+                .unwrap(),
+                _ => block_on(client.list_with_delimiter(Some(&prefix)))
+                    .unwrap()
+                    .objects
+                    .pop()
+                    .unwrap(),
+            };
+            assert_ne!(fresh.e_tag, stale.e_tag);
+            assert_eq!(client.unconfirmed_client_retirements(), 0);
+            assert_eq!(block_on(owner.known_size(&path)), None);
+            assert!(matches!(
+                block_on(sibling.open_listed(stale).read(0..64, None)),
+                Err(object_store::Error::Precondition { .. })
+            ));
+        }
+    });
+}
+
+#[test]
 fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_reconnect() {
     use futures_util::TryStreamExt;
 
@@ -1468,24 +1243,23 @@ fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_recon
         let listed_a: Vec<_> =
             block_on(client.list(Some(&Path::from("listed-a"))).try_collect()).unwrap();
         assert_eq!(listed_a.len(), 320);
-        assert_eq!(client.unconfirmed_client_retirements(), 320);
-
-        // An RPC on the same connection confirms and drains all 320 queued retirements.
-        assert_eq!(block_on(client.known_size(&Path::from("probe"))), None);
         assert_eq!(client.unconfirmed_client_retirements(), 0);
 
-        // Queue >256 unconfirmed listing observations right before the owner disconnects;
-        // reconnecting must coalesce them without sending `ForgetAllPaths` or wiping warm files.
+        // A duplicate list needs no IPC.
+        let before = old.socket_bytes();
+        let repeated: Vec<_> =
+            block_on(client.list(Some(&Path::from("listed-a"))).try_collect()).unwrap();
+        assert_eq!(listed_a, repeated);
+        assert_eq!(old.socket_bytes(), before);
+
+        // Replay a batch of unconfirmed paths on the next connection.
+        let store = client.cache_store();
         for idx in 0..320usize {
-            put(
-                inner.as_ref(),
-                &Path::from(format!("listed-b/{idx:04}")),
-                &file_bytes(32, 2),
+            store.forget_path(
+                format!("listed-b/{idx:04}").as_bytes(),
+                crate::cache::storage::PathRetirement::All,
             );
         }
-        let listed_b: Vec<_> =
-            block_on(client.list(Some(&Path::from("listed-b"))).try_collect()).unwrap();
-        assert_eq!(listed_b.len(), 320);
         assert_eq!(client.unconfirmed_client_retirements(), 320);
 
         drop(first);
@@ -1499,7 +1273,7 @@ fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_recon
         assert_eq!(
             block_on(client.known_size(&keep)),
             Some(64),
-            "reconnecting after >256 listed paths must preserve warm files on the new owner"
+            "reconnecting after 320 path retirements must preserve warm files on the new owner"
         );
         assert_eq!(block_on(next.known_size(&keep)), Some(64));
         assert_eq!(client.unconfirmed_client_retirements(), 0);
@@ -1549,5 +1323,63 @@ fn client_invalidation_revokes_owners_delayed_write_through_admission() {
             Err(object_store::Error::Precondition { .. })
         ));
         assert_eq!(get_range(&client, &path, 0..4096), v2);
+    });
+}
+
+#[test]
+fn panicking_policy_releases_read_queue_and_keeps_connection_healthy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct PanicOnce(Arc<AtomicBool>, Arc<Mutex<Vec<Heard>>>);
+    impl ReadPolicy for PanicOnce {
+        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+            FetchRuns::default().plan(read)
+        }
+
+        fn on_io(&self, event: &IoEvent<'_>) {
+            if !self.0.swap(true, Ordering::SeqCst) {
+                panic!("the policy panics on its first disk event");
+            }
+            self.1.lock().unwrap().push(Heard::of(event));
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let path = Path::from("on_disk");
+        let data = file_bytes(MIB, 4);
+        let on_disk = |inner: &Arc<CountingStore>| {
+            sharing_builder(inner, &dir, &transport)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+        };
+        let (owner, _, owners_meta) = process(&path, &data, on_disk);
+        let panicked = Arc::new(AtomicBool::new(false));
+        let heard: Arc<Mutex<Vec<Heard>>> = Arc::default();
+        let (client, _clients, clients_meta) = process(&path, &data, |inner| {
+            on_disk(inner).with_read_policy(PanicOnce(panicked.clone(), heard.clone()))
+        });
+        assert_eq!(read_listed(&owner, &owners_meta, 0..MIB), data);
+
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_listed(&client, &clients_meta, 0..MIB)
+        }));
+        assert!(first.is_err(), "the policy's panic reaches the caller");
+        let connection = client.cache_store().owner_connection().unwrap();
+        assert_eq!(connection.open_read_count(), 0);
+        #[cfg(feature = "shuttle")]
+        assert!(connection.calls_waiting().is_empty());
+        assert!(!connection.owner_gone());
+
+        assert_eq!(read_listed(&client, &clients_meta, 0..MIB), data);
+        let disk_read = |phase| Heard::DiskRead {
+            drive: 0,
+            bytes: MIB as u32,
+            phase,
+        };
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [disk_read("started"), disk_read("finished")]
+        );
+        assert_eq!(connection.open_read_count(), 0);
     });
 }

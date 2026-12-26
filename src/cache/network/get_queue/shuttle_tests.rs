@@ -32,14 +32,29 @@ fn blocks(from: u64, to: u64) -> Bytes {
 
 async fn fetch(queue: &Arc<GetQueue>, block: u64) -> Bytes {
     let own = block * BLOCK..(block + 1) * BLOCK;
+    let trigger = |block| (block >= 2).then_some(Duration::from_millis(block));
     loop {
         match queue
-            .turn(file(), own.clone(), NonZeroU8::MIN, true, None)
+            .try_turn(
+                file(),
+                own.clone(),
+                NonZeroU8::MIN,
+                trigger(block),
+                true,
+                None,
+            )
             .await
+            .unwrap()
         {
-            GetTurn::Send { place, mut joined } => {
+            GetTurn::Send {
+                place,
+                mut joined,
+                late_race,
+            } => {
                 assert!(queue.in_flight() <= MOST);
                 let from = joined.start().unwrap_or(own.start) / BLOCK;
+                assert_eq!(from / 2, block / 2, "merged across late-race policies");
+                assert_eq!(late_race, trigger(from));
                 let mut body = blocks(from, block + 1);
                 joined.take_front(&mut body);
                 drop(place);
@@ -119,7 +134,9 @@ fn shuttle_timed_out_turns_and_joined_waits_never_leak_in_flight() {
                                 .turn(file(), own.clone(), NonZeroU8::MIN, allow_merge, wait)
                                 .await
                             {
-                                GetTurn::Send { place, mut joined } => {
+                                GetTurn::Send {
+                                    place, mut joined, ..
+                                } => {
                                     let from = joined.start().unwrap_or(own.start) / BLOCK;
                                     let mut body = blocks(from, block + 1);
                                     place.note_progress();

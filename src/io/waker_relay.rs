@@ -427,7 +427,7 @@ mod tests {
 }
 
 #[cfg(all(loom, test, not(feature = "shuttle")))]
-mod loom_tests {
+pub(super) mod loom_tests {
     use std::sync::Arc as StdArc;
     use std::task::Wake;
 
@@ -436,12 +436,12 @@ mod loom_tests {
 
     use super::*;
 
-    struct CountingWaker {
+    pub(in crate::io) struct CountingWaker {
         wakes: AtomicUsize,
     }
 
     impl CountingWaker {
-        fn new() -> (StdArc<Self>, Waker) {
+        pub(in crate::io) fn new() -> (StdArc<Self>, Waker) {
             let tracker = StdArc::new(Self {
                 wakes: AtomicUsize::new(0),
             });
@@ -449,7 +449,7 @@ mod loom_tests {
             (tracker, waker)
         }
 
-        fn wakes(&self) -> usize {
+        pub(in crate::io) fn wakes(&self) -> usize {
             self.wakes.load(LoomOrdering::Acquire)
         }
     }
@@ -530,7 +530,7 @@ mod loom_tests {
     }
 
     #[test]
-    fn loom_unstarted_spawn_failure_and_inline_relay_race_close() {
+    fn loom_unstarted_spawn_failure_races_close() {
         loom::model(|| {
             let drop_relay = StdArc::new(WakerRelay::new("t4-loom-drop"));
             drop_relay.set_fail_spawn(true);
@@ -555,28 +555,6 @@ mod loom_tests {
             assert_eq!(single_tracker.wakes(), 0);
             assert_eq!(StdArc::strong_count(&b1_tracker), 1);
             assert_eq!(StdArc::strong_count(&single_tracker), 1);
-        });
-
-        loom::model(|| {
-            let inline = StdArc::new(WakerRelay::inline());
-            let (b_tracker, b) = CountingWaker::new();
-            let (s_tracker, s) = CountingWaker::new();
-
-            let w_inline = StdArc::clone(&inline);
-            let waker_thread = loom_thread::spawn(move || {
-                w_inline.wake_all(vec![b]);
-                w_inline.wake(s);
-            });
-            let c_inline = StdArc::clone(&inline);
-            let close_thread = loom_thread::spawn(move || {
-                c_inline.close();
-            });
-
-            waker_thread.join().unwrap();
-            close_thread.join().unwrap();
-
-            assert_eq!(b_tracker.wakes(), 1);
-            assert_eq!(s_tracker.wakes(), 1);
         });
     }
 }

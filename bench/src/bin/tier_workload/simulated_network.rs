@@ -1,0 +1,246 @@
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::future::try_join_all;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use t4::T4Caching;
+use t4::policy::{Admit, FetchRuns, FixedPlacementPolicy, RaceStragglers, ReadIntent};
+use t4_bench::Error;
+use t4_bench::request_cost::{CountedStore, RequestCounter, RequestCounts};
+use t4_bench::simulated_store::{NetworkModel, SimulatedStore};
+
+use super::read_batch::ReadBatch;
+use super::{BLOCK_BYTES, CaseResult, MeasurementWindow, ScopedCacheFiles, WorkloadRunner};
+
+const STREAM_PIECE_BYTES: usize = 64 << 10;
+const MERGE_CAP_BYTES: u64 = 4 << 20;
+
+impl WorkloadRunner<'_> {
+    const NET_STRAGGLER_MAX_AMPLIFICATION_PCT: u64 = 35;
+
+    fn verify_straggler_amplification(
+        measured_reads: u64,
+        counts: RequestCounts,
+    ) -> Result<(), Error> {
+        let max_allowed = measured_reads
+            + measured_reads.saturating_mul(Self::NET_STRAGGLER_MAX_AMPLIFICATION_PCT) / 100;
+        if counts.gets() <= measured_reads || counts.gets() > max_allowed {
+            return Err(format!(
+                "net_straggler_raced expected GETs in {}..={max_allowed}, got {}",
+                measured_reads + 1,
+                counts.gets()
+            )
+            .into());
+        }
+        if counts.get_bytes() != counts.gets() * BLOCK_BYTES {
+            return Err(format!("unexpected fetched bytes {}", counts.get_bytes()).into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn run_simulated_network(&self) -> Result<Vec<CaseResult>, Error> {
+        Ok(vec![
+            self.run_net_coalesce_and_merge(&Path::from("network/coalesce.vortex"))
+                .await?,
+            self.run_net_straggler_raced(
+                &Path::from("network/straggler.vortex"),
+                RaceStragglers::HEARD as u64,
+            )
+            .await?,
+        ])
+    }
+
+    async fn run_net_coalesce_and_merge(&self, path: &Path) -> Result<CaseResult, Error> {
+        let scoped = ScopedCacheFiles::prepare(
+            self.config,
+            self.config.cache_files("t4-net-coalesce.cache"),
+        )?;
+        let piece_bytes = NonZeroUsize::new(STREAM_PIECE_BYTES).expect("non-zero piece size");
+        let counter = Arc::new(RequestCounter::default());
+        let counted = Arc::new(CountedStore::new(
+            Arc::clone(&self.objects) as Arc<dyn ObjectStore>,
+            Arc::clone(&counter),
+        ));
+        let store = Arc::new(SimulatedStore::new(
+            counted,
+            NetworkModel::new(
+                self.config.net_coalesce_first_byte,
+                2_000_000_000,
+                4_000_000_000,
+            )
+            .with_piece_bytes(piece_bytes),
+        ));
+        let cap = (self.config.net_coalesce_blocks + 4).max(8) * BLOCK_BYTES;
+        let cache = T4Caching::builder(store as Arc<dyn ObjectStore>)
+            .with_memory_capacity(cap)
+            .with_disk_file(&scoped.files()[0], cap)
+            .with_direct_io(self.config.direct_io)
+            .with_read_policy(FetchRuns::default())
+            .with_network_rate(MERGE_CAP_BYTES, Duration::from_secs(1))
+            .with_waiting_gets_merged(MERGE_CAP_BYTES)
+            .build()?;
+        let handle = cache.open_listed(self.objects.head(path).await?);
+
+        let (readers, per_reader, distinct) = (
+            self.config.net_coalesce_readers,
+            self.config.net_coalesce_reads_per_reader,
+            self.config.net_coalesce_blocks,
+        );
+        let groups = usize::try_from(distinct)? / per_reader;
+        let per_group = (readers / groups).max(1);
+        let total_ops = (readers * per_reader) as u64;
+        // `with_network_rate(MERGE_CAP_BYTES, 1 s)` caps in-flight bytes at 4 blocks, so blocks
+        // 0..4 dispatch unmerged during the initial poll pass; `GetQueue`'s FCFS `admit` then
+        // holds each remaining 4-block group until in-flight drains to zero.
+        let in_flight_blocks = (MERGE_CAP_BYTES / BLOCK_BYTES).min(distinct);
+        let merge_blocks = MERGE_CAP_BYTES / BLOCK_BYTES;
+        let expected_gets = in_flight_blocks + (distinct - in_flight_blocks).div_ceil(merge_blocks);
+        // Poll all reads from one task in fixed `(id, off)` order without `tokio::sync::Barrier`
+        // (whose internal `watch` channel hashes waiters across 8 random shards).
+        let measured = async {
+            let read_futures: Vec<_> = (0..readers)
+                .flat_map(|id| {
+                    let base_block = (((id / per_group) % groups) * per_reader) as u64;
+                    (0..per_reader).map(move |off| (base_block + off as u64) * BLOCK_BYTES)
+                })
+                .map(|start| {
+                    let range = start..start + BLOCK_BYTES;
+                    ReadBatch::timed_read(
+                        &self.objects,
+                        &handle.meta().location,
+                        range.clone(),
+                        handle.read(range, None),
+                    )
+                })
+                .collect();
+
+            let window = MeasurementWindow::start(&counter, &[])?;
+            let latencies = try_join_all(read_futures).await?;
+            let (elapsed, counts, cpu) = window.finish();
+            if counts.gets() != expected_gets || counts.get_bytes() != distinct * BLOCK_BYTES {
+                return Err(format!(
+                    "net_coalesce_and_merge unexpected GETs={} (expected {}) bytes={}",
+                    counts.gets(),
+                    expected_gets,
+                    counts.get_bytes()
+                )
+                .into());
+            }
+            Ok(CaseResult::from_latencies(
+                "net_coalesce_and_merge",
+                total_ops,
+                total_ops * BLOCK_BYTES,
+                counts.get_bytes(),
+                counts.gets(),
+                elapsed,
+                latencies,
+                cpu,
+            ))
+        }
+        .await;
+        drop(handle);
+        drop(cache);
+        scoped.finish(measured)
+    }
+
+    async fn run_net_straggler_raced(
+        &self,
+        path: &Path,
+        warmup_blocks: u64,
+    ) -> Result<CaseResult, Error> {
+        let scoped = ScopedCacheFiles::prepare(
+            self.config,
+            self.config.cache_files("t4-net-straggler.cache"),
+        )?;
+        let piece_bytes = NonZeroUsize::new(STREAM_PIECE_BYTES).expect("non-zero piece size");
+        let counter = Arc::new(RequestCounter::default());
+        let counted = Arc::new(CountedStore::new(
+            Arc::clone(&self.objects) as Arc<dyn ObjectStore>,
+            Arc::clone(&counter),
+        ));
+        let network = NetworkModel::new(
+            self.config.net_straggler_first_byte,
+            20_000_000_000,
+            40_000_000_000,
+        )
+        .with_piece_bytes(piece_bytes)
+        .with_tail_delay(
+            NonZeroU64::new(6).expect("non-zero tail cadence"),
+            Duration::from_micros(950),
+        )
+        .with_straggler_every(
+            self.config.net_straggler_every,
+            self.config.net_straggler_extra_delay,
+        );
+        let cache = T4Caching::builder(
+            Arc::new(SimulatedStore::new(counted, network)) as Arc<dyn ObjectStore>
+        )
+        .with_memory_capacity(self.config.helper_memory_mib << 20)
+        .with_disk_file(&scoped.files()[0], self.config.helper_disk_mib << 20)
+        .with_direct_io(self.config.direct_io)
+        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+        .with_read_policy(RaceStragglers::at(0.90))
+        .with_sleep(|after| Box::pin(tokio::time::sleep(after)))
+        .build()?;
+        let handle = Arc::new(cache.open_listed(self.objects.head(path).await?));
+
+        let measured: Result<CaseResult, Error> = async {
+            let (wh, wo) = (Arc::clone(&handle), Arc::clone(&self.objects));
+            ReadBatch::run_indexed(
+                0..usize::try_from(warmup_blocks)?,
+                self.config.net_straggler_warmup_in_flight,
+                move |b| {
+                    let (h, obj) = (Arc::clone(&wh), Arc::clone(&wo));
+                    async move {
+                        let start = b as u64 * BLOCK_BYTES;
+                        let range = start..start + BLOCK_BYTES;
+                        let bytes = h.read(range.clone(), Some(ReadIntent::Latency)).await?;
+                        ReadBatch::verify_block(&obj, &h.meta().location, range, &bytes)?;
+                        Ok(0)
+                    }
+                },
+            )
+            .await?;
+
+            let window = MeasurementWindow::start(&counter, &[])?;
+            let (bh, bo) = (Arc::clone(&handle), Arc::clone(&self.objects));
+            let latencies = ReadBatch::run_indexed(
+                0..usize::try_from(self.config.net_straggler_measured_reads)?,
+                self.config.net_straggler_in_flight,
+                move |off| {
+                    let (h, obj) = (Arc::clone(&bh), Arc::clone(&bo));
+                    async move {
+                        let start = (warmup_blocks + off as u64) * BLOCK_BYTES;
+                        let range = start..start + BLOCK_BYTES;
+                        ReadBatch::timed_read(
+                            &obj,
+                            &h.meta().location,
+                            range.clone(),
+                            h.read(range, Some(ReadIntent::Latency)),
+                        )
+                        .await
+                    }
+                },
+            )
+            .await?;
+            let (elapsed, counts, cpu) = window.finish();
+            Self::verify_straggler_amplification(self.config.net_straggler_measured_reads, counts)?;
+            Ok(CaseResult::from_latencies(
+                "net_straggler_raced",
+                self.config.net_straggler_measured_reads,
+                self.config.net_straggler_measured_reads * BLOCK_BYTES,
+                counts.get_bytes(),
+                counts.gets(),
+                elapsed,
+                latencies,
+                cpu,
+            ))
+        }
+        .await;
+        drop(handle);
+        drop(cache);
+        scoped.finish(measured)
+    }
+}
