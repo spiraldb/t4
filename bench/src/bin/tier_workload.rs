@@ -1090,7 +1090,7 @@ impl CompactionChurnFixture {
             .await?;
             Ok(vec![
                 CaseResult::from_latencies(
-                    "compaction_path_churn",
+                    "compaction_lazy_path_churn",
                     sample.measured_total,
                     sample.expected_bytes,
                     counts.get_bytes(),
@@ -2289,7 +2289,7 @@ mod tests {
         let cfg = smoke_config(root.path(), false);
         let runner = WorkloadRunner::new(&cfg, ScenarioFilter::CompactionChurn);
         let results = runner.run_compaction_path_churn().await.unwrap();
-        assert_eq!(results[0].name, "compaction_path_churn");
+        assert_eq!(results[0].name, "compaction_lazy_path_churn");
         assert!(
             results[0]
                 .durable_gb_per_s
