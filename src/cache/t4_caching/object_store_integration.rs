@@ -122,6 +122,7 @@ impl T4Caching {
                     },
                     resources.cache_store,
                     resources.network,
+                    resources.reads,
                 ),
             }
         })

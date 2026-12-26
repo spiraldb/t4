@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
+#[cfg(unix)]
+use super::in_flight::WaitDeadline;
 use super::index::{
     BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, ReadPlan,
     RetiredVersions, UncacheableObject,
@@ -91,13 +93,33 @@ impl ObjectCache {
     }
 
     #[cfg(unix)]
-    pub(in crate::cache) fn clock(&self) -> &crate::io::time::Clock {
-        &self.clock
+    pub(in crate::cache) fn new_wait_deadline(&self) -> Option<WaitDeadline> {
+        self.in_flight_wait_timeout.map(|_| WaitDeadline::default())
     }
 
     #[cfg(unix)]
-    pub(in crate::cache) fn in_flight_wait_timeout(&self) -> Option<Duration> {
-        self.in_flight_wait_timeout
+    pub(in crate::cache) fn wake_due_wait_deadlines<'a>(
+        &self,
+        deadlines: impl Iterator<Item = &'a WaitDeadline>,
+    ) {
+        if self.in_flight_wait_timeout.is_some() {
+            let now = self.clock.now();
+            for deadline in deadlines {
+                deadline.wake_if_due(now);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(in crate::cache) fn next_wait_timeout<'a>(
+        &self,
+        deadlines: impl Iterator<Item = &'a WaitDeadline>,
+    ) -> Option<Duration> {
+        self.in_flight_wait_timeout?;
+        let now = self.clock.now();
+        deadlines
+            .filter_map(|deadline| deadline.remaining(now))
+            .min()
     }
 
     #[cfg(all(test, not(feature = "shuttle")))]
