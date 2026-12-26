@@ -300,30 +300,28 @@ impl RemoteFile {
     /// Read from local memory only. A miss or invalid range returns `None`.
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
+        let range = self.bounded(range).ok()?;
+        let cache = self.cache.inner.local_cache()?;
         let (path, tag) = self.key();
-        self.cache.inner.try_read_memory(
-            path,
-            tag,
-            self.size,
-            self.bounded(range).ok()?,
-            &self.version_hint,
-        )
+        cache.try_read_memory(path, tag, self.size, range, Some(&self.version_hint))
     }
 
     /// Read a nonempty range, clamped to the file size. The bytes' address agrees with their file
     /// offset mod 4 KiB.
     pub async fn read(&self, range: Range<u64>, intent: Option<ReadIntent>) -> RemoteResult<Bytes> {
         let range = self.bounded(range)?;
-        let (path, tag) = self.key();
-        if let Some(bytes) = self.cache.inner.try_read_resident_block(
-            path,
-            tag,
-            self.size,
-            range.clone(),
-            intent,
-            &self.version_hint,
-        ) {
-            return Ok(bytes);
+        if let Some(cache) = self.cache.inner.local_cache() {
+            let (path, tag) = self.key();
+            if let Some(bytes) = cache.try_read_resident_block(
+                path,
+                tag,
+                self.size,
+                range.clone(),
+                intent,
+                Some(&self.version_hint),
+            ) {
+                return Ok(bytes);
+            }
         }
         self.read_miss(range, intent).await
     }

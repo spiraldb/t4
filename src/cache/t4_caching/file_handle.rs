@@ -85,6 +85,7 @@ impl FileHandle {
         if !self.is_local_owner() {
             return None;
         }
+        let cache = self.store.local_cache()?;
         let meta = self.file.meta();
         let e_tag = meta.e_tag.as_deref()?;
         let size = meta.size;
@@ -93,8 +94,7 @@ impl FileHandle {
         }
         let range = range.start..range.end.min(size);
         let path = meta.location.as_ref().as_bytes();
-        self.store
-            .try_read_memory(path, e_tag, size, range, self.file.version_hint())
+        cache.try_read_memory(path, e_tag, size, range, Some(self.file.version_hint()))
     }
 
     /// `range` of the file, clamped to its end. The bytes' address agrees with their file offset
@@ -138,16 +138,17 @@ impl FileHandle {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> Option<Bytes> {
+        let cache = self.store.local_cache()?;
         let meta = self.file.meta();
         let e_tag = meta.e_tag.as_deref()?;
         let path = meta.location.as_ref().as_bytes();
-        self.store.try_read_resident_block(
+        cache.try_read_resident_block(
             path,
             e_tag,
             meta.size,
             range,
             intent,
-            self.file.version_hint(),
+            Some(self.file.version_hint()),
         )
     }
 

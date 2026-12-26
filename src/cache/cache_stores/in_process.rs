@@ -217,6 +217,10 @@ impl InProcessCacheStore {
 }
 
 impl CacheStore for InProcessCacheStore {
+    fn direct_local_cache(&self) -> Option<Arc<ObjectCache>> {
+        Some(Arc::clone(&self.cache))
+    }
+
     fn local_cache(&self) -> Option<&ObjectCache> {
         Some(&self.cache)
     }

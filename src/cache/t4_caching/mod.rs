@@ -21,7 +21,7 @@ use super::policy::Tier;
 use super::policy::{
     FetchRuns, PlacementPolicy, RaceStragglers, ReadIntent, ReadPolicy, TierSizes,
 };
-use super::storage::{DiskFile, PathTable, VersionHint};
+use super::storage::{DiskFile, ObjectCache, PathTable};
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
 use bytes::Bytes;
@@ -34,6 +34,10 @@ use futures_util::future::join_all;
 #[derive(Clone)]
 struct Cache<B> {
     backend: B,
+    /// Fast-path handle for in-process caches (`None` in shared mode), declared before
+    /// `cache_store` so any direct reference drops first and avoids per-hit `dyn CacheStore`
+    /// vtable dispatch on memory hits.
+    direct_local_cache: Option<Arc<ObjectCache>>,
     cache_store: Arc<dyn CacheStore>,
     network: Network,
 }
@@ -470,8 +474,10 @@ impl<T> fmt::Debug for CacheBuilder<T> {
 
 impl<B> Cache<B> {
     fn new(backend: B, cache_store: Arc<dyn CacheStore>, network: Network) -> Self {
+        let direct_local_cache = cache_store.direct_local_cache();
         Self {
             backend,
+            direct_local_cache,
             cache_store,
             network,
         }
@@ -482,37 +488,11 @@ impl<B> Cache<B> {
     }
 
     #[inline]
-    fn try_read_memory(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-        hint: &VersionHint,
-    ) -> Option<Bytes> {
-        self.cache_store
-            .local_cache()?
-            .try_read_memory(path, e_tag, size, range, Some(hint))
-    }
-
-    #[inline]
-    fn try_read_resident_block(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-        hint: &VersionHint,
-    ) -> Option<Bytes> {
-        self.cache_store.local_cache()?.try_read_resident_block(
-            path,
-            e_tag,
-            size,
-            range,
-            intent,
-            Some(hint),
-        )
+    pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
+        match &self.direct_local_cache {
+            Some(cache) => Some(cache),
+            None => self.cache_store.local_cache(),
+        }
     }
 
     #[expect(
@@ -593,7 +573,7 @@ impl<B> Cache<B> {
     #[cfg(feature = "object-store")]
     #[inline]
     pub(super) fn is_local_owner(&self) -> bool {
-        self.cache_store.local_cache().is_some()
+        self.local_cache().is_some()
     }
 
     async fn drive_round_fetches<'s, E>(

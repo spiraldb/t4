@@ -915,18 +915,20 @@ impl<'a> ObjectRead<'a> {
         let Some(e_tag) = meta.e_tag.as_deref() else {
             return Ok(None);
         };
-        let path = meta.location.as_ref().as_bytes();
         let intent = self.extensions.get::<ReadIntent>().copied();
-        let resident = self.cache.try_read_resident_block(
-            path,
-            e_tag,
-            meta.size,
-            range.clone(),
-            intent,
-            self.file.version_hint(),
-        );
-        if resident.is_some() {
-            return Ok(resident);
+        if let Some(cache) = self.cache.local_cache() {
+            let path = meta.location.as_ref().as_bytes();
+            let resident = cache.try_read_resident_block(
+                path,
+                e_tag,
+                meta.size,
+                range.clone(),
+                intent,
+                Some(self.file.version_hint()),
+            );
+            if resident.is_some() {
+                return Ok(resident);
+            }
         }
         self.read_through_checked_miss(range, intent).await
     }

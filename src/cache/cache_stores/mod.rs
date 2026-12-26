@@ -42,6 +42,13 @@ use shared::OwnerConnection;
 pub(super) use shared::SharedCacheStore;
 
 pub(super) trait CacheStore: Send + Sync {
+    /// Clone of the local `Arc<ObjectCache>` when owned unconditionally from open (`Some`
+    /// in-process; `None` in shared mode where ownership can hand off and listener drop order
+    /// precedes the store).
+    fn direct_local_cache(&self) -> Option<crate::io::sync::Arc<ObjectCache>> {
+        None
+    }
+
     /// The local `ObjectCache` when this process owns it directly (`Some` in-process and on the
     /// shared-mode owner; `None` on shared-mode clients).
     fn local_cache(&self) -> Option<&ObjectCache>;
