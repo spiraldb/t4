@@ -630,9 +630,8 @@ fn tier_config_covers_compaction_bounded_paths_and_write_through() {
 
 #[test]
 fn same_boot_restart_rejects_retired_disk_blocks_per_log_slot() {
-    let mut store = ReferenceStore::new();
+    let mut store = ReferenceStore::with_log_slot(0);
     let file = FileName::new(0);
-    store.set_log_slot(0);
     let old = store.next_content(FileSize::new(64));
     store.write_through(file, Some(old));
     store.bind_current_etag(file, "old");

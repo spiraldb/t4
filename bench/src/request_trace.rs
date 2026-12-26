@@ -1,6 +1,5 @@
 //! `get_ranges` merges ranges as `ObjectStore`'s default and t4 do, so the GETs traced are t4's.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::ops::Range;
@@ -22,7 +21,8 @@ use object_store::{
 pub struct RequestTrace {
     started: Instant,
     query: Mutex<Arc<str>>,
-    active: Mutex<ActiveRequests>,
+    in_flight: AtomicU64,
+    next_batch: AtomicU64,
     requests: Mutex<Vec<TracedRequest>>,
 }
 
@@ -71,7 +71,8 @@ impl RequestTrace {
         Self {
             started: Instant::now(),
             query: Mutex::new("setup".into()),
-            active: Mutex::default(),
+            in_flight: AtomicU64::new(0),
+            next_batch: AtomicU64::new(0),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -105,29 +106,6 @@ impl RequestTrace {
 
     fn current_query(&self) -> Arc<str> {
         Arc::clone(&Self::locked(&self.query))
-    }
-
-    fn begin_batch(&self) -> Batch {
-        let query = self.current_query();
-        let mut active = Self::locked(&self.active);
-        let id = active.next_batch;
-        active.next_batch += 1;
-        Batch { id, query }
-    }
-
-    fn issue(&self, batch: Option<&Batch>) -> InFlight<'_> {
-        let query = batch.map_or_else(|| self.current_query(), |batch| Arc::clone(&batch.query));
-        let mut active = Self::locked(&self.active);
-        let id = active.next_request;
-        active.next_request += 1;
-        active.queries.insert(id, query);
-        InFlight {
-            trace: self,
-            id,
-            batch: batch.map(|batch| batch.id),
-            at_issue: active.queries.len() as u64,
-            issued: self.elapsed(),
-        }
     }
 
     fn record(&self, request: TracedRequest) {
@@ -269,49 +247,21 @@ impl RecordedRequest {
     }
 }
 
-#[derive(Default)]
-struct ActiveRequests {
-    next_request: u64,
-    next_batch: u64,
-    queries: HashMap<u64, Arc<str>>,
-}
-
-struct Batch {
-    id: u64,
-    query: Arc<str>,
-}
-
 struct InFlight<'a> {
-    trace: &'a RequestTrace,
-    id: u64,
-    batch: Option<u64>,
+    count: &'a AtomicU64,
     at_issue: u64,
-    issued: Duration,
 }
 
-impl InFlight<'_> {
-    fn finish(self, kind: RequestKind, path: Path, size: u64, range: Range<u64>) {
-        let query = Arc::clone(&RequestTrace::locked(&self.trace.active).queries[&self.id]);
-        self.trace.record(TracedRequest {
-            query,
-            kind,
-            batch: self.batch,
-            task: tokio::task::try_id(),
-            path,
-            object_size: size,
-            range,
-            issued: self.issued,
-            done: self.trace.elapsed(),
-            in_flight: self.at_issue,
-        });
+impl<'a> InFlight<'a> {
+    fn issue(count: &'a AtomicU64) -> Self {
+        let at_issue = count.fetch_add(1, Ordering::Relaxed) + 1;
+        Self { count, at_issue }
     }
 }
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        RequestTrace::locked(&self.trace.active)
-            .queries
-            .remove(&self.id);
+        self.count.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -386,14 +336,15 @@ impl TracedStore {
         &self,
         location: &Path,
         options: GetOptions,
-        batch: Option<&Batch>,
+        batch: Option<u64>,
     ) -> object_store::Result<GetResult> {
         let kind = if options.head {
             RequestKind::Head
         } else {
             RequestKind::Get
         };
-        let in_flight = self.trace.issue(batch);
+        let issued = self.trace.elapsed();
+        let in_flight = InFlight::issue(&self.trace.in_flight);
         let result = self.inner.get_opts(location, options).await?;
         let (meta, range, attributes, extensions) = (
             result.meta.clone(),
@@ -406,7 +357,20 @@ impl TracedStore {
             RequestKind::Head => (Bytes::new(), 0..0),
             _ => (result.bytes().await?, range.clone()),
         };
-        in_flight.finish(kind, location.clone(), meta.size, read);
+        let at_issue = in_flight.at_issue;
+        drop(in_flight);
+        self.trace.record(TracedRequest {
+            query: self.trace.current_query(),
+            kind,
+            batch,
+            task: tokio::task::try_id(),
+            path: location.clone(),
+            object_size: meta.size,
+            range: read,
+            issued,
+            done: self.trace.elapsed(),
+            in_flight: at_issue,
+        });
         Ok(GetResult {
             payload: GetResultPayload::Stream(stream::once(ready(Ok(bytes))).boxed()),
             meta,
@@ -446,14 +410,13 @@ impl ObjectStore for TracedStore {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        let batch = self.trace.begin_batch();
+        let batch = self.trace.next_batch.fetch_add(1, Ordering::Relaxed);
         let issued = self.trace.elapsed();
         let object_size = AtomicU64::new(0);
         let fetched = coalesce_ranges(
             ranges,
             |range| {
                 let object_size = &object_size;
-                let batch = &batch;
                 async move {
                     let options = GetOptions {
                         range: Some(range.into()),
@@ -468,11 +431,12 @@ impl ObjectStore for TracedStore {
         )
         .await?;
         let done = self.trace.elapsed();
+        let query = self.trace.current_query();
         for range in ranges {
             self.trace.record(TracedRequest {
-                query: Arc::clone(&batch.query),
+                query: Arc::clone(&query),
                 kind: RequestKind::Range,
-                batch: Some(batch.id),
+                batch: Some(batch),
                 task: tokio::task::try_id(),
                 path: location.clone(),
                 object_size: object_size.load(Ordering::Relaxed),
@@ -563,28 +527,6 @@ mod tests {
             .skip(1)
             .map(str::to_owned)
             .collect()
-    }
-
-    #[test]
-    fn identical_requests_keep_the_query_at_issue_even_after_cancellation() {
-        let trace = RequestTrace::new();
-        let path = Path::from("data");
-        trace.begin_query("p0q1");
-        let batch = trace.begin_batch();
-        let old = trace.issue(None);
-        let cancelled = trace.issue(None);
-        trace.begin_query("p0q2");
-        drop(cancelled);
-        let new = trace.issue(None);
-        new.finish(RequestKind::Get, path.clone(), 10, 0..10);
-        old.finish(RequestKind::Get, path.clone(), 10, 0..10);
-        trace
-            .issue(Some(&batch))
-            .finish(RequestKind::Get, path, 10, 0..10);
-        let rows = csv_rows(&trace);
-        assert!(rows[0].starts_with("p0q2,get,,") && rows[0].ends_with(",2"));
-        assert!(rows[1].starts_with("p0q1,get,,") && rows[1].ends_with(",1"));
-        assert!(rows[2].starts_with("p0q1,get,0,") && rows[2].ends_with(",1"));
     }
 
     /// Ranges a MiB or more apart are two GETs, closer ones one.

@@ -17,8 +17,7 @@ use std::time::Duration;
 use clap::Parser;
 use t4_bench::Error;
 use t4_bench::host_counters::{CgroupMemory, HostCounters, HostProbe};
-use t4_bench::io_latency::LatencySummary;
-use t4_bench::replay::{CallSize, QueryReplay, ReplayPlan, Replayer};
+use t4_bench::replay::{CallSize, LatencySummary, QueryReplay, ReplayPlan, Replayer};
 use t4_bench::request_trace::RecordedRequest;
 use t4_bench::table_store::{CacheOptions, HttpOptions, TableLocation};
 
@@ -169,16 +168,6 @@ async fn main() -> Result<(), Error> {
     let args = Args::parse();
     let trace = RecordedRequest::read_csv(BufReader::new(File::open(&args.trace)?))?;
     let plan = ReplayPlan::new(&trace, &args.location)?;
-    let selected: Vec<_> = plan
-        .queries()
-        .iter()
-        .filter(|query| {
-            !query.is_empty() && (args.only.is_empty() || args.only.contains(&query.query()))
-        })
-        .collect();
-    if args.passes == 0 || selected.is_empty() {
-        return Err("No queries match the trace and replay options.".into());
-    }
     let http = args.http.start()?;
     // t4's own I/O goes untimed: this tool times the calls made of it.
     let store = args
@@ -202,7 +191,10 @@ async fn main() -> Result<(), Error> {
     )?;
     for pass in 0..args.passes {
         let mut results = Vec::new();
-        for query in &selected {
+        for query in plan.queries() {
+            if !args.only.is_empty() && !args.only.contains(&query.query()) {
+                continue;
+            }
             let before = probe.sample();
             let replay = replayer.query(query).await?;
             let moved = probe

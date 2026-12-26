@@ -220,14 +220,11 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             config: scenario.config().clone(),
             store: Arc::new(InMemory::new()),
             cache: None,
-            model: ReferenceStore::new(),
+            model: ReferenceStore::with_log_slot(scenario.config().disk_files().primary()),
             pickable: None,
             pinned: Vec::new(),
             _inspector: PhantomData,
         };
-        harness
-            .model
-            .set_log_slot(harness.config.disk_files().primary());
         harness.build().expect("T4Caching builds");
         harness
     }

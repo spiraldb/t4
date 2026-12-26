@@ -447,7 +447,6 @@
                       || rel == ".github/workflows/benchmarks.yml"
                       || rel == ".github/workflows/benchmarks-trigger.yml"
                       || pkgs.lib.hasPrefix "bench/ci" rel
-                      || pkgs.lib.hasPrefix "bench/baselines" rel
                       || (craneLib.filterCargoSources path type);
                   };
                   cargoArtifacts = benchSmokeArtifacts;

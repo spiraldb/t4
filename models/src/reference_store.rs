@@ -131,6 +131,14 @@ impl ReferenceStore {
         Self::default()
     }
 
+    /// Creates an oracle scoped initially to persistence `log_slot`.
+    pub fn with_log_slot(log_slot: u64) -> Self {
+        Self {
+            active_log_slot: log_slot,
+            ..Self::default()
+        }
+    }
+
     /// Allocates a fresh unique [`ObjectContent`] with the given size.
     pub fn next_content(&mut self, size: FileSize) -> ObjectContent {
         self.next_content_id += 1;
@@ -146,11 +154,6 @@ impl ReferenceStore {
             .iter()
             .enumerate()
             .map(|(index, state)| (FileName::new(index), state))
-    }
-
-    /// Sets the active persistence log slot (`0` by default) before mutations or restarts.
-    pub fn set_log_slot(&mut self, log_slot: u64) {
-        self.active_log_slot = log_slot;
     }
 
     /// Records a write performed through `T4Caching`: invalidates all stale versions and ETags

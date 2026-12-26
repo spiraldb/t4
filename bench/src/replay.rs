@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
@@ -101,8 +102,6 @@ struct TimedCall {
     call: ReplayCall,
 }
 
-type TracePass = (Option<usize>, usize);
-
 impl ReplayPlan {
     pub fn new(trace: &[RecordedRequest], table: &TableLocation) -> Result<Self, Error> {
         let pass = trace
@@ -151,22 +150,9 @@ impl ReplayPlan {
         Ok(Self { setup, queries })
     }
 
-    fn pass_and_query(label: &str) -> Option<(TracePass, usize)> {
-        let number = |digits: &str| {
-            digits
-                .bytes()
-                .all(|byte| byte.is_ascii_digit())
-                .then(|| digits.parse().ok())
-                .flatten()
-        };
-        let (prefix, rest) = label.split_once('p')?;
-        let run = if prefix.is_empty() {
-            None
-        } else {
-            Some(number(prefix.strip_prefix('r')?)?)
-        };
-        let (pass, query) = rest.split_once('q')?;
-        Some(((run, number(pass)?), number(query)?))
+    fn pass_and_query(label: &str) -> Option<(usize, usize)> {
+        let (pass, query) = label.strip_prefix('p')?.split_once('q')?;
+        Some((pass.parse().ok()?, query.parse().ok()?))
     }
 
     fn timed_calls(
@@ -314,6 +300,56 @@ impl Replayer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatencySummary {
+    p50: Duration,
+    p99: Duration,
+    max: Duration,
+}
+
+impl LatencySummary {
+    pub(crate) fn new(p50: Duration, p99: Duration, max: Duration) -> Self {
+        Self { p50, p99, max }
+    }
+
+    pub fn of(latencies: impl IntoIterator<Item = Duration>) -> Option<Self> {
+        let mut sorted: Vec<_> = latencies.into_iter().collect();
+        sorted.sort_unstable();
+        let max = *sorted.last()?;
+        let rank = |percent: usize| sorted[(sorted.len() * percent).div_ceil(100) - 1];
+        Some(Self {
+            p50: rank(50),
+            p99: rank(99),
+            max,
+        })
+    }
+
+    pub fn p50(&self) -> Duration {
+        self.p50
+    }
+
+    pub fn p99(&self) -> Duration {
+        self.p99
+    }
+
+    pub fn max(&self) -> Duration {
+        self.max
+    }
+}
+
+impl fmt::Display for LatencySummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = |latency: Duration| latency.as_secs_f64() * 1e3;
+        write!(
+            f,
+            "p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
+            ms(self.p50),
+            ms(self.p99),
+            ms(self.max)
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CallSize {
     Under64KiB,
@@ -451,25 +487,16 @@ mod tests {
     }
 
     #[test]
-    fn normal_and_cold_query_labels_select_one_run_and_pass() {
-        for (label, run) in [("p0q1", None), ("r0p0q1", Some(0)), ("r12p0q1", Some(12))] {
-            assert_eq!(ReplayPlan::pass_and_query(label), Some(((run, 0), 1)));
-        }
-        for label in ["r0q1setup", "rp0q1", "p+1q1", "r2p1q", "r1p0q1extra"] {
-            assert_eq!(ReplayPlan::pass_and_query(label), None);
-        }
-    }
-
-    #[test]
-    fn cold_runs_do_not_merge_repeated_query_calls() {
-        let table = TableLocation::parse("gs://bucket/data").unwrap();
-        let trace = b"header\nr0p0q1,head,,,\"data\",16,0,0,1,2,1\nr0p1q1,head,,,\"data\",16,0,0,3,4,1\nr1p0q1,head,,,\"data\",16,0,0,5,6,1\n";
-        let requests = RecordedRequest::read_csv(&trace[..]).unwrap();
-        let plan = ReplayPlan::new(&requests, &table).unwrap();
-        let [query] = plan.queries() else {
-            panic!("expected a single query")
-        };
-        assert_eq!((query.query(), query.len()), (1, 1));
+    fn latency_summary_takes_nearest_ranks() {
+        let ms = |n| Duration::from_millis(n);
+        let summary = LatencySummary::of((1..=200).map(ms)).unwrap();
+        assert_eq!(
+            (summary.p50(), summary.p99(), summary.max()),
+            (ms(100), ms(198), ms(200))
+        );
+        let one = LatencySummary::of([ms(7)]).unwrap();
+        assert_eq!((one.p50(), one.p99(), one.max()), (ms(7), ms(7), ms(7)));
+        assert_eq!(LatencySummary::of([]), None);
     }
 
     #[test]
