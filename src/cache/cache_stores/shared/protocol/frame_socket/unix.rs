@@ -37,10 +37,6 @@ impl FrameSocket {
         self
     }
 
-    pub(in crate::cache::cache_stores::shared) fn shutdown_bell(&self) -> Option<&ShutdownBell> {
-        self.bell.as_deref()
-    }
-
     pub(super) fn share_shutdown(&mut self, sender: &Self) {
         self.bell.clone_from(&sender.bell);
     }
@@ -392,17 +388,77 @@ impl FrameSocket {
             .map(drop)
     }
 
+    /// Polls this socket alongside `wake_fd` and any attached `ShutdownBell`.
+    ///
+    /// Returns `(timed_out, wake_ready, socket_ready_without_shutdown)`.
+    pub(in crate::cache::cache_stores::shared) fn poll_with_wake(
+        &self,
+        wake_fd: impl AsFd,
+        poll_incoming: bool,
+        spin_first: bool,
+        wait_limit: Option<Duration>,
+    ) -> io::Result<(bool, bool, bool)> {
+        let socket_flags = if poll_incoming {
+            PollFlags::IN
+        } else {
+            // Darwin XNU ignores descriptors polled with empty `events`; `POLLHUP` wakes on peer
+            // closure on both Linux and macOS without waking on unread bytes while backpressured.
+            PollFlags::HUP
+        };
+        let mut with_shutdown;
+        let mut without_shutdown;
+        let ready: &mut [PollFd<'_>] = match &self.bell {
+            Some(shutdown) => {
+                with_shutdown = [
+                    PollFd::new(&self.stream, socket_flags),
+                    PollFd::new(&wake_fd, PollFlags::IN),
+                    PollFd::new(shutdown, PollFlags::IN),
+                ];
+                &mut with_shutdown
+            }
+            None => {
+                without_shutdown = [
+                    PollFd::new(&self.stream, socket_flags),
+                    PollFd::new(&wake_fd, PollFlags::IN),
+                ];
+                &mut without_shutdown
+            }
+        };
+        let now = Timespec::default();
+        let woke = spin_first && SpinWait::BEFORE_SLEEP.until(|| Self::poll_fds(ready, &now))?;
+        let timed_out = if !woke {
+            let timeout = match wait_limit {
+                Some(limit) if limit < Self::RECHECK => Timespec {
+                    tv_sec: limit.as_secs().try_into().expect("smaller than RECHECK"),
+                    tv_nsec: limit.subsec_nanos().into(),
+                },
+                _ => Self::recheck(),
+            };
+            !Self::poll_fds(ready, &timeout)?
+        } else {
+            false
+        };
+        let socket_ready = !ready[0].revents().is_empty();
+        let wake_ready = !ready[1].revents().is_empty();
+        let shutdown_ready = ready.get(2).is_some_and(|fd| !fd.revents().is_empty());
+        Ok((timed_out, wake_ready, socket_ready && !shutdown_ready))
+    }
+
     fn poll(&self, ready: PollFlags, timeout: &Timespec) -> io::Result<bool> {
         let mut socket = [PollFd::new(&self.stream, ready)];
+        Self::poll_fds(&mut socket, timeout)
+    }
+
+    fn poll_fds(ready: &mut [PollFd<'_>], timeout: &Timespec) -> io::Result<bool> {
         loop {
-            match rustix::event::poll(&mut socket, Some(timeout)) {
+            match rustix::event::poll(ready, Some(timeout)) {
                 Err(rustix::io::Errno::INTR) => {}
                 polled => return Ok(polled? > 0),
             }
         }
     }
 
-    pub(in crate::cache::cache_stores::shared) fn recheck() -> Timespec {
+    fn recheck() -> Timespec {
         ShutdownBell::timespec(Self::RECHECK)
     }
 
