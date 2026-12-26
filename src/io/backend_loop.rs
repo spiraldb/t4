@@ -340,7 +340,12 @@ impl<D: IoDriver> BackendLoop<D> {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "io-uring", test))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "io-uring",
+        not(feature = "shuttle"),
+        test
+    ))]
     pub(super) fn max_batch_ops(&mut self) -> usize {
         self.queue_depth
             .min(self.driver.available_submission_slots())
