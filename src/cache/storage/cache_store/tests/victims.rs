@@ -149,11 +149,12 @@ fn a_failed_batch_evicts_even_the_victim_that_found_no_disk_chunk() {
                 .into_iter()
                 .zip([&a, &b])
                 .map(|(victim, file)| {
-                    disk_writer::PendingWrite::Victim(publication::Victim::new(
-                        &cache.tiers,
-                        victim.chunk(),
-                        key(file, 0),
-                    ))
+                    disk_writer::PendingWrite::Victim(
+                        cache
+                            .tiers
+                            .memory_placement()
+                            .victim(victim.chunk(), key(file, 0)),
+                    )
                 })
                 .collect();
             let files = &cache.tiers.disk().files;

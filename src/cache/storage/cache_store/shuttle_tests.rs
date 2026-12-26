@@ -141,6 +141,7 @@ fn assert_retire_racing_old_read(cache: &Arc<ObjectCache>, old: CacheableFile<'s
         }),
     ]);
     cache.wait_for_disk_writes();
+    assert_eq!(location(cache, &old), None, "a retired block survived");
     cache.check_at_rest().unwrap();
 }
 
@@ -176,6 +177,76 @@ fn concurrent_fetches_wait_for_the_shared_commit_to_retire_the_previous_version(
                 })
             }));
         });
+    }
+}
+
+#[test]
+fn retirement_rejects_late_memory_and_unlogged_disk_publications() {
+    TestSchedule::once(|| {
+        let (disk, pause) = paused_disk(1, 1);
+        let policy = Arc::new(TestPolicy::new());
+        policy.set_admit(Admit::Disk);
+        let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
+        let old = resolve(&cache, b"a");
+        let mut read =
+            block_on(cache.read(&old, 0..FILE_SIZE, None, &FetchRuns::default())).unwrap();
+        block_on(cache.take_fetched(&mut read, 0..FILE_SIZE, &contents(old.path))).unwrap();
+        pause.wait_until_started();
+        let tiers = &cache.tiers;
+        tiers.resolve_for_write(b"a", "v2", FILE_SIZE).unwrap();
+        pause.resume();
+        cache.wait_for_disk_writes();
+        assert_eq!(location(&cache, &old), None);
+        assert_eq!(tiers.disk().files.free_chunk_count(), 1);
+        assert!(
+            !tiers
+                .disk()
+                .files
+                .can_persist_version(&tiers.paths, old.version().id())
+        );
+
+        let key = BlockKey::new(old.version().id(), 0);
+        tiers.publish_memory(&tiers.memory.allocate().unwrap().publish(key), None);
+        assert_eq!(location(&cache, &old), None);
+        assert_eq!(tiers.memory.free_count(), 1);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn retirement_races_the_first_memory_install() {
+    // Pre-allocate the published chunk before racing so `publish_memory` and `forget_path` start
+    // neck-and-neck across the 2-step `live()` -> `install` -> `still_live` window, rather than
+    // spending Shuttle steps inside `MemoryPool::allocate` while retirement finishes first.
+    for seed in 0..512_u64 {
+        crate::io::test_schedule::TestSchedule::fuzzed(
+            0x57bf_0283_u64.wrapping_add(seed),
+            move || {
+                let cache = memory_only_cache();
+                let old = resolve(&cache, b"a");
+                let key = BlockKey::new(old.version().id(), 0);
+                let publisher_cache = Arc::clone(&cache);
+                let publisher = crate::io::sync::thread::spawn(move || {
+                    let reader = publisher_cache
+                        .tiers
+                        .memory
+                        .allocate()
+                        .unwrap()
+                        .publish(key);
+                    crate::io::sync::cooperative_yield();
+                    publisher_cache.tiers.publish_memory(&reader, None);
+                });
+                // Let the publisher finish allocation and park right before `publish_memory` on a
+                // fraction of schedules, while also exploring interleavings from thread start.
+                if seed % 2 == 0 {
+                    crate::io::sync::cooperative_yield();
+                }
+                let retirer = spawn_retire(&cache);
+                join_all([retirer, publisher]);
+                assert_eq!(location(&cache, &old), None);
+                cache.check_at_rest().unwrap();
+            },
+        );
     }
 }
 
@@ -617,7 +688,7 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
             cache
                 .tiers
                 .write_disk_batch(vec![super::disk_writer::PendingWrite::Victim(
-                    super::publication::Victim::new(&cache.tiers, chunk_a, key_a)
+                    cache.tiers.memory_placement().victim(chunk_a, key_a)
                 )])
                 .now_or_never()
                 .is_none()

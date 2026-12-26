@@ -1,8 +1,11 @@
+use std::collections::VecDeque;
+
 use super::super::publication::{PinnedBlock, Victim};
 use super::{LandedBlock, PendingWrite, Tiers};
 use crate::cache::BlockKey;
-use crate::cache::policy::Tier;
-use crate::cache::storage::disk::DiskChunkWriter;
+use crate::cache::policy::{PlacementPolicy, Tier};
+use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
+use crate::cache::storage::index::BlockTable;
 use crate::cache::storage::memory::MemoryChunkReader;
 
 impl Tiers {
@@ -117,9 +120,12 @@ impl Tiers {
     }
 
     fn publish_disk_moves(&self, moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>)>) {
-        let mut admitted = Vec::with_capacity(moves.len());
+        let mut admitted = DiskAdmissions {
+            files: &self.disk().files,
+            blocks: &self.blocks,
+            pending: VecDeque::with_capacity(moves.len()),
+        };
         let mut landed_to_finish = Vec::new();
-        let mut retired_unlogged = Vec::new();
         // The log guard must drop before unresolved victims call the policy on unwind.
         let mut pending = moves.into_iter();
         let mut moving;
@@ -127,28 +133,22 @@ impl Tiers {
         for (next, writer) in &mut pending {
             moving = next;
             let block = moving.block();
-            if changes
-                .as_ref()
-                .is_some_and(|log| !log.knows_version(block.file_version()))
-            {
-                drop(writer);
-                retired_unlogged.push(moving);
-                continue;
-            }
             let on_disk = writer.publish(block);
             let source = match &moving {
                 DiskMove::Victim { reader, .. } => Some(PinnedBlock::Memory(reader)),
                 DiskMove::Landed(_) => None,
             };
-            if let Some(admission) =
-                self.publish_block(PinnedBlock::Disk(&on_disk), source, changes.as_mut())
-            {
-                admitted.push(admission);
+            let published =
+                self.publish_block(PinnedBlock::Disk(&on_disk), source, changes.as_mut());
+            if published {
+                admitted.pending.push_back(on_disk);
             }
             match moving {
                 DiskMove::Victim { victim, reader } => {
+                    if !published {
+                        self.evict_memory_reader(reader);
+                    }
                     victim.resolved();
-                    drop(reader);
                 }
                 DiskMove::Landed(landed) => landed_to_finish.push(landed),
             }
@@ -157,12 +157,7 @@ impl Tiers {
         for landed in landed_to_finish {
             self.leave_uncached(landed);
         }
-        for moving in retired_unlogged {
-            self.discard_unwritten(moving);
-        }
-        for (chunk, block) in admitted {
-            self.placement.on_admit(Tier::Disk, chunk, block);
-        }
+        admitted.finish(&*self.placement);
     }
 
     fn discard_unwritten(&self, moving: DiskMove<'_>) {
@@ -172,6 +167,33 @@ impl Tiers {
                 victim.resolved();
             }
             DiskMove::Landed(landed) => self.leave_uncached(landed),
+        }
+    }
+}
+
+/// Keep each pin until its callback succeeds. Drop runs after the log lock releases.
+struct DiskAdmissions<'a> {
+    files: &'a CacheFiles,
+    blocks: &'a BlockTable,
+    pending: VecDeque<DiskChunkReader<'a>>,
+}
+
+impl DiskAdmissions<'_> {
+    fn finish(mut self, policy: &dyn PlacementPolicy) {
+        while let Some(reader) = self.pending.front() {
+            policy.on_admit(Tier::Disk, reader.chunk(), reader.block());
+            self.pending.pop_front();
+        }
+    }
+}
+
+impl Drop for DiskAdmissions<'_> {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            let mut changes = self.files.log_changes();
+            for reader in self.pending.drain(..) {
+                PinnedBlock::Disk(&reader).evict(self.blocks, changes.as_mut());
+            }
         }
     }
 }
