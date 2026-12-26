@@ -347,7 +347,7 @@ impl ObjectCache {
     ) -> (PartialRead, TierWork<'c>) {
         let plan = ReadPlan::new(&self.tiers.blocks, file.version, range.clone());
         let read = PartialRead::deferred(file.version, plan.bytes());
-        let work = TierWork::new(self, reads, *file, range, intent, plan.into_blocks());
+        let work = self.tier_work(reads, *file, range, intent, plan.into_blocks());
         (read, work)
     }
 
@@ -362,7 +362,7 @@ impl ObjectCache {
     ) -> Result<(PartialRead, TierWork<'c>)> {
         let plan = ReadPlan::new(&self.tiers.blocks, file.version, range.clone());
         let read = PartialRead::into_output(file.version, output(plan.bytes())?);
-        let work = TierWork::new(self, reads, *file, range, intent, plan.into_blocks());
+        let work = self.tier_work(reads, *file, range, intent, plan.into_blocks());
         Ok((read, work))
     }
 
@@ -379,7 +379,7 @@ impl ObjectCache {
             .iter()
             .map(|block| block.relocated(self.tiers.blocks.get(block.key())))
             .collect();
-        TierWork::new(self, reads, *file, range, intent, relocated)
+        self.tier_work(reads, *file, range, intent, relocated)
     }
 
     #[cfg(all(test, feature = "shuttle"))]

@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::num::NonZeroU8;
 use std::ops::Range;
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, join, join_all};
@@ -10,37 +11,34 @@ use crate::cache::io_report::IoReport;
 use crate::cache::policy::{
     Admit, BlockRead, BlockSource, DiskHit, FetchRuns, Io, ReadIntent, ReadPlan, ReadPolicy,
 };
+use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::disk::DiskChunkReader;
 use crate::cache::storage::in_flight::{BlockFetch, FetchClaim, FetchEnd, InFlight, WaitTimer};
 use crate::cache::storage::index::PlannedBlock;
 use crate::cache::storage::memory::MemoryChunkReader;
 use crate::io::error::Result;
 use crate::io::sync::Arc;
+use crate::io::time::Clock;
 
 use super::eviction::Promotion;
 use super::locate::{HeldBlock, Located};
 use super::located_run::LocatedRun;
-use super::partial_read::{BlockFate, FetchBlockPlan, PartialRead, PlannedFetch};
+use super::partial_read::{BlockFate, FetchBlockPlan, PartialRead};
 use super::{BlocksToFetch, CacheableFile, ObjectCache, Tiers};
 
-impl ObjectCache {
+impl Tiers {
     /// Submitted now, so reads started together run at once.
     fn read_pages(
         &self,
-        read: &mut PartialRead,
+        output: &mut ReadOutput,
         on_disk: &DiskChunkReader<'_>,
         block: &PlannedBlock,
     ) -> Result<impl Future<Output = Result<()>> + use<>> {
         let pages = block.window().pages();
         let start = block.object_range().start;
-        let (into, fill) = read
-            .output_mut()?
+        let (into, fill) = output
             .lend_to_disk_read(start + u64::from(pages.start)..start + u64::from(pages.end))?;
-        let reading = self
-            .tiers
-            .disk()
-            .files
-            .read_into(on_disk, pages.start, into)?;
+        let reading = self.disk().files.read_into(on_disk, pages.start, into)?;
         Ok(async move {
             reading.await?;
             // SAFETY: `read_into` succeeded after verifying `read_len == buf.len()` across all lent pages.
@@ -51,7 +49,10 @@ impl ObjectCache {
 }
 
 pub(in crate::cache) struct TierWork<'c> {
-    cache: &'c ObjectCache,
+    tiers: &'c Tiers,
+    in_flight: &'c Arc<InFlight>,
+    clock: &'c Clock,
+    in_flight_wait_timeout: Option<Duration>,
     reads: &'c dyn ReadPolicy,
     file: CacheableFile<'c>,
     range: Range<u64>,
@@ -64,17 +65,20 @@ pub(in crate::cache) struct TierWork<'c> {
     waits: Vec<(PlannedBlock, Arc<BlockFetch>)>,
 }
 
-impl<'c> TierWork<'c> {
-    pub(super) fn new(
-        cache: &'c ObjectCache,
+impl ObjectCache {
+    pub(super) fn tier_work<'c>(
+        &'c self,
         reads: &'c dyn ReadPolicy,
         file: CacheableFile<'c>,
         range: Range<u64>,
         intent: Option<ReadIntent>,
         unlocated: Vec<PlannedBlock>,
-    ) -> Self {
-        Self {
-            cache,
+    ) -> TierWork<'c> {
+        TierWork {
+            tiers: &self.tiers,
+            in_flight: &self.in_flight,
+            clock: &self.clock,
+            in_flight_wait_timeout: self.in_flight_wait_timeout,
             reads,
             file,
             range,
@@ -86,7 +90,9 @@ impl<'c> TierWork<'c> {
             waits: Vec::new(),
         }
     }
+}
 
+impl<'c> TierWork<'c> {
     // A source takes at most five bytes on the wire. Limit both dense runs and sparse retries.
     const MAX_LOCATED_SPAN: u32 = 65_536;
     const MAX_LOCATED_GAP: u32 = 256;
@@ -108,25 +114,18 @@ impl<'c> TierWork<'c> {
 
     /// Skip runs that need no policy decision. A bypass-only read needs no plan exchange.
     pub(in crate::cache) fn locate(&mut self, read: &mut PartialRead) -> Result<Option<HeldRun>> {
-        let mut bypass = None;
-        let mut held = None;
         while let Some(blocks) = self.next_run() {
-            held = self.locate_run(read, blocks, &mut bypass)?;
-            if held.is_some() {
-                break;
+            if let Some(held) = self.locate_run(read, blocks)? {
+                return Ok(Some(held));
             }
         }
-        if let Some(finished) = bypass {
-            read.fetches.push(finished.into_fetch());
-        }
-        Ok(held)
+        Ok(None)
     }
 
     fn locate_run(
         &mut self,
         read: &mut PartialRead,
         blocks: Range<usize>,
-        bypass: &mut Option<BypassRun>,
     ) -> Result<Option<HeldRun>> {
         let first = self.blocks[blocks.start].key().index();
         let last = self.blocks[blocks.end - 1].key().index();
@@ -134,28 +133,11 @@ impl<'c> TierWork<'c> {
         // A gap is a memory hit to the policy: the read holds its bytes already.
         let mut sources = vec![BlockSource::Memory; span];
         let mut remote: Vec<_> = std::iter::repeat_with(|| None).take(span).collect();
-        let cache = self.cache;
         for i in blocks.clone() {
             let block = self.blocks[i];
             let context = self.context(block.key(), true);
             let at = (block.key().index() - first) as usize;
-            let located = cache.locate(&block, &context);
-            if matches!(located, Located::Bypass) {
-                read.note_bypassed(block.key().index());
-                match bypass {
-                    Some(run) => {
-                        if !run.extend(&block) {
-                            let finished = std::mem::replace(run, BypassRun::of(&block));
-                            read.fetches.push(finished.into_fetch());
-                        }
-                    }
-                    None => *bypass = Some(BypassRun::of(&block)),
-                }
-                continue;
-            }
-            if let Some(finished) = bypass.take() {
-                read.fetches.push(finished.into_fetch());
-            }
+            let located = self.tiers.locate(self.in_flight, &block, &context);
             (sources[at], remote[at]) = match located {
                 Located::Memory(reader) => {
                     self.take_memory_hit(read, &block, reader)?;
@@ -179,7 +161,10 @@ impl<'c> TierWork<'c> {
                     BlockSource::Remote,
                     Some(RemoteBlock::Fetched { admit, claim }),
                 ),
-                Located::Bypass => unreachable!("bypass handled above"),
+                Located::Bypass => {
+                    read.plan_bypass(&block);
+                    continue;
+                }
             };
         }
         if remote.iter().all(Option::is_none) {
@@ -204,7 +189,6 @@ impl<'c> TierWork<'c> {
         held: HeldRun,
         gets: &ReadPlan,
     ) {
-        let cache = self.cache;
         let HeldRun {
             located: run,
             blocks,
@@ -219,7 +203,6 @@ impl<'c> TierWork<'c> {
             default = FetchRuns::default().plan(&located);
             &default
         };
-        read.fetches.reserve(gets.gets().len());
         // Only the outer runs can widen past the read. A GET must not claim another run's blocks.
         let left = if blocks.start == 0 { 0 } else { first };
         let right = if blocks.end == self.blocks.len() {
@@ -227,21 +210,21 @@ impl<'c> TierWork<'c> {
         } else {
             located.blocks().end
         };
-        for get in gets.gets() {
-            read.plan_get(get, left..right, &run, |index| {
-                match located.source(index) {
-                    Some(BlockSource::Memory | BlockSource::Disk) => FetchBlockPlan::dropped(),
-                    Some(BlockSource::Remote | BlockSource::InFlight { .. }) => remote
-                        [(index - first) as usize]
-                        .take()
-                        .expect("a plan fetches a block in one GET at most")
-                        .fetched_by(&cache.in_flight, get.race()),
-                    None => {
-                        cache.widened_block(&self.file, &self.range, self.intent, index, get.race())
-                    }
+        read.plan_gets(gets, left..right, &run, |index, race| {
+            match located.source(index) {
+                Some(BlockSource::Memory | BlockSource::Disk) => FetchBlockPlan::dropped(),
+                Some(BlockSource::Remote | BlockSource::InFlight { .. }) => remote
+                    [(index - first) as usize]
+                    .take()
+                    .expect("a plan fetches a block in one GET at most")
+                    .fetched_by(self.in_flight, race),
+                None => {
+                    let key = BlockKey::new(self.file.version.id(), index);
+                    self.tiers
+                        .widened_block(self.in_flight, &self.context(key, false), race)
                 }
-            });
-        }
+            }
+        });
         for block in &self.blocks[blocks] {
             let at = (block.key().index() - first) as usize;
             if let Some(RemoteBlock::InFlight(fetch)) = remote[at].take() {
@@ -257,10 +240,7 @@ impl<'c> TierWork<'c> {
         reader: MemoryChunkReader<'_>,
     ) -> Result<()> {
         let context = self.context(block.key(), true);
-        self.cache
-            .tiers
-            .placement
-            .on_memory_hit(reader.chunk(), &context);
+        self.tiers.placement.on_memory_hit(reader.chunk(), &context);
         read.place_memory_hit(block, reader)
     }
 
@@ -271,37 +251,32 @@ impl<'c> TierWork<'c> {
         reader: DiskChunkReader<'c>,
     ) -> Result<()> {
         let context = self.context(block.key(), true);
-        match self
-            .cache
-            .tiers
-            .placement
-            .on_disk_hit(reader.chunk(), &context)
-        {
-            DiskHit::Stay => {
-                let report = self.report_disk_read(&reader, block);
-                let pages = self.cache.read_pages(read, &reader, block)?;
-                self.page_reads
-                    .push((reader, report.awaiting(pages).boxed()));
-            }
+        match self.tiers.placement.on_disk_hit(reader.chunk(), &context) {
+            DiskHit::Stay => self.queue_page_read(read, block, reader)?,
             DiskHit::Promote => self.promotions.push((reader, *block)),
         }
         Ok(())
     }
 
-    fn report_disk_read(
-        &self,
-        on_disk: &DiskChunkReader<'_>,
+    fn queue_page_read(
+        &mut self,
+        read: &mut PartialRead,
         block: &PlannedBlock,
-    ) -> IoReport<'c> {
+        reader: DiskChunkReader<'c>,
+    ) -> Result<()> {
         let pages = block.window().pages();
-        IoReport::start(
+        let report = IoReport::start(
             self.reads,
             Io::DiskRead {
-                drive: on_disk.position().file(),
+                drive: reader.position().file(),
                 bytes: pages.end - pages.start,
             },
-            &self.cache.clock,
-        )
+            self.clock,
+        );
+        let pages = self.tiers.read_pages(read.output_mut()?, &reader, block)?;
+        self.page_reads
+            .push((reader, report.awaiting(pages).boxed()));
+        Ok(())
     }
 
     fn context(&self, key: BlockKey, asked: bool) -> BlockRead<'c> {
@@ -327,20 +302,16 @@ impl<'c> TierWork<'c> {
         wait_timer: Option<WaitTimer<'_>>,
     ) -> Result<BlocksToFetch> {
         let waits = std::mem::take(&mut self.waits);
-        let page_reads =
-            Self::page_reads_done(&self.cache.tiers, std::mem::take(&mut self.page_reads));
-        let ended = self.cache.in_flight.wait_batch(
-            waits,
-            self.cache.in_flight_wait_timeout,
-            wait_timer,
-            &self.cache.clock,
-        );
+        let page_reads = Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads));
+        let ended =
+            self.in_flight
+                .wait_batch(waits, self.in_flight_wait_timeout, wait_timer, self.clock);
         let (pages_read, waited) = join(page_reads, ended).await;
         pages_read?;
         let mut retry = Vec::new();
         for (block, end) in waited {
             let held = match end {
-                FetchEnd::Cached(location) => self.cache.hold(block.key(), Some(location)),
+                FetchEnd::Cached(location) => self.tiers.hold(block.key(), Some(location)),
                 FetchEnd::Passed(bytes) => {
                     read.place_from_chunk(&block, &bytes)?;
                     continue;
@@ -360,26 +331,22 @@ impl<'c> TierWork<'c> {
                 HeldBlock::Remote => retry.push(block),
             }
         }
-        Self::page_reads_done(&self.cache.tiers, std::mem::take(&mut self.page_reads)).await?;
+        Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads)).await?;
         let promotions = std::mem::take(&mut self.promotions);
-        let (cache, reads) = (self.cache, self.reads);
+        let (tiers, reads, clock) = (self.tiers, self.reads, self.clock);
         let promoted = join_all(promotions.into_iter().map(|(on_disk, block)| async move {
-            (cache.promote(on_disk, &block, reads).await, block)
+            (tiers.promote(on_disk, &block, reads, clock).await, block)
         }))
         .await;
-        for (promotion, block) in promoted {
-            match promotion? {
-                Promotion::InMemory(reader) => {
-                    read.place_memory_hit(&block, reader)?;
-                }
-                Promotion::NoRoom(on_disk) => {
-                    let report = self.report_disk_read(&on_disk, &block);
-                    let pages = cache.read_pages(read, &on_disk, &block)?;
-                    Self::finish_page_read(&self.cache.tiers, on_disk, report.awaiting(pages))
-                        .await?;
-                }
-            }
-        }
+        let placement = promoted
+            .into_iter()
+            .try_for_each(|(promotion, block)| match promotion? {
+                Promotion::InMemory(reader) => read.place_memory_hit(&block, reader),
+                Promotion::NoRoom(on_disk) => self.queue_page_read(read, &block, on_disk),
+            });
+        // A later error must not cancel earlier reads or skip eviction of their failed chunks.
+        Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads)).await?;
+        placement?;
         // WaitBatch preserves input order. Every unvisited block follows the waited prefix.
         retry.extend_from_slice(&self.blocks[self.next..]);
         Ok(BlocksToFetch(retry))
@@ -391,63 +358,14 @@ impl<'c> TierWork<'c> {
         tiers: &Tiers,
         page_reads: Vec<(DiskChunkReader<'c>, BoxFuture<'c, Result<()>>)>,
     ) -> Result<()> {
-        join_all(
-            page_reads
-                .into_iter()
-                .map(|(held, pages)| Self::finish_page_read(tiers, held, pages)),
-        )
+        join_all(page_reads.into_iter().map(|(held, pages)| async move {
+            pages.await.inspect_err(|_| {
+                tiers.evict_disk_reader(held);
+            })
+        }))
         .await
         .into_iter()
         .collect()
-    }
-
-    async fn finish_page_read(
-        tiers: &Tiers,
-        held: DiskChunkReader<'c>,
-        pages: impl Future<Output = Result<()>>,
-    ) -> Result<()> {
-        match pages.await {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                tiers.evict_disk_reader(held);
-                Err(err)
-            }
-        }
-    }
-}
-
-/// Contiguous bypassed blocks of one read, coalesced into a single exact-range GET.
-struct BypassRun {
-    first: u32,
-    bytes: Range<u64>,
-    block_count: usize,
-}
-
-impl BypassRun {
-    fn of(block: &PlannedBlock) -> Self {
-        let wanted = block.window().bytes();
-        let start = block.object_range().start;
-        Self {
-            first: block.key().index(),
-            bytes: start + u64::from(wanted.start)..start + u64::from(wanted.end),
-            block_count: 1,
-        }
-    }
-
-    fn extend(&mut self, block: &PlannedBlock) -> bool {
-        let wanted = block.window().bytes();
-        let start = block.object_range().start;
-        let next = start + u64::from(wanted.start)..start + u64::from(wanted.end);
-        if self.bytes.end != next.start {
-            return false;
-        }
-        self.bytes.end = next.end;
-        self.block_count += 1;
-        true
-    }
-
-    fn into_fetch(self) -> PlannedFetch {
-        PlannedFetch::bypass(self.first, self.bytes, self.block_count)
     }
 }
 
@@ -504,6 +422,92 @@ mod tests {
     use crate::cache::storage::index::ReadPlan as IndexReadPlan;
     use crate::io::test_schedule::TestSchedule;
 
+    #[test]
+    fn no_room_submits_all_page_reads_and_evicts_each_failed_chunk() {
+        use std::path::Path;
+
+        use crate::cache::policy::IoPhase;
+        use crate::cache::storage::index::Location;
+        use crate::cache::storage::{CacheFiles, DiskFile};
+        use crate::io::file_system::FileSystem;
+        use crate::io::sync::Mutex;
+
+        #[derive(Default)]
+        struct DiskReads(Mutex<Vec<IoPhase>>);
+
+        impl ReadPolicy for DiskReads {
+            fn plan(&self, _: &LocatedRead<'_>) -> ReadPlan {
+                panic!("all three blocks must hit disk")
+            }
+
+            fn on_io(&self, event: &IoEvent<'_>) {
+                assert!(matches!(event.io(), Io::DiskRead { .. }));
+                self.0.lock().unwrap().push(event.phase());
+            }
+        }
+
+        TestSchedule::once(|| {
+            let fs = FileSystem::default();
+            let path = Path::new("cache");
+            let size = 3 * MIB;
+            let disk = CacheFiles::open(
+                &fs,
+                &[DiskFile::new(path.into(), size)],
+                None,
+                NonZeroU32::new(3).unwrap(),
+                true,
+            )
+            .unwrap();
+            let policy = Arc::new(TestPolicy::new());
+            policy.set_admit(Admit::Disk);
+            policy.set_disk_hit(DiskHit::Promote);
+            let cache = ObjectCache::new(NonZeroU32::MIN, disk, policy).unwrap();
+            let file = cache.resolve(b"fallback", Some("v1"), size).unwrap();
+            let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+            let reads = FetchRuns::default();
+            for i in 0..3 {
+                let range = file.version.block_range(i);
+                let mut read = block_on(cache.read(&file, range.clone(), None, &reads)).unwrap();
+                let bytes = &data[range.start as usize..range.end as usize];
+                block_on(cache.take_fetched(&mut read, range, bytes)).unwrap();
+                cache.wait_for_disk_writes();
+            }
+
+            // Reserve the sole memory chunk so that every promotion falls back to disk.
+            let reserved = cache.tiers.memory.allocate().unwrap();
+            let events = DiskReads::default();
+            let read = block_on(cache.read(&file, 17..size - 12, None, &events)).unwrap();
+            assert_eq!(read.into_bytes().unwrap(), data[17..data.len() - 12]);
+            assert!(matches!(
+                events.0.lock().unwrap().as_slice(),
+                [
+                    IoPhase::Started,
+                    IoPhase::Started,
+                    IoPhase::Started,
+                    IoPhase::Finished { .. },
+                    IoPhase::Finished { .. },
+                    IoPhase::Finished { .. }
+                ]
+            ));
+
+            // Two short reads in one batch must both evict their chunks.
+            fs.open_existing(path, true)
+                .unwrap()
+                .set_size(crate::PAGE_SIZE_U64 + MIB)
+                .unwrap();
+            let err = block_on(cache.read(&file, 0..size, None, &events)).unwrap_err();
+            assert!(
+                matches!(err, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
+            let location = |i| cache.tiers.blocks.get(BlockKey::new(file.version.id(), i));
+            assert!(matches!(location(0), Some(Location::Disk(_))));
+            assert_eq!(location(1), None);
+            assert_eq!(location(2), None);
+            drop(reserved);
+            cache.check_at_rest().unwrap();
+        });
+    }
+
     struct Bridge;
 
     impl ReadPolicy for Bridge {
@@ -558,11 +562,7 @@ mod tests {
                 }
                 let gets = held.run().planned_by(&Bridge, &file, None);
                 work.take_gets(&mut read, held, &gets);
-                let planned: Vec<_> = read
-                    .fetches
-                    .iter()
-                    .map(|f| (f.bytes.clone(), f.race.get(), f.late))
-                    .collect();
+                let planned = read.planned_races();
                 let late = Some(Duration::from_millis(25));
                 assert_eq!(
                     planned,
@@ -609,8 +609,7 @@ mod tests {
             let held = work.locate(&mut read).unwrap().unwrap();
             assert_eq!(held.run().first, TierWork::MAX_LOCATED_SPAN);
             assert_eq!(held.run().sources.len(), 2);
-            assert_eq!(read.fetches.len(), 1);
-            assert_eq!(read.fetches[0].bytes, 17..size - MIB);
+            assert_eq!(read.fetches(), std::slice::from_ref(&(17..size - MIB)));
         });
     }
 

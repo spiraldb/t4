@@ -6,14 +6,14 @@ use bytes::Bytes;
 use crate::cache::policy::{Admit, BlockRead, ReadIntent};
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::disk::DiskChunkReader;
-use crate::cache::storage::in_flight::{BlockFetch, FetchClaim};
+use crate::cache::storage::in_flight::{BlockFetch, FetchClaim, InFlight};
 use crate::cache::storage::index::{FileVersion, Location, PathTable, PlannedBlock, VersionHint};
 use crate::cache::storage::memory::MemoryChunkReader;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 use crate::io::sync::Arc;
 
 use super::partial_read::{BlockFate, FetchBlockPlan};
-use super::{CacheableFile, ObjectCache, ReadPlan};
+use super::{ObjectCache, ReadPlan, Tiers};
 
 impl ObjectCache {
     /// Synchronously serves `range` if every block it touches is resident in memory (or empty):
@@ -31,16 +31,8 @@ impl ObjectCache {
     ) -> Option<Bytes> {
         let e_tag = PathTable::cacheable(path, Some(e_tag), size).ok()?;
         let version = self.tiers.paths.find_with_hint(path, e_tag, size, hint)?;
-        let end = range.end.min(version.size());
-        let start = range.start.min(end);
-        if start == end {
-            return Some(Bytes::new());
-        }
-        let block_index = start / BLOCK_SIZE_U64;
-        if (end - 1) / BLOCK_SIZE_U64 != block_index {
-            return self.try_read_multi_memory_blocks(version, path, range, block_index, intent);
-        }
-        self.try_read_single_memory_block(version, path, range, start..end, block_index, intent)
+        self.tiers
+            .try_read_memory_blocks(version, path, range, intent)
     }
 
     /// Synchronously serves `range` if every block it touches is resident in memory.
@@ -59,6 +51,33 @@ impl ObjectCache {
         self.try_read_resident_block(path, e_tag, size, range, None, hint)
     }
 
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(super) fn hold(&self, key: BlockKey, location: Option<Location>) -> HeldBlock<'_> {
+        self.tiers.hold(key, location)
+    }
+}
+
+impl Tiers {
+    #[inline]
+    fn try_read_memory_blocks(
+        &self,
+        version: FileVersion,
+        path: &[u8],
+        range: Range<u64>,
+        intent: Option<ReadIntent>,
+    ) -> Option<Bytes> {
+        let end = range.end.min(version.size());
+        let start = range.start.min(end);
+        if start == end {
+            return Some(Bytes::new());
+        }
+        let block_index = start / BLOCK_SIZE_U64;
+        if (end - 1) / BLOCK_SIZE_U64 != block_index {
+            return self.try_read_multi_memory_blocks(version, path, range, block_index, intent);
+        }
+        self.try_read_single_memory_block(version, path, range, start..end, block_index, intent)
+    }
+
     #[cold]
     fn try_read_multi_memory_blocks(
         &self,
@@ -70,10 +89,10 @@ impl ObjectCache {
     ) -> Option<Bytes> {
         let first_index = u32::try_from(first_block).ok()?;
         let first_key = BlockKey::new(version.id(), first_index);
-        if !matches!(self.tiers.blocks.get(first_key), Some(Location::Memory(_))) {
+        if !matches!(self.blocks.get(first_key), Some(Location::Memory(_))) {
             return None;
         }
-        let plan = ReadPlan::new(&self.tiers.blocks, version, range.clone());
+        let plan = ReadPlan::new(&self.blocks, version, range.clone());
         let bytes = plan.bytes();
         let blocks = plan.into_blocks();
         if !blocks
@@ -93,7 +112,7 @@ impl ObjectCache {
                 intent,
                 true,
             );
-            self.tiers.placement.on_memory_hit(reader.chunk(), &context);
+            self.placement.on_memory_hit(reader.chunk(), &context);
             let wanted = block.window().bytes();
             let at = block.object_range().start + u64::from(wanted.start);
             output.copy_in(
@@ -116,9 +135,9 @@ impl ObjectCache {
     ) -> Option<Bytes> {
         let block_index = u32::try_from(block_index).ok()?;
         let key = BlockKey::new(version.id(), block_index);
-        let reader = self.hold_memory(key, self.tiers.blocks.get(key))?;
+        let reader = self.hold_memory(key, self.blocks.get(key))?;
         let context = BlockRead::new(key, version.size(), range, path, intent, true);
-        self.tiers.placement.on_memory_hit(reader.chunk(), &context);
+        self.placement.on_memory_hit(reader.chunk(), &context);
         let block_start = u64::from(block_index) * BLOCK_SIZE_U64;
         let offset = (clamped.start - block_start) as usize;
         let len = (clamped.end - clamped.start) as usize;
@@ -138,7 +157,12 @@ impl ObjectCache {
         ReadOutput::copy_slice(clamped, &reader.bytes()[slice]).ok()
     }
 
-    pub(super) fn locate(&self, block: &PlannedBlock, context: &BlockRead<'_>) -> Located<'_> {
+    pub(super) fn locate(
+        &self,
+        in_flight: &Arc<InFlight>,
+        block: &PlannedBlock,
+        context: &BlockRead<'_>,
+    ) -> Located<'_> {
         let key = block.key();
         let mut location = block.location();
         loop {
@@ -147,12 +171,12 @@ impl ObjectCache {
                 HeldBlock::Disk(reader) => return Located::Disk(reader),
                 HeldBlock::Remote => {}
             }
-            if let Some(fetch) = self.in_flight.get(key) {
+            if let Some(fetch) = in_flight.get(key) {
                 return Located::in_flight(fetch);
             }
-            let admit = self.tiers.placement.on_remote_read(context);
+            let admit = self.placement.on_remote_read(context);
             if admit == Admit::Bypass {
-                match self.tiers.blocks.get(key) {
+                match self.blocks.get(key) {
                     Some(cached) if Some(cached) != location => {
                         location = Some(cached);
                         continue;
@@ -160,13 +184,13 @@ impl ObjectCache {
                     _ => return Located::Bypass,
                 }
             }
-            let claim = match self.in_flight.claim(key, admit) {
+            let claim = match in_flight.claim(key, admit) {
                 Ok(claim) => claim,
                 Err(fetch) => return Located::in_flight(fetch),
             };
             // A fetch may have cached the block since `hold` found it remote;
             // the stale entry `hold` gave up on doesn't count.
-            match self.tiers.blocks.get(key) {
+            match self.blocks.get(key) {
                 Some(cached) if Some(cached) != location => {
                     claim.ended(Some(cached));
                     location = Some(cached);
@@ -183,31 +207,21 @@ impl ObjectCache {
 
     pub(super) fn widened_block(
         &self,
-        file: &CacheableFile<'_>,
-        range: &Range<u64>,
-        intent: Option<ReadIntent>,
-        index: u32,
+        in_flight: &Arc<InFlight>,
+        context: &BlockRead<'_>,
         race: NonZeroU8,
     ) -> FetchBlockPlan {
-        let key = BlockKey::new(file.version.id(), index);
-        if self.tiers.blocks.get(key).is_some() || self.in_flight.get(key).is_some() {
+        let key = context.block();
+        if self.blocks.get(key).is_some() || in_flight.get(key).is_some() {
             return FetchBlockPlan::dropped();
         }
-        let context = BlockRead::new(
-            key,
-            file.version.size(),
-            range.clone(),
-            file.path,
-            intent,
-            false,
-        );
-        let admit = self.tiers.placement.on_remote_read(&context);
+        let admit = self.placement.on_remote_read(context);
         if admit == Admit::Bypass {
             return FetchBlockPlan::dropped();
         }
-        match self.in_flight.claim(key, admit) {
+        match in_flight.claim(key, admit) {
             Err(_) => FetchBlockPlan::dropped(),
-            Ok(mut claim) => match self.tiers.blocks.get(key) {
+            Ok(mut claim) => match self.blocks.get(key) {
                 Some(cached) => {
                     claim.ended(Some(cached));
                     FetchBlockPlan::dropped()
@@ -225,10 +239,9 @@ impl ObjectCache {
         loop {
             let held = match location {
                 Some(Location::Memory(chunk)) => {
-                    self.tiers.memory.read(chunk, key).map(HeldBlock::Memory)
+                    self.memory.read(chunk, key).map(HeldBlock::Memory)
                 }
                 Some(Location::Disk(chunk)) => self
-                    .tiers
                     .disk()
                     .files
                     .read_chunk_handle(chunk, key)
@@ -238,7 +251,7 @@ impl ObjectCache {
             if let Some(held) = held {
                 return held;
             }
-            let again = self.tiers.blocks.get(key);
+            let again = self.blocks.get(key);
             if again == location {
                 return HeldBlock::Remote;
             }
@@ -255,10 +268,10 @@ impl ObjectCache {
             let Some(Location::Memory(chunk)) = location else {
                 return None;
             };
-            if let Some(reader) = self.tiers.memory.read(chunk, key) {
+            if let Some(reader) = self.memory.read(chunk, key) {
                 return Some(reader);
             }
-            let again = self.tiers.blocks.get(key);
+            let again = self.blocks.get(key);
             if again == location {
                 return None;
             }

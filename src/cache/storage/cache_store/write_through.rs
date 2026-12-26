@@ -128,7 +128,7 @@ impl ObjectCache {
             else {
                 return;
             };
-            let mut fetched = FetchedBlocks::for_single_write(self, version, admit, claim);
+            let mut fetched = FetchedBlocks::for_single_write(&self.tiers, version, admit, claim);
             for piece in pieces {
                 if !piece.is_empty() && fetched.land(piece.clone()).await.is_err() {
                     return;
@@ -159,8 +159,13 @@ impl ObjectCache {
                 continue;
             }
 
-            let mut fetched =
-                FetchedBlocks::for_write(self, version, first, window_start..window_end, scheduled);
+            let mut fetched = FetchedBlocks::for_write(
+                &self.tiers,
+                version,
+                first,
+                window_start..window_end,
+                scheduled,
+            );
 
             let mut remaining = window_len;
             while remaining > 0 {

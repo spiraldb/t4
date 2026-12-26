@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::cache::policy::{Admit, PlannedGet};
+use crate::cache::policy::{Admit, PlannedGet, ReadPlan};
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::in_flight::FetchClaim;
 use crate::cache::storage::index::{FileVersion, PlannedBlock};
@@ -24,6 +24,10 @@ pub(super) struct FetchedOutput {
 }
 
 impl FetchedOutput {
+    pub(super) fn offset(within_read: u64) -> usize {
+        usize::try_from(within_read).expect("a read's bytes fit in memory")
+    }
+
     fn new(pages: AlignedBuf, fill: OutputFill, start: u64) -> Self {
         Self { pages, fill, start }
     }
@@ -44,8 +48,8 @@ impl FetchedOutput {
         if overlap.is_empty() {
             return;
         }
-        let from = PartialRead::offset(overlap.start - at);
-        let len = PartialRead::offset(overlap.end - overlap.start);
+        let from = Self::offset(overlap.start - at);
+        let len = Self::offset(overlap.end - overlap.start);
         self.fill
             .copy_in(&mut self.pages, overlap.start, &bytes[from..from + len]);
     }
@@ -68,10 +72,10 @@ enum ReadDestination {
 
 #[derive(Debug)]
 pub(in crate::cache) struct PartialRead {
-    pub(super) version: FileVersion,
-    pub(super) provisional: Option<Arc<ProvisionalRead>>,
+    version: FileVersion,
+    provisional: Option<Arc<ProvisionalRead>>,
     destination: ReadDestination,
-    pub(super) fetches: Vec<PlannedFetch>,
+    fetches: Vec<PlannedFetch>,
     /// Sorted block indices fetched via `Admit::Bypass` across all rounds of this read.
     bypassed: Vec<u32>,
 }
@@ -114,14 +118,43 @@ impl PartialRead {
         self
     }
 
-    pub(super) fn note_bypassed(&mut self, index: u32) {
+    /// Adjacent bypass blocks share one exact-range GET, even across run boundaries.
+    pub(super) fn plan_bypass(&mut self, block: &PlannedBlock) {
+        let index = block.key().index();
         if let Err(at) = self.bypassed.binary_search(&index) {
             self.bypassed.insert(at, index);
+        }
+        let wanted = block.window().bytes();
+        let start = block.object_range().start;
+        let bytes = start + u64::from(wanted.start)..start + u64::from(wanted.end);
+        if let Some(last) = self.fetches.last_mut()
+            && last.bytes.end == bytes.start
+            && matches!(last.blocks[0].fate, BlockFate::Bypass)
+        {
+            last.bytes.end = bytes.end;
+            last.blocks.push(FetchBlockPlan::bypass());
+        } else {
+            self.fetches.push(PlannedFetch::bypass(index, bytes));
+        }
+    }
+
+    pub(super) fn plan_gets(
+        &mut self,
+        plan: &ReadPlan,
+        bounds: Range<u32>,
+        run: &LocatedRun,
+        mut plan_block: impl FnMut(u32, NonZeroU8) -> FetchBlockPlan,
+    ) {
+        self.fetches.reserve(plan.gets().len());
+        for get in plan.gets() {
+            self.plan_get(get, bounds.clone(), run, |index| {
+                plan_block(index, get.race())
+            });
         }
     }
 
     /// A bypass reservation lasts across retries. Each piece keeps the original GET's race settings.
-    pub(super) fn plan_get(
+    fn plan_get(
         &mut self,
         get: &PlannedGet,
         bounds: Range<u32>,
@@ -150,6 +183,42 @@ impl PartialRead {
             self.fetches
                 .push(PlannedFetch::new(&self.version, get, part, fetched));
         }
+    }
+
+    pub(super) fn drain_fetches(
+        &mut self,
+    ) -> impl Iterator<Item = (PlannedFetch, FileVersion, Option<Arc<ProvisionalRead>>)> + use<>
+    {
+        let version = self.version;
+        let provisional = self.provisional.clone();
+        std::mem::take(&mut self.fetches)
+            .into_iter()
+            .map(move |fetch| (fetch, version, provisional.clone()))
+    }
+
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    pub(super) fn take_fetch(
+        &mut self,
+        bytes: Range<u64>,
+    ) -> (PlannedFetch, FileVersion, Option<Arc<ProvisionalRead>>) {
+        let at = self
+            .fetches
+            .iter()
+            .position(|planned| planned.bytes == bytes)
+            .expect("a fetch is one the read planned, taken once");
+        (
+            self.fetches.remove(at),
+            self.version,
+            self.provisional.clone(),
+        )
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(super) fn planned_races(&self) -> Vec<(Range<u64>, u8, Option<Duration>)> {
+        self.fetches
+            .iter()
+            .map(|f| (f.bytes.clone(), f.race.get(), f.late))
+            .collect()
     }
 
     pub(in crate::cache) fn bytes(&self) -> Range<u64> {
@@ -190,6 +259,19 @@ impl PartialRead {
             ReadDestination::Ready { .. } => {
                 unreachable!("a zero-copy single-block read has no other blocks to write")
             }
+        }
+    }
+
+    pub(super) fn lend_for_fetch(
+        &mut self,
+        index: u32,
+        fate: BlockFate,
+    ) -> Result<Option<FetchedOutput>> {
+        match fate {
+            BlockFate::Asked(_) | BlockFate::Bypass => {
+                self.lend_for_block(self.version.block_range(index))
+            }
+            BlockFate::Widened(_) | BlockFate::Dropped => Ok(None),
         }
     }
 
@@ -277,10 +359,6 @@ impl PartialRead {
     fn covers_deferred(&self, block_asked: Range<u64>) -> bool {
         matches!(&self.destination, ReadDestination::Deferred(asked) if *asked == block_asked)
     }
-
-    pub(super) fn offset(within_read: u64) -> usize {
-        usize::try_from(within_read).expect("a read's bytes fit in memory")
-    }
 }
 
 #[derive(Debug)]
@@ -308,13 +386,13 @@ impl PlannedFetch {
         }
     }
 
-    pub(super) fn bypass(first: u32, bytes: Range<u64>, block_count: usize) -> Self {
+    fn bypass(first: u32, bytes: Range<u64>) -> Self {
         Self {
             bytes,
             race: NonZeroU8::MIN,
             late: None,
             first,
-            blocks: (0..block_count).map(|_| FetchBlockPlan::bypass()).collect(),
+            blocks: vec![FetchBlockPlan::bypass()],
         }
     }
 }
@@ -334,7 +412,7 @@ impl FetchBlockPlan {
         Self::new(BlockFate::Dropped, None)
     }
 
-    pub(super) fn bypass() -> Self {
+    fn bypass() -> Self {
         Self::new(BlockFate::Bypass, None)
     }
 }
