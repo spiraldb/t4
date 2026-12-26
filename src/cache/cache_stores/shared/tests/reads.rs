@@ -1,0 +1,580 @@
+use super::*;
+
+/// A client may name a version of any size: planned, a read of all of it would take the owner's
+/// memory, for bytes that come back in no frame.
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_read_longer_than_a_client_asks_fails_at_once() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (_data, meta) = put_file(&inner, &Path::from("a"), MIB);
+        let _owner = shared(&inner, &dir).build().unwrap();
+        let mut client = RawClient::admitted(&dir);
+
+        let size = MOST_READ_BYTES + 1;
+        let ClientFrame::StartRead {
+            call,
+            read,
+            path,
+            e_tag,
+            ..
+        } = start_read(1, &meta, 0..size)
+        else {
+            unreachable!("a start");
+        };
+        client.send(&ClientFrame::StartRead {
+            call,
+            read,
+            path,
+            e_tag,
+            size,
+            range: 0..size,
+            intent: None,
+            output: None,
+        });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call });
+        assert!(client.quiet(), "the client is still served");
+    });
+}
+
+#[test]
+fn an_oversized_e_tag_bypasses_client_ipc_and_is_refused_by_owner() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let _owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+
+        let store = client.cache_store();
+        let before = socket_bytes(&client);
+        let long_e_tag = "e".repeat(PathTable::MAX_ETAG_LEN + 1);
+        assert!(
+            block_on(store.start_read(b"a", &long_e_tag, MIB, 0..64, None, &FetchRuns::default()))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(socket_bytes(&client), before);
+        #[cfg(feature = "shuttle")]
+        assert!(store.owner_connection().unwrap().region_all_free());
+
+        let mut raw = RawClient::admitted(&dir);
+        raw.send(&ClientFrame::StartRead {
+            call: 1,
+            read: 1,
+            path: Bytes::from_static(b"a"),
+            e_tag: long_e_tag,
+            size: MIB,
+            range: 0..64,
+            intent: None,
+            output: None,
+        });
+        assert_eq!(raw.answer(), OwnerFrame::Uncacheable { call: 1 });
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn the_owner_serves_and_caches_a_clients_cold_read() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("a");
+        let (data, meta) = put_file(&inner, &path, 2 * MIB);
+        let owner = shared(&inner, &dir).build().unwrap();
+        let mut client = RawClient::admitted(&dir);
+
+        client.send(&start_read(1, &meta, 10..2 * MIB));
+        let OwnerFrame::Started {
+            call: 100,
+            version,
+            next,
+        } = client.answer()
+        else {
+            panic!("the read started");
+        };
+        let remote = vec![BlockSource::Remote, BlockSource::Remote];
+        assert_eq!(
+            next,
+            NextStep::Plan(LocatedRun::new(0, 10..2 * MIB, remote))
+        );
+        assert_eq!(version.size(), 2 * MIB);
+        let plan = ReadPlan::new(vec![PlannedGet::once(0..2)]);
+        client.send(&ClientFrame::TakeGets {
+            call: 2,
+            read: 1,
+            plan,
+        });
+        let fetch = FetchSpec::new(0..2 * MIB, NonZeroU8::MIN, None);
+        let next = NextStep::Fetch(vec![fetch]);
+        assert_eq!(client.answer(), OwnerFrame::Next { call: 2, next });
+
+        client.send(&ClientFrame::Finish { call: 4, read: 1 });
+        for piece in [0..MIB / 3, MIB / 3..2 * MIB] {
+            let bytes = data.slice(piece.start as usize..piece.end as usize);
+            client.send(&ClientFrame::Land {
+                read: 1,
+                fetch: 0,
+                bytes,
+            });
+        }
+        client.send(&ClientFrame::Commit {
+            call: 3,
+            read: 1,
+            fetch: 0,
+        });
+        assert_eq!(client.answer(), OwnerFrame::Committed { call: 3 });
+        let bytes = Some(data.slice(10..2 * MIB as usize));
+        assert_eq!(client.answer(), OwnerFrame::Served { call: 4, bytes });
+        client.send(&ClientFrame::EndRead { read: 1 });
+
+        block_on(inner.delete(&path)).unwrap();
+        assert_eq!(read_listed(&owner, &meta, 0..2 * MIB).unwrap(), data);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_clients_cold_read_moves_only_control_over_its_socket() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (data, meta) = put_file(&inner, &Path::from("a"), 2 * MIB);
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+
+        let (sent, taken) = socket_bytes(&client);
+        assert_eq!(read_listed(&client, &meta, 0..2 * MIB).unwrap(), data);
+        let (sent, taken) = {
+            let (now_sent, now_taken) = socket_bytes(&client);
+            (now_sent - sent, now_taken - taken)
+        };
+        assert!(sent + taken < 64 << 10, "{sent} bytes sent, {taken} taken");
+        block_on(inner.delete(&meta.location)).unwrap();
+        assert_eq!(read_listed(&owner, &meta, 0..2 * MIB).unwrap(), data);
+
+        let (data, meta) = put_file(&inner, &Path::from("b"), 2 * MIB);
+        let cache_store = client.cache_store();
+        let connection = cache_store.owner_connection().expect("a client");
+        let region = connection.region().unwrap();
+        wait_until(|| region.free_pages() == ClientRegion::BYTES / crate::PAGE_SIZE_U64);
+        let held = region.span(ClientRegion::BYTES).unwrap();
+        let (sent, taken) = socket_bytes(&client);
+        assert_eq!(read_listed(&client, &meta, 0..2 * MIB).unwrap(), data);
+        let (now_sent, now_taken) = socket_bytes(&client);
+        assert!(now_sent - sent > 2 * MIB, "the GET's bytes in frames");
+        assert!(now_taken - taken > 2 * MIB, "the read's bytes in a frame");
+        drop(held);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn the_owner_serves_a_clients_hits_and_tells_it_of_its_disk_reads() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("a");
+        let (data, meta) = put_file(&inner, &path, 2 * MIB);
+        let owner = shared(&inner, &dir)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap();
+        assert_eq!(read_listed(&owner, &meta, 0..2 * MIB).unwrap(), data);
+        let mut client = RawClient::admitted(&dir);
+
+        client.send(&start_read(1, &meta, 5..2 * MIB - 5));
+        let OwnerFrame::Started {
+            call: 100, next, ..
+        } = client.answer()
+        else {
+            panic!("the read started");
+        };
+        assert_eq!(next, NextStep::Fetch(Vec::new()), "nothing to fetch");
+        client.send(&ClientFrame::Finish { call: 1, read: 1 });
+        let bytes = Some(data.slice(5..2 * MIB as usize - 5));
+        assert_eq!(client.answer(), OwnerFrame::Served { call: 1, bytes });
+        client.send(&ClientFrame::EndRead { read: 1 });
+
+        let phases: Vec<_> = client
+            .news
+            .iter()
+            .map(|news| match news {
+                OwnerFrame::DiskRead {
+                    read: 1,
+                    drive: 0,
+                    phase,
+                    ..
+                } => match phase {
+                    IoPhase::Started => "started",
+                    IoPhase::Finished { .. } => "finished",
+                    _ => "other",
+                },
+                _ => "not a disk read of drive 0",
+            })
+            .collect();
+        assert_eq!(phases, ["started", "started", "finished", "finished"]);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn the_owner_answers_a_hot_read_started_and_finished_at_once() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (data, meta) = put_file(&inner, &Path::from("a"), 2 * MIB);
+        let owner = shared(&inner, &dir).build().unwrap();
+        assert_eq!(read_listed(&owner, &meta, 0..2 * MIB).unwrap(), data);
+        let started_with_nothing_to_fetch = |answer: OwnerFrame, call| match answer {
+            OwnerFrame::Started { call: of, next, .. } => {
+                of == call && next == NextStep::Fetch(vec![])
+            }
+            _ => false,
+        };
+
+        let mut client = RawClient::admitted(&dir);
+        client.send(&start_read(1, &meta, 5..MIB));
+        client.send(&ClientFrame::Finish { call: 1, read: 1 });
+        assert!(started_with_nothing_to_fetch(client.answer(), 100));
+        let bytes = Some(data.slice(5..MIB as usize));
+        assert_eq!(client.answer(), OwnerFrame::Served { call: 1, bytes });
+
+        let (mut client, region) = RawClient::admitted_with_region(&dir);
+        let span = region
+            .span(ReadOutput::padded_len(&(5..MIB)).unwrap())
+            .unwrap();
+        client.send(&start_read_into(2, &meta, 5..MIB, span.name()));
+        client.send(&ClientFrame::Finish { call: 3, read: 2 });
+        assert!(started_with_nothing_to_fetch(client.answer(), 200));
+        let asked = 5..MIB;
+        assert_eq!(client.answer(), OwnerFrame::ServedInSpan { call: 3, asked });
+        assert_eq!(
+            span.into_bytes(5..MIB as usize),
+            data.slice(5..MIB as usize)
+        );
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn the_owner_holds_a_finish_sent_while_it_plans() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (data, meta) = put_file(&inner, &Path::from("a"), 2 * MIB);
+        let _owner = shared(&inner, &dir).build().unwrap();
+        let mut client = RawClient::admitted(&dir);
+
+        client.send(&start_read(1, &meta, 10..2 * MIB));
+        client.send(&ClientFrame::Finish { call: 1, read: 1 });
+        let OwnerFrame::Started {
+            call: 100,
+            next: NextStep::Plan(_),
+            ..
+        } = client.answer()
+        else {
+            panic!("a run to plan");
+        };
+        let plan = ReadPlan::new(vec![PlannedGet::once(0..2)]);
+        client.send(&ClientFrame::TakeGets {
+            call: 2,
+            read: 1,
+            plan,
+        });
+        let OwnerFrame::Next {
+            call: 2,
+            next: NextStep::Fetch(fetches),
+        } = client.answer()
+        else {
+            panic!("the read's GETs");
+        };
+        assert_eq!(fetches.len(), 1);
+        client.send(&ClientFrame::Land {
+            read: 1,
+            fetch: 0,
+            bytes: data.clone(),
+        });
+        client.send(&ClientFrame::Commit {
+            call: 3,
+            read: 1,
+            fetch: 0,
+        });
+        assert_eq!(client.answer(), OwnerFrame::Committed { call: 3 });
+        let bytes = Some(data.slice(10..2 * MIB as usize));
+        assert_eq!(client.answer(), OwnerFrame::Served { call: 1, bytes });
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_second_finish_in_a_round_closes_the_connection() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (_data, meta) = put_file(&inner, &Path::from("a"), 2 * MIB);
+        let _owner = shared(&inner, &dir).build().unwrap();
+        let mut client = RawClient::admitted(&dir);
+
+        client.send(&start_read(1, &meta, 0..2 * MIB));
+        client.send(&ClientFrame::Finish { call: 1, read: 1 });
+        client.send(&ClientFrame::Finish { call: 2, read: 1 });
+        assert!(client.closed());
+    });
+}
+
+#[test]
+fn a_failed_or_abandoned_fetch_fails_the_read() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (data, meta) = put_file(&inner, &Path::from("a"), MIB);
+        let _owner = shared(&inner, &dir).build().unwrap();
+
+        let mut client = RawClient::admitted(&dir);
+        client.start_remote_read(1, 10, &meta, 0..MIB, None);
+        client.send(&ClientFrame::Abandon { read: 1, fetch: 0 });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 10 });
+        assert!(client.quiet());
+
+        client.start_remote_read(2, 20, &meta, 0..MIB, None);
+        client.send(&ClientFrame::Land {
+            read: 2,
+            fetch: 0,
+            bytes: data.slice(..16),
+        });
+        client.send(&ClientFrame::Commit {
+            call: 21,
+            read: 2,
+            fetch: 0,
+        });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 21 });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 20 });
+        assert!(client.quiet());
+
+        let (mut client, region) = RawClient::admitted_with_region(&dir);
+        let span = region
+            .span(ReadOutput::padded_len(&(0..MIB)).unwrap())
+            .unwrap();
+        client.start_remote_read(3, 30, &meta, 0..MIB, Some(span.name()));
+        client.send(&ClientFrame::Abandon { read: 3, fetch: 0 });
+        assert_eq!(client.answer(), OwnerFrame::Failed { call: 30 });
+        assert!(client.quiet());
+        drop(span);
+    });
+}
+
+/// A cache not built for sharing holds the files, so a stand-in owner answers by hand.
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_clients_read_sends_its_finish_with_its_start() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let (data, meta) = put_file(&inner, &Path::from("a"), MIB);
+        let _holder = T4Caching::builder(Arc::clone(&inner) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(4 * MIB)
+            .with_disk_file(dir.path().join("cache"), 8 * MIB)
+            .with_test_file_system(dir.file_system.clone())
+            .build()
+            .unwrap();
+        let first_file = (dir.file_system)
+            .open_existing(&dir.path().join("cache"), false)
+            .and_then(|file| file.identity())
+            .unwrap();
+        let address = OwnerAddress::of(
+            first_file,
+            #[cfg(feature = "shuttle")]
+            &dir.transport,
+        )
+        .unwrap();
+        let listener = address.listen().unwrap();
+        let served = data.clone();
+        let stand_in = crate::io::sync::thread::spawn(move || {
+            let socket = FrameSocket::new(listener.accept().unwrap().0).unwrap();
+            Hello::receive(&socket).unwrap().admit(first_file).unwrap();
+            let welcome = OwnerFrame::Welcome {
+                version: PROTOCOL_VERSION,
+                region: false,
+            };
+            socket.send(&welcome.encode()).unwrap();
+            let mut frames = FrameReceiver::new(socket.try_clone().unwrap());
+            let mut frame = || {
+                let body = frames.receive(FrameSocket::MOST_BYTES).ok().flatten()?;
+                Some(ClientFrame::decode(body).unwrap())
+            };
+            let Some(ClientFrame::StartRead {
+                call, read, size, ..
+            }) = frame()
+            else {
+                panic!("a read's start");
+            };
+            // The finish must follow the start before any answer. Shuttle
+            // reports a deadlock if the client waits for an answer first.
+            let before_any_answer = frame();
+            let version = FileVersion::named(FileVersionId::new(0), size).unwrap();
+            let next = NextStep::Fetch(Vec::new());
+            socket
+                .send(
+                    &OwnerFrame::Started {
+                        call,
+                        version,
+                        next,
+                    }
+                    .encode(),
+                )
+                .unwrap();
+            let Some(ClientFrame::Finish { call, .. }) =
+                before_any_answer.clone().or_else(&mut frame)
+            else {
+                panic!("the read's finish");
+            };
+            let bytes = Some(served);
+            socket
+                .send(&OwnerFrame::Served { call, bytes }.encode())
+                .unwrap();
+            (read, before_any_answer)
+        });
+        let client = shared(&inner, &dir).build().unwrap();
+        let bytes = read_listed(&client, &meta, 0..MIB).unwrap();
+        assert_eq!(bytes, data, "served by the stand-in");
+        let (read, before_any_answer) = stand_in.join().unwrap();
+        address.remove();
+        assert!(
+            matches!(before_any_answer, Some(ClientFrame::Finish { read: of, .. }) if of == read),
+            "the finish went before any answer: {before_any_answer:?}"
+        );
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_client_gone_mid_read_hands_its_claims_to_their_waiters() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("a");
+        let (data, meta) = put_file(&inner, &path, MIB);
+        let owner = Arc::new(shared(&inner, &dir).build().unwrap());
+        let mut client = RawClient::admitted(&dir);
+        client.send(&start_read(1, &meta, 0..MIB));
+        assert!(matches!(client.answer(), OwnerFrame::Started { .. }));
+        let plan = ReadPlan::new(vec![PlannedGet::once(0..1)]);
+        client.send(&ClientFrame::TakeGets {
+            call: 2,
+            read: 1,
+            plan,
+        });
+        assert!(matches!(client.answer(), OwnerFrame::Next { .. }));
+
+        let (done, finished) = mpsc::channel();
+        let waiting = Arc::clone(&owner);
+        crate::io::sync::thread::spawn(move || {
+            let _ = done.send(read_listed(&waiting, &meta, 0..MIB));
+        });
+        wait_until(|| owner.cache_store().owned().unwrap().waiting_reads() == 1);
+        assert!(finished.try_recv().is_err());
+
+        drop(client);
+        let read = finished.recv();
+        assert_eq!(read.expect("the waiter fetches").unwrap(), data);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn a_clients_misuse_closes_its_connection() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("a");
+        let (data, meta) = put_file(&inner, &path, MIB);
+        let owner = shared(&inner, &dir).build().unwrap();
+        let plan = || ReadPlan::new(vec![PlannedGet::once(0..1)]);
+        let land = || ClientFrame::Land {
+            read: 1,
+            fetch: 0,
+            bytes: data.clone(),
+        };
+        let take_gets = || ClientFrame::TakeGets {
+            call: 2,
+            read: 1,
+            plan: plan(),
+        };
+        let misuses: Vec<(&str, Vec<ClientFrame>, ClientFrame)> = vec![
+            ("GETs of no read", vec![], take_gets()),
+            ("bytes of no read", vec![], land()),
+            (
+                "a read's number twice",
+                vec![start_read(1, &meta, 0..1)],
+                start_read(1, &meta, 0..1),
+            ),
+            (
+                "bytes before the GETs",
+                vec![start_read(1, &meta, 0..1)],
+                land(),
+            ),
+            (
+                "GETs twice",
+                vec![start_read(1, &meta, 0..1), take_gets()],
+                take_gets(),
+            ),
+            (
+                "bytes of no fetch",
+                vec![start_read(1, &meta, 0..1), take_gets()],
+                ClientFrame::Land {
+                    read: 1,
+                    fetch: 1,
+                    bytes: data.clone(),
+                },
+            ),
+            (
+                "bytes after the commit",
+                vec![
+                    start_read(1, &meta, 0..1),
+                    take_gets(),
+                    land(),
+                    ClientFrame::Commit {
+                        call: 3,
+                        read: 1,
+                        fetch: 0,
+                    },
+                ],
+                land(),
+            ),
+            (
+                "a second hello",
+                vec![],
+                ClientFrame::Hello {
+                    version: PROTOCOL_VERSION,
+                    region: false,
+                },
+            ),
+            (
+                "a read ended twice",
+                vec![start_read(1, &meta, 0..1), ClientFrame::EndRead { read: 1 }],
+                ClientFrame::EndRead { read: 1 },
+            ),
+        ];
+        for (misuse, setup, breaking) in misuses {
+            let mut client = RawClient::admitted(&dir);
+            let mut answered = vec![];
+            for frame in setup {
+                let answers = !matches!(
+                    frame,
+                    ClientFrame::Land { .. } | ClientFrame::EndRead { .. }
+                );
+                client.send(&frame);
+                if answers {
+                    answered.push(client.answer());
+                }
+            }
+            client.send(&breaking);
+            assert!(client.closed(), "{misuse}: closed, after {answered:?}");
+        }
+        assert_eq!(read_listed(&owner, &meta, 0..MIB).unwrap(), data);
+        let mut client = RawClient::admitted(&dir);
+        client.send(&start_read(1, &meta, 0..MIB));
+        assert!(matches!(client.answer(), OwnerFrame::Started { .. }));
+    });
+}

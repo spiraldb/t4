@@ -1,0 +1,358 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use arbitrary::{Arbitrary, Unstructured};
+
+use crate::{BLOCK_SIZE, FileName, FileSize, PAGE_SIZE, ReadRequest};
+
+/// Policy configuration for placement decisions in generated scenarios.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyChoice {
+    Clock,
+    Scripted(Vec<u8>),
+}
+
+/// Policy configuration for read planning in generated scenarios.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadsChoice {
+    Default,
+    Scripted(Vec<u8>),
+}
+
+/// Ordered subset of cache file indices opened by a build; the persistence log sits beside the
+/// first index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheFileNames {
+    indices: Vec<u64>,
+}
+
+impl CacheFileNames {
+    pub const COUNT: u64 = 3;
+
+    pub fn new(indices: Vec<u64>) -> Self {
+        assert!(!indices.is_empty(), "cache file list must not be empty");
+        Self { indices }
+    }
+
+    pub fn indices(&self) -> &[u64] {
+        &self.indices
+    }
+
+    pub fn primary(&self) -> u64 {
+        self.indices[0]
+    }
+}
+
+impl<'a> Arbitrary<'a> for CacheFileNames {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let mut left: Vec<u64> = (0..Self::COUNT).collect();
+        let mut indices = Vec::new();
+        for _ in 0..u.int_in_range(1..=Self::COUNT)? {
+            let picked = u.choose_index(left.len())?;
+            indices.push(left.remove(picked));
+        }
+        Ok(Self { indices })
+    }
+}
+
+/// Cache sizing and policy configuration shared by fuzz and property harnesses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TierConfig {
+    memory_blocks: u64,
+    /// Cache file 0's capacity in blocks; file `n` is `n` blocks larger so smaller files leave
+    /// tail capacity unused.
+    disk_blocks: u64,
+    disk_files: CacheFileNames,
+    memory_only: bool,
+    queue_depth: u32,
+    policy: PolicyChoice,
+    reads: ReadsChoice,
+    /// Optional small log byte cap triggering online log compaction during short scenarios.
+    max_log_bytes: Option<u64>,
+    /// Optional tracked-path cap triggering FIFO eviction in `PathTable` and `KnownFiles`.
+    max_tracked_paths: Option<usize>,
+    /// Number of distinct logical files generated for operations in this scenario.
+    active_files: usize,
+    /// Optional write-through staging limit in bytes (`None` disables write-through).
+    write_through_limit: Option<u64>,
+}
+
+impl TierConfig {
+    /// Default write-through staging budget matching `T4CachingBuilder::DEFAULT_WRITE_THROUGH_LIMIT`.
+    pub const DEFAULT_WRITE_THROUGH_LIMIT: u64 = 64 << 20;
+
+    /// Small log caps that trigger online compaction within short generated scenarios.
+    const SMALL_LOG_CAPS: [u64; 5] = [128, 256, 512, 1024, 2048];
+
+    pub fn memory_blocks(&self) -> u64 {
+        self.memory_blocks
+    }
+
+    pub fn disk_blocks(&self) -> u64 {
+        self.disk_blocks
+    }
+
+    pub fn disk_files(&self) -> &CacheFileNames {
+        &self.disk_files
+    }
+
+    pub fn set_disk_files(&mut self, disk_files: CacheFileNames) {
+        self.disk_files = disk_files;
+    }
+
+    pub fn is_memory_only(&self) -> bool {
+        self.memory_only
+    }
+
+    pub fn queue_depth(&self) -> u32 {
+        self.queue_depth
+    }
+
+    pub fn policy(&self) -> &PolicyChoice {
+        &self.policy
+    }
+
+    pub fn reads(&self) -> &ReadsChoice {
+        &self.reads
+    }
+
+    pub fn max_log_bytes(&self) -> Option<u64> {
+        self.max_log_bytes
+    }
+
+    pub fn max_tracked_paths(&self) -> Option<usize> {
+        self.max_tracked_paths
+    }
+
+    pub fn active_file_count(&self) -> usize {
+        self.active_files
+    }
+
+    pub fn write_through_limit(&self) -> Option<u64> {
+        self.write_through_limit
+    }
+
+    /// Generates a tier configuration, optionally allowing memory-only caches.
+    pub fn arbitrary_with_mode(
+        u: &mut Unstructured<'_>,
+        allow_memory_only: bool,
+    ) -> arbitrary::Result<Self> {
+        let memory_blocks = u.int_in_range(1..=4)?;
+        let disk_blocks = u.int_in_range(1..=6)?;
+        let disk_files = u.arbitrary()?;
+        let memory_only = allow_memory_only && u.arbitrary()?;
+        let queue_depth = u.int_in_range(1..=8)?;
+        let policy = if u.arbitrary()? {
+            PolicyChoice::Clock
+        } else {
+            PolicyChoice::Scripted(u.arbitrary()?)
+        };
+        let reads = if u.arbitrary()? {
+            ReadsChoice::Default
+        } else {
+            ReadsChoice::Scripted(u.arbitrary()?)
+        };
+        let max_log_bytes = if u.arbitrary()? {
+            Some(*u.choose(&Self::SMALL_LOG_CAPS)?)
+        } else {
+            None
+        };
+        let (max_tracked_paths, active_files) = if u.arbitrary()? {
+            let cap = u.int_in_range(1..=3)?;
+            (Some(cap), u.int_in_range(3.max(cap + 1)..=5)?)
+        } else {
+            (None, FileName::DEFAULT_ACTIVE_COUNT)
+        };
+        let write_through_limit = match u.int_in_range(0u8..=3)? {
+            0 => None,
+            1 => Some(PAGE_SIZE),
+            2 => Some(BLOCK_SIZE),
+            _ => Some(Self::DEFAULT_WRITE_THROUGH_LIMIT),
+        };
+        Ok(Self {
+            memory_blocks,
+            disk_blocks,
+            disk_files,
+            memory_only,
+            queue_depth,
+            policy,
+            reads,
+            max_log_bytes,
+            max_tracked_paths,
+            active_files,
+            write_through_limit,
+        })
+    }
+}
+
+impl<'a> Arbitrary<'a> for TierConfig {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Self::arbitrary_with_mode(u, false)
+    }
+}
+
+/// Operations executed against a `T4Caching` store and tracked by [`crate::ReferenceStore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    Put { file: FileName, size: FileSize },
+    PutMultipart { file: FileName, size: FileSize },
+    PutBehind { file: FileName, size: FileSize },
+    Delete { file: FileName },
+    DeleteBehind { file: FileName },
+    Copy { from: FileName, to: FileName },
+    Rename { from: FileName, to: FileName },
+    Head { file: FileName },
+    Get(ReadRequest),
+    GetAtOnce([ReadRequest; 3]),
+    GiveUp { read: ReadRequest, polls: u8 },
+    Restart { on: Option<CacheFileNames> },
+    Kill { on: Option<CacheFileNames> },
+}
+
+impl Op {
+    /// One restart in three switches to another subset of cache files that a prior build may have
+    /// populated.
+    fn moved_to(u: &mut Unstructured<'_>) -> arbitrary::Result<Option<CacheFileNames>> {
+        Ok(if u.ratio(1u8, 3u8)? {
+            Some(u.arbitrary()?)
+        } else {
+            None
+        })
+    }
+
+    /// Generates an operation with file sizes and offsets bounded to `max_blocks` whole blocks.
+    pub fn arbitrary_within(u: &mut Unstructured<'_>, max_blocks: u64) -> arbitrary::Result<Self> {
+        Self::arbitrary_within_files(u, max_blocks, FileName::DEFAULT_ACTIVE_COUNT)
+    }
+
+    /// Generates an operation over `0..active_files` with sizes and offsets bounded to `max_blocks`.
+    pub fn arbitrary_within_files(
+        u: &mut Unstructured<'_>,
+        max_blocks: u64,
+        active_files: usize,
+    ) -> arbitrary::Result<Self> {
+        let offset_max = max_blocks + 1;
+        Ok(match u.choose_index(19)? {
+            0 | 1 => Self::Put {
+                file: FileName::arbitrary_within(u, active_files)?,
+                size: FileSize::arbitrary_within(u, max_blocks)?,
+            },
+            2 => Self::PutMultipart {
+                file: FileName::arbitrary_within(u, active_files)?,
+                size: FileSize::arbitrary_within(u, max_blocks)?,
+            },
+            3 | 4 => Self::PutBehind {
+                file: FileName::arbitrary_within(u, active_files)?,
+                size: FileSize::arbitrary_within(u, max_blocks)?,
+            },
+            5 => Self::Delete {
+                file: FileName::arbitrary_within(u, active_files)?,
+            },
+            6 => Self::DeleteBehind {
+                file: FileName::arbitrary_within(u, active_files)?,
+            },
+            7 => Self::Copy {
+                from: FileName::arbitrary_within(u, active_files)?,
+                to: FileName::arbitrary_within(u, active_files)?,
+            },
+            8 => Self::Rename {
+                from: FileName::arbitrary_within(u, active_files)?,
+                to: FileName::arbitrary_within(u, active_files)?,
+            },
+            9 => Self::Head {
+                file: FileName::arbitrary_within(u, active_files)?,
+            },
+            10..=12 => Self::Get(ReadRequest::arbitrary_within_files(
+                u,
+                offset_max,
+                active_files,
+            )?),
+            13 | 14 => Self::GetAtOnce([
+                ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
+                ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
+                ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
+            ]),
+            17 => Self::Restart {
+                on: Self::moved_to(u)?,
+            },
+            18 => Self::Kill {
+                on: Self::moved_to(u)?,
+            },
+            _ => Self::GiveUp {
+                read: ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
+                polls: u.int_in_range(1..=4)?,
+            },
+        })
+    }
+}
+
+impl<'a> Arbitrary<'a> for Op {
+    /// Reads two times in five, as they fill, evict and promote.
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Self::arbitrary_within(u, 3)
+    }
+}
+
+/// Complete generated cache-equivalence scenario: tier configuration plus operation sequence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scenario {
+    config: TierConfig,
+    operations: Vec<Op>,
+}
+
+impl Scenario {
+    pub const MAX_OPERATIONS: usize = 32;
+
+    pub fn config(&self) -> &TierConfig {
+        &self.config
+    }
+
+    pub fn operations(&self) -> &[Op] {
+        &self.operations
+    }
+
+    /// Generates a bounded scenario suitable for fast PR-gated property tests.
+    pub fn arbitrary_bounded(
+        u: &mut Unstructured<'_>,
+        max_blocks: u64,
+        max_operations: usize,
+        allow_memory_only: bool,
+    ) -> arbitrary::Result<Self> {
+        let config = TierConfig::arbitrary_with_mode(u, allow_memory_only)?;
+        let active_files = config.active_file_count();
+        let mut operations = Vec::new();
+        while !u.is_empty() && operations.len() < max_operations {
+            operations.push(Op::arbitrary_within_files(u, max_blocks, active_files)?);
+        }
+        Ok(Self { config, operations })
+    }
+}
+
+impl<'a> Arbitrary<'a> for Scenario {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        Self::arbitrary_bounded(u, 3, Self::MAX_OPERATIONS, false)
+    }
+}
+
+/// Deterministic cycling byte stream for scripted placement and read policies.
+#[derive(Debug)]
+pub struct ByteScript {
+    bytes: Vec<u8>,
+    next: AtomicUsize,
+}
+
+impl ByteScript {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn next_byte(&self) -> u8 {
+        if self.bytes.is_empty() {
+            return 0;
+        }
+        let at = self.next.fetch_add(1, Ordering::Relaxed) % self.bytes.len();
+        self.bytes[at]
+    }
+}
