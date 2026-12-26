@@ -451,6 +451,8 @@ def is_informational_record(rec: dict[str, Any]) -> bool:
         return False
     metric = rec.get("metric")
     key = metric if isinstance(metric, str) and metric else str(rec_id or "").rsplit("/", 1)[-1]
+    if key == "cpu_s_per_gb" and str(rec_id).startswith("nvme/cold_reads/t4-qd1-"):
+        return True
     return key in INFORMATIONAL_METRICS
 
 
@@ -816,11 +818,29 @@ def _extract_cold_reads_cpu_seconds(row: dict[str, str], label: str) -> float | 
     return None
 
 
+def _csv_rows(path: Path, required: set[str]) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8", newline="") as source:
+        reader = csv.DictReader(source)
+        header = reader.fieldnames or []
+        missing = sorted(required.difference(header))
+        if missing:
+            raise RuntimeError(f"{path} lacks required CSV columns {missing}")
+        if len(header) != len(set(header)):
+            raise RuntimeError(f"{path} contains duplicate CSV columns")
+        rows = list(reader)
+    for line, row in enumerate(rows, 2):
+        if None in row or None in row.values():
+            raise RuntimeError(f"{path} row {line} differs from the CSV header in length")
+    return rows
+
+
 def parse_cold_reads_csv(
     csv_path: Path, suite_tag: str, *, latency_primary: bool | None = None
 ) -> list[dict[str, Any]]:
-    with csv_path.open("r", encoding="utf-8", newline="") as f:
-        rows = list(csv.DictReader(f))
+    rows = _csv_rows(csv_path, {
+        "cache", "pass", "blocks", "in_flight", "seconds", "gb_per_s", "source_gets",
+        "misses", "wrong", "p50_us", "p99_us", "max_us",
+    })
     if not rows:
         raise RuntimeError(f"cold_reads produced no rows in {csv_path}")
 
@@ -889,21 +909,22 @@ def parse_cold_reads_csv(
                 base_details,
             )
         )
-        if suite_tag in ("t4", "t4-striped") and cpu_seconds is not None and blocks > 0:
-            gb_read = (blocks * read_bytes) / 1e9
-            cpu_s_per_gb = _require_positive_float(
-                cpu_seconds / gb_read, f"cold_reads {suite_tag} cpu_s_per_gb"
+
+    if (is_latency or suite_tag in ("t4", "t4-striped")) and cpu_seconds is not None and blocks > 0:
+        gb_read = (blocks * read_bytes) / 1e9
+        cpu_s_per_gb = _require_positive_float(
+            cpu_seconds / gb_read, f"cold_reads {suite_tag} cpu_s_per_gb"
+        )
+        records.append(
+            make_record(
+                f"nvme/cold_reads/{suite_tag}/cpu_s_per_gb",
+                "nvme",
+                f"cold_reads::{suite_tag} (CPU cost)",
+                "cpu_s_per_gb",
+                cpu_s_per_gb,
+                {"cpu_seconds": round(cpu_seconds, 6), "gb_read": round(gb_read, 6)},
             )
-            records.append(
-                make_record(
-                    f"nvme/cold_reads/{suite_tag}/cpu_s_per_gb",
-                    "nvme",
-                    f"cold_reads::{suite_tag} (CPU cost)",
-                    "cpu_s_per_gb",
-                    cpu_s_per_gb,
-                    {"cpu_seconds": round(cpu_seconds, 6), "gb_read": round(gb_read, 6)},
-                )
-            )
+        )
 
     records.append(
         make_record(
@@ -919,10 +940,14 @@ def parse_cold_reads_csv(
 
 
 def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any]]:
-    with csv_path.open("r", encoding="utf-8", newline="") as f:
-        restart_rows = [row for row in csv.DictReader(f) if row["restart"].isdigit()]
-    if not restart_rows:
-        raise RuntimeError(f"disk_restart produced no numbered restart rows in {csv_path}")
+    rows = _csv_rows(csv_path, {
+        "restart", "blocks", "file_blocks", "cache_files", "log_bytes", "drop_ms", "build_ms", "gets_after_build",
+    })
+    restart_rows = [row for row in rows if row["restart"].isdigit()]
+    if len(restart_rows) < 2:
+        raise RuntimeError(f"disk_restart requires at least two numbered restart rows in {csv_path}")
+    if any(int(row["restart"]) != index for index, row in enumerate(restart_rows, 1)):
+        raise RuntimeError(f"disk_restart requires consecutive restarts from 1 in {csv_path}")
 
     for row in restart_rows:
         gets = int(row["gets_after_build"])
@@ -1491,6 +1516,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     records: list[dict[str, Any]] = []
     skipped_targets: list[str] = []
+    skipped_flags: dict[str, str] = {}
     suites = set(VALID_SUITES) if args.suite == "all" else {args.suite}
     keep_temp_dirs = bool(getattr(args, "keep_temp_dirs", False))
 
@@ -1601,10 +1627,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if cold_help is not None:
                     if case.striped and "repeatable" not in cold_help:
                         print(f"Skipping {case.label} on legacy cold_reads without repeatable --dir", flush=True)
+                        skipped_flags[f"nvme/cold_reads/{case.label}"] = "repeatable --dir"
                         skipped_targets.append(f"nvme/cold_reads/{case.label}")
                         continue
                     if case.read_bytes is not None and "--read-bytes" not in cold_help:
                         print(f"Skipping {case.label} on legacy cold_reads without --read-bytes", flush=True)
+                        skipped_flags[f"nvme/cold_reads/{case.label}"] = "--read-bytes"
                         skipped_targets.append(f"nvme/cold_reads/{case.label}")
                         continue
                 cold_csv = out_dir / f"cold_reads-{case.label}.csv"
@@ -1643,13 +1671,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             restart_exe = find_executable(target_dir, "disk_restart")
             restart_help = binary_help_text(restart_exe) if args.allow_missing else None
             restart_cases = (
-                [("smoke-4m", 8, 4, 1, 4, 4, False), ("smoke-churn", 8, 4, 1, 4, 4, True)]
+                [("smoke-4m", 8, 4, 2, 4, 4, False), ("smoke-churn", 8, 4, 2, 4, 4, True)]
                 if args.smoke
                 else [("64m-files", 8192, 64, 2, 64, 64, False), ("1m-files", 2048, 1, 2, 64, 64, False), ("64m-churn", 4096, 64, 2, 64, 64, True)]
             )
             for case_name, blocks, file_blocks, restarts, in_flight, mem_mib, churn in restart_cases:
                 if restart_help is not None and churn and "--churn" not in restart_help:
                     print(f"Skipping {case_name} on legacy disk_restart without --churn", flush=True)
+                    skipped_flags[f"nvme/disk_restart/{case_name}"] = "--churn"
                     skipped_targets.append(f"nvme/disk_restart/{case_name}")
                     continue
                 restart_csv = out_dir / f"disk_restart-{case_name}.csv"
@@ -1699,6 +1728,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "include_competitors": bool(args.include_competitors),
                 "allow_missing": bool(args.allow_missing),
                 "skipped_missing_targets": sorted(skipped_targets),
+                "skipped_flags": skipped_flags,
                 "temp_dirs_retained": keep_temp_dirs,
             }
         )
@@ -1827,6 +1857,12 @@ def compare_payloads(
         if not math.isfinite(val) or val < 0.0:
             raise ValueError(f"{flag} must be finite and >= 0, got {val}")
 
+    skipped_flags = base_system.get("skipped_flags", {})
+    if not isinstance(skipped_flags, dict) or not all(
+        isinstance(flag, str) and target in base_system.get("skipped_missing_targets", [])
+        for target, flag in skipped_flags.items()
+    ):
+        raise ValueError("Baseline CLI flags must refer to skipped targets.")
     base_map = {rec["id"]: rec for rec in base_results}
     comparisons: list[dict[str, Any]] = []
     seen_head_ids: set[str] = set()
@@ -1841,7 +1877,11 @@ def compare_payloads(
         base_rec = base_map.get(rec_id)
         if base_rec is None:
             head_val = _require_positive_float(head_rec.get("value"), f"head {rec_id}")
-            new_benches += 1
+            skipped = rec_id.rsplit("/", 1)[0] in skipped_flags
+            if skipped:
+                informational = True
+            else:
+                new_benches += 1
             comparisons.append(
                 {
                     "id": rec_id,
@@ -1854,7 +1894,7 @@ def compare_payloads(
                     "base": None,
                     "head": head_val,
                     "delta_pct": None,
-                    "status": "new",
+                    "status": "skipped" if skipped else "new",
                 }
             )
             continue
@@ -1939,7 +1979,8 @@ def compare_payloads(
 
     resolved_base_sha = (base_sha or str(base_system.get("commit", "base")))[:10]
     resolved_head_sha = (head_sha or str(head_system.get("commit", "head")))[:10]
-    compared = len(comparisons) - new_benches - missing_benches - retired_benches
+    compared = gated_compared + informational_compared
+    skipped_count = sum(c["status"] == "skipped" for c in comparisons)
     policy = "6% / 8% / 10% by metric" if threshold is None else f"{threshold:g}% uniform"
     if regressions > 0 and missing_benches > 0:
         status_badge = f"⚠️ {regressions} regression(s), {missing_benches} missing benchmark(s)"
@@ -1964,6 +2005,8 @@ def compare_payloads(
         "",
         f"- **Host:** `{head_system.get('arch', 'unknown')}` · `{head_system.get('cpu_count', 'unknown')}` CPUs (`{head_system.get('cpu_model', 'unknown')}`) · `nvme_backed={head_system['nvme_backed']}`",
     ]
+    for target, flag in sorted(skipped_flags.items()):
+        lines.append(f"- Skipped `{target}` because the baseline CLI lacks `{flag}`.")
     if run_url:
         lines.append(f"- **Workflow run:** {run_url}")
     if informational_compared > 0:
@@ -1988,7 +2031,9 @@ def compare_payloads(
                 lines.append(f"| `{c['name']}` | {base_str} | **—** | {tag} | {gate_str} | {icon} |")
                 continue
             head_str = format_value(c["head"], c["unit"])
-            if c["base"] is None:
+            if c["status"] == "skipped":
+                lines.append(f"| `{c['name']}` | — | **{head_str}** | skipped | — | — |")
+            elif c["base"] is None:
                 lines.append(f"| `{c['name']}` | — | **{head_str}** | new | {gate_str} | 🆕 |")
             else:
                 base_str = format_value(c["base"], c["unit"])
@@ -2011,6 +2056,8 @@ def compare_payloads(
         "regressions": regressions,
         "improvements": improvements,
         "new": new_benches,
+        "skipped": skipped_count,
+        "skipped_flags": skipped_flags,
         "missing": missing_benches,
         "retired": retired_benches,
         "comparisons": comparisons,
