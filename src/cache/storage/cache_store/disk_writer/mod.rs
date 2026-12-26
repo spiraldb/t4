@@ -109,6 +109,8 @@ enum WriterLifecycle {
     #[default]
     Running,
     Stopping,
+    /// The last cache handle dropped on the writer thread. The writer must seal the files.
+    Finalizing,
     Finished,
     Panicked,
 }
@@ -116,11 +118,19 @@ enum WriterLifecycle {
 impl WriterLifecycle {
     fn finished_panicked(self) -> Option<bool> {
         match self {
-            Self::Running | Self::Stopping => None,
+            Self::Running | Self::Stopping | Self::Finalizing => None,
             Self::Finished => Some(false),
             Self::Panicked => Some(true),
         }
     }
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum FlushRequest {
+    #[default]
+    None,
+    Partial,
+    Compact,
 }
 
 #[derive(Default)]
@@ -129,9 +139,7 @@ struct DiskQueue {
     on_wait: Option<mpsc::Sender<()>>,
     blocks: Vec<QueuedWrite>,
     active: bool,
-    flush_partial: bool,
-    compaction_requested: bool,
-    finalize_on_exit: bool,
+    flush: FlushRequest,
     lifecycle: WriterLifecycle,
     /// Landings waiting for room in the queue; removed on future cancellation.
     waiting_landings: WakerSlots,
@@ -144,13 +152,10 @@ enum QueuedWrite {
     Landed(LandedBlock),
 }
 
-impl QueuedWrite {
-    fn dequeue(self, tiers: &Tiers) -> PendingWrite<'_> {
-        match self {
-            Self::Victim(chunk, block) => PendingWrite::Victim(Victim::new(tiers, chunk, block)),
-            Self::Landed(landed) => PendingWrite::Landed(landed),
-        }
-    }
+#[must_use = "Guard the victims before the first wake."]
+struct Dequeued {
+    blocks: Vec<QueuedWrite>,
+    wakers: Vec<Waker>,
 }
 
 pub(super) enum PendingWrite<'a> {
@@ -190,65 +195,47 @@ impl DiskQueue {
         }
         if self.blocks.len() < max_batch {
             self.blocks.push(QueuedWrite::Landed(block));
+            self.request_flush();
             return EnqueueOutcome::Enqueued;
         }
         EnqueueOutcome::Full(block)
     }
 
-    fn drain<'a>(&mut self, tiers: &'a Tiers, count: usize) -> Vec<PendingWrite<'a>> {
-        self.blocks
-            .drain(..count)
-            .map(|entry| entry.dequeue(tiers))
-            .collect()
+    fn request_flush(&mut self) {
+        if self.flush == FlushRequest::None {
+            self.flush = FlushRequest::Partial;
+        }
     }
 
-    fn try_take_batch<'a>(
-        &mut self,
-        tiers: &'a Tiers,
-        batch_size: usize,
-        max_batch: usize,
-    ) -> (QueueBatch<Vec<PendingWrite<'a>>>, Vec<Waker>) {
+    fn try_take_batch(&mut self, batch_size: usize) -> QueueBatch<Dequeued> {
         let stopping = self.lifecycle != WriterLifecycle::Running;
-        if self.blocks.is_empty() && !self.compaction_requested {
+        if self.blocks.is_empty() && self.flush != FlushRequest::Compact {
             return if stopping {
-                (QueueBatch::Stopped, Vec::new())
+                QueueBatch::Stopped
             } else {
-                (QueueBatch::Empty, Vec::new())
+                QueueBatch::Empty
             };
         }
-        let drain = std::mem::take(&mut self.compaction_requested)
-            || stopping
-            || self.needs_partial_batch();
-        if drain || self.blocks.len() >= batch_size {
-            self.active = true;
-            let most = if drain { max_batch } else { batch_size };
-            let size = self.blocks.len().min(most);
-            let blocks = self.drain(tiers, size);
-            if self.blocks.is_empty() {
-                self.flush_partial = false;
-            }
-            return (QueueBatch::Ready(blocks), self.waiting_landings.take_all());
+        let drain = stopping || self.flush != FlushRequest::None;
+        if !drain && self.blocks.len() < batch_size {
+            return QueueBatch::Empty;
         }
-        (QueueBatch::Empty, Vec::new())
-    }
-
-    fn needs_partial_batch(&self) -> bool {
-        (self.flush_partial && !self.blocks.is_empty())
-            || self
-                .blocks
-                .iter()
-                .any(|entry| matches!(entry, QueuedWrite::Landed(_)))
+        self.active = true;
+        self.flush = FlushRequest::None;
+        let count = if drain { self.blocks.len() } else { batch_size };
+        QueueBatch::Ready(Dequeued {
+            wakers: self.waiting_landings.take_all(),
+            blocks: self.blocks.drain(..count).collect(),
+        })
     }
 
     #[cfg(feature = "simulation")]
     fn has_ready_work(&self, batch_size: usize) -> bool {
         match self.lifecycle {
             WriterLifecycle::Running => {
-                self.compaction_requested
-                    || self.blocks.len() >= batch_size
-                    || self.needs_partial_batch()
+                self.flush != FlushRequest::None || self.blocks.len() >= batch_size
             }
-            WriterLifecycle::Stopping => true,
+            WriterLifecycle::Stopping | WriterLifecycle::Finalizing => true,
             WriterLifecycle::Finished | WriterLifecycle::Panicked => false,
         }
     }
@@ -422,17 +409,13 @@ impl PendingDisk {
     /// A landed block goes at once, with whatever else waits: reads find it meanwhile, but a kill
     /// loses it. Victims wait for a full batch, a compaction hand-off, or for the writer to stop:
     /// a drop writes all.
-    fn take_batch<'a>(&self, tiers: &'a Tiers) -> Option<Vec<PendingWrite<'a>>> {
+    fn take_batch(&self) -> Option<Dequeued> {
         let mut queue = self.queue.lock().unwrap();
         loop {
-            match queue.try_take_batch(tiers, self.batch_size, self.max_batch) {
-                (QueueBatch::Ready(blocks), waiting_landings) => {
-                    drop(queue);
-                    self.wake_all(waiting_landings);
-                    return Some(blocks);
-                }
-                (QueueBatch::Stopped, _) => return None,
-                (QueueBatch::Empty, _) => {
+            match queue.try_take_batch(self.batch_size) {
+                QueueBatch::Ready(batch) => return Some(batch),
+                QueueBatch::Stopped => return None,
+                QueueBatch::Empty => {
                     #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
                     queue.signal_wait();
                     queue = self.changed.wait(queue).unwrap();
@@ -447,14 +430,8 @@ impl PendingDisk {
     }
 
     #[cfg(feature = "simulation")]
-    fn try_take_batch<'a>(&self, tiers: &'a Tiers) -> QueueBatch<Vec<PendingWrite<'a>>> {
-        let (batch, waiting_landings) =
-            self.queue
-                .lock()
-                .unwrap()
-                .try_take_batch(tiers, self.batch_size, self.max_batch);
-        self.wake_all(waiting_landings);
-        batch
+    fn try_take_batch(&self) -> QueueBatch<Dequeued> {
+        self.queue.lock().unwrap().try_take_batch(self.batch_size)
     }
 
     fn mark_stopping(&self) {
@@ -467,14 +444,13 @@ impl PendingDisk {
         let mut queue = self.queue.lock().unwrap();
         let panicked = queue.lifecycle.finished_panicked();
         if panicked.is_none() {
-            queue.request_stop();
-            queue.finalize_on_exit = true;
+            queue.lifecycle = WriterLifecycle::Finalizing;
         }
         panicked
     }
 
     fn should_finalize_on_exit(&self) -> bool {
-        self.queue.lock().unwrap().finalize_on_exit
+        self.queue.lock().unwrap().lifecycle == WriterLifecycle::Finalizing
     }
 
     fn stop_and_wait_for_writer_finished(&self) -> bool {
@@ -515,28 +491,28 @@ impl PendingDisk {
         WakerRelay::wake_inline(shutdown_wakers);
     }
 
-    fn take_abandoned_on_panic<'a>(&self, tiers: &'a Tiers) -> Vec<PendingWrite<'a>> {
+    fn take_abandoned_on_panic(&self) -> Dequeued {
         let mut queue = self.queue.lock().unwrap();
         queue.active = false;
         queue.request_stop();
-        let count = queue.blocks.len();
-        queue.drain(tiers, count)
+        Dequeued {
+            blocks: std::mem::take(&mut queue.blocks),
+            wakers: Vec::new(),
+        }
     }
 
     #[cfg(feature = "simulation")]
-    fn abort_for_crash<'a>(&self, tiers: &'a Tiers) -> Vec<PendingWrite<'a>> {
-        let (blocks, wakers) = {
-            let mut queue = self.queue.lock().unwrap();
-            queue.active = false;
-            queue.lifecycle = WriterLifecycle::Finished;
-            self.changed.notify_all();
-            let mut wakers = queue.waiting_landings.take_all();
-            wakers.extend(queue.shutdown_wakers.take_all());
-            let count = queue.blocks.len();
-            (queue.drain(tiers, count), wakers)
-        };
-        self.wake_all(wakers);
-        blocks
+    fn abort_for_crash(&self) -> Dequeued {
+        let mut queue = self.queue.lock().unwrap();
+        queue.active = false;
+        queue.lifecycle = WriterLifecycle::Finished;
+        self.changed.notify_all();
+        let mut wakers = queue.waiting_landings.take_all();
+        wakers.extend(queue.shutdown_wakers.take_all());
+        Dequeued {
+            blocks: std::mem::take(&mut queue.blocks),
+            wakers,
+        }
     }
 
     async fn wait_for_writer_finished(&self) -> bool {
@@ -574,11 +550,8 @@ impl PendingDisk {
     /// A request drains parked victims or starts an empty maintenance batch.
     fn request_compaction(&self) {
         let mut queue = self.queue.lock().unwrap();
-        if matches!(
-            queue.lifecycle,
-            WriterLifecycle::Running | WriterLifecycle::Stopping
-        ) {
-            queue.compaction_requested = true;
+        if queue.lifecycle.finished_panicked().is_none() {
+            queue.flush = FlushRequest::Compact;
             self.changed.notify_all();
         }
     }
@@ -596,7 +569,7 @@ impl PendingDisk {
         {
             let mut queue = self.queue.lock().unwrap();
             if !queue.blocks.is_empty() && queue.lifecycle == WriterLifecycle::Running {
-                queue.flush_partial = true;
+                queue.request_flush();
                 self.changed.notify_all();
             }
         }
@@ -604,9 +577,8 @@ impl PendingDisk {
         self.auto_step_if_enabled();
         let mut queue = self.queue.lock().unwrap();
         while queue.active
-            || (queue.lifecycle != WriterLifecycle::Finished
-                && queue.lifecycle != WriterLifecycle::Panicked
-                && (queue.compaction_requested || !queue.blocks.is_empty()))
+            || (queue.lifecycle.finished_panicked().is_none()
+                && (queue.flush == FlushRequest::Compact || !queue.blocks.is_empty()))
         {
             #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
             queue.signal_wait();
@@ -635,7 +607,7 @@ impl DiskWriter {
         let writing = Arc::clone(&tiers);
         let thread = thread::Builder::new()
             .name("t4-disk-writer".into())
-            .spawn(move || Tiers::run_writer_thread(writing))?;
+            .spawn(move || Self::run_writer_thread(writing))?;
         let writer_thread = thread.thread().id();
         Ok(Self {
             tiers,
@@ -803,9 +775,9 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
         let flush = self.active_batch.get_or_insert_with(|| {
             let tiers = Arc::clone(&self.tiers);
             Box::pin(async move {
-                match tiers.disk().pending.try_take_batch(&tiers) {
+                match tiers.disk().pending.try_take_batch() {
                     QueueBatch::Ready(batch) => {
-                        tiers.write_disk_batch(batch).await;
+                        tiers.write_disk_batch(tiers.guard_batch(batch)).await;
                         QueueBatch::Ready(())
                     }
                     QueueBatch::Empty => QueueBatch::Empty,
@@ -841,7 +813,7 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
         self.active_batch = None;
         self.tiers.disk().files.abandon_unflushed();
         self.tiers
-            .release_unwritten(self.tiers.disk().pending.abort_for_crash(&self.tiers));
+            .release_unwritten(self.tiers.disk().pending.abort_for_crash());
     }
 
     fn on_panic(&mut self) {
@@ -855,14 +827,8 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
     }
 }
 
-impl Tiers {
-    fn writer_panicked(&self) {
-        // Invalidate the log before waiters can observe an idle writer.
-        self.disk().files.fail();
-        self.release_unwritten(self.disk().pending.take_abandoned_on_panic(self));
-    }
-
-    fn run_writer_thread(tiers: Arc<Self>) {
+impl DiskWriter {
+    fn run_writer_thread(tiers: Arc<Tiers>) {
         struct FinishGuard {
             tiers: Option<Arc<Tiers>>,
             pending: Arc<PendingDisk>,
@@ -895,12 +861,20 @@ impl Tiers {
         drop(guard.tiers.take());
         guard.completed_normally = true;
     }
+}
+
+impl Tiers {
+    fn writer_panicked(&self) {
+        // Invalidate the log before waiters can observe an idle writer.
+        self.disk().files.fail();
+        self.release_unwritten(self.disk().pending.take_abandoned_on_panic());
+    }
 
     fn write_batches_until_stopped(&self) {
         let wake = Waker::from(std::sync::Arc::new(WriterWake(thread::current())));
         let pending = &self.disk().pending;
-        while let Some(batch) = pending.take_batch(self) {
-            let mut flush = std::pin::pin!(self.write_disk_batch(batch));
+        while let Some(batch) = pending.take_batch() {
+            let mut flush = std::pin::pin!(self.write_disk_batch(self.guard_batch(batch)));
             let mut context = Context::from_waker(&wake);
             loop {
                 match flush.as_mut().poll(&mut context) {
@@ -912,8 +886,24 @@ impl Tiers {
         }
     }
 
-    fn release_unwritten(&self, writes: Vec<PendingWrite<'_>>) {
-        for write in writes {
+    /// The mutex is free. Guard every victim before a waker can run.
+    fn guard_batch(&self, batch: Dequeued) -> Vec<PendingWrite<'_>> {
+        let writes = batch
+            .blocks
+            .into_iter()
+            .map(|entry| match entry {
+                QueuedWrite::Victim(chunk, block) => {
+                    PendingWrite::Victim(self.memory_placement().victim(chunk, block))
+                }
+                QueuedWrite::Landed(landed) => PendingWrite::Landed(landed),
+            })
+            .collect();
+        self.disk().pending.wake_all(batch.wakers);
+        writes
+    }
+
+    fn release_unwritten(&self, batch: Dequeued) {
+        for write in self.guard_batch(batch) {
             match write {
                 PendingWrite::Victim(victim) => victim.evict(),
                 PendingWrite::Landed(landed) => self.leave_uncached(landed),
@@ -956,22 +946,6 @@ mod tests {
     use crate::cache::FileVersionId;
     use crate::cache::read_output::ReadOutput;
 
-    fn memory_cache() -> super::super::ObjectCache {
-        super::super::ObjectCache::open(
-            NonZeroU32::MIN,
-            None,
-            Arc::new(crate::cache::policy::ClockPolicy::new(
-                NonZeroU32::MIN,
-                None,
-            )),
-            None,
-            crate::io::time::Clock::default(),
-            #[cfg(feature = "simulation")]
-            None,
-        )
-        .unwrap()
-    }
-
     fn landed_block(index: u32) -> LandedBlock {
         let key = BlockKey::new(FileVersionId::new(1), index);
         let mut pages = ReadOutput::new_zeroed_padding(0..4096).unwrap();
@@ -1008,9 +982,8 @@ mod tests {
         let worker = Arc::clone(&pending);
         let (taken, ready) = mpsc::channel();
         let writer = thread::spawn(move || {
-            let cache = memory_cache();
-            let batch = worker.take_batch(&cache.tiers).unwrap();
-            taken.send(batch.len()).unwrap();
+            let batch = worker.take_batch().unwrap();
+            taken.send(batch.blocks.len()).unwrap();
         });
         wait.recv_timeout(timeout).unwrap();
         pending.request_compaction();
@@ -1021,7 +994,7 @@ mod tests {
         pending.completed();
         {
             let mut queue = pending.queue.lock().unwrap();
-            assert!(!queue.active && queue.compaction_requested);
+            assert!(!queue.active && queue.flush == FlushRequest::Compact);
             queue.on_wait = Some(parked);
         }
         let observer = Arc::clone(&pending);
@@ -1032,12 +1005,7 @@ mod tests {
         });
         wait.recv_timeout(timeout).unwrap();
         assert!(done.is_empty());
-        assert!(
-            pending
-                .take_batch(&memory_cache().tiers)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(pending.take_batch().unwrap().blocks.is_empty());
         pending.completed();
         done.recv_timeout(timeout).unwrap();
         waiter.join().unwrap();
@@ -1089,9 +1057,9 @@ mod tests {
             assert!(parked.as_mut().poll(&mut wake_cx).is_pending());
             assert!(pending.has_waker_thread());
 
-            let cache = memory_cache();
-            let batch = pending.take_batch(&cache.tiers).expect("queued block 0");
-            assert_eq!(batch.len(), 1);
+            let batch = pending.take_batch().expect("queued block 0");
+            assert_eq!(batch.blocks.len(), 1);
+            pending.wake_all(batch.wakers);
             assert_eq!(rx.recv().unwrap().as_deref(), Some("t4-disk-waker"));
             assert!(matches!(
                 parked.as_mut().poll(&mut wake_cx),

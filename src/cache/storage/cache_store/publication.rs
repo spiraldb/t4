@@ -1,10 +1,11 @@
 use super::Tiers;
-use crate::cache::policy::Tier;
+use crate::cache::policy::{PlacementPolicy, Tier};
 use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
-use crate::cache::storage::index::Location;
-use crate::cache::storage::memory::MemoryChunkReader;
+use crate::cache::storage::index::{BlockTable, Location};
+use crate::cache::storage::memory::{MemoryChunkReader, MemoryPool};
 use crate::cache::storage::persistence::LogChanges;
 use crate::cache::{BlockKey, ChunkId};
+use crate::io::sync::atomic::{Ordering, fence};
 use crate::io::sync::catch_foreign_unwind;
 
 impl Tiers {
@@ -49,18 +50,16 @@ impl Tiers {
         self.evict_memory_reader(victim)
     }
 
-    pub(super) fn evict_memory_reader(&self, victim: MemoryChunkReader<'_>) -> bool {
-        self.forget_if_closed(
-            victim.unpublish(),
-            victim.block(),
-            Location::Memory(victim.chunk()),
-        )
+    pub(super) fn memory_placement(&self) -> MemoryPlacement<'_> {
+        MemoryPlacement {
+            pool: &self.memory,
+            blocks: &self.blocks,
+            policy: &*self.placement,
+        }
     }
 
-    fn drop_memory_block(&self, chunk: ChunkId, block: BlockKey) {
-        if let Some(held) = self.memory.read(chunk, block) {
-            self.evict_memory_reader(held);
-        }
+    pub(super) fn evict_memory_reader(&self, victim: MemoryChunkReader<'_>) -> bool {
+        PinnedBlock::Memory(&victim).evict(&self.blocks, None)
     }
 
     /// Evicts the disk chunk pinned by `victim`, logging `Free` if this call closed it,
@@ -75,9 +74,7 @@ impl Tiers {
         victim: DiskChunkReader<'_>,
         changes: Option<&mut LogChanges<'_>>,
     ) -> bool {
-        let chunk = victim.chunk();
-        let closed = PinnedBlock::Disk(&victim).unpublish(changes);
-        self.forget_if_closed(closed, victim.block(), Location::Disk(chunk))
+        PinnedBlock::Disk(&victim).evict(&self.blocks, changes)
     }
 
     pub(super) fn publish_memory(
@@ -92,8 +89,10 @@ impl Tiers {
             changes.as_mut(),
         );
         drop(changes);
-        if let Some((chunk, block)) = admitted {
-            Victim::admit_memory(self, chunk, block);
+        if admitted {
+            self.memory_placement()
+                .victim(reader.chunk(), reader.block())
+                .admit();
         }
     }
 
@@ -104,47 +103,55 @@ impl Tiers {
         destination: PinnedBlock<'_>,
         source: Option<PinnedBlock<'_>>,
         mut changes: Option<&mut LogChanges<'_>>,
-    ) -> Option<(ChunkId, BlockKey)> {
+    ) -> bool {
         let (block, to) = destination.identity();
         let expected = source.as_ref().map(|reader| {
             let (old_block, from) = reader.identity();
             debug_assert_eq!(old_block, block);
             from
         });
-        if !self.blocks.install(block, expected, to) {
+        // The log lock protects a registered disk ID even after FIFO eviction; memory promotions
+        // check `paths.contains_id` (new reads re-adopt at resolve; older reads serve from disk).
+        let version = block.file_version();
+        let logged = match (&changes, to) {
+            (Some(log), Location::Disk(_)) => Some(log.knows_version(version)),
+            _ => None,
+        };
+        let live = || logged.unwrap_or_else(|| self.paths.contains_id(version));
+        if !live() || !self.blocks.install(block, expected, to) {
             destination.unpublish(None);
-            return None;
+            return false;
         }
+        // Pairs with `BlockTable::remove_version_with`'s SeqCst fence so `install` -> `live()`
+        // and `PathTable` retirement -> `remove_version_with` establish Dekker ordering.
+        fence(Ordering::SeqCst);
+        // A retirement scan can finish between the first check and install.
+        let still_live = live();
         if let Some(reader) = source {
             reader.unpublish(changes.as_deref_mut());
+        }
+        if !still_live {
+            destination.unpublish(None);
+            self.blocks.remove_if(block, to);
+            return false;
         }
 
         // Eviction can close the destination before the index names it.
         // The pin prevents reuse until remove_if clears the stale entry.
-        let (chunk, published) = match destination {
-            PinnedBlock::Memory(reader) => {
-                (reader.chunk(), self.memory.is_published(reader.chunk()))
-            }
-            PinnedBlock::Disk(reader) => (reader.chunk(), reader.is_published()),
+        let published = match destination {
+            PinnedBlock::Memory(reader) => self.memory.is_published(reader.chunk()),
+            PinnedBlock::Disk(reader) => reader.is_published(),
         };
         if !published {
             self.blocks.remove_if(block, to);
-            return None;
+            return false;
         }
         if let Location::Disk(chunk) = to
             && let Some(log) = changes
         {
             log.add(block, chunk);
         }
-        Some((chunk, block))
-    }
-
-    /// Closed first, so a read that finds the entry from then on finds the chunk closed.
-    fn forget_if_closed(&self, closed: bool, block: BlockKey, location: Location) -> bool {
-        if closed {
-            self.blocks.remove_if(block, location);
-        }
-        closed
+        true
     }
 }
 
@@ -161,6 +168,15 @@ impl PinnedBlock<'_> {
         }
     }
 
+    pub(super) fn evict(self, blocks: &BlockTable, changes: Option<&mut LogChanges<'_>>) -> bool {
+        let (block, location) = self.identity();
+        let closed = self.unpublish(changes);
+        if closed {
+            blocks.remove_if(block, location);
+        }
+        closed
+    }
+
     fn unpublish(self, changes: Option<&mut LogChanges<'_>>) -> bool {
         match self {
             Self::Memory(reader) => reader.unpublish(),
@@ -175,6 +191,41 @@ impl PinnedBlock<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MemoryPlacement<'a> {
+    pool: &'a MemoryPool,
+    blocks: &'a BlockTable,
+    policy: &'a dyn PlacementPolicy,
+}
+
+impl<'a> MemoryPlacement<'a> {
+    pub(super) fn victim(self, chunk: ChunkId, block: BlockKey) -> Victim<'a> {
+        Victim {
+            memory: self,
+            chunk,
+            block,
+            state: VictimState::Unresolved,
+        }
+    }
+
+    pub(super) fn restore_selection(self, chunk: ChunkId) {
+        if let Some(held) = self.pool.pin_for_eviction(chunk) {
+            self.restore(&held);
+        }
+    }
+
+    fn restore(self, held: &MemoryChunkReader<'_>) {
+        if catch_foreign_unwind(|| {
+            self.policy
+                .on_admit(Tier::Memory, held.chunk(), held.block())
+        })
+        .is_none()
+        {
+            PinnedBlock::Memory(held).evict(self.blocks, None);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VictimState {
     Unresolved,
@@ -185,36 +236,29 @@ enum VictimState {
 /// CLOCK clears occupancy on selection. Until the move resolves, cancellation
 /// must restore the bit if the same block still owns the chunk.
 pub(super) struct Victim<'a> {
-    tiers: &'a Tiers,
+    memory: MemoryPlacement<'a>,
     chunk: ChunkId,
     block: BlockKey,
     state: VictimState,
 }
 
 impl<'a> Victim<'a> {
-    pub(super) fn new(tiers: &'a Tiers, chunk: ChunkId, block: BlockKey) -> Self {
-        Self {
-            tiers,
-            chunk,
-            block,
-            state: VictimState::Unresolved,
+    fn admit(mut self) {
+        self.state = VictimState::Admitting;
+        self.memory
+            .policy
+            .on_admit(Tier::Memory, self.chunk, self.block);
+        self.resolved();
+    }
+
+    fn drop_memory_block(&self) {
+        if let Some(held) = self.read() {
+            PinnedBlock::Memory(&held).evict(self.memory.blocks, None);
         }
     }
 
-    /// Evict a newly published memory block if `on_admit` unwinds before tracking it.
-    fn admit_memory(tiers: &'a Tiers, chunk: ChunkId, block: BlockKey) {
-        let mut guard = Self {
-            tiers,
-            chunk,
-            block,
-            state: VictimState::Admitting,
-        };
-        tiers.placement.on_admit(Tier::Memory, chunk, block);
-        guard.state = VictimState::Resolved;
-    }
-
     pub(super) fn read(&self) -> Option<MemoryChunkReader<'a>> {
-        self.tiers.memory.read(self.chunk, self.block)
+        self.memory.pool.read(self.chunk, self.block)
     }
 
     /// The source moved, closed, or no longer belongs to this block.
@@ -223,21 +267,15 @@ impl<'a> Victim<'a> {
     }
 
     pub(super) fn evict(self) {
-        self.tiers.drop_memory_block(self.chunk, self.block);
+        self.drop_memory_block();
         self.resolved();
     }
 
-    pub(super) fn keep_in_memory(mut self) {
-        self.state = VictimState::Admitting;
-        self.return_to_policy();
-        self.resolved();
-    }
-
-    fn return_to_policy(&self) {
+    pub(super) fn keep_in_memory(self) {
         if let Some(_pin) = self.read() {
-            self.tiers
-                .placement
-                .on_admit(Tier::Memory, self.chunk, self.block);
+            self.admit();
+        } else {
+            self.resolved();
         }
     }
 }
@@ -246,10 +284,10 @@ impl Drop for Victim<'_> {
     fn drop(&mut self) {
         match self.state {
             VictimState::Resolved => {}
-            VictimState::Admitting => self.tiers.drop_memory_block(self.chunk, self.block),
+            VictimState::Admitting => self.drop_memory_block(),
             VictimState::Unresolved => {
-                if catch_foreign_unwind(|| self.return_to_policy()).is_none() {
-                    self.tiers.drop_memory_block(self.chunk, self.block);
+                if let Some(held) = self.read() {
+                    self.memory.restore(&held);
                 }
             }
         }

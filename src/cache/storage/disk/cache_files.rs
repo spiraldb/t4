@@ -344,9 +344,11 @@ impl CacheFiles {
         paths: &PathTable,
         version: FileVersionId,
     ) -> bool {
-        self.log
-            .as_ref()
-            .is_none_or(|log| paths.contains_id(version) || log.knows_version(version))
+        paths.contains_id(version)
+            || self
+                .log
+                .as_ref()
+                .is_some_and(|log| log.knows_version(version))
     }
 
     pub(in crate::cache::storage) fn log_changes(&self) -> Option<LogChanges<'_>> {

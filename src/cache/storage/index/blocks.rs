@@ -4,6 +4,7 @@ use bbtree::BBTreeMap;
 
 use crate::cache::InsertOrAbort;
 use crate::cache::{BlockKey, ChunkId, FileVersionId};
+use crate::io::sync::atomic::{Ordering, fence};
 use crate::io::sync::cooperative_yield;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +89,10 @@ impl BlockTable {
         id: FileVersionId,
         mut on_removed: impl FnMut(BlockKey, Location),
     ) {
+        // SeqCst fence: pairs with `publish_block`'s post-install SeqCst fence so removing `id`
+        // from `PathTable` before scanning `BlockTable` cannot miss an entry installed before
+        // `publish_block` re-checked `PathTable::contains_id` (even on empty-root Acquire loads).
+        fence(Ordering::SeqCst);
         cooperative_yield();
         let range =
             BlockKey::new(id, 0).packed()..=BlockKey::new(id, BlockKey::INDEX_LIMIT - 1).packed();
