@@ -31,7 +31,7 @@ except ImportError:
     resource = None  # type: ignore[assignment]
 
 
-WORKLOAD_SCHEMA_VERSION = 2
+WORKLOAD_SCHEMA_VERSION = 3
 TIME_UNIT_TO_NS = {"ns": 1.0, "µs": 1_000.0, "us": 1_000.0, "ms": 1_000_000.0, "s": 1_000_000_000.0}
 
 
@@ -122,7 +122,7 @@ VALID_SUITES = ("micro", "workloads", "nvme")
 
 # Explicitly reviewed duplicate synchronous warm-RAM rows retired from `tier_workload.rs` in
 # schema v2 because `divan` in `cache_paths.rs` already gates the exact same hot-RAM paths.
-RETIRED_BENCHMARK_IDS: frozenset[str] = frozenset(
+SCHEMA_V1_RETIRED_IDS: frozenset[str] = frozenset(
     f"workloads/{case}/{metric}"
     for case in (
         "warm_try_read_memory_4k",
@@ -134,6 +134,16 @@ RETIRED_BENCHMARK_IDS: frozenset[str] = frozenset(
     )
     for metric in ("p50_ns", "p99_ns")
 )
+
+# Pre-#276 (`<= v0.4.0`) `compaction_path_churn` dropped ~33% of `Admit::Disk` blocks whose eager
+# 0-block `LogEntry::Path` entries were wiped by compaction; schema v3 versions the post-#276
+# lazy-path series so `v0.4.0` release-anchor checks do not compare 67%-written vs 83%-written runs.
+SCHEMA_V2_RETIRED_IDS: frozenset[str] = frozenset(
+    f"workloads/compaction_path_churn/{metric}"
+    for metric in ("gb_per_s", "durable_gb_per_s", "p99_ns", "shutdown_ms")
+)
+
+RETIRED_BENCHMARK_IDS: frozenset[str] = SCHEMA_V1_RETIRED_IDS | SCHEMA_V2_RETIRED_IDS
 
 SCHEMA_V2_ADDED_IDS: frozenset[str] = frozenset(
     {
@@ -151,6 +161,13 @@ SCHEMA_V2_ADDED_IDS: frozenset[str] = frozenset(
         "nvme/cold_reads/t4-qd1-4k/p99_us",
         "nvme/cold_reads/t4-qd1-1m/p50_ns",
         "nvme/cold_reads/t4-qd1-1m/p99_us",
+    }
+)
+
+SCHEMA_V3_ADDED_IDS: frozenset[str] = frozenset(
+    {
+        "workloads/compaction_lazy_path_churn/gb_per_s",
+        "workloads/compaction_lazy_path_churn/durable_gb_per_s",
     }
 )
 
@@ -228,8 +245,8 @@ EXPECTED_WORKLOAD_IDS: frozenset[str] = frozenset(
         "workloads/net_coalesce_and_merge/gb_per_s",
         "workloads/net_straggler_raced/p50_ns",
         "workloads/net_straggler_raced/p99_ns",
-        "workloads/compaction_path_churn/gb_per_s",
-        "workloads/compaction_path_churn/durable_gb_per_s",
+        "workloads/compaction_lazy_path_churn/gb_per_s",
+        "workloads/compaction_lazy_path_churn/durable_gb_per_s",
     }
 )
 
@@ -307,8 +324,11 @@ def validate_suite_completeness(
     skipped_targets = set(raw_skipped or ()) if allow_missing else set()
 
     exempt_ids: set[str] = set()
-    if not ignore_allow_missing and schema_version < WORKLOAD_SCHEMA_VERSION:
-        exempt_ids.update(SCHEMA_V2_ADDED_IDS)
+    if not ignore_allow_missing:
+        if schema_version < 2:
+            exempt_ids.update(SCHEMA_V2_ADDED_IDS)
+        if schema_version < 3:
+            exempt_ids.update(SCHEMA_V3_ADDED_IDS)
 
     expected_suites = set(VALID_SUITES) if suite == "all" else {suite}
     if "micro/cache_paths" in skipped_targets and "micro/shared_reads" in skipped_targets:
@@ -581,8 +601,8 @@ def binary_list_text(exe: Path) -> str | None:
 
 
 def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]) -> int:
-    """Detect whether prebuilt historical binaries in `target_dir` predate schema v2."""
-    if any(rec["id"] in RETIRED_BENCHMARK_IDS for rec in records):
+    """Detect the workload schema version of prebuilt historical binaries in `target_dir`."""
+    if any(rec["id"] in SCHEMA_V1_RETIRED_IDS for rec in records):
         return 1
     with contextlib.suppress(FileNotFoundError):
         cold_help = binary_help_text(find_executable(target_dir, "cold_reads"))
@@ -596,6 +616,8 @@ def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]
             listing = binary_list_text(find_executable(target_dir, bench_name, is_bench=True))
             if listing is not None and v2_marker not in listing:
                 return 1
+    if any(rec["id"] in SCHEMA_V2_RETIRED_IDS for rec in records):
+        return 2
     return WORKLOAD_SCHEMA_VERSION
 
 
