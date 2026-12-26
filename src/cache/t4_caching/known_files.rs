@@ -1243,7 +1243,7 @@ mod unit_tests {
         use crate::io::file_system::FileSystem;
         use std::num::NonZeroU32;
 
-        let mut tiers = TierSettings::new(
+        let mut tiers = TierSettings::for_test(
             FileSystem::default(),
             NonZeroU32::new(2).unwrap(),
             Vec::new(),
