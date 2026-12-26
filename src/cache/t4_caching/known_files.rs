@@ -491,7 +491,7 @@ impl KnownFiles {
         hash.finish() as usize % EPOCH_STRIPES
     }
 
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub(in crate::cache::t4_caching) fn stripe_of(location: &Path) -> usize {
         Self::stripe(Self::key(location))
     }
