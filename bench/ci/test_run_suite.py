@@ -448,11 +448,24 @@ class TestCsvAndJsonParsers(unittest.TestCase):
 
             p.write_text(
                 "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\n"
-                "64m-files,1,8192,64,1,4096,1.0,2.0,1\n",
+                "64m-files,1,8192,64,1,4096,1.0,2.0,1\n"
+                "64m-files,2,8192,64,1,4096,1.0,2.0,0\n",
                 encoding="utf-8",
             )
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "unexpected refetches"):
                 run_suite.parse_disk_restart_csv(p, "64m-files")
+            p.write_text(p.read_text().splitlines()[0] + "\n64m-files,1,8,4,1,4096,1.0,2.0,0\n")
+            with self.assertRaisesRegex(RuntimeError, "at least two"):
+                run_suite.parse_disk_restart_csv(p, "64m-files")
+
+    def test_csv_headers_require_integrity_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.csv"
+            path.write_text("pass,blocks\n1,8\n")
+            with self.assertRaisesRegex(RuntimeError, "source_gets"):
+                run_suite.parse_cold_reads_csv(path, "t4")
+            with self.assertRaisesRegex(RuntimeError, "gets_after_build"):
+                run_suite.parse_disk_restart_csv(path, "64m-files")
 
     def test_cold_reads_csv_parses_cpu_s_per_gb_legacy_proc_fallback_and_qd1_latency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -505,8 +518,12 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             qd1_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(qd1, "t4-qd1-4k")}
             self.assertEqual(
                 set(qd1_by_id),
-                {"nvme/cold_reads/t4-qd1-4k/p50_ns", "nvme/cold_reads/t4-qd1-4k/p99_us"},
+                {"nvme/cold_reads/t4-qd1-4k/p50_ns", "nvme/cold_reads/t4-qd1-4k/p99_us",
+                 "nvme/cold_reads/t4-qd1-4k/cpu_s_per_gb"},
             )
+            cpu = qd1_by_id["nvme/cold_reads/t4-qd1-4k/cpu_s_per_gb"]
+            self.assertAlmostEqual(cpu["value"], 0.0041e9 / (512 * 4096), places=6)
+            self.assertTrue(run_suite.is_informational_record(cpu))
             self.assertEqual(qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"]["value"], 62400.0)
             self.assertEqual(
                 qd1_by_id["nvme/cold_reads/t4-qd1-4k/p50_ns"]["details"]["mean_ns"], 64800.0
@@ -854,15 +871,11 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             allow_missing=False,
             temp_dirs_retained=True,
         )
-        in_git_checkout = (CI_DIR.parent.parent / ".git").exists()
         for name, expected_retired in (
             ("c781563-v0.3.2.json", 0),
             ("ababf10-v0.4.0-rc-i7i.json", 16),
         ):
             baseline_path = CI_DIR.parent / "baselines" / name
-            if not baseline_path.is_file() and not in_git_checkout:
-                # Nix's `bench-smoke` cleanSourceWith filter excludes `bench/baselines/*.json`.
-                continue
             self.assertTrue(baseline_path.is_file(), f"missing baseline {baseline_path}")
             base_payload = json.loads(baseline_path.read_text(encoding="utf-8"))
             summary, _ = run_suite.compare_payloads(base_payload, v2_comp_head)
@@ -966,7 +979,8 @@ label = args[args.index("--label") + 1]
 log_bytes = 8192 if "--churn" in args else 4096
 out.write_text(
     "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\\n"
-    f"{{label}},1,8,4,2,{{log_bytes}},1.500,3.250,0\\n",
+    f"{{label}},1,8,4,2,{{log_bytes}},1.500,3.250,0\\n"
+    f"{{label}},2,8,4,2,4096,0.500,2.250,0\\n",
     encoding="utf-8",
 )
 """
@@ -1089,6 +1103,14 @@ out.write_text(
             self.assertNotIn("nvme/cold_reads/t4-striped/throughput", v032_ids)
             self.assertNotIn("nvme/cold_reads/t4-qd1-4k/p50_ns", v032_ids)
             self.assertNotIn("nvme/disk_restart/64m-churn/build_ms", v032_ids)
+            base = json.loads((out_v032 / "results.json").read_text())
+            base["system"]["suite"] = "nvme"
+            head = json.loads((out_dir / "results.json").read_text())
+            summary, report = run_suite.compare_payloads(base, head)
+            self.assertGreater(summary["skipped"], 0)
+            self.assertEqual(summary["new"], 0)
+            for flag in ("repeatable --dir", "--read-bytes", "--churn"):
+                self.assertIn(f"baseline CLI lacks `{flag}`", report)
             run_suite.binary_help_text.cache_clear()
 
     def test_keep_temp_dirs_retention_rollback_and_three_way_anchor_headroom(self) -> None:
