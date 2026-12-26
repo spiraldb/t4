@@ -468,6 +468,11 @@ impl Benchmark {
         Ok(elapsed)
     }
 
+    fn finish(mut self) -> Result<()> {
+        self.out.flush()?;
+        Ok(())
+    }
+
     fn write(&mut self, row: StepRow) -> Result<()> {
         row.print();
         row.write_csv(&mut self.out, self.args.dollars_per_hour)?;
@@ -506,6 +511,5 @@ async fn main() -> Result<()> {
         Some(runs) => benchmark.run_cold(runs).await?,
         None => benchmark.run_passes().await?,
     }
-    benchmark.out.flush()?;
-    Ok(())
+    benchmark.finish()
 }

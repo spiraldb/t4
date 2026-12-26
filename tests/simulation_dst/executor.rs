@@ -1,0 +1,146 @@
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+
+use futures_util::future::BoxFuture;
+use t4::sim::Simulation;
+
+/// Minimal deterministic single-threaded cooperative executor (zero OS threads).
+pub(super) struct LocalExecutor {
+    sim: Simulation,
+}
+
+/// Reusable test waker tracking wake notifications and running an optional callback on wake.
+pub(super) struct TestWaker {
+    woken: AtomicBool,
+    on_wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl TestWaker {
+    pub(super) fn flag() -> (Arc<Self>, Waker) {
+        Self::with_callback(|| {})
+    }
+
+    pub(super) fn with_callback(on_wake: impl Fn() + Send + Sync + 'static) -> (Arc<Self>, Waker) {
+        let state = Arc::new(Self {
+            woken: AtomicBool::new(false),
+            on_wake: Box::new(on_wake),
+        });
+        let waker = Waker::from(Arc::clone(&state));
+        (state, waker)
+    }
+
+    pub(super) fn recording(
+        id: usize,
+        wakes: Arc<std::sync::Mutex<Vec<usize>>>,
+    ) -> (Arc<Self>, Waker) {
+        Self::with_callback(move || wakes.lock().unwrap().push(id))
+    }
+
+    pub(super) fn is_woken(&self) -> bool {
+        self.woken.load(Ordering::Acquire)
+    }
+
+    fn take_woken(&self) -> bool {
+        self.woken.swap(false, Ordering::AcqRel)
+    }
+
+    fn set_woken(&self) {
+        self.woken.store(true, Ordering::Release);
+    }
+}
+
+impl Wake for TestWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        (self.on_wake)();
+    }
+}
+
+impl LocalExecutor {
+    pub(super) fn new(sim: Simulation) -> Self {
+        Self { sim }
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(super) fn simulation(&self) -> &Simulation {
+        &self.sim
+    }
+
+    /// Drives a single future to completion strictly via wake notifications (never issuing an
+    /// unsolicited poll when the wake flag is clear).
+    pub(super) fn drive<F: Future + Send>(&self, future: F) -> F::Output {
+        self.drive_all(vec![Box::pin(future)])
+            .into_iter()
+            .next()
+            .expect("single future returned one output")
+    }
+
+    /// Polls all futures round-robin until all return `Poll::Pending`, then advances `sim.step()`
+    /// one operation at a time so concurrent I/Os overlap in `SimDriver`.
+    pub(super) fn drive_all<'a, T>(&self, futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
+        self.drive_all_recording(futures).0
+    }
+
+    /// Like [`Self::drive_all`], also returning the exact task-index wake order observed.
+    pub(super) fn drive_all_recording<'a, T>(
+        &self,
+        futures: Vec<BoxFuture<'a, T>>,
+    ) -> (Vec<T>, Vec<usize>) {
+        let count = futures.len();
+        let mut slots: Vec<Option<BoxFuture<'a, T>>> = futures.into_iter().map(Some).collect();
+        let mut results: Vec<Option<T>> = (0..count).map(|_| None).collect();
+        let mut remaining = count;
+        let wakes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut states = Vec::with_capacity(count);
+        let mut wakers = Vec::with_capacity(count);
+        for id in 0..count {
+            let (state, waker) = TestWaker::recording(id, Arc::clone(&wakes));
+            state.set_woken();
+            states.push(state);
+            wakers.push(waker);
+        }
+
+        for _ in 0..500_000 {
+            let mut polled_any = false;
+            for idx in 0..count {
+                if slots[idx].is_none() || !states[idx].take_woken() {
+                    continue;
+                }
+                polled_any = true;
+                let mut cx = Context::from_waker(&wakers[idx]);
+                if let Poll::Ready(out) = slots[idx].as_mut().unwrap().as_mut().poll(&mut cx) {
+                    slots[idx] = None;
+                    results[idx] = Some(out);
+                    remaining -= 1;
+                }
+            }
+            if remaining == 0 {
+                let order = std::mem::take(&mut *wakes.lock().unwrap());
+                return (results.into_iter().map(Option::unwrap).collect(), order);
+            }
+            if polled_any {
+                continue;
+            }
+            if self.sim.step() {
+                continue;
+            }
+            if let Some(deadline) = self.sim.next_timer_deadline() {
+                self.sim
+                    .advance_time(deadline.saturating_sub(self.sim.now()));
+                continue;
+            }
+            panic!(
+                "LocalExecutor stalled with {remaining} tasks left (pending_io={}, next_timer={:?})",
+                self.sim.pending_io_count(),
+                self.sim.next_timer_deadline()
+            );
+        }
+        panic!("LocalExecutor exceeded step budget");
+    }
+}
