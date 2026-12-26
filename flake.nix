@@ -150,10 +150,54 @@
 
             doCheck = true;
           });
+          deslopPleaseVersion = "0.3.0";
+          deslopPleaseArtifact =
+            {
+              x86_64-linux = {
+                target = "x86_64-unknown-linux-musl";
+                hash = "sha256-4URzzHXHB9v7J3zs68M2uojeJ0Et/FNNppskUTrJhnY=";
+              };
+              aarch64-darwin = {
+                target = "aarch64-apple-darwin";
+                hash = "sha256-WJoLxHlTASc6PVyXMjG/ntLO0JcPVZcg7rkfdX+NyEc=";
+              };
+            }
+            .${system};
+          deslop-please = pkgs.stdenvNoCC.mkDerivation {
+            pname = "deslop-please";
+            version = deslopPleaseVersion;
+
+            src = pkgs.fetchurl {
+              url = "https://github.com/deterministic-machines/deslop-please/releases/download/v${deslopPleaseVersion}/deslop-please-${deslopPleaseArtifact.target}-v${deslopPleaseVersion}.tar.gz";
+              hash = deslopPleaseArtifact.hash;
+            };
+
+            dontUnpack = true;
+            strictDeps = true;
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/bin"
+              tar -xzf "$src" -C "$out/bin" deslop-please
+              chmod +x "$out/bin/deslop-please"
+              runHook postInstall
+            '';
+          };
           ciChecks =
             let
               craneLib = (crane.mkLib pkgs).overrideToolchain ciRustToolchain;
               src = craneLib.cleanCargoSource ./.;
+              deslopSrc = pkgs.lib.cleanSourceWith {
+                src = ./.;
+                filter =
+                  path: type:
+                  let
+                    rel = pkgs.lib.removePrefix "${toString ./.}/" (toString path);
+                  in
+                  rel == ".deslop-please.allow"
+                  || pkgs.lib.hasPrefix "bench/ci" rel
+                  || (craneLib.filterCargoSources path type);
+              };
               commonArgs = {
                 inherit src;
                 strictDeps = true;
@@ -245,6 +289,25 @@
                 cargoExtraArgs = "--all";
                 doInstallCargoArtifacts = false;
               };
+              deslop =
+                pkgs.runCommand "t4-deslop"
+                  {
+                    nativeBuildInputs = [ deslop-please ];
+                  }
+                  ''
+                    cd "${deslopSrc}"
+                    deslop-please --allow .deslop-please.allow --target x86_64-unknown-linux-gnu
+                    deslop-please --allow .deslop-please.allow --target aarch64-apple-darwin
+                    deslop-please --allow .deslop-please.allow --target x86_64-pc-windows-msvc
+                    deslop-please --allow .deslop-please.allow --no-default-features
+                    deslop-please --allow .deslop-please.allow --features simulation
+                    deslop-please --allow .deslop-please.allow --features shuttle
+                    deslop-please --allow .deslop-please.allow --all-features
+                    deslop-please --allow .deslop-please.allow --target x86_64-pc-windows-msvc --all-features
+                    RUSTFLAGS="--cfg loom" deslop-please --allow .deslop-please.allow --no-default-features
+                    RUSTFLAGS="--cfg t4_simulated" deslop-please --allow .deslop-please.allow --all-features
+                    touch "$out"
+                  '';
               clippy = craneLib.cargoClippy (
                 checkArgs
                 // {
@@ -413,13 +476,14 @@
           checks = ciChecks;
 
           packages = ciChecks // {
-            inherit verus verusfmt;
+            inherit deslop-please verus verusfmt;
           };
 
           # The root crate's checks only; benchmark and editor tools stay below.
           devShells.ci = pkgs.mkShell {
             packages = [
               ciRustToolchain
+              deslop-please
               verus
             ];
           };
@@ -438,6 +502,7 @@
               pkgs.cargo-fuzz
               llvmPackages.llvm
               pkgs.cargo-binutils
+              deslop-please
               verus
               verusfmt
               # fio, for the drives' baseline (doc/04); Python for plots.
