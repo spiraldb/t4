@@ -255,17 +255,19 @@
                 }
               );
 
-              # bench (with query-bench), ephyra and fuzz compile nowhere else in CI. Type-checked only, but for
-              # ephyra's tests: a fixed seed, so that a PR fails on its own changes, for two or three minutes.
+              # Type-checks bench (including query-bench), ephyra, and fuzz, and runs query-bench,
+              # t4's Linux non-io_uring GenericIoDriver tests, and ephyra's fixed-seed suite.
               workspaceArgs = commonArgs // {
                 pname = "t4-workspace";
                 cargoExtraArgs = "--locked --offline --workspace --all-features";
-                # bindgen's libclang and C headers, for bench's Vortex (vortex-io's custom-labels).
+                # Provides libclang and C headers for workspace C/FFI build scripts.
                 nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
                 doCheck = false;
                 buildPhaseCargoCommand = ''
                   cargoWithProfile check --locked --offline --workspace --all-targets --all-features
+                  cargoWithProfile test --locked --offline --package t4-bench --features query-bench --all-targets
                   cargoWithProfile check --locked --offline --package t4 --no-default-features --features object-store --all-targets
+                  cargoWithProfile test --locked --offline --package t4 --no-default-features --features object-store --lib
                   RUSTFLAGS="--cfg t4_simulated" cargoWithProfile check --locked --offline --package t4-fuzz --bins
                   EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargoWithProfile test --locked --offline --package t4-ephyra
                 '';
@@ -445,6 +447,7 @@
                       || rel == ".github/workflows/benchmarks.yml"
                       || rel == ".github/workflows/benchmarks-trigger.yml"
                       || pkgs.lib.hasPrefix "bench/ci" rel
+                      || pkgs.lib.hasPrefix "bench/baselines" rel
                       || (craneLib.filterCargoSources path type);
                   };
                   cargoArtifacts = benchSmokeArtifacts;

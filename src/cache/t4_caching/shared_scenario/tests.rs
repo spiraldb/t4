@@ -9,6 +9,30 @@ fn whole(file: usize) -> ScenarioRead {
     ScenarioRead::new(file, None)
 }
 
+#[test]
+fn on_disk_working_set_above_disk_tier_evicts_below_combined_capacity() {
+    // Disk-only admission stores zero blocks in RAM, so 3 blocks on a (4 RAM, 2 disk) cache must
+    // evict and refetch even though 3 <= 4 + 2.
+    SharedScenario::new(
+        SharedSettings::new(2).with_tiers(4, 2).on_disk(),
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(3 * MIB),
+            },
+            Read {
+                process: 0,
+                read: whole(0),
+            },
+            Read {
+                process: 1,
+                read: whole(0),
+            },
+        ],
+    )
+    .check();
+}
+
 fn bounded(file: usize, range: std::ops::Range<u64>) -> ScenarioRead {
     ScenarioRead::new(file, Some(GetRange::Bounded(range)))
 }
@@ -397,11 +421,13 @@ fn witnessed_version_watermark_forbids_stale_regression_on_subsequent_reads() {
     let v1 = model.write(0, 1, Some(64)).unwrap();
     let v2 = model.write(0, 3, Some(128)).unwrap();
     let ans_v1 = Answer::Bytes {
+        size: v1.content().size(),
         range: 0..64,
         bytes: v1.bytes().clone(),
         e_tag: Some("e1".into()),
     };
     let ans_v2 = Answer::Bytes {
+        size: v2.content().size(),
         range: 0..128,
         bytes: v2.bytes().clone(),
         e_tag: Some("e2".into()),
@@ -426,6 +452,7 @@ fn witnessed_version_watermark_forbids_stale_regression_on_subsequent_reads() {
     assert_eq!(model.witnessed_step(0, 6, &Answer::NotFound, None), Some(5));
     let v3 = model.write(0, 7, Some(96)).unwrap();
     let ans_v3 = Answer::Bytes {
+        size: v3.content().size(),
         range: 0..96,
         bytes: v3.bytes().clone(),
         e_tag: Some("e3".into()),
@@ -646,69 +673,12 @@ fn tiny_path_tables_survive_pipelined_reads_and_takeover() {
     }
 }
 
-impl SharedScenario {
-    fn arbitrary(u: &mut arbtest::arbitrary::Unstructured<'_>) -> arbtest::arbitrary::Result<Self> {
-        let processes = u.int_in_range(2..=3)?;
-        let mut settings = SharedSettings::new(processes)
-            .with_tiers(4, 4)
-            .with_max_tracked_paths(u.int_in_range(1..=2)?)
-            .with_region_bytes(8 * crate::PAGE_SIZE_U64);
-        if u.arbitrary()? {
-            settings = settings.coalescing_frames();
-        }
-        if u.arbitrary()? {
-            settings = settings.on_disk();
-        }
-        let mut operations = Vec::new();
-        for file in 0..Model::FILES {
-            operations.push(WriteBehind {
-                file,
-                size: Some(u.int_in_range(32..=256)?),
-            });
-        }
-        for _ in 0..u.int_in_range(5..=12)? {
-            let process = u.choose_index(processes)?;
-            let file = u.choose_index(Model::FILES)?;
-            let read = whole(file);
-            operations.push(match u.choose_index(16)? {
-                0..=2 => Read { process, read },
-                3 | 4 => ReadAtOnce {
-                    process,
-                    reads: vec![read, whole(u.choose_index(Model::FILES)?)],
-                },
-                5 | 6 => Spawn { process, read },
-                7 => GiveUp {
-                    process,
-                    read,
-                    polls: u.int_in_range(1..=3)?,
-                },
-                8 => Join,
-                9 => WriteBehind {
-                    file,
-                    size: Some(u.int_in_range(32..=256)?),
-                },
-                10 => Write {
-                    process,
-                    file,
-                    size: u.arbitrary::<bool>()?.then_some(128),
-                },
-                11 => Forget { process, file },
-                12 => Kill { process: 0 },
-                13 => Restart { process },
-                14 => HoldGets { process },
-                _ => Tick,
-            });
-        }
-        Ok(Self::new(settings, operations))
-    }
-}
-
 #[test]
 fn arbtest_shared_schedules() {
     let check = |seed| {
         arbtest::arbtest(|u| {
             let schedule = u.arbitrary()?;
-            let scenario = SharedScenario::arbitrary(u)?;
+            let scenario = SharedScenario::compact(u)?;
             crate::io::test_schedule::TestSchedule::check_with_default_seeds(
                 &[schedule],
                 1,
@@ -724,6 +694,25 @@ fn arbtest_shared_schedules() {
     // Keep the seed sequence independent of machine speed. The low word sets the input size.
     for count in 1..=110_u32 {
         check(u64::from(count.wrapping_mul(0x9e37_79b9)) << 32 | 128);
+    }
+}
+
+#[test]
+fn arbtest_general_shared_scenarios() {
+    for count in 1..=32_u32 {
+        let seed = u64::from(count.wrapping_mul(0x85eb_ca6b)) << 32 | 128;
+        arbtest::arbtest(|u| {
+            let schedule = u.arbitrary()?;
+            let scenario: SharedScenario = u.arbitrary()?;
+            crate::io::test_schedule::TestSchedule::check_with_default_seeds(
+                &[schedule],
+                1,
+                move || scenario.play(),
+            );
+            Ok(())
+        })
+        .seed(seed)
+        .run();
     }
 }
 
@@ -751,4 +740,39 @@ fn three_processes_start_before_the_virtual_deadline() {
         );
         crate::io::test_schedule::TestSchedule::fuzzed(seed, move || scenario.play());
     }
+}
+
+#[test]
+fn growth_requires_a_refresh_across_the_old_eof() {
+    let mut model = Model::default();
+    let old = model.write(0, 1, Some(4096)).unwrap();
+    let new = model.write(0, 3, Some(8192)).unwrap();
+    let answer = |version: &model::Version| Answer::Bytes {
+        size: version.content().size(),
+        range: 0..version.content().size(),
+        bytes: version.bytes().clone(),
+        e_tag: None,
+    };
+    let mixed = Answer::Bytes {
+        size: old.content().size(),
+        range: 0..4096,
+        bytes: new.bytes().slice(..4096),
+        e_tag: None,
+    };
+    let prefix = GetRange::Bounded(0..4096);
+    assert!(!model.allows(0, 0, 1, 4, Some(&prefix), &mixed, Some(new.content())));
+    let read = GetRange::Bounded(0..8192);
+    assert!(!model.allows(0, 0, 1, 4, Some(&read), &answer(&old), None));
+    assert!(model.allows(0, 0, 1, 4, Some(&read), &answer(&new), None));
+    assert!(model.allows(0, 0, 1, 2, Some(&read), &answer(&old), None));
+    assert!(model.allows(0, 0, 1, 4, Some(&prefix), &answer(&old), None));
+    assert!(!model.allows(
+        0,
+        0,
+        1,
+        4,
+        Some(&GetRange::Offset(4096)),
+        &Answer::InvalidRange,
+        None
+    ));
 }

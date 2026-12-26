@@ -70,6 +70,7 @@ impl CacheInspector for NoopCacheInspector {
 struct PathReadResult {
     outcome: ReadOutcome<Bytes>,
     observed_etag: Option<String>,
+    observed_size: Option<u64>,
     not_found: bool,
 }
 
@@ -130,6 +131,7 @@ impl StoreAdapter {
         PathReadResult {
             outcome: Self::classify_error(error),
             observed_etag: None,
+            observed_size: None,
             not_found: matches!(error, object_store::Error::NotFound { .. }),
         }
     }
@@ -138,11 +140,13 @@ impl StoreAdapter {
         match result {
             Ok(got) => {
                 let observed_etag = got.meta.e_tag.clone();
+                let observed_size = Some(got.meta.size);
                 let range = got.range.clone();
                 match got.bytes().await {
                     Ok(bytes) => PathReadResult {
                         outcome: ReadOutcome::Bytes { range, bytes },
                         observed_etag,
+                        observed_size,
                         not_found: false,
                     },
                     Err(error) => Self::failed_read(&error),
@@ -167,6 +171,7 @@ impl StoreAdapter {
                             bytes,
                         },
                         observed_etag: None,
+                        observed_size: None,
                         not_found: false,
                     }
                 }
@@ -220,6 +225,9 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             pinned: Vec::new(),
             _inspector: PhantomData,
         };
+        harness
+            .model
+            .set_log_slot(harness.config.disk_files().primary());
         harness.build().expect("T4Caching builds");
         harness
     }
@@ -466,13 +474,16 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     }
                     Err(error) => {
                         assert!(
+                            matches!(error, object_store::Error::NotFound { .. }),
+                            "{file:?}: head returned unexpected error ({error:?}), the model {:?}",
+                            self.model.file(file)
+                        );
+                        assert!(
                             self.model.allows_head_size(file, None),
                             "{file:?}: head failed ({error:?}), the model {:?}",
                             self.model.file(file)
                         );
-                        if matches!(error, object_store::Error::NotFound { .. }) {
-                            self.model.observe_not_found(file);
-                        }
+                        self.model.observe_not_found(file);
                     }
                 }
             }
@@ -512,7 +523,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     self.config.set_disk_files(on.clone());
                 }
                 self.build().unwrap();
-                self.model.restart();
+                self.model.restart_on(self.config.disk_files().primary());
             }
             Op::GetAtOnce(ref reads) => {
                 let results = join_all(
@@ -544,9 +555,20 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 "{read:?} returned disallowed ETag {e_tag}; the model: {:?}",
                 self.model.file(read.file())
             );
-            let version = self.model.version(&read.file().path_str(), e_tag);
+            let version = self
+                .model
+                .version(&read.file().path_str(), e_tag)
+                .expect("allowed ETag must have a recorded version");
+            if let Some(size) = result.observed_size {
+                assert_eq!(
+                    size,
+                    version.size(),
+                    "{read:?} meta.size {size} disagrees with returned ETag {e_tag} size {}",
+                    version.size()
+                );
+            }
             assert!(
-                result.outcome.matches(version, read.range()),
+                result.outcome.matches(Some(version), read.range()),
                 "{read:?} bytes disagree with returned ETag {e_tag}"
             );
         }
@@ -598,13 +620,16 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     }
                     Err(error) => {
                         assert!(
-                            self.model.file(file).current().is_none(),
-                            "open failed for existing {file:?}; model={:?}",
+                            matches!(error, object_store::Error::NotFound { .. }),
+                            "open returned unexpected error ({error:?}) for {file:?}; model={:?}",
                             self.model.file(file)
                         );
-                        if matches!(error, object_store::Error::NotFound { .. }) {
-                            self.model.observe_not_found(file);
-                        }
+                        assert!(
+                            self.model.allows_head_size(file, None),
+                            "open failed NotFound for existing {file:?}; model={:?}",
+                            self.model.file(file)
+                        );
+                        self.model.observe_not_found(file);
                     }
                 }
             }

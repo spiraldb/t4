@@ -56,6 +56,7 @@ impl fmt::Debug for Version {
 #[derive(PartialEq, Eq)]
 pub(super) enum Answer {
     Bytes {
+        size: u64,
         range: Range<u64>,
         bytes: Bytes,
         e_tag: Option<String>,
@@ -84,8 +85,17 @@ impl Answer {
             Some(asked) => asked.as_range(size),
         };
         match (self, range) {
-            (Self::Bytes { range, bytes, .. }, Ok(expected)) => {
-                *range == expected
+            (
+                Self::Bytes {
+                    size: reported,
+                    range,
+                    bytes,
+                    ..
+                },
+                Ok(expected),
+            ) => {
+                *reported == size
+                    && *range == expected
                     && version.bytes[range.start as usize..range.end as usize] == bytes[..]
             }
             (Self::InvalidRange, Err(_)) => true,
@@ -98,11 +108,13 @@ impl fmt::Debug for Answer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bytes {
+                size,
                 range,
                 bytes,
                 e_tag,
             } => f
                 .debug_struct("Bytes")
+                .field("size", size)
                 .field("range", range)
                 .field("e_tag", e_tag)
                 .field("head", &&bytes[..bytes.len().min(16)])
@@ -177,14 +189,28 @@ impl Model {
         let current_at = |step: usize| versions.iter().rposition(|written| written.step <= step);
         let floor_step = built.max(witnessed);
         let since_floor = current_at(floor_step).unwrap_or(0);
-        let known = versions[since_floor..]
+        // A range past a cached EOF forces a refresh. Only a version current
+        // during the read can justify a short result or a range error.
+        let at_start = current_at(started);
+        let known = versions
             .iter()
-            .filter_map(|written| written.version.as_ref())
-            .any(|version| {
-                (observed_content.is_none() || observed_content == Some(version.content()))
+            .enumerate()
+            .skip(since_floor)
+            .any(|(index, written)| {
+                let Some(version) = &written.version else {
+                    return false;
+                };
+                let size = version.content.size;
+                let needs_refresh = match asked {
+                    Some(GetRange::Bounded(range)) => !range.is_empty() && range.end > size,
+                    Some(GetRange::Offset(start)) => *start >= size,
+                    _ => false,
+                };
+                (!needs_refresh || index >= at_start.unwrap_or(0))
+                    && observed_content.is_none_or(|content| content == version.content())
                     && answer.is_of(Some(version), asked)
             });
-        let gone = match current_at(started) {
+        let gone = match at_start {
             None => true,
             Some(at) => versions[at..]
                 .iter()

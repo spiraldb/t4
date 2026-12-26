@@ -34,9 +34,10 @@ pub struct FileState {
     stale: Vec<StaleVersion>,
     /// Every `(e_tag, size)` ever bound on this logical file.
     known_versions: HashSet<(String, u64)>,
-    /// Versions `(e_tag, size)` retired by a local adapter mutation (`put`, `delete`, `copy`,
-    /// `rename`) since the last cache restart and not subsequently re-established in the store.
-    locally_retired: HashSet<(String, u64)>,
+    /// Per-log-slot local retirements across same-boot restarts; switching to a distinct disk
+    /// file-set (`log_slot`) isolates retirements that never touched that log, while a new store
+    /// observation clears the retirement across all slots.
+    locally_retired_by_slot: HashMap<u64, HashSet<(String, u64)>>,
 }
 
 impl FileState {
@@ -52,8 +53,10 @@ impl FileState {
         self.observed_by_cache
     }
 
-    pub fn is_locally_retired(&self, e_tag: &str, size: u64) -> bool {
-        self.locally_retired.contains(&(e_tag.to_owned(), size))
+    pub fn is_locally_retired_on(&self, log_slot: u64, e_tag: &str, size: u64) -> bool {
+        self.locally_retired_by_slot
+            .get(&log_slot)
+            .is_some_and(|retired| retired.contains(&(e_tag.to_owned(), size)))
     }
 
     pub fn stale(&self) -> &[StaleVersion] {
@@ -65,10 +68,14 @@ impl FileState {
         self.observed_by_cache = false;
     }
 
-    fn retire_local(&mut self) {
+    fn retire_local_on(&mut self, log_slot: u64) {
         self.forget_cached();
-        self.locally_retired
-            .extend(self.known_versions.iter().cloned());
+        if !self.known_versions.is_empty() {
+            self.locally_retired_by_slot
+                .entry(log_slot)
+                .or_default()
+                .extend(self.known_versions.iter().cloned());
+        }
     }
 
     pub fn stale_etags(&self) -> impl Iterator<Item = &str> + '_ {
@@ -114,6 +121,7 @@ impl FileState {
 pub struct ReferenceStore {
     files: [FileState; FileName::COUNT],
     next_content_id: u64,
+    active_log_slot: u64,
     /// Every committed version ever observed in the backing store, keyed by `(path, e_tag)`.
     versions: HashMap<(String, String), ObjectContent>,
 }
@@ -140,11 +148,18 @@ impl ReferenceStore {
             .map(|(index, state)| (FileName::new(index), state))
     }
 
+    /// Sets the active persistence log slot (`0` by default) before mutations or restarts.
+    pub fn set_log_slot(&mut self, log_slot: u64) {
+        self.active_log_slot = log_slot;
+    }
+
     /// Records a write performed through `T4Caching`: invalidates all stale versions and ETags
-    /// for `file` and marks prior versions as locally retired until re-established.
+    /// for `file` and marks prior versions as locally retired on the active log slot until
+    /// re-established in the backing store.
     pub fn write_through(&mut self, file: FileName, content: Option<ObjectContent>) {
+        let log_slot = self.active_log_slot;
         let state = &mut self.files[file.index()];
-        state.retire_local();
+        state.retire_local_on(log_slot);
         state.current = content;
         state.current_etag = None;
     }
@@ -217,24 +232,24 @@ impl ReferenceStore {
         let Some(current) = state.current else {
             return;
         };
+        if !outcome.matches(Some(current), request.range()) {
+            return;
+        }
         state.observed_by_cache = true;
         match outcome {
             ReadOutcome::Bytes { .. } => {
-                if outcome.matches(Some(current), request.range())
-                    && !state.stale.iter().any(|stale| {
-                        !request.range().crosses_eof(stale.content.size())
-                            && outcome.matches(Some(stale.content), request.range())
-                    })
-                {
+                if !state.stale.iter().any(|stale| {
+                    !request.range().crosses_eof(stale.content.size())
+                        && outcome.matches(Some(stale.content), request.range())
+                }) {
                     state.stale.clear();
                 }
             }
             ReadOutcome::InvalidRange
-                if outcome.matches(Some(current), request.range())
-                    && state
-                        .stale
-                        .iter()
-                        .all(|stale| request.range().crosses_eof(stale.content.size())) =>
+                if state
+                    .stale
+                    .iter()
+                    .all(|stale| request.range().crosses_eof(stale.content.size())) =>
             {
                 state.stale.clear();
             }
@@ -277,30 +292,35 @@ impl ReferenceStore {
         succeeded == expected_ok
     }
 
-    /// Records a cache restart or rebuild: clears stale versions, cache observations, and local
-    /// retirements for every path because a fresh `KnownFiles` starts empty.
+    /// A same-boot restart drops observations while preserving retirements on the active log slot.
     pub fn restart(&mut self) {
+        self.restart_on(self.active_log_slot);
+    }
+
+    /// Rebuilds the cache attached to `log_slot`, dropping in-memory observations and scoping
+    /// local-retirement checks to `log_slot`.
+    pub fn restart_on(&mut self, log_slot: u64) {
+        self.active_log_slot = log_slot;
         for state in &mut self.files {
-            state.stale.clear();
-            state.observed_by_cache = false;
-            state.locally_retired.clear();
+            state.forget_cached();
         }
     }
 
     /// Associates the backing store's `e_tag` with `file`'s currently committed version.
     ///
     /// If `(e_tag, size)` was previously retired by a local mutation and is now re-established in
-    /// the backing store, clears its local retirement entry.
+    /// the backing store, clears its local retirement entry across every log slot.
     pub fn bind_current_etag(&mut self, file: FileName, e_tag: impl Into<String>) {
         let e_tag = e_tag.into();
         if let Some(content) = self.files[file.index()].current {
             self.versions
                 .insert((file.path_str(), e_tag.clone()), content);
             let state = &mut self.files[file.index()];
-            state.known_versions.insert((e_tag.clone(), content.size()));
-            state
-                .locally_retired
-                .remove(&(e_tag.clone(), content.size()));
+            let key = (e_tag.clone(), content.size());
+            state.known_versions.insert(key.clone());
+            for retired in state.locally_retired_by_slot.values_mut() {
+                retired.remove(&key);
+            }
             state.current_etag = Some(e_tag);
         }
     }
@@ -334,7 +354,9 @@ impl ReferenceStore {
     ) -> Option<Vec<u8>> {
         let path = std::str::from_utf8(path).ok()?;
         if let Some(file) = FileName::from_path_str(path)
-            && self.file(file).is_locally_retired(e_tag, size)
+            && self
+                .file(file)
+                .is_locally_retired_on(self.active_log_slot, e_tag, size)
         {
             return None;
         }
@@ -395,7 +417,7 @@ impl ReferenceStore {
             return matches!(outcome, ReadOutcome::InvalidRange);
         }
         let state = self.file(file);
-        if state.is_locally_retired(e_tag, pinned.size()) {
+        if state.is_locally_retired_on(self.active_log_slot, e_tag, pinned.size()) {
             return matches!(outcome, ReadOutcome::Precondition | ReadOutcome::NotFound);
         }
         if outcome.matches(Some(pinned), range) {
@@ -425,7 +447,10 @@ impl ReferenceStore {
         let Some(pinned) = self.version(&file.path_str(), e_tag) else {
             return false;
         };
-        if self.file(file).is_locally_retired(e_tag, pinned.size()) {
+        if self
+            .file(file)
+            .is_locally_retired_on(self.active_log_slot, e_tag, pinned.size())
+        {
             return false;
         }
         let Some(resolved) = ByteRange::Bounded(range).resolve(pinned.size()) else {
