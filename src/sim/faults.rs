@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::io;
 
+use super::LogAppendFault;
+
 /// Controls the order in which pending simulated async disk I/Os complete when stepped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IoCompletionOrder {
@@ -57,12 +59,6 @@ pub(crate) enum ChunkReadFault {
 pub(crate) enum ChunkWriteFault {
     Error(io::ErrorKind),
     ShortWrite(usize),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum LogAppendFault {
-    Error(io::ErrorKind),
-    Tear(usize),
 }
 
 #[derive(Debug, Default)]

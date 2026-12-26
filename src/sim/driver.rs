@@ -2,18 +2,42 @@
 //! with configurable completion ordering and fault injection.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::SimCore;
-use super::faults::{ChunkReadFault, ChunkWriteFault};
-use crate::io::backend_loop::{CompletionEvent, IoDriver, SubmissionEntry};
+use super::faults::{ChunkReadFault, ChunkWriteFault, FaultQueue};
+use crate::io::backend_loop::{AbortableDriver, CompletionEvent, IoDriver, SubmissionEntry};
 use crate::io::error::{Error, Result};
 use crate::io::file_system::SimOpenFile;
 use crate::io::io_task::{FilePosition, WorkerRequest};
 use crate::io::sync::mpsc;
 
-pub(crate) struct SimDriver {
-    core: Arc<SimCore>,
+/// All drivers on one host share a fault queue and a submission sequence.
+pub(super) struct SimIoState {
+    faults: Mutex<FaultQueue>,
+    next_submission_seq: AtomicU64,
+}
+
+impl SimIoState {
+    pub(super) fn new() -> Self {
+        Self {
+            faults: Mutex::new(FaultQueue::default()),
+            next_submission_seq: AtomicU64::new(1),
+        }
+    }
+
+    pub(super) fn reserve_submission_seqs(&self, count: usize) -> u64 {
+        self.next_submission_seq
+            .fetch_add(count as u64, Ordering::AcqRel)
+    }
+
+    pub(super) fn faults(&self) -> MutexGuard<'_, FaultQueue> {
+        self.faults.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub(super) struct SimDriver {
+    io: Arc<SimIoState>,
     files: Vec<SimOpenFile>,
     queue_depth: usize,
     inflight: Vec<SimInflightOp>,
@@ -26,9 +50,9 @@ struct SimInflightOp {
 }
 
 impl SimDriver {
-    pub(crate) fn new(core: Arc<SimCore>, files: Vec<SimOpenFile>, queue_depth: usize) -> Self {
+    pub(super) fn new(io: Arc<SimIoState>, files: Vec<SimOpenFile>, queue_depth: usize) -> Self {
         Self {
-            core,
+            io,
             files,
             queue_depth,
             inflight: Vec::new(),
@@ -36,12 +60,12 @@ impl SimDriver {
         }
     }
 
-    pub(crate) fn inflight_seqs(&self) -> Vec<u64> {
+    pub(super) fn inflight_seqs(&self) -> Vec<u64> {
         self.inflight.iter().map(|op| op.submission_seq).collect()
     }
 
     /// Executes the single in-flight operation at `index` and queues its completion event.
-    pub(crate) fn execute_at(&mut self, index: usize) -> bool {
+    pub(super) fn execute_at(&mut self, index: usize) -> bool {
         if index >= self.inflight.len() {
             return false;
         }
@@ -54,15 +78,6 @@ impl SimDriver {
         true
     }
 
-    /// Discards all unexecuted operations and returns their `user_data` tags ordered by
-    /// `submission_seq` so `BackendLoop::abort_all` fails in-flight requests deterministically.
-    pub(crate) fn discard_all(&mut self) -> Vec<u64> {
-        self.completions.clear();
-        let mut ops = std::mem::take(&mut self.inflight);
-        ops.sort_unstable_by_key(|op| op.submission_seq);
-        ops.into_iter().map(|op| op.entry.user_data()).collect()
-    }
-
     fn complete_op(&self, entry: &SubmissionEntry) -> i32 {
         let file = &self.files[entry.position().file() as usize];
         if let Err(err) = file.check_active() {
@@ -70,9 +85,9 @@ impl SimDriver {
         }
         match *entry {
             SubmissionEntry::Read { buf_len, .. } => {
-                let max_bytes = match self.core.faults().take_chunk_read() {
+                let max_bytes = match self.io.faults().take_chunk_read() {
                     Some(ChunkReadFault::Error(kind)) => {
-                        return -CompletionEvent::raw_os_error(kind);
+                        return -Error::raw_os_error(kind);
                     }
                     Some(ChunkReadFault::ShortRead(max_bytes)) => max_bytes,
                     None => buf_len as usize,
@@ -80,7 +95,7 @@ impl SimDriver {
                 // SAFETY: `BackendLoop` owns the read buffer until this completion is reaped.
                 let done = unsafe { entry.execute_in_memory(file, Some(max_bytes)) };
                 if let Ok(n) = done {
-                    self.core.faults().record_chunk_read(n);
+                    self.io.faults().record_chunk_read(n);
                 }
                 CompletionEvent::encode_io_result(done)
             }
@@ -90,9 +105,9 @@ impl SimDriver {
                 at,
                 ..
             } => {
-                let done = match self.core.faults().take_chunk_write() {
+                let done = match self.io.faults().take_chunk_write() {
                     Some(ChunkWriteFault::Error(kind)) => {
-                        return -CompletionEvent::raw_os_error(kind);
+                        return -Error::raw_os_error(kind);
                     }
                     Some(ChunkWriteFault::ShortWrite(max_bytes)) => {
                         // SAFETY: `BackendLoop` owns the write buffer until this completion is reaped.
@@ -111,7 +126,7 @@ impl SimDriver {
                     }
                 };
                 if let Ok(n) = done {
-                    self.core.faults().record_chunk_write(n);
+                    self.io.faults().record_chunk_write(n);
                 }
                 CompletionEvent::encode_io_result(done)
             }
@@ -124,6 +139,15 @@ impl SimDriver {
             .ok_or(Error::InvalidArgument(
                 "an I/O names a file the worker hasn't",
             ))
+    }
+}
+
+impl AbortableDriver for SimDriver {
+    fn discard_all(&mut self) -> Vec<u64> {
+        self.completions.clear();
+        let mut ops = std::mem::take(&mut self.inflight);
+        ops.sort_unstable_by_key(|op| op.submission_seq);
+        ops.into_iter().map(|op| op.entry.user_data()).collect()
     }
 }
 
@@ -147,7 +171,7 @@ impl IoDriver for SimDriver {
         let submission_seq = if submission_seq != 0 {
             submission_seq
         } else {
-            self.core.reserve_submission_seqs(1)
+            self.io.reserve_submission_seqs(1)
         };
         self.inflight.push(SimInflightOp {
             submission_seq,
@@ -184,7 +208,6 @@ mod tests {
     use super::*;
     use crate::io::aligned_buf::AlignedBuf;
     use crate::io::backend_loop::BackendLoop;
-    use crate::io::file_system::FileSystem;
     use crate::io::io_task::{FileWriteTask, PageWrite};
     use crate::io::io_worker::IoWorker;
     use crate::sim::Simulation;
@@ -202,7 +225,11 @@ mod tests {
         let sim = Simulation::manual(17);
         let fs = sim.file_system();
         let file = fs.open_cache_file(Path::new("mixed.cache"), false).unwrap();
-        let driver = SimDriver::new(Arc::clone(sim.core()), vec![file.into_sim().unwrap()], 3);
+        let driver = SimDriver::new(
+            Arc::clone(&sim.core().io),
+            vec![file.into_sim().unwrap()],
+            3,
+        );
         let (tx, rx) = mpsc::channel();
         let mut backend = BackendLoop::new(3, rx, driver);
         assert_eq!(backend.driver_mut().unsubmitted(), 0);
@@ -251,13 +278,13 @@ mod tests {
     #[test]
     fn raw_pointer_writes_short_transfers_sparse_reads_and_discard_are_sound() {
         let sim = Simulation::manual(31);
-        let fs = FileSystem::from_sim(Arc::clone(sim.core().disk_arc()), Arc::clone(sim.core()));
+        let fs = sim.file_system();
         let file = fs
             .open_cache_file(Path::new("driver.cache"), true)
             .unwrap()
             .into_sim()
             .unwrap();
-        let mut driver = SimDriver::new(Arc::clone(sim.core()), vec![file], 4);
+        let mut driver = SimDriver::new(Arc::clone(&sim.core().io), vec![file], 4);
         assert!(driver.is_direct_io(0));
         assert!(!driver.is_direct_io(9));
         assert_eq!(driver.available_submission_slots(), 4);
@@ -395,5 +422,161 @@ mod tests {
             )
             .unwrap();
         assert_eq!(driver.discard_all(), vec![30, 31]);
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn unaligned_direct_io_short_read_returns_eof_instead_of_einval() {
+        use pollster::block_on;
+
+        let sim = Simulation::new(42);
+        let fs = sim.file_system();
+
+        // 1. 137-byte direct-I/O file read with 4096-byte page returns 137 bytes / UnexpectedEof.
+        let short_path = Path::new("cr-d-42-direct-137");
+        drop(
+            fs.write_and_open_read_append(short_path, &[0x5a; 137])
+                .unwrap(),
+        );
+        let short_file = fs.open_cache_file(short_path, true).unwrap();
+
+        // 2. 4233-byte (4096 + 137) direct-I/O file read with 8192-byte buffer resumes the
+        //    first aligned page and stops cleanly after the 137-byte unaligned tail.
+        let tail_path = Path::new("cr-d-42-direct-4233");
+        let tail_expected: Vec<u8> = (0..(PAGE_SIZE + 137)).map(|i| (i % 251) as u8).collect();
+        drop(
+            fs.write_and_open_read_append(tail_path, &tail_expected)
+                .unwrap(),
+        );
+        let tail_file = fs.open_cache_file(tail_path, true).unwrap();
+
+        let worker =
+            IoWorker::new(NonZeroU32::new(2).unwrap(), vec![short_file, tail_file]).unwrap();
+
+        let buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        let (read_buf, n) = block_on(worker.read_at(buf, FilePosition::new(0, 0)).unwrap())
+            .expect("direct read at unaligned EOF must return byte count, not EINVAL");
+        assert_eq!(n, 137);
+        assert_eq!(&read_buf.as_slice()[..137], &[0x5a; 137]);
+
+        let exact_buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        let err = block_on(worker.read_exact_at(exact_buf, FilePosition::new(0, 0))).unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof, got {err:?}"
+        );
+
+        let two_pages = NonZeroU32::new(2 * PAGE_SIZE as u32).unwrap();
+        let multi_buf = AlignedBuf::new_zeroed(two_pages).unwrap();
+        let (multi_buf, multi_n) =
+            block_on(worker.read_at(multi_buf, FilePosition::new(1, 0)).unwrap()).unwrap();
+        assert_eq!(multi_n, PAGE_SIZE + 137);
+        assert_eq!(&multi_buf.as_slice()[..multi_n], tail_expected.as_slice());
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn short_transfers_respect_buffered_vs_direct_io_file_mode() {
+        use pollster::block_on;
+
+        let sim = Simulation::new(60);
+        let fs = sim.file_system();
+        let buffered_path = Path::new("cr-d-60-buffered");
+        drop(
+            fs.write_and_open_read_append(buffered_path, &[0x5a; PAGE_SIZE])
+                .unwrap(),
+        );
+        let buffered = fs.open_cache_file(buffered_path, false).unwrap();
+        let direct_path = Path::new("cr-d-60-direct");
+        let direct = fs.open_cache_file(direct_path, true).unwrap();
+        let worker = IoWorker::new(NonZeroU32::new(2).unwrap(), vec![buffered, direct]).unwrap();
+
+        // 1. A positive unaligned short read on a buffered (`direct_io = false`) file must
+        //    resubmit and finish reading the remaining bytes instead of returning `UnexpectedEof`.
+        sim.short_read_next_chunk(137);
+        let buf = block_on(worker.read_exact_at(
+            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
+            FilePosition::new(0, 0),
+        ))
+        .expect("buffered short read must resume to full 4 KiB page");
+        assert_eq!(buf.as_slice(), &[0x5a; PAGE_SIZE]);
+
+        // 2. A positive unaligned short write on a direct (`direct_io = true`) file cannot
+        //    resubmit an unaligned tail under `O_DIRECT` and must fail with `WriteZero` rather
+        //    than submitting an invalid unaligned SQE (`EINVAL`).
+        sim.short_write_next_chunk(137);
+        let mut page = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        page.as_mut_slice().fill(0x42);
+        let err = block_on(
+            worker
+                .write(vec![PageWrite {
+                    buf: page,
+                    at: FilePosition::new(1, PAGE_SIZE as u64),
+                }])
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::WriteZero),
+            "expected WriteZero on unaligned O_DIRECT short write, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn multi_page_write_reserves_disjoint_submission_sequences_under_lifo() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let sim = Simulation::manual(88);
+        sim.set_completion_order(crate::sim::IoCompletionOrder::Lifo);
+        let fs = sim.file_system();
+        let file = fs.open_cache_file(Path::new("seq.cache"), false).unwrap();
+        let worker = IoWorker::new(NonZeroU32::new(4).unwrap(), vec![file]).unwrap();
+
+        let mut first = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        first.as_mut_slice().fill(0x11);
+        let mut first_b = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        first_b.as_mut_slice().fill(0x22);
+        let mut second = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+        second.as_mut_slice().fill(0x33);
+
+        // Two-page write reserves seqs `(1, 2)`, so the subsequent single-page write at the
+        // overlapping offset `PAGE_SIZE_U64` must receive seq `3 > 2` (completing first under Lifo,
+        // leaving `0x22` as the final byte value once seq `2` runs last).
+        let mut w1 = std::pin::pin!(
+            worker
+                .write(vec![
+                    PageWrite {
+                        buf: first,
+                        at: FilePosition::new(0, 0),
+                    },
+                    PageWrite {
+                        buf: first_b,
+                        at: FilePosition::new(0, PAGE_SIZE_U64),
+                    },
+                ])
+                .unwrap()
+        );
+        let mut w2 = std::pin::pin!(
+            worker
+                .write(vec![PageWrite {
+                    buf: second,
+                    at: FilePosition::new(0, PAGE_SIZE_U64),
+                }])
+                .unwrap()
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(w1.as_mut().poll(&mut cx).is_pending());
+        assert!(w2.as_mut().poll(&mut cx).is_pending());
+
+        // Step 1 under Lifo executes seq 3 (`w2`), completing `w2` while `w1` remains pending.
+        assert!(sim.step());
+        assert!(matches!(w2.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        assert!(w1.as_mut().poll(&mut cx).is_pending());
+
+        assert_eq!(sim.run_until_idle(), 2);
+        assert!(matches!(w1.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        let on_disk = sim.read_file("seq.cache").unwrap();
+        assert_eq!(&on_disk[PAGE_SIZE..2 * PAGE_SIZE], &[0x22; PAGE_SIZE]);
     }
 }

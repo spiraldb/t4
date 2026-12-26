@@ -37,49 +37,12 @@ impl CompletionEvent {
     all(feature = "shuttle", any(test, t4_simulated))
 ))]
 impl CompletionEvent {
-    /// Maps an `io::ErrorKind` to a platform raw OS error code suitable for CQE encoding.
-    pub(crate) fn raw_os_error(kind: std::io::ErrorKind) -> i32 {
-        #[cfg(unix)]
-        {
-            match kind {
-                std::io::ErrorKind::NotFound => libc::ENOENT,
-                std::io::ErrorKind::PermissionDenied => libc::EACCES,
-                std::io::ErrorKind::AlreadyExists => libc::EEXIST,
-                std::io::ErrorKind::WouldBlock => libc::EAGAIN,
-                std::io::ErrorKind::InvalidInput => libc::EINVAL,
-                std::io::ErrorKind::TimedOut => libc::ETIMEDOUT,
-                std::io::ErrorKind::Interrupted => libc::EINTR,
-                std::io::ErrorKind::BrokenPipe => libc::EPIPE,
-                std::io::ErrorKind::StorageFull => libc::ENOSPC,
-                std::io::ErrorKind::Unsupported => libc::ENOTSUP,
-                _ => libc::EIO,
-            }
-        }
-        #[cfg(windows)]
-        {
-            match kind {
-                std::io::ErrorKind::NotFound => 2,         // ERROR_FILE_NOT_FOUND
-                std::io::ErrorKind::PermissionDenied => 5, // ERROR_ACCESS_DENIED
-                std::io::ErrorKind::AlreadyExists => 183,  // ERROR_ALREADY_EXISTS
-                std::io::ErrorKind::InvalidInput => 87,    // ERROR_INVALID_PARAMETER
-                std::io::ErrorKind::BrokenPipe => 109,     // ERROR_BROKEN_PIPE
-                std::io::ErrorKind::StorageFull => 112,    // ERROR_DISK_FULL
-                _ => 1117,                                 // ERROR_IO_DEVICE
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = kind;
-            5
-        }
-    }
-
     pub(crate) fn encode_io_result(result: std::io::Result<usize>) -> i32 {
         match result {
             Ok(len) => len as i32,
             Err(err) => -err
                 .raw_os_error()
-                .unwrap_or_else(|| Self::raw_os_error(err.kind())),
+                .unwrap_or_else(|| Error::raw_os_error(err.kind())),
         }
     }
 }
@@ -92,7 +55,14 @@ enum DeferredCompletionKind {
 }
 
 impl DeferredCompletion {
-    pub(crate) fn complete(self, read_wakers: Option<&mut Vec<Waker>>) {
+    #[cfg(feature = "simulation")]
+    pub(crate) fn complete_all(deferred: Vec<Self>) {
+        for completion in deferred {
+            completion.complete(None);
+        }
+    }
+
+    fn complete(self, read_wakers: Option<&mut Vec<Waker>>) {
         match self.0 {
             DeferredCompletionKind::Inflight(request) => request.complete(read_wakers),
             DeferredCompletionKind::RequestError(request, err) => request.fail(err, read_wakers),
@@ -863,9 +833,8 @@ impl<D: IoDriver> BackendLoop<D> {
         if self.inflight_requests.is_empty() {
             return;
         }
-        // Reap already-ready completions first. For `SimDriver`, `unsubmitted()` equals all
-        // remaining unexecuted entries after this pre-poll, so the loop below never calls
-        // `SimDriver::wait_for_progress` (which would execute an unsubmitted entry) during drop.
+        // Reap ready completions first. Otherwise, a driver can execute an unsubmitted
+        // entry in `wait_for_progress` when only ready completions remain.
         self.poll_completions(false);
         let untaken = self.driver.unsubmitted();
         while self.driver_operations_in_flight() > untaken {
@@ -941,7 +910,13 @@ impl<D: IoDriver> BackendLoop<D> {
 }
 
 #[cfg(feature = "simulation")]
-impl BackendLoop<crate::sim::SimDriver> {
+pub(crate) trait AbortableDriver: IoDriver {
+    /// Discard all operations and return their tags in submission order.
+    fn discard_all(&mut self) -> Vec<u64>;
+}
+
+#[cfg(feature = "simulation")]
+impl<D: AbortableDriver> BackendLoop<D> {
     /// Discards all unexecuted driver ops and collects pending, in-flight, and channel-queued
     /// requests as deferred error completions in deterministic `submission_seq` order without
     /// invoking wakers or dropping buffers yet.

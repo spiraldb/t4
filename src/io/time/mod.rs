@@ -1,6 +1,11 @@
 //! An owned clock: clones share an epoch, and tests explicitly advance time.
 use std::time::Duration;
 
+#[cfg(feature = "simulation")]
+mod virtual_clock;
+#[cfg(feature = "simulation")]
+pub(crate) use virtual_clock::SimClock;
+
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 #[derive(Default)]
 struct ManualTime {
@@ -19,7 +24,7 @@ enum ClockInner {
     #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
     Manual(std::sync::Arc<crate::io::sync::Mutex<ManualTime>>),
     #[cfg(feature = "simulation")]
-    Sim(crate::sim::SimClock),
+    Sim(SimClock),
 }
 
 impl Default for Clock {
@@ -37,7 +42,7 @@ impl Default for Clock {
 
 impl Clock {
     #[cfg(feature = "simulation")]
-    pub(crate) fn from_sim(clock: crate::sim::SimClock) -> Self {
+    pub(crate) fn from_sim(clock: SimClock) -> Self {
         Self(ClockInner::Sim(clock))
     }
 
