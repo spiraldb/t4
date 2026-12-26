@@ -382,7 +382,7 @@ impl RangeReader for RemoteFile {
 }
 
 #[cfg(test)]
-#[path = "remote_tests.rs"]
+#[path = "remote_tests/mod.rs"]
 mod tests;
 
 #[cfg(all(test, unix, not(feature = "shuttle")))]

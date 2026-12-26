@@ -585,7 +585,10 @@ impl ObjectStore for T4Caching {
             let reader = ObjectRead::new(&self.inner, &file, &options.extensions);
             match reader.read_cached(range.clone()).await {
                 Ok(Some(bytes)) => {
-                    let told = reader.resolved_file(self, is_listed).await?;
+                    let told = match reader.resolved_file(is_listed) {
+                        Some(answer) => answer,
+                        None => self.with_attributes(&file).await?,
+                    };
                     if told.has_bytes_of(file.meta()) {
                         return Ok(Self::answer(&told, range, bytes));
                     }
@@ -959,19 +962,13 @@ impl<'a> ObjectRead<'a> {
             .await
     }
 
-    async fn resolved_file(
-        self,
-        store: &T4Caching,
-        is_listed: bool,
-    ) -> object_store::Result<Arc<KnownFile>> {
-        if let Some(answer) = self.answer.into_inner() {
-            Ok(answer)
-        } else if is_listed {
-            // Its caller opened it to ask the store nothing (`open_listed`).
-            Ok(self.cache.backend.known.refreshed(self.file))
-        } else {
-            store.with_attributes(self.file).await
-        }
+    /// Returns metadata already resolved by an in-flight GET or `open_listed`, or `None` when the
+    /// caller still needs to load object attributes from the store.
+    fn resolved_file(self, is_listed: bool) -> Option<Arc<KnownFile>> {
+        self.answer.into_inner().or_else(|| {
+            // A listed handle must not trigger an extra HEAD for attributes.
+            is_listed.then(|| self.cache.backend.known.refreshed(self.file))
+        })
     }
 }
 
