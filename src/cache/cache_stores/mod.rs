@@ -91,32 +91,12 @@ pub(super) trait CacheStore: Send + Sync {
 
     fn shutdown(&self) -> BoxFuture<'_, Result<()>>;
 
-    #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
-    fn unconfirmed_retirements(&self) -> usize {
-        0
-    }
-
     #[cfg(all(
         unix,
-        feature = "shuttle",
-        feature = "object-store",
-        any(test, t4_simulated)
+        any(test, all(feature = "shuttle", t4_simulated)),
+        any(feature = "object-store", not(feature = "shuttle"))
     ))]
-    fn live_sessions(&self) -> usize {
-        0
-    }
-
-    #[cfg(all(
-        unix,
-        any(
-            all(test, not(feature = "shuttle")),
-            all(
-                feature = "object-store",
-                any(test, all(feature = "shuttle", t4_simulated))
-            )
-        )
-    ))]
-    fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
+    fn shared_role(&self) -> Option<&shared::CacheRole> {
         None
     }
 }
@@ -129,12 +109,44 @@ impl dyn CacheStore {
     pub(super) fn owned(&self) -> Option<&ObjectCache> {
         self.local_cache()
     }
+
+    #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
+    pub(super) fn unconfirmed_retirements(&self) -> usize {
+        self.shared_role()
+            .map_or(0, shared::CacheRole::unconfirmed_retirements)
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "shuttle",
+        feature = "object-store",
+        any(test, t4_simulated)
+    ))]
+    pub(super) fn live_sessions(&self) -> usize {
+        self.shared_role()
+            .map_or(0, shared::CacheRole::live_sessions)
+    }
+
+    #[cfg(all(
+        unix,
+        any(test, all(feature = "shuttle", t4_simulated)),
+        any(feature = "object-store", not(feature = "shuttle"))
+    ))]
+    pub(super) fn owner_connection(&self) -> Option<std::sync::Arc<OwnerConnection>> {
+        self.shared_role()?.owner_connection()
+    }
 }
 
 /// A pass over the blocks a read still lacks: hits taken, the rest fetched.
 pub(super) trait ReadRound<'s>: Send {
     /// Plans the round's GETs with the read's policy and claims the blocks they fetch.
     fn plan_gets(self: Box<Self>) -> BoxFuture<'s, Result<RoundFetches<'s>>>;
+}
+
+impl<'s> dyn ReadRound<'s> + 's {
+    fn boxed(round: impl ReadRound<'s> + 's) -> Box<Self> {
+        Box::new(round)
+    }
 }
 
 pub(super) struct RoundFetches<'s> {
@@ -145,10 +157,44 @@ pub(super) struct RoundFetches<'s> {
     pub(super) ended: BoxFuture<'s, Result<BoxedRoundEnd<'s>>>,
 }
 
+impl<'s> RoundFetches<'s> {
+    // Erase the concrete round and fetch types only at the network boundary.
+    fn new<F, R, O>(
+        fetches: impl IntoIterator<Item = F>,
+        ended: impl Future<Output = Result<RoundEnd<R, O>>> + Send + 's,
+    ) -> Self
+    where
+        F: CacheStoreFetch<'s> + 's,
+        R: ReadRound<'s> + 's,
+        O: ServedOutput + 's,
+    {
+        Self {
+            fetches: fetches
+                .into_iter()
+                .map(|fetch| Box::new(fetch) as Box<dyn CacheStoreFetch<'s> + 's>)
+                .collect(),
+            ended: Box::pin(async move { Ok(ended.await?.boxed()) }),
+        }
+    }
+}
+
 pub(super) enum RoundEnd<Round, Output> {
     /// Blocks it waited for ended uncached: the read fetches them itself.
     Retry(Round),
     Served(Output),
+}
+
+impl<R, O> RoundEnd<R, O> {
+    fn boxed<'s>(self) -> BoxedRoundEnd<'s>
+    where
+        R: ReadRound<'s> + 's,
+        O: ServedOutput + 's,
+    {
+        match self {
+            Self::Retry(round) => RoundEnd::Retry(<dyn ReadRound>::boxed(round)),
+            Self::Served(output) => RoundEnd::Served(Box::new(output)),
+        }
+    }
 }
 
 pub(super) type BoxedRoundEnd<'s> =

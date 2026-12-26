@@ -87,22 +87,27 @@ impl Hello {
         }
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         {
-            let mut space =
-                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(Self::MOST_DESCRIPTORS))];
-            let mut control = SendAncillaryBuffer::new(&mut space);
             let cache_file = self.cache_file.as_fd();
             let descriptors = match &self.region {
                 Some(region) => vec![cache_file, region.as_fd()],
                 None => vec![cache_file],
             };
-            let pushed = control.push(SendAncillaryMessage::ScmRights(&descriptors));
-            assert!(pushed, "the buffer has room for every descriptor");
-            let sent = rustix::net::sendmsg(
-                socket,
-                &[IoSlice::new(frame)],
-                &mut control,
-                super::ShutdownWake::SEND_FLAGS,
-            )?;
+            let sent = loop {
+                let mut space =
+                    [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(Self::MOST_DESCRIPTORS))];
+                let mut control = SendAncillaryBuffer::new(&mut space);
+                let pushed = control.push(SendAncillaryMessage::ScmRights(&descriptors));
+                assert!(pushed, "the buffer has room for every descriptor");
+                match rustix::net::sendmsg(
+                    socket,
+                    &[IoSlice::new(frame)],
+                    &mut control,
+                    super::ShutdownWake::SEND_FLAGS,
+                ) {
+                    Err(rustix::io::Errno::INTR) => {}
+                    sent => break sent?,
+                }
+            };
             socket.send(&frame[sent..])
         }
     }

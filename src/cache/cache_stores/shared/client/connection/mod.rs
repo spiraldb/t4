@@ -43,6 +43,11 @@ pub(in crate::cache) struct OwnerConnection {
 }
 
 impl OwnerConnection {
+    pub(in crate::cache::cache_stores::shared) fn disconnect(&self) {
+        self.outgoing.close();
+        self.calls.fail_all();
+    }
+
     const WELCOME_BYTES: u64 = 16;
 
     /// Maximum unanswered RPC silence when the owner socket makes zero progress.

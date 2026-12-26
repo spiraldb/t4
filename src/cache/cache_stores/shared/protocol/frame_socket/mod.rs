@@ -261,9 +261,7 @@ impl FrameSender {
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         let (socket, wake) = {
             let (wake, bell) = super::ShutdownWake::pair()?;
-            let mut socket = socket;
-            socket.set_shutdown_bell(bell);
-            (socket, wake)
+            (socket.with_shutdown_bell(Arc::new(bell)), wake)
         };
         let queue = Arc::new(SenderQueue {
             relay: Arc::new(WakerRelay::new("t4-ipc-waker")),

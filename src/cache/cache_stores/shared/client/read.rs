@@ -11,12 +11,10 @@ use crate::PAGE_SIZE_U64;
 use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, FetchSpec, MOST_READ_BYTES, NextStep, OwnerFrame,
 };
-use crate::cache::cache_stores::{
-    BoxedRoundEnd, CacheStoreFetch, ReadRound, RoundEnd, RoundFetches, ServedOutput,
-};
-use crate::cache::policy::{ReadIntent, ReadPlan, ReadPolicy};
+use crate::cache::cache_stores::{ReadRound, RoundEnd, RoundFetches, ServedOutput};
+use crate::cache::policy::{ReadIntent, ReadPolicy};
 use crate::cache::read_output::ReadOutput;
-use crate::cache::storage::{CacheableFile, FileVersion, PathTable};
+use crate::cache::storage::{CacheableFile, FileVersion, LocatedRun, PathTable};
 use crate::io::error::{Error, Result};
 
 /// What a client's read keeps from round to round.
@@ -95,30 +93,28 @@ impl<'c> ClientRead<'c> {
         }
     }
 
-    async fn take_gets(&self, plan: ReadPlan) -> Result<Vec<FetchSpec>> {
-        let answer = self.number.take_gets(plan, self.reads).await?;
-        match answer {
-            OwnerFrame::Next {
-                next: NextStep::Fetch(specs),
-                ..
-            } => Ok(specs),
-            answer => Err(Self::failed(&answer)),
+    async fn take_gets(&self, mut run: LocatedRun) -> Result<Vec<FetchSpec>> {
+        let file = CacheableFile::named(self.path, self.version);
+        loop {
+            let plan = run.planned_by(self.reads, &file, self.intent);
+            match self.number.take_gets(plan, self.reads).await? {
+                OwnerFrame::Next {
+                    next: NextStep::Plan(next),
+                    ..
+                } => run = next,
+                OwnerFrame::Next {
+                    next: NextStep::Fetch(specs),
+                    ..
+                } => return Ok(specs),
+                answer => return Err(Self::failed(&answer)),
+            }
         }
     }
 
-    fn fetches(&self, specs: Vec<FetchSpec>) -> Vec<Box<dyn CacheStoreFetch<'c> + 'c>> {
-        let file = self.number.file_key(self.version.id());
-        (0..)
-            .zip(specs)
-            .map(|(fetch, spec)| {
-                let read = std::sync::Arc::clone(&self.number);
-                Box::new(ClientFetch::new(read, fetch, spec, file))
-                    as Box<dyn CacheStoreFetch<'c> + 'c>
-            })
-            .collect()
-    }
-
-    async fn finish(self, finish: WaitingCall) -> Result<BoxedRoundEnd<'c>> {
+    async fn finish(
+        self,
+        finish: WaitingCall,
+    ) -> Result<RoundEnd<ClientRound<'c>, ClientOutput<'c>>> {
         match finish.for_read(self.number.number(), self.reads).await? {
             OwnerFrame::Retry { next, .. } => {
                 let finish = self.number.retry_finish()?;
@@ -127,7 +123,7 @@ impl<'c> ClientRead<'c> {
                     next,
                     finish,
                 };
-                Ok(RoundEnd::Retry(Box::new(next)))
+                Ok(RoundEnd::Retry(next))
             }
             OwnerFrame::Served { bytes, .. } => Ok(self.served(Served::InFrame(bytes))),
             OwnerFrame::ServedInSpan { asked, .. } => Ok(self.served(Served::InSpan(asked))),
@@ -135,8 +131,8 @@ impl<'c> ClientRead<'c> {
         }
     }
 
-    fn served(self, served: Served) -> BoxedRoundEnd<'c> {
-        RoundEnd::Served(Box::new(ClientOutput { read: self, served }))
+    fn served(self, served: Served) -> RoundEnd<ClientRound<'c>, ClientOutput<'c>> {
+        RoundEnd::Served(ClientOutput { read: self, served })
     }
 }
 
@@ -186,9 +182,7 @@ impl<'c> ReadRound<'c> for ClientRound<'c> {
                 NextStep::Plan(run) => {
                     // Cold misses and in-flight waits settle over the network, never in 100 µs.
                     finish.disable_spin();
-                    let file = CacheableFile::named(read.path, read.version);
-                    let gets = run.planned_by(read.reads, &file, read.intent);
-                    read.take_gets(gets).await?
+                    read.take_gets(run).await?
                 }
                 NextStep::Fetch(specs) => {
                     if !specs.is_empty() {
@@ -197,9 +191,12 @@ impl<'c> ReadRound<'c> for ClientRound<'c> {
                     specs
                 }
             };
-            let fetches = read.fetches(specs);
-            let ended = Box::pin(read.finish(finish));
-            Ok(RoundFetches { fetches, ended })
+            let file = read.number.file_key(read.version.id());
+            let number = std::sync::Arc::clone(&read.number);
+            let fetches = (0..).zip(specs).map(|(fetch, spec)| {
+                ClientFetch::new(std::sync::Arc::clone(&number), fetch, spec, file)
+            });
+            Ok(RoundFetches::new(fetches, read.finish(finish)))
         })
     }
 }

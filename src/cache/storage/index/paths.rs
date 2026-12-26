@@ -73,7 +73,7 @@ impl<S: AsRef<str>> PathRetirementScope<S> {
         self.matches_meta(&entry.e_tag, entry.size)
     }
 
-    pub(in crate::cache::storage) fn matches_meta(&self, tag: &str, bytes: u64) -> bool {
+    pub(in crate::cache) fn matches_meta(&self, tag: &str, bytes: u64) -> bool {
         match self {
             Self::All => true,
             #[cfg(any(unix, test, feature = "object-store"))]

@@ -424,7 +424,7 @@ fn bounded_remote_cache_validates_zero_and_caps_tracked_paths() {
 
 #[cfg(unix)]
 #[test]
-fn shared_client_shutdown_returns_invalid_argument_while_owner_flushes_log() {
+fn shared_client_shutdown_disconnects_cleanly_while_owner_flushes_log() {
     let mib = crate::cache::BLOCK_SIZE_U64;
     let dir = tempfile::tempdir().unwrap();
     let cache_path = dir.path().join("shared.cache");
@@ -453,11 +453,7 @@ fn shared_client_shutdown_returns_invalid_argument_while_owner_flushes_log() {
         data.slice(0..4096)
     );
 
-    let client_res = block_on(client.shutdown());
-    assert!(
-        matches!(client_res, Err(crate::Error::InvalidArgument(_))),
-        "shared client shutdown must return InvalidArgument, got {client_res:?}"
-    );
+    block_on(client.shutdown()).expect("shared client shutdown disconnects cleanly");
 
     let len_before = std::fs::metadata(&log_path).unwrap().len();
     block_on(owner.shutdown()).unwrap();

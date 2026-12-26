@@ -162,8 +162,9 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
         let sizes = TierSizes::new(NonZeroU32::MIN, NonZeroU32::new(8));
         let placement = Arc::new(FixedPlacementPolicy::new(sizes, Admit::Disk));
         let cache = ObjectCache::new(NonZeroU32::MIN, disk, placement).unwrap();
-        let _owner =
-            super::OwnerListener::listen(Arc::new(cache), identity, &dir.transport).unwrap();
+        let _owner = super::OwnerListener::listen(Arc::new(cache), identity, &dir.transport)
+            .unwrap()
+            .unwrap();
         let policy = FetchRuns::default();
         let connection = std::sync::Arc::new(
             super::OwnerConnection::connect(
