@@ -511,6 +511,101 @@ fn a_promoted_block_moves_to_memory() {
 }
 
 #[test]
+fn a_destination_closed_before_index_insertion_leaves_no_entry() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, policy) = cache(1, 1);
+        let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
+        let reader = cache
+            .tiers
+            .memory
+            .allocate()
+            .unwrap()
+            .publish(key(&file, 0));
+        assert!(cache.tiers.evict_from_memory(reader.chunk()));
+        cache.tiers.publish_memory(&reader, None);
+        assert_eq!(location(&cache, &file, 0), None);
+        assert!(policy.queued(Tier::Memory).is_empty());
+        drop(reader);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[cfg(all(unix, feature = "object-store"))]
+#[test]
+fn retirement_during_a_disk_write_prevents_publication_and_log_add() {
+    use futures_util::FutureExt;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, policy) = cache(1, 1);
+        let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
+        let files = &cache.tiers.disk().files;
+        let log = files.log().unwrap();
+        let chunk = ChunkId::new(0);
+
+        // Pause the I/O worker on a read so the data write waits behind it.
+        let pause = files.pausing_next_read();
+        let mut read = std::pin::pin!(files.read_whole_chunk(chunk));
+        assert!(read.as_mut().now_or_never().is_none());
+        pause.wait_until_started();
+        let mut pages = ReadOutput::new_zeroed_padding(0..64).unwrap();
+        pages.copy_in(0, &[42; 64]);
+        let landed = disk_writer::LandedBlock::new(key(&file, 0), pages, None).unwrap();
+        let mut write = std::pin::pin!(
+            cache
+                .tiers
+                .write_disk_batch(vec![disk_writer::PendingWrite::Landed(landed)])
+        );
+        assert!(write.as_mut().now_or_never().is_none());
+        assert!(log.knows_version(file.version().id()));
+        cache.forget_path(b"a", PathRetirement::All);
+        assert!(!log.knows_version(file.version().id()));
+        pause.resume();
+        block_on(read).unwrap();
+        block_on(write);
+
+        assert_eq!(location(&cache, &file, 0), None);
+        assert!(!files.chunks().is_published(chunk));
+        assert!(policy.queued(Tier::Disk).is_empty());
+        log.changes().flush().unwrap();
+        assert!(log.replay().unwrap().versions().is_empty());
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_lost_promotion_serves_its_private_copy_until_the_reader_drops() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, policy) = cache(1, 1);
+        let file = cache.resolve(b"a", Some("v1"), 64).unwrap();
+        policy.set_admit(Admit::Disk);
+        read_through(&cache, &file, &[42; 64], 0..64);
+        let plan = cache.tiers.blocks.plan_read(file.version(), 0..64);
+        let chunk = disk_chunk(&cache, &file, 0);
+        let source = cache
+            .tiers
+            .disk()
+            .files
+            .chunks()
+            .read(chunk, key(&file, 0))
+            .unwrap();
+        assert!(cache.tiers.evict_from_disk(chunk));
+
+        let promoted =
+            block_on(cache.promote(source, &plan.into_blocks()[0], &FetchRuns::default())).unwrap();
+        let eviction::Promotion::InMemory(reader) = promoted else {
+            panic!("the free memory chunk must hold the private copy");
+        };
+        assert_eq!(&reader.bytes()[..64], &[42; 64]);
+        assert_eq!(location(&cache, &file, 0), None);
+        assert!(policy.queued(Tier::Memory).is_empty());
+        assert!(cache.tiers.memory.allocate().is_none());
+        drop(reader);
+        assert_eq!(cache.tiers.memory.free_count(), 1);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
 fn a_promotion_with_no_room_reads_from_disk() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let (cache, policy) = cache(1, 1);
@@ -565,6 +660,52 @@ fn a_victim_kept_for_want_of_disk_goes_back_to_the_policy() {
         drop(held);
         cache.check_at_rest().unwrap();
     });
+}
+
+#[test]
+fn a_failed_batch_evicts_even_the_victim_that_found_no_disk_chunk() {
+    for fail_log in [false, true] {
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let fixture = TruncationFixture::new(1);
+            let (cache, policy) = fixture
+                .try_open(&["cache"], 2, None, Admit::Memory)
+                .unwrap();
+            let a = cache.resolve(b"a", Some("v1"), 64).unwrap();
+            let b = cache.resolve(b"b", Some("v1"), 64).unwrap();
+            for file in [&a, &b] {
+                read_through(&cache, file, &[42; 64], 0..64);
+            }
+            // The first write holds the only disk chunk. The second must wait for its outcome.
+            let victims = policy.pick_memory_victims(2);
+            assert_eq!(victims.len(), 2);
+            let batch = victims
+                .into_iter()
+                .zip([&a, &b])
+                .map(|(victim, file)| {
+                    disk_writer::PendingWrite::Victim(disk_writer::Victim::new(
+                        &cache.tiers,
+                        victim.chunk(),
+                        key(file, 0),
+                    ))
+                })
+                .collect();
+            let files = &cache.tiers.disk().files;
+            if fail_log {
+                // Latch a log failure without closing the disk. The batch must see it at flush.
+                files.log().unwrap().mark_failed();
+            } else {
+                fixture.file_system.fail_data_writes_to(Path::new("cache"));
+            }
+            block_on(cache.tiers.write_disk_batch(batch));
+
+            assert_eq!(files.chunks().is_closed(), fail_log);
+            assert!(policy.queued(Tier::Memory).is_empty());
+            assert_eq!(cache.tiers.memory.free_count(), 2);
+            assert_eq!(location(&cache, &a, 0), None);
+            assert_eq!(location(&cache, &b, 0), None);
+            cache.check_at_rest().unwrap();
+        });
+    }
 }
 
 #[test]
