@@ -1191,14 +1191,15 @@ fn bounded_evicted_replacement_retires_spilling_older_memory_victim_across_resta
             // 1. Read `a` (`v0` = b"old") into one of the 2 memory chunks (`DiskWriter` idle).
             assert_eq!(get_range(&first, &path_a, 0..3), Bytes::from_static(b"old"));
 
-            // While `Verified(meta_old)` is cached for `a`, `open_listed` keeps the verified entry.
+            // The new hint pins the handle but leaves the old verified metadata intact.
             put(inner.as_ref(), &path_a, &Bytes::from_static(b"new"));
             let meta_new = block_on(inner.head(&path_a)).unwrap();
             assert_ne!(meta_old.e_tag, meta_new.e_tag);
             assert_eq!(
                 first.open_listed(meta_new.clone()).meta().e_tag,
-                meta_old.e_tag
+                meta_new.e_tag
             );
+            assert_eq!(block_on(first.head(&path_a)).unwrap(), meta_old);
 
             // Evict the old metadata and read the replacement into RAM.
             block_on(first.head(&path_b)).unwrap();

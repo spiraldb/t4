@@ -1,4 +1,5 @@
 use super::*;
+use crate::cache::t4_caching::known_files::KnownFiles;
 
 #[test]
 fn open_listed_write_through_fence_and_many_writes() {
@@ -586,5 +587,185 @@ fn astra_p1_2_compatible_precondition_bumps_observation_and_evicted_304_retires_
             ));
             assert_precondition(block_on(store.open_listed(newer_meta).read(0..64, None)));
         }
+    });
+}
+
+#[test]
+fn cold_probes_and_list_survive_churn_on_another_stripe() {
+    TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+        let head_path = Path::from("head");
+        let get_path = Path::from("get");
+        let listed = Path::from("status/stable");
+        let used = [
+            KnownFiles::stripe_of(&head_path),
+            KnownFiles::stripe_of(&get_path),
+            KnownFiles::stripe_of(&listed),
+        ];
+        let heartbeat = (0u32..)
+            .map(|n| Path::from(format!("status/heartbeat-{n}")))
+            .find(|candidate| !used.contains(&KnownFiles::stripe_of(candidate)))
+            .unwrap();
+        let data = file_bytes(32, 9);
+        for path in [&head_path, &get_path, &listed, &heartbeat] {
+            put(inner.as_ref(), path, &data);
+        }
+
+        // The conditional GET goes straight to the store without a preliminary HEAD.
+        let options = GetOptions::new().with_if_match(head(inner.as_ref(), &get_path).e_tag);
+        inner.answer_gets_late(true);
+        let mut pending_head = pin!(store.head(&head_path));
+        let mut pending_get = pin!(store.get_opts(&get_path, options));
+        assert!(pending_head.as_mut().now_or_never().is_none());
+        assert!(pending_get.as_mut().now_or_never().is_none());
+        inner.answer_gets_late(false);
+        let pending_list = store.list(Some(&Path::from("status")));
+
+        put(&store, &heartbeat, &data);
+        block_on(store.delete(&heartbeat)).unwrap();
+        assert_not_found(block_on(store.head(&heartbeat)));
+
+        block_on(pending_head).unwrap();
+        block_on(pending_get).unwrap();
+        let objects = block_on(pending_list.try_collect::<Vec<_>>()).unwrap();
+        assert_eq!(objects.len(), 2);
+        inner.take_asked();
+        for path in [&head_path, &get_path, &listed] {
+            block_on(store.open(path)).unwrap();
+            assert!(inner.take_asked().is_empty(), "lost metadata for {path}");
+        }
+        // The very same LIST must reject the deleted path.
+        assert_not_found(block_on(store.open(&heartbeat)));
+    });
+}
+
+#[test]
+fn list_preserves_omitted_fields_only_for_unchanged_objects() {
+    TestSchedule::once(|| {
+        for delimiter in [false, true] {
+            let (_dir, store, inner) = t4_caching();
+            let path = Path::from("object");
+            let list = || {
+                if delimiter {
+                    block_on(store.list_with_delimiter(None))
+                        .unwrap()
+                        .objects
+                        .remove(0)
+                } else {
+                    block_on(store.list(None).try_next()).unwrap().unwrap()
+                }
+            };
+            inner.on_get(|mem, path, opts| {
+                Box::pin(async move {
+                    let mut answer = mem.get_opts(path, opts).await?;
+                    answer.meta.version = Some("version".into());
+                    answer
+                        .attributes
+                        .insert(Attribute::ContentType, "text/csv".into());
+                    Ok(answer)
+                })
+            });
+            let data = file_bytes(32, 1);
+            put(inner.as_ref(), &path, &data);
+            assert_eq!(get_range(&store, &path, 0..32), data);
+            let verified = head(&store, &path);
+            assert!(verified.version.is_some());
+            inner.take_asked();
+            assert_eq!(list().version, None);
+            let result = block_on(store.get_opts(&path, GetOptions::default())).unwrap();
+            assert_eq!(head(&store, &path), verified);
+            assert_eq!(result.meta, verified);
+            assert_eq!(
+                result
+                    .attributes
+                    .get(&Attribute::ContentType)
+                    .unwrap()
+                    .as_ref(),
+                "text/csv"
+            );
+            assert_eq!(block_on(result.bytes()).unwrap(), data);
+            assert_eq!(inner.take_asked(), []);
+
+            for size in [32, 64] {
+                put(inner.as_ref(), &path, &file_bytes(size, 2));
+                let fresh = list();
+                assert_eq!(block_on(store.open(&path)).unwrap().meta(), &fresh);
+                assert_eq!(block_on(store.known_size(&path)), None);
+                assert_eq!(get_range(&store, &path, 0..size), file_bytes(size, 2));
+            }
+        }
+    });
+}
+
+#[test]
+fn open_listed_pins_conflicting_hints_without_replacing_verified_metadata() {
+    TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("object");
+        put(inner.as_ref(), &path, &file_bytes(32, 1));
+        let old = head(&store, &path);
+        get_range(&store, &path, 0..32);
+        let data = file_bytes(64, 2);
+        put(inner.as_ref(), &path, &data);
+        let fresh = head(inner.as_ref(), &path);
+        inner.take_asked();
+        let handle = store.open_listed(fresh.clone());
+        assert_eq!(handle.meta(), &fresh);
+        assert_eq!(head(&store, &path), old);
+        assert_eq!(block_on(handle.read(0..64, None)).unwrap(), data);
+        assert_eq!(head(&store, &path), fresh);
+        assert_eq!(block_on(store.known_size(&path)), Some(64));
+        assert_eq!(store.open_listed(old.clone()).try_read_memory(0..32), None);
+        assert_precondition(block_on(store.open_listed(old).read(0..32, None)));
+        assert_eq!(head(&store, &path), fresh);
+        assert_eq!(inner.take_asked(), [bounded(0..64), bounded(0..32)]);
+        assert_eq!(block_on(store.known_size(&path)), Some(64));
+
+        // Same ETag with a wrong hinted size fails `Precondition` without evicting `Verified(fresh)`.
+        let mut wrong_size = fresh.clone();
+        wrong_size.size = 128;
+        assert_precondition(block_on(store.open_listed(wrong_size).read(0..64, None)));
+        inner.take_asked();
+        assert_eq!(head(&store, &path), fresh);
+        assert_eq!(inner.take_asked(), []);
+        assert_eq!(block_on(store.known_size(&path)), Some(64));
+
+        // Hint without an ETag stays unpinned and forwards unconditioned range GETs.
+        let mut unversioned = fresh.clone();
+        unversioned.e_tag = None;
+        let unpinned = store.open_listed(unversioned);
+        assert_eq!(unpinned.meta().e_tag, None);
+        assert_eq!(unpinned.try_read_memory(0..64), None);
+        assert_eq!(block_on(unpinned.read(0..64, None)).unwrap(), data);
+
+        // Once a multi-block detached hint is verified and later superseded by a newer version,
+        // reusing the superseded handle forwards only the requested range instead of widening to 1 MiB.
+        let v2_bytes = file_bytes(2 * crate::cache::BLOCK_SIZE_U64, 3);
+        put(inner.as_ref(), &path, &v2_bytes);
+        let v2_meta = head(inner.as_ref(), &path);
+        let v2_handle = store.open_listed(v2_meta);
+        assert_eq!(
+            block_on(v2_handle.read(0..64, None)).unwrap(),
+            v2_bytes.slice(0..64)
+        );
+        let v3_bytes = file_bytes(2 * crate::cache::BLOCK_SIZE_U64 + 64, 4);
+        put(inner.as_ref(), &path, &v3_bytes);
+        // Reading past `v2`'s 2 MiB EOF forces `store` to refresh `KnownFiles` to `Verified(v3)`.
+        get_range(
+            &store,
+            &path,
+            2 * crate::cache::BLOCK_SIZE_U64..(2 * crate::cache::BLOCK_SIZE_U64 + 64),
+        );
+        inner.take_asked();
+        assert_precondition(block_on(v2_handle.read(
+            crate::cache::BLOCK_SIZE_U64..(crate::cache::BLOCK_SIZE_U64 + 64),
+            None,
+        )));
+        assert_eq!(
+            inner.take_asked(),
+            [bounded(
+                crate::cache::BLOCK_SIZE_U64..(crate::cache::BLOCK_SIZE_U64 + 64)
+            )]
+        );
     });
 }

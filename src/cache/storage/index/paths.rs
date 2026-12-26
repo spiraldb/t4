@@ -281,6 +281,31 @@ impl ProvisionalVersions {
         }
     }
 
+    #[cfg(all(test, feature = "object-store"))]
+    fn write_admission_tracks(&self) -> usize {
+        self.admissions.track_count()
+    }
+
+    #[cfg(feature = "object-store")]
+    fn begin_write(&mut self, path: &[u8]) -> u64 {
+        self.admissions.begin(path)
+    }
+
+    #[cfg(feature = "object-store")]
+    fn cancel_write(&mut self, path: &[u8]) {
+        self.admissions.cancel(path);
+    }
+
+    #[cfg(feature = "object-store")]
+    fn complete_write(&mut self, path: &[u8], ticket: u64) -> Option<RetiredVersions> {
+        if !self.admissions.complete(path, ticket) {
+            return None;
+        }
+        let mut retired = RetiredVersions::default();
+        self.forget_with(path, PathRetirement::All, |id| retired.push(id));
+        Some(retired)
+    }
+
     #[cfg_attr(not(feature = "object-store"), allow(unused_variables))]
     fn note_mutation(&mut self, path: &[u8]) {
         #[cfg(feature = "object-store")]
@@ -600,17 +625,17 @@ impl PathTable {
 
     #[cfg(all(test, feature = "object-store"))]
     pub(in crate::cache::storage) fn write_admission_tracks(&self) -> usize {
-        self.lock_provisional().admissions.track_count()
+        self.lock_provisional().write_admission_tracks()
     }
 
     #[cfg(feature = "object-store")]
     pub(in crate::cache::storage) fn begin_write_admission(&self, path: &[u8]) -> u64 {
-        self.lock_provisional().admissions.begin(path)
+        self.lock_provisional().begin_write(path)
     }
 
     #[cfg(feature = "object-store")]
     pub(in crate::cache::storage) fn cancel_write_admission(&self, path: &[u8]) {
-        self.lock_provisional().admissions.cancel(path);
+        self.lock_provisional().cancel_write(path);
     }
 
     /// Allocates a fresh `FileVersionId` for a newly completed write when `ticket` is still
@@ -629,12 +654,8 @@ impl PathTable {
             size <= FileVersion::MAX_SIZE,
             "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
         );
-        let mut retired = RetiredVersions::default();
         let mut provisional = self.lock_provisional();
-        if !provisional.admissions.complete(path, ticket) {
-            return None;
-        }
-        provisional.forget_with(path, PathRetirement::All, |id| retired.push(id));
+        let mut retired = provisional.complete_write(path, ticket)?;
         let (version, previous) = match self.mint_id() {
             Some(id) => {
                 let prev = self

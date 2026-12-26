@@ -743,7 +743,7 @@ impl ObjectStore for T4Caching {
         let before = self.inner.backend.known.before_listing();
         let listed = self.inner.backend.inner.list_with_delimiter(prefix).await?;
         for meta in &listed.objects {
-            self.inner.backend.known.remember_meta(meta, &before);
+            self.inner.backend.known.remember_list_result(meta, &before);
         }
         self.inner.backend.known.sync_forgets().await;
         Ok(listed)
@@ -997,12 +997,14 @@ impl RangeReader for ObjectRead<'_> {
             Err(error) => {
                 let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
                 if known.forget_on_error(&meta.location, &conditions, &error) {
+                    self.file.clear_detached_hint();
                     known.sync_forgets().await;
                 }
                 return Err(error);
             }
         };
         let snapshot = known.remember_answer(&meta.location, &answer, &before);
+        self.file.clear_detached_hint();
         let matches_bytes = snapshot.has_bytes_of(meta);
         if meta.e_tag.is_some() && (!matches_bytes || answer.range != range) {
             let error = object_store::Error::Precondition {
@@ -1019,9 +1021,11 @@ impl RangeReader for ObjectRead<'_> {
                 )
                 .into(),
             };
-            let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
-            if known.forget_on_error(&meta.location, &conditions, &error) {
-                known.sync_forgets().await;
+            if answer.meta.e_tag != meta.e_tag {
+                let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
+                if known.forget_on_error(&meta.location, &conditions, &error) {
+                    known.sync_forgets().await;
+                }
             }
             return Err(error);
         }

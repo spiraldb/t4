@@ -301,18 +301,18 @@ fn list_updates_stale_verified_entry_after_external_overwrite_and_preserves_unch
         let listed_after: Vec<ObjectMeta> = exec.drive(store.list(None).try_collect()).unwrap();
         assert!(listed_after.iter().any(|m| m == &v2_stream_meta));
 
-        // Stale V1 is retired from `PathTable` (so a pre-existing V1 handle fails `Precondition`
-        // instead of serving cached V1 blocks), while `open_listed(v1_stream_meta)` upgrades to
-        // `KnownFiles`'s newly listed `Verified(V2)` and serves `V2`!
+        // Both the old handle and a new handle for the stale hint stay pinned to V1.
+        // Neither can read retired V1 blocks or substitute V2 bytes.
         assert!(matches!(
             exec.drive(pre_overwrite_v1_handle.read(0..512, None)),
             Err(object_store::Error::Precondition { .. })
         ));
-        assert_eq!(
-            exec.drive(store.open_listed(v1_stream_meta).read(0..16384, None))
-                .unwrap(),
-            v2_a
-        );
+        let stale = store.open_listed(v1_stream_meta.clone());
+        assert_eq!(stale.meta(), &v1_stream_meta);
+        assert!(matches!(
+            exec.drive(stale.read(0..16384, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
 
         let opened_a = exec.drive(store.open(&path_stream)).unwrap();
         assert_eq!(opened_a.meta(), &v2_stream_meta);
@@ -346,11 +346,12 @@ fn list_updates_stale_verified_entry_after_external_overwrite_and_preserves_unch
             exec.drive(pre_overwrite_top_v1.read(0..512, None)),
             Err(object_store::Error::Precondition { .. })
         ));
-        assert_eq!(
-            exec.drive(store.open_listed(top_v1_meta).read(0..16384, None))
-                .unwrap(),
-            v2_b
-        );
+        let stale = store.open_listed(top_v1_meta.clone());
+        assert_eq!(stale.meta(), &top_v1_meta);
+        assert!(matches!(
+            exec.drive(stale.read(0..16384, None)),
+            Err(object_store::Error::Precondition { .. })
+        ));
         assert_eq!(
             exec.drive(store.open(&top_path)).unwrap().meta(),
             &top_v2_meta

@@ -29,9 +29,9 @@ impl T4Caching {
         Ok(FileHandle::new(self.handle_cache(), file))
     }
 
-    /// Opens the file `listed` names without a `HEAD`. If the cache holds metadata the store
-    /// returned for this path, the handle uses that metadata. Otherwise it uses `listed`.
-    /// (`open`, `head`, and an unconditional `get` ask the store when the cache holds none.)
+    /// Opens `listed` without a `HEAD`. The handle reuses verified metadata only
+    /// if the ETag and size match. A different hint leaves the verified entry
+    /// intact until a conditional read confirms the change.
     ///
     /// Without an `e_tag`, reads bypass the cache and send range `GET`s with no condition,
     /// because the object can change between them.
@@ -110,7 +110,11 @@ impl FileHandle {
 
     #[cold]
     fn can_read_cache_on_miss(&self) -> bool {
-        self.file.is_live_verified() || self.store.can_read_cache(self.file.meta())
+        // A detached hint can stage a provisional read without displacing the verified version.
+        // A superseded handle still fetches only the requested range from the store.
+        self.file.is_detached_hint()
+            || self.file.is_live_verified()
+            || self.store.can_read_cache(self.file.meta())
     }
 
     #[inline]
