@@ -145,6 +145,41 @@ fn assert_retire_racing_old_read(cache: &Arc<ObjectCache>, old: CacheableFile<'s
 }
 
 #[test]
+fn concurrent_fetches_wait_for_the_shared_commit_to_retire_the_previous_version() {
+    for distinct_leases in [false, true] {
+        explore(move || {
+            let cache = memory_only_cache();
+            let old = resolve(&cache, b"a");
+            read(&cache, &old, true);
+            let leases: Vec<_> = if distinct_leases {
+                (0..2)
+                    .map(|_| {
+                        cache
+                            .resolve_provisional(b"a", Some("v2"), FILE_SIZE)
+                            .unwrap()
+                            .1
+                            .unwrap()
+                    })
+                    .collect()
+            } else {
+                let (_, lease) = cache
+                    .resolve_provisional(b"a", Some("v2"), FILE_SIZE)
+                    .unwrap();
+                let lease = lease.unwrap();
+                vec![Arc::clone(&lease), lease]
+            };
+            join_all(leases.into_iter().map(|lease| {
+                spawn(&cache, move |cache| {
+                    lease.commit();
+                    assert_eq!(location(cache, &old), None);
+                    assert_eq!(cache.tiers.memory.free_count(), 1);
+                })
+            }));
+        });
+    }
+}
+
+#[test]
 fn retire_racing_old_read_keeps_index_consistent() {
     explore(|| {
         // A refill of v1 must reuse the same memory chunk that retirement saw.

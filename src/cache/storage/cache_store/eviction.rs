@@ -129,8 +129,11 @@ impl Tiers {
             if victims.is_empty() {
                 return None;
             }
+            let mut changes = self.log_changes();
             for chunk in victims {
-                self.evict_from_disk(chunk);
+                if let Some(victim) = files.chunks().pin_for_eviction(chunk) {
+                    self.evict_disk_reader_locked(victim, changes.as_mut());
+                }
             }
         }
         files.chunks().allocate()
@@ -159,11 +162,10 @@ impl Tiers {
                 }
                 (VictimAction::ToDisk, Some(disk)) => {
                     if let Some(held) = self.memory.pin_for_eviction(victim.chunk()) {
-                        if disk
-                            .files
-                            .log()
-                            .is_some_and(|log| !log.knows_version(held.block().file_version()))
-                        {
+                        if disk.files.log().is_some_and(|log| {
+                            !self.paths.contains_id(held.block().file_version())
+                                && !log.knows_version(held.block().file_version())
+                        }) {
                             unpublished_any |= self.evict_memory_reader(held);
                             continue;
                         }
@@ -202,11 +204,14 @@ impl Tiers {
     /// write/log failure, memory victims are unpublished and evicted rather than returned to
     /// freeze a full `MemoryPool`.
     pub(super) async fn write_disk_batch(&self, batch: Vec<PendingWrite>) {
+        if batch.is_empty() {
+            self.compact_log_if_needed();
+            return;
+        }
         let mut batch_victims = super::disk_writer::UnwindVictims::new(self, &batch);
         let files = &self.disk().files;
         let mut headroom = files.begin_disk_batch();
         let mut moves = Vec::new();
-        let mut writes = Vec::new();
         let mut kept = Vec::new();
         for write in batch {
             let moving = match write {
@@ -220,10 +225,10 @@ impl Tiers {
                 }
                 PendingWrite::Landed(landed) => DiskMove::Landed(landed),
             };
-            if files
-                .log()
-                .is_some_and(|log| !log.knows_version(moving.block().file_version()))
-            {
+            if files.log().is_some_and(|log| {
+                !self.paths.contains_id(moving.block().file_version())
+                    && !log.knows_version(moving.block().file_version())
+            }) {
                 self.discard_unwritten(moving);
                 continue;
             }
@@ -242,15 +247,6 @@ impl Tiers {
                 self.discard_unwritten(moving);
                 continue;
             }
-            let hold = writer.hold_for_write(files.chunks());
-            let buf = match &moving {
-                DiskMove::Victim(victim) => victim.lend_for_write(&self.memory, hold),
-                DiskMove::Landed(landed) => landed.write_buffer(hold),
-            };
-            writes.push(crate::io::io_task::PageWrite {
-                buf,
-                at: writer.position(),
-            });
             moves.push((moving, writer));
         }
         let discard_all = |moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>)>| {
@@ -259,33 +255,47 @@ impl Tiers {
                 self.discard_unwritten(moving);
             }
         };
-        let frees_logged = files.log().is_none_or(|log| {
-            let batch_versions: Vec<u64> = moves
-                .iter()
-                .map(|(moving, _)| moving.block().file_version().get())
+        if let Some(log) = files.log() {
+            let mut changes = log.changes();
+            let retired = moves
+                .extract_if(.., |(moving, _)| {
+                    !changes.ensure_path(&self.paths, moving.block().file_version())
+                })
                 .collect();
-            log.changes()
-                .flush_for_batch(&self.paths, &batch_versions)
-                .is_ok()
-        });
-        if !frees_logged {
-            drop(writes);
-            drop(headroom);
-            files.chunks().close();
-            discard_all(moves);
-            for (chunk, block) in kept.drain(..) {
-                self.drop_memory_block(chunk, block);
+            let flushed = changes.flush();
+            drop(changes);
+            discard_all(retired);
+            if flushed.is_err() {
+                drop(headroom);
+                files.chunks().close();
+                discard_all(moves);
+                for (chunk, block) in kept.drain(..) {
+                    self.drop_memory_block(chunk, block);
+                }
+                batch_victims.return_kept(kept);
+                return;
             }
-            batch_victims.return_kept(kept);
-            return;
         }
-        if writes.is_empty() {
+        if moves.is_empty() {
             drop(headroom);
-            debug_assert!(moves.is_empty());
             self.compact_log_if_needed();
             batch_victims.return_kept(kept);
             return;
         }
+        let writes = moves
+            .iter()
+            .map(|(moving, writer)| {
+                let hold = writer.hold_for_write(files.chunks());
+                let buf = match moving {
+                    DiskMove::Victim(victim) => victim.lend_for_write(&self.memory, hold),
+                    DiskMove::Landed(landed) => landed.write_buffer(hold),
+                };
+                crate::io::io_task::PageWrite {
+                    buf,
+                    at: writer.position(),
+                }
+            })
+            .collect();
         headroom.mark_writes_submitted();
         let write_ok = files.write_batch(writes).await.is_ok();
         drop(headroom);
@@ -395,6 +405,7 @@ impl Tiers {
         }
     }
 
+    #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn evict_from_disk(&self, chunk: ChunkId) -> bool {
         let Some(victim) = self.disk().files.chunks().pin_for_eviction(chunk) else {
             return false;

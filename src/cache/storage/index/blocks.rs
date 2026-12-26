@@ -81,15 +81,6 @@ impl BlockTable {
             .is_some()
     }
 
-    pub(in crate::cache) fn has_version(&self, id: FileVersionId) -> bool {
-        cooperative_yield();
-        let range =
-            BlockKey::new(id, 0).packed()..=BlockKey::new(id, BlockKey::INDEX_LIMIT - 1).packed();
-        self.blocks
-            .scan(range, |_, _| ControlFlow::Break(()))
-            .is_some()
-    }
-
     pub(in crate::cache) fn remove_version_with(
         &self,
         id: FileVersionId,
@@ -206,23 +197,14 @@ mod tests {
     }
 
     #[test]
-    fn has_version_and_remove_version_stay_within_version_range() {
+    fn remove_version_stays_within_version_range() {
         crate::io::test_schedule::TestSchedule::once(|| {
             let table = BlockTable::new();
-            let (v1, v2, v3) = (
-                FileVersionId::new(1),
-                FileVersionId::new(2),
-                FileVersionId::new(3),
-            );
+            let v2 = FileVersionId::new(2);
             table.insert(key(1, BlockKey::INDEX_LIMIT - 1), memory(1));
             table.insert(key(2, 0), memory(2));
             table.insert(key(2, BlockKey::INDEX_LIMIT - 1), disk(3));
             table.insert(key(3, 0), disk(4));
-
-            assert!(table.has_version(v1));
-            assert!(table.has_version(v2));
-            assert!(table.has_version(v3));
-            assert!(!table.has_version(FileVersionId::new(4)));
 
             let removed = table.remove_version(v2);
             assert_eq!(
@@ -232,7 +214,6 @@ mod tests {
                     (key(2, BlockKey::INDEX_LIMIT - 1), disk(3)),
                 ]
             );
-            assert!(!table.has_version(v2));
             assert_eq!(
                 table.get(key(1, BlockKey::INDEX_LIMIT - 1)),
                 Some(memory(1))
@@ -246,7 +227,6 @@ mod tests {
             }
             let removed_many = table.remove_version(v_many);
             assert_eq!(removed_many.len(), 12);
-            assert!(!table.has_version(v_many));
         });
     }
 }
