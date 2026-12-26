@@ -46,7 +46,17 @@ impl OwnerListener {
         cache: Arc<ObjectCache>,
         first_file: FileIdentity,
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] transport: &Transport,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
+        struct UnlinkGuard(Option<Arc<OwnerAddress>>);
+
+        impl Drop for UnlinkGuard {
+            fn drop(&mut self) {
+                if let Some(address) = self.0.take() {
+                    address.remove();
+                }
+            }
+        }
+
         let address = OwnerAddress::of(
             first_file,
             #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
@@ -54,34 +64,51 @@ impl OwnerListener {
         )?;
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         let (wake, bell) = ShutdownWake::pair()?;
-        let listener = address.listen()?;
+        let listener = match address.listen() {
+            Ok(listener) => listener,
+            // A different user can claim the Linux abstract name before the file owner.
+            #[cfg(all(
+                target_os = "linux",
+                not(all(feature = "shuttle", any(test, t4_simulated)))
+            ))]
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let address = Arc::new(address);
+        let mut unlink = UnlinkGuard(Some(Arc::clone(&address)));
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         listener.set_nonblocking(true)?;
         let stopping = std::sync::Arc::default();
         let sessions = std::sync::Arc::default();
-        let acceptor = Acceptor {
-            listener,
-            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-            bell,
-            user: rustix::process::geteuid(),
-            max_live_sessions: Acceptor::MAX_LIVE_SESSIONS,
-            stopping: std::sync::Arc::clone(&stopping),
-            sessions: std::sync::Arc::clone(&sessions),
-            cache: Arc::clone(&cache),
-            first_file,
-        };
+        let worker_stopping = std::sync::Arc::clone(&stopping);
+        let worker_sessions = std::sync::Arc::clone(&sessions);
+        let worker_cache = Arc::clone(&cache);
         let accepting = thread::Builder::new()
             .name("t4-owner".into())
-            .spawn(move || acceptor.run())?;
-        Ok(Self {
-            address: Arc::new(address),
+            .spawn(move || {
+                Acceptor {
+                    listener,
+                    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+                    bell: std::sync::Arc::new(bell),
+                    user: rustix::process::geteuid(),
+                    max_live_sessions: Acceptor::MAX_LIVE_SESSIONS,
+                    stopping: worker_stopping,
+                    sessions: worker_sessions,
+                    cache: worker_cache,
+                    first_file,
+                }
+                .run();
+            })?;
+        let _ = unlink.0.take();
+        Ok(Some(Self {
+            address,
             cache,
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
             wake,
             stopping,
             sessions,
             accepting: Some(accepting),
-        })
+        }))
     }
 
     /// A session's socket is gone once its thread has dropped it, the last of its reads with it.
@@ -151,7 +178,7 @@ struct Session {
 struct Acceptor {
     listener: UnixListener,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-    bell: ShutdownBell,
+    bell: std::sync::Arc<ShutdownBell>,
     user: rustix::fs::Uid,
     max_live_sessions: usize,
     stopping: std::sync::Arc<AtomicBool>,
@@ -241,6 +268,8 @@ impl Acceptor {
             let Some(mut sessions) = self.session_slot() else {
                 continue;
             };
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            let socket = socket.with_shutdown_bell(std::sync::Arc::clone(&self.bell));
             let socket = std::sync::Arc::new(socket);
             let shut = std::sync::Arc::downgrade(&socket);
             let session = ClientSession {
@@ -379,12 +408,18 @@ impl ClientSession {
                     Ok(false) => {
                         return Self::drain_closing_retirements(frames, &mut reads, &mut context);
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        frames.check_incomplete_frame(Self::MOST_CLIENT_FRAME_BYTES)?;
+                    }
                     Err(error) => {
                         let _ = Self::drain_closing_retirements(frames, &mut reads, &mut context);
                         return Err(error.into());
                     }
                 }
             } else {
+                if self.stopping.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 frames.check_incomplete_frame(Self::MOST_CLIENT_FRAME_BYTES)?;
             }
         }

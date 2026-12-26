@@ -78,8 +78,8 @@ impl RemoteCache {
     /// Drains pending disk writes, closes disk allocation, and flushes the persistence log.
     ///
     /// In simulation mode this performs a clean shutdown, unlike `Drop` or
-    /// `Simulation::crash_process`. In multiprocess shared mode, only the owner can shut down
-    /// the disk tier; clients return [`crate::Error::InvalidArgument`].
+    /// `Simulation::crash_process`. In multiprocess shared mode, the owner shuts down the disk
+    /// tier while clients disconnect cleanly without disturbing the owner's disk tier.
     pub async fn shutdown(&self) -> crate::Result<()> {
         self.inner.shutdown().await
     }

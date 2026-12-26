@@ -77,3 +77,9 @@ impl ShutdownBell {
         let _ = rustix::event::poll(&mut ready, Some(&timeout));
     }
 }
+
+impl std::os::fd::AsFd for ShutdownBell {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.wait.as_fd()
+    }
+}

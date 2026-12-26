@@ -578,3 +578,59 @@ fn a_clients_misuse_closes_its_connection() {
         assert!(matches!(client.answer(), OwnerFrame::Started { .. }));
     });
 }
+
+#[test]
+fn a_sparse_retry_plans_both_distant_gets_in_one_shared_round() {
+    use crate::cache::cache_stores::RoundEnd;
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        let owned = owner.cache_store();
+        let remote = client.cache_store();
+        let policy = FetchRuns::default();
+        let size = 258 * MIB;
+        let ends = [0..MIB, size - MIB..size];
+        let leaders = ends.clone().map(|range| {
+            let round = block_on(owned.start_read(b"sparse", "v1", size, range, None, &policy))
+                .unwrap()
+                .unwrap();
+            block_on(round.plan_gets()).unwrap()
+        });
+        let round = block_on(remote.start_read(b"sparse", "v1", size, 0..size, None, &policy))
+            .unwrap()
+            .unwrap();
+        let first = block_on(round.plan_gets()).unwrap();
+        drop(leaders);
+        let block = Bytes::from(vec![7; MIB as usize]);
+        for mut fetch in first.fetches {
+            let range = fetch.range();
+            assert!(range.start >= MIB && range.end <= size - MIB);
+            for _ in range.step_by(MIB as usize) {
+                block_on(fetch.land(block.clone())).unwrap();
+            }
+            block_on(fetch.finish()).unwrap();
+        }
+        let RoundEnd::Retry(retry) = block_on(first.ended).unwrap() else {
+            panic!("the two abandoned claims require a retry");
+        };
+        let retry = block_on(retry.plan_gets()).unwrap();
+        assert_eq!(
+            retry
+                .fetches
+                .iter()
+                .map(|fetch| fetch.range())
+                .collect::<Vec<_>>(),
+            ends
+        );
+        for mut fetch in retry.fetches {
+            block_on(fetch.land(block.clone())).unwrap();
+            block_on(fetch.finish()).unwrap();
+        }
+        assert!(matches!(
+            block_on(retry.ended).unwrap(),
+            RoundEnd::Served(_)
+        ));
+    });
+}

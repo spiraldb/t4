@@ -93,9 +93,10 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      owner. Each read's `ReadIntent` travels with `StartRead`.
 
    Other `CacheStore` operations in shared mode:
-   - **`shutdown().await`:** Only the owner may call `shutdown().await`.
-     Calling it on a shared-mode client returns `Error::InvalidArgument`
-     because clients do not own the disk tier.
+   - **`shutdown().await`** drains the disk tier on the owner. A client
+     attempts to flush pending retirements. It then disconnects and stops
+     reconnection attempts. If the client takes ownership during that flush,
+     it also drains the disk tier.
    - **`try_read_memory` and `try_read_resident_block`:** Both methods return
      `None` on clients because clients have no shared memory pool access. On
      the owner, single-block memory hits return zero-copy `Bytes` backed by
@@ -150,8 +151,8 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      - `StartRead` (path, `e_tag`, size, range, intent, optional output span)
        returns `Started` (a file version plus `NextStep::Plan(LocatedRun)` or
        `NextStep::Fetch`), `Uncacheable`, or `Failed`.
-     - `TakeGets` sends the client's `ReadPlan` and returns `Next` with the
-       planned fetches.
+     - `TakeGets` sends the client's `ReadPlan` for one run. The owner
+       returns `Next` with another run or all fetches for the round.
      - `Land` and `LandStaged` stream fetched bytes, and `Abandon` reports a
        failed GET (none expect a reply). When the shared region is unavailable
        or full, `ClientFetch::land` chunks inline `Land` payloads into pieces
@@ -166,9 +167,11 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
        wire order before later frames in the same batch) and returns `Ended`
        once all buffers referencing the read's spans drop.
      - `KnownSize` queries the owner's cached file size for a path.
-     - `ForgetPath` and `ForgetAllPaths` retire matching entries (or all
-       entries) in the owner's `PathTable` and persistence log in wire order
-       after flushing any earlier unpolled `StartRead`s from the same batch.
+     - `ForgetPath` and `ForgetAllPaths` retire entries in the owner's
+       `PathTable` and persistence log in wire order. The owner resolves
+       versions after it processes the control frames in a batch. A retirement
+       also blocks publication of the retired version by an earlier read
+       in that batch.
        The client combines retirements by path up to `with_max_tracked_paths`.
        On overflow, it records `ForgetAllPaths`. A new connection replays
        unconfirmed retirements before the first request. If the client takes
@@ -246,7 +249,8 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      and vanishes when the owner closes the socket. Because abstract sockets
      are scoped to a network namespace, clients in another namespace receive
      `Error::Busy`. If another process already holds that abstract name, the
-     owner still opens and serves its cache unshared.
+     owner still opens and serves its cache unshared. For any other listener
+     error, the owner releases its file locks and reports the error.
    - **macOS:** The owner binds `t4-<dev>-<ino>.sock` inside the user
      temporary directory returned by `confstr(_CS_DARWIN_USER_TEMP_DIR)`.
      Using `confstr` rather than `$TMPDIR` ensures desktop apps and shells
@@ -279,7 +283,8 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
 
      The `Hello` and `Welcome` formats stay stable across protocol versions.
      Peers with different versions fail with `Error::Busy` at the handshake.
-     Version 8 adds the read number to `DiskRead` and rejects earlier peers.
+     Version 8 adds the read number to `DiskRead`, allows `TakeGets` to request
+     another client `Next(Plan)` step within one round, and rejects earlier peers.
      Version 7 introduced `ForgetPath` and `ForgetAllPaths`. Version 6 refined
      read limits. Version 5 fixed premature span release on disconnect.
 
@@ -289,10 +294,15 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
 
 7. **Every failure falls back to the remote store.**
    - **Owner exits or crashes:** In-flight client calls fail and their reads
-     fall back to the client's remote store. On later reads, one read at a
-     time attempts failover at most once every `10 ms`
-     (`SharedCacheStore::hand_off_from`), trying `flock` then `connect` with
-     no 10-second wait. The client that wins the lock becomes the new owner.
+     fall back to the client's remote store. A later read starts one
+     `t4-handoff` worker and awaits the local takeover result. If the lock
+     is busy, the read falls back before the worker starts the socket
+     handshake. Concurrent reads fall back immediately.
+
+     After a failure, reads defer retries for
+     `10 ms`, or `5 s` after a handshake timeout. A retirement barrier
+     bypasses this delay and awaits the worker. The client that wins the
+     lock becomes the new owner.
      It restores the disk tier from the persistence log within the same boot
      (`13-persistence.md`, decision 5), and other clients reconnect to it.
 

@@ -29,8 +29,16 @@ pub(in crate::cache::cache_stores::shared) struct FrameSocket {
 }
 
 impl FrameSocket {
-    pub(super) fn set_shutdown_bell(&mut self, bell: ShutdownBell) {
-        self.bell = Some(Arc::new(bell));
+    pub(in crate::cache::cache_stores::shared) fn with_shutdown_bell(
+        mut self,
+        bell: Arc<ShutdownBell>,
+    ) -> Self {
+        self.bell = Some(bell);
+        self
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn shutdown_bell(&self) -> Option<&ShutdownBell> {
+        self.bell.as_deref()
     }
 
     pub(super) fn share_shutdown(&mut self, sender: &Self) {
@@ -77,10 +85,54 @@ impl FrameSocket {
 
     pub(in crate::cache::cache_stores::shared::protocol) const MAX_HANDSHAKE_DESCRIPTORS: usize = 2;
 
+    fn receive_until_deadline<T>(
+        &self,
+        on_shutdown: T,
+        mut try_recv: impl FnMut(RecvFlags) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if let Some(bell) = &self.bell {
+            let timeout = Duration::from_nanos(self.read_timeout_ns.load(Ordering::Relaxed));
+            let deadline = Instant::now() + timeout;
+            loop {
+                match try_recv(RecvFlags::DONTWAIT) {
+                    Ok(received) => return Ok(received),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(io::Error::from(io::ErrorKind::TimedOut));
+                        }
+                        let wait = ShutdownBell::timespec(remaining);
+                        if !bell.wait_to_retry(self, PollFlags::IN, Some(&wait))? {
+                            return Ok(on_shutdown);
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        loop {
+            match try_recv(RecvFlags::empty()) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
+    }
+
     /// None means that the kernel truncated the control data.
     pub(in crate::cache::cache_stores::shared::protocol) fn receive_with_descriptors(
         &self,
         frame: &mut [u8],
+    ) -> io::Result<(usize, Option<Vec<OwnedFd>>)> {
+        self.receive_until_deadline((0, Some(Vec::new())), |flags| {
+            self.receive_with_descriptors_once(frame, flags)
+        })
+    }
+
+    fn receive_with_descriptors_once(
+        &self,
+        frame: &mut [u8],
+        call_flags: RecvFlags,
     ) -> io::Result<(usize, Option<Vec<OwnedFd>>)> {
         #[cfg(target_vendor = "apple")]
         {
@@ -88,7 +140,7 @@ impl FrameSocket {
             // initialized bytes and leaves the rest of the slice intact.
             let dst =
                 unsafe { std::slice::from_raw_parts_mut(frame.as_mut_ptr().cast(), frame.len()) };
-            self.receive_message(dst, RecvFlags::empty())
+            self.receive_message(dst, call_flags)
         }
 
         #[cfg(not(target_vendor = "apple"))]
@@ -97,9 +149,9 @@ impl FrameSocket {
             use std::io::IoSliceMut;
 
             #[cfg(target_os = "linux")]
-            let flags = RecvFlags::CMSG_CLOEXEC;
+            let flags = call_flags.union(RecvFlags::CMSG_CLOEXEC);
             #[cfg(not(target_os = "linux"))]
-            let flags = RecvFlags::empty();
+            let flags = call_flags;
             let mut space = [MaybeUninit::uninit();
                 rustix::cmsg_space!(ScmRights(Self::MAX_HANDSHAKE_DESCRIPTORS))];
             let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -263,7 +315,7 @@ impl FrameSocket {
                     IoSlice::advance_slices(&mut unsent, sent);
                     stalled_since = None;
                 }
-                // Wait for room until the stall deadline. The client shutdown bell interrupts this wait.
+                // Wait for room until the stall deadline. The shutdown bell interrupts this wait.
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let since = *stalled_since.get_or_insert_with(Instant::now);
                     let remaining = self.io_timeout.saturating_sub(since.elapsed());
@@ -383,9 +435,16 @@ impl AsFd for FrameSocket {
 impl Read for &FrameSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         #[cfg(target_vendor = "apple")]
-        return FrameSocket::without_descriptors(self.receive_with_descriptors(buf)?);
+        {
+            FrameSocket::without_descriptors(self.receive_with_descriptors(buf)?)
+        }
         #[cfg(not(target_vendor = "apple"))]
-        (&self.stream).read(buf)
+        {
+            let socket = *self;
+            socket.receive_until_deadline(0, |flags| {
+                Ok(rustix::net::recv(socket, &mut *buf, flags)?.0)
+            })
+        }
     }
 }
 

@@ -20,8 +20,6 @@ use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy, Tier};
 use crate::cache::read_output::ReadOutput;
 use crate::cache::{BlockKey, FileVersionId};
 use crate::io::error::Result;
-#[cfg(unix)]
-use crate::io::file_system::FileIdentity;
 use crate::io::sync::atomic::{AtomicBool, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 use disk_writer::{DiskTier, DiskWriter};
@@ -269,12 +267,6 @@ impl ObjectCache {
         let total_chunks = (memory_chunks.get() as usize).saturating_add(disk_chunks);
         let default = PathTable::DEFAULT_MIN_CAPACITY.max(total_chunks.saturating_mul(4));
         NonZeroUsize::new(default).expect("default tracked paths is non-zero")
-    }
-
-    /// Names its owner's address (`doc/11-shared-mode.md`, decision 6).
-    #[cfg(unix)]
-    pub(in crate::cache) fn first_file(&self) -> Option<FileIdentity> {
-        self.tiers.disk.as_ref()?.files.first_file()
     }
 
     #[cfg(all(test, any(unix, feature = "shuttle")))]
