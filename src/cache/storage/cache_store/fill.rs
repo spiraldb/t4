@@ -15,7 +15,7 @@ use crate::io::error::{Error, Result};
 use crate::io::sync::Arc;
 
 use super::disk_writer::LandedBlock;
-use super::partial_read::{BlockFate, FetchBlockPlan, FetchedOutput, PartialRead, PlannedFetch};
+use super::partial_read::{BlockFate, FetchedOutput, PartialRead, PreparedFetch};
 use super::{ObjectCache, ProvisionalRead, Tiers};
 
 impl ObjectCache {
@@ -25,8 +25,10 @@ impl ObjectCache {
         read: &mut PartialRead,
         fetch: Range<u64>,
     ) -> Result<FetchedBlocks<'_>> {
-        let (plan, version, provisional) = read.take_fetch(fetch);
-        FetchedBlocks::for_read(&self.tiers, read, plan, version, provisional)
+        Ok(FetchedBlocks::for_read(
+            &self.tiers,
+            read.prepare_fetch(fetch)?,
+        ))
     }
 
     pub(in crate::cache) fn prepare_fetches(
@@ -188,16 +190,13 @@ impl FetchedBlocks<'_> {
         while piece.has_remaining() {
             let at = self.range.start + self.received;
             let block_number = at / BLOCK_SIZE_U64;
-            let index = FetchedOutput::offset(block_number - u64::from(self.first));
-            let within = FetchedOutput::offset(at % BLOCK_SIZE_U64);
+            let index = Self::offset(block_number - u64::from(self.first));
+            let within = Self::offset(at % BLOCK_SIZE_U64);
             if within == 0 {
                 self.decide_landing(index);
             }
             let block_end = ((block_number + 1) * BLOCK_SIZE_U64).min(self.range.end);
-            let taken = piece
-                .chunk()
-                .len()
-                .min(FetchedOutput::offset(block_end - at));
+            let taken = piece.chunk().len().min(Self::offset(block_end - at));
             let block = &mut self.blocks[index];
             if let Some(output) = &mut block.output {
                 output.copy_in(at, &piece.chunk()[..taken]);
@@ -264,9 +263,13 @@ impl FetchedBlocks<'_> {
         BlockKey::new(self.version.id(), number)
     }
 
+    fn offset(within_fetch: u64) -> usize {
+        usize::try_from(within_fetch).expect("a fetch's bytes fit in memory")
+    }
+
     fn block_len(&self, index: usize) -> usize {
         let start = index as u64 * BLOCK_SIZE_U64;
-        FetchedOutput::offset((self.range.end - self.range.start - start).min(BLOCK_SIZE_U64))
+        Self::offset((self.range.end - self.range.start - start).min(BLOCK_SIZE_U64))
     }
 
     fn wrong_length(range: &Range<u64>, more_or_fewer: &str) -> Error {
@@ -279,52 +282,42 @@ impl FetchedBlocks<'_> {
 
 impl<'c> FetchedBlocks<'c> {
     fn prepare_fetches(tiers: &'c Tiers, read: &mut PartialRead) -> Result<Vec<Self>> {
-        read.drain_fetches()
-            .map(|(plan, version, provisional)| {
-                Self::for_read(tiers, read, plan, version, provisional)
-            })
-            .collect()
+        Ok(read
+            .prepare_fetches()?
+            .into_iter()
+            .map(|prepared| Self::for_read(tiers, prepared))
+            .collect())
     }
 
-    fn for_read(
-        tiers: &'c Tiers,
-        read: &mut PartialRead,
-        plan: PlannedFetch,
-        version: FileVersion,
-        provisional: Option<Arc<ProvisionalRead>>,
-    ) -> Result<Self> {
-        let single = plan.blocks.len() == 1;
-        let mut blocks =
-            (plan.first..)
-                .zip(plan.blocks)
-                .map(|(index, FetchBlockPlan { fate, claim })| {
-                    let landing = match fate {
-                        BlockFate::Asked(admit) | BlockFate::Widened(admit) => Landing::Due(admit),
-                        BlockFate::Bypass | BlockFate::Dropped => Landing::Nowhere,
-                    };
-                    let output = read.lend_for_fetch(index, fate)?;
-                    Ok(FetchedBlock {
-                        landing,
-                        output,
-                        claim,
-                    })
-                });
+    fn for_read(tiers: &'c Tiers, prepared: PreparedFetch) -> Self {
+        let single = prepared.blocks.len() == 1;
+        let mut blocks = prepared.blocks.into_iter().map(|(fate, output, claim)| {
+            let landing = match fate {
+                BlockFate::Asked(admit) | BlockFate::Widened(admit) => Landing::Due(admit),
+                BlockFate::Bypass | BlockFate::Dropped => Landing::Nowhere,
+            };
+            FetchedBlock {
+                landing,
+                output,
+                claim,
+            }
+        });
         let blocks = if single {
-            FetchedBlockSlots::Single([blocks.next().expect("single planned block")?])
+            FetchedBlockSlots::Single([blocks.next().expect("single planned block")])
         } else {
-            FetchedBlockSlots::Many(blocks.collect::<Result<_>>()?)
+            FetchedBlockSlots::Many(blocks.collect())
         };
-        Ok(Self {
+        Self {
             tiers,
-            version,
-            provisional,
-            range: plan.bytes,
-            race: plan.race,
-            late: plan.late,
+            version: prepared.version,
+            provisional: prepared.provisional,
+            range: prepared.bytes,
+            race: prepared.race,
+            late: prepared.late,
             received: 0,
-            first: plan.first,
+            first: prepared.first,
             blocks,
-        })
+        }
     }
 
     pub(super) fn for_single_write(

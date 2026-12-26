@@ -10,23 +10,9 @@ use crate::io::error::Result;
 #[cfg(all(test, feature = "shuttle"))]
 use crate::cache::{ChunkId, storage::disk::DiskChunkWriter};
 
-#[cfg(all(test, any(unix, feature = "shuttle")))]
-use super::ObjectCache;
 use super::Tiers;
 use super::disk_writer::VictimEnqueue;
 use super::publication::MemoryPlacement;
-
-#[cfg(all(test, feature = "shuttle"))]
-impl ObjectCache {
-    pub(super) async fn promote<'c>(
-        &'c self,
-        on_disk: DiskChunkReader<'c>,
-        block: &PlannedBlock,
-        reads: &dyn ReadPolicy,
-    ) -> Result<Promotion<'c>> {
-        self.tiers.promote(on_disk, block, reads, &self.clock).await
-    }
-}
 
 impl Tiers {
     /// If the block left disk meanwhile, the memory copy still serves the caller, then goes back.
@@ -190,13 +176,12 @@ mod tests {
     #[cfg(feature = "shuttle")]
     use shuttle::future::block_on;
 
-    use super::*;
     use crate::cache::BLOCK_SIZE_U64;
     use crate::cache::policy::{
         Admit, BlockRead, ClockPolicy, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, Tier,
     };
     use crate::cache::storage::index::Location;
-    use crate::cache::storage::{CacheFiles, DiskFile};
+    use crate::cache::storage::{CacheFiles, DiskFile, ObjectCache};
     use crate::cache::{BlockKey, ChunkId};
     use crate::io::file_system::FileSystem;
     use crate::io::sync::{Arc, thread};

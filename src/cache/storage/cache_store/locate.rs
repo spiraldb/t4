@@ -50,11 +50,6 @@ impl ObjectCache {
     ) -> Option<Bytes> {
         self.try_read_resident_block(path, e_tag, size, range, None, hint)
     }
-
-    #[cfg(all(test, feature = "shuttle"))]
-    pub(super) fn hold(&self, key: BlockKey, location: Option<Location>) -> HeldBlock<'_> {
-        self.tiers.hold(key, location)
-    }
 }
 
 impl Tiers {

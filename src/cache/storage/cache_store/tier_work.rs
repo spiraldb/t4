@@ -309,29 +309,32 @@ impl<'c> TierWork<'c> {
         let (pages_read, waited) = join(page_reads, ended).await;
         pages_read?;
         let mut retry = Vec::new();
-        for (block, end) in waited {
+        let waited_placement = waited.into_iter().try_for_each(|(block, end)| {
             let held = match end {
                 FetchEnd::Cached(location) => self.tiers.hold(block.key(), Some(location)),
                 FetchEnd::Passed(bytes) => {
-                    read.place_from_chunk(&block, &bytes)?;
-                    continue;
+                    return read.place_from_chunk(&block, &bytes);
                 }
                 FetchEnd::Pieces(pieces) => {
                     let range = block.object_range();
                     read.lend_for_block(range.clone())?
                         .expect("a waiter requested this block")
                         .fill_from(range, &pieces);
-                    continue;
+                    return Ok(());
                 }
                 FetchEnd::Abandoned => HeldBlock::Remote,
             };
             match held {
-                HeldBlock::Memory(reader) => self.take_memory_hit(read, &block, reader)?,
-                HeldBlock::Disk(reader) => self.take_disk_hit(read, &block, reader)?,
-                HeldBlock::Remote => retry.push(block),
+                HeldBlock::Memory(reader) => self.take_memory_hit(read, &block, reader),
+                HeldBlock::Disk(reader) => self.take_disk_hit(read, &block, reader),
+                HeldBlock::Remote => {
+                    retry.push(block);
+                    Ok(())
+                }
             }
-        }
+        });
         Self::page_reads_done(self.tiers, std::mem::take(&mut self.page_reads)).await?;
+        waited_placement?;
         let promotions = std::mem::take(&mut self.promotions);
         let (tiers, reads, clock) = (self.tiers, self.reads, self.clock);
         let promoted = join_all(promotions.into_iter().map(|(on_disk, block)| async move {
