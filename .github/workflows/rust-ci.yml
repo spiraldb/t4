@@ -66,6 +66,9 @@ jobs:
       - name: Check on pinned stable Rust
         run: cargo check --locked -p t4 --all-targets
 
+      - name: Run deslop-please
+        run: nix build -L .#deslop
+
   # Runs on PRs, merge_group batches, and `push` to `main` so batched merges cannot break macOS.
   # Loom and Verus proofs are OS-independent and run in `ci` on Linux.
   macos:
@@ -259,7 +262,7 @@ jobs:
         include:
           - os: ubuntu-latest
             dependencies: >-
-              .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
+              .#deslop-please .#tests.cargoArtifacts .#clippy.cargoArtifacts .#proofs.cargoArtifacts
               .#loom.cargoArtifacts .#workspace.cargoArtifacts .#bench-smoke.cargoArtifacts
               .#devShells.x86_64-linux.miri.inputDerivation
           # macOS only runs tests, clippy, and shuttle (which shares clippy's cargoArtifacts);

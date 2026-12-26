@@ -1,0 +1,18 @@
+# Existing architectural debt suppressed by `deslop-please --allow`.
+# Fixing an entry here never fails CI; new issues not listed here fail.
+field-leak t4::cache::network::Network::reads
+field-leak t4::cache::storage::cache_store::ObjectCache::clock
+field-leak t4::cache::storage::cache_store::partial_read::PartialRead::fetches
+field-leak t4::cache::storage::cache_store::partial_read::PartialRead::version
+field-leak t4::cache::storage::index::paths::ProvisionalVersions::admissions
+field-leak t4::cache::t4_caching::Cache::backend
+field-leak t4::cache::t4_caching::Cache::cache_store
+field-leak t4_bench::Args::dir
+field-leak t4_bench::request_trace::RequestTrace::in_flight
+field-leak t4_bench::request_trace::RequestTrace::next_batch
+module-cycle t4_bench::io_latency,t4_bench::replay,t4_bench::table_store
+shallow-module t4::cache::cache_stores
+shallow-module t4::cache::policy
+tangle t4::cache::storage::cache_store::ObjectCache,t4::cache::storage::cache_store::fill::FetchedBlocks,t4::cache::storage::cache_store::tier_work::TierWork
+tangle t4::cache::storage::cache_store::Tiers,t4::cache::storage::cache_store::disk_writer::DiskQueue,t4::cache::storage::cache_store::disk_writer::DiskTier,t4::cache::storage::cache_store::disk_writer::FinishGuard,t4::cache::storage::cache_store::disk_writer::PendingDisk,t4::cache::storage::cache_store::disk_writer::PendingWrite,t4::cache::storage::cache_store::disk_writer::QueuedWrite,t4::cache::storage::cache_store::disk_writer::SlotGuard,t4::cache::storage::cache_store::disk_writer::batch::DiskMove,t4::cache::storage::cache_store::publication::Victim
+time-in-test t4::equivalence::EquivalenceHarness::build
