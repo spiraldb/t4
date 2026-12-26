@@ -169,13 +169,7 @@ async fn main() -> Result<(), Error> {
     let args = Args::parse();
     let trace = RecordedRequest::read_csv(BufReader::new(File::open(&args.trace)?))?;
     let plan = ReplayPlan::new(&trace, &args.location)?;
-    let selected: Vec<_> = plan
-        .queries()
-        .iter()
-        .filter(|query| {
-            !query.is_empty() && (args.only.is_empty() || args.only.contains(&query.query()))
-        })
-        .collect();
+    let (setup_calls, selected) = plan.select_queries(&args.only);
     if args.passes == 0 || selected.is_empty() {
         return Err("No queries match the trace and replay options.".into());
     }
@@ -187,7 +181,7 @@ async fn main() -> Result<(), Error> {
     let replayer = Replayer::new(store, args.copies);
     let probe = HostProbe::new(&args.drive_dirs)?;
 
-    let setup = replayer.sequence(plan.setup()).await?;
+    let setup = replayer.sequence(setup_calls).await?;
     println!(
         "setup: {:.1} ms, {} calls",
         setup.elapsed().as_secs_f64() * 1e3,

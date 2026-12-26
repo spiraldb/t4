@@ -71,6 +71,7 @@ impl ReplayCall {
 #[derive(Debug)]
 pub struct QueryPlan {
     query: usize,
+    setup: Vec<ReplayCall>,
     planning: Vec<ReplayCall>,
     tasks: Vec<Arc<[ReplayCall]>>,
 }
@@ -109,24 +110,32 @@ impl ReplayPlan {
             .iter()
             .find_map(|request| Self::pass_and_query(request.query()))
             .map(|(pass, _)| pass);
+        let selected_run = pass.and_then(|(run, _)| run);
         let mut setup = Vec::new();
+        let mut cold_setups = BTreeMap::<usize, Vec<&RecordedRequest>>::new();
         let mut queries = BTreeMap::<usize, Vec<&RecordedRequest>>::new();
         for request in trace {
-            match Self::pass_and_query(request.query()) {
-                None if request.query() == "setup" => setup.push(request),
-                Some((p, query)) if Some(p) == pass => {
-                    queries.entry(query).or_default().push(request)
+            if let Some((p, query)) = Self::pass_and_query(request.query()) {
+                if Some(p) == pass {
+                    queries.entry(query).or_default().push(request);
                 }
-                _ => {}
+            } else if selected_run.is_none() && request.query() == "setup" {
+                setup.push(request);
+            } else if let Some((run, query)) = Self::cold_setup(request.query())
+                && Some(run) == selected_run
+            {
+                cold_setups.entry(query).or_default().push(request);
             }
         }
-        let setup = Self::timed_calls(&setup, table)?
-            .into_iter()
-            .map(|timed| timed.call)
-            .collect();
+        let setup = Self::calls(&setup, table)?;
         let queries = queries
             .into_iter()
             .map(|(query, requests)| {
+                let query_setup = cold_setups
+                    .remove(&query)
+                    .map(|reqs| Self::calls(&reqs, table))
+                    .transpose()?
+                    .unwrap_or_default();
                 let mut planning = Vec::new();
                 let mut tasks = BTreeMap::<u64, (Duration, Vec<ReplayCall>)>::new();
                 for timed in Self::timed_calls(&requests, table)? {
@@ -143,6 +152,7 @@ impl ReplayPlan {
                 tasks.sort_by_key(|(first, _)| *first);
                 Ok(QueryPlan {
                     query,
+                    setup: query_setup,
                     planning,
                     tasks: tasks.into_iter().map(|(_, calls)| calls.into()).collect(),
                 })
@@ -151,22 +161,37 @@ impl ReplayPlan {
         Ok(Self { setup, queries })
     }
 
+    fn calls(
+        requests: &[&RecordedRequest],
+        table: &TableLocation,
+    ) -> Result<Vec<ReplayCall>, Error> {
+        Ok(Self::timed_calls(requests, table)?
+            .into_iter()
+            .map(|timed| timed.call)
+            .collect())
+    }
+
+    fn number(digits: &str) -> Option<usize> {
+        (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| digits.parse().ok())
+            .flatten()
+    }
+
+    fn cold_setup(label: &str) -> Option<(usize, usize)> {
+        let rest = label.strip_prefix('r')?.strip_suffix("setup")?;
+        let (run, query) = rest.split_once('q')?;
+        Some((Self::number(run)?, Self::number(query)?))
+    }
+
     fn pass_and_query(label: &str) -> Option<(TracePass, usize)> {
-        let number = |digits: &str| {
-            digits
-                .bytes()
-                .all(|byte| byte.is_ascii_digit())
-                .then(|| digits.parse().ok())
-                .flatten()
-        };
         let (prefix, rest) = label.split_once('p')?;
         let run = if prefix.is_empty() {
             None
         } else {
-            Some(number(prefix.strip_prefix('r')?)?)
+            Some(Self::number(prefix.strip_prefix('r')?)?)
         };
         let (pass, query) = rest.split_once('q')?;
-        Some(((run, number(pass)?), number(query)?))
+        Some(((run, Self::number(pass)?), Self::number(query)?))
     }
 
     fn timed_calls(
@@ -213,12 +238,20 @@ impl ReplayPlan {
         Ok(calls)
     }
 
-    pub fn setup(&self) -> &[ReplayCall] {
-        &self.setup
-    }
-
-    pub fn queries(&self) -> &[QueryPlan] {
-        &self.queries
+    pub fn select_queries(&self, only: &[usize]) -> (&[ReplayCall], Vec<&QueryPlan>) {
+        let selected: Vec<_> = self
+            .queries
+            .iter()
+            .filter(|query| !query.is_empty() && (only.is_empty() || only.contains(&query.query)))
+            .collect();
+        let setup = if !self.setup.is_empty() {
+            self.setup.as_slice()
+        } else {
+            selected
+                .first()
+                .map_or(&[] as &[ReplayCall], |query| query.setup.as_slice())
+        };
+        (setup, selected)
     }
 }
 
@@ -393,14 +426,15 @@ mod tests {
         let plan = ReplayPlan::new(&recorded, &table).unwrap();
 
         let moved = Path::from("elsewhere/data.parquet");
+        let (setup, selected) = plan.select_queries(&[]);
         assert_eq!(
-            plan.setup(),
+            setup,
             [ReplayCall::Head {
                 object: moved.clone()
             }]
         );
-        assert_eq!(plan.queries().len(), 1, "the first pass only");
-        let query = &plan.queries()[0];
+        assert_eq!(selected.len(), 1, "the first pass only");
+        let query = selected[0];
         assert_eq!((query.query(), query.len()), (5, 5));
         assert_eq!(
             query.planning,
@@ -461,15 +495,42 @@ mod tests {
     }
 
     #[test]
-    fn cold_runs_do_not_merge_repeated_query_calls() {
+    fn cold_runs_preserve_selected_run_setup_and_do_not_merge_repeated_query_calls() {
         let table = TableLocation::parse("gs://bucket/data").unwrap();
-        let trace = b"header\nr0p0q1,head,,,\"data\",16,0,0,1,2,1\nr0p1q1,head,,,\"data\",16,0,0,3,4,1\nr1p0q1,head,,,\"data\",16,0,0,5,6,1\n";
-        let requests = RecordedRequest::read_csv(&trace[..]).unwrap();
+        let trace = concat!(
+            "header\n",
+            "r0q1setup,head,,,\"data\",16,0,0,0,1,1\n",
+            "r0p0q1,get,,,\"data\",16,0,4,1,2,1\n",
+            "r0p1q1,get,,,\"data\",16,0,4,3,4,1\n",
+            "r0q2setup,get,,,\"data\",16,4,16,5,6,1\n",
+            "r0p0q2,get,,,\"data\",16,0,8,7,8,1\n",
+            "r1q1setup,get,,,\"data\",16,8,16,9,10,1\n",
+            "r1p0q1,head,,,\"data\",16,0,0,11,12,1\n",
+        );
+        let requests = RecordedRequest::read_csv(trace.as_bytes()).unwrap();
         let plan = ReplayPlan::new(&requests, &table).unwrap();
-        let [query] = plan.queries() else {
-            panic!("expected a single query")
+        let object = Path::from("data");
+        let (setup, selected) = plan.select_queries(&[]);
+        assert_eq!(
+            setup,
+            [ReplayCall::Head {
+                object: object.clone()
+            }]
+        );
+        let [first, second] = selected.as_slice() else {
+            panic!("expected two queries")
         };
-        assert_eq!((query.query(), query.len()), (1, 1));
+        assert_eq!((first.query(), first.len()), (1, 1));
+        assert_eq!((second.query(), second.len()), (2, 1));
+        let (second_setup, only_second) = plan.select_queries(&[2]);
+        assert_eq!(only_second.len(), 1);
+        assert_eq!(
+            second_setup,
+            [ReplayCall::Get {
+                object,
+                range: 4..16
+            }]
+        );
     }
 
     #[test]
