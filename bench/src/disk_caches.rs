@@ -98,6 +98,15 @@ impl Blocks {
     }
 }
 
+/// One `Arc<DiskCache>` is built per benchmark run; keeping `T4Blocks` inline avoids an extra
+/// pointer chase on every `cold_reads` operation when `query-bench` variants are compiled out.
+#[cfg_attr(
+    not(feature = "query-bench"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "single-instance benchmark harness enum kept inline to avoid per-read indirection"
+    )
+)]
 pub enum DiskCache {
     T4(T4Blocks),
     #[cfg(feature = "query-bench")]
