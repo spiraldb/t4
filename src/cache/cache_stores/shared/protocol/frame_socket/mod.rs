@@ -34,6 +34,11 @@ pub(in crate::cache::cache_stores::shared) struct FrameReceiver {
 }
 
 impl FrameReceiver {
+    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+    fn share_shutdown(&mut self, sender: &FrameSocket) {
+        self.socket.share_shutdown(sender);
+    }
+
     const READ_AHEAD: usize = 64 << 10;
 
     const LENGTH: usize = size_of::<u64>();
@@ -215,9 +220,7 @@ impl FrameSender {
         frames: &mut FrameReceiver,
     ) -> Arc<WakerRelay> {
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        {
-            frames.socket.share_shutdown(&self.queue.socket);
-        }
+        frames.share_shutdown(&self.queue.socket);
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         let _ = frames;
         Arc::clone(&self.queue.relay)

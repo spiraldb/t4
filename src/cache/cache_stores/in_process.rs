@@ -12,7 +12,7 @@ use super::{
     BoxedRoundEnd, CacheStore, CacheStoreFetch, FileVersionKey, ReadRound, RoundEnd, RoundFetches,
     ServedOutput, VersionIdSource,
 };
-use crate::cache::network::Sleep;
+use crate::cache::Sleep;
 use crate::cache::policy::{
     ClockPolicy, PlacementPolicy, ReadIntent, ReadPlan, ReadPolicy, TierSizes,
 };
@@ -216,6 +216,10 @@ impl InProcessCacheStore {
 }
 
 impl CacheStore for InProcessCacheStore {
+    fn direct_local_cache(&self) -> Option<Arc<ObjectCache>> {
+        Some(Arc::clone(&self.cache))
+    }
+
     fn local_cache(&self) -> Option<&ObjectCache> {
         Some(&self.cache)
     }

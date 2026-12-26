@@ -1,5 +1,4 @@
 use std::fmt;
-use std::future::Future;
 use std::ops::Range;
 use std::sync::{OnceLock, PoisonError};
 
@@ -18,17 +17,17 @@ use object_store::{
 use super::known_files::{
     ForgetOnDrop, InFlightDeletes, KnownFile, KnownFiles, ObservedFileStream,
 };
-use super::write_staging::{MultipartStaging, WriteStagingBudget};
-use super::{Cache, CacheBuilder, FileHandle};
 #[cfg(all(unix, test))]
-use crate::cache::cache_stores::CacheStore;
+use super::test_support::ManualGate;
+use super::write_staging::{MultipartStaging, WriteStagingBudget};
+use super::{Cache, CacheBuilder};
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
-use crate::cache::storage::{PathTable, VersionHint};
+use crate::cache::storage::PathTable;
 use crate::io::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
-struct ObjectBackend {
+pub(super) struct ObjectBackend {
     inner: Arc<dyn ObjectStore>,
     known: Arc<KnownFiles>,
     staging: WriteStagingBudget,
@@ -91,8 +90,14 @@ impl CacheBuilder<T4Caching> {
 
 impl fmt::Debug for T4Caching {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl fmt::Debug for Cache<ObjectBackend> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("T4Caching")
-            .field("inner", &self.inner.backend.inner)
+            .field("inner", &self.backend.inner)
             .finish_non_exhaustive()
     }
 }
@@ -125,32 +130,7 @@ impl T4Caching {
         .with_write_through_limit(0)
     }
 
-    /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
-    pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
-        let file = self.known_file(location).await?;
-        Ok(FileHandle::new(self.clone(), file))
-    }
-
-    /// Opens the file `listed` names without a `HEAD`. If the cache holds metadata the store
-    /// returned for this path, the handle uses that metadata. Otherwise it uses `listed`.
-    /// (`open`, `head`, and an unconditional `get` ask the store when the cache holds none.)
-    ///
-    /// Without an `e_tag`, reads bypass the cache and send range `GET`s with no condition,
-    /// because the object can change between them.
-    ///
-    /// A write through this [`T4Caching`] makes it stop trusting older `listed` metadata for
-    /// that path. That memory lasts only as long as this instance: a restart or another
-    /// instance does not have it.
-    ///
-    /// A `get_opts` with `If-Match` that the cache serves returns the object's [`Attributes`]
-    /// if an earlier `GET` or `HEAD` returned them, and empty attributes otherwise. It asks
-    /// the store for attributes only if a list through the cache named the file.
-    pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
-        let file = self.inner.backend.known.remember_listed(listed);
-        FileHandle::new(self.clone(), file)
-    }
-
-    /// Reads `range` of `location`, without fetching [`Attributes`] that `get_range` discards
+    /// Reads `range` of `location`, without fetching [`Attributes`](object_store::Attributes) that `get_range` discards
     /// (avoiding the extra `HEAD` that [`object_store::ObjectStoreExt::get_range`] incurs via
     /// [`ObjectStore::get_opts`] when metadata came from a listing).
     pub async fn get_range(
@@ -179,54 +159,13 @@ impl T4Caching {
         self.inner.shutdown().await
     }
 
-    #[inline]
-    pub(super) fn can_probe_local_cache_directly(&self) -> bool {
-        self.inner.cache_store.is_local_owner()
+    pub(super) fn handle_cache(&self) -> Cache<ObjectBackend> {
+        self.inner.clone()
     }
 
+    #[cfg(all(unix, test, not(loom)))]
     pub(super) fn can_read_cache(&self, meta: &ObjectMeta) -> bool {
-        self.inner.backend.known.can_read_cache(meta)
-    }
-
-    #[inline]
-    pub(super) fn try_read_memory_cached(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-        hint: &VersionHint,
-    ) -> Option<Bytes> {
-        self.inner
-            .cache_store
-            .try_read_memory(path, e_tag, size, range, hint)
-    }
-
-    #[inline]
-    pub(super) fn try_read_resident_block(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-        hint: &VersionHint,
-    ) -> Option<Bytes> {
-        self.inner
-            .try_read_resident_block(path, e_tag, size, range, intent, hint)
-    }
-
-    pub(super) fn read_through_slow<'a, R: RangeReader>(
-        &'a self,
-        reader: &'a R,
-        path: &'a [u8],
-        e_tag: &'a str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-    ) -> impl Future<Output = Result<Option<Bytes>, R::Error>> + Send + 'a {
-        self.inner
-            .read_through_slow(reader, path, e_tag, size, range, intent)
+        self.inner.can_read_cache(meta)
     }
 
     /// For the fuzz target, not part of the API.
@@ -307,48 +246,8 @@ impl T4Caching {
     }
 
     #[cfg(all(unix, test))]
-    pub(super) fn with_cache_store(&self, cache_store: Arc<dyn CacheStore>) -> Self {
-        Self {
-            inner: Cache::new(
-                ObjectBackend {
-                    known: Arc::new(KnownFiles::new(
-                        self.inner.backend.known.capacity(),
-                        Arc::downgrade(&cache_store),
-                    )),
-                    ..self.inner.backend.clone()
-                },
-                cache_store,
-                self.inner.network.clone(),
-            ),
-        }
-    }
-
-    pub(super) fn bytes_of(range: &GetRange, file_size: u64) -> object_store::Result<Range<u64>> {
-        range
-            .as_range(file_size)
-            .map_err(|source| object_store::Error::Generic {
-                store: "t4",
-                source: Box::new(source),
-            })
-    }
-
-    #[inline]
-    pub(super) fn bounded_bytes_of(
-        range: Range<u64>,
-        file_size: u64,
-    ) -> object_store::Result<Range<u64>> {
-        if range.start < range.end && range.start < file_size {
-            return Ok(range.start..range.end.min(file_size));
-        }
-        Self::invalid_bounded_range(range, file_size)
-    }
-
-    #[cold]
-    fn invalid_bounded_range(
-        range: Range<u64>,
-        file_size: u64,
-    ) -> object_store::Result<Range<u64>> {
-        Self::bytes_of(&GetRange::Bounded(range), file_size)
+    pub(super) fn pause_next_admission(&self) -> (Arc<ManualGate>, Arc<ManualGate>) {
+        self.inner.backend.known.pause_next_admission()
     }
 
     fn range_crosses_eof(range: &GetRange, size: u64) -> bool {
@@ -359,7 +258,11 @@ impl T4Caching {
         }
     }
 
-    async fn known_file(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
+    pub(super) fn remember_listed(&self, listed: ObjectMeta) -> Arc<KnownFile> {
+        self.inner.backend.known.remember_listed(listed)
+    }
+
+    pub(super) async fn known_file(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
         self.known_file_tracked(location)
             .await
             .map(|(file, _)| file)
@@ -416,10 +319,10 @@ impl T4Caching {
             file = self.ask_store(location).await?;
         }
         if file.meta().e_tag.is_some()
-            && let Ok(known) = Self::bounded_bytes_of(range.clone(), file.meta().size)
+            && let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size)
         {
             let extensions = Extensions::new();
-            let reader = ObjectRead::new(self, &file, &extensions);
+            let reader = ObjectRead::new(&self.inner, &file, &extensions);
             match reader.read_cached(known).await {
                 Ok(Some(bytes)) => return Ok(bytes),
                 Ok(None) | Err(object_store::Error::Precondition { .. }) => {}
@@ -437,9 +340,9 @@ impl T4Caching {
         file: &Arc<KnownFile>,
         range: Range<u64>,
     ) -> object_store::Result<Bytes> {
-        let known = Self::bytes_of(&GetRange::Bounded(range), file.meta().size)?;
+        let known = ObjectRead::bytes_of(&GetRange::Bounded(range), file.meta().size)?;
         let extensions = Extensions::new();
-        let reader = ObjectRead::new(self, file, &extensions);
+        let reader = ObjectRead::new(&self.inner, file, &extensions);
         if let Some(bytes) = reader.read_cached(known.clone()).await? {
             return Ok(bytes);
         }
@@ -542,7 +445,7 @@ impl T4Caching {
         if !conditions.head
             && let Some(requested) = &conditions.range
         {
-            let expected = Self::bytes_of(requested, answer.meta.size)?;
+            let expected = ObjectRead::bytes_of(requested, answer.meta.size)?;
             if answer.range != expected {
                 return Err(object_store::Error::Generic {
                     store: "t4",
@@ -569,7 +472,6 @@ impl ObjectStore for T4Caching {
     ) -> object_store::Result<PutResult> {
         let staged = self
             .inner
-            .cache_store
             .is_local_owner()
             .then(|| {
                 self.inner
@@ -581,9 +483,7 @@ impl ObjectStore for T4Caching {
         let reservation = self.inner.backend.known.reserve_write(location, staged);
         let update_etag = match &opts.mode {
             // A shared owner can hold a stale version other than the rejected tag.
-            PutMode::Update(v)
-                if v.version.is_none() && self.inner.cache_store.is_local_owner() =>
-            {
+            PutMode::Update(v) if v.version.is_none() && self.inner.is_local_owner() => {
                 KnownFiles::single_etag(v.e_tag.as_deref()).map(str::to_owned)
             }
             _ => None,
@@ -608,7 +508,7 @@ impl ObjectStore for T4Caching {
             .inner
             .put_multipart_opts(location, opts)
             .await?;
-        let staging = if self.inner.cache_store.is_local_owner()
+        let staging = if self.inner.is_local_owner()
             && PathTable::cacheable(location.as_ref().as_bytes(), Some(""), 0).is_ok()
         {
             self.inner.backend.staging.start_multipart()
@@ -671,7 +571,7 @@ impl ObjectStore for T4Caching {
             (file, false)
         };
         let range = match &options.range {
-            Some(range) => match Self::bytes_of(range, file.meta().size) {
+            Some(range) => match ObjectRead::bytes_of(range, file.meta().size) {
                 Ok(range) => range,
                 // Store-verified `If-Match` fails against the pinned version's size; unverified
                 // `Listed` metadata and unconditional reads fall through to the store so deleted,
@@ -682,17 +582,10 @@ impl ObjectStore for T4Caching {
             None => 0..file.meta().size,
         };
         if !is_listed || !range.is_empty() {
-            let reader = ObjectRead::new(self, &file, &options.extensions);
+            let reader = ObjectRead::new(&self.inner, &file, &options.extensions);
             match reader.read_cached(range.clone()).await {
                 Ok(Some(bytes)) => {
-                    let told = if let Some(answer) = reader.answer.into_inner() {
-                        answer
-                    } else if is_listed {
-                        // Its caller opened it to ask the store nothing (`open_listed`).
-                        self.inner.backend.known.refreshed(&file)
-                    } else {
-                        self.with_attributes(&file).await?
-                    };
+                    let told = reader.resolved_file(self, is_listed).await?;
                     if told.has_bytes_of(file.meta()) {
                         return Ok(Self::answer(&told, range, bytes));
                     }
@@ -736,7 +629,9 @@ impl ObjectStore for T4Caching {
             cached = false;
             let clamped: Vec<Range<u64>> = ranges
                 .iter()
-                .map(|range| Self::bytes_of(&GetRange::Bounded(range.clone()), file.meta().size))
+                .map(|range| {
+                    ObjectRead::bytes_of(&GetRange::Bounded(range.clone()), file.meta().size)
+                })
                 .collect::<object_store::Result<_>>()?;
             let result = if file.meta().e_tag.is_some() {
                 let pinned = Arc::clone(&file);
@@ -951,17 +846,51 @@ impl MultipartUpload for ForgettingUpload {
     }
 }
 
+impl Cache<ObjectBackend> {
+    pub(super) fn can_read_cache(&self, meta: &ObjectMeta) -> bool {
+        self.backend.known.can_read_cache(meta)
+    }
+}
+
 pub(super) struct ObjectRead<'a> {
     /// The first GET supplies metadata for this read even if the fence rejects it.
     answer: OnceLock<Arc<KnownFile>>,
-    cache: &'a T4Caching,
+    cache: &'a Cache<ObjectBackend>,
     file: &'a Arc<KnownFile>,
     extensions: &'a Extensions,
 }
 
 impl<'a> ObjectRead<'a> {
+    fn bytes_of(range: &GetRange, file_size: u64) -> object_store::Result<Range<u64>> {
+        range
+            .as_range(file_size)
+            .map_err(|source| object_store::Error::Generic {
+                store: "t4",
+                source: Box::new(source),
+            })
+    }
+
+    #[inline]
+    pub(super) fn bounded_bytes_of(
+        range: Range<u64>,
+        file_size: u64,
+    ) -> object_store::Result<Range<u64>> {
+        if range.start < range.end && range.start < file_size {
+            return Ok(range.start..range.end.min(file_size));
+        }
+        Self::invalid_bounded_range(range, file_size)
+    }
+
+    #[cold]
+    fn invalid_bounded_range(
+        range: Range<u64>,
+        file_size: u64,
+    ) -> object_store::Result<Range<u64>> {
+        Self::bytes_of(&GetRange::Bounded(range), file_size)
+    }
+
     pub(super) fn new(
-        cache: &'a T4Caching,
+        cache: &'a Cache<ObjectBackend>,
         file: &'a Arc<KnownFile>,
         extensions: &'a Extensions,
     ) -> Self {
@@ -986,18 +915,20 @@ impl<'a> ObjectRead<'a> {
         let Some(e_tag) = meta.e_tag.as_deref() else {
             return Ok(None);
         };
-        let path = meta.location.as_ref().as_bytes();
         let intent = self.extensions.get::<ReadIntent>().copied();
-        let resident = self.cache.try_read_resident_block(
-            path,
-            e_tag,
-            meta.size,
-            range.clone(),
-            intent,
-            self.file.version_hint(),
-        );
-        if resident.is_some() {
-            return Ok(resident);
+        if let Some(cache) = self.cache.local_cache() {
+            let path = meta.location.as_ref().as_bytes();
+            let resident = cache.try_read_resident_block(
+                path,
+                e_tag,
+                meta.size,
+                range.clone(),
+                intent,
+                Some(self.file.version_hint()),
+            );
+            if resident.is_some() {
+                return Ok(resident);
+            }
         }
         self.read_through_checked_miss(range, intent).await
     }
@@ -1027,6 +958,21 @@ impl<'a> ObjectRead<'a> {
             .read_through_slow(self, path, e_tag, meta.size, range, intent)
             .await
     }
+
+    async fn resolved_file(
+        self,
+        store: &T4Caching,
+        is_listed: bool,
+    ) -> object_store::Result<Arc<KnownFile>> {
+        if let Some(answer) = self.answer.into_inner() {
+            Ok(answer)
+        } else if is_listed {
+            // Its caller opened it to ask the store nothing (`open_listed`).
+            Ok(self.cache.backend.known.refreshed(self.file))
+        } else {
+            store.with_attributes(self.file).await
+        }
+    }
 }
 
 impl RangeReader for ObjectRead<'_> {
@@ -1041,7 +987,7 @@ impl RangeReader for ObjectRead<'_> {
     }
 
     async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body<'_>> {
-        let known = &self.cache.inner.backend.known;
+        let known = &self.cache.backend.known;
         let meta = self.file.meta();
         let before = known.before_for_file(self.file);
         let options = GetOptions {
@@ -1052,7 +998,6 @@ impl RangeReader for ObjectRead<'_> {
         };
         let answer = match self
             .cache
-            .inner
             .backend
             .inner
             .get_opts(&meta.location, options)

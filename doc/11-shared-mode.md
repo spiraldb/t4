@@ -437,7 +437,7 @@ baseline.
 | `src/cache/cache_stores/shared/protocol/address.rs`, `simulated_address.rs` | Owner socket addressing and peer UID verification (`admit_peer`) |
 | `src/cache/cache_stores/shared/protocol/handshake.rs` | `Hello`, `SCM_RIGHTS` descriptor passing, `CLOEXEC`, and admission checks |
 | `src/cache/cache_stores/shared/protocol/region/` | `ClientRegion`, `OwnerRegion`, `FreeSpans`, active-span exclusivity, volatile staging copy |
-| `src/cache/cache_stores/shared/fuzzing/` | `shared_owner` fuzz harness (adversarial frame scripting) |
+| `src/cache/cache_stores/shared/fuzzing/`, `src/cache/t4_caching/shared_fuzzing/` | `shared_owner` fuzz client/frame script and end-to-end session runner |
 | `src/cache/t4_caching/tests/sharing.rs`, `processes.rs` | In-process Shuttle tests and real multi-process OS tests |
 | `src/cache/t4_caching/shared_scenario/` | Scripted multi-process Shuttle scenario runner (`shared_mode` fuzz target and fixed scripts) |
 

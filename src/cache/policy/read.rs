@@ -51,7 +51,7 @@ impl<'r> LocatedRead<'r> {
         sources: &'r [BlockSource],
     ) -> Self {
         Self {
-            path: crate::cache::RemoteFile::policy_path(path),
+            path: crate::cache::CachePath::logical_path(path),
             file_size,
             asked,
             intent,

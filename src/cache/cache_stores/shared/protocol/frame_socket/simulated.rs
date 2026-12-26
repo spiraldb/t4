@@ -28,6 +28,11 @@ impl Transport {
         &self.clock
     }
 
+    #[cfg(all(feature = "object-store", any(test, feature = "__fuzz")))]
+    pub(in crate::cache) fn advance_clock(&self, delta: Duration) {
+        self.clock.advance(delta);
+    }
+
     /// A shutdown wakes no thread already waiting to read its own end, as macOS may lose that
     /// wakeup (`doc/11-shared-mode.md`, decision 7): such a thread wakes as its peer closes, or
     /// as it looks again once `FrameSocket::RECHECK` is up.

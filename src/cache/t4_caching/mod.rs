@@ -8,19 +8,20 @@ use std::time::Duration;
 use super::BLOCK_SIZE_U64;
 #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
 use super::ChunkId;
+use super::Sleep;
 #[cfg(unix)]
 use super::cache_stores::SharedCacheStore;
 use super::cache_stores::{
     BoxedRoundEnd, CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches,
     TierSettings,
 };
-use super::network::{Network, RangeReader, Sleep};
+use super::network::{Network, RangeReader};
 #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
 use super::policy::Tier;
 use super::policy::{
     FetchRuns, PlacementPolicy, RaceStragglers, ReadIntent, ReadPolicy, TierSizes,
 };
-use super::storage::{DiskFile, PathTable, VersionHint};
+use super::storage::{DiskFile, ObjectCache, PathTable};
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
 use bytes::Bytes;
@@ -33,6 +34,10 @@ use futures_util::future::join_all;
 #[derive(Clone)]
 struct Cache<B> {
     backend: B,
+    /// Fast-path handle for in-process caches (`None` in shared mode), declared before
+    /// `cache_store` so any direct reference drops first and avoids per-hit `dyn CacheStore`
+    /// vtable dispatch on memory hits.
+    direct_local_cache: Option<Arc<ObjectCache>>,
     cache_store: Arc<dyn CacheStore>,
     network: Network,
 }
@@ -469,8 +474,10 @@ impl<T> fmt::Debug for CacheBuilder<T> {
 
 impl<B> Cache<B> {
     fn new(backend: B, cache_store: Arc<dyn CacheStore>, network: Network) -> Self {
+        let direct_local_cache = cache_store.direct_local_cache();
         Self {
             backend,
+            direct_local_cache,
             cache_store,
             network,
         }
@@ -481,83 +488,92 @@ impl<B> Cache<B> {
     }
 
     #[inline]
-    fn try_read_resident_block(
-        &self,
-        path: &[u8],
-        e_tag: &str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-        hint: &VersionHint,
-    ) -> Option<Bytes> {
-        self.cache_store
-            .try_read_resident_block(path, e_tag, size, range, intent, hint)
+    pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
+        match &self.direct_local_cache {
+            Some(cache) => Some(cache),
+            None => self.cache_store.local_cache(),
+        }
     }
 
-    async fn read_through_slow<R: RangeReader>(
-        &self,
-        reader: &R,
-        path: &[u8],
-        e_tag: &str,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "explicit + Send bound avoids rustc higher-ranked Send inference failure across ObjectRead<'a>"
+    )]
+    pub(super) fn read_through_slow<'a, R: RangeReader>(
+        &'a self,
+        reader: &'a R,
+        path: &'a [u8],
+        e_tag: &'a str,
         size: u64,
         range: Range<u64>,
         intent: Option<ReadIntent>,
-    ) -> Result<Option<Bytes>, R::Error> {
-        let started = self
-            .cache_store
-            .start_read(path, e_tag, size, range, intent, self.network.read_policy())
-            .await;
-        let Ok(Some(mut round)) = started else {
-            return Ok(None);
-        };
-        loop {
-            let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {
+    ) -> impl Future<Output = Result<Option<Bytes>, R::Error>> + Send + 'a
+    where
+        B: Sync,
+    {
+        async move {
+            let started = self
+                .cache_store
+                .start_read(path, e_tag, size, range, intent, self.network.read_policy())
+                .await;
+            let Ok(Some(mut round)) = started else {
                 return Ok(None);
             };
-            // The GETs are polled first, so they are sent before the tier work is waited on; each
-            // poll pass polls every remaining active fetch once so sibling invalidations in the
-            // same turn run before any fetch error short-circuits remaining stalled GETs.
-            let ended = match fetches.len() {
-                0 => ended.await,
-                1 => {
-                    let blocks = fetches.into_iter().next().expect("checked single fetch");
-                    let mut fetch = std::pin::pin!(self.network.fetch(reader, blocks));
-                    let mut done = false;
-                    Self::drive_round_fetches(ended, |cx| {
-                        if !done && let Poll::Ready(res) = fetch.as_mut().poll(cx) {
-                            res?;
-                            done = true;
-                        }
-                        Ok(done)
-                    })
-                    .await?
-                }
-                _ => {
-                    let mut fetches: Vec<_> = fetches
-                        .into_iter()
-                        .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
-                        .collect();
-                    Self::drive_round_fetches(ended, |cx| {
-                        let mut first_err = None;
-                        fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
-                            Poll::Ready(Ok(())) => false,
-                            Poll::Ready(Err(err)) => {
-                                first_err.get_or_insert(err);
-                                false
+            loop {
+                let Ok(RoundFetches { fetches, ended }) = round.plan_gets().await else {
+                    return Ok(None);
+                };
+                // The GETs are polled first, so they are sent before the tier work is waited on; each
+                // poll pass polls every remaining active fetch once so sibling invalidations in the
+                // same turn run before any fetch error short-circuits remaining stalled GETs.
+                let ended = match fetches.len() {
+                    0 => ended.await,
+                    1 => {
+                        let blocks = fetches.into_iter().next().expect("checked single fetch");
+                        let mut fetch = std::pin::pin!(self.network.fetch(reader, blocks));
+                        let mut done = false;
+                        Self::drive_round_fetches(ended, |cx| {
+                            if !done && let Poll::Ready(res) = fetch.as_mut().poll(cx) {
+                                res?;
+                                done = true;
                             }
-                            Poll::Pending => true,
-                        });
-                        first_err.map_or(Ok(fetches.is_empty()), Err)
-                    })
-                    .await?
+                            Ok(done)
+                        })
+                        .await?
+                    }
+                    _ => {
+                        let mut fetches: Vec<_> = fetches
+                            .into_iter()
+                            .map(|blocks| Box::pin(self.network.fetch(reader, blocks)))
+                            .collect();
+                        Self::drive_round_fetches(ended, |cx| {
+                            let mut first_err = None;
+                            fetches.retain_mut(|fetch| match fetch.as_mut().poll(cx) {
+                                Poll::Ready(Ok(())) => false,
+                                Poll::Ready(Err(err)) => {
+                                    first_err.get_or_insert(err);
+                                    false
+                                }
+                                Poll::Pending => true,
+                            });
+                            first_err.map_or(Ok(fetches.is_empty()), Err)
+                        })
+                        .await?
+                    }
+                };
+                match ended {
+                    Ok(RoundEnd::Retry(next)) => round = next,
+                    Ok(RoundEnd::Served(output)) => return Ok(output.into_bytes()),
+                    Err(_) => return Ok(None),
                 }
-            };
-            match ended {
-                Ok(RoundEnd::Retry(next)) => round = next,
-                Ok(RoundEnd::Served(output)) => return Ok(output.into_bytes()),
-                Err(_) => return Ok(None),
             }
         }
+    }
+
+    #[cfg(feature = "object-store")]
+    #[inline]
+    pub(super) fn is_local_owner(&self) -> bool {
+        self.local_cache().is_some()
     }
 
     async fn drive_round_fetches<'s, E>(
@@ -604,7 +620,7 @@ impl<B> Cache<B> {
         &self,
         expected: &super::storage::VersionBytes<'_>,
     ) -> Result<(), String> {
-        match self.cache_store.owned() {
+        match self.cache_store.local_cache() {
             Some(cache) => cache.check_what_a_kill_keeps(expected).await,
             None => Err("a client holds no cache: its owner does".to_owned()),
         }
@@ -612,7 +628,7 @@ impl<B> Cache<B> {
 
     #[cfg(all(feature = "__fuzz", feature = "object-store"))]
     fn abandon_persistence(&self) {
-        if let Some(cache) = self.cache_store.owned() {
+        if let Some(cache) = self.cache_store.local_cache() {
             cache.abandon_persistence();
         }
     }
@@ -643,6 +659,13 @@ mod remote;
     feature = "object-store",
     any(test, all(feature = "__fuzz", t4_simulated))
 ))]
+mod shared_fuzzing;
+#[cfg(all(
+    unix,
+    feature = "shuttle",
+    feature = "object-store",
+    any(test, all(feature = "__fuzz", t4_simulated))
+))]
 mod shared_scenario;
 #[cfg(feature = "object-store")]
 mod write_staging;
@@ -652,6 +675,16 @@ pub use file_handle::FileHandle;
 #[cfg(feature = "object-store")]
 pub use object_store_integration::{T4Caching, T4CachingBuilder};
 pub use remote::{RemoteCache, RemoteCacheBuilder, RemoteFile, RemoteStorage};
+#[cfg(all(
+    unix,
+    feature = "__fuzz",
+    feature = "shuttle",
+    feature = "object-store",
+    t4_simulated
+))]
+pub use shared_fuzzing::{
+    FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep,
+};
 #[cfg(all(
     unix,
     feature = "__fuzz",
@@ -684,6 +717,11 @@ mod test_support {
     }
 
     impl ManualGate {
+        #[cfg(all(unix, feature = "object-store"))]
+        pub(super) fn has_waiter(&self) -> bool {
+            !self.state.lock().unwrap().wakers.is_empty()
+        }
+
         pub(super) async fn wait(&self) {
             poll_fn(|cx| {
                 let mut state = self.state.lock().unwrap();

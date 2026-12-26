@@ -5,9 +5,7 @@ use std::task::{Context, Waker};
 
 use object_store::{Attribute, Attributes, CopyMode, CopyOptions, RenameOptions, RenameTargetMode};
 
-use super::write_through::SuspendingAdmitStore;
 use super::*;
-use crate::cache::cache_stores::CacheStore;
 use crate::io::test_schedule::TestSchedule;
 
 fn head(store: &dyn ObjectStore, path: &Path) -> ObjectMeta {
@@ -375,15 +373,13 @@ fn open_listed_write_through_fence_and_many_writes() {
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let base = dir
+        let store = dir
             .builder(&inner)
             .with_memory_capacity(16 * MIB)
             .with_max_tracked_paths(2)
             .with_write_through()
             .build()
             .unwrap();
-        let suspending = SuspendingAdmitStore::new(base.cache_store());
-        let store = base.with_cache_store(Arc::clone(&suspending) as Arc<dyn CacheStore>);
 
         let (wt_path, wt_data) = (Path::from("wt-listed"), file_bytes(8192, 0x41));
         put(&store, &wt_path, &wt_data);
@@ -421,7 +417,7 @@ fn open_listed_write_through_fence_and_many_writes() {
         for (name, during_admit) in [("fence-before", false), ("fence-during", true)] {
             let path = Path::from(name);
             let gates = if during_admit {
-                Some(suspending.arm_split_gates())
+                Some(store.pause_next_admission())
             } else {
                 inner.ack_writes_late(true);
                 None
@@ -430,8 +426,8 @@ fn open_listed_write_through_fence_and_many_writes() {
                 pin!(store.put_opts(&path, file_bytes(4096, 0x51).into(), PutOptions::default()));
             assert!(put_fut.as_mut().poll(&mut cx).is_pending());
             inner.ack_writes_late(false);
-            if during_admit {
-                assert!(suspending.entered());
+            if let Some((before, _)) = &gates {
+                assert!(before.has_waiter());
             }
             let deleted_meta = head(inner.as_ref(), &path);
             block_on(store.delete(&path)).unwrap();
@@ -442,7 +438,7 @@ fn open_listed_write_through_fence_and_many_writes() {
                 // so `open_listed(V1).try_read_memory()` stays `None` even before admission ends.
                 before_gate.open();
                 assert!(put_fut.as_mut().poll(&mut cx).is_pending());
-                assert!(suspending.after_entered());
+                assert!(after_gate.has_waiter());
                 assert_eq!(
                     stale.try_read_memory(0..64),
                     None,
@@ -2028,7 +2024,7 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
             || {
                 // A probe before owner shutdown can defer the next takeover attempt.
                 #[cfg(feature = "shuttle")]
-                transport.clock().advance(Duration::from_millis(10));
+                transport.advance_clock(Duration::from_millis(10));
                 let _ = block_on(client.known_size(&pkeep));
                 client.cache_store().owned().is_some()
             },

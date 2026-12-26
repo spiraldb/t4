@@ -49,11 +49,6 @@ impl OwnerConnection {
     pub(in crate::cache::cache_stores::shared) const CALL_TIMEOUT: Duration =
         Duration::from_secs(30);
 
-    #[cfg(feature = "object-store")]
-    pub(in crate::cache::cache_stores::shared) fn number(&self) -> u64 {
-        self.number
-    }
-
     pub(in crate::cache::cache_stores::shared) fn connect(
         file_system: &FileSystem,
         first_file: &Path,
@@ -267,7 +262,15 @@ impl OwnerConnection {
     }
 
     #[cfg(feature = "object-store")]
-    pub(in crate::cache::cache_stores::shared) fn tell_encoded(&self, wire: Vec<u8>) {
+    pub(in crate::cache::cache_stores::shared) fn flush_retirements(
+        &self,
+        pending: &mut ClientRetirements,
+    ) -> Option<RetirementReceipt> {
+        pending.flush_pending_to(self.number, |wire| self.tell_encoded(wire))
+    }
+
+    #[cfg(feature = "object-store")]
+    fn tell_encoded(&self, wire: Vec<u8>) {
         if wire.is_empty() {
             return;
         }
@@ -277,10 +280,16 @@ impl OwnerConnection {
     }
 
     #[cfg(feature = "object-store")]
-    pub(in crate::cache::cache_stores::shared) fn try_tell_uncongested(
+    pub(in crate::cache::cache_stores::shared) fn try_flush_retirement(
         &self,
+        pending: &mut ClientRetirements,
         frame: &ClientFrame,
-    ) -> bool {
+    ) {
+        pending.try_flush_eager(self.number, || self.try_tell_uncongested(frame));
+    }
+
+    #[cfg(feature = "object-store")]
+    fn try_tell_uncongested(&self, frame: &ClientFrame) -> bool {
         let encoded = frame.encode();
         #[cfg(test)]
         let len = encoded.len() as u64;
@@ -311,12 +320,13 @@ impl OwnerConnection {
         call: u64,
         bind: fn(RetirementReceipt) -> PendingRetirement,
     ) {
-        let receipt = self
-            .calls
-            .retirements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .flush_pending_to(self);
+        let receipt = self.flush_retirements(
+            &mut self
+                .calls
+                .retirements
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         if let Some(receipt) = receipt
             && let Some(entry) = self.calls.calls().waiting.get_mut(&call)
         {
@@ -356,11 +366,6 @@ impl OwnerConnection {
             OwnerFrame::KnownSize { size, .. } => Ok(size),
             answer => Err(Self::unexpected(&answer)),
         }
-    }
-
-    #[cfg(feature = "object-store")]
-    pub(in crate::cache::cache_stores::shared) fn forget_all_paths(&self) {
-        self.tell(&[ClientFrame::ForgetAllPaths]);
     }
 
     /// Soft client-side admission check matching the owner's hard per-session cap so excess

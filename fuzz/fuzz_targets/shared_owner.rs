@@ -23,7 +23,7 @@ mod scenario {
     const MOST_READS: i32 = 3;
     const MOST_STEPS: usize = 40;
 
-    include!("../../src/cache/cache_stores/shared/fuzzing/session_generator.rs");
+    include!("../../src/cache/t4_caching/shared_fuzzing/session_generator.rs");
 }
 
 #[cfg(not(t4_simulated))]

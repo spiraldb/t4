@@ -14,6 +14,8 @@ use object_store::{Attributes, GetOptions, GetResult, GetResultPayload, ObjectMe
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
+#[cfg(all(unix, test))]
+use super::test_support::ManualGate;
 use super::write_staging::StagedWrite;
 use crate::cache::bounded_path_map::ObservedPathMap;
 use crate::cache::cache_stores::CacheStore;
@@ -361,6 +363,8 @@ impl ObservationFence {
 pub(super) struct KnownFiles {
     metas: ObservedPathMap<KnownEntry>,
     cache_store: Weak<dyn CacheStore>,
+    #[cfg(all(unix, test))]
+    admission_gates: std::sync::Mutex<Option<(Arc<ManualGate>, Arc<ManualGate>)>>,
     writes: AdmissionGate,
     /// A write, removal, or compatible error on a caller hint advances this counter
     /// under `writes`. Cold probes share the counter across all paths.
@@ -372,8 +376,38 @@ impl KnownFiles {
         Self {
             metas: ObservedPathMap::new_observed(capacity),
             cache_store,
+            #[cfg(all(unix, test))]
+            admission_gates: Default::default(),
             writes: AdmissionGate::default(),
             epoch: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(all(unix, test))]
+    pub(super) fn pause_next_admission(&self) -> (Arc<ManualGate>, Arc<ManualGate>) {
+        let gates = (
+            Arc::new(ManualGate::default()),
+            Arc::new(ManualGate::default()),
+        );
+        *self.admission_gates.lock().unwrap() = Some(gates.clone());
+        gates
+    }
+
+    async fn admit_written_blocks(&self, fill: WriteFill, key: &[u8]) {
+        #[cfg(all(unix, test))]
+        let gates = self.admission_gates.lock().unwrap().take();
+        #[cfg(all(unix, test))]
+        if let Some((before, _)) = &gates {
+            before.wait().await;
+        }
+        fill.store
+            .local_cache()
+            .expect("only a local owner reserves a write")
+            .admit_written_version(key, fill.version, fill.staged.pieces())
+            .await;
+        #[cfg(all(unix, test))]
+        if let Some((_, after)) = gates {
+            after.wait().await;
         }
     }
 
@@ -586,7 +620,7 @@ impl KnownFiles {
                 let store = self.cache_store.upgrade()?;
                 let key = Self::key(location);
                 let mut writes = self.writes.lock();
-                let cache_ticket = store.begin_write_admission(key)?;
+                let cache_ticket = store.local_cache()?.begin_write_admission(key);
                 let known_ticket = writes.begin(key);
                 self.writes.started(&writes);
                 Some(PendingWrite::Admit {
@@ -1002,12 +1036,8 @@ impl WriteReservation<'_> {
         };
         let tag = result.as_ref().ok().and_then(|put| put.e_tag.as_deref());
         if let Some(fill) = self.resolve(tag, retirement) {
-            fill.store
-                .admit_written_version(
-                    KnownFiles::key(self.location),
-                    fill.version,
-                    fill.staged.pieces(),
-                )
+            self.known
+                .admit_written_blocks(fill, KnownFiles::key(self.location))
                 .await;
         } else if retirement.is_some() {
             self.known.sync_forgets().await;
@@ -1034,17 +1064,21 @@ impl WriteReservation<'_> {
         let key = KnownFiles::key(self.location);
         let mut writes = self.known.writes.lock();
         self.known.metas.remove(key);
+        // The owner keeps the cache for its lifetime once it reserves a ticket.
+        let cache = store
+            .local_cache()
+            .expect("only a local owner reserves a write");
         let version = if let Some(tag) = tag {
             if writes.complete(key, known_ticket) {
-                store.begin_admit_written(key, tag, staged.total_bytes(), cache_ticket)
+                cache.begin_admit_written(key, tag, staged.total_bytes(), cache_ticket)
             } else {
-                store.cancel_write_admission(key);
+                cache.cancel_write_admission(key);
                 None
             }
         } else {
             writes.cancel(key);
             writes.note_mutation(key);
-            store.cancel_write_admission(key);
+            cache.cancel_write_admission(key);
             None
         };
         if version.is_none()
@@ -1440,11 +1474,11 @@ mod unit_tests {
             let mut second = reserve();
             // Independent probes detect a missing clear in either ticket table.
             let local = known.writes.lock().begin(b"local");
-            let owner = store.begin_write_admission(b"owner").unwrap();
+            let owner = cache.begin_write_admission(b"owner");
             known.forget_in_flight(true, []);
             assert!(!known.writes.lock().complete(b"local", local));
             assert!(
-                store
+                cache
                     .begin_admit_written(b"owner", "stale", 128, owner)
                     .is_none()
             );

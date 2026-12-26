@@ -108,7 +108,7 @@ impl<'a> BlockRead<'a> {
             block,
             file_size,
             read,
-            path: crate::cache::RemoteFile::policy_path(path),
+            path: crate::cache::CachePath::logical_path(path),
             intent,
             asked,
         }
@@ -153,7 +153,7 @@ impl<'a> BlockWrite<'a> {
         Self {
             block,
             file_size,
-            path: crate::cache::RemoteFile::policy_path(path),
+            path: crate::cache::CachePath::logical_path(path),
         }
     }
 

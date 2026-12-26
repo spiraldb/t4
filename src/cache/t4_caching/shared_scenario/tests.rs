@@ -3,7 +3,7 @@
 use super::*;
 use SharedOperation::*;
 
-const MIB: u64 = BLOCK_SIZE_U64;
+const MIB: u64 = crate::cache::BLOCK_SIZE_U64;
 
 fn whole(file: usize) -> ScenarioRead {
     ScenarioRead::new(file, None)

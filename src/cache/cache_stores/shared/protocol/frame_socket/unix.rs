@@ -15,6 +15,7 @@ use rustix::net::{
     AncillaryDrain, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendFlags,
 };
 
+use super::super::{ShutdownBell, ShutdownWake};
 use crate::cache::cache_stores::shared::spin_wait::SpinWait;
 
 /// A send to a gone peer fails rather than raise `SIGPIPE`, which the process, a user's app,
@@ -24,11 +25,11 @@ pub(in crate::cache::cache_stores::shared) struct FrameSocket {
     io_timeout: Duration,
     // Socket clones share the timeout. The handshake changes it after the reader gets its clone.
     read_timeout_ns: Arc<AtomicU64>,
-    bell: Option<Arc<super::super::ShutdownBell>>,
+    bell: Option<Arc<ShutdownBell>>,
 }
 
 impl FrameSocket {
-    pub(super) fn set_shutdown_bell(&mut self, bell: super::super::ShutdownBell) {
+    pub(super) fn set_shutdown_bell(&mut self, bell: ShutdownBell) {
         self.bell = Some(Arc::new(bell));
     }
 
@@ -43,7 +44,7 @@ impl FrameSocket {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => return result,
             }
-            let timeout = Self::timespec(Duration::from_nanos(
+            let timeout = ShutdownBell::timespec(Duration::from_nanos(
                 self.read_timeout_ns.load(Ordering::Relaxed),
             ));
             if !bell.wait_to_retry(self, PollFlags::IN, Some(&timeout))? {
@@ -186,17 +187,11 @@ impl FrameSocket {
     /// More than a read or a piece of a GET's body holds.
     pub(in crate::cache::cache_stores::shared) const MOST_BYTES: u64 = 1 << 31;
 
-    /// macOS asks for no `SIGPIPE` per socket instead (`Self::new`).
-    #[cfg(not(target_vendor = "apple"))]
-    pub(in crate::cache::cache_stores::shared) const SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
-    #[cfg(target_vendor = "apple")]
-    pub(in crate::cache::cache_stores::shared) const SEND_FLAGS: SendFlags = SendFlags::empty();
-
     /// macOS ignores `MSG_DONTWAIT` on a Unix socket: there the write timeout bounds a send.
     #[cfg(not(target_vendor = "apple"))]
-    const SEND_SOME_FLAGS: SendFlags = Self::SEND_FLAGS.union(SendFlags::DONTWAIT);
+    const SEND_SOME_FLAGS: SendFlags = ShutdownWake::SEND_FLAGS.union(SendFlags::DONTWAIT);
     #[cfg(target_vendor = "apple")]
-    const SEND_SOME_FLAGS: SendFlags = Self::SEND_FLAGS;
+    const SEND_SOME_FLAGS: SendFlags = ShutdownWake::SEND_FLAGS;
 
     /// The shutdown bell wakes both client threads. This interval bounds idle checks and fallback waits.
     pub(in crate::cache::cache_stores::shared) const RECHECK: Duration = Duration::from_secs(1);
@@ -278,7 +273,7 @@ impl FrameSocket {
                             "shared cache peer stopped reading from the socket",
                         ));
                     }
-                    let timeout = Self::timespec(remaining.min(Self::RECHECK));
+                    let timeout = ShutdownBell::timespec(remaining.min(Self::RECHECK));
                     if let Some(bell) = &self.bell {
                         if !bell.wait_to_retry(self, PollFlags::OUT, Some(&timeout))? {
                             return Err(io::ErrorKind::BrokenPipe.into());
@@ -355,15 +350,8 @@ impl FrameSocket {
         }
     }
 
-    pub(in crate::cache::cache_stores::shared) fn timespec(duration: Duration) -> Timespec {
-        Timespec {
-            tv_sec: duration.as_secs().try_into().expect("duration fits"),
-            tv_nsec: duration.subsec_nanos().into(),
-        }
-    }
-
     pub(in crate::cache::cache_stores::shared) fn recheck() -> Timespec {
-        Self::timespec(Self::RECHECK)
+        ShutdownBell::timespec(Self::RECHECK)
     }
 
     pub(in crate::cache::cache_stores::shared) fn set_read_timeout(
@@ -429,7 +417,7 @@ impl FrameSocket {
             &sender,
             &[IoSlice::new(frame)],
             &mut control,
-            Self::SEND_FLAGS,
+            ShutdownWake::SEND_FLAGS,
         )
         .unwrap();
         assert_eq!(sent, frame.len());
@@ -484,7 +472,7 @@ mod tests {
             &sender,
             &[IoSlice::new(b"x")],
             &mut control,
-            FrameSocket::SEND_FLAGS,
+            super::ShutdownWake::SEND_FLAGS,
         )
         .unwrap_err();
         assert_eq!(err, rustix::io::Errno::INVAL);

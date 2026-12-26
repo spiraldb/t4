@@ -57,21 +57,19 @@ impl OwnerListener {
         let listener = address.listen()?;
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         listener.set_nonblocking(true)?;
+        let stopping = std::sync::Arc::default();
+        let sessions = std::sync::Arc::default();
         let acceptor = Acceptor {
             listener,
             #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
             bell,
             user: rustix::process::geteuid(),
             max_live_sessions: Acceptor::MAX_LIVE_SESSIONS,
-            stopping: std::sync::Arc::default(),
-            sessions: std::sync::Arc::default(),
+            stopping: std::sync::Arc::clone(&stopping),
+            sessions: std::sync::Arc::clone(&sessions),
             cache: Arc::clone(&cache),
             first_file,
         };
-        let (stopping, sessions) = (
-            std::sync::Arc::clone(&acceptor.stopping),
-            std::sync::Arc::clone(&acceptor.sessions),
-        );
         let accepting = thread::Builder::new()
             .name("t4-owner".into())
             .spawn(move || acceptor.run())?;

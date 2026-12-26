@@ -12,7 +12,7 @@ use shuttle::future::block_on;
 use super::model::{Answer, Content, Model};
 use super::remote::{ProcessStore, Remote};
 use super::ticker::Ticker;
-use super::{ScenarioRead, SharedOperation, SharedScenario, SharedSettings};
+use super::{ScenarioRead, SharedOperation, SharedSettings};
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::cache_stores::TestTransport;
 use crate::cache::policy::{Admit, FixedPlacementPolicy};
@@ -27,7 +27,7 @@ pub(super) struct ScenarioRun<'s> {
     /// Each process's cache files, by number, in order.
     files: Vec<usize>,
     transport: TestTransport,
-    remote: Arc<Remote>,
+    remote: Remote,
     model: Model,
     slots: Vec<Slot>,
     spawned: Vec<SpawnedRead>,
@@ -65,6 +65,10 @@ struct SpawnedRead {
 }
 
 impl<'s> ScenarioRun<'s> {
+    /// A file is eight blocks at most: whole reads of two make a disk batch, which a memory tier
+    /// of 16 chunks or more writes only once full.
+    const MOST_FILE_BYTES: u64 = 8 * BLOCK_SIZE_U64;
+
     /// Rounds that settle the processes' threads; a wait past them hangs.
     const SETTLE_ROUNDS: usize = 10_000;
     /// PCT runs the others while the script's thread yields, as it lowers the yielder's
@@ -86,10 +90,10 @@ impl<'s> ScenarioRun<'s> {
         if settings.coalesces_frames() {
             transport = transport.coalescing_frames();
         }
-        let remote = Arc::new(Remote::default());
+        let remote = Remote::default();
         let slots = (0..settings.processes)
             .map(|_| Slot {
-                store: Arc::new(ProcessStore::new(&remote)),
+                store: Arc::new(remote.process_store()),
                 process: None,
             })
             .collect();
@@ -257,7 +261,7 @@ impl<'s> ScenarioRun<'s> {
             }
             SharedOperation::WriteBehind { file, size } => {
                 let file = file % Model::FILES;
-                let size = size.map(|size| size.min(SharedScenario::MOST_FILE_BYTES));
+                let size = size.map(|size| size.min(Self::MOST_FILE_BYTES));
                 let version = self.model.write(file, step, size);
                 block_on(self.remote.write(None, file, version));
             }
@@ -271,7 +275,7 @@ impl<'s> ScenarioRun<'s> {
                     return;
                 };
                 let file = file % Model::FILES;
-                let size = size.map(|size| size.min(SharedScenario::MOST_FILE_BYTES));
+                let size = size.map(|size| size.min(Self::MOST_FILE_BYTES));
                 let version = self.model.write(file, step, size);
                 block_on(self.remote.write(Some(&proc.cache), file, version));
                 proc.witnessed[file] = step;
@@ -292,7 +296,7 @@ impl<'s> ScenarioRun<'s> {
             SharedOperation::Drop { process } => self.drop_process(process, step),
             SharedOperation::Kill { process } => {
                 if let Some(process) = self.process(process)
-                    && let Some(owner) = process.cache.cache_store().owned()
+                    && let Some(owner) = process.cache.cache_store().local_cache()
                 {
                     owner.abandon_persistence();
                 }
@@ -336,7 +340,7 @@ impl<'s> ScenarioRun<'s> {
             }
             SharedOperation::HoldGets { process } => self.slots[self.slot(process)].store.hold(),
             SharedOperation::ReleaseGets => self.release_gets(),
-            SharedOperation::Tick => self.transport.clock().advance(Ticker::TICK),
+            SharedOperation::Tick => self.transport.advance_clock(Ticker::TICK),
             SharedOperation::Settle => (0..Self::SETTLE_STEPS).for_each(|_| thread::yield_now()),
         }
     }
@@ -521,7 +525,7 @@ impl<'s> ScenarioRun<'s> {
                 continue;
             };
             let store = process.cache.cache_store();
-            let Some(owner) = store.owned() else {
+            let Some(owner) = store.local_cache() else {
                 continue;
             };
             if let Err(error) = block_on(owner.check_what_a_kill_keeps(&expected)) {
@@ -565,12 +569,12 @@ impl<'s> ScenarioRun<'s> {
             if let Some(limit) = self.settings.max_tracked_paths {
                 assert_eq!(process.cache.known_files_capacity(), limit);
                 assert!(process.cache.known_files_len() <= limit);
-                if let Some(owner) = store.owned() {
+                if let Some(owner) = store.local_cache() {
                     assert_eq!(owner.tracked_paths_capacity(), limit);
                     assert!(owner.tracked_paths_len() <= limit);
                 }
             }
-            if let Some(cache) = store.owned()
+            if let Some(cache) = store.local_cache()
                 && let Err(error) = cache.check_at_rest()
             {
                 return Some(format!("the owner, process {slot}: {error}"));
@@ -600,7 +604,7 @@ impl<'s> ScenarioRun<'s> {
             }
             clients += 1;
         }
-        let owner = live().find(|(_, process)| process.cache.cache_store().owned().is_some());
+        let owner = live().find(|(_, process)| process.cache.cache_store().local_cache().is_some());
         let serving = owner.map(|(_, process)| process.cache.cache_store().live_sessions());
         match serving {
             Some(serving) if serving != clients => Some(format!(
