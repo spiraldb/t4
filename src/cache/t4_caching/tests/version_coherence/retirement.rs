@@ -347,7 +347,7 @@ fn not_found_retires_pre_request_version_across_unrelated_write_and_keeps_newer_
         );
 
         // Part 1: `HEAD(A) start -> PUT(B) -> 404(A) -> open_listed(A/V1).read()` must NOT serve
-        // stale A/V1 even though `PUT(B)` bumped the global `KnownFiles::epoch`.
+        // stale A/V1 after the unrelated write.
         block_on(inner.delete(&pa)).unwrap();
         let (erx, rtx) = inner.pause_next_not_found();
         let (caller, target) = (store.clone(), pa.clone());

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{DefaultHasher, Hasher};
 use std::mem::discriminant;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -20,7 +21,7 @@ use crate::cache::cache_stores::CacheStore;
 use crate::cache::storage::{
     AdmissionGate, AdmissionTickets, FileVersion, PathRetirement, VersionHint,
 };
-use crate::io::sync::atomic::{AtomicU64, Ordering};
+use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
 /// An immutable snapshot from a caller or the store.
@@ -32,6 +33,9 @@ pub(super) struct KnownFile {
     /// Snapshots can read the generation. Only the slot owns its lease.
     observation: Arc<AtomicU64>,
     version_hint: VersionHint,
+    /// A caller hint that conflicts with a verified slot never owns its lease; clears once a
+    /// store response verifies or rejects the hint so later supersession bypasses block widening.
+    detached_hint: AtomicBool,
 }
 
 impl KnownFile {
@@ -54,6 +58,7 @@ impl KnownFile {
             observation: compatible
                 .map(|file| Arc::clone(&file.observation))
                 .unwrap_or_default(),
+            detached_hint: AtomicBool::new(false),
             version_hint: compatible
                 .map_or_else(VersionHint::new, |file| file.version_hint.clone()),
         })
@@ -74,15 +79,25 @@ impl KnownFile {
         self.live_observation() != 0 && self.meta.e_tag.is_some()
     }
 
+    pub(super) fn is_detached_hint(&self) -> bool {
+        self.detached_hint.load(Ordering::Acquire)
+    }
+
+    pub(super) fn clear_detached_hint(&self) {
+        self.detached_hint.store(false, Ordering::Release);
+    }
+
     fn live_observation(&self) -> u64 {
         self.observation.load(Ordering::Acquire)
     }
 
+    /// Only LIST omits attributes. An absent version in that response adds no evidence.
     fn covers(&self, meta: &ObjectMeta, attributes: Option<&Attributes>) -> bool {
         self.meta.last_modified == meta.last_modified
             && self.meta.size == meta.size
             && self.meta.e_tag == meta.e_tag
-            && self.meta.version == meta.version
+            && (self.meta.version == meta.version
+                || (attributes.is_none() && meta.version.is_none()))
             && (attributes.is_none() || self.attributes.as_ref() == attributes)
     }
 
@@ -355,6 +370,23 @@ impl ObservationFence {
     }
 }
 
+const EPOCH_STRIPES: usize = 1024;
+
+/// One LIST captures the epochs once. Each result uses its own path's stripe.
+pub(super) struct ListingSnapshot {
+    epochs: Box<[u64; EPOCH_STRIPES]>,
+    observation: u64,
+}
+
+impl ListingSnapshot {
+    fn for_path(&self, location: &Path) -> KnownBeforeSnapshot {
+        KnownBeforeSnapshot::capture_before_listing(
+            self.epochs[KnownFiles::stripe(KnownFiles::key(location))],
+            self.observation,
+        )
+    }
+}
+
 /// Lock order invariant: whenever `writes` is held alongside `PersistenceLog`, `PathTable`, or
 /// `metas`, `writes` is always acquired first (`writes` -> `PersistenceLog::append` ->
 /// `PathTable::provisional` -> `BoundedPathMap::eviction` -> `BBTreeMap` leaf latch).
@@ -362,9 +394,8 @@ pub(super) struct KnownFiles {
     metas: ObservedPathMap<KnownEntry>,
     cache_store: Weak<dyn CacheStore>,
     writes: AdmissionGate,
-    /// A write, removal, or compatible error on a caller hint advances this counter
-    /// under `writes`. Cold probes share the counter across all paths.
-    epoch: AtomicU64,
+    /// Under `writes`, a path invalidation fences cold probes on its stripe.
+    epochs: Box<[AtomicU64; EPOCH_STRIPES]>,
 }
 
 impl KnownFiles {
@@ -373,7 +404,7 @@ impl KnownFiles {
             metas: ObservedPathMap::new_observed(capacity),
             cache_store,
             writes: AdmissionGate::default(),
-            epoch: AtomicU64::new(0),
+            epochs: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
         }
     }
 
@@ -436,15 +467,15 @@ impl KnownFiles {
             .flatten()
     }
 
-    /// To take before a request about `location` is sent. Without the lock, which all readers of a
-    /// file would wait for: an epoch or observation read too early only keeps less.
+    /// Capture the stripe epoch and observation before the path lookup.
+    /// An early counter read can only reject more responses.
     pub(super) fn before(&self, location: &Path) -> KnownBeforeSnapshot {
-        self.before_listing()
+        self.before_path(location)
             .capture_before_probe(self.metas.observation_of(Self::key(location)))
     }
 
     pub(super) fn before_for_file(&self, file: &KnownFile) -> KnownBeforeSnapshot {
-        let before = self.before_listing();
+        let before = self.before_path(&file.meta.location);
         let live_obs = file.live_observation();
         let kept_observation = if live_obs != 0 {
             Some(live_obs)
@@ -454,9 +485,33 @@ impl KnownFiles {
         before.capture_before_probe(kept_observation)
     }
 
-    pub(super) fn before_listing(&self) -> KnownBeforeSnapshot {
+    fn stripe(key: &[u8]) -> usize {
+        let mut hash = DefaultHasher::new();
+        hash.write(key);
+        hash.finish() as usize % EPOCH_STRIPES
+    }
+
+    #[cfg(all(unix, test))]
+    pub(in crate::cache::t4_caching) fn stripe_of(location: &Path) -> usize {
+        Self::stripe(Self::key(location))
+    }
+
+    fn epoch(&self, key: &[u8]) -> &AtomicU64 {
+        &self.epochs[Self::stripe(key)]
+    }
+
+    pub(super) fn before_listing(&self) -> ListingSnapshot {
+        ListingSnapshot {
+            epochs: Box::new(std::array::from_fn(|i| {
+                self.epochs[i].load(Ordering::Acquire)
+            })),
+            observation: self.metas.current_observation(),
+        }
+    }
+
+    fn before_path(&self, location: &Path) -> KnownBeforeSnapshot {
         KnownBeforeSnapshot::capture_before_listing(
-            self.epoch.load(Ordering::Acquire),
+            self.epoch(Self::key(location)).load(Ordering::Acquire),
             self.metas.current_observation(),
         )
     }
@@ -470,11 +525,15 @@ impl KnownFiles {
         self.remember(location, &answer.meta, Some(&answer.attributes), before)
     }
 
-    pub(super) fn remember_meta(
+    pub(super) fn remember_list_result(
         &self,
         meta: &ObjectMeta,
-        before: &KnownBeforeSnapshot,
+        before: &ListingSnapshot,
     ) -> Arc<KnownFile> {
+        self.remember_meta(meta, &before.for_path(&meta.location))
+    }
+
+    fn remember_meta(&self, meta: &ObjectMeta, before: &KnownBeforeSnapshot) -> Arc<KnownFile> {
         self.remember(&meta.location, meta, None, before)
     }
 
@@ -513,7 +572,7 @@ impl KnownFiles {
         let fence = ObservationFence {
             kind,
             slot_obs,
-            epoch: self.epoch.load(Ordering::Acquire),
+            epoch: self.epoch(key).load(Ordering::Acquire),
             current_obs: self.metas.current_observation(),
             max_evicted_obs: self.metas.max_evicted_observation(),
         };
@@ -554,19 +613,26 @@ impl KnownFiles {
     pub(super) fn remember_listed(&self, meta: ObjectMeta) -> Arc<KnownFile> {
         let _writes = self.writes.lock();
         let key = Self::key(&meta.location);
-        if let Some(Some(kept)) = self.metas.read(key, |entry| match entry {
-            KnownEntry::Verified { file, .. } => Some(Arc::clone(file)),
-            KnownEntry::Listed(file) if file.meta == meta => Some(Arc::clone(file)),
-            KnownEntry::Listed(_) => None,
-        }) {
-            return kept;
-        }
+        let detached_hint = match self.metas.read(key, Clone::clone) {
+            Some(KnownEntry::Verified { file, .. }) => {
+                if file.has_bytes_of(&meta) {
+                    return file;
+                }
+                true
+            }
+            Some(KnownEntry::Listed(file)) if file.meta == meta => return file,
+            _ => false,
+        };
         let file = Arc::new(KnownFile {
             meta,
             attributes: None,
-            observation: Arc::new(AtomicU64::new(0)),
+            observation: Arc::default(),
             version_hint: VersionHint::new(),
+            detached_hint: AtomicBool::new(detached_hint),
         });
+        if detached_hint {
+            return file;
+        }
         self.metas
             .insert_observed(Self::key(&file.meta.location), |_| {
                 KnownEntry::Listed(Arc::clone(&file))
@@ -625,7 +691,7 @@ impl KnownFiles {
             }
         }
         if metas_action.advances_epoch() {
-            self.epoch.fetch_add(1, Ordering::Release);
+            self.epoch(key).fetch_add(1, Ordering::Release);
         }
         if let Some(scope) = retirement {
             self.retire_cache_paths(Some((key, scope)));
@@ -648,7 +714,9 @@ impl KnownFiles {
             writes.note_clear_all();
             self.metas.retain(|_, _| false);
             self.retire_cache_paths(None);
-            self.epoch.fetch_add(1, Ordering::Release);
+            for epoch in self.epochs.iter() {
+                epoch.fetch_add(1, Ordering::Release);
+            }
         } else {
             for path in paths {
                 self.apply_path_invalidation(
@@ -815,7 +883,7 @@ impl KnownFiles {
 
     pub(super) fn remembering(
         self: &Arc<Self>,
-        before: KnownBeforeSnapshot,
+        before: ListingSnapshot,
         listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         const READY_BATCH: usize = 1024;
@@ -824,12 +892,12 @@ impl KnownFiles {
             .ready_chunks(READY_BATCH)
             .then(move |batch| {
                 let known = Arc::clone(&known);
+                let mut remembered_any = false;
+                for meta in batch.iter().flatten() {
+                    known.remember_list_result(meta, &before);
+                    remembered_any = true;
+                }
                 async move {
-                    let mut remembered_any = false;
-                    for meta in batch.iter().flatten() {
-                        known.remember_meta(meta, &before);
-                        remembered_any = true;
-                    }
                     if remembered_any {
                         known.sync_forgets().await;
                     }
@@ -1058,7 +1126,7 @@ impl WriteReservation<'_> {
         {
             store.forget_path(key, scope);
         }
-        self.known.epoch.fetch_add(1, Ordering::Release);
+        self.known.epoch(key).fetch_add(1, Ordering::Release);
         self.known.writes.finished(&writes);
         drop(writes);
         Some(WriteFill {
@@ -1312,7 +1380,16 @@ mod unit_tests {
                 failing.started(&Path::from(format!("err/{i}")));
             }
             let stale_before = known.before(&keep);
+            let stale_list = known.before_listing();
             failing.failed_output();
+            let after_clear = known.before_listing();
+            assert!(
+                stale_list
+                    .epochs
+                    .iter()
+                    .zip(after_clear.epochs.iter())
+                    .all(|(old, new)| old < new)
+            );
             assert!(known.get(&keep).is_none(), "overflowed error clears metas");
             known.remember_meta(&verified("keep"), &stale_before);
             assert!(
@@ -1342,7 +1419,7 @@ mod unit_tests {
                 for generation in 1..=3 {
                     meta.last_modified =
                         (std::time::UNIX_EPOCH + std::time::Duration::from_secs(generation)).into();
-                    snapshots.push(known.remember_meta(&meta, &known.before_listing()));
+                    snapshots.push(known.remember_list_result(&meta, &known.before_listing()));
                     let obs = known.metas.observation_of(KnownFiles::key(path)).unwrap();
                     for snapshot in &snapshots {
                         assert_eq!(snapshot.live_observation(), obs);
@@ -1371,9 +1448,9 @@ mod unit_tests {
 
                 let mut other = verified(if evict { "b" } else { "a" });
                 other.e_tag = Some("v2".into());
-                known.remember_meta(&other, &known.before_listing());
+                known.remember_list_result(&other, &known.before_listing());
                 assert!(snapshots.iter().all(|file| !file.is_live_verified()));
-                let reused = known.remember_meta(&meta, &known.before_listing());
+                let reused = known.remember_list_result(&meta, &known.before_listing());
                 assert!(reused.is_live_verified());
                 assert_eq!(reused.version_hint().get(), None);
                 assert!(snapshots.iter().all(|file| !file.is_live_verified()));
@@ -1388,7 +1465,7 @@ mod unit_tests {
             let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
             let stale_v1 = verified("write");
             let path = &stale_v1.location;
-            let probes = [known.before(path), known.before_listing()];
+            let probes = [known.before(path), known.before_listing().for_path(path)];
             let mut reservation = known.reserve_write(path, staged(path));
             let fill = reservation
                 .resolve(Some("v2"), Some(PathRetirement::All))
@@ -1496,7 +1573,7 @@ mod unit_tests {
 
                 // Store `list` installs `Verified` metadata without `Attributes`.
                 let before_list = known.before_listing();
-                known.remember_meta(&meta, &before_list);
+                known.remember_list_result(&meta, &before_list);
 
                 // `open_listed` after `list` receives the live `Verified` entry.
                 let after_handle = known.remember_listed(meta.clone());

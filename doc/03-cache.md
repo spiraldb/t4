@@ -122,6 +122,11 @@ table.
    `max(65_536, 4 * total_chunks)` for `PathTable` and `65_536` for
    `KnownFiles`).
 
+   FIFO eviction from the path index leaves the blocks in their tiers.
+   On a path index miss, the cache can recover a matching version ID from
+   the persistence log and reuse resident disk blocks. Without a log, the
+   cache assigns a fresh ID and fetches the blocks again.
+
 5. **A new `e_tag` or size creates a new `FileVersionId`.** Old version blocks
    become unreachable and leave through normal eviction. `FileVersionId` values
    are monotonic and never reused. Reusing an ID could let an earlier reader
@@ -266,9 +271,11 @@ table.
       and returns `RemoteFile` handles via `open(path, version, size)` with no
       `HEAD` requests.
 
-    Only `CacheBuilder::with_memory_capacity` is required. Adding one or more
-    `with_disk_file(path, capacity)` calls enables the Unix disk tier. Omitting
-    them runs a memory-only cache on Linux, macOS, and Windows. Queue depth,
+    `CacheBuilder::with_memory_capacity` requires at least 1 MiB.
+    Each optional Unix disk file also requires at least 1 MiB.
+    The cache stripes blocks equally across files. The smallest file sets
+    the number of whole blocks per file. The cache can use memory alone
+    on Linux, macOS, and Windows. Queue depth,
     direct I/O, log file, tracked-path limit, `PlacementPolicy`, and
     `ReadPolicy` are all optional.
 
@@ -331,36 +338,39 @@ table.
     (from store `LIST`, `HEAD`, or `GET` responses) and `Listed`
     (caller-supplied metadata from `open_listed`).
 
-    A `list`, `list_with_offset`, or `list_with_delimiter` call caches each
-    object's `e_tag` and `size` as a `Verified` entry without attributes. A
-    path's first read without a prior listing sends a `HEAD`. Cache hits do not
-    contact the remote store for bytes. Engines such as DataFusion that list
-    files before reading therefore avoid `HEAD` requests.
+    **By default, `T4Caching` assumes immutable objects.** A cache hit can
+    return old bytes or metadata after an external overwrite. The cache
+    does not poll the store for changes. Remote block reads send `If-Match`
+    with the cached ETag. A failed precondition can invalidate that version.
 
-    Remote block reads send `If-Match` with the cached `e_tag`. If the object
-    changed remotely, the precondition fails and `KnownFiles` forgets the path.
-    `T4Caching` then forwards the read to the inner store and caches the fresh
-    response. Local mutations and invalidations advance a write epoch in
-    `KnownFiles` and drop the path entry. In-flight responses or listings
-    started before the mutation cannot re-insert stale metadata. Until a remote
-    read, local mutation, or FIFO metadata eviction (`with_max_tracked_paths`)
-    occurs, an externally overwritten object serves cached bytes, matching
-    immutable data-lake files.
+    Store listings supply verified metadata without attributes. The same
+    rules apply to all three methods.
 
-    A non-versioned `GET` or `HEAD` response from the inner store updates
-    `KnownFiles` in two cases:
-    - The map still holds the exact entry observed when the request started.
-    - No `Verified` entry existed, the write epoch did not advance, and no
-      entry with an observation generation newer than the request's start was
-      FIFO-evicted since (`BoundedPathMap` advances its observation generation
-      on both new insertions and in-place replacements). A single `LIST`
-      therefore populates at most `with_max_tracked_paths` entries before its
-      own evictions stop further admissions.
+    - `list`
+    - `list_with_offset`
+    - `list_with_delimiter`
 
-    Stale concurrent responses never overwrite newer metadata or attributes,
-    even when S3 reuses an `e_tag` for identical content. A listing never
-    replaces a `Verified` entry because a listing may reflect older state. A
-    conditional read that fails with `NotFound`, `NotModified`, or
+    A `LIST` result cannot replace an entry that changed after the request
+    started. For each path, the cache compares the ETag and size.
+    It also compares `last_modified` and any version that the store supplies.
+    If these fields match, the cache keeps the verified attributes and
+    version, even if `LIST` omits the version.
+    Otherwise, the cache replaces the metadata and drops the old attributes.
+    A different ETag or size also retires superseded versions in `PathTable`.
+
+    Each path hashes to one of 1,024 stripes. A local mutation or removal
+    advances the epoch of that stripe. A full clear advances all epochs.
+    A single-path request reads one epoch. Each `LIST` takes one 8 KiB
+    snapshot of all epochs and uses the stripe for each result.
+
+    A `HEAD` or `GET` without an explicit version can refresh an existing
+    entry only if its observation still matches. A cold probe cannot
+    replace a verified entry. Cold probes and `LIST` results for absent
+    paths require an unchanged stripe epoch. They also require that FIFO
+    eviction did not remove an observation newer than the request.
+    This last rule limits how many entries a single `LIST` can install.
+
+    A conditional read that fails with `NotFound`, `NotModified`, or
     `Precondition` invalidates cached `KnownFiles` metadata whenever that error
     rules out the cached entry. It also retires contradicted `PathTable`
     mappings (locally or on the shared-mode owner via `ForgetPath`, replayed
@@ -373,21 +383,22 @@ table.
     an unverified caller hint or no entry. A `NotFound` during attribute
     refresh invalidates the entry as well.
 
-    `Attributes` (content type and user metadata) live in memory only. They
-    come from the first `HEAD` or `GET` response that carries them, because
-    listings do not return attributes. Calling `head` on a listed path sends a
-    `HEAD` instead of returning empty attributes. Calling `get_opts` when bytes
-    are cached but attributes are absent, such as after a restart, also sends a
-    `HEAD`. Concurrent reads in that state may each send a `HEAD`. Subsequent
-    verified `GET` or `HEAD` responses update cached attributes and attach them
-    to the shared `KnownFile` for concurrent readers.
+    `Attributes` include the content type and user metadata. They live in
+    memory only. A `HEAD` or `GET` response supplies them.
+    If a verified entry lacks attributes, `head` sends a `HEAD`.
+    A `get_opts` call that finds cached bytes but lacks attributes also
+    sends a `HEAD`. Concurrent reads can each send a `HEAD`.
 
-    `open_listed` installs a `Listed` entry because the caller opted out of
-    `HEAD` traffic. For `Listed` entries not verified by a store listing,
-    matching `If-Match` `get_opts` calls never send a `HEAD`. They return
-    attributes if a prior `GET` or `HEAD` observed them and empty attributes
-    otherwise. If a local mutation touches the path, `KnownFiles` drops any
-    `Listed` entry and `CacheStore` retires cached versions for that path.
+    `open_listed` reuses a verified entry only when the caller supplies
+    a matching ETag and size. A conflicting hint stays on the handle
+    and leaves the verified entry intact. A successful conditional read
+    can then verify the new version. If no verified entry exists, the
+    cache records the hint as `Listed`. A hint alone cannot answer `head`
+    or an unconditional `get`.
+
+    For a `Listed` entry, a matching `If-Match` request can skip the
+    `HEAD` for attributes. It returns empty attributes if no store
+    response supplied them.
     `FileHandle::read`, `FileHandle::try_read_memory`, and `get_ranges` return
     bytes only and never issue a `HEAD` for attributes.
 

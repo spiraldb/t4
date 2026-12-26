@@ -161,14 +161,15 @@ impl<T> CacheBuilder<T> {
     /// owner starting or leaving refuses connections a while.
     pub const OWNER_WAIT: Duration = Duration::from_secs(10);
 
-    /// Memory for cached bytes, in whole 1 MiB blocks, one at least. Required.
+    /// The memory capacity must be at least 1 MiB. The cache uses whole 1 MiB blocks.
     pub fn with_memory_capacity(mut self, bytes: u64) -> Self {
         self.memory_capacity = Some(bytes);
         self
     }
 
-    /// Adds a Unix cache file of `capacity` bytes, one per drive. Each file holds as many
-    /// chunks as the smallest has room for.
+    /// Adds a Unix cache file with a capacity of at least 1 MiB, one file per drive.
+    /// The cache stripes blocks equally across files. Each file stores as many whole
+    /// 1 MiB blocks as the smallest file permits. Extra capacity stays unused.
     ///
     /// `build` locks each file and fails if the path is replaced while it opens. A file that was
     /// truncated or replaced since the last run starts the cache cold. While the cache is open, no
@@ -212,11 +213,13 @@ impl<T> CacheBuilder<T> {
     /// Bounds the live path-to-version entries held in the cache's path index and (with
     /// `object-store`) the cached `ObjectMeta` and `Attributes` entries in `T4Caching`.
     ///
-    /// Evicting a path drops only its metadata mapping, leaving its cached data blocks to normal
-    /// tier eviction; a later read of that path (including through an existing handle) resolves a
-    /// fresh version ID and refetches blocks on miss. When unset, the path index defaults to
-    /// `max(65_536, 4 * total_chunks)` and `T4Caching`'s metadata cache defaults to
-    /// [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`); must be greater than 0.
+    /// Path eviction leaves data blocks in their tiers. On a path index miss, a cache
+    /// with a persistence log can recover a matching version ID from the log.
+    /// It can then reuse resident disk blocks without a remote fetch.
+    /// Without a log, a cache allocates a fresh version ID and fetches the blocks again.
+    ///
+    /// The limit must exceed zero. The path index defaults to `max(65_536, 4 * total_chunks)`.
+    /// The metadata cache in `T4Caching` defaults to [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`).
     pub fn with_max_tracked_paths(mut self, max_paths: usize) -> Self {
         self.max_tracked_paths = Some(max_paths);
         self
@@ -324,7 +327,7 @@ impl<T> CacheBuilder<T> {
     }
 
     pub fn build(mut self) -> crate::Result<T> {
-        let memory_chunks = Self::chunks(self.memory_capacity, "cache needs a memory capacity")?;
+        let memory_chunks = Self::chunks(self.memory_capacity)?;
         #[cfg(feature = "simulation")]
         if let Some(sim) = &self.simulation {
             if self.sharing {
@@ -443,10 +446,14 @@ impl<T> CacheBuilder<T> {
         }))
     }
 
-    fn chunks(capacity: Option<u64>, missing: &'static str) -> crate::Result<NonZeroU32> {
-        let capacity = capacity.ok_or(crate::Error::InvalidArgument(missing))?;
-        let chunks = (capacity / BLOCK_SIZE_U64).clamp(1, u64::from(u32::MAX));
-        Ok(NonZeroU32::new(chunks as u32).expect("clamped to one at least"))
+    fn chunks(capacity: Option<u64>) -> crate::Result<NonZeroU32> {
+        let capacity = capacity.ok_or(crate::Error::InvalidArgument(
+            "cache needs a memory capacity",
+        ))?;
+        let chunks = (capacity / BLOCK_SIZE_U64).min(u64::from(u32::MAX));
+        NonZeroU32::new(chunks as u32).ok_or(crate::Error::InvalidArgument(
+            "cache memory capacity must be at least one 1 MiB block",
+        ))
     }
 }
 

@@ -27,8 +27,18 @@ fn a_builder_needs_memory_and_valid_tier_settings() {
             let error = builder.build().unwrap_err();
             assert!(matches!(error, crate::Error::InvalidArgument(_)), "{error}");
         }
-        // Less than a block is a block.
-        dir.builder(&inner).with_memory_capacity(1).build().unwrap();
+        for bytes in [0, 1, 512, MIB - 1] {
+            let error = dir
+                .builder(&inner)
+                .with_memory_capacity(bytes)
+                .build()
+                .unwrap_err();
+            assert!(matches!(error, crate::Error::InvalidArgument(_)), "{error}");
+        }
+        dir.builder(&inner)
+            .with_memory_capacity(MIB)
+            .build()
+            .unwrap();
     });
 }
 
