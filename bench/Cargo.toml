@@ -30,7 +30,7 @@ sha2 = { version = "0.11", optional = true }
 # `--no-default-features`): it keeps freed memory mapped and reuses it, as
 # DataFusion deployments run, where glibc's hands each read fresh pages to
 # fault in (doc/04-multi-device.md, "Reading straight into the output").
-mimalloc = { version = "0.1", default-features = false, optional = true }
+mimalloc = { version = "3.0", default-features = false, optional = true }
 object_store = { version = "0.14.2", default-features = false }
 t4 = { path = ".." }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
