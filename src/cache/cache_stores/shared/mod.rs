@@ -10,6 +10,7 @@ use super::{CacheStore, InProcessCacheStore, ReadRound, TierSettings};
 use crate::cache::policy::{ReadIntent, ReadPolicy};
 use crate::cache::storage::ObjectCache;
 use crate::io::error::{Error, Result};
+#[cfg(feature = "object-store")]
 use crate::io::sync::Arc;
 use crate::io::sync::{Mutex, RwLock};
 
@@ -116,14 +117,18 @@ impl SharedCacheStore {
         }
     }
 
+    fn local_store(&self) -> Option<&InProcessCacheStore> {
+        self.owned.get().map(|owned| &owned.store)
+    }
+
     fn current(&self) -> Server<'_> {
-        if let Some(owned) = self.owned.get() {
-            return Server::Owned(&owned.store);
+        if let Some(store) = self.local_store() {
+            return Server::Owned(store);
         }
         let client = self.client.read().unwrap_or_else(PoisonError::into_inner);
         // The cache is owned before the connection drops: a read that finds none finds it owned.
-        if let Some(owned) = self.owned.get() {
-            return Server::Owned(&owned.store);
+        if let Some(store) = self.local_store() {
+            return Server::Owned(store);
         }
         match client.as_ref() {
             Some(owner) => Server::Owner(std::sync::Arc::clone(owner)),
@@ -196,9 +201,9 @@ impl SharedCacheStore {
             Err(error) => return Err(error),
         }
         hand_off.connections += 1;
-        let first_file = hand_off.tiers.first_file();
+        let (file_system, first_file) = hand_off.tiers.owner_socket_target();
         let Some(owner) = OwnerConnection::connect(
-            hand_off.tiers.file_system(),
+            file_system,
             first_file,
             #[cfg(feature = "object-store")]
             Arc::clone(&self.retirements),
@@ -233,13 +238,12 @@ impl SharedCacheStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         #[cfg(feature = "object-store")]
-        ret.flush_to_local(store.cache());
-        let cache = store.cache();
+        ret.flush_to_local(&store);
         // Can't listen: another process holds the address, so own the cache unshared
         // (`doc/11-shared-mode.md`, decision 6).
-        let listener = cache.first_file().and_then(|first_file| {
+        let listener = store.listener_target().and_then(|(cache, first_file)| {
             OwnerListener::listen(
-                Arc::clone(cache),
+                cache,
                 first_file,
                 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
                 &self.transport,
@@ -282,8 +286,8 @@ impl SharedCacheStore {
         local_op: impl FnOnce(&InProcessCacheStore),
         record_op: impl FnOnce(&mut ClientRetirements) -> Option<protocol::ClientFrame>,
     ) {
-        if let Some(owned) = self.owned.get() {
-            local_op(&owned.store);
+        if let Some(store) = self.local_store() {
+            local_op(store);
             return;
         }
         // Bind `owner` outside `ret` so `Arc<OwnerConnection>` never drops under `retirements`.
@@ -292,9 +296,9 @@ impl SharedCacheStore {
             .retirements
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(owned) = self.owned.get() {
+        if let Some(store) = self.local_store() {
             drop(ret);
-            local_op(&owned.store);
+            local_op(store);
             return;
         }
         if let Some(frame) = record_op(&mut ret) {
@@ -472,12 +476,12 @@ impl ClientRetirements {
             .retain(|_, (generation, _)| *generation > receipt.generation);
     }
 
-    fn flush_to_local(&mut self, cache: &ObjectCache) {
+    fn flush_to_local(&mut self, store: &InProcessCacheStore) {
         if self.overflowed_at_gen.is_some() {
-            cache.forget_all_paths();
+            store.forget_all_paths();
         } else {
             for (path, (_, scope)) in &self.paths {
-                cache.forget_path(path, scope.as_ref());
+                store.forget_path(path, scope.as_ref());
             }
         }
         self.clear();
@@ -490,7 +494,7 @@ impl ClientRetirements {
 
 impl CacheStore for SharedCacheStore {
     fn local_cache(&self) -> Option<&ObjectCache> {
-        self.owned.get().map(|owned| &**owned.store.cache())
+        self.local_store().and_then(CacheStore::local_cache)
     }
 
     fn start_read<'s>(
@@ -516,7 +520,7 @@ impl CacheStore for SharedCacheStore {
     #[cfg(feature = "object-store")]
     fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
         match self.server() {
-            Server::Owned(store) => Box::pin(std::future::ready(store.cache().known_size(path))),
+            Server::Owned(store) => store.known_size(path),
             Server::Owner(owner) => {
                 Box::pin(async move { owner.known_size(path).await.ok().flatten() })
             }
@@ -569,8 +573,8 @@ impl CacheStore for SharedCacheStore {
 
     fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            match self.owned.get() {
-                Some(owned) => owned.store.shutdown().await,
+            match self.local_store() {
+                Some(store) => store.shutdown().await,
                 None => Err(Error::InvalidArgument(
                     "multiprocess shared clients do not own the disk tier; call shutdown on the owner",
                 )),

@@ -154,7 +154,7 @@ impl<T> CacheBuilder<T> {
     /// The default read policy's normal GET, so that merging never undoes its split.
     pub const DEFAULT_MERGED_UP_TO: u64 = FetchRuns::NORMAL_GET_MOST;
     /// Default appended log record bytes before online compaction runs: 64 MiB.
-    pub const DEFAULT_MAX_LOG_BYTES: u64 = 64 << 20;
+    pub const DEFAULT_MAX_LOG_BYTES: u64 = super::storage::CacheFiles::DEFAULT_MAX_LOG_BYTES;
     /// Minimum default tracked path capacity (`65_536`).
     pub const DEFAULT_MIN_TRACKED_PATHS: usize = PathTable::DEFAULT_MIN_CAPACITY;
     /// How long a cache built for sharing tries to reach its owner before `Error::Busy`: an
@@ -400,17 +400,17 @@ impl<T> CacheBuilder<T> {
             memory_chunks,
             self.disk_files,
             self.log_file,
+            max_log_bytes,
+            max_tracked_paths,
             queue_depth,
             self.direct_io,
             self.placement,
+            clock.clone(),
+            self.in_flight_wait_timeout,
+            self.sleep.clone(),
+            #[cfg(feature = "simulation")]
+            self.simulation,
         );
-        tiers.set_clock(clock.clone());
-        tiers.set_max_log_bytes(max_log_bytes);
-        tiers.set_max_tracked_paths(max_tracked_paths);
-        tiers.set_in_flight_wait_timeout(self.in_flight_wait_timeout);
-        tiers.set_sleep(self.sleep.clone());
-        #[cfg(feature = "simulation")]
-        tiers.set_simulation(self.simulation.clone());
         #[cfg(unix)]
         let cache_store: Arc<dyn CacheStore> = if self.sharing {
             Arc::new(SharedCacheStore::open(
