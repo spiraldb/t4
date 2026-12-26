@@ -1,12 +1,8 @@
 use crate::io::aligned_buf::AlignedBuf;
-#[cfg(any(
-    unix,
-    feature = "simulation",
-    all(feature = "shuttle", any(test, t4_simulated))
-))]
-use crate::io::backend_loop::BackendLoop;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
-use crate::io::backend_loop::IoDriver;
+use crate::io::backend_loop::{BackendLoop, IoDriver};
+#[cfg(feature = "simulation")]
+use crate::io::io_task::SimTaskHandle;
 use crate::io::io_task::{FilePosition, FileReadTask, FileWriteTask, PageWrite, WorkerRequest};
 use crate::io::sync::Arc;
 use crate::io::sync::mpsc;
@@ -28,7 +24,7 @@ pub(crate) struct IoWorker {
     queue_depth: NonZeroU32,
     read_waker: Arc<WakerRelay>,
     #[cfg(feature = "simulation")]
-    sim: Option<crate::sim::SimWorkerNotify>,
+    sim: Option<SimTaskHandle>,
     _thread: Arc<WorkerThread>,
 }
 
@@ -80,7 +76,7 @@ struct WorkerThread {
     #[cfg(all(unix, test))]
     read_gate: Option<Arc<crate::io::backend_loop::ReadGate>>,
     #[cfg(feature = "simulation")]
-    _sim_worker: Option<crate::sim::SimIoWorkerRegistration>,
+    _sim_worker: Option<Box<dyn Send + Sync>>,
 }
 
 impl Drop for WorkerThread {
@@ -145,16 +141,10 @@ impl IoWorker {
                     .map_err(|_| Error::InvalidArgument("cannot mix simulated and OS files"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let core = std::sync::Arc::clone(sim_files[0].core());
-        let epoch = sim_files[0].process_epoch();
+        let host = std::sync::Arc::clone(sim_files[0].host());
         let (tx, rx) = mpsc::channel();
-        let driver = crate::sim::SimDriver::new(
-            std::sync::Arc::clone(&core),
-            sim_files,
-            queue_depth.get() as usize,
-        );
-        let backend = BackendLoop::new(queue_depth.get() as usize, rx, driver);
-        let (registration, notify) = core.register_io_worker(epoch, backend);
+        let (registration, notify) =
+            host.start_io_worker(sim_files, queue_depth.get() as usize, rx);
         Ok(Self {
             tx,
             queue_depth,
@@ -1029,100 +1019,5 @@ mod test {
         while !exited.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-    }
-
-    #[cfg(all(feature = "simulation", not(feature = "shuttle")))]
-    #[test]
-    fn unaligned_direct_io_short_read_returns_eof_instead_of_einval() {
-        use std::num::NonZeroU32;
-        use std::path::Path;
-
-        use crate::sim::Simulation;
-
-        let sim = Simulation::new(42);
-        let fs = sim.file_system();
-
-        // 1. 137-byte direct-I/O file read with 4096-byte page returns 137 bytes / UnexpectedEof.
-        let short_path = Path::new("cr-d-42-direct-137");
-        fs.write(short_path, &[0x5a; 137]).unwrap();
-        let short_file = fs.open_cache_file(short_path, true).unwrap();
-
-        // 2. 4233-byte (4096 + 137) direct-I/O file read with 8192-byte buffer resumes the
-        //    first aligned page and stops cleanly after the 137-byte unaligned tail.
-        let tail_path = Path::new("cr-d-42-direct-4233");
-        let tail_expected: Vec<u8> = (0..(PAGE_SIZE + 137)).map(|i| (i % 251) as u8).collect();
-        fs.write(tail_path, &tail_expected).unwrap();
-        let tail_file = fs.open_cache_file(tail_path, true).unwrap();
-
-        let worker =
-            IoWorker::new(NonZeroU32::new(2).unwrap(), vec![short_file, tail_file]).unwrap();
-
-        let buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
-        let (read_buf, n) = block_on(worker.read_at(buf, FilePosition::new(0, 0)).unwrap())
-            .expect("direct read at unaligned EOF must return byte count, not EINVAL");
-        assert_eq!(n, 137);
-        assert_eq!(&read_buf.as_slice()[..137], &[0x5a; 137]);
-
-        let exact_buf = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
-        let err = block_on(worker.read_exact_at(exact_buf, FilePosition::new(0, 0))).unwrap_err();
-        assert!(
-            matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
-            "expected UnexpectedEof, got {err:?}"
-        );
-
-        let two_pages = NonZeroU32::new(2 * PAGE_SIZE as u32).unwrap();
-        let multi_buf = AlignedBuf::new_zeroed(two_pages).unwrap();
-        let (multi_buf, multi_n) =
-            block_on(worker.read_at(multi_buf, FilePosition::new(1, 0)).unwrap()).unwrap();
-        assert_eq!(multi_n, PAGE_SIZE + 137);
-        assert_eq!(&multi_buf.as_slice()[..multi_n], tail_expected.as_slice());
-    }
-
-    #[cfg(all(feature = "simulation", not(feature = "shuttle")))]
-    #[test]
-    fn short_transfers_respect_buffered_vs_direct_io_file_mode() {
-        use std::num::NonZeroU32;
-        use std::path::Path;
-
-        use crate::sim::Simulation;
-
-        let sim = Simulation::new(60);
-        let fs = sim.file_system();
-        let buffered_path = Path::new("cr-d-60-buffered");
-        fs.write(buffered_path, &[0x5a; PAGE_SIZE]).unwrap();
-        let buffered = fs.open_cache_file(buffered_path, false).unwrap();
-        let direct_path = Path::new("cr-d-60-direct");
-        let direct = fs.open_cache_file(direct_path, true).unwrap();
-        let worker = IoWorker::new(NonZeroU32::new(2).unwrap(), vec![buffered, direct]).unwrap();
-
-        // 1. A positive unaligned short read on a buffered (`direct_io = false`) file must
-        //    resubmit and finish reading the remaining bytes instead of returning `UnexpectedEof`.
-        sim.short_read_next_chunk(137);
-        let buf = block_on(worker.read_exact_at(
-            AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap(),
-            FilePosition::new(0, 0),
-        ))
-        .expect("buffered short read must resume to full 4 KiB page");
-        assert_eq!(buf.as_slice(), &[0x5a; PAGE_SIZE]);
-
-        // 2. A positive unaligned short write on a direct (`direct_io = true`) file cannot
-        //    resubmit an unaligned tail under `O_DIRECT` and must fail with `WriteZero` rather
-        //    than submitting an invalid unaligned SQE (`EINVAL`).
-        sim.short_write_next_chunk(137);
-        let mut page = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
-        page.as_mut_slice().fill(0x42);
-        let err = block_on(
-            worker
-                .write(vec![PageWrite {
-                    buf: page,
-                    at: FilePosition::new(1, PAGE_SIZE as u64),
-                }])
-                .unwrap(),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::WriteZero),
-            "expected WriteZero on unaligned O_DIRECT short write, got {err:?}"
-        );
     }
 }

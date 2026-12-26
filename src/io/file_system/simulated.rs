@@ -1,5 +1,5 @@
 //! Unified in-memory simulated disk, file system, and open file handles shared by Shuttle
-//! concurrency tests (`doc/12`) and the deterministic simulation engine (`t4::sim`).
+//! concurrency tests (`doc/12`) and deterministic simulations.
 //!
 //! Backed by a `std::sync::Mutex` (never Shuttle's): each filesystem operation takes the disk
 //! whole, as a system call does, and adds no thread-switch point under Shuttle.
@@ -15,20 +15,43 @@ use std::time::Duration;
 
 use super::FileIdentity;
 use crate::PAGE_SIZE_U64;
-use crate::io::backend_loop::CompletionEvent;
 use crate::io::error::{Error, Result};
 #[cfg(feature = "simulation")]
-use crate::sim::{LogAppendFault, SimCore};
+use crate::io::io_task::{SimTaskHandle, WorkerRequest};
+#[cfg(feature = "simulation")]
+use crate::io::sync::mpsc;
+
+#[cfg(feature = "simulation")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LogAppendFault {
+    Error(io::ErrorKind),
+    Tear(usize),
+}
+
+#[cfg(feature = "simulation")]
+pub(crate) trait SimHost: Send + Sync {
+    fn clock_now(&self) -> Duration;
+    fn take_log_append_fault(&self) -> Option<LogAppendFault>;
+
+    /// The guard keeps the worker registered until the last worker handle drops.
+    /// A task can keep its notification handle after that point.
+    fn start_io_worker(
+        self: Arc<Self>,
+        files: Vec<OpenFile>,
+        queue_depth: usize,
+        rx: mpsc::Receiver<WorkerRequest>,
+    ) -> (Box<dyn Send + Sync>, SimTaskHandle);
+}
 
 /// A handle to the simulated machine's file system. Clones share the same disk.
 #[derive(Clone)]
 pub(crate) struct FileSystem {
     disk: Arc<Mutex<InMemoryDisk>>,
     #[cfg(feature = "simulation")]
-    sim: Option<Arc<SimCore>>,
+    sim: Option<Arc<dyn SimHost>>,
 }
 
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+#[cfg(any(test, all(feature = "shuttle", t4_simulated)))]
 impl Default for FileSystem {
     fn default() -> Self {
         Self {
@@ -41,10 +64,10 @@ impl Default for FileSystem {
 
 impl FileSystem {
     #[cfg(feature = "simulation")]
-    pub(crate) fn from_sim(disk: Arc<Mutex<InMemoryDisk>>, core: Arc<SimCore>) -> Self {
+    pub(crate) fn with_host(disk: Arc<Mutex<InMemoryDisk>>, host: Arc<dyn SimHost>) -> Self {
         Self {
             disk,
-            sim: Some(core),
+            sim: Some(host),
         }
     }
 
@@ -208,8 +231,8 @@ impl FileSystem {
 
     fn now(&self) -> Duration {
         #[cfg(feature = "simulation")]
-        if let Some(core) = &self.sim {
-            return core.clock_now();
+        if let Some(host) = &self.sim {
+            return host.clock_now();
         }
         Duration::ZERO
     }
@@ -240,7 +263,7 @@ pub(crate) struct InMemoryDisk {
     fail_data_inodes: BTreeSet<u64>,
 }
 
-#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+#[cfg(any(test, all(feature = "shuttle", t4_simulated)))]
 impl Default for InMemoryDisk {
     fn default() -> Self {
         Self::new(0, "00000000-0000-0000-0000-000000000000".to_owned())
@@ -283,11 +306,6 @@ impl InMemoryDisk {
     #[cfg(feature = "simulation")]
     pub(crate) fn boot_id(&self) -> &str {
         &self.boot_id
-    }
-
-    #[cfg(feature = "simulation")]
-    pub(crate) fn set_boot_id(&mut self, boot_id: String) {
-        self.boot_id = boot_id;
     }
 
     #[cfg(feature = "simulation")]
@@ -421,7 +439,7 @@ impl InMemoryDisk {
     /// Releases all `flock` locks and open counts held by the current epoch and advances to the
     /// next epoch, reclaiming any unlinked inodes immediately.
     #[cfg(feature = "simulation")]
-    pub(crate) fn crash_process(&mut self) -> u64 {
+    pub(crate) fn crash_process(&mut self, next_boot_id: Option<String>) -> u64 {
         let crashed_epoch = self.process_epoch;
         self.process_epoch = self.process_epoch.wrapping_add(1);
         let inode_ids: Vec<u64> = self.inodes.keys().copied().collect();
@@ -435,6 +453,9 @@ impl InMemoryDisk {
             }
             inode.opens = 0;
             self.forget_if_unreachable(inode_id);
+        }
+        if let Some(boot_id) = next_boot_id {
+            self.boot_id = boot_id;
         }
         crashed_epoch
     }
@@ -575,7 +596,7 @@ impl InMemoryDisk {
             if let Some(&free) = self.free_space_overrides.get(&device) {
                 let needed = inode.data.new_allocation_bytes(bytes.len(), offset);
                 if needed > free {
-                    return Err(io::Error::from_raw_os_error(CompletionEvent::raw_os_error(
+                    return Err(io::Error::from_raw_os_error(Error::raw_os_error(
                         io::ErrorKind::StorageFull,
                     )));
                 }
@@ -637,12 +658,12 @@ impl OpenFile {
     }
 
     #[cfg(feature = "simulation")]
-    pub(crate) fn core(&self) -> &Arc<SimCore> {
+    pub(crate) fn host(&self) -> &Arc<dyn SimHost> {
         self.0
             .file_system
             .sim
             .as_ref()
-            .expect("Simulation-backed OpenFile has SimCore")
+            .expect("a simulated worker needs a host")
     }
 
     #[cfg(feature = "simulation")]
@@ -789,9 +810,9 @@ impl OpenFile {
     pub(crate) fn append(&self, bytes: &[u8]) -> io::Result<()> {
         self.0.check_writable()?;
         #[cfg(feature = "simulation")]
-        if let Some(core) = &self.0.file_system.sim {
+        if let Some(host) = &self.0.file_system.sim {
             self.check_active()?;
-            let fault = core.take_log_append_fault();
+            let fault = host.take_log_append_fault();
             let mut disk = self.0.file_system.disk();
             self.0.check_epoch(&disk)?;
             return match fault {
@@ -884,7 +905,7 @@ impl OpenDescription {
             .all(|value| value.is_multiple_of(PAGE_SIZE_U64));
         match !self.direct_io || on_pages {
             true => Ok(()),
-            false => Err(io::Error::from_raw_os_error(CompletionEvent::raw_os_error(
+            false => Err(io::Error::from_raw_os_error(Error::raw_os_error(
                 io::ErrorKind::InvalidInput,
             ))),
         }
@@ -1051,14 +1072,13 @@ impl WritePause {
 mod tests {
     use std::path::Path;
 
-    use crate::sim::Simulation;
-    use crate::{PAGE_SIZE, PAGE_SIZE_U64};
+    use super::FileSystem;
+    use crate::PAGE_SIZE_U64;
 
     #[test]
     fn occupied_link_and_same_inode_rename_preserve_both_names() {
-        let sim = Simulation::new(72);
-        sim.set_prefix_device("other/", 1);
-        let fs = super::FileSystem::from_sim(sim.core().disk_arc().clone(), sim.core().clone());
+        let fs = FileSystem::default();
+        fs.disk().set_prefix_device("other/", 1);
         let (a, b, alias, cross) = (
             Path::new("a"),
             Path::new("b"),
@@ -1085,171 +1105,8 @@ mod tests {
     }
 
     #[test]
-    fn free_space_credits_on_truncate_unlink_open_close_and_rename_overwrite() {
-        let sim = Simulation::new(71);
-        let fs = super::FileSystem::from_sim(
-            std::sync::Arc::clone(sim.core().disk_arc()),
-            std::sync::Arc::clone(sim.core()),
-        );
-        let budget = 4 * PAGE_SIZE_U64;
-        sim.set_free_space(Some(budget));
-
-        let one_page = vec![0xAB; PAGE_SIZE];
-        let two_pages = vec![0xCD; 2 * PAGE_SIZE];
-
-        // Write 2 pages -> free drops by 2 pages.
-        fs.write(Path::new("a"), &two_pages).unwrap();
-        assert_eq!(sim.free_space(), Some(budget - 2 * PAGE_SIZE_U64));
-
-        // Truncate to 1 page -> credits 1 page back.
-        sim.truncate_file("a", PAGE_SIZE_U64).unwrap();
-        assert_eq!(sim.free_space(), Some(budget - PAGE_SIZE_U64));
-
-        // Truncate to 0 -> recovers full budget.
-        sim.truncate_file("a", 0).unwrap();
-        assert_eq!(sim.free_space(), Some(budget));
-
-        // Write 2 pages while keeping an open handle, then unlink: space stays allocated until close.
-        let handle = fs.open_cache_file(Path::new("open"), false).unwrap();
-        handle.write_at(&two_pages, 0).unwrap();
-        assert_eq!(sim.free_space(), Some(budget - 2 * PAGE_SIZE_U64));
-
-        fs.remove(Path::new("open")).unwrap();
-        assert_eq!(
-            sim.free_space(),
-            Some(budget - 2 * PAGE_SIZE_U64),
-            "unlinked open file must hold its pages until last handle drops"
-        );
-        drop(handle);
-        assert_eq!(
-            sim.free_space(),
-            Some(budget),
-            "dropping last handle of unlinked file credits its pages once"
-        );
-
-        // Rename overwriting a target credits the replaced inode's pages.
-        fs.write(Path::new("src"), &one_page).unwrap();
-        fs.write(Path::new("dst"), &two_pages).unwrap();
-        assert_eq!(sim.free_space(), Some(budget - 3 * PAGE_SIZE_U64));
-
-        fs.rename(Path::new("src"), Path::new("dst")).unwrap();
-        assert_eq!(sim.free_space(), Some(budget - PAGE_SIZE_U64));
-
-        // Removing the remaining file recovers the full budget.
-        fs.remove(Path::new("dst")).unwrap();
-        assert_eq!(sim.free_space(), Some(budget));
-    }
-
-    #[test]
-    fn multi_device_prefixes_isolate_identities_and_free_space_budgets() {
-        let sim = Simulation::new(72);
-        sim.set_prefix_device("drive0/*", 0);
-        sim.set_prefix_device("drive1/*", 1);
-        sim.set_path_device("drive1/special.dat", 2);
-
-        sim.set_device_free_space(0, Some(2 * PAGE_SIZE_U64));
-        sim.set_device_free_space(1, Some(4 * PAGE_SIZE_U64));
-        sim.set_device_free_space(2, Some(PAGE_SIZE_U64));
-
-        let fs = super::FileSystem::from_sim(
-            std::sync::Arc::clone(sim.core().disk_arc()),
-            std::sync::Arc::clone(sim.core()),
-        );
-        let f0 = fs
-            .open_cache_file(Path::new("drive0/cache.dat"), false)
-            .unwrap();
-        let f1 = fs
-            .open_cache_file(Path::new("drive1/cache.dat"), false)
-            .unwrap();
-        let f2 = fs
-            .open_cache_file(Path::new("drive1/special.dat"), false)
-            .unwrap();
-
-        assert_eq!(f0.identity().unwrap().device(), 0);
-        assert_eq!(f1.identity().unwrap().device(), 1);
-        assert_eq!(f2.identity().unwrap().device(), 2);
-
-        let two_pages = vec![0x5A; 2 * PAGE_SIZE];
-        f0.write_at(&two_pages, 0).unwrap();
-        assert_eq!(f0.free_bytes().unwrap(), 0);
-        assert_eq!(f1.free_bytes().unwrap(), 4 * PAGE_SIZE_U64);
-        assert_eq!(f2.free_bytes().unwrap(), PAGE_SIZE_U64);
-
-        f1.write_at(&two_pages, 0).unwrap();
-        assert_eq!(sim.device_free_space(0), Some(0));
-        assert_eq!(sim.device_free_space(1), Some(2 * PAGE_SIZE_U64));
-        assert!(f2.write_at(&two_pages, 0).is_err());
-        assert_eq!(sim.device_free_space(2), Some(PAGE_SIZE_U64));
-
-        // Reassigning a closed empty file updates its device and headroom queries on reopen,
-        // and idempotently re-applying the existing device on open populated files succeeds.
-        let moved = fs
-            .open_cache_file(Path::new("drive0/movable.dat"), false)
-            .unwrap();
-        assert_eq!(moved.identity().unwrap().device(), 0);
-        assert_eq!(moved.free_bytes().unwrap(), 0);
-        drop(moved);
-        sim.set_path_device("drive0/movable.dat", 1);
-        let moved = fs
-            .open_cache_file(Path::new("drive0/movable.dat"), false)
-            .unwrap();
-        assert_eq!(moved.identity().unwrap().device(), 1);
-        assert_eq!(moved.free_bytes().unwrap(), 2 * PAGE_SIZE_U64);
-
-        sim.set_prefix_device("drive0/*", 0);
-        sim.set_path_device("drive1/special.dat", 2);
-    }
-
-    #[test]
-    #[should_panic(expected = "cannot reassign simulated device of open file")]
-    fn set_path_device_panics_when_reassigning_open_file() {
-        let sim = Simulation::new(74);
-        let fs = super::FileSystem::from_sim(
-            std::sync::Arc::clone(sim.core().disk_arc()),
-            std::sync::Arc::clone(sim.core()),
-        );
-        let _open = fs
-            .open_cache_file(Path::new("drive0/open.dat"), false)
-            .unwrap();
-        sim.set_path_device("drive0/open.dat", 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "cannot reassign simulated device of open file")]
-    fn set_prefix_device_panics_when_reassigning_open_populated_file() {
-        let sim = Simulation::new(75);
-        sim.set_prefix_device("drive0/*", 0);
-        let fs = super::FileSystem::from_sim(
-            std::sync::Arc::clone(sim.core().disk_arc()),
-            std::sync::Arc::clone(sim.core()),
-        );
-        let open = fs
-            .open_cache_file(Path::new("drive0/cache.dat"), false)
-            .unwrap();
-        open.write_at(&vec![0xAA; PAGE_SIZE], 0).unwrap();
-        sim.set_prefix_device("drive0/*", 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "cannot reassign simulated device of non-empty file")]
-    fn set_path_device_panics_when_reassigning_closed_populated_file() {
-        let sim = Simulation::new(76);
-        let fs = super::FileSystem::from_sim(
-            std::sync::Arc::clone(sim.core().disk_arc()),
-            std::sync::Arc::clone(sim.core()),
-        );
-        fs.write(Path::new("drive0/populated.dat"), &vec![0xBB; PAGE_SIZE])
-            .unwrap();
-        sim.set_path_device("drive0/populated.dat", 1);
-    }
-
-    #[test]
     fn sparse_holes_unaligned_reads_read_all_and_direct_io_checks_are_sound() {
-        let sim = Simulation::new(73);
-        let fs = super::FileSystem::from_sim(
-            std::sync::Arc::clone(sim.core().disk_arc()),
-            std::sync::Arc::clone(sim.core()),
-        );
+        let fs = FileSystem::default();
         let file = fs.open_cache_file(Path::new("sparse.dat"), false).unwrap();
 
         // Write 500 bytes across the boundary into page 2, leaving page 0 and page 1 unwritten.
@@ -1275,6 +1132,179 @@ mod tests {
 
         // Direct-I/O handle enforces 4 KiB page alignment on pointer, offset, and length.
         let direct = fs.open_cache_file(Path::new("direct.dat"), true).unwrap();
-        assert!(direct.write_at(&[1u8; 64], 0).is_err());
+        assert_eq!(
+            direct.write_at(&[1u8; 64], 0).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn free_space_credits_on_truncate_unlink_open_close_and_rename_overwrite() {
+        use crate::PAGE_SIZE;
+
+        let fs = FileSystem::default();
+        let budget = 4 * PAGE_SIZE_U64;
+        fs.disk().set_free_space_override(Some(budget));
+
+        let one_page = vec![0xAB; PAGE_SIZE];
+        let two_pages = vec![0xCD; 2 * PAGE_SIZE];
+
+        fs.write_and_open_read_append(Path::new("a"), &two_pages)
+            .unwrap();
+        assert_eq!(
+            fs.disk().free_space_override(),
+            Some(budget - 2 * PAGE_SIZE_U64)
+        );
+
+        fs.disk()
+            .truncate_file(Path::new("a"), PAGE_SIZE_U64)
+            .unwrap();
+        assert_eq!(
+            fs.disk().free_space_override(),
+            Some(budget - PAGE_SIZE_U64)
+        );
+
+        fs.disk().truncate_file(Path::new("a"), 0).unwrap();
+        assert_eq!(fs.disk().free_space_override(), Some(budget));
+
+        let handle = fs.open_cache_file(Path::new("open"), false).unwrap();
+        handle.write_at(&two_pages, 0).unwrap();
+        assert_eq!(
+            fs.disk().free_space_override(),
+            Some(budget - 2 * PAGE_SIZE_U64)
+        );
+
+        fs.remove(Path::new("open")).unwrap();
+        assert_eq!(
+            fs.disk().free_space_override(),
+            Some(budget - 2 * PAGE_SIZE_U64),
+            "unlinked open file must hold its pages until last handle drops"
+        );
+        drop(handle);
+        assert_eq!(
+            fs.disk().free_space_override(),
+            Some(budget),
+            "dropping last handle of unlinked file credits its pages once"
+        );
+
+        fs.write_and_open_read_append(Path::new("src"), &one_page)
+            .unwrap();
+        fs.write_and_open_read_append(Path::new("dst"), &two_pages)
+            .unwrap();
+        assert_eq!(
+            fs.disk().free_space_override(),
+            Some(budget - 3 * PAGE_SIZE_U64)
+        );
+
+        fs.rename(Path::new("src"), Path::new("dst")).unwrap();
+        assert_eq!(
+            fs.disk().free_space_override(),
+            Some(budget - PAGE_SIZE_U64)
+        );
+
+        fs.remove(Path::new("dst")).unwrap();
+        assert_eq!(fs.disk().free_space_override(), Some(budget));
+    }
+
+    #[test]
+    fn multi_device_prefixes_isolate_identities_and_free_space_budgets() {
+        use crate::PAGE_SIZE;
+
+        let fs = FileSystem::default();
+        {
+            let mut disk = fs.disk();
+            disk.set_prefix_device("drive0/*", 0);
+            disk.set_prefix_device("drive1/*", 1);
+            disk.set_path_device(Path::new("drive1/special.dat"), 2);
+            disk.set_device_free_space_override(0, Some(2 * PAGE_SIZE_U64));
+            disk.set_device_free_space_override(1, Some(4 * PAGE_SIZE_U64));
+            disk.set_device_free_space_override(2, Some(PAGE_SIZE_U64));
+        }
+
+        let f0 = fs
+            .open_cache_file(Path::new("drive0/cache.dat"), false)
+            .unwrap();
+        let f1 = fs
+            .open_cache_file(Path::new("drive1/cache.dat"), false)
+            .unwrap();
+        let f2 = fs
+            .open_cache_file(Path::new("drive1/special.dat"), false)
+            .unwrap();
+
+        assert_eq!(f0.identity().unwrap().device(), 0);
+        assert_eq!(f1.identity().unwrap().device(), 1);
+        assert_eq!(f2.identity().unwrap().device(), 2);
+
+        let two_pages = vec![0x5A; 2 * PAGE_SIZE];
+        f0.write_at(&two_pages, 0).unwrap();
+        assert_eq!(f0.free_bytes().unwrap(), 0);
+        assert_eq!(f1.free_bytes().unwrap(), 4 * PAGE_SIZE_U64);
+        assert_eq!(f2.free_bytes().unwrap(), PAGE_SIZE_U64);
+
+        f1.write_at(&two_pages, 0).unwrap();
+        assert_eq!(fs.disk().device_free_space_override(0), Some(0));
+        assert_eq!(
+            fs.disk().device_free_space_override(1),
+            Some(2 * PAGE_SIZE_U64)
+        );
+        assert_eq!(
+            f2.write_at(&two_pages, 0).unwrap_err().kind(),
+            std::io::ErrorKind::StorageFull
+        );
+        assert_eq!(fs.disk().device_free_space_override(2), Some(PAGE_SIZE_U64));
+
+        let moved = fs
+            .open_cache_file(Path::new("drive0/movable.dat"), false)
+            .unwrap();
+        assert_eq!(moved.identity().unwrap().device(), 0);
+        assert_eq!(moved.free_bytes().unwrap(), 0);
+        drop(moved);
+        fs.disk()
+            .set_path_device(Path::new("drive0/movable.dat"), 1);
+        let moved = fs
+            .open_cache_file(Path::new("drive0/movable.dat"), false)
+            .unwrap();
+        assert_eq!(moved.identity().unwrap().device(), 1);
+        assert_eq!(moved.free_bytes().unwrap(), 2 * PAGE_SIZE_U64);
+
+        fs.disk().set_prefix_device("drive0/*", 0);
+        fs.disk()
+            .set_path_device(Path::new("drive1/special.dat"), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot reassign simulated device of open file")]
+    fn set_path_device_panics_when_reassigning_open_file() {
+        let fs = FileSystem::default();
+        let _open = fs
+            .open_cache_file(Path::new("drive0/open.dat"), false)
+            .unwrap();
+        fs.disk().set_path_device(Path::new("drive0/open.dat"), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot reassign simulated device of open file")]
+    fn set_prefix_device_panics_when_reassigning_open_populated_file() {
+        use crate::PAGE_SIZE;
+
+        let fs = FileSystem::default();
+        fs.disk().set_prefix_device("drive0/*", 0);
+        let open = fs
+            .open_cache_file(Path::new("drive0/cache.dat"), false)
+            .unwrap();
+        open.write_at(&vec![0xAA; PAGE_SIZE], 0).unwrap();
+        fs.disk().set_prefix_device("drive0/*", 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot reassign simulated device of non-empty file")]
+    fn set_path_device_panics_when_reassigning_closed_populated_file() {
+        use crate::PAGE_SIZE;
+
+        let fs = FileSystem::default();
+        fs.write_and_open_read_append(Path::new("drive0/populated.dat"), &vec![0xBB; PAGE_SIZE])
+            .unwrap();
+        fs.disk()
+            .set_path_device(Path::new("drive0/populated.dat"), 1);
     }
 }

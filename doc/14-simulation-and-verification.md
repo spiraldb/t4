@@ -22,7 +22,7 @@ Enabling `--features simulation` exposes `t4::sim` (`src/sim/`). Pass a `&Simula
 ### Architecture
 
 - Zero background OS threads: `SimDriver` (`src/sim/driver.rs`) replaces the OS I/O worker thread, and `SimWriterTask` replaces the background disk-writer thread. Both register in `SimCore` and execute cooperatively on the caller's thread.
-- Virtual clock and timer queue: `SimClock` (`src/sim/clock.rs`) maintains a virtual `Duration` timestamp and a `BTreeMap<(Duration, u64), Option<Waker>>` timer queue. Callers query `now()` and `next_timer_deadline()`, create timers with `sleep(duration)`, and fire expired timers in deterministic `(deadline, id)` order via `advance_time(delta)`.
+- Virtual clock and timer queue: `SimClock` (`src/io/time/virtual_clock.rs`) maintains a virtual `Duration` timestamp and a `BTreeMap<(Duration, u64), Option<Waker>>` timer queue. Callers query `now()` and `next_timer_deadline()`, create timers with `sleep(duration)`, and fire expired timers in deterministic `(deadline, id)` order via `advance_time(delta)`.
 - Seeded pseudorandom number generator (PRNG): `SimRng` (`src/sim/rng.rs`) implements `SplitMix64` with zero external dependencies. It generates deterministic virtual `boot_id` UUIDs and drives randomized I/O completion selection.
 - Cooperative and manual stepping:
   - `Simulation::new(seed)` starts in cooperative auto-stepping mode. Awaiting disk reads, disk writes, or `shutdown().await` advances simulated I/O and writer batches automatically so single-threaded `block_on` callers never deadlock.
@@ -172,7 +172,8 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 
 ## Code map
 
-- `src/sim/` — `Simulation`, `SimClock`, `SimDriver`, `FaultQueue`, `IoCompletionOrder`, `SimIoStats`, `SimRng`.
+- `src/sim/` — `Simulation`, `SimDriver`, `FaultQueue`, `IoCompletionOrder`, `SimIoStats`, `SimRng`.
+- `src/io/time/virtual_clock.rs` — deterministic virtual clock and timer queue (`SimClock`).
 - `src/io/file_system/simulated.rs` — unified `InMemoryDisk` shared by `t4::sim` and Shuttle.
 - `src/io/test_schedule/mod.rs` — Shuttle PCT corpus seeds, budgets, and `T4_SHUTTLE_REPLAY`.
 - `src/io/sync.rs` — `loom` / `shuttle` / `std` synchronization primitive dispatch.

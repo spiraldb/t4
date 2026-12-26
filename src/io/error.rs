@@ -29,3 +29,68 @@ impl From<std::io::Error> for Error {
         Self::Io(value)
     }
 }
+
+#[cfg(any(
+    feature = "simulation",
+    all(feature = "shuttle", any(test, t4_simulated))
+))]
+impl Error {
+    /// Maps an `io::ErrorKind` to a platform raw OS error code suitable for CQE encoding.
+    pub(crate) fn raw_os_error(kind: std::io::ErrorKind) -> i32 {
+        #[cfg(unix)]
+        {
+            match kind {
+                std::io::ErrorKind::NotFound => libc::ENOENT,
+                std::io::ErrorKind::PermissionDenied => libc::EACCES,
+                std::io::ErrorKind::AlreadyExists => libc::EEXIST,
+                std::io::ErrorKind::WouldBlock => libc::EAGAIN,
+                std::io::ErrorKind::InvalidInput => libc::EINVAL,
+                std::io::ErrorKind::TimedOut => libc::ETIMEDOUT,
+                std::io::ErrorKind::Interrupted => libc::EINTR,
+                std::io::ErrorKind::BrokenPipe => libc::EPIPE,
+                std::io::ErrorKind::StorageFull => libc::ENOSPC,
+                std::io::ErrorKind::Unsupported => libc::ENOTSUP,
+                _ => libc::EIO,
+            }
+        }
+        #[cfg(windows)]
+        {
+            match kind {
+                std::io::ErrorKind::NotFound => 2,         // ERROR_FILE_NOT_FOUND
+                std::io::ErrorKind::PermissionDenied => 5, // ERROR_ACCESS_DENIED
+                std::io::ErrorKind::AlreadyExists => 183,  // ERROR_ALREADY_EXISTS
+                std::io::ErrorKind::InvalidInput => 87,    // ERROR_INVALID_PARAMETER
+                std::io::ErrorKind::BrokenPipe => 109,     // ERROR_BROKEN_PIPE
+                std::io::ErrorKind::StorageFull => 112,    // ERROR_DISK_FULL
+                _ => 1117,                                 // ERROR_IO_DEVICE
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = kind;
+            5
+        }
+    }
+}
+
+#[cfg(all(test, any(feature = "simulation", feature = "shuttle")))]
+mod tests {
+    use std::io::ErrorKind;
+
+    use super::Error;
+
+    #[test]
+    fn raw_os_error_preserves_distinct_error_kinds_across_round_trip() {
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::PermissionDenied,
+            ErrorKind::AlreadyExists,
+            ErrorKind::InvalidInput,
+            ErrorKind::BrokenPipe,
+            ErrorKind::StorageFull,
+        ] {
+            let err = std::io::Error::from_raw_os_error(Error::raw_os_error(kind));
+            assert_eq!(err.kind(), kind);
+        }
+    }
+}

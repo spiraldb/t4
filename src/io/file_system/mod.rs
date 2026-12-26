@@ -18,7 +18,7 @@ mod simulated;
 pub(crate) use simulated::OpenFile as SimOpenFile;
 
 #[cfg(feature = "simulation")]
-pub(crate) use simulated::InMemoryDisk;
+pub(crate) use simulated::{InMemoryDisk, LogAppendFault, SimHost};
 
 cfg_if::cfg_if! {
     if #[cfg(all(feature = "shuttle", any(test, t4_simulated)))] {
@@ -34,9 +34,8 @@ cfg_if::cfg_if! {
             use std::sync::{Arc, Mutex};
             use std::time::Duration;
 
-            use super::{FileIdentity, InMemoryDisk, SimOpenFile, os, simulated};
+            use super::{FileIdentity, InMemoryDisk, SimHost, SimOpenFile, os, simulated};
             use crate::io::error::Result;
-            use crate::sim::SimCore;
 
             macro_rules! dispatch_methods {
                 ($inner:ident {
@@ -76,9 +75,9 @@ cfg_if::cfg_if! {
             }
 
             impl FileSystem {
-                pub(crate) fn from_sim(disk: Arc<Mutex<InMemoryDisk>>, core: Arc<SimCore>) -> Self {
-                    Self(FileSystemInner::Sim(simulated::FileSystem::from_sim(
-                        disk, core,
+                pub(crate) fn with_host(disk: Arc<Mutex<InMemoryDisk>>, host: Arc<dyn SimHost>) -> Self {
+                    Self(FileSystemInner::Sim(simulated::FileSystem::with_host(
+                        disk, host,
                     )))
                 }
 

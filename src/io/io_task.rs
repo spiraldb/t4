@@ -305,7 +305,7 @@ impl WorkerRequest {
     fn send(
         mut self,
         tx: &mpsc::Sender<Self>,
-        #[cfg(feature = "simulation")] sim: Option<&crate::sim::SimWorkerNotify>,
+        #[cfg(feature = "simulation")] sim: Option<&dyn SimTaskNotify>,
     ) -> Result<()> {
         #[cfg(feature = "simulation")]
         let op_count = self.op_count();
@@ -325,10 +325,20 @@ impl WorkerRequest {
     }
 }
 
+#[cfg(feature = "simulation")]
+pub(crate) trait SimTaskNotify: Send + Sync {
+    fn reserve_send(&self, op_count: usize) -> u64;
+    fn cancel_send(&self, op_count: usize);
+    fn auto_drain_io_if_enabled(&self);
+}
+
+#[cfg(feature = "simulation")]
+pub(crate) type SimTaskHandle = std::sync::Arc<dyn SimTaskNotify>;
+
 struct WorkerTask<T> {
     completion: Option<Arc<TaskCompletion<T>>>,
     #[cfg(feature = "simulation")]
-    sim: Option<crate::sim::SimWorkerNotify>,
+    sim: Option<SimTaskHandle>,
 }
 
 impl<T> WorkerTask<T> {
@@ -343,14 +353,14 @@ impl<T> WorkerTask<T> {
     fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
         relay: Option<Arc<WakerRelay>>,
-        #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
+        #[cfg(feature = "simulation")] sim: Option<SimTaskHandle>,
         make_request: impl FnOnce(PendingCompletion<T>) -> WorkerRequest,
     ) -> Result<Self> {
         let completion = Arc::new(TaskCompletion::new());
         make_request(PendingCompletion::new(Arc::clone(&completion), relay)).send(
             tx,
             #[cfg(feature = "simulation")]
-            sim.as_ref(),
+            sim.as_deref(),
         )?;
         Ok(Self {
             completion: Some(completion),
@@ -412,7 +422,7 @@ impl FileReadTask {
     pub(crate) fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
         relay: Option<Arc<WakerRelay>>,
-        #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
+        #[cfg(feature = "simulation")] sim: Option<SimTaskHandle>,
         buf: AlignedBuf,
         at: FilePosition,
     ) -> Result<Self> {
@@ -450,7 +460,7 @@ impl FileWriteTask {
     /// Sends now, not on first poll, so the channel's order is the callers', not the poll order.
     pub(crate) fn submit(
         tx: &mpsc::Sender<WorkerRequest>,
-        #[cfg(feature = "simulation")] sim: Option<crate::sim::SimWorkerNotify>,
+        #[cfg(feature = "simulation")] sim: Option<SimTaskHandle>,
         writes: Vec<PageWrite>,
     ) -> Result<Self> {
         Ok(Self(WorkerTask::submit(
