@@ -6,6 +6,7 @@ use super::file_system::OpenFile;
 use super::generic::GenericIoDriver;
 use super::io_task::WorkerRequest;
 use super::io_uring::UringDriver;
+use super::io_worker::SubmissionWake;
 use super::sync::mpsc::Receiver;
 
 pub(super) enum LinuxIoDriver {
@@ -28,7 +29,7 @@ impl LinuxIoDriver {
                 ring,
                 files,
                 queue_depth,
-            )))),
+            )?))),
             Err(err) if Self::is_io_uring_unavailable(&err) => {
                 GenericIoDriver::new(files, queue_depth as usize).map(Self::Generic)
             }
@@ -97,9 +98,13 @@ pub(super) fn new_backend(
     files: Vec<OpenFile>,
     queue_depth: u32,
     rx: Receiver<WorkerRequest>,
-) -> Result<BackendLoop<LinuxIoDriver>> {
+) -> Result<(BackendLoop<LinuxIoDriver>, SubmissionWake)> {
     let driver = LinuxIoDriver::new(files, queue_depth)?;
-    Ok(BackendLoop::new(queue_depth as usize, rx, driver))
+    let (effective_depth, wake) = match &driver {
+        LinuxIoDriver::Uring(driver) => (driver.queue_depth(), SubmissionWake::new(driver.bell())),
+        LinuxIoDriver::Generic(_) => (queue_depth as usize, SubmissionWake::default()),
+    };
+    Ok((BackendLoop::new(effective_depth, rx, driver), wake))
 }
 
 #[cfg(test)]
@@ -110,6 +115,14 @@ mod tests {
     fn selects_uring_on_supported_host() {
         let driver = LinuxIoDriver::new(vec![tempfile::tempfile().unwrap().into()], 1);
         assert!(matches!(driver, Ok(LinuxIoDriver::Uring(_))));
+    }
+
+    #[test]
+    fn backend_clamps_queue_depth_to_reserved_uring_capacity() {
+        let (_tx, rx) = crate::io::sync::mpsc::channel();
+        let (mut backend, _wake) =
+            new_backend(vec![tempfile::tempfile().unwrap().into()], u32::MAX, rx).unwrap();
+        assert_eq!(backend.max_batch_ops(), 32_767);
     }
 
     #[test]

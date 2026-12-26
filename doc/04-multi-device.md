@@ -99,8 +99,10 @@ Array of Independent Disks).
      `io_uring_enter(0, 0, IORING_ENTER_GETEVENTS, NULL)` (`to_submit = 0`).
      Draining completions therefore never submits queued SQEs whose buffers may
      be dropped. `BackendLoop` parks on `receiver.recv()` when no I/O is in
-     flight, using zero idle CPU. It spins with `spin_loop()` and flushes
-     deferred task work only while kernel I/O is active.
+     flight and parks in `io_uring_enter(..., IORING_ENTER_GETEVENTS)` across
+     all non-empty queue depths (arming a one-shot `eventfd` poll wakeup
+     whenever free submission slots remain), burning zero spin CPU at both
+     `QD = 1` and saturated depths.
    - **Safe DMA drain and `flock` teardown:** On worker shutdown or unwind,
      `BackendLoop::drop` drains all kernel-submitted operations before dropping
      any `AlignedBuf` or `ReadOutput` pages. After `t4-io-worker` joins, the

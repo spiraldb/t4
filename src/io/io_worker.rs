@@ -16,6 +16,41 @@ use crate::io::file_system::OpenFile;
 #[cfg(any(unix, all(feature = "shuttle", any(test, t4_simulated))))]
 use crate::io::new_backend;
 
+cfg_if::cfg_if! {
+    if #[cfg(all(target_os = "linux", feature = "io-uring", not(all(feature = "shuttle", any(test, t4_simulated)))))] {
+        use super::io_uring::SubmissionBell;
+
+        #[cfg(test)]
+        impl IoWorker {
+            pub(super) fn submission_bell(&self) -> Arc<SubmissionBell> {
+                Arc::clone(self._thread.wake.0.as_ref().expect("io_uring driver"))
+            }
+        }
+
+        #[derive(Default)]
+        pub(super) struct SubmissionWake(Option<Arc<SubmissionBell>>);
+
+        impl SubmissionWake {
+            pub(super) fn new(bell: Arc<SubmissionBell>) -> Self {
+                Self(Some(bell))
+            }
+
+            fn notify(&self) {
+                if let Some(bell) = &self.0 {
+                    bell.notify();
+                }
+            }
+        }
+    } else {
+        #[derive(Default)]
+        struct SubmissionWake;
+
+        impl SubmissionWake {
+            fn notify(&self) {}
+        }
+    }
+}
+
 /// The last clone's drop joins the thread, so its files are closed once the drop returns.
 #[derive(Clone)]
 pub(crate) struct IoWorker {
@@ -71,6 +106,7 @@ impl Drop for UnlockOnDrop {
 /// `Drop` joins only when called from another thread; the worker closure's own `Arc<UnlockOnDrop>`
 /// keeps `flock`s held until `BackendLoop` finishes draining and drops.
 struct WorkerThread {
+    wake: SubmissionWake,
     thread: Option<JoinHandle<()>>,
     _unlock: Arc<UnlockOnDrop>,
     #[cfg(all(unix, test))]
@@ -81,6 +117,9 @@ struct WorkerThread {
 
 impl Drop for WorkerThread {
     fn drop(&mut self) {
+        // Every IoWorker drops its sender before its WorkerThread reference.
+        // Wake the kernel wait after disconnect and before the final join.
+        self.wake.notify();
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != thread::current().id()
         {
@@ -122,7 +161,14 @@ impl IoWorker {
         {
             let unlock_on_drop = UnlockOnDrop::share(&files)?;
             Self::start(queue_depth, unlock_on_drop, move |rx| {
-                new_backend(files, queue_depth.get(), rx)
+                let backend = new_backend(files, queue_depth.get(), rx)?;
+                #[cfg(not(all(
+                    target_os = "linux",
+                    feature = "io-uring",
+                    not(all(feature = "shuttle", any(test, t4_simulated)))
+                )))]
+                let backend = (backend, SubmissionWake);
+                Ok(backend)
             })
         }
         #[cfg(not(any(unix, all(feature = "shuttle", any(test, t4_simulated)))))]
@@ -151,6 +197,7 @@ impl IoWorker {
             read_waker: Arc::new(WakerRelay::inline()),
             sim: Some(notify),
             _thread: Arc::new(WorkerThread {
+                wake: Default::default(),
                 thread: None,
                 _unlock: Arc::new(UnlockOnDrop::default()),
                 #[cfg(all(unix, test))]
@@ -189,7 +236,9 @@ impl IoWorker {
     fn start<D: IoDriver>(
         queue_depth: NonZeroU32,
         unlock_on_drop: UnlockOnDrop,
-        backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<BackendLoop<D>> + Send + 'static,
+        backend: impl FnOnce(mpsc::Receiver<WorkerRequest>) -> Result<(BackendLoop<D>, SubmissionWake)>
+        + Send
+        + 'static,
     ) -> Result<Self> {
         struct CloseRelayOnDrop(Arc<WakerRelay>);
 
@@ -200,7 +249,7 @@ impl IoWorker {
         }
 
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
-        let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<SubmissionWake>>();
         let unlock = Arc::new(unlock_on_drop);
         let worker_unlock = Arc::clone(&unlock);
         let read_waker = Arc::new(WakerRelay::new("t4-io-waker"));
@@ -220,8 +269,8 @@ impl IoWorker {
                 let backend_waker = Arc::clone(&worker_waker);
                 let _close_waker = CloseRelayOnDrop(worker_waker);
                 let mut backend = match backend(rx) {
-                    Ok(backend) => {
-                        let _ = init_tx.send(Ok(()));
+                    Ok((backend, wake)) => {
+                        let _ = init_tx.send(Ok(wake));
                         backend
                     }
                     Err(err) => {
@@ -236,13 +285,14 @@ impl IoWorker {
             })?;
 
         match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(wake)) => Ok(Self {
                 tx,
                 queue_depth,
                 read_waker,
                 #[cfg(feature = "simulation")]
                 sim: None,
                 _thread: Arc::new(WorkerThread {
+                    wake,
                     thread: Some(thread),
                     _unlock: unlock,
                     #[cfg(all(unix, test))]
@@ -270,26 +320,30 @@ impl IoWorker {
             Ok(false) => return Err(Error::worker_disconnected()),
             Err(err) => return Err(Error::Io(err)),
         }
-        FileReadTask::submit(
+        let task = FileReadTask::submit(
             &self.tx,
             Some(Arc::clone(&self.read_waker)),
             #[cfg(feature = "simulation")]
             self.sim.clone(),
             buf,
             at,
-        )
+        )?;
+        self._thread.wake.notify();
+        Ok(task)
     }
 
     pub(crate) fn write(&self, writes: Vec<PageWrite>) -> Result<FileWriteTask> {
         if writes.is_empty() {
             return Ok(FileWriteTask::ready(Ok(())));
         }
-        FileWriteTask::submit(
+        let task = FileWriteTask::submit(
             &self.tx,
             #[cfg(feature = "simulation")]
             self.sim.clone(),
             writes,
-        )
+        )?;
+        self._thread.wake.notify();
+        Ok(task)
     }
 
     pub(crate) async fn read_exact_at(
@@ -679,13 +733,16 @@ mod test {
 
             let (dropped_tx, dropped_rx) = mpsc::channel();
             let worker = IoWorker::start(NonZero::new(4).unwrap(), unlock_on_drop, move |rx| {
-                Ok(BackendLoop::new(
-                    4,
-                    rx,
-                    FailingSubmitDriver {
-                        _file: file,
-                        dropped_tx: Some(dropped_tx),
-                    },
+                Ok((
+                    BackendLoop::new(
+                        4,
+                        rx,
+                        FailingSubmitDriver {
+                            _file: file,
+                            dropped_tx: Some(dropped_tx),
+                        },
+                    ),
+                    Default::default(),
                 ))
             })
             .unwrap();
@@ -804,15 +861,18 @@ mod test {
         let unlock = super::UnlockOnDrop::share(std::slice::from_ref(&file)).unwrap();
         let (release_tx, release_rx) = mpsc::channel();
         let worker = IoWorker::start(NonZero::new(2).unwrap(), unlock, move |rx| {
-            Ok(BackendLoop::new(
-                2,
-                rx,
-                GatedDriver {
-                    _file: file,
-                    inflight: None,
-                    completed: None,
-                    release_rx,
-                },
+            Ok((
+                BackendLoop::new(
+                    2,
+                    rx,
+                    GatedDriver {
+                        _file: file,
+                        inflight: None,
+                        completed: None,
+                        release_rx,
+                    },
+                ),
+                Default::default(),
             ))
         })
         .unwrap();
