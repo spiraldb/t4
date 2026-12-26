@@ -344,8 +344,8 @@ impl GetQueue {
         self.state()
             .active
             .iter()
-            .filter(|(active, _)| active.is_stalled())
-            .map(|(active, _)| active.cost)
+            .filter(|active| active.is_stalled())
+            .map(|active| active.cost)
             .sum()
     }
 
@@ -386,6 +386,8 @@ impl ActivePermit {
 struct ActiveGet {
     cost: u64,
     stalled_at: AtomicU64,
+    /// `0` until `start_stall_window` samples an already-running transfer (`progress >= 1`).
+    sampled_at: AtomicU64,
     progress: AtomicU64,
 }
 
@@ -394,6 +396,7 @@ impl ActiveGet {
         Self {
             cost,
             stalled_at: AtomicU64::new(0),
+            sampled_at: AtomicU64::new(0),
             progress: AtomicU64::new(1),
         }
     }
@@ -406,15 +409,21 @@ impl ActiveGet {
         self.progress.load(Ordering::Acquire)
     }
 
+    fn sample_window(&self) {
+        self.sampled_at.store(self.progress(), Ordering::Release);
+    }
+
     fn is_stalled(&self) -> bool {
         let stalled_at = self.stalled_at.load(Ordering::Acquire);
         stalled_at != 0 && self.progress() <= stalled_at
     }
 
-    /// Freezes this GET if it is not already stalled and its progress has not advanced since
-    /// `observed`. Freezing an already-finished `ActiveGet` is a harmless no-op.
-    fn freeze_if_unchanged(&self, observed: u64) -> bool {
-        if !self.is_stalled() && self.progress() == observed {
+    /// Freezes this GET if it was sampled at the start of the current window, is not already
+    /// stalled, and its progress has not advanced since. Transfers started mid-window have
+    /// `sampled_at == 0` and wait for the next window.
+    fn freeze_if_unchanged(&self) -> bool {
+        let observed = self.sampled_at.load(Ordering::Acquire);
+        if observed != 0 && !self.is_stalled() && self.progress() == observed {
             self.stalled_at.store(observed, Ordering::Release);
             true
         } else {
@@ -432,8 +441,7 @@ struct MergeKey {
 #[derive(Default)]
 struct QueueState {
     in_flight: u64,
-    // A GET that starts mid-window has no sample until the next window.
-    active: Vec<(Arc<ActiveGet>, Option<u64>)>,
+    active: Vec<Arc<ActiveGet>>,
     stall_window: u64,
     next: u64,
     /// A GET that left stays here until it reaches the front.
@@ -446,12 +454,12 @@ struct QueueState {
 impl QueueState {
     fn start_active(&mut self, cost: u64) -> Arc<ActiveGet> {
         let active = Arc::new(ActiveGet::new(cost));
-        self.active.push((Arc::clone(&active), None));
+        self.active.push(Arc::clone(&active));
         active
     }
 
     fn remove_active(&mut self, done: &Arc<ActiveGet>) {
-        if let Some(at) = self.active.iter().position(|(a, _)| Arc::ptr_eq(a, done)) {
+        if let Some(at) = self.active.iter().position(|a| Arc::ptr_eq(a, done)) {
             self.active.swap_remove(at);
         }
     }
@@ -460,17 +468,15 @@ impl QueueState {
     // can use its samples, so a late timer cannot freeze a new transfer.
     fn start_stall_window(&mut self) {
         self.stall_window += 1;
-        for (active, sample) in &mut self.active {
-            *sample = Some(active.progress());
+        for active in &self.active {
+            active.sample_window();
         }
     }
 
     fn freeze_stalled(&self) -> bool {
         let mut froze_any = false;
-        for (active, sample) in &self.active {
-            if let Some(observed) = sample {
-                froze_any |= active.freeze_if_unchanged(*observed);
-            }
+        for active in &self.active {
+            froze_any |= active.freeze_if_unchanged();
         }
         froze_any
     }
@@ -481,8 +487,8 @@ impl QueueState {
         }
         self.active
             .iter()
-            .filter(|(active, _)| !active.is_stalled())
-            .fold(self.in_flight, |sum, (active, _)| {
+            .filter(|active| !active.is_stalled())
+            .fold(self.in_flight, |sum, active| {
                 sum.saturating_add(active.cost)
             })
     }
