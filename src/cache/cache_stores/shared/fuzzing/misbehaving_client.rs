@@ -19,7 +19,7 @@ use crate::io::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// A connection the fuzzer scripts frame by frame. It tracks what it asked and what the owner
 /// answered only to land a shared file's true bytes; everything else it sends as told.
-pub(super) struct MisbehavingClient {
+pub(in crate::cache) struct MisbehavingClient {
     socket: FrameSocket,
     region: Option<std::sync::Arc<ClientRegion>>,
     /// Held to the end: no span the owner was lent is ever reused.
@@ -34,6 +34,25 @@ pub(super) struct MisbehavingClient {
 }
 
 impl MisbehavingClient {
+    pub(in crate::cache) const CACHE_FILE: &str = "cache";
+
+    /// The caller checks that the owner releases the region after the session ends.
+    pub(in crate::cache) fn play(
+        file_system: &FileSystem,
+        transport: &Transport,
+        hello: &FuzzedHello,
+        steps: &[FuzzedStep],
+        files: &SharedFiles,
+    ) -> impl Fn() -> bool + use<> {
+        let mut client = Self::connect(file_system, transport, hello);
+        for step in steps {
+            client.take(step, files);
+        }
+        client.fence();
+        let region = client.close();
+        move || region.as_ref().is_none_or(|region| !region.lent_to_owner())
+    }
+
     /// Never one of the script's calls, which are a `u8`'s.
     const PROBE: u64 = u64::MAX;
     /// A well-behaved step's calls start past the script's, so that they say whose read is answered.
@@ -47,11 +66,7 @@ impl MisbehavingClient {
     /// The rest of a fetch of a version the script made up may be GiBs.
     const MOST_LANDED: u64 = 4 << 20;
 
-    pub(super) fn connect(
-        file_system: &FileSystem,
-        transport: &Transport,
-        hello: &FuzzedHello,
-    ) -> Self {
+    fn connect(file_system: &FileSystem, transport: &Transport, hello: &FuzzedHello) -> Self {
         let cache_file = Self::cache_file(file_system, true);
         let file = cache_file.identity().expect("the cache file's identity");
         let address = OwnerAddress::of(file, transport).expect("the owner's address");
@@ -87,7 +102,7 @@ impl MisbehavingClient {
         client
     }
 
-    pub(super) fn take(&mut self, step: &FuzzedStep, files: &SharedFiles) {
+    fn take(&mut self, step: &FuzzedStep, files: &SharedFiles) {
         self.take_heard();
         match step {
             FuzzedStep::StartRead {
@@ -282,7 +297,7 @@ impl MisbehavingClient {
     /// first has come by the second's, as the owner answers a probe as it takes it, and a read's
     /// frames in the same pass. A stream cut mid-frame would take the probe in, so it isn't
     /// probed.
-    pub(super) fn fence(&mut self) {
+    fn fence(&mut self) {
         if !self.stream.at_frame_boundary() {
             return;
         }
@@ -308,7 +323,7 @@ impl MisbehavingClient {
     }
 
     /// Kills the connection, mid-frame or not, and hands back its region, if it has one.
-    pub(super) fn close(mut self) -> Option<std::sync::Arc<ClientRegion>> {
+    fn close(mut self) -> Option<std::sync::Arc<ClientRegion>> {
         self.take_heard();
         self.socket.shut_down();
         if let Some(listener) = self.listener.take() {
@@ -336,7 +351,7 @@ impl MisbehavingClient {
     }
 
     fn cache_file(file_system: &FileSystem, writable: bool) -> OpenFile {
-        let path = Path::new(super::FuzzedSession::CACHE_FILE);
+        let path = Path::new(Self::CACHE_FILE);
         (file_system.open_existing(path, writable)).expect("the owner's cache file")
     }
 

@@ -19,18 +19,11 @@ mod client;
     feature = "object-store",
     any(test, all(feature = "__fuzz", t4_simulated))
 ))]
-mod fuzzing;
+pub(in crate::cache) mod fuzzing;
 mod owner;
 mod protocol;
 mod spin_wait;
 
-#[cfg(all(
-    feature = "__fuzz",
-    feature = "shuttle",
-    feature = "object-store",
-    t4_simulated
-))]
-pub use fuzzing::{FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep};
 #[cfg(feature = "__fuzz")]
 pub use protocol::FuzzedFrame;
 
@@ -223,7 +216,7 @@ impl SharedCacheStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         #[cfg(feature = "object-store")]
-        ret.flush_pending_to(&owner);
+        owner.flush_retirements(&mut ret);
         let mut client = self.client.write().unwrap_or_else(PoisonError::into_inner);
         let previous = client.replace(owner);
         drop(client);
@@ -313,7 +306,7 @@ impl SharedCacheStore {
                 .filter(|owner| !owner.owner_gone())
                 .cloned();
             if let Some(owner) = &live_owner {
-                ret.try_flush_eager(owner, &frame);
+                owner.try_flush_retirement(&mut ret, &frame);
             }
         }
         drop(ret);
@@ -402,13 +395,12 @@ impl ClientRetirements {
         })
     }
 
-    fn try_flush_eager(&mut self, owner: &OwnerConnection, frame: &protocol::ClientFrame) {
-        let connection = owner.number();
+    fn try_flush_eager(&mut self, connection: u64, send: impl FnOnce() -> bool) {
         let expected = RetirementReceipt {
             connection,
             generation: self.generation - 1,
         };
-        if self.flushed == Some(expected) && owner.try_tell_uncongested(frame) {
+        if self.flushed == Some(expected) && send() {
             self.flushed = Some(RetirementReceipt {
                 connection,
                 generation: self.generation,
@@ -416,8 +408,11 @@ impl ClientRetirements {
         }
     }
 
-    fn flush_pending_to(&mut self, owner: &OwnerConnection) -> Option<RetirementReceipt> {
-        let connection = owner.number();
+    fn flush_pending_to(
+        &mut self,
+        connection: u64,
+        send: impl FnOnce(Vec<u8>),
+    ) -> Option<RetirementReceipt> {
         if self
             .flushed
             .is_some_and(|last| last.connection > connection)
@@ -433,16 +428,15 @@ impl ClientRetirements {
                 .flushed
                 .filter(|last| last.connection == connection)
                 .map_or(0, |last| last.generation);
-            self.replay_since(owner, since);
+            send(self.replay_since(since));
             self.flushed = Some(receipt);
         }
         (!self.is_empty()).then_some(receipt)
     }
 
-    fn replay_since(&self, owner: &OwnerConnection, since: u64) {
+    fn replay_since(&self, since: u64) -> Vec<u8> {
         if self.overflowed_at_gen.is_some_and(|at| at > since) {
-            owner.forget_all_paths();
-            return;
+            return protocol::ClientFrame::ForgetAllPaths.encode();
         }
         let mut wire = Vec::new();
         for (path, (entry_gen, scope)) in &self.paths {
@@ -455,12 +449,11 @@ impl ClientRetirements {
             }
             .encode();
             if wire.len() + encoded.len() > Self::MAX_COALESCED_REPLAY_BYTES {
-                owner.forget_all_paths();
-                return;
+                return protocol::ClientFrame::ForgetAllPaths.encode();
             }
             wire.extend_from_slice(&encoded);
         }
-        owner.tell_encoded(wire);
+        wire
     }
 
     fn confirm(&mut self, receipt: RetirementReceipt) {
@@ -607,6 +600,64 @@ impl CacheStore for SharedCacheStore {
 #[cfg(all(test, feature = "object-store"))]
 #[allow(dead_code, unused_imports)] // Platform tests use only the handshake fixtures.
 mod tests;
+
+#[cfg(all(test, feature = "object-store"))]
+mod retirement_unit_tests {
+    use super::*;
+    use crate::cache::storage::PathRetirement;
+
+    #[test]
+    fn failed_eager_flush_prevents_later_eager_flush_from_skipping_unsent_generation() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let retirements = ClientRetirements::new(16);
+            let mut retirements = retirements.lock().unwrap();
+            assert!(retirements.record_path(b"a", PathRetirement::All).is_some());
+            retirements.try_flush_eager(1, || false);
+
+            assert!(retirements.record_path(b"b", PathRetirement::All).is_some());
+            let mut second_sent = false;
+            retirements.try_flush_eager(1, || {
+                second_sent = true;
+                true
+            });
+            assert!(
+                !second_sent,
+                "later eager flush must not mark generation 2 flushed while generation 1 is unsent"
+            );
+
+            let mut replayed = Vec::new();
+            let receipt = retirements
+                .flush_pending_to(1, |wire| replayed = wire)
+                .expect("both generations remain pending");
+            assert!(replayed.windows(1).any(|w| w == b"a"));
+            assert!(replayed.windows(1).any(|w| w == b"b"));
+            retirements.confirm(receipt);
+            assert!(retirements.is_empty());
+        });
+    }
+
+    #[test]
+    fn oversize_coalesced_replay_falls_back_to_forget_all_paths() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let retirements = ClientRetirements::new(16_384);
+            let mut retirements = retirements.lock().unwrap();
+            for idx in 0..8_500usize {
+                let path = format!("p/{idx:05}/{}", "x".repeat(1000));
+                assert!(
+                    retirements
+                        .record_path(path.as_bytes(), PathRetirement::All)
+                        .is_some()
+                );
+            }
+            assert!(
+                retirements.overflowed_at_gen.is_none(),
+                "8,500 entries stay below the 16,384-path capacity so byte cap is what triggers"
+            );
+            let wire = retirements.replay_since(0);
+            assert_eq!(wire, protocol::ClientFrame::ForgetAllPaths.encode());
+        });
+    }
+}
 
 #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 pub(in crate::cache) use protocol::Transport as TestTransport;

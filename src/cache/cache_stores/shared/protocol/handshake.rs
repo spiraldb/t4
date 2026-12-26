@@ -101,7 +101,7 @@ impl Hello {
                 socket,
                 &[IoSlice::new(frame)],
                 &mut control,
-                FrameSocket::SEND_FLAGS,
+                super::ShutdownWake::SEND_FLAGS,
             )?;
             socket.send(&frame[sent..])
         }

@@ -12,7 +12,7 @@ use super::{
     BoxedRoundEnd, CacheStore, CacheStoreFetch, FileVersionKey, ReadRound, RoundEnd, RoundFetches,
     ServedOutput, VersionIdSource,
 };
-use crate::cache::network::Sleep;
+use crate::cache::Sleep;
 use crate::cache::policy::{
     ClockPolicy, PlacementPolicy, ReadIntent, ReadPlan, ReadPolicy, TierSizes,
 };

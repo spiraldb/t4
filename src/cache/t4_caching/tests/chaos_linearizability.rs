@@ -1507,7 +1507,7 @@ impl ChaosWorkload {
                     "shared client did not take over cache ownership within 400 attempts"
                 );
                 #[cfg(feature = "shuttle")]
-                transport.clock().advance(Duration::from_millis(50));
+                transport.advance_clock(Duration::from_millis(50));
                 #[cfg(not(feature = "shuttle"))]
                 if client.cache_store().owned().is_none() {
                     std::thread::sleep(Duration::from_millis(5));

@@ -73,7 +73,7 @@ fn the_reader_confirms_only_the_generation_before_the_answered_call() {
         {
             let mut pending = outbox.lock().unwrap();
             let frame = pending.record_path(b"second", PathRetirement::All).unwrap();
-            pending.try_flush_eager(&connection, &frame);
+            connection.try_flush_retirement(&mut pending, &frame);
             assert_eq!(
                 pending.flushed,
                 Some(RetirementReceipt {
@@ -1185,14 +1185,16 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
             .unwrap()
             .record_path(b"stale-check", PathRetirement::All)
             .unwrap();
-        let receipt2 = outbox.lock().unwrap().flush_pending_to(&conn2).unwrap();
+        let receipt2 = conn2
+            .flush_retirements(&mut outbox.lock().unwrap())
+            .unwrap();
         assert_eq!(receipt2.connection, 2);
         assert!(matches!(
             next_frame(&mut req2),
             ClientFrame::ForgetPath { .. }
         ));
         // An older connection must neither reset `flushed` nor confirm `conn2`'s generation.
-        assert_eq!(outbox.lock().unwrap().flush_pending_to(&conn1), None);
+        assert_eq!(conn1.flush_retirements(&mut outbox.lock().unwrap()), None);
         outbox.lock().unwrap().confirm(RetirementReceipt {
             connection: 1,
             generation: receipt2.generation,

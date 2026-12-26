@@ -1884,11 +1884,9 @@ fn a_silent_hello_expires_only_when_the_test_advances_time() {
         });
         wait_until(|| transport.clock().timers_waiting() == 1);
         assert!(result.try_recv().is_err());
-        transport
-            .clock()
-            .advance(Hello::WAIT - Duration::from_nanos(1));
+        transport.advance_clock(Hello::WAIT - Duration::from_nanos(1));
         assert!(result.try_recv().is_err());
-        transport.clock().advance(Duration::from_nanos(1));
+        transport.advance_clock(Duration::from_nanos(1));
         assert!(result.recv().unwrap());
         serving.join().unwrap();
         drop(client);

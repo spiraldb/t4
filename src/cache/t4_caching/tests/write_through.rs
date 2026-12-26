@@ -2,15 +2,11 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Waker};
 
-use futures_util::future::{BoxFuture, try_join_all};
+use futures_util::future::try_join_all;
 use object_store::PutMode;
 
 use super::*;
-use crate::cache::cache_stores::{CacheStore, ReadRound};
-use crate::cache::policy::ReadPolicy;
-use crate::cache::storage::FileVersion;
 use crate::cache::t4_caching::write_staging::WriteStagingBudget;
-use crate::io::error::Result as CacheResult;
 use crate::io::test_schedule::TestSchedule;
 
 /// Wraps [`CountingStore`] to let tests control individual `put_part` completion ordering and
@@ -192,138 +188,6 @@ impl ObjectStore for ScriptedMultipartStore {
         options: CopyOptions,
     ) -> object_store::Result<()> {
         self.inner.copy_opts(from, to, options).await
-    }
-}
-
-/// Wraps a [`CacheStore`] so tests can deterministically suspend `admit_written_version` after
-/// remote commit, or pause before/after inner block admission to test concurrent invalidations.
-pub(super) struct SuspendingAdmitStore {
-    inner: Arc<dyn CacheStore>,
-    before_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    suspend_next: AtomicBool,
-    gate: Mutex<Option<Arc<ManualGate>>>,
-    after_gate: Mutex<Option<Arc<ManualGate>>>,
-    entered: AtomicBool,
-    after_entered: AtomicBool,
-}
-
-impl SuspendingAdmitStore {
-    pub(super) fn new(inner: Arc<dyn CacheStore>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            before_sync: Mutex::new(None),
-            suspend_next: AtomicBool::new(false),
-            gate: Mutex::new(None),
-            after_gate: Mutex::new(None),
-            entered: AtomicBool::new(false),
-            after_entered: AtomicBool::new(false),
-        })
-    }
-
-    fn arm_suspend(&self) {
-        self.entered.store(false, Ordering::Release);
-        self.after_entered.store(false, Ordering::Release);
-        self.suspend_next.store(true, Ordering::Release);
-    }
-
-    pub(super) fn arm_split_gates(&self) -> (Arc<ManualGate>, Arc<ManualGate>) {
-        let before = Arc::new(ManualGate::default());
-        let after = Arc::new(ManualGate::default());
-        self.entered.store(false, Ordering::Release);
-        self.after_entered.store(false, Ordering::Release);
-        *self.gate.lock().unwrap() = Some(Arc::clone(&before));
-        *self.after_gate.lock().unwrap() = Some(Arc::clone(&after));
-        (before, after)
-    }
-
-    pub(super) fn entered(&self) -> bool {
-        self.entered.load(Ordering::Acquire)
-    }
-
-    pub(super) fn after_entered(&self) -> bool {
-        self.after_entered.load(Ordering::Acquire)
-    }
-}
-
-impl CacheStore for SuspendingAdmitStore {
-    fn local_cache(&self) -> Option<&crate::cache::storage::ObjectCache> {
-        self.inner.local_cache()
-    }
-
-    fn start_read<'s>(
-        &'s self,
-        path: &'s [u8],
-        e_tag: &'s str,
-        size: u64,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-        reads: &'s dyn ReadPolicy,
-    ) -> BoxFuture<'s, CacheResult<Option<Box<dyn ReadRound<'s> + 's>>>> {
-        self.inner
-            .start_read(path, e_tag, size, range, intent, reads)
-    }
-
-    fn admit_written_version<'s>(
-        &'s self,
-        path: &'s [u8],
-        version: FileVersion,
-        pieces: &'s [Bytes],
-    ) -> BoxFuture<'s, ()> {
-        if self.suspend_next.swap(false, Ordering::AcqRel) {
-            return Box::pin(async move {
-                self.entered.store(true, Ordering::Release);
-                pending::<()>().await;
-            });
-        }
-        let before_gate = self.gate.lock().unwrap().take();
-        let after_gate = self.after_gate.lock().unwrap().take();
-        if before_gate.is_some() || after_gate.is_some() {
-            return Box::pin(async move {
-                self.entered.store(true, Ordering::Release);
-                if let Some(gate) = before_gate {
-                    gate.wait().await;
-                }
-                self.inner
-                    .admit_written_version(path, version, pieces)
-                    .await;
-                if let Some(gate) = after_gate {
-                    self.after_entered.store(true, Ordering::Release);
-                    gate.wait().await;
-                }
-            });
-        }
-        self.inner.admit_written_version(path, version, pieces)
-    }
-
-    fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
-        self.inner.known_size(path)
-    }
-
-    fn is_local_owner(&self) -> bool {
-        self.inner.is_local_owner()
-    }
-
-    fn forget_path(&self, path: &[u8], scope: crate::cache::storage::PathRetirement<'_>) {
-        self.inner.forget_path(path, scope);
-    }
-
-    fn forget_all_paths(&self) {
-        self.inner.forget_all_paths();
-    }
-
-    fn sync_forgets(&self) -> BoxFuture<'_, ()> {
-        if let Some(switch) = self.before_sync.lock().unwrap().take() {
-            switch();
-        }
-        self.inner.sync_forgets()
-    }
-
-    fn shutdown(&self) -> BoxFuture<'_, crate::Result<()>> {
-        self.inner.shutdown()
-    }
-
-    fn owned(&self) -> Option<&crate::cache::storage::ObjectCache> {
-        self.inner.owned()
     }
 }
 
@@ -770,9 +634,7 @@ fn cancelling_put_opts_and_complete_mid_admit_written_invalidates_known_files() 
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let base = dir.builder(&inner).with_write_through().build().unwrap();
-        let suspending = SuspendingAdmitStore::new(base.cache_store());
-        let store = base.with_cache_store(Arc::clone(&suspending) as Arc<dyn CacheStore>);
+        let store = dir.builder(&inner).with_write_through().build().unwrap();
 
         let path = Path::from("cancel-mid-admit");
         let v1 = file_bytes(64 * 1024, 15);
@@ -784,12 +646,12 @@ fn cancelling_put_opts_and_complete_mid_admit_written_invalidates_known_files() 
         assert_eq!(get_range(&store, &path, 0..v1.len() as u64), v1);
 
         // 1. Cancel `put_opts` while `admit_written` is suspended.
-        suspending.arm_suspend();
+        let (before, _) = store.pause_next_admission();
         {
             let mut fut = pin!(store.put_opts(&path, v2.clone().into(), PutOptions::default()));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(fut.as_mut().poll(&mut cx).is_pending());
-            assert!(suspending.entered());
+            assert!(before.has_waiter());
             assert_eq!(store.staged_bytes(), v2.len() as u64);
             // KnownFiles was ALREADY invalidated before `admit_written.await` even while pending.
             assert_eq!(get_range(&store, &path, 0..v2.len() as u64), v2);
@@ -801,12 +663,12 @@ fn cancelling_put_opts_and_complete_mid_admit_written_invalidates_known_files() 
         // 2. Cancel multipart `complete` while `admit_written` is suspended.
         let mut upload = block_on(store.put_multipart(&path)).unwrap();
         block_on(upload.put_part(v3.clone().into())).unwrap();
-        suspending.arm_suspend();
+        let (before, _) = store.pause_next_admission();
         {
             let mut fut = pin!(upload.complete());
             let mut cx = Context::from_waker(Waker::noop());
             assert!(fut.as_mut().poll(&mut cx).is_pending());
-            assert!(suspending.entered());
+            assert!(before.has_waiter());
             assert_eq!(store.staged_bytes(), v3.len() as u64);
             assert_eq!(get_range(&store, &path, 0..v3.len() as u64), v3);
         }
@@ -1223,26 +1085,22 @@ fn reconnect_before_barrier_replays_forgets_to_the_new_owner() {
         let first = build();
         let client = build();
         let connection = client.cache_store().owner_connection().unwrap();
-        let proxy = SuspendingAdmitStore::new(client.cache_store());
-        let store: Arc<dyn CacheStore> = proxy.clone();
-        let known = KnownFiles::new(std::num::NonZeroUsize::MIN, Arc::downgrade(&store));
-        let (send, receive) = mpsc::channel();
-        *proxy.before_sync.lock().unwrap() = Some(Box::new(move || {
-            drop(first);
-            wait_until(|| connection.owner_gone(), "old owner disconnects");
-            let second = build();
-            block_on(second.cache_store().local_cache().unwrap().admit_written(
-                b"path",
-                "v1",
-                64,
-                &[file_bytes(64, 101)],
-            ));
-            assert_eq!(block_on(second.known_size(&Path::from("path"))), Some(64));
-            send.send(second).unwrap();
-        }));
+        let known = KnownFiles::new(
+            std::num::NonZeroUsize::MIN,
+            Arc::downgrade(&client.cache_store()),
+        );
         known.forget_path(&Path::from("path"));
+        drop(first);
+        wait_until(|| connection.owner_gone(), "old owner disconnects");
+        let second = build();
+        block_on(second.cache_store().local_cache().unwrap().admit_written(
+            b"path",
+            "v1",
+            64,
+            &[file_bytes(64, 101)],
+        ));
+        assert_eq!(block_on(second.known_size(&Path::from("path"))), Some(64));
         block_on(known.sync_forgets());
-        let second = receive.recv().unwrap();
         assert_eq!(block_on(second.known_size(&Path::from("path"))), None);
     });
 }

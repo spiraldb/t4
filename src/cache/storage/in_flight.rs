@@ -10,7 +10,7 @@ use futures_util::future::BoxFuture;
 
 use super::index::Location;
 use crate::cache::BlockKey;
-use crate::cache::network::Sleep;
+use crate::cache::Sleep;
 use crate::cache::policy::Admit;
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 use crate::io::time::Clock;

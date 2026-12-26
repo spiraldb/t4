@@ -6,6 +6,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 
 use super::{Cache, CacheBuilder};
+use crate::cache::CachePath;
 use crate::cache::network::{RangeReader, RemoteByteStream, RemoteError, RemoteResult};
 use crate::cache::policy::ReadIntent;
 use crate::cache::storage::{FileVersion, PathTable, VersionHint};
@@ -61,11 +62,9 @@ impl RemoteCache {
     /// bypass the cache and read straight from [`RemoteStorage`].
     pub fn open(&self, path: impl Into<String>, version: Option<String>, size: u64) -> RemoteFile {
         let path = path.into();
-        // The index, log and shared protocol preserve raw path bytes. No UTF-8
-        // path starts with 0xff, even for a version equal to the empty string.
         let immutable_key = version
             .is_none()
-            .then(|| [RemoteFile::IMMUTABLE_PREFIX, path.as_bytes()].concat());
+            .then(|| CachePath::encode_immutable(&path));
         RemoteFile {
             cache: self.clone(),
             path,
@@ -267,12 +266,6 @@ impl fmt::Debug for RemoteFile {
 }
 
 impl RemoteFile {
-    const IMMUTABLE_PREFIX: &[u8] = &[0xff];
-
-    pub(in crate::cache) fn policy_path(key: &[u8]) -> &[u8] {
-        key.strip_prefix(Self::IMMUTABLE_PREFIX).unwrap_or(key)
-    }
-
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -308,7 +301,7 @@ impl RemoteFile {
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
         let (path, tag) = self.key();
-        self.cache.inner.cache_store.try_read_memory(
+        self.cache.inner.try_read_memory(
             path,
             tag,
             self.size,

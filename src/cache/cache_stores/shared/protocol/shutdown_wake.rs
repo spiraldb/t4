@@ -1,4 +1,5 @@
-use super::FrameSocket;
+use rustix::event::Timespec;
+use rustix::net::SendFlags;
 
 #[derive(Default)]
 pub(in crate::cache::cache_stores::shared) struct ShutdownWake {
@@ -10,6 +11,12 @@ pub(in crate::cache::cache_stores::shared) struct ShutdownBell {
 }
 
 impl ShutdownWake {
+    /// On macOS, each socket disables `SIGPIPE` at creation.
+    #[cfg(not(target_vendor = "apple"))]
+    pub(super) const SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
+    #[cfg(target_vendor = "apple")]
+    pub(super) const SEND_FLAGS: SendFlags = SendFlags::empty();
+
     pub(in crate::cache::cache_stores::shared) fn pair() -> std::io::Result<(Self, ShutdownBell)> {
         let (notify, wait) = std::os::unix::net::UnixStream::pair()?;
         #[cfg(target_vendor = "apple")]
@@ -26,13 +33,17 @@ impl ShutdownWake {
 
     pub(in crate::cache::cache_stores::shared) fn wake(&mut self) {
         if let Some(notify) = self.notify.take() {
-            let _ = rustix::net::send(&notify, &[1], FrameSocket::SEND_FLAGS);
+            let _ = rustix::net::send(&notify, &[1], Self::SEND_FLAGS);
             drop(notify);
         }
     }
 }
 
 impl ShutdownBell {
+    pub(super) fn timespec(duration: std::time::Duration) -> Timespec {
+        duration.try_into().expect("duration fits")
+    }
+
     /// Return false on shutdown. On readiness or timeout, retry the nonblocking operation.
     /// No thread drains the bell, so one signal wakes both socket threads.
     pub(in crate::cache::cache_stores::shared) fn wait_to_retry(
@@ -62,7 +73,7 @@ impl ShutdownBell {
             &self.wait,
             rustix::event::PollFlags::IN,
         )];
-        let timeout = FrameSocket::timespec(duration);
+        let timeout = Self::timespec(duration);
         let _ = rustix::event::poll(&mut ready, Some(&timeout));
     }
 }

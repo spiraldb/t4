@@ -978,7 +978,7 @@ impl StalledClaimsScenario<'_> {
         );
         assert!(client_read.try_recv().is_err());
 
-        transport.clock().advance(Duration::from_millis(50));
+        transport.advance_clock(Duration::from_millis(50));
         assert_eq!(client_read.recv().unwrap(), *self.data);
         client_handle.join().unwrap();
         assert_eq!(clients.take_asked(), [bounded(0..len)]);
@@ -1049,7 +1049,7 @@ fn client_only_timeout_waits_under_unbounded_owner_then_governs_after_takeover()
             "the client registered on the unbounded owner's claim",
         );
 
-        transport.clock().advance(Duration::from_millis(200));
+        transport.advance_clock(Duration::from_millis(200));
         for _ in 0..8 {
             thread::yield_now();
         }
@@ -1072,7 +1072,7 @@ fn client_only_timeout_waits_under_unbounded_owner_then_governs_after_takeover()
         drop(owner);
         wait_until(
             || {
-                transport.clock().advance(Duration::from_millis(10));
+                transport.advance_clock(Duration::from_millis(10));
                 assert_eq!(read_listed(&client, &clients_meta, 0..MIB), data1);
                 owns(&client)
             },
@@ -1123,7 +1123,7 @@ fn client_only_timeout_waits_under_unbounded_owner_then_governs_after_takeover()
         );
         assert!(second_read.try_recv().is_err());
 
-        transport.clock().advance(Duration::from_millis(50));
+        transport.advance_clock(Duration::from_millis(50));
         assert_eq!(second_read.recv().unwrap(), data2);
         second_handle.join().unwrap();
         assert_eq!(second_clients.take_asked(), [bounded(0..MIB)]);

@@ -6,9 +6,9 @@ use std::ops::Range;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 use futures_util::{Stream, TryStreamExt};
 
+use super::Sleep;
 use super::policy::ReadPolicy;
 use super::read_output::ReadOutput;
 use crate::io::sync::Arc;
@@ -17,9 +17,6 @@ mod get;
 mod get_queue;
 
 use get_queue::GetQueue;
-
-/// The caller's runtime's timer: t4 has no runtime of its own.
-pub(in crate::cache) type Sleep = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
 
 #[derive(Clone)]
 pub(super) struct Network {
