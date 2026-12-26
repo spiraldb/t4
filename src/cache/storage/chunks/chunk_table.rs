@@ -184,7 +184,7 @@ impl ChunkTable {
     /// concurrent eviction must still hold a [`ChunkPin`] (`READERS >= 1`) so `chunk` cannot be
     /// freed and republished meanwhile.
     pub(in crate::cache::storage) fn is_published(&self, chunk: ChunkId) -> bool {
-        // SeqCst fence + Acquire: pairs with `unpublish`'s SeqCst fence so an `insert_if_absent`
+        // SeqCst fence + Acquire: pairs with `unpublish`'s SeqCst fence so `BlockTable::install`
         // followed by `is_published` cannot miss `!PUBLISHED` when a concurrent `unpublish`
         // followed by `BlockTable::remove_if` saw no entry (including an empty-root Acquire load).
         fence(Ordering::SeqCst);
@@ -220,7 +220,7 @@ impl ChunkTable {
 
     fn unpublish(&self, chunk: ChunkId) -> bool {
         // AcqRel + SeqCst fence: pairs with `is_published` so `unpublish` -> `remove_if` and
-        // `insert_if_absent` -> `is_published` establish Dekker ordering across `BlockTable`.
+        // `BlockTable::install` -> `is_published` establish Dekker ordering across `BlockTable`.
         let state = self
             .slot(chunk)
             .state
@@ -405,7 +405,6 @@ impl ChunkPin<'_> {
         }
     }
 
-    #[cfg(all(test, not(feature = "shuttle")))]
     pub(in crate::cache::storage) fn is_published(&self) -> bool {
         self.table.is_published(self.chunk)
     }

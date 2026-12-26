@@ -216,7 +216,6 @@ fn retire_racing_a_move_to_disk_leaves_no_retired_block() {
             cache
                 .tiers
                 .disk()
-                .pending
                 .enqueue(chunk, BlockKey::new(a.version().id(), 0));
             cache.wait_for_disk_writes();
         });
@@ -406,7 +405,6 @@ fn a_read_racing_a_move_to_disk_reads_its_bytes() {
                 cache
                     .tiers
                     .disk()
-                    .pending
                     .enqueue(chunk, BlockKey::new(a.version().id(), 0))
             );
             cache.wait_for_disk_writes();
@@ -429,7 +427,6 @@ fn a_move_racing_an_eviction_from_memory_keeps_the_tiers_in_step() {
                 cache
                     .tiers
                     .disk()
-                    .pending
                     .enqueue(chunk, BlockKey::new(a.version().id(), 0))
             );
             cache.wait_for_disk_writes();
@@ -460,7 +457,6 @@ fn concurrent_requests_to_move_one_block_leave_one_disk_copy() {
                     cache
                         .tiers
                         .disk()
-                        .pending
                         .enqueue(chunk, BlockKey::new(a.version().id(), 0))
                 );
                 cache.wait_for_disk_writes();
@@ -469,7 +465,7 @@ fn concurrent_requests_to_move_one_block_leave_one_disk_copy() {
         assert!(disk_chunk(&cache, &a).is_some());
         cache.check_at_rest().unwrap();
         assert_eq!(
-            cache.tiers.disk().files.chunks().free_count(),
+            cache.tiers.disk().files.free_chunk_count(),
             1,
             "one copy on disk"
         );
@@ -494,7 +490,6 @@ fn concurrent_requests_to_move_distinct_blocks_use_distinct_disk_chunks() {
                             cache
                                 .tiers
                                 .disk()
-                                .pending
                                 .enqueue(chunk, BlockKey::new(file.version().id(), 0))
                         );
                         cache.wait_for_disk_writes();
@@ -508,7 +503,7 @@ fn concurrent_requests_to_move_distinct_blocks_use_distinct_disk_chunks() {
         assert!(!read_fetching(&cache, &a, false));
         assert!(!read_fetching(&cache, &b, false));
         cache.check_at_rest().unwrap();
-        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 0);
+        assert_eq!(cache.tiers.disk().files.free_chunk_count(), 0);
     });
 }
 
@@ -584,7 +579,6 @@ fn fills_and_moves_race_eviction_and_reuse_of_both_single_chunk_tiers() {
             cache
                 .tiers
                 .disk()
-                .pending
                 .enqueue(chunk, BlockKey::new(a.version().id(), 0))
         );
         join_all([
@@ -623,7 +617,7 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
             cache
                 .tiers
                 .write_disk_batch(vec![super::disk_writer::PendingWrite::Victim(
-                    super::disk_writer::Victim::new(&cache.tiers, chunk_a, key_a)
+                    super::publication::Victim::new(&cache.tiers, chunk_a, key_a)
                 )])
                 .now_or_never()
                 .is_none()
@@ -638,13 +632,13 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
         );
         assert!(cache.tiers.memory.allocate().is_none());
         assert_eq!(
-            cache.tiers.disk().files.chunks().free_count(),
+            cache.tiers.disk().files.free_chunk_count(),
             0,
             "the I/O still holds its destination"
         );
         assert!(cache.tiers.allocate_disk().is_none());
 
-        assert!(cache.tiers.disk().pending.enqueue(chunk_b, key_b));
+        assert!(cache.tiers.disk().enqueue(chunk_b, key_b));
         cache.wait_for_disk_writes();
         assert_eq!(memory_chunk(&cache, &b), Some(chunk_b));
         assert_eq!(
@@ -653,7 +647,7 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
         );
         pause.resume();
         let mut waits = 0;
-        while cache.tiers.disk().files.chunks().free_count() != 1
+        while cache.tiers.disk().files.free_chunk_count() != 1
             || cache.tiers.memory.free_count() != 1
         {
             waits += 1;
@@ -661,7 +655,7 @@ fn a_dropped_batch_keeps_its_chunks_until_its_io_completes() {
             thread::yield_now();
         }
         assert_eq!(policy.pick_memory_victims(1).len(), 1);
-        assert!(cache.tiers.disk().pending.enqueue(chunk_b, key_b));
+        assert!(cache.tiers.disk().enqueue(chunk_b, key_b));
         cache.wait_for_disk_writes();
         assert!(!read_fetching(&cache, &b, false));
         assert!(disk_chunk(&cache, &b).is_some());
@@ -784,7 +778,7 @@ fn two_promotions_of_one_block_leave_one_copy() {
         join_all((0..2).map(|_| spawn(&cache, move |cache| read(cache, &a, false))));
         cache.check_at_rest().unwrap();
         assert!(memory_chunk(&cache, &a).is_some());
-        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 1);
+        assert_eq!(cache.tiers.disk().files.free_chunk_count(), 1);
     });
 }
 
@@ -889,7 +883,7 @@ fn fills_bound_for_disk_land_beside_a_one_chunk_memory_until_the_queue_is_full()
         for (_, file) in &files {
             assert!(disk_chunk(&cache, file).is_some());
         }
-        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 32 - 18);
+        assert_eq!(cache.tiers.disk().files.free_chunk_count(), 32 - 18);
         cache.check_at_rest().unwrap();
     });
 }
@@ -1020,7 +1014,7 @@ fn concurrent_memory_fills_fall_back_to_disk_without_dropping_blocks() {
         cache.check_at_rest().unwrap();
 
         let cached_chunks = (2 - cache.tiers.memory.free_count())
-            + (8 - cache.tiers.disk().files.chunks().free_count());
+            + (8 - cache.tiers.disk().files.free_chunk_count());
         assert_eq!(cached_chunks, 6, "each block cached once, none dropped");
         for file in files {
             assert!(!read_fetching(&cache, &file, false), "hit on pass 2");
@@ -1083,7 +1077,7 @@ fn concurrent_same_block_fills_racing_memory_eviction_cache_once() {
         assert!(disk_chunk(&cache, &b).is_some());
         assert_eq!(cache.tiers.memory.free_count(), 1);
         assert_eq!(
-            cache.tiers.disk().files.chunks().free_count(),
+            cache.tiers.disk().files.free_chunk_count(),
             2,
             "a and b each admitted once, no double-caching"
         );
@@ -1198,7 +1192,7 @@ fn memory_fallback_to_disk_serves_reads_while_queued_and_caches_once() {
         assert!(disk_chunk(&cache, &a).is_some());
         assert!(disk_chunk(&cache, &b).is_some());
         assert_eq!(cache.tiers.memory.free_count(), 1);
-        assert_eq!(cache.tiers.disk().files.chunks().free_count(), 2);
+        assert_eq!(cache.tiers.disk().files.free_chunk_count(), 2);
         assert!(!read_fetching(&cache, &a, false));
         assert!(!read_fetching(&cache, &b, false));
         cache.check_at_rest().unwrap();
@@ -1254,7 +1248,7 @@ fn concurrent_bypass_and_caching_reads_agree_with_file_bytes() {
             }),
             spawn(&cache, move |cache| read(cache, &b, true)),
         ]);
-        cache.tiers.disk().pending.wait_for_idle();
+        cache.tiers.disk().wait_for_idle();
         cache.check_at_rest().unwrap();
     });
 }
@@ -1629,7 +1623,6 @@ fn multi_block_try_read_resident_block_serves_ram_hits_aligned_and_bails_on_evic
             let _ = cache
                 .tiers
                 .disk()
-                .pending
                 .enqueue(chunk0, BlockKey::new(file.version().id(), 0));
             cache.wait_for_disk_writes();
         });

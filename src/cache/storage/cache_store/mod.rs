@@ -8,20 +8,23 @@ use std::time::Duration;
 use super::disk::CacheFiles;
 use super::in_flight::InFlight;
 use super::index::{
-    BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, RetiredVersions,
-    UncacheableObject,
+    BlockTable, FileVersion, Location, PathRetirement, PathTable, PlannedBlock, ReadPlan,
+    RetiredVersions, UncacheableObject,
 };
 use super::memory::MemoryPool;
-use crate::cache::FileVersionId;
-use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy};
+#[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
+use super::persistence::LogBase;
+use super::persistence::VersionOnDisk;
+use crate::cache::policy::{PlacementPolicy, ReadIntent, ReadPolicy, Tier};
 #[cfg(unix)]
 use crate::cache::read_output::ReadOutput;
+use crate::cache::{BlockKey, FileVersionId};
 use crate::io::error::Result;
 #[cfg(unix)]
 use crate::io::file_system::FileIdentity;
 use crate::io::sync::atomic::{AtomicBool, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
-use disk_writer::{DiskWriter, PendingDisk};
+use disk_writer::{DiskTier, DiskWriter};
 
 #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
 mod at_rest;
@@ -35,12 +38,10 @@ mod fuzzing;
 mod locate;
 mod located_run;
 mod partial_read;
-mod restart;
+mod publication;
 mod tier_work;
 mod write_through;
 
-#[cfg(all(feature = "__fuzz", feature = "object-store"))]
-pub use at_rest::VersionBytes;
 pub(in crate::cache) use fill::FetchedBlocks;
 #[cfg(all(unix, feature = "__fuzz"))]
 pub use fuzzing::{FuzzedLogBase, FuzzedLogEntry, FuzzedLogRecords, FuzzedVersion};
@@ -70,16 +71,11 @@ struct Tiers {
     placement: Arc<dyn PlacementPolicy>,
 }
 
-struct DiskTier {
-    files: CacheFiles,
-    pending: Arc<PendingDisk>,
-}
-
 impl ObjectCache {
     #[cfg(any(all(unix, test), all(test, feature = "shuttle"), feature = "__fuzz"))]
     pub(in crate::cache) fn wait_for_disk_writes(&self) {
         if let Some(disk) = &self.tiers.disk {
-            disk.pending.wait_for_idle();
+            disk.wait_for_idle();
         }
     }
 
@@ -136,11 +132,7 @@ impl ObjectCache {
         self.tiers
             .disk
             .as_ref()
-            .and_then(|disk| disk.files.log())
-            .map_or(
-                (0, 0),
-                super::persistence::PersistenceLog::pending_metadata_counts,
-            )
+            .map_or((0, 0), |disk| disk.files.pending_log_metadata_counts())
     }
 
     #[cfg(any(all(test, feature = "shuttle"), all(unix, feature = "__fuzz")))]
@@ -179,31 +171,30 @@ impl ObjectCache {
         }
         let disk_chunks = disk
             .as_ref()
-            .map_or(0, |files| files.chunks().chunk_count() as usize);
+            .map_or(0, |files| files.chunk_count() as usize);
         let max_paths = max_tracked_paths
             .unwrap_or_else(|| Self::default_tracked_paths(memory_chunks, disk_chunks));
-        if let Some(files) = &mut disk {
-            files.set_paths_capacity(max_paths);
-        }
-        let kept = disk.as_mut().and_then(CacheFiles::take_kept);
+        let paths = PathTable::with_capacity(max_paths);
+        let kept = disk
+            .as_mut()
+            .map(|files| files.restore_paths(&paths))
+            .unwrap_or_default();
         let tiers = Arc::new(Tiers {
-            paths: PathTable::with_capacity(max_paths),
+            paths,
             blocks: BlockTable::new(),
             memory: Arc::new(MemoryPool::new(memory_chunks)?),
-            disk: disk.map(|files| DiskTier {
-                pending: Arc::new(PendingDisk::new(
+            disk: disk.map(|files| {
+                DiskTier::new(
+                    files,
                     memory_chunks.get(),
-                    files.queue_depth(),
                     #[cfg(feature = "simulation")]
                     sim.as_ref().map(|(sim, _)| sim.clone()),
-                )),
-                files,
+                )
             }),
             retire_lock: Mutex::new(()),
             placement,
         });
-        // Start fallible `DiskWriter` before `tiers.restore(&kept)` calls `placement.on_admit`,
-        // so a spawn failure never mutates a retained `PlacementPolicy`.
+        // A failed writer start must leave the shared placement policy intact.
         let writer = if tiers.disk.is_some() {
             #[cfg(feature = "simulation")]
             let writer = match sim {
@@ -225,10 +216,50 @@ impl ObjectCache {
             in_flight: Arc::default(),
             writer,
         };
-        if let Some(kept) = kept {
-            cache.tiers.restore(&kept);
-        }
+        cache.tiers.restore_blocks(&kept);
         Ok(cache)
+    }
+
+    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
+    pub(in crate::cache) fn replay_log(
+        log: &std::path::Path,
+        first: &std::path::Path,
+        chunks: u32,
+    ) -> Option<LogBase> {
+        let file_system = crate::io::file_system::FileSystem::default();
+        let file = file_system.open_existing(first, false).unwrap();
+        super::persistence::PersistenceLog::at(&file_system, log, &[file], chunks)
+            .unwrap()?
+            .replay()
+    }
+
+    #[cfg(all(unix, test, feature = "object-store", not(feature = "shuttle")))]
+    pub(in crate::cache) fn flush_persistence_log(&self) {
+        if let Some(disk) = &self.tiers.disk {
+            disk.files.flush_log();
+        }
+    }
+
+    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
+    pub(in crate::cache) fn abandon_persistence(&self) {
+        if let Some(disk) = &self.tiers.disk {
+            disk.files.abandon_log();
+        }
+    }
+
+    #[cfg(any(unix, feature = "object-store"))]
+    pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
+        self.tiers.paths.known_size(path)
+    }
+
+    /// Cleanly drains pending disk writes, closes the disk tier for new writes, and flushes
+    /// remaining persistence log records. Idempotent with [`Drop`].
+    pub(in crate::cache) async fn shutdown(&self) -> crate::Result<()> {
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        writer.shutdown().await?;
+        self.tiers.disk().files.seal()
     }
 
     pub(in crate::cache) fn default_tracked_paths(
@@ -322,7 +353,7 @@ impl ObjectCache {
         intent: Option<ReadIntent>,
         reads: &'c dyn ReadPolicy,
     ) -> (PartialRead, TierWork<'c>) {
-        let plan = self.tiers.blocks.plan_read(file.version, range.clone());
+        let plan = ReadPlan::new(&self.tiers.blocks, file.version, range.clone());
         let read = PartialRead::deferred(file.version, plan.bytes());
         let work = TierWork::new(self, reads, *file, range, intent, plan.into_blocks());
         (read, work)
@@ -337,7 +368,7 @@ impl ObjectCache {
         reads: &'c dyn ReadPolicy,
         output: impl FnOnce(Range<u64>) -> Result<ReadOutput>,
     ) -> Result<(PartialRead, TierWork<'c>)> {
-        let plan = self.tiers.blocks.plan_read(file.version, range.clone());
+        let plan = ReadPlan::new(&self.tiers.blocks, file.version, range.clone());
         let read = PartialRead::into_output(file.version, output(plan.bytes())?);
         let work = TierWork::new(self, reads, *file, range, intent, plan.into_blocks());
         Ok((read, work))
@@ -443,7 +474,29 @@ impl<'a> ChangesGuard<'a> {
     }
 }
 
+impl Drop for ObjectCache {
+    fn drop(&mut self) {
+        if let Some(writer) = &self.writer {
+            writer.stop();
+        }
+    }
+}
+
 impl Tiers {
+    /// Replay checks that each chunk occurs once and belongs to this tier.
+    fn restore_blocks(&self, versions: &[VersionOnDisk]) {
+        for on_disk in versions {
+            let version = on_disk.version();
+            for &(index, chunk) in on_disk.blocks() {
+                let key = BlockKey::new(version.id(), index);
+                self.disk().files.restore_chunk(chunk, key);
+                let placed = self.blocks.install(key, None, Location::Disk(chunk));
+                assert!(placed, "a base names a block once");
+                self.placement.on_admit(Tier::Disk, chunk, key);
+            }
+        }
+    }
+
     /// Only disk locations, restored entries, and the disk writer can take this path.
     fn disk(&self) -> &DiskTier {
         self.disk
@@ -452,10 +505,7 @@ impl Tiers {
     }
 
     fn log_changes(&self) -> Option<super::persistence::LogChanges<'_>> {
-        self.disk
-            .as_ref()
-            .and_then(|disk| disk.files.log())
-            .map(|log| log.changes())
+        self.disk.as_ref().and_then(|disk| disk.files.log_changes())
     }
 
     fn changes_lock(&self) -> ChangesGuard<'_> {
@@ -564,7 +614,7 @@ impl Tiers {
                         }
                     }
                     Location::Disk(chunk) => {
-                        if let Some(held) = self.disk().files.chunks().read(chunk, block) {
+                        if let Some(held) = self.disk().files.read_chunk_handle(chunk, block) {
                             self.evict_disk_reader_locked(held, changes.log_mut());
                         }
                     }
@@ -572,19 +622,11 @@ impl Tiers {
             });
         }
         if let Some(disk) = &self.disk
-            && let Some(log) = changes.log_mut()
+            && disk
+                .files
+                .retire_logged_versions(changes.log_mut(), &self.paths, retired)
         {
-            match log.retire_versions(&self.paths, retired) {
-                Ok(true) => {
-                    disk.pending.request_compaction();
-                    drop(changes);
-                    disk.pending.auto_step_if_enabled();
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    disk.files.chunks().close();
-                }
-            }
+            disk.request_compaction(changes);
         }
     }
 

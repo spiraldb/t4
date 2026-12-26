@@ -2,33 +2,14 @@
     feature = "object-store",
     any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
 ))]
-use std::ops::Range;
+use crate::cache::storage::disk::VersionBytes;
 use std::time::{Duration, Instant};
 
-#[cfg(all(
-    feature = "object-store",
-    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
-))]
-use bytes::Bytes;
-
 use super::ObjectCache;
-#[cfg(all(
-    feature = "object-store",
-    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
-))]
-use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::ChunkId;
 use crate::cache::policy::Tier;
 use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::index::Location;
-
-/// Expected bytes for a persisted block range (`None` for unknown versions, and for locally
-/// retired versions when the caller models retirement).
-#[cfg(all(
-    feature = "object-store",
-    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
-))]
-pub type VersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes> + 'a;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::cache) enum AtRestError {
@@ -78,6 +59,16 @@ impl std::fmt::Display for AtRestError {
 }
 
 impl ObjectCache {
+    #[cfg(all(unix, feature = "__fuzz"))]
+    pub(super) fn restore_and_check(
+        &self,
+        base: &crate::cache::storage::persistence::LogBase,
+    ) -> Result<Vec<(Tier, ChunkId)>, AtRestError> {
+        base.restore_paths(&self.tiers.paths);
+        self.tiers.restore_blocks(base.versions());
+        self.check_at_rest()
+    }
+
     /// A build after a kill now would serve each block the log names from the chunk it names:
     /// that chunk must hold what `expected` gives for the block's version and range.
     #[cfg(all(
@@ -101,42 +92,7 @@ impl ObjectCache {
         let Some(disk) = &self.tiers.disk else {
             return Ok(());
         };
-        let Some(log) = disk.files.log() else {
-            return Ok(());
-        };
-        let base = log.replay().ok_or_else(|| {
-            "the log no longer replays: a build after a kill would start cold".to_owned()
-        })?;
-        for version in base.versions() {
-            let size = version.version().size();
-            for &(index, chunk) in version.blocks() {
-                let named = || {
-                    let path = String::from_utf8_lossy(version.path());
-                    let e_tag = version.e_tag();
-                    format!("{chunk:?}, named for block {index} of {path} at e-tag {e_tag}")
-                };
-                let start = u64::from(index) * BLOCK_SIZE_U64;
-                let range = start..size.min(start + BLOCK_SIZE_U64);
-                let want = expected(version.path(), version.e_tag(), size, range)
-                    .ok_or_else(|| format!("{}: unknown or locally retired version", named()))?;
-                let held = (disk.files.read_whole_chunk(chunk).await)
-                    .map_err(|error| format!("{}: {error}", named()))?;
-                if held.as_slice()[..want.len()] != want[..] {
-                    // A writer can flush Free and reuse this chunk between replay and read.
-                    // Reject the mismatch if the log still names the same block.
-                    if log.replay().is_some_and(|now| {
-                        now.versions().iter().all(|v| {
-                            v.version() != version.version()
-                                || !v.blocks().contains(&(index, chunk))
-                        })
-                    }) {
-                        continue;
-                    }
-                    return Err(format!("{} holds other bytes", named()));
-                }
-            }
-        }
-        Ok(())
+        disk.files.check_replay_bytes(expected).await
     }
 
     /// Waits for cancelled-read fetches and I/O holds to drain once caller mutations and shared
@@ -195,8 +151,7 @@ impl ObjectCache {
         let mut disk = match &self.tiers.disk {
             Some(disk) => disk
                 .files
-                .chunks()
-                .blocks_at_rest()
+                .check_chunks_at_rest()
                 .map_err(|error| AtRestError::from_chunk(Tier::Disk, error))?,
             None => Vec::new(),
         };
@@ -243,7 +198,7 @@ impl ObjectCache {
     fn check_policy_occupied_at_rest(&self, in_use: &[(Tier, ChunkId)]) -> Result<(), String> {
         let mut tiers_to_check = vec![(Tier::Memory, self.tiers.memory.chunk_count())];
         if let Some(disk) = &self.tiers.disk {
-            tiers_to_check.push((Tier::Disk, disk.files.chunks().chunk_count()));
+            tiers_to_check.push((Tier::Disk, disk.files.chunk_count()));
         }
         for (tier, chunk_count) in tiers_to_check {
             let Some(mut policy_chunks) = self.tiers.placement.occupied_chunks_at_rest(tier) else {

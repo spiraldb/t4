@@ -1,12 +1,23 @@
+#[cfg(all(
+    feature = "object-store",
+    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
+))]
+use bytes::Bytes;
 use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64};
+#[cfg(all(
+    feature = "object-store",
+    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
+))]
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use super::CacheFileOwner;
-use super::disk_chunks::{DiskChunkReader, DiskChunks};
+use super::disk_chunks::{DiskChunkReader, DiskChunkWriter, DiskChunks};
 use super::headroom::{DriveHeadroom, HeadroomBatch};
-use crate::cache::BLOCK_SIZE_U64;
-use crate::cache::storage::persistence::{LogBase, PersistenceLog};
+use crate::cache::storage::cache_file_owner::CacheFileOwner;
+use crate::cache::storage::index::PathTable;
+use crate::cache::storage::persistence::{LogBase, LogChanges, PersistenceLog, VersionOnDisk};
+use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId, FileVersionId};
 use crate::io::aligned_buf::AlignedBuf;
 use crate::io::error::{Error, Result};
 use crate::io::file_system::{FileIdentity, FileSystem, OpenFile};
@@ -65,7 +76,18 @@ pub(in crate::cache) struct CacheFiles {
     io: IoWorker,
 }
 
+/// Expected bytes for a persisted block range (`None` for unknown versions, and for locally
+/// retired versions when the caller models retirement).
+#[cfg(all(
+    feature = "object-store",
+    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
+))]
+pub type VersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes> + 'a;
+
 impl CacheFiles {
+    /// Default appended record bytes before online log compaction (64 MiB).
+    pub(in crate::cache) const DEFAULT_MAX_LOG_BYTES: u64 = PersistenceLog::DEFAULT_MAX_LOG_BYTES;
+
     pub(in crate::cache) const fn expected_file_len(chunks_per_file: u32) -> u64 {
         CacheFileOwner::PAGE + chunks_per_file as u64 * BLOCK_SIZE_U64
     }
@@ -149,22 +171,21 @@ impl CacheFiles {
         Ok(files)
     }
 
-    /// The blocks the log kept, which the cache takes back once.
-    pub(in crate::cache) fn take_kept(&mut self) -> Option<LogBase> {
-        self.kept.take()
+    /// Restore the path IDs once. The writer must start before the policy admits the blocks.
+    pub(in crate::cache::storage) fn restore_paths(
+        &mut self,
+        paths: &PathTable,
+    ) -> Vec<VersionOnDisk> {
+        let Some(base) = self.kept.take() else {
+            return Vec::new();
+        };
+        base.restore_paths(paths);
+        base.into_versions()
     }
 
     pub(in crate::cache) fn with_max_log_bytes(mut self, max_log_bytes: NonZeroU64) -> Self {
-        if let Some(log) = &mut self.log {
-            log.set_max_log_bytes(max_log_bytes);
-        }
+        self.log = self.log.map(|log| log.with_max_log_bytes(max_log_bytes));
         self
-    }
-
-    pub(in crate::cache) fn set_paths_capacity(&mut self, max_paths: std::num::NonZeroUsize) {
-        if let Some(log) = &mut self.log {
-            log.set_paths_capacity(max_paths.get());
-        }
     }
 
     #[cfg(all(test, feature = "shuttle"))]
@@ -205,11 +226,183 @@ impl CacheFiles {
         })
     }
 
-    pub(in crate::cache) fn chunks(&self) -> &Arc<DiskChunks> {
-        &self.chunks
+    pub(in crate::cache) fn chunk_count(&self) -> u32 {
+        self.chunks.chunk_count()
     }
 
-    pub(in crate::cache) fn queue_depth(&self) -> NonZeroU32 {
+    #[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
+    pub(in crate::cache::storage) fn is_chunk_published(&self, chunk: ChunkId) -> bool {
+        self.chunks.is_published(chunk)
+    }
+
+    pub(in crate::cache::storage) fn allocate_chunk(&self) -> Option<DiskChunkWriter<'_>> {
+        self.chunks.allocate()
+    }
+
+    pub(in crate::cache::storage) fn pin_chunk_for_eviction(
+        &self,
+        chunk: ChunkId,
+    ) -> Option<DiskChunkReader<'_>> {
+        self.chunks.pin_for_eviction(chunk)
+    }
+
+    pub(in crate::cache::storage) fn read_chunk_handle(
+        &self,
+        chunk: ChunkId,
+        block: BlockKey,
+    ) -> Option<DiskChunkReader<'_>> {
+        self.chunks.read(chunk, block)
+    }
+
+    pub(in crate::cache::storage) fn hold_chunk_for_write(
+        &self,
+        writer: &DiskChunkWriter<'_>,
+    ) -> impl std::any::Any + Send + Sync + use<> {
+        writer.hold_for_write(&self.chunks)
+    }
+
+    pub(in crate::cache::storage) fn restore_chunk(&self, chunk: ChunkId, block: BlockKey) {
+        self.chunks.restore(chunk, block);
+    }
+
+    #[cfg(all(test, any(unix, feature = "shuttle")))]
+    pub(in crate::cache::storage) fn close_writes(&self) {
+        self.chunks.close();
+    }
+
+    pub(in crate::cache::storage) fn is_closed(&self) -> bool {
+        self.chunks.is_closed()
+    }
+
+    pub(in crate::cache::storage) fn seal(&self) -> Result<()> {
+        self.chunks.close();
+        if let Some(log) = &self.log {
+            log.finish_and_seal()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::cache::storage) fn fail(&self) {
+        self.chunks.close();
+        if let Some(log) = &self.log {
+            log.mark_failed();
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(in crate::cache::storage) fn abandon_unflushed(&self) {
+        self.chunks.close();
+        if let Some(log) = &self.log {
+            log.abandon_unflushed();
+        }
+    }
+
+    pub(in crate::cache::storage) fn compact_log_if_needed(&self, paths: &PathTable) {
+        if let Some(log) = &self.log
+            && log.compact_if_needed(paths).is_err()
+        {
+            self.chunks.close();
+        }
+    }
+
+    pub(in crate::cache::storage) fn flush_batch_paths(
+        &self,
+        paths: &PathTable,
+        retain: impl FnOnce(&mut dyn FnMut(FileVersionId) -> bool),
+    ) -> Result<()> {
+        let Some(mut changes) = self.log_changes() else {
+            return Ok(());
+        };
+        retain(&mut |version| changes.ensure_path(paths, version));
+        let flushed = changes.flush();
+        if flushed.is_err() {
+            self.chunks.close();
+        }
+        flushed.map_err(Into::into)
+    }
+
+    pub(in crate::cache::storage) fn retire_logged_versions(
+        &self,
+        log: Option<&mut LogChanges<'_>>,
+        paths: &PathTable,
+        retired: &[FileVersionId],
+    ) -> bool {
+        let Some(log) = log else {
+            return false;
+        };
+        match log.retire_versions(paths, retired) {
+            Ok(needs_compaction) => needs_compaction,
+            Err(_) => {
+                self.chunks.close();
+                false
+            }
+        }
+    }
+
+    pub(in crate::cache::storage) fn can_persist_version(
+        &self,
+        paths: &PathTable,
+        version: FileVersionId,
+    ) -> bool {
+        self.log
+            .as_ref()
+            .is_none_or(|log| paths.contains_id(version) || log.knows_version(version))
+    }
+
+    pub(in crate::cache::storage) fn log_changes(&self) -> Option<LogChanges<'_>> {
+        self.log.as_ref().map(PersistenceLog::changes)
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::cache::storage) fn free_chunk_count(&self) -> u32 {
+        self.chunks.free_count()
+    }
+
+    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    pub(in crate::cache::storage) fn check_chunks_at_rest(
+        &self,
+    ) -> std::result::Result<Vec<Option<BlockKey>>, crate::cache::storage::chunks::ChunkAtRestError>
+    {
+        self.chunks.blocks_at_rest()
+    }
+
+    #[cfg(all(unix, test, feature = "object-store"))]
+    pub(in crate::cache::storage) fn pending_log_metadata_counts(&self) -> (usize, usize) {
+        self.log
+            .as_ref()
+            .map_or((0, 0), PersistenceLog::pending_metadata_counts)
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::cache::storage) fn replay_log(&self) -> Option<LogBase> {
+        self.log.as_ref().unwrap().replay()
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::cache::storage) fn log_knows_version(&self, id: FileVersionId) -> bool {
+        self.log.as_ref().unwrap().knows_version(id)
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::cache::storage) fn inject_log_failure(&self) {
+        self.log.as_ref().unwrap().mark_failed();
+    }
+
+    #[cfg(all(test, any(feature = "shuttle", all(unix, feature = "object-store"))))]
+    pub(in crate::cache::storage) fn flush_log(&self) {
+        if let Some(mut changes) = self.log_changes() {
+            changes.flush().unwrap();
+        }
+    }
+
+    #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
+    pub(in crate::cache::storage) fn abandon_log(&self) {
+        if let Some(log) = &self.log {
+            log.abandon();
+        }
+    }
+
+    pub(in crate::cache::storage) fn queue_depth(&self) -> NonZeroU32 {
         self.io.queue_depth()
     }
 
@@ -227,10 +420,6 @@ impl CacheFiles {
         self.first_file
     }
 
-    pub(in crate::cache) fn log(&self) -> Option<&PersistenceLog> {
-        self.log.as_ref()
-    }
-
     pub(in crate::cache::storage) fn takes_a_block(&self) -> bool {
         !self.chunks.is_closed()
             && self
@@ -243,11 +432,14 @@ impl CacheFiles {
         DiskBatchHeadroom(self.headroom.as_ref().map(DriveHeadroom::begin_batch))
     }
 
-    pub(in crate::cache) async fn write_batch(&self, writes: Vec<PageWrite>) -> Result<()> {
+    pub(in crate::cache::storage) async fn write_batch(
+        &self,
+        writes: Vec<PageWrite>,
+    ) -> Result<()> {
         self.io.write(writes)?.await
     }
 
-    pub(in crate::cache) async fn read_chunk_start(
+    pub(in crate::cache::storage) async fn read_chunk_start(
         &self,
         reader: &DiskChunkReader<'_>,
         into: AlignedBuf,
@@ -255,24 +447,8 @@ impl CacheFiles {
         self.io.read_exact_at(into, reader.position()).await
     }
 
-    /// The bytes `chunk` holds, whether or not the index names it.
-    #[cfg(all(
-        feature = "object-store",
-        any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
-    ))]
-    pub(in crate::cache) async fn read_whole_chunk(
-        &self,
-        chunk: crate::cache::ChunkId,
-    ) -> Result<AlignedBuf> {
-        let block = NonZeroU32::new(BLOCK_SIZE_U64 as u32).expect("a block holds bytes");
-        let into = AlignedBuf::new_zeroed(block)?;
-        self.io
-            .read_exact_at(into, self.chunks.position(chunk))
-            .await
-    }
-
     /// Submits now, not when polled, so reads started together run at once.
-    pub(in crate::cache) fn read_into(
+    pub(in crate::cache::storage) fn read_into(
         &self,
         reader: &DiskChunkReader<'_>,
         from: u32,
@@ -423,6 +599,66 @@ impl CacheFiles {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(
+    feature = "object-store",
+    any(all(unix, test, feature = "shuttle"), feature = "__fuzz")
+))]
+impl CacheFiles {
+    pub(in crate::cache::storage) async fn check_replay_bytes(
+        &self,
+        expected: &VersionBytes<'_>,
+    ) -> std::result::Result<(), String> {
+        let Some(log) = &self.log else {
+            return Ok(());
+        };
+        let base = log.replay().ok_or_else(|| {
+            "the log no longer replays: a build after a kill would start cold".to_owned()
+        })?;
+        for version in base.versions() {
+            let size = version.version().size();
+            for &(index, chunk) in version.blocks() {
+                let named = || {
+                    let path = String::from_utf8_lossy(version.path());
+                    let e_tag = version.e_tag();
+                    format!("{chunk:?}, named for block {index} of {path} at e-tag {e_tag}")
+                };
+                let start = u64::from(index) * BLOCK_SIZE_U64;
+                let range = start..size.min(start + BLOCK_SIZE_U64);
+                let want = expected(version.path(), version.e_tag(), size, range)
+                    .ok_or_else(|| format!("{}: unknown or locally retired version", named()))?;
+                let held = (self.read_whole_chunk(chunk).await)
+                    .map_err(|error| format!("{}: {error}", named()))?;
+                if held.as_slice()[..want.len()] != want[..] {
+                    // A writer can flush Free and reuse this chunk between replay and read.
+                    // Reject the mismatch if the log still names the same block.
+                    if log.replay().is_some_and(|now| {
+                        now.versions().iter().all(|v| {
+                            v.version() != version.version()
+                                || !v.blocks().contains(&(index, chunk))
+                        })
+                    }) {
+                        continue;
+                    }
+                    return Err(format!("{} holds other bytes", named()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The bytes `chunk` holds, whether or not the index names it.
+    pub(in crate::cache::storage) async fn read_whole_chunk(
+        &self,
+        chunk: ChunkId,
+    ) -> Result<AlignedBuf> {
+        let block = NonZeroU32::new(BLOCK_SIZE_U64 as u32).expect("a block holds bytes");
+        let into = AlignedBuf::new_zeroed(block)?;
+        self.io
+            .read_exact_at(into, self.chunks.position(chunk))
+            .await
     }
 }
 

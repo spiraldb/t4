@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, PoisonError};
 
-pub(super) use super::file_version::FileVersion;
+use super::file_version::FileVersion;
 use crate::cache::bounded_path_map::{BoundedPathMap, SlotIndex};
-use crate::cache::storage::persistence::VersionOnDisk;
+#[cfg(feature = "object-store")]
+use crate::cache::storage::write_admission::AdmissionTickets;
 use crate::cache::{FileVersionId, InsertOrAbort};
 use crate::io::sync::atomic::{AtomicU64, Ordering};
 use crate::io::sync::{Mutex, MutexGuard};
@@ -208,36 +209,15 @@ impl VersionHint {
 /// The map retires the old ID before it replaces a path. A reader that misses
 /// the ID checks the path under its latch. No hint can name a new ID before
 /// the path map publishes it.
-struct LiveVersionIds(BBTreeMap<u64, Arc<FileEntry>>);
-
-impl LiveVersionIds {
-    fn new() -> Self {
-        Self(BBTreeMap::new())
-    }
-
-    #[inline]
-    fn contains(&self, id: FileVersionId) -> bool {
-        self.0.contains_key(&id.get())
-    }
-
-    #[cfg(any(test, feature = "__fuzz"))]
-    fn entries(&self) -> Vec<(u64, Arc<FileEntry>)> {
-        let mut out = Vec::new();
-        self.0.scan::<u64, ()>(.., |id, entry| {
-            out.push((*id, Arc::clone(entry)));
-            std::ops::ControlFlow::Continue(())
-        });
-        out
-    }
-}
+type LiveVersionIds = BBTreeMap<u64, Arc<FileEntry>>;
 
 impl SlotIndex<Arc<FileEntry>> for LiveVersionIds {
     fn on_insert(&self, entry: &Arc<FileEntry>) {
-        self.0.insert(entry.id.get(), Arc::clone(entry)).or_abort();
+        self.insert(entry.id.get(), Arc::clone(entry)).or_abort();
     }
 
     fn on_remove(&self, entry: &Arc<FileEntry>) {
-        self.0.remove(&entry.id.get());
+        self.remove(&entry.id.get());
     }
 }
 
@@ -278,140 +258,6 @@ impl FileEntry {
 struct ProvisionalEntry {
     entry: Arc<FileEntry>,
     refs: usize,
-}
-
-#[cfg(any(feature = "object-store", all(loom, test)))]
-struct AdmissionTrack {
-    active: usize,
-    latest_ticket: u64,
-}
-
-#[cfg(any(feature = "object-store", all(loom, test)))]
-impl AdmissionTrack {
-    #[cfg(feature = "object-store")]
-    fn cancel(&mut self) -> bool {
-        self.active -= 1;
-        self.active == 0
-    }
-
-    fn complete(
-        &mut self,
-        ticket: u64,
-        last_clear_all: u64,
-        next_ticket: &mut u64,
-    ) -> (bool, bool) {
-        let current = last_clear_all < ticket && self.latest_ticket == ticket;
-        self.active -= 1;
-        let empty = self.active == 0;
-        if !empty && !current {
-            *next_ticket += 1;
-            self.latest_ticket = *next_ticket;
-        }
-        (current, empty)
-    }
-
-    #[cfg(feature = "object-store")]
-    fn note_mutation(&mut self, next_ticket: &mut u64) {
-        *next_ticket += 1;
-        self.latest_ticket = *next_ticket;
-    }
-}
-
-/// Monotonic write-admission ticket tracker fencing in-flight write-through admissions against
-/// concurrent or subsequent path mutations and full-table clears.
-#[cfg(any(feature = "object-store", all(loom, test)))]
-#[derive(Default)]
-pub(in crate::cache) struct AdmissionTickets {
-    next_ticket: u64,
-    last_clear_all: u64,
-    tracks: HashMap<Box<[u8]>, AdmissionTrack>,
-}
-
-#[cfg(any(feature = "object-store", all(loom, test)))]
-impl AdmissionTickets {
-    #[cfg(all(test, feature = "object-store"))]
-    pub(in crate::cache) fn track_count(&self) -> usize {
-        self.tracks.len()
-    }
-
-    pub(in crate::cache) fn begin(&mut self, path: &[u8]) -> u64 {
-        self.next_ticket += 1;
-        let ticket = self.next_ticket;
-        if let Some(track) = self.tracks.get_mut(path) {
-            track.active += 1;
-            track.latest_ticket = ticket;
-        } else {
-            self.tracks.insert(
-                path.into(),
-                AdmissionTrack {
-                    active: 1,
-                    latest_ticket: ticket,
-                },
-            );
-        }
-        ticket
-    }
-
-    #[cfg(feature = "object-store")]
-    pub(in crate::cache) fn cancel(&mut self, path: &[u8]) {
-        if let Some(track) = self.tracks.get_mut(path)
-            && track.cancel()
-        {
-            self.tracks.remove(path);
-        }
-    }
-
-    pub(in crate::cache) fn complete(&mut self, path: &[u8], ticket: u64) -> bool {
-        let Some(track) = self.tracks.get_mut(path) else {
-            return false;
-        };
-        let (current, empty) = track.complete(ticket, self.last_clear_all, &mut self.next_ticket);
-        if empty {
-            self.tracks.remove(path);
-        }
-        current
-    }
-
-    #[cfg(feature = "object-store")]
-    pub(in crate::cache) fn note_mutation(&mut self, path: &[u8]) {
-        if let Some(track) = self.tracks.get_mut(path) {
-            track.note_mutation(&mut self.next_ticket);
-        }
-    }
-
-    #[cfg(feature = "object-store")]
-    pub(in crate::cache) fn note_clear_all(&mut self) {
-        self.next_ticket += 1;
-        self.last_clear_all = self.next_ticket;
-    }
-}
-
-/// The ticket lock serializes count changes. A zero count lets duplicate
-/// metadata answers bypass the lock after the writer retires the old slot.
-#[cfg(any(feature = "object-store", all(loom, test)))]
-#[derive(Default)]
-pub(in crate::cache) struct AdmissionGate {
-    tickets: Mutex<AdmissionTickets>,
-    active_admissions: crate::io::sync::atomic::AtomicUsize,
-}
-
-#[cfg(any(feature = "object-store", all(loom, test)))]
-impl AdmissionGate {
-    pub(in crate::cache) fn lock(&self) -> MutexGuard<'_, AdmissionTickets> {
-        self.tickets.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(in crate::cache) fn started(&self, _tickets: &MutexGuard<'_, AdmissionTickets>) {
-        self.active_admissions.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub(in crate::cache) fn finished(&self, _tickets: &MutexGuard<'_, AdmissionTickets>) {
-        self.active_admissions.fetch_sub(1, Ordering::SeqCst);
-    }
-
-    pub(in crate::cache) fn no_active_admissions(&self) -> bool {
-        self.active_admissions.load(Ordering::SeqCst) == 0
-    }
 }
 
 /// Active in-flight cold misses and owner write-through tickets.
@@ -592,7 +438,7 @@ impl PathTable {
         )
     }
 
-    pub(in crate::cache) fn with_capacity(max_paths: NonZeroUsize) -> Self {
+    pub(in crate::cache::storage) fn with_capacity(max_paths: NonZeroUsize) -> Self {
         Self {
             paths: BoundedPathMap::with_index(max_paths, LiveVersionIds::new()),
             provisional: Mutex::new(ProvisionalVersions::with_capacity(max_paths.get())),
@@ -610,17 +456,14 @@ impl PathTable {
     }
 
     pub(in crate::cache::storage) fn contains_id(&self, id: FileVersionId) -> bool {
-        self.paths.index().contains(id)
+        self.paths.contains_id(id.get())
     }
 
     pub(in crate::cache::storage) fn version_meta(
         &self,
         id: FileVersionId,
     ) -> Option<Arc<FileEntry>> {
-        self.paths
-            .index()
-            .0
-            .read(&id.get(), |_, entry| Arc::clone(entry))
+        self.paths.get_by_id(id.get())
     }
 
     /// The log lock protects the persisted identity until both indexes publish it.
@@ -650,7 +493,7 @@ impl PathTable {
     }
 
     #[inline]
-    pub(in crate::cache) fn find_with_hint(
+    pub(in crate::cache::storage) fn find_with_hint(
         &self,
         path: &[u8],
         e_tag: &str,
@@ -677,12 +520,12 @@ impl PathTable {
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(in crate::cache) fn check_at_rest(&self) -> Result<(), String> {
+    pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<(), String> {
         let mut expected = Vec::new();
         self.paths
             .for_each_value(|entry| expected.push((entry.id.get(), Arc::clone(entry))));
         expected.sort_unstable_by_key(|(id, _)| *id);
-        let actual = self.paths.index().entries();
+        let actual = self.paths.id_entries();
         if expected != actual {
             return Err(format!(
                 "path IDs {expected:?} differ from live IDs {actual:?}"
@@ -692,7 +535,7 @@ impl PathTable {
     }
 
     /// The version `path` holds at `e_tag` and `size`, if the cache knows it.
-    pub(in crate::cache) fn find(
+    pub(in crate::cache::storage) fn find(
         &self,
         path: &[u8],
         e_tag: &str,
@@ -761,12 +604,12 @@ impl PathTable {
     }
 
     #[cfg(feature = "object-store")]
-    pub(in crate::cache) fn begin_write_admission(&self, path: &[u8]) -> u64 {
+    pub(in crate::cache::storage) fn begin_write_admission(&self, path: &[u8]) -> u64 {
         self.lock_provisional().admissions.begin(path)
     }
 
     #[cfg(feature = "object-store")]
-    pub(in crate::cache) fn cancel_write_admission(&self, path: &[u8]) {
+    pub(in crate::cache::storage) fn cancel_write_admission(&self, path: &[u8]) {
         self.lock_provisional().admissions.cancel(path);
     }
 
@@ -814,7 +657,7 @@ impl PathTable {
     /// size)` is not yet committed, stages a shared provisional `FileVersionId` (returning
     /// `Ok((version, true))`) so concurrent cold misses on the same version coalesce in `InFlight`
     /// while failed `Precondition` reads leave any live committed version untouched.
-    pub(in crate::cache) fn stage_read(
+    pub(in crate::cache::storage) fn stage_read(
         &self,
         path: &[u8],
         e_tag: &str,
@@ -868,7 +711,7 @@ impl PathTable {
 
     /// Drops a staged provisional handle that ended without committing (e.g. `412 Precondition` or
     /// cancellation).
-    pub(in crate::cache) fn release_provisional(
+    pub(in crate::cache::storage) fn release_provisional(
         &self,
         path: &[u8],
         e_tag: &str,
@@ -901,7 +744,7 @@ impl PathTable {
 
     /// Retires every committed and provisional path mapping, returning all retired `FileVersionId`s.
     #[cfg(any(unix, test, feature = "object-store"))]
-    pub(in crate::cache) fn clear(&self) -> Vec<FileVersionId> {
+    pub(in crate::cache::storage) fn clear(&self) -> Vec<FileVersionId> {
         let mut retired = Vec::new();
         let mut provisional = self.lock_provisional();
         self.paths.retain(|_, entry| {
@@ -921,7 +764,7 @@ impl PathTable {
 
     /// Resolves a test path without a persistence log.
     #[cfg(test)]
-    pub(in crate::cache) fn resolve(
+    pub(in crate::cache::storage) fn resolve(
         &self,
         path: &[u8],
         e_tag: Option<&str>,
@@ -935,7 +778,7 @@ impl PathTable {
     }
 
     #[cfg(test)]
-    pub(in crate::cache) fn name(
+    pub(in crate::cache::storage) fn name(
         &self,
         path: &[u8],
         e_tag: &str,
@@ -947,29 +790,31 @@ impl PathTable {
     }
 
     #[cfg(any(unix, feature = "object-store"))]
-    pub(in crate::cache) fn known_size(&self, path: &[u8]) -> Option<u64> {
+    pub(in crate::cache::storage) fn known_size(&self, path: &[u8]) -> Option<u64> {
         self.paths.read(path, |entry| entry.size)
     }
 
-    pub(in crate::cache) fn next_id(&self) -> u64 {
+    pub(in crate::cache::storage) fn next_id(&self) -> u64 {
         self.next_id.load(Ordering::Acquire)
     }
 
     /// Batch-restores persisted versions as the cache opens, before any read resolves a path.
-    pub(in crate::cache::storage) fn restore_versions(&self, versions: &[VersionOnDisk]) {
-        self.paths.restore_unique(versions.iter().map(|on_disk| {
-            let version = on_disk.version();
-            let entry = FileEntry::new(
-                version.id(),
-                on_disk.path(),
-                on_disk.e_tag(),
-                version.size(),
-            );
-            (on_disk.path(), entry)
-        }));
+    pub(in crate::cache::storage) fn restore_versions<'a>(
+        &self,
+        next_id: u64,
+        versions: impl ExactSizeIterator<Item = (&'a [u8], &'a str, FileVersion)>,
+    ) {
+        self.resume_ids_at(next_id);
+        self.paths
+            .restore_unique(versions.map(|(path, e_tag, version)| {
+                (
+                    path,
+                    FileEntry::new(version.id(), path, e_tag, version.size()),
+                )
+            }));
     }
 
-    pub(in crate::cache) fn resume_ids_at(&self, next_id: u64) {
+    pub(in crate::cache::storage) fn resume_ids_at(&self, next_id: u64) {
         assert!(self.next_id() <= next_id, "ids only grow");
         self.next_id.store(next_id, Ordering::Release);
     }
@@ -1213,15 +1058,17 @@ mod tests {
 
             // Restoring more versions than capacity enforces the cap as well.
             let restored = PathTable::with_capacity(NonZeroUsize::new(2).unwrap());
-            restored.resume_ids_at(10);
-            let versions: Vec<VersionOnDisk> = (0..5u64)
+            let versions: Vec<_> = (0..5u64)
                 .map(|i| {
                     let name = format!("restored-{i}");
                     let v = FileVersion::named(FileVersionId::new(i), 64).unwrap();
-                    VersionOnDisk::new(name.into_bytes().into(), "e".into(), v, Vec::new())
+                    (name, v)
                 })
                 .collect();
-            restored.restore_versions(&versions);
+            restored.restore_versions(
+                10,
+                versions.iter().map(|(name, v)| (name.as_bytes(), "e", *v)),
+            );
             assert_eq!(restored.len(), 2);
             assert_eq!(restored.find(b"restored-0", "e", 64), None);
             assert_eq!(restored.find(b"restored-2", "e", 64), None);
@@ -1526,45 +1373,9 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "object-store")]
     #[test]
-    fn admission_tickets_fence_overlapping_writes_mutations_and_clear_all() {
+    fn retired_versions_deduplicates_across_inline_to_heap_spill() {
         crate::io::test_schedule::TestSchedule::once(|| {
-            let mut tickets = AdmissionTickets::default();
-
-            // Overlapping writes on one path: older ticket completion first fails and fences any
-            // other pre-existing ticket, while sole current ticket succeeds.
-            let t1 = tickets.begin(b"a");
-            let t2 = tickets.begin(b"a");
-            assert!(!tickets.complete(b"a", t1));
-            assert!(!tickets.complete(b"a", t2));
-            assert!(tickets.tracks.is_empty());
-
-            // Newer ticket completing first succeeds; older ticket then fails cleanly.
-            let t3 = tickets.begin(b"a");
-            let t4 = tickets.begin(b"a");
-            assert!(tickets.complete(b"a", t4));
-            assert!(!tickets.complete(b"a", t3));
-            assert!(tickets.tracks.is_empty());
-
-            // Path mutation and clear_all fence only affected tickets; cancel cleans up map entry.
-            let ta = tickets.begin(b"a");
-            let tb = tickets.begin(b"b");
-            tickets.note_mutation(b"a");
-            assert!(!tickets.complete(b"a", ta));
-            assert!(tickets.complete(b"b", tb));
-
-            let tc = tickets.begin(b"c");
-            tickets.note_clear_all();
-            let td = tickets.begin(b"d");
-            assert!(!tickets.complete(b"c", tc));
-            assert!(tickets.complete(b"d", td));
-
-            let _ = tickets.begin(b"e");
-            tickets.cancel(b"e");
-            assert!(tickets.tracks.is_empty());
-
-            // `RetiredVersions` inline (<= 2) -> heap spill (>= 3) + `push_unique`.
             let mut retired = RetiredVersions::default();
             for raw in [10u64, 20, 10, 30, 20, 40, 30] {
                 retired.push_unique(FileVersionId::new(raw));
@@ -1578,41 +1389,6 @@ mod tests {
                     FileVersionId::new(40),
                 ]
             );
-        });
-    }
-}
-
-#[cfg(all(loom, test, not(feature = "shuttle")))]
-mod loom_tests {
-    use super::*;
-    use crate::io::sync::{Arc, atomic::AtomicBool};
-
-    #[test]
-    fn loom_admission_zero_publishes_slot_retirement() {
-        loom::model(|| {
-            let gate = Arc::new(AdmissionGate::default());
-            let live_v1 = Arc::new(AtomicBool::new(true));
-            // Start with an active ticket so `no_active_admissions()` can only observe zero
-            // after `finished()` decrements the count, pinning the release-acquire publication
-            // edge from slot retirement before `finished()` to lock-free readers.
-            let ticket = {
-                let mut tickets = gate.lock();
-                let ticket = tickets.begin(b"a");
-                gate.started(&tickets);
-                ticket
-            };
-            let writer_gate = Arc::clone(&gate);
-            let writer_slot = Arc::clone(&live_v1);
-            let writer = loom::thread::spawn(move || {
-                let mut tickets = writer_gate.lock();
-                assert!(tickets.complete(b"a", ticket));
-                writer_slot.store(false, Ordering::Release);
-                writer_gate.finished(&tickets);
-            });
-            if gate.no_active_admissions() {
-                assert!(!live_v1.load(Ordering::Acquire));
-            }
-            writer.join().unwrap();
         });
     }
 }

@@ -22,7 +22,7 @@ use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::WaitDeadline;
 use crate::cache::storage::{
     CacheFiles, CacheableFile, DiskFile, FetchedBlocks, HeldRun, ObjectCache, PartialRead,
-    PersistenceLog, ProvisionalRead, TierWork, WaitTimer,
+    ProvisionalRead, TierWork, WaitTimer,
 };
 use crate::io::error::{Error, Result};
 use crate::io::file_system::FileSystem;
@@ -105,7 +105,7 @@ impl TierSettings {
             memory_chunks,
             disk_files,
             log_file,
-            max_log_bytes: NonZeroU64::new(PersistenceLog::DEFAULT_MAX_LOG_BYTES)
+            max_log_bytes: NonZeroU64::new(CacheFiles::DEFAULT_MAX_LOG_BYTES)
                 .expect("default max log bytes is non-zero"),
             max_tracked_paths: None,
             queue_depth,
@@ -184,8 +184,7 @@ impl InProcessCacheStore {
             )
         };
         let disk_chunks = disk.as_ref().map(|files| {
-            NonZeroU32::new(files.chunks().chunk_count())
-                .expect("a disk file holds at least one chunk")
+            NonZeroU32::new(files.chunk_count()).expect("a disk file holds at least one chunk")
         });
         let placement = tiers.take_placement(disk_chunks)?;
         let clock = tiers.clock.clone().unwrap_or_default();

@@ -5,7 +5,7 @@ use std::time::Duration;
 use bytes::{Buf, Bytes};
 
 use crate::cache::policy::Admit;
-use crate::cache::read_output::{OutputFill, ReadOutput};
+use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::in_flight::FetchClaim;
 use crate::cache::storage::index::FileVersion;
 use crate::cache::storage::memory::LentMemoryChunk;
@@ -15,7 +15,7 @@ use crate::io::error::{Error, Result};
 use crate::io::sync::Arc;
 
 use super::disk_writer::LandedBlock;
-use super::partial_read::{BlockFate, FetchBlockPlan, PartialRead, PlannedFetch};
+use super::partial_read::{BlockFate, FetchBlockPlan, FetchedOutput, PartialRead, PlannedFetch};
 use super::{ObjectCache, ProvisionalRead};
 
 impl ObjectCache {
@@ -173,9 +173,7 @@ impl ObjectCache {
         let Some(landed) = LandedBlock::new(key, pages, claim) else {
             return;
         };
-        if let Err(landed) = self.tiers.disk().pending.enqueue_landed(landed).await {
-            self.tiers.leave_uncached(landed);
-        }
+        self.tiers.enqueue_landed(landed).await;
     }
 
     fn cache_landed(&self, key: BlockKey, landing: Landing<'_>) {
@@ -405,44 +403,6 @@ impl<'c> FetchedBlocks<'c> {
             first,
             blocks: FetchedBlockSlots::Many(blocks),
         }
-    }
-}
-
-pub(super) struct FetchedOutput {
-    pages: AlignedBuf,
-    fill: OutputFill,
-    start: u64,
-}
-
-impl FetchedOutput {
-    pub(super) fn new(pages: AlignedBuf, fill: OutputFill, start: u64) -> Self {
-        Self { pages, fill, start }
-    }
-
-    pub(super) fn fill_from(mut self, block: Range<u64>, pieces: &[Bytes]) {
-        let mut at = block.start;
-        for piece in pieces {
-            self.copy_in(at, piece);
-            at += piece.len() as u64;
-        }
-        assert_eq!(at, block.end, "the pieces cover the whole block");
-        self.finish();
-    }
-
-    fn copy_in(&mut self, at: u64, bytes: &[u8]) {
-        let end = self.start + self.pages.len() as u64;
-        let overlap = at.max(self.start)..(at + bytes.len() as u64).min(end);
-        if overlap.is_empty() {
-            return;
-        }
-        let from = PartialRead::offset(overlap.start - at);
-        let len = PartialRead::offset(overlap.end - overlap.start);
-        self.fill
-            .copy_in(&mut self.pages, overlap.start, &bytes[from..from + len]);
-    }
-
-    fn finish(self) {
-        self.fill.finish();
     }
 }
 

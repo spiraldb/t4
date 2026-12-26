@@ -284,11 +284,28 @@ impl<V> ObservedPathMap<V> {
     }
 }
 
-impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
-    pub(in crate::cache) fn index(&self) -> &I {
-        &self.index
+impl<V: Clone> BoundedPathMap<V, (), BBTreeMap<u64, V>> {
+    #[inline]
+    pub(in crate::cache) fn contains_id(&self, id: u64) -> bool {
+        self.index.contains_key(&id)
     }
 
+    pub(in crate::cache) fn get_by_id(&self, id: u64) -> Option<V> {
+        self.index.read(&id, |_, value| value.clone())
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(in crate::cache) fn id_entries(&self) -> Vec<(u64, V)> {
+        let mut out = Vec::new();
+        self.index.scan::<u64, ()>(.., |id, entry| {
+            out.push((*id, entry.clone()));
+            std::ops::ControlFlow::Continue(())
+        });
+        out
+    }
+}
+
+impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
     pub(in crate::cache) fn with_index(capacity: NonZeroUsize, index: I) -> Self {
         Self {
             index,

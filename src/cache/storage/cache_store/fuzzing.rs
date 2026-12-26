@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::ObjectCache;
 use crate::cache::policy::{ClockPolicy, PlacementPolicy, Tier};
-use crate::cache::storage::disk::CacheFileOwner;
+use crate::cache::storage::cache_file_owner::CacheFileOwner;
 use crate::cache::storage::index::PathTable;
 use crate::cache::storage::persistence::{
     CommittedLogPrefixes, LogBase, LogMutation, PersistenceLog, VersionOnDisk,
@@ -80,9 +80,8 @@ impl FuzzedLogBase {
 
     fn verify_restored(dir: &Path, base: &LogBase) {
         let cache = Self::cache(dir);
-        cache.tiers.restore(base);
         let in_use = cache
-            .check_at_rest()
+            .restore_and_check(base)
             .unwrap_or_else(|error| panic!("{base:?} taken back: {error}"));
         let blocks: usize = base
             .versions()

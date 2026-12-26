@@ -1,15 +1,17 @@
 use std::num::NonZeroU32;
 
 use crate::cache::io_report::IoReport;
-use crate::cache::policy::{Io, MemoryVictim, ReadPolicy, Tier, VictimAction};
-use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
-use crate::cache::storage::index::{Location, PlannedBlock};
+use crate::cache::policy::{Io, MemoryVictim, ReadPolicy, VictimAction};
+use crate::cache::storage::disk::DiskChunkReader;
+use crate::cache::storage::index::PlannedBlock;
 use crate::cache::storage::memory::{MemoryChunkReader, MemoryChunkWriter};
-use crate::cache::storage::persistence::LogChanges;
-use crate::cache::{BlockKey, ChunkId};
 use crate::io::error::Result;
 
-use super::disk_writer::{LandedBlock, PendingWrite, Victim, VictimEnqueue};
+#[cfg(all(test, feature = "shuttle"))]
+use crate::cache::{ChunkId, storage::disk::DiskChunkWriter};
+
+use super::disk_writer::VictimEnqueue;
+use super::publication::Victim;
 use super::{ObjectCache, Tiers};
 
 impl ObjectCache {
@@ -55,11 +57,23 @@ impl ObjectCache {
 }
 
 impl Tiers {
-    /// Batched: one eviction makes room for the insertions after it too.
-    const EVICTION_BATCH: usize = 8;
+    /// Evicts nothing if the tier takes no block: a freed chunk keeps its room in the file.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(super) fn allocate_disk(&self) -> Option<DiskChunkWriter<'_>> {
+        let files = &self.disk.as_ref()?.files;
+        if !files.takes_a_block() {
+            return None;
+        }
+        self.allocate_disk_chunk(files)
+    }
 
-    /// More than one: a victim's chunk goes free only once its readers have left.
-    const EVICTION_ROUNDS: usize = 4;
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(super) fn evict_from_disk(&self, chunk: ChunkId) -> bool {
+        let Some(victim) = self.disk().files.pin_chunk_for_eviction(chunk) else {
+            return false;
+        };
+        self.evict_disk_reader(victim)
+    }
 
     pub(super) fn allocate_memory(&self) -> Option<MemoryChunkWriter<'_>> {
         for _ in 0..Self::EVICTION_ROUNDS {
@@ -85,48 +99,6 @@ impl Tiers {
             .is_some_and(|disk| disk.files.takes_a_block())
     }
 
-    /// Evicts nothing if the tier takes no block: a freed chunk keeps its room in the file.
-    #[cfg(all(test, feature = "shuttle"))]
-    pub(super) fn allocate_disk(&self) -> Option<DiskChunkWriter<'_>> {
-        let files = &self.disk.as_ref()?.files;
-        if !files.takes_a_block() {
-            return None;
-        }
-        self.allocate_disk_chunk(files)
-    }
-
-    fn allocate_disk_chunk<'a>(&'a self, files: &'a CacheFiles) -> Option<DiskChunkWriter<'a>> {
-        for _ in 0..Self::EVICTION_ROUNDS {
-            if let Some(writer) = files.chunks().allocate() {
-                return Some(writer);
-            }
-            let batch = Self::eviction_batch(files.chunks().chunk_count());
-            let victims = self.placement.pick_disk_victims(batch);
-            if victims.is_empty() {
-                return None;
-            }
-            let mut changes = self.log_changes();
-            for chunk in victims {
-                if let Some(victim) = files.chunks().pin_for_eviction(chunk) {
-                    self.evict_disk_reader_locked(victim, changes.as_mut());
-                }
-            }
-        }
-        files.chunks().allocate()
-    }
-
-    /// At most a sixteenth of the tier, so a small one isn't emptied for one block.
-    fn eviction_batch(chunk_count: u32) -> usize {
-        (chunk_count as usize / 16).clamp(1, Self::EVICTION_BATCH)
-    }
-
-    fn can_persist(&self, files: &CacheFiles, block: BlockKey) -> bool {
-        let version = block.file_version();
-        files
-            .log()
-            .is_none_or(|log| self.paths.contains_id(version) || log.knows_version(version))
-    }
-
     /// Retry if this round freed a chunk or found only stale policy bits.
     fn evict_memory_victims(&self, victims: &[MemoryVictim]) -> bool {
         let mut enqueued_for_disk = false;
@@ -143,11 +115,14 @@ impl Tiers {
             let Some(held) = self.memory.pin_for_eviction(selection.chunk()) else {
                 continue;
             };
-            if !self.can_persist(&disk.files, held.block()) {
+            if !disk
+                .files
+                .can_persist_version(&self.paths, held.block().file_version())
+            {
                 unpublished_any |= self.evict_memory_reader(held);
                 continue;
             }
-            match disk.pending.enqueue_victim(held.chunk(), held.block()) {
+            match disk.enqueue_victim(held.chunk(), held.block()) {
                 VictimEnqueue::Queued => enqueued_for_disk = true,
                 VictimEnqueue::Full if disk.files.takes_a_block() => {
                     returned_full = true;
@@ -160,352 +135,15 @@ impl Tiers {
         }
         #[cfg(feature = "simulation")]
         if enqueued_for_disk && let Some(disk) = &self.disk {
-            disk.pending.auto_step_if_enabled();
+            disk.step_writer();
         }
         unpublished_any || (!enqueued_for_disk && !returned_full)
-    }
-
-    pub(super) async fn write_disk_batch(&self, batch: Vec<PendingWrite<'_>>) {
-        if batch.is_empty() {
-            self.compact_log_if_needed();
-            return;
-        }
-        let files = &self.disk().files;
-        let mut headroom = files.begin_disk_batch();
-        let mut moves = Vec::new();
-        let mut deferred = Vec::new();
-        for write in batch {
-            let moving = match write {
-                PendingWrite::Victim(victim) => {
-                    let Some(reader) = victim.read() else {
-                        victim.resolved();
-                        continue;
-                    };
-                    DiskMove::Victim { reader, victim }
-                }
-                PendingWrite::Landed(landed) if self.blocks.get(landed.block()).is_some() => {
-                    self.leave_uncached(landed);
-                    continue;
-                }
-                PendingWrite::Landed(landed) => DiskMove::Landed(landed),
-            };
-            if !self.can_persist(files, moving.block())
-                || files.chunks().is_closed()
-                || !headroom.has_free_space()
-            {
-                self.discard_unwritten(moving);
-                continue;
-            }
-            let Some(writer) = self.allocate_disk_chunk(files) else {
-                // A reader or another write can hold the last disk chunk.
-                // Only a successful batch can return this victim to CLOCK.
-                match moving {
-                    DiskMove::Victim { victim, .. } => deferred.push(victim),
-                    DiskMove::Landed(landed) => self.leave_uncached(landed),
-                }
-                continue;
-            };
-            if !headroom.try_reserve(writer.position().file()) {
-                drop(writer);
-                self.discard_unwritten(moving);
-                continue;
-            }
-            moves.push((moving, writer));
-        }
-        let discard_all = |moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>)>| {
-            for (moving, writer) in moves {
-                drop(writer);
-                self.discard_unwritten(moving);
-            }
-        };
-        if let Some(log) = files.log() {
-            let mut retired = Vec::new();
-            let flushed = {
-                let mut changes = log.changes();
-                retired.extend(moves.extract_if(.., |(moving, _)| {
-                    !changes.ensure_path(&self.paths, moving.block().file_version())
-                }));
-                changes.flush()
-            };
-            discard_all(retired);
-            if flushed.is_err() {
-                drop(headroom);
-                files.chunks().close();
-                discard_all(moves);
-                for victim in deferred {
-                    victim.evict();
-                }
-                return;
-            }
-        }
-        let write_ok = if moves.is_empty() {
-            true
-        } else {
-            let writes = moves
-                .iter()
-                .map(|(moving, writer)| {
-                    let hold = writer.hold_for_write(files.chunks());
-                    let buf = match moving {
-                        DiskMove::Victim { reader, .. } => {
-                            reader.lend_for_write(&self.memory, hold)
-                        }
-                        DiskMove::Landed(landed) => landed.write_buffer(hold),
-                    };
-                    crate::io::io_task::PageWrite {
-                        buf,
-                        at: writer.position(),
-                    }
-                })
-                .collect();
-            headroom.mark_writes_submitted();
-            files.write_batch(writes).await.is_ok()
-        };
-        drop(headroom);
-        if !write_ok {
-            discard_all(moves);
-        } else if !moves.is_empty() {
-            self.publish_disk_moves(moves);
-        }
-        self.compact_log_if_needed();
-        for victim in deferred {
-            if write_ok {
-                victim.keep_in_memory();
-            } else {
-                victim.evict();
-            }
-        }
-    }
-
-    fn publish_disk_moves(&self, moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>)>) {
-        let mut admitted = Vec::with_capacity(moves.len());
-        let mut landed_to_finish = Vec::new();
-        let mut retired_unlogged = Vec::new();
-        // The log guard must drop before unresolved victims call the policy on unwind.
-        let mut pending = moves.into_iter();
-        let mut moving;
-        let mut changes = self.log_changes();
-        for (next, writer) in &mut pending {
-            moving = next;
-            let block = moving.block();
-            if changes
-                .as_ref()
-                .is_some_and(|log| !log.knows_version(block.file_version()))
-            {
-                drop(writer);
-                retired_unlogged.push(moving);
-                continue;
-            }
-            let on_disk = writer.publish(block);
-            let source = match &moving {
-                DiskMove::Victim { reader, .. } => Some(PinnedBlock::Memory(reader)),
-                DiskMove::Landed(_) => None,
-            };
-            if let Some(admission) =
-                self.publish_block(PinnedBlock::Disk(&on_disk), source, changes.as_mut())
-            {
-                admitted.push(admission);
-            }
-            match moving {
-                DiskMove::Victim { victim, reader } => {
-                    victim.resolved();
-                    drop(reader);
-                }
-                DiskMove::Landed(landed) => landed_to_finish.push(landed),
-            }
-        }
-        drop(changes);
-        for landed in landed_to_finish {
-            self.leave_uncached(landed);
-        }
-        for moving in retired_unlogged {
-            self.discard_unwritten(moving);
-        }
-        for (chunk, block) in admitted {
-            self.placement.on_admit(Tier::Disk, chunk, block);
-        }
-    }
-
-    fn discard_unwritten(&self, moving: DiskMove<'_>) {
-        match moving {
-            DiskMove::Victim { reader, victim } => {
-                self.evict_memory_reader(reader);
-                victim.resolved();
-            }
-            DiskMove::Landed(landed) => self.leave_uncached(landed),
-        }
-    }
-
-    pub(super) fn compact_log_if_needed(&self) {
-        let files = &self.disk().files;
-        if let Some(log) = files.log()
-            && log.compact_if_needed(&self.paths).is_err()
-        {
-            files.chunks().close();
-        }
-    }
-
-    pub(super) fn evict_from_memory(&self, chunk: ChunkId) -> bool {
-        let Some(victim) = self.memory.pin_for_eviction(chunk) else {
-            return false;
-        };
-        self.evict_memory_reader(victim)
-    }
-
-    pub(super) fn evict_memory_reader(&self, victim: MemoryChunkReader<'_>) -> bool {
-        self.forget_if_closed(
-            victim.unpublish(),
-            victim.block(),
-            Location::Memory(victim.chunk()),
-        )
-    }
-
-    pub(super) fn drop_memory_block(&self, chunk: ChunkId, block: BlockKey) {
-        if let Some(held) = self.memory.read(chunk, block) {
-            self.evict_memory_reader(held);
-        }
-    }
-
-    #[cfg(all(test, feature = "shuttle"))]
-    pub(super) fn evict_from_disk(&self, chunk: ChunkId) -> bool {
-        let Some(victim) = self.disk().files.chunks().pin_for_eviction(chunk) else {
-            return false;
-        };
-        self.evict_disk_reader(victim)
-    }
-
-    /// Evicts the disk chunk pinned by `victim`, logging `Free` if this call closed it,
-    /// and releases the reader pin.
-    pub(super) fn evict_disk_reader(&self, victim: DiskChunkReader<'_>) -> bool {
-        self.evict_disk_reader_locked(victim, self.log_changes().as_mut())
-    }
-
-    /// As `evict_disk_reader`, when the caller already holds the persistence log lock.
-    pub(super) fn evict_disk_reader_locked(
-        &self,
-        victim: DiskChunkReader<'_>,
-        changes: Option<&mut LogChanges<'_>>,
-    ) -> bool {
-        let chunk = victim.chunk();
-        let closed = PinnedBlock::Disk(&victim).unpublish(changes);
-        self.forget_if_closed(closed, victim.block(), Location::Disk(chunk))
-    }
-
-    pub(super) fn publish_memory(
-        &self,
-        reader: &MemoryChunkReader<'_>,
-        from: Option<&DiskChunkReader<'_>>,
-    ) {
-        let mut changes = from.and_then(|_| self.log_changes());
-        let admitted = self.publish_block(
-            PinnedBlock::Memory(reader),
-            from.map(PinnedBlock::Disk),
-            changes.as_mut(),
-        );
-        drop(changes);
-        if let Some((chunk, block)) = admitted {
-            Victim::admit_memory(self, chunk, block);
-        }
-    }
-
-    /// The pins prevent reuse until the index and the log agree.
-    /// The caller reports the admission after it releases the log lock.
-    fn publish_block(
-        &self,
-        destination: PinnedBlock<'_>,
-        source: Option<PinnedBlock<'_>>,
-        mut changes: Option<&mut LogChanges<'_>>,
-    ) -> Option<(ChunkId, BlockKey)> {
-        let (block, to) = destination.identity();
-        let installed = match &source {
-            None => self.blocks.insert_if_absent(block, to),
-            Some(reader) => {
-                let (old_block, from) = reader.identity();
-                debug_assert_eq!(old_block, block);
-                self.blocks.replace_if(block, from, to)
-            }
-        };
-        if !installed {
-            destination.unpublish(None);
-            return None;
-        }
-        if let Some(reader) = source {
-            reader.unpublish(changes.as_deref_mut());
-        }
-
-        // Eviction can close the destination before the index names it.
-        // The pin prevents reuse until remove_if clears the stale entry.
-        let (chunk, published) = match to {
-            Location::Memory(chunk) => (chunk, self.memory.is_published(chunk)),
-            Location::Disk(chunk) => (chunk, self.disk().files.chunks().is_published(chunk)),
-        };
-        if !published {
-            self.blocks.remove_if(block, to);
-            return None;
-        }
-        if let Location::Disk(chunk) = to
-            && let Some(log) = changes
-        {
-            log.add(block, chunk);
-        }
-        Some((chunk, block))
-    }
-
-    /// Closed first, so a read that finds the entry from then on finds the chunk closed.
-    fn forget_if_closed(&self, closed: bool, block: BlockKey, location: Location) -> bool {
-        if closed {
-            self.blocks.remove_if(block, location);
-        }
-        closed
-    }
-}
-
-enum PinnedBlock<'a> {
-    Memory(&'a MemoryChunkReader<'a>),
-    Disk(&'a DiskChunkReader<'a>),
-}
-
-impl PinnedBlock<'_> {
-    fn identity(&self) -> (BlockKey, Location) {
-        match self {
-            Self::Memory(reader) => (reader.block(), Location::Memory(reader.chunk())),
-            Self::Disk(reader) => (reader.block(), Location::Disk(reader.chunk())),
-        }
-    }
-
-    fn unpublish(self, changes: Option<&mut LogChanges<'_>>) -> bool {
-        match self {
-            Self::Memory(reader) => reader.unpublish(),
-            Self::Disk(reader) => {
-                let closed = reader.unpublish();
-                if closed && let Some(log) = changes {
-                    log.free(reader.block().file_version(), reader.chunk());
-                }
-                closed
-            }
-        }
     }
 }
 
 pub(super) enum Promotion<'cache> {
     InMemory(MemoryChunkReader<'cache>),
     NoRoom(DiskChunkReader<'cache>),
-}
-
-enum DiskMove<'c> {
-    Victim {
-        reader: MemoryChunkReader<'c>,
-        victim: Victim<'c>,
-    },
-    Landed(LandedBlock),
-}
-
-impl DiskMove<'_> {
-    fn block(&self) -> BlockKey {
-        match self {
-            Self::Victim { reader, .. } => reader.block(),
-            Self::Landed(landed) => landed.block(),
-        }
-    }
 }
 
 #[cfg(all(test, any(unix, feature = "shuttle")))]
@@ -524,7 +162,9 @@ mod tests {
     use crate::cache::policy::{
         Admit, BlockRead, ClockPolicy, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, Tier,
     };
-    use crate::cache::storage::DiskFile;
+    use crate::cache::storage::index::Location;
+    use crate::cache::storage::{CacheFiles, DiskFile};
+    use crate::cache::{BlockKey, ChunkId};
     use crate::io::file_system::FileSystem;
     use crate::io::sync::{Arc, thread};
 
@@ -654,7 +294,7 @@ mod tests {
 
             // 2. Once disk closes (e.g. log compaction failure), memory victims degrade to
             //    synchronous eviction so fresh blocks continue caching and hitting in RAM!
-            cache.tiers.disk().files.chunks().close();
+            cache.tiers.disk().files.close_writes();
             for step in 0..12u8 {
                 let name = [b'd', step];
                 assert_eq!(fill_one(&name, 0x80 + step), 1);
@@ -703,17 +343,16 @@ mod tests {
             let mut writer = cache.tiers.memory.allocate().unwrap();
             writer.bytes_mut()[..4096].fill(0x11);
             let held_reader = writer.publish(pinned_key);
-            assert!(
-                cache
-                    .tiers
-                    .blocks
-                    .insert_if_absent(pinned_key, Location::Memory(held_reader.chunk()))
-            );
+            assert!(cache.tiers.blocks.install(
+                pinned_key,
+                None,
+                Location::Memory(held_reader.chunk())
+            ));
             cache
                 .tiers
                 .placement
                 .on_admit(Tier::Memory, held_reader.chunk(), pinned_key);
-            cache.tiers.disk().files.chunks().close();
+            cache.tiers.disk().files.close_writes();
 
             let _ = cache.resolve(b"coalesced", Some("v1"), 4096).unwrap();
             let (claimed_tx, claimed_rx) = crate::io::sync::mpsc::channel();

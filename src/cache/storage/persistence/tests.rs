@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::*;
-use crate::cache::storage::disk::CacheFileOwner;
+use crate::cache::storage::cache_file_owner::CacheFileOwner;
 use crate::io::file_system::{FileSystem, OpenFile};
 
 const MIB: u64 = 1 << 20;
@@ -233,18 +233,17 @@ fn online_compaction_triggers_at_max_of_cap_and_base_and_preserves_memory_only_p
     let dir = tempfile::tempdir().unwrap();
     let files = opened(dir.path(), &["cache0", "cache1"]);
     let log_path = dir.path().join("log");
-    let mut log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
-        .unwrap()
-        .unwrap();
     // Tiny cap below base_bytes: threshold must clamp to base_bytes for amortized O(1).
-    log.set_max_log_bytes(NonZeroU64::new(1).unwrap());
+    let log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
+        .unwrap()
+        .unwrap()
+        .with_max_log_bytes(NonZeroU64::new(1).unwrap());
     log.rebase(Some(&sample_base())).unwrap();
     let base_len = std::fs::metadata(&log_path).unwrap().len();
     let inode_before = std::fs::metadata(&log_path).unwrap().ino();
 
     let paths = PathTable::new();
-    paths.resume_ids_at(sample_base().next_id());
-    paths.restore_versions(sample_base().versions());
+    sample_base().restore_paths(&paths);
 
     // Add a memory-only version (0 disk blocks): small record below base_bytes does not compact.
     let (mem_only, _) = paths.name(b"digest/mem_only", "em", MIB);
@@ -309,15 +308,14 @@ fn online_compaction_failure_invalidates_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let files = opened(dir.path(), &["cache0", "cache1"]);
     let log_path = dir.path().join("log");
-    let mut log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
+    let log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
         .unwrap()
-        .unwrap();
-    log.set_max_log_bytes(NonZeroU64::new(1).unwrap());
+        .unwrap()
+        .with_max_log_bytes(NonZeroU64::new(1).unwrap());
     log.rebase(Some(&sample_base())).unwrap();
 
     let paths = PathTable::new();
-    paths.resume_ids_at(sample_base().next_id());
-    paths.restore_versions(sample_base().versions());
+    sample_base().restore_paths(&paths);
     for step in 0..16u64 {
         let name = format!("digest/fail-churn-{step:02}-padding");
         let (version, _) = paths.name(name.as_bytes(), "ef", MIB);
@@ -366,15 +364,14 @@ fn online_compaction_rejects_and_truncates_incomplete_log_file() {
     let dir = tempfile::tempdir().unwrap();
     let files = opened(dir.path(), &["cache0", "cache1"]);
     let log_path = dir.path().join("log");
-    let mut log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
+    let log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
         .unwrap()
-        .unwrap();
-    log.set_max_log_bytes(NonZeroU64::new(1).unwrap());
+        .unwrap()
+        .with_max_log_bytes(NonZeroU64::new(1).unwrap());
     log.rebase(Some(&sample_base())).unwrap();
 
     let paths = PathTable::new();
-    paths.resume_ids_at(sample_base().next_id());
-    paths.restore_versions(sample_base().versions());
+    sample_base().restore_paths(&paths);
     for step in 0..16u64 {
         let name = format!("digest/truncated-log-churn-{step:02}-padding");
         let (version, _) = paths.name(name.as_bytes(), "et", MIB);
@@ -415,10 +412,10 @@ fn online_compaction_rejects_sparse_extended_log_before_allocation() {
     let dir = tempfile::tempdir().unwrap();
     let files = opened(dir.path(), &["cache0", "cache1"]);
     let log_path = dir.path().join("log");
-    let mut log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
+    let log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
         .unwrap()
-        .unwrap();
-    log.set_max_log_bytes(NonZeroU64::new(1).unwrap());
+        .unwrap()
+        .with_max_log_bytes(NonZeroU64::new(1).unwrap());
     log.rebase(Some(&sample_base())).unwrap();
 
     let paths = PathTable::new();
@@ -464,10 +461,10 @@ fn online_compaction_resolves_relative_path_and_preserves_replaced_unrelated_fil
     // 2. Replacement before compaction starts: invalidates the open log descriptor without
     // deleting or modifying the unrelated replacement file.
     let log_path = dir.path().join("log");
-    let mut log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
+    let log = PersistenceLog::at(&FileSystem::default(), &log_path, &files, 4)
         .unwrap()
-        .unwrap();
-    log.set_max_log_bytes(NonZeroU64::new(1).unwrap());
+        .unwrap()
+        .with_max_log_bytes(NonZeroU64::new(1).unwrap());
     log.rebase(Some(&sample_base())).unwrap();
 
     let paths = PathTable::new();
@@ -506,10 +503,10 @@ fn online_compaction_resolves_relative_path_and_preserves_replaced_unrelated_fil
     let mut mid_tmp = mid_log_path.as_os_str().to_owned();
     mid_tmp.push(".tmp");
     let mid_tmp_path = std::path::PathBuf::from(mid_tmp);
-    let mut mid_log = PersistenceLog::at(&FileSystem::default(), &mid_log_path, &mid_files, 4)
+    let mid_log = PersistenceLog::at(&FileSystem::default(), &mid_log_path, &mid_files, 4)
         .unwrap()
-        .unwrap();
-    mid_log.set_max_log_bytes(NonZeroU64::new(1).unwrap());
+        .unwrap()
+        .with_max_log_bytes(NonZeroU64::new(1).unwrap());
     mid_log.rebase(Some(&sample_base())).unwrap();
 
     let mid_paths = PathTable::new();
@@ -551,10 +548,10 @@ fn online_compaction_resolves_relative_path_and_preserves_replaced_unrelated_fil
     // across `rename` prevents subsequent appends from ever writing into the replacement file.
     let post_files = opened(dir.path(), &["post_cache0", "post_cache1"]);
     let post_log_path = dir.path().join("post-log");
-    let mut post_log = PersistenceLog::at(&FileSystem::default(), &post_log_path, &post_files, 4)
+    let post_log = PersistenceLog::at(&FileSystem::default(), &post_log_path, &post_files, 4)
         .unwrap()
-        .unwrap();
-    post_log.set_max_log_bytes(NonZeroU64::new(1).unwrap());
+        .unwrap()
+        .with_max_log_bytes(NonZeroU64::new(1).unwrap());
     post_log.rebase(Some(&sample_base())).unwrap();
 
     let post_paths = PathTable::new();
@@ -673,16 +670,14 @@ fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_vers
         let files = opened(dir.path(), &["large_base_cache"]);
         let file = dir.path().join("large_base.log");
         let n = 65_536u32;
-        let mut log = PersistenceLog::at(&FileSystem::default(), &file, &files, n + 1)
+        let log = PersistenceLog::at(&FileSystem::default(), &file, &files, n + 1)
             .unwrap()
             .unwrap();
-        log.set_paths_capacity(2);
         let blocks: Vec<(u32, u32)> = (0..n).map(|i| (i, i)).collect();
         let base = LogBase::new(1, vec![on_disk(b"large", 0, u64::from(n) * MIB, &blocks)]);
         log.rebase(Some(&base)).unwrap();
         let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(2).unwrap());
-        paths.resume_ids_at(1);
-        paths.restore_versions(base.versions());
+        base.restore_paths(&paths);
         let mut old = None;
         for i in 1..=198u32 {
             let tag = format!("{i:03}");
@@ -708,11 +703,10 @@ fn large_multiblock_base_preserves_byte_amortization_while_bounding_flushed_vers
     {
         let files = opened(dir.path(), &["huge_cap_cache"]);
         let file = dir.path().join("huge_cap.log");
-        let mut log = PersistenceLog::at(&FileSystem::default(), &file, &files, 4)
+        let log = PersistenceLog::at(&FileSystem::default(), &file, &files, 4)
             .unwrap()
-            .unwrap();
-        log.set_max_log_bytes(NonZeroU64::new(1 << 30).unwrap());
-        log.set_paths_capacity(2);
+            .unwrap()
+            .with_max_log_bytes(NonZeroU64::new(1 << 30).unwrap());
         log.rebase(None).unwrap();
         let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(2).unwrap());
         let mut old = None;
@@ -750,18 +744,16 @@ fn logged_paths_bound_triggers_compaction_on_large_base_with_small_paths_capacit
     let n = 65_536u32;
     let files = opened(dir.path(), &["logged_paths_bound_cache"]);
     let file = dir.path().join("logged_paths_bound.log");
-    let mut log = PersistenceLog::at(&FileSystem::default(), &file, &files, n + 1)
+    let log = PersistenceLog::at(&FileSystem::default(), &file, &files, n + 1)
         .unwrap()
-        .unwrap();
-    log.set_max_log_bytes(NonZeroU64::new(1 << 30).unwrap());
-    log.set_paths_capacity(4);
+        .unwrap()
+        .with_max_log_bytes(NonZeroU64::new(1 << 30).unwrap());
     let blocks: Vec<(u32, u32)> = (0..n).map(|i| (i, i)).collect();
     let base = LogBase::new(1, vec![on_disk(b"large", 0, u64::from(n) * MIB, &blocks)]);
     log.rebase(Some(&base)).unwrap();
 
     let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(4).unwrap());
-    paths.resume_ids_at(1);
-    paths.restore_versions(base.versions());
+    base.restore_paths(&paths);
 
     // Churn distinct paths (not the same path): `logged_paths` must trigger compaction once it
     // exceeds `base_path_count + max(2 * paths_capacity, base_path_count, 64)` (65 here, so at 66)
@@ -801,11 +793,10 @@ fn large_multi_path_base_with_small_paths_capacity_amortizes_path_compaction() {
     let base_count = 512u32;
     let files = opened(dir.path(), &["large_multipath_base_cache"]);
     let file = dir.path().join("large_multipath_base.log");
-    let mut log = PersistenceLog::at(&FileSystem::default(), &file, &files, base_count + 1)
+    let log = PersistenceLog::at(&FileSystem::default(), &file, &files, base_count + 1)
         .unwrap()
-        .unwrap();
-    log.set_max_log_bytes(NonZeroU64::new(1 << 30).unwrap());
-    log.set_paths_capacity(4);
+        .unwrap()
+        .with_max_log_bytes(NonZeroU64::new(1 << 30).unwrap());
 
     let base_versions: Vec<VersionOnDisk> = (0..base_count)
         .map(|i| {
@@ -817,8 +808,7 @@ fn large_multi_path_base_with_small_paths_capacity_amortizes_path_compaction() {
     log.rebase(Some(&base)).unwrap();
 
     let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(4).unwrap());
-    paths.resume_ids_at(u64::from(base_count));
-    paths.restore_versions(base.versions());
+    base.restore_paths(&paths);
 
     // Appending 640 distinct new paths over a 512-path base with `paths_capacity == 4` must
     // amortize base rewrites (at most 1 compaction, not 10+ full-base rewrites every 64 paths).
@@ -982,7 +972,7 @@ fn warm_rebase_invalidates_an_offline_hard_link_before_chunk_reuse() {
     let cache_file = FileSystem::default()
         .open_cache_file(&dir.path().join("cache"), false)
         .unwrap();
-    crate::cache::storage::disk::CacheFileOwner::fresh(&FileSystem::default())
+    crate::cache::storage::cache_file_owner::CacheFileOwner::fresh(&FileSystem::default())
         .unwrap()
         .claim(&[cache_file])
         .unwrap();
