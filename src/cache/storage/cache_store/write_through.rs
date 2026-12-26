@@ -19,10 +19,8 @@ impl ObjectCache {
         self.tiers.paths.cancel_write_admission(path);
     }
 
-    /// Resolves and publishes `path` under a fresh `FileVersionId` in `PathTable` when `ticket`
-    /// remains unrevoked (retiring any prior committed or provisional version in place and
-    /// queueing `LogEntry::Path` in memory with no disk I/O unless `Free` records are pending)
-    /// before write-through block admission begins.
+    /// A current ticket publishes a fresh version before block admission.
+    /// Retirement flushes any pending frees for a displaced disk version.
     #[cfg(feature = "object-store")]
     pub(in crate::cache) fn begin_admit_written(
         &self,
