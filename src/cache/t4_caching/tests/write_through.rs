@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::task::{Context, Waker};
 
 use futures_util::future::try_join_all;
@@ -634,47 +634,72 @@ fn cancelling_put_opts_and_complete_mid_admit_written_invalidates_known_files() 
     TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
-        let store = dir.builder(&inner).with_write_through().build().unwrap();
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(Some((parked_tx, release_rx))));
+        let store = dir
+            .builder(&inner)
+            .with_queue_depth(1)
+            .with_write_through()
+            .with_placement_policy(move |tiers: TierSizes| {
+                let gate = Arc::clone(&gate);
+                ScriptedPlacement::new(tiers, |_| Admit::Memory)
+                    .on_write(|w| {
+                        if w.block().index() == 0 {
+                            Admit::Disk
+                        } else {
+                            Admit::Bypass
+                        }
+                    })
+                    .after_admit(move |tier| {
+                        if tier == Tier::Disk
+                            && let Some((parked, release)) = gate.lock().unwrap().take()
+                        {
+                            let _ = parked.send(());
+                            let _ = release.recv();
+                        }
+                    })
+            })
+            .build()
+            .unwrap();
 
         let path = Path::from("cancel-mid-admit");
-        let v1 = file_bytes(64 * 1024, 15);
-        let v2 = file_bytes(64 * 1024, 16);
-        let v3 = file_bytes(64 * 1024, 17);
+        let len = MIB + 4096;
+        let (v1, v2, v3) = (
+            file_bytes(len, 15),
+            file_bytes(len, 16),
+            file_bytes(len, 17),
+        );
+        let read_now = |range| block_on(store.get_range(&path, range)).unwrap();
 
-        // Warm KnownFiles and cache with v1.
+        // Park `t4-disk-writer` in `on_admit(Tier::Disk)` after v1, then fill the single
+        // `PendingDisk` slot so subsequent writes suspend at `PendingDisk::enqueue_landed`.
         put(&store, &path, &v1);
-        assert_eq!(get_range(&store, &path, 0..v1.len() as u64), v1);
+        parked_rx.recv().unwrap();
+        assert_eq!(read_now(0..len), v1);
+        put(&store, &Path::from("queue-fill"), &file_bytes(4096, 14));
 
-        // 1. Cancel `put_opts` while `admit_written` is suspended.
-        let (before, _) = store.pause_next_admission();
-        {
-            let mut fut = pin!(store.put_opts(&path, v2.clone().into(), PutOptions::default()));
+        let assert_cancel_cleans_up = |mut fut: Pin<&mut dyn Future<Output = _>>, next: &Bytes| {
             let mut cx = Context::from_waker(Waker::noop());
             assert!(fut.as_mut().poll(&mut cx).is_pending());
-            assert!(before.has_waiter());
-            assert_eq!(store.staged_bytes(), v2.len() as u64);
-            // KnownFiles was ALREADY invalidated before `admit_written.await` even while pending.
-            assert_eq!(get_range(&store, &path, 0..v2.len() as u64), v2);
-        }
-        assert_eq!(store.staged_bytes(), 0);
-        assert_eq!(store.staged_pieces(), 0);
-        assert_eq!(get_range(&store, &path, 0..v2.len() as u64), v2);
+            assert_eq!(store.staged_bytes(), len);
+            assert_eq!(read_now(MIB..len), next.slice(MIB as usize..));
+        };
 
-        // 2. Cancel multipart `complete` while `admit_written` is suspended.
+        assert_cancel_cleans_up(
+            pin!(store.put_opts(&path, v2.clone().into(), PutOptions::default())),
+            &v2,
+        );
+        assert_eq!((store.staged_bytes(), store.staged_pieces()), (0, 0));
+        assert_eq!(read_now(0..len), v2);
+
         let mut upload = block_on(store.put_multipart(&path)).unwrap();
         block_on(upload.put_part(v3.clone().into())).unwrap();
-        let (before, _) = store.pause_next_admission();
-        {
-            let mut fut = pin!(upload.complete());
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(fut.as_mut().poll(&mut cx).is_pending());
-            assert!(before.has_waiter());
-            assert_eq!(store.staged_bytes(), v3.len() as u64);
-            assert_eq!(get_range(&store, &path, 0..v3.len() as u64), v3);
-        }
-        assert_eq!(store.staged_bytes(), 0);
-        assert_eq!(store.staged_pieces(), 0);
-        assert_eq!(get_range(&store, &path, 0..v3.len() as u64), v3);
+        assert_cancel_cleans_up(pin!(upload.complete()), &v3);
+        assert_eq!((store.staged_bytes(), store.staged_pieces()), (0, 0));
+        assert_eq!(read_now(0..len), v3);
+
+        drop(release_tx);
     });
 }
 
@@ -869,7 +894,7 @@ fn retained_multipart_upload_does_not_hold_disk_cache_lock() {
 
 #[test]
 fn delayed_write_admission_fenced_by_not_found_failed_condition_and_newer_metadata() {
-    use std::pin::pin;
+    use std::pin::{Pin, pin};
     use std::task::{Context, Waker};
 
     TestSchedule::once(|| {

@@ -415,7 +415,7 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
         assert_precondition(block_on(stale_handle.read(0..64, None)));
 
         // Refilled `pkeep` stays warm across the verified `304` and takeover (0 backend calls),
-        // promotes to RAM on second hit, and recovers `direct_local_owner` memory reads.
+        // promotes to RAM on second hit, and recovers local-owner memory reads.
         inner.take_asked();
         let keep_after = client.open_listed(meta_keep);
         for _ in 0..2 {
@@ -427,7 +427,7 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
         assert_eq!(
             keep_after.try_read_memory(0..4096),
             Some(keep_bytes),
-            "post-takeover handle recovers direct_local_owner memory reads"
+            "post-takeover handle recovers local-owner memory reads"
         );
         assert_eq!(inner.take_asked(), Vec::<Asked>::new());
     };

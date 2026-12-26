@@ -20,10 +20,6 @@ use crate::io::sync::Arc;
 pub struct FileHandle {
     store: Cache<ObjectBackend>,
     file: Arc<KnownFile>,
-    /// Monotonic fast-path witness (`store.is_local_owner()` at open time): once a
-    /// process owns the local `ObjectCache`, it stays the local owner for its entire lifetime,
-    /// avoiding per-hit dyn vtable dispatch on memory hits.
-    direct_local_owner: bool,
 }
 
 impl T4Caching {
@@ -55,21 +51,11 @@ impl T4Caching {
 
 impl FileHandle {
     fn new(store: Cache<ObjectBackend>, file: Arc<KnownFile>) -> Self {
-        let direct_local_owner = store.is_local_owner();
-        Self {
-            store,
-            file,
-            direct_local_owner,
-        }
+        Self { store, file }
     }
 
     pub fn meta(&self) -> &ObjectMeta {
         self.file.meta()
-    }
-
-    #[inline]
-    fn is_local_owner(&self) -> bool {
-        self.direct_local_owner || self.store.is_local_owner()
     }
 
     /// Synchronously reads `range` of the file (clamped to its end, as [`Self::read`] does) if
@@ -82,9 +68,6 @@ impl FileHandle {
     ///
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
-        if !self.is_local_owner() {
-            return None;
-        }
         let cache = self.store.local_cache()?;
         let meta = self.file.meta();
         let e_tag = meta.e_tag.as_deref()?;
@@ -105,9 +88,7 @@ impl FileHandle {
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
         let range = ObjectRead::bounded_bytes_of(range, self.file.meta().size)?;
-        if self.is_local_owner()
-            && let Some(bytes) = self.try_read_resident_block(range.clone(), intent)
-        {
+        if let Some(bytes) = self.try_read_resident_block(range.clone(), intent) {
             return Ok(bytes);
         }
         self.read_miss(range, intent).await

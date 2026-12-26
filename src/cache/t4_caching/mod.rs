@@ -717,11 +717,6 @@ mod test_support {
     }
 
     impl ManualGate {
-        #[cfg(all(unix, feature = "object-store"))]
-        pub(super) fn has_waiter(&self) -> bool {
-            !self.state.lock().unwrap().wakers.is_empty()
-        }
-
         pub(super) async fn wait(&self) {
             poll_fn(|cx| {
                 let mut state = self.state.lock().unwrap();
