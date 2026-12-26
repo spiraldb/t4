@@ -1,36 +1,35 @@
+use super::layout::CacheLayout;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use super::log::{BootId, DiskLog, LogEntry};
-use super::{LogBase, LogReader, LogWriter, VersionOnDisk};
+use super::{LogBase, VersionOnDisk};
 use crate::cache::storage::FileVersion;
-use crate::cache::storage::disk::CacheFileOwner;
+use crate::cache::storage::cache_file_owner::CacheFileOwner;
 use crate::cache::storage::index::PathTable;
 use crate::cache::{BlockKey, ChunkId, FileVersionId};
 use crate::io::file_system::{FileIdentity, FileSystem, OpenFile};
 use crate::io::sync::{Mutex, MutexGuard};
 
-pub(in crate::cache) struct PersistenceLog {
+pub(in crate::cache::storage) struct PersistenceLog {
     file_system: FileSystem,
     path: PathBuf,
     cache_files: Vec<OpenFile>,
     layout: CacheLayout,
     boot: BootId,
     max_log_bytes: NonZeroU64,
-    paths_capacity: usize,
     append: Mutex<Option<LogAppend>>,
 }
 
 impl PersistenceLog {
     /// Default appended record bytes before online log compaction (64 MiB).
-    pub(in crate::cache) const DEFAULT_MAX_LOG_BYTES: u64 = 64 << 20;
+    pub(in crate::cache::storage) const DEFAULT_MAX_LOG_BYTES: u64 = 64 << 20;
 
     #[cfg(any(all(unix, test, not(feature = "shuttle")), feature = "__fuzz"))]
-    pub(in crate::cache) fn at(
+    pub(in crate::cache::storage) fn at(
         file_system: &FileSystem,
         path: &Path,
         opened: &[OpenFile],
@@ -46,7 +45,7 @@ impl PersistenceLog {
         )
     }
 
-    pub(in crate::cache) fn at_with_owners(
+    pub(in crate::cache::storage) fn at_with_owners(
         file_system: &FileSystem,
         path: &Path,
         opened: &[OpenFile],
@@ -63,12 +62,11 @@ impl PersistenceLog {
         )
     }
 
-    pub(in crate::cache) fn set_max_log_bytes(&mut self, max_log_bytes: NonZeroU64) {
-        self.max_log_bytes = max_log_bytes;
-    }
-
-    pub(in crate::cache) fn set_paths_capacity(&mut self, paths_capacity: usize) {
-        self.paths_capacity = paths_capacity;
+    pub(in crate::cache::storage) fn with_max_log_bytes(self, max_log_bytes: NonZeroU64) -> Self {
+        Self {
+            max_log_bytes,
+            ..self
+        }
     }
 
     #[cfg(all(unix, test, not(feature = "shuttle")))]
@@ -93,25 +91,8 @@ impl PersistenceLog {
         boot: Option<BootId>,
     ) -> io::Result<Option<Self>> {
         let path = file_system.resolve_path(path)?;
-        let files = match owners {
-            Some(owners) => {
-                debug_assert_eq!(owners.len(), opened.len());
-                (owners.len() == opened.len())
-                    .then(|| {
-                        opened
-                            .iter()
-                            .zip(owners.iter().copied())
-                            .map(|(file, owner)| FileStamp::of(file, Some(owner)))
-                            .collect::<Option<_>>()
-                    })
-                    .flatten()
-            }
-            None => opened
-                .iter()
-                .map(|file| FileStamp::of(file, None))
-                .collect::<Option<_>>(),
-        };
-        let (Some(boot), Some(files)) = (boot, files) else {
+        let layout = CacheLayout::of(opened, owners, chunks_per_file);
+        let (Some(boot), Some(layout)) = (boot, layout) else {
             match file_system.remove(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -127,28 +108,24 @@ impl PersistenceLog {
             file_system: file_system.clone(),
             path,
             cache_files,
-            layout: CacheLayout {
-                chunks_per_file,
-                files,
-            },
+            layout,
             boot,
             max_log_bytes: NonZeroU64::new(Self::DEFAULT_MAX_LOG_BYTES)
                 .expect("default max log bytes is non-zero"),
-            paths_capacity: PathTable::DEFAULT_MIN_CAPACITY,
             append: Mutex::new(None),
         }))
     }
 
     /// The blocks a build may keep: `None` for a log of another boot or of other files, or
     /// one that is absent, unreadable or doubtful.
-    pub(in crate::cache) fn replay(&self) -> Option<LogBase> {
+    pub(in crate::cache::storage) fn replay(&self) -> Option<LogBase> {
         let bytes = self.file_system.read(&self.path).ok()?;
         DiskLog::replay(&bytes, &self.layout, self.boot)
     }
 
     /// Before a chunk is written, so each record appended after applies to the base: the blocks
     /// kept, or none.
-    pub(in crate::cache) fn rebase(&self, kept: Option<&LogBase>) -> io::Result<()> {
+    pub(in crate::cache::storage) fn rebase(&self, kept: Option<&LogBase>) -> io::Result<()> {
         let empty = LogBase::new(0, Vec::new());
         self.replace_base(kept.unwrap_or(&empty))
     }
@@ -240,7 +217,7 @@ impl PersistenceLog {
         Ok(())
     }
 
-    pub(in crate::cache) fn changes(&self) -> LogChanges<'_> {
+    pub(in crate::cache::storage) fn changes(&self) -> LogChanges<'_> {
         LogChanges {
             log: self,
             append: self.append.lock().unwrap(),
@@ -248,7 +225,7 @@ impl PersistenceLog {
     }
 
     #[cfg(all(unix, test, any(not(feature = "shuttle"), feature = "object-store")))]
-    pub(in crate::cache) fn pending_metadata_counts(&self) -> (usize, usize) {
+    pub(in crate::cache::storage) fn pending_metadata_counts(&self) -> (usize, usize) {
         self.append
             .lock()
             .unwrap()
@@ -258,7 +235,7 @@ impl PersistenceLog {
             })
     }
 
-    pub(in crate::cache) fn knows_version(&self, version: FileVersionId) -> bool {
+    pub(in crate::cache::storage) fn knows_version(&self, version: FileVersionId) -> bool {
         self.append.lock().unwrap().as_ref().is_some_and(|append| {
             append.accepts_entries() && append.known_versions.contains(&version.get())
         })
@@ -268,7 +245,10 @@ impl PersistenceLog {
     /// `max_log_bytes.max(base_bytes)`, amortizing base-rewrite bytes against appended records.
     ///
     /// Only the disk writer compacts the live log.
-    pub(in crate::cache) fn compact_if_needed(&self, paths: &PathTable) -> io::Result<bool> {
+    pub(in crate::cache::storage) fn compact_if_needed(
+        &self,
+        paths: &PathTable,
+    ) -> io::Result<bool> {
         self.compact_if_needed_inner(paths, || {}, || {})
     }
 
@@ -300,16 +280,12 @@ impl PersistenceLog {
                 "the persistence log failed; disk writes are closed",
             ));
         }
-        let paths_cap = self.effective_paths_capacity(paths);
+        let paths_cap = paths.capacity().get();
         if !append.needs_compaction(self.max_log_bytes.get(), paths_cap) {
             return Ok(false);
         }
         self.rebase_live_log_locked(append, paths, after_replay, after_rename)?;
         Ok(true)
-    }
-
-    fn effective_paths_capacity(&self, paths: &PathTable) -> usize {
-        self.paths_capacity.min(paths.capacity().get())
     }
 
     fn rebase_live_log_locked(
@@ -380,7 +356,7 @@ impl PersistenceLog {
 
     /// Appends the last batch and rejects later entries. The caller closes the chunk table
     /// first so the writer cannot reuse a chunk after the log seals.
-    pub(in crate::cache) fn finish_and_seal(&self) -> io::Result<()> {
+    pub(in crate::cache::storage) fn finish_and_seal(&self) -> io::Result<()> {
         let mut guard = self.append.lock().unwrap();
         let Some(append) = guard.as_mut() else {
             return Ok(());
@@ -416,7 +392,7 @@ impl PersistenceLog {
     }
 
     #[cfg(all(feature = "object-store", any(all(unix, test), feature = "__fuzz")))]
-    pub(in crate::cache) fn abandon(&self) {
+    pub(in crate::cache::storage) fn abandon(&self) {
         if let Some(append) = self.append.lock().unwrap().as_mut()
             && append.state == AppendState::Active
         {
@@ -430,7 +406,7 @@ impl PersistenceLog {
     }
 
     #[cfg(all(unix, test, not(feature = "shuttle")))]
-    pub(in crate::cache) fn path(&self) -> &Path {
+    pub(in crate::cache::storage) fn path(&self) -> &Path {
         &self.path
     }
 
@@ -440,7 +416,7 @@ impl PersistenceLog {
     }
 }
 
-pub(in crate::cache) struct LogChanges<'a> {
+pub(in crate::cache::storage) struct LogChanges<'a> {
     log: &'a PersistenceLog,
     append: MutexGuard<'a, Option<LogAppend>>,
 }
@@ -489,7 +465,7 @@ impl LogChanges<'_> {
         self.knows_version(id)
     }
 
-    pub(in crate::cache) fn knows_version(&self, version: FileVersionId) -> bool {
+    pub(in crate::cache::storage) fn knows_version(&self, version: FileVersionId) -> bool {
         self.append.as_ref().is_some_and(|append| {
             append.accepts_entries() && append.known_versions.contains(&version.get())
         })
@@ -509,7 +485,7 @@ impl LogChanges<'_> {
     }
 
     /// The chunk table handed `chunk` out free, and the index names `block` there.
-    pub(in crate::cache) fn add(&mut self, block: BlockKey, chunk: ChunkId) {
+    pub(in crate::cache::storage) fn add(&mut self, block: BlockKey, chunk: ChunkId) {
         if let Some(append) = self.append.as_mut()
             && append.accepts_entries()
         {
@@ -523,7 +499,7 @@ impl LogChanges<'_> {
 
     /// Records a pending `Free` for `chunk` when `version` is still tracked in the log.
     /// Versions that compaction already omitted need no record.
-    pub(in crate::cache) fn free(&mut self, version: FileVersionId, chunk: ChunkId) {
+    pub(in crate::cache::storage) fn free(&mut self, version: FileVersionId, chunk: ChunkId) {
         if let Some(append) = self.append.as_mut()
             && append.accepts_entries()
             && append.known_versions.contains(&version.get())
@@ -606,7 +582,7 @@ impl LogChanges<'_> {
     ) -> io::Result<bool> {
         let log = self.log;
         let cache_files = &log.cache_files;
-        let paths_cap = log.effective_paths_capacity(paths);
+        let paths_cap = paths.capacity().get();
         let Some(append) = self.append.as_mut() else {
             return Ok(false);
         };
@@ -929,94 +905,6 @@ impl LogAppend {
     }
 }
 
-/// Creation times too: a file made again may reuse the inode. Owners too: a build of other files
-/// may have written these since, claiming them first.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct CacheLayout {
-    chunks_per_file: u32,
-    files: Vec<FileStamp>,
-}
-
-impl CacheLayout {
-    pub(super) fn chunk_count(&self) -> Option<u32> {
-        u32::try_from(self.files.len())
-            .ok()?
-            .checked_mul(self.chunks_per_file)
-    }
-
-    pub(super) fn encode(&self, out: &mut LogWriter) {
-        out.u32(self.chunks_per_file);
-        out.u32(self.files.len() as u32);
-        for file in &self.files {
-            out.u64(file.identity.device());
-            out.u64(file.identity.inode());
-            out.u64(file.created.as_secs());
-            out.u32(file.created.subsec_nanos());
-            out.raw(file.owner.id());
-        }
-    }
-
-    pub(super) fn decode(input: &mut LogReader<'_>) -> Option<Self> {
-        let chunks_per_file = input.u32()?;
-        let files = (0..input.u32()?)
-            .map(|_| {
-                let identity = FileIdentity::new(input.u64()?, input.u64()?);
-                let (seconds, nanos) = (input.u64()?, input.u32()?);
-                // A nanosecond count past a second would carry, and could overflow.
-                let created = (nanos < 1_000_000_000).then(|| Duration::new(seconds, nanos))?;
-                let owner = CacheFileOwner::new(input.take(16)?.try_into().ok()?);
-                Some(FileStamp {
-                    identity,
-                    created,
-                    owner,
-                })
-            })
-            .collect::<Option<_>>()?;
-        Some(Self {
-            chunks_per_file,
-            files,
-        })
-    }
-}
-
-#[cfg(all(unix, feature = "__fuzz"))]
-impl CacheLayout {
-    pub(super) fn fuzzed(chunks_per_file: u32) -> Self {
-        let file = FileStamp {
-            identity: FileIdentity::new(0, 0),
-            created: Duration::ZERO,
-            owner: CacheFileOwner::new([1; 16]),
-        };
-        Self {
-            chunks_per_file,
-            files: vec![file],
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    identity: FileIdentity,
-    created: Duration,
-    owner: CacheFileOwner,
-}
-
-impl FileStamp {
-    fn of(file: &OpenFile, owner: Option<CacheFileOwner>) -> Option<Self> {
-        let identity = file.identity().ok()?;
-        let created = file.created()?;
-        let owner = match owner {
-            Some(owner) => owner,
-            None => CacheFileOwner::of(file).ok()??,
-        };
-        Some(Self {
-            identity,
-            created,
-            owner,
-        })
-    }
-}
-
 #[cfg(all(unix, test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
@@ -1248,10 +1136,10 @@ mod tests {
                 .open_cache_file(&dir.path().join("cache"), false)
                 .unwrap()];
             CacheFileOwner::new([7; 16]).claim(&files).unwrap();
-            let mut log = PersistenceLog::at(&fs, &dir.path().join("log"), &files, 4)
+            let log = PersistenceLog::at(&fs, &dir.path().join("log"), &files, 4)
                 .unwrap()
-                .unwrap();
-            log.set_max_log_bytes(NonZeroU64::MIN);
+                .unwrap()
+                .with_max_log_bytes(NonZeroU64::MIN);
             let paths = PathTable::new();
             let (old, _) = paths.name(b"a", "old", 64);
             log.rebase(Some(&LogBase::new(
@@ -1359,8 +1247,7 @@ mod tests {
             )],
         );
         log.rebase(Some(&base)).unwrap();
-        paths.restore_versions(base.versions());
-        paths.resume_ids_at(1);
+        base.restore_paths(&paths);
         log.finish_and_seal().unwrap();
 
         // Stage a post-shutdown RAM-only provisional version that was never logged, then retire it:

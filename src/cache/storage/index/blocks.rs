@@ -2,44 +2,46 @@ use std::ops::{ControlFlow, Range};
 
 use bbtree::BBTreeMap;
 
-use super::paths::FileVersion;
-use super::read_plan::{ReadPlan, ReadPlanner};
 use crate::cache::InsertOrAbort;
 use crate::cache::{BlockKey, ChunkId, FileVersionId};
 use crate::io::sync::cooperative_yield;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::cache) enum Location {
+pub(in crate::cache::storage) enum Location {
     Memory(ChunkId),
     Disk(ChunkId),
 }
 
 /// Packed `u64` keys, not an `InlineKey` impl: `get_copied` reads them without a latch,
 /// which it does for no key under `WithInlineKey`.
-pub(in crate::cache) struct BlockTable {
+pub(in crate::cache::storage) struct BlockTable {
     blocks: BBTreeMap<u64, Location>,
 }
 
 impl BlockTable {
-    pub(in crate::cache) fn new() -> Self {
+    pub(in crate::cache::storage) fn new() -> Self {
         Self {
             blocks: BBTreeMap::new(),
         }
     }
 
-    pub(in crate::cache) fn get(&self, key: BlockKey) -> Option<Location> {
+    pub(in crate::cache::storage) fn get(&self, key: BlockKey) -> Option<Location> {
         cooperative_yield();
         self.blocks.get_copied(&key.packed())
     }
 
     #[cfg(test)]
-    pub(in crate::cache) fn insert(&self, key: BlockKey, location: Location) -> Option<Location> {
+    pub(in crate::cache::storage) fn insert(
+        &self,
+        key: BlockKey,
+        location: Location,
+    ) -> Option<Location> {
         cooperative_yield();
         self.blocks.insert(key.packed(), location).or_abort()
     }
 
     #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
-    pub(in crate::cache) fn entries(&self) -> Vec<(BlockKey, Location)> {
+    pub(in crate::cache::storage) fn entries(&self) -> Vec<(BlockKey, Location)> {
         let mut entries = Vec::new();
         self.blocks.scan::<u64, ()>(.., |key, location| {
             entries.push((BlockKey::from_packed(*key), *location));
@@ -48,21 +50,21 @@ impl BlockTable {
         entries
     }
 
-    pub(in crate::cache) fn insert_if_absent(&self, key: BlockKey, location: Location) -> bool {
-        cooperative_yield();
-        self.blocks
-            .update_or_insert(key.packed(), location, |_, _, _| ())
-            .or_abort()
-            .is_none()
-    }
-
-    pub(in crate::cache) fn replace_if(
+    /// A new block needs an empty slot. A move needs the original location.
+    pub(in crate::cache::storage) fn install(
         &self,
         key: BlockKey,
-        expected: Location,
+        expected: Option<Location>,
         new: Location,
     ) -> bool {
         cooperative_yield();
+        let Some(expected) = expected else {
+            return self
+                .blocks
+                .update_or_insert(key.packed(), new, |_, _, _| ())
+                .or_abort()
+                .is_none();
+        };
         self.blocks
             .update(&key.packed(), |_, location| {
                 let at_expected = *location == expected;
@@ -74,14 +76,14 @@ impl BlockTable {
             .unwrap_or(false)
     }
 
-    pub(in crate::cache) fn remove_if(&self, key: BlockKey, expected: Location) -> bool {
+    pub(in crate::cache::storage) fn remove_if(&self, key: BlockKey, expected: Location) -> bool {
         cooperative_yield();
         self.blocks
             .remove_if(&key.packed(), |_, location| *location == expected)
             .is_some()
     }
 
-    pub(in crate::cache) fn remove_version_with(
+    pub(in crate::cache::storage) fn remove_version_with(
         &self,
         id: FileVersionId,
         mut on_removed: impl FnMut(BlockKey, Location),
@@ -102,25 +104,28 @@ impl BlockTable {
     }
 
     #[cfg(test)]
-    pub(in crate::cache) fn remove_version(&self, id: FileVersionId) -> Vec<(BlockKey, Location)> {
+    pub(in crate::cache::storage) fn remove_version(
+        &self,
+        id: FileVersionId,
+    ) -> Vec<(BlockKey, Location)> {
         let mut removed = Vec::new();
         self.remove_version_with(id, |key, location| removed.push((key, location)));
         removed
     }
 
-    /// Neither a snapshot nor a hold: a block may move or leave as eviction goes on.
-    pub(in crate::cache) fn plan_read(&self, version: FileVersion, range: Range<u64>) -> ReadPlan {
+    pub(super) fn scan_range(
+        &self,
+        keys: Range<BlockKey>,
+        mut visit: impl FnMut(BlockKey, Location),
+    ) {
         cooperative_yield();
-        let mut planner = ReadPlanner::new(version, range);
-        let keys = planner.keys();
         if !keys.is_empty() {
             let scanned = keys.start.packed()..keys.end.packed();
             self.blocks.scan(scanned, |key, location| {
-                planner.found(BlockKey::from_packed(*key), *location);
+                visit(BlockKey::from_packed(*key), *location);
                 ControlFlow::<()>::Continue(())
             });
         }
-        planner.finish()
     }
 }
 
@@ -155,28 +160,28 @@ mod tests {
     }
 
     #[test]
-    fn insert_if_absent_keeps_the_first() {
+    fn install_without_expected_location_keeps_the_first() {
         crate::io::test_schedule::TestSchedule::once(|| {
             let table = BlockTable::new();
-            assert!(table.insert_if_absent(key(1, 0), memory(3)));
-            assert!(!table.insert_if_absent(key(1, 0), memory(4)));
+            assert!(table.install(key(1, 0), None, memory(3)));
+            assert!(!table.install(key(1, 0), None, memory(4)));
             assert_eq!(table.get(key(1, 0)), Some(memory(3)));
-            assert!(table.insert_if_absent(key(1, 1), memory(4)));
+            assert!(table.install(key(1, 1), None, memory(4)));
         });
     }
 
     #[test]
-    fn replace_if_moves_a_block_only_from_where_it_is_expected() {
+    fn install_with_expected_location_moves_a_block_only_from_there() {
         crate::io::test_schedule::TestSchedule::once(|| {
             let table = BlockTable::new();
-            assert!(!table.replace_if(key(1, 0), memory(3), disk(4)));
+            assert!(!table.install(key(1, 0), Some(memory(3)), disk(4)));
             assert_eq!(table.get(key(1, 0)), None);
 
             table.insert(key(1, 0), memory(3));
             // Same chunk number, other tier: not the expected location.
-            assert!(!table.replace_if(key(1, 0), disk(3), disk(4)));
+            assert!(!table.install(key(1, 0), Some(disk(3)), disk(4)));
             assert_eq!(table.get(key(1, 0)), Some(memory(3)));
-            assert!(table.replace_if(key(1, 0), memory(3), disk(4)));
+            assert!(table.install(key(1, 0), Some(memory(3)), disk(4)));
             assert_eq!(table.get(key(1, 0)), Some(disk(4)));
         });
     }

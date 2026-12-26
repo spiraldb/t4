@@ -13,7 +13,7 @@ use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 use crate::io::sync::Arc;
 
 use super::partial_read::{BlockFate, FetchBlockPlan};
-use super::{CacheableFile, ObjectCache};
+use super::{CacheableFile, ObjectCache, ReadPlan};
 
 impl ObjectCache {
     /// Synchronously serves `range` if every block it touches is resident in memory (or empty):
@@ -73,7 +73,7 @@ impl ObjectCache {
         if !matches!(self.tiers.blocks.get(first_key), Some(Location::Memory(_))) {
             return None;
         }
-        let plan = self.tiers.blocks.plan_read(version, range.clone());
+        let plan = ReadPlan::new(&self.tiers.blocks, version, range.clone());
         let bytes = plan.bytes();
         let blocks = plan.into_blocks();
         if !blocks
@@ -231,8 +231,7 @@ impl ObjectCache {
                     .tiers
                     .disk()
                     .files
-                    .chunks()
-                    .read(chunk, key)
+                    .read_chunk_handle(chunk, key)
                     .map(HeldBlock::Disk),
                 None => return HeldBlock::Remote,
             };

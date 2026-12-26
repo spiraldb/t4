@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-use super::CacheFileOwner;
+use crate::cache::storage::cache_file_owner::CacheFileOwner;
 #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
 use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier};
@@ -13,13 +13,13 @@ use crate::io::error::{Error, Result};
 use crate::io::io_task::FilePosition;
 use crate::io::sync::Arc;
 
-pub(in crate::cache) struct DiskChunks {
+pub(super) struct DiskChunks {
     striping: ChunkStriping,
     table: ChunkTable,
 }
 
 impl DiskChunks {
-    pub(in crate::cache) fn new(files: NonZeroU32, chunks_per_file: u32) -> Result<Self> {
+    pub(super) fn new(files: NonZeroU32, chunks_per_file: u32) -> Result<Self> {
         let striping = ChunkStriping::new(files, chunks_per_file).ok_or(Error::InvalidArgument(
             "a disk tier holds 2^32 chunks or fewer",
         ))?;
@@ -29,39 +29,40 @@ impl DiskChunks {
         })
     }
 
-    pub(in crate::cache) fn chunk_count(&self) -> u32 {
+    pub(super) fn chunk_count(&self) -> u32 {
         self.table.chunk_count()
     }
 
-    pub(in crate::cache::storage) fn is_published(&self, chunk: ChunkId) -> bool {
+    #[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
+    pub(super) fn is_published(&self, chunk: ChunkId) -> bool {
         self.table.is_published(chunk)
     }
 
     #[cfg(all(test, feature = "shuttle"))]
-    pub(in crate::cache) fn free_count(&self) -> u32 {
+    pub(super) fn free_count(&self) -> u32 {
         self.table.free_count()
     }
 
     #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
-    pub(in crate::cache::storage) fn blocks_at_rest(
+    pub(super) fn blocks_at_rest(
         &self,
     ) -> std::result::Result<Vec<Option<BlockKey>>, ChunkAtRestError> {
         self.table.blocks_at_rest()
     }
 
-    pub(in crate::cache) fn restore(&self, chunk: ChunkId, block: BlockKey) {
+    pub(super) fn restore(&self, chunk: ChunkId, block: BlockKey) {
         self.table.restore(chunk, block);
     }
 
-    pub(in crate::cache) fn close(&self) {
+    pub(super) fn close(&self) {
         self.table.close();
     }
 
-    pub(in crate::cache) fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         self.table.is_closed()
     }
 
-    pub(in crate::cache) fn allocate(&self) -> Option<DiskChunkWriter<'_>> {
+    pub(super) fn allocate(&self) -> Option<DiskChunkWriter<'_>> {
         let lease = self.table.allocate()?;
         Some(DiskChunkWriter {
             position: self.position(lease.chunk()),
@@ -69,18 +70,14 @@ impl DiskChunks {
         })
     }
 
-    pub(in crate::cache) fn read(
-        &self,
-        chunk: ChunkId,
-        block: BlockKey,
-    ) -> Option<DiskChunkReader<'_>> {
+    pub(super) fn read(&self, chunk: ChunkId, block: BlockKey) -> Option<DiskChunkReader<'_>> {
         Some(DiskChunkReader {
             pin: self.table.pin_block(chunk, block)?,
             position: self.position(chunk),
         })
     }
 
-    pub(in crate::cache) fn pin_for_eviction(&self, chunk: ChunkId) -> Option<DiskChunkReader<'_>> {
+    pub(super) fn pin_for_eviction(&self, chunk: ChunkId) -> Option<DiskChunkReader<'_>> {
         Some(DiskChunkReader {
             pin: self.table.pin(chunk)?,
             position: self.position(chunk),
@@ -207,29 +204,29 @@ impl ChunkTier for DiskChunks {
     }
 }
 
-pub(in crate::cache) struct DiskChunkWriter<'chunks> {
+pub(in crate::cache::storage) struct DiskChunkWriter<'chunks> {
     lease: ChunkLease<'chunks>,
     position: FilePosition,
 }
 
 impl<'chunks> DiskChunkWriter<'chunks> {
     #[cfg(all(test, not(feature = "shuttle")))]
-    pub(in crate::cache) fn chunk(&self) -> ChunkId {
+    pub(in crate::cache::storage) fn chunk(&self) -> ChunkId {
         self.lease.chunk()
     }
 
-    pub(in crate::cache) fn position(&self) -> FilePosition {
+    pub(in crate::cache::storage) fn position(&self) -> FilePosition {
         self.position
     }
 
-    pub(in crate::cache) fn hold_for_write(
+    pub(super) fn hold_for_write(
         &self,
         chunks: &Arc<DiskChunks>,
     ) -> impl Any + Send + Sync + use<> {
         self.lease.hold_owned(chunks)
     }
 
-    pub(in crate::cache) fn publish(self, block: BlockKey) -> DiskChunkReader<'chunks> {
+    pub(in crate::cache::storage) fn publish(self, block: BlockKey) -> DiskChunkReader<'chunks> {
         DiskChunkReader {
             pin: self.lease.publish(block),
             position: self.position,
@@ -237,25 +234,29 @@ impl<'chunks> DiskChunkWriter<'chunks> {
     }
 }
 
-pub(in crate::cache) struct DiskChunkReader<'chunks> {
+pub(in crate::cache::storage) struct DiskChunkReader<'chunks> {
     pin: ChunkPin<'chunks>,
     position: FilePosition,
 }
 
 impl DiskChunkReader<'_> {
-    pub(in crate::cache) fn chunk(&self) -> ChunkId {
+    pub(in crate::cache::storage) fn chunk(&self) -> ChunkId {
         self.pin.chunk()
     }
 
-    pub(in crate::cache) fn block(&self) -> BlockKey {
+    pub(in crate::cache::storage) fn block(&self) -> BlockKey {
         self.pin.block()
     }
 
-    pub(in crate::cache) fn position(&self) -> FilePosition {
+    pub(in crate::cache::storage) fn position(&self) -> FilePosition {
         self.position
     }
 
-    pub(in crate::cache) fn unpublish(&self) -> bool {
+    pub(in crate::cache::storage) fn is_published(&self) -> bool {
+        self.pin.is_published()
+    }
+
+    pub(in crate::cache::storage) fn unpublish(&self) -> bool {
         self.pin.unpublish()
     }
 }

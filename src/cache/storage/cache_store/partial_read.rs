@@ -13,8 +13,47 @@ use crate::io::error::Result;
 use crate::io::sync::Arc;
 
 use super::ProvisionalRead;
-use super::fill::FetchedOutput;
 use super::located_run::LocatedRun;
+use crate::cache::read_output::OutputFill;
+use crate::io::aligned_buf::AlignedBuf;
+
+pub(super) struct FetchedOutput {
+    pages: AlignedBuf,
+    fill: OutputFill,
+    start: u64,
+}
+
+impl FetchedOutput {
+    fn new(pages: AlignedBuf, fill: OutputFill, start: u64) -> Self {
+        Self { pages, fill, start }
+    }
+
+    pub(super) fn fill_from(mut self, block: Range<u64>, pieces: &[Bytes]) {
+        let mut at = block.start;
+        for piece in pieces {
+            self.copy_in(at, piece);
+            at += piece.len() as u64;
+        }
+        assert_eq!(at, block.end, "the pieces cover the whole block");
+        self.finish();
+    }
+
+    pub(super) fn copy_in(&mut self, at: u64, bytes: &[u8]) {
+        let end = self.start + self.pages.len() as u64;
+        let overlap = at.max(self.start)..(at + bytes.len() as u64).min(end);
+        if overlap.is_empty() {
+            return;
+        }
+        let from = PartialRead::offset(overlap.start - at);
+        let len = PartialRead::offset(overlap.end - overlap.start);
+        self.fill
+            .copy_in(&mut self.pages, overlap.start, &bytes[from..from + len]);
+    }
+
+    pub(super) fn finish(self) {
+        self.fill.finish();
+    }
+}
 
 #[derive(Debug)]
 enum ReadDestination {

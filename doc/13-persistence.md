@@ -351,12 +351,12 @@ files. Stage 2 removed those syncs.
 | `src/cache/storage/persistence/log/` | `DiskLog` format 2 framing, `BootId`, record replay, Verus-verified `ReplayChunks` | 5, 7, 11 |
 | `src/cache/storage/persistence/log_file.rs` | `PersistenceLog`, `BasePaths`, disk path registration, online compaction, `finish_and_seal`, `mark_failed` | 6, 8, 12 |
 | `src/cache/storage/persistence/replay_oracle.rs` | `CommittedLogPrefixes` and mutation oracle for fuzzing and unit tests | 7 |
-| `src/cache/storage/disk/owner.rs` | Leading 4 KiB owner-page stamp (`CacheFileOwner`) | 13 |
+| `src/cache/storage/cache_file_owner.rs` | Leading 4 KiB owner-page stamp (`CacheFileOwner`) | 13 |
 | `src/cache/storage/disk/headroom.rs` | `DriveHeadroom` amortized `fstatvfs` checks and atomic batch space reservations | 13 |
-| `src/cache/storage/disk/cache_files.rs` | `CacheFiles` open/replay/claim flow and startup pathname/owner verification | 6, 13, 14 |
-| `src/cache/storage/cache_store/restart.rs` | `Tiers::restore`, `ObjectCache::shutdown`, `Drop` drain and failure latching | 6, 12 |
-| `src/cache/storage/cache_store/disk_writer/` | `PendingDisk`, `t4-disk-writer`, lazy `t4-disk-waker`, `LandedBlock` | 3, 9 |
-| `src/cache/storage/cache_store/eviction.rs` | `write_disk_batch`, log ordering, batch headroom reservations, and per-chunk eviction (`evict_disk_reader`) | 3, 12, 13 |
+| `src/cache/storage/disk/cache_files.rs` | `CacheFiles` open/replay/claim flow, chunk-and-log lifecycle lockstep, and startup pathname/owner verification | 6, 12, 13, 14 |
+| `src/cache/storage/cache_store/mod.rs` | `Tiers::restore_blocks`, `ObjectCache::shutdown`, and path/version retirement | 6, 12 |
+| `src/cache/storage/cache_store/disk_writer/` | `PendingDisk`, `t4-disk-writer`, lazy `t4-disk-waker`, `LandedBlock`, `write_disk_batch` (`batch.rs`), and `Drop` drain | 3, 6, 9, 12, 13 |
+| `src/cache/storage/cache_store/publication.rs` | Unified block publication and per-chunk eviction (`evict_disk_reader`) | 3, 12 |
 | `src/cache/t4_caching/shutdown_tests.rs` | Multi-waker and writer-panic teardown tests for `shutdown().await` and `Drop` | 6, 9, 12 |
 | `tests/simulation_dst.rs` | Seeded deterministic crash, torn-write, compaction-fault, and reboot tests (`14-simulation-and-verification.md`) | 5, 7, 8, 13 |
 | `bench/src/bin/disk_restart.rs`, `bench/disk_restart/` | Restart and log-replay benchmark | Measurements |

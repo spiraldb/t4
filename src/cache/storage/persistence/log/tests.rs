@@ -1,5 +1,5 @@
 use super::*;
-use crate::cache::storage::disk::CacheFileOwner;
+use crate::cache::storage::cache_file_owner::CacheFileOwner;
 use crate::cache::storage::persistence::PersistenceLog;
 use crate::io::file_system::FileSystem;
 

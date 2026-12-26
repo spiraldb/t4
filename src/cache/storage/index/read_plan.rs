@@ -3,34 +3,45 @@ use std::ops::Range;
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-use super::blocks::Location;
+use super::blocks::{BlockTable, Location};
 use super::file_version::FileVersion;
 use super::page_window::PageWindow;
 use crate::cache::{BLOCK_SIZE_U64, BlockKey};
 
 #[derive(Debug)]
-pub(in crate::cache) struct ReadPlan {
+pub(in crate::cache::storage) struct ReadPlan {
     bytes: Range<u64>,
     blocks: Vec<PlannedBlock>,
 }
 
 impl ReadPlan {
-    pub(in crate::cache) fn bytes(&self) -> Range<u64> {
+    /// A block can move or leave the cache after the scan.
+    pub(in crate::cache::storage) fn new(
+        blocks: &BlockTable,
+        version: FileVersion,
+        range: Range<u64>,
+    ) -> Self {
+        let mut planner = ReadPlanner::new(version, range);
+        blocks.scan_range(planner.keys(), |key, location| planner.found(key, location));
+        planner.finish()
+    }
+
+    pub(in crate::cache::storage) fn bytes(&self) -> Range<u64> {
         self.bytes.clone()
     }
 
     #[cfg(all(test, not(feature = "shuttle")))]
-    pub(in crate::cache) fn blocks(&self) -> &[PlannedBlock] {
+    pub(in crate::cache::storage) fn blocks(&self) -> &[PlannedBlock] {
         &self.blocks
     }
 
-    pub(in crate::cache) fn into_blocks(self) -> Vec<PlannedBlock> {
+    pub(in crate::cache::storage) fn into_blocks(self) -> Vec<PlannedBlock> {
         self.blocks
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::cache) struct PlannedBlock {
+pub(in crate::cache::storage) struct PlannedBlock {
     key: BlockKey,
     len: u32,
     location: Option<Location>,
@@ -38,23 +49,23 @@ pub(in crate::cache) struct PlannedBlock {
 }
 
 impl PlannedBlock {
-    pub(in crate::cache) fn key(&self) -> BlockKey {
+    pub(in crate::cache::storage) fn key(&self) -> BlockKey {
         self.key
     }
 
-    pub(in crate::cache) fn location(&self) -> Option<Location> {
+    pub(in crate::cache::storage) fn location(&self) -> Option<Location> {
         self.location
     }
 
-    pub(in crate::cache) fn relocated(&self, location: Option<Location>) -> Self {
+    pub(in crate::cache::storage) fn relocated(&self, location: Option<Location>) -> Self {
         Self { location, ..*self }
     }
 
-    pub(in crate::cache) fn window(&self) -> BlockWindow {
+    pub(in crate::cache::storage) fn window(&self) -> BlockWindow {
         self.window
     }
 
-    pub(in crate::cache) fn object_range(&self) -> Range<u64> {
+    pub(in crate::cache::storage) fn object_range(&self) -> Range<u64> {
         let start = u64::from(self.key.index()) * BLOCK_SIZE_U64;
         start..start + u64::from(self.len)
     }
@@ -63,7 +74,7 @@ impl PlannedBlock {
 /// A short last block's pages may end past its bytes, never past its chunk.
 #[cfg_attr(verus_only, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::cache) struct BlockWindow {
+pub(in crate::cache::storage) struct BlockWindow {
     start: u32,
     pages: PageWindow,
 }
@@ -99,7 +110,7 @@ impl BlockWindow {
         Self { start, pages }
     }
 
-    pub(in crate::cache) fn bytes(&self) -> Range<u32> {
+    pub(in crate::cache::storage) fn bytes(&self) -> Range<u32> {
         #[cfg(verus_only)]
         proof! {
             use_type_invariant(self);
@@ -107,7 +118,7 @@ impl BlockWindow {
         self.start..self.start + self.pages.len()
     }
 
-    pub(in crate::cache) fn pages(&self) -> Range<u32> {
+    pub(in crate::cache::storage) fn pages(&self) -> Range<u32> {
         #[cfg(verus_only)]
         proof! {
             use_type_invariant(self);
@@ -251,18 +262,18 @@ impl ReadBlocks {
 
 impl BlockWindow {
     #[cfg(all(test, not(feature = "shuttle")))]
-    pub(in crate::cache) fn bytes_in_pages(&self) -> Range<u32> {
+    pub(in crate::cache::storage) fn bytes_in_pages(&self) -> Range<u32> {
         self.pages.start()..self.pages.start() + self.pages.len()
     }
 }
 
-pub(super) struct ReadPlanner {
+struct ReadPlanner {
     blocks: ReadBlocks,
     planned: Vec<PlannedBlock>,
 }
 
 impl ReadPlanner {
-    pub(super) fn new(version: FileVersion, range: Range<u64>) -> Self {
+    fn new(version: FileVersion, range: Range<u64>) -> Self {
         let blocks = ReadBlocks::new(version, range);
         Self {
             planned: Vec::with_capacity(blocks.unplanned.len()),
@@ -270,12 +281,12 @@ impl ReadPlanner {
         }
     }
 
-    pub(super) fn keys(&self) -> Range<BlockKey> {
+    fn keys(&self) -> Range<BlockKey> {
         self.blocks.keys()
     }
 
     /// Called in key order, within [`Self::keys`].
-    pub(super) fn found(&mut self, key: BlockKey, location: Location) {
+    fn found(&mut self, key: BlockKey, location: Location) {
         assert!(
             key.file_version() == self.blocks.version.id()
                 && self.blocks.unplanned.contains(&key.index()),
@@ -288,7 +299,7 @@ impl ReadPlanner {
         self.plan(key.index(), Some(location));
     }
 
-    pub(super) fn finish(mut self) -> ReadPlan {
+    fn finish(mut self) -> ReadPlan {
         for remote in self.blocks.unplanned.clone() {
             self.plan(remote, None);
         }
@@ -358,7 +369,7 @@ mod tests {
     #[test]
     fn a_range_inside_one_block() {
         let blocks = BlockTable::new();
-        let plan = blocks.plan_read(file(3 * MIB), MIB + 100..MIB + 200);
+        let plan = ReadPlan::new(&blocks, file(3 * MIB), MIB + 100..MIB + 200);
         assert_eq!(plan.bytes(), MIB + 100..MIB + 200);
         assert_eq!(summary(&plan), [(1, None, 100..200)]);
         assert_eq!(remote(&plan), [MIB..2 * MIB]);
@@ -367,7 +378,7 @@ mod tests {
     #[test]
     fn a_range_spanning_blocks() {
         let blocks = BlockTable::new();
-        let plan = blocks.plan_read(file(4 * MIB), 100..3 * MIB + 5);
+        let plan = ReadPlan::new(&blocks, file(4 * MIB), 100..3 * MIB + 5);
         assert_eq!(
             summary(&plan),
             [
@@ -386,7 +397,7 @@ mod tests {
     #[test]
     fn the_last_block_is_short() {
         let blocks = BlockTable::new();
-        let plan = blocks.plan_read(file(2 * MIB + 1000), 0..u64::MAX);
+        let plan = ReadPlan::new(&blocks, file(2 * MIB + 1000), 0..u64::MAX);
         assert_eq!(plan.bytes(), 0..2 * MIB + 1000);
         assert_eq!(
             summary(&plan),
@@ -400,7 +411,7 @@ mod tests {
         assert_eq!(last.object_range(), 2 * MIB..2 * MIB + 1000);
         assert_eq!(last.window().pages(), 0..PAGE);
 
-        let plan = blocks.plan_read(file(10), 0..10);
+        let plan = ReadPlan::new(&blocks, file(10), 0..10);
         assert_eq!(summary(&plan), [(0, None, 0..10)]);
         assert_eq!(remote(&plan), [0..10]);
     }
@@ -408,12 +419,12 @@ mod tests {
     #[test]
     fn reads_past_the_end_are_clamped() {
         let blocks = BlockTable::new();
-        let plan = blocks.plan_read(file(1000), 500..5000);
+        let plan = ReadPlan::new(&blocks, file(1000), 500..5000);
         assert_eq!(plan.bytes(), 500..1000);
         assert_eq!(summary(&plan), [(0, None, 500..1000)]);
 
         for past_the_end in [1000..2000, 5000..6000, MIB..2 * MIB] {
-            let plan = blocks.plan_read(file(1000), past_the_end);
+            let plan = ReadPlan::new(&blocks, file(1000), past_the_end);
             assert!(plan.bytes().is_empty());
             assert!(plan.blocks().is_empty());
         }
@@ -426,7 +437,7 @@ mod tests {
         #[allow(clippy::reversed_empty_ranges)]
         let empty = [(3 * MIB, 100..100), (3 * MIB, 200..100), (0, 0..10)];
         for (size, range) in empty {
-            let plan = blocks.plan_read(file(size), range);
+            let plan = ReadPlan::new(&blocks, file(size), range);
             assert!(plan.bytes().is_empty());
             assert!(plan.blocks().is_empty());
         }
@@ -435,7 +446,7 @@ mod tests {
     #[test]
     fn disk_windows_cover_whole_pages() {
         let window = |size, range| {
-            let plan = BlockTable::new().plan_read(file(size), range);
+            let plan = ReadPlan::new(&BlockTable::new(), file(size), range);
             assert_eq!(plan.blocks().len(), 1);
             let window = plan.blocks()[0].window();
             (window.pages(), window.bytes_in_pages())
@@ -466,7 +477,7 @@ mod tests {
         blocks.insert(key(2), memory(7));
         blocks.insert(key(4), disk(9));
 
-        let plan = blocks.plan_read(file, 0..6 * MIB);
+        let plan = ReadPlan::new(&blocks, file, 0..6 * MIB);
         let locations: Vec<_> = plan.blocks().iter().map(PlannedBlock::location).collect();
         assert_eq!(
             locations,
@@ -477,7 +488,7 @@ mod tests {
             [0..MIB, MIB..2 * MIB, 3 * MIB..4 * MIB, 5 * MIB..6 * MIB]
         );
 
-        let plan = blocks.plan_read(file, 2 * MIB + 1..5 * MIB);
+        let plan = ReadPlan::new(&blocks, file, 2 * MIB + 1..5 * MIB);
         assert_eq!(
             summary(&plan),
             [
@@ -503,7 +514,7 @@ mod tests {
         }
         blocks.insert(BlockKey::new(file.id(), 1), disk(5));
 
-        let plan = blocks.plan_read(file, 0..u64::MAX);
+        let plan = ReadPlan::new(&blocks, file, 0..u64::MAX);
         assert_eq!(
             summary(&plan),
             [(0, None, 0..MIB_U32), (1, Some(disk(5)), 0..MIB_U32)]

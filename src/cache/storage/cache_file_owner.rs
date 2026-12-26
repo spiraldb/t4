@@ -9,7 +9,7 @@ use crate::io::file_system::{FileSystem, OpenFile};
 use crate::{PAGE_SIZE, PAGE_SIZE_U64};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::cache) struct CacheFileOwner([u8; 16]);
+pub(super) struct CacheFileOwner([u8; 16]);
 
 /// Aligned for `O_DIRECT`.
 #[repr(C, align(4096))]
@@ -17,20 +17,20 @@ struct OwnerPage([u8; PAGE_SIZE]);
 
 impl CacheFileOwner {
     /// The bytes before a cache file's first chunk.
-    pub(in crate::cache) const PAGE: u64 = PAGE_SIZE_U64;
+    pub(super) const PAGE: u64 = PAGE_SIZE_U64;
     const MAGIC: [u8; 8] = *b"t4 owner";
 
-    pub(in crate::cache) fn new(id: [u8; 16]) -> Self {
+    pub(super) fn new(id: [u8; 16]) -> Self {
         Self(id)
     }
 
     /// One that no file names.
-    pub(in crate::cache) fn fresh(file_system: &FileSystem) -> io::Result<Self> {
+    pub(super) fn fresh(file_system: &FileSystem) -> io::Result<Self> {
         file_system.unique_id().map(Self)
     }
 
     /// `None` for a file no build has claimed: a new one reads zeros.
-    pub(in crate::cache) fn of(file: &OpenFile) -> io::Result<Option<Self>> {
+    pub(super) fn of(file: &OpenFile) -> io::Result<Option<Self>> {
         let mut page = Box::new(OwnerPage([0; PAGE_SIZE]));
         let read = file.read_at(&mut page.0, 0)?;
         let (magic, id) = (&page.0[..8], &page.0[8..24]);
@@ -38,7 +38,7 @@ impl CacheFileOwner {
     }
 
     /// Before any of their chunks is written: every log that named the files no longer matches.
-    pub(in crate::cache) fn claim(self, files: &[OpenFile]) -> io::Result<()> {
+    pub(super) fn claim(self, files: &[OpenFile]) -> io::Result<()> {
         let mut page = Box::new(OwnerPage([0; PAGE_SIZE]));
         page.0[..8].copy_from_slice(&Self::MAGIC);
         page.0[8..24].copy_from_slice(&self.0);
@@ -60,7 +60,7 @@ impl CacheFileOwner {
         }
     }
 
-    pub(in crate::cache) fn id(&self) -> &[u8; 16] {
+    pub(super) fn id(&self) -> &[u8; 16] {
         &self.0
     }
 }

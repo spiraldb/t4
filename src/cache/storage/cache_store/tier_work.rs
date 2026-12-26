@@ -501,6 +501,7 @@ mod tests {
     use super::*;
     use crate::cache::BLOCK_SIZE_U64 as MIB;
     use crate::cache::policy::{IoEvent, LocatedRead, PlannedGet};
+    use crate::cache::storage::index::ReadPlan as IndexReadPlan;
     use crate::io::test_schedule::TestSchedule;
 
     struct Bridge;
@@ -626,11 +627,12 @@ mod tests {
             let blocks = [0, far]
                 .into_iter()
                 .flat_map(|i| {
-                    cache
-                        .tiers
-                        .blocks
-                        .plan_read(file.version, file.version.block_range(i))
-                        .into_blocks()
+                    IndexReadPlan::new(
+                        &cache.tiers.blocks,
+                        file.version,
+                        file.version.block_range(i),
+                    )
+                    .into_blocks()
                 })
                 .collect();
             let mut read = PartialRead::deferred(file.version, 0..size);
@@ -764,11 +766,12 @@ mod tests {
                 let blocks = [0, second]
                     .into_iter()
                     .flat_map(|i| {
-                        cache
-                            .tiers
-                            .blocks
-                            .plan_read(file.version, file.version.block_range(i))
-                            .into_blocks()
+                        IndexReadPlan::new(
+                            &cache.tiers.blocks,
+                            file.version,
+                            file.version.block_range(i),
+                        )
+                        .into_blocks()
                     })
                     .collect();
                 let mut read = PartialRead::deferred(file.version, 0..size);

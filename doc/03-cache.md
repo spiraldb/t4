@@ -445,14 +445,14 @@ table.
 | `src/cache/t4_caching/` | `T4Caching`, `FileHandle`, `CacheBuilder`, `remote.rs` (`RemoteCache`, `RemoteStorage`, `RemoteFile`), `object_store_integration.rs` (`KnownFiles`), `write_staging.rs` | 10, 11 |
 | `src/cache/cache_stores/` | `CacheStore` trait, `InProcessCacheStore`, and multiprocess `SharedCacheStore` (`11-shared-mode.md`) | 3, 10 |
 | `src/cache/network/` | `Network`, `RangeReader`, racing and streaming `GET` execution (`get.rs`), and `GetQueue` (`get_queue/`) | 10 |
-| `src/cache/storage/cache_store/` | `ObjectCache` reads, fills (`FetchedBlocks`), promotions, evictions, `write_through.rs`, `disk_writer/` (`DiskWriter`, `PendingDisk`), and `restart.rs` | 3, 7, 8, 9 |
+| `src/cache/storage/cache_store/` | `ObjectCache` reads, fills (`FetchedBlocks`), promotions, evictions (`publication.rs`), `write_through.rs`, and `disk_writer/` (`DiskWriter`, `PendingDisk`, `batch.rs`) | 3, 7, 8, 9 |
 | `src/cache/storage/in_flight.rs` | `InFlight` fetch deduplication and wait timeouts | 4, 10 |
 | `src/cache/storage/persistence/` | Disk-tier persistence log, strict replay, and online compaction | 9 |
 | `src/cache/policy/` | `PlacementPolicy`, `ClockPolicy`, `ReadPolicy`, `FetchRuns`, and `RaceStragglers` | 7 |
 | `src/cache/storage/index/` | `PathTable`, `BlockTable`, `FileVersion`, `PageWindow`, and `ReadPlan` | 1, 4, 5, 6 |
 | `src/cache/bounded_path_map.rs` | Lock-free-read, FIFO-bounded path map shared by `PathTable` and `KnownFiles` | 4, 11 |
 | `src/cache/read_output.rs`, `src/cache/page_align.rs` | Page-aligned output buffers and Verus-verified alignment/layout arithmetic | 3 |
-| `src/cache/storage/{chunks,memory,disk}/` | Free-chunk bitmap, `ChunkTable`, `MemoryPool` + `caller_pins.rs`, `DiskChunks`, `CacheFiles`, `DriveHeadroom`, `CacheFileOwner` | 2, 3, 8, 9 |
+| `src/cache/storage/{chunks,memory,disk}/`, `src/cache/storage/{cache_file_owner,write_admission}.rs` | Free-chunk bitmap, `ChunkTable`, `MemoryPool` + `caller_pins.rs`, `DiskChunks`, `CacheFiles`, `DriveHeadroom`, `CacheFileOwner`, and `AdmissionGate` | 2, 3, 8, 9, 11 |
 | `src/io/` | `IoWorker`, Linux `io_uring`, fallback thread pool, simulated driver, and `AlignedBuf` | 2 |
 | `src/sim/` | Deterministic simulation engine (`Simulation`), virtual clock, and fault-injecting in-memory disk (`simulation` feature) | 9 |
 
