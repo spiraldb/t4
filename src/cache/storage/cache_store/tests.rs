@@ -2598,9 +2598,10 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
                 }
                 #[cfg(feature = "object-store")]
                 Mode::FreshSameTag => {
+                    let ticket = cache.begin_write_admission(b"a");
                     cache
                         .tiers
-                        .resolve_fresh_write(b"a", "v1", MIB, None)
+                        .resolve_fresh_write(b"a", "v1", MIB, ticket)
                         .unwrap();
                 }
                 Mode::ProvisionalCommit => {

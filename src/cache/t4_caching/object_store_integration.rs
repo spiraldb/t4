@@ -1,7 +1,7 @@
 use std::fmt;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::{OnceLock, PoisonError, Weak};
+use std::sync::{OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -20,6 +20,7 @@ use super::known_files::{
 };
 use super::write_staging::{MultipartStaging, WriteStagingBudget};
 use super::{Cache, CacheBuilder, FileHandle};
+#[cfg(all(unix, test))]
 use crate::cache::cache_stores::CacheStore;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
@@ -145,7 +146,6 @@ impl T4Caching {
     /// if an earlier `GET` or `HEAD` returned them, and empty attributes otherwise. It asks
     /// the store for attributes only if a list through the cache named the file.
     pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
-        let listed = Arc::new(KnownFile::from(listed));
         let file = self.inner.backend.known.remember_listed(listed);
         FileHandle::new(self.clone(), file)
     }
@@ -288,7 +288,7 @@ impl T4Caching {
 
     #[cfg(all(unix, test))]
     pub(super) fn known_files_capacity(&self) -> usize {
-        self.inner.backend.known.capacity()
+        self.inner.backend.known.capacity().get()
     }
 
     #[cfg(all(unix, test))]
@@ -310,7 +310,13 @@ impl T4Caching {
     pub(super) fn with_cache_store(&self, cache_store: Arc<dyn CacheStore>) -> Self {
         Self {
             inner: Cache::new(
-                self.inner.backend.clone(),
+                ObjectBackend {
+                    known: Arc::new(KnownFiles::new(
+                        self.inner.backend.known.capacity(),
+                        Arc::downgrade(&cache_store),
+                    )),
+                    ..self.inner.backend.clone()
+                },
                 cache_store,
                 self.inner.network.clone(),
             ),
@@ -386,9 +392,7 @@ impl T4Caching {
                 return Err(error);
             }
         };
-        let told = Arc::new(KnownFile::told_by(location, &head));
-        known.remember(&told, &before);
-        Ok(told)
+        Ok(known.remember_answer(location, &head, &before))
     }
 
     /// `file` once its attributes are known, with a HEAD if nothing told them yet. The store may
@@ -574,9 +578,7 @@ impl ObjectStore for T4Caching {
                     .stage_payload(location.as_ref().as_bytes(), &payload)
             })
             .flatten();
-        let admission = staged
-            .is_some()
-            .then(|| self.inner.backend.known.begin_write_admission(location));
+        let reservation = self.inner.backend.known.reserve_write(location, staged);
         let update_etag = match &opts.mode {
             // A shared owner can hold a stale version other than the rejected tag.
             PutMode::Update(v)
@@ -586,29 +588,13 @@ impl ObjectStore for T4Caching {
             }
             _ => None,
         };
-        let mut forget = ForgetOnDrop::new(&self.inner.backend.known, [location]);
         let result = self
             .inner
             .backend
             .inner
             .put_opts(location, payload, opts)
             .await;
-        match &result {
-            Ok(_) => {}
-            Err(object_store::Error::AlreadyExists { .. }) => forget.keep_path_table(),
-            Err(object_store::Error::Precondition { .. }) => {
-                if let Some(ref tag) = update_etag {
-                    forget.retire_only_etag(tag);
-                }
-            }
-            Err(_) => {}
-        }
-        let cache_store = staged
-            .is_some()
-            .then(|| Arc::clone(&self.inner.cache_store));
-        forget
-            .complete_staged_write(result, staged, cache_store, admission)
-            .await
+        reservation.complete(result, update_etag.as_deref()).await
     }
 
     async fn put_multipart_opts(
@@ -629,13 +615,9 @@ impl ObjectStore for T4Caching {
         } else {
             None
         };
-        let cache_store = staging
-            .is_some()
-            .then(|| Arc::downgrade(&self.inner.cache_store));
         Ok(Box::new(ForgettingUpload {
             upload,
             known: Arc::clone(&self.inner.backend.known),
-            cache_store,
             location: location.clone(),
             staging,
         }))
@@ -700,12 +682,10 @@ impl ObjectStore for T4Caching {
             None => 0..file.meta().size,
         };
         if !is_listed || !range.is_empty() {
-            let fence_rejected_answer = OnceLock::new();
-            let reader = ObjectRead::new(self, &file, &options.extensions)
-                .with_fence_rejected_answer(&fence_rejected_answer);
+            let reader = ObjectRead::new(self, &file, &options.extensions);
             match reader.read_cached(range.clone()).await {
                 Ok(Some(bytes)) => {
-                    let told = if let Some(answer) = fence_rejected_answer.into_inner() {
+                    let told = if let Some(answer) = reader.answer.into_inner() {
                         answer
                     } else if is_listed {
                         // Its caller opened it to ask the store nothing (`open_listed`).
@@ -872,8 +852,7 @@ impl ObjectStore for T4Caching {
         let before = self.inner.backend.known.before_listing();
         let listed = self.inner.backend.inner.list_with_delimiter(prefix).await?;
         for meta in &listed.objects {
-            let told = Arc::new(KnownFile::from(meta.clone()));
-            self.inner.backend.known.remember(&told, &before);
+            self.inner.backend.known.remember_meta(meta, &before);
         }
         self.inner.backend.known.sync_forgets().await;
         Ok(listed)
@@ -913,7 +892,6 @@ impl ObjectStore for T4Caching {
 struct ForgettingUpload {
     upload: Box<dyn MultipartUpload>,
     known: Arc<KnownFiles>,
-    cache_store: Option<Weak<dyn CacheStore>>,
     location: Path,
     staging: Option<Arc<MultipartStaging>>,
 }
@@ -960,22 +938,12 @@ impl MultipartUpload for ForgettingUpload {
             .staging
             .take()
             .and_then(|staging| staging.take_for_complete());
-        let cache_store = self.cache_store.take().and_then(|store| store.upgrade());
-        let admission = staged
-            .is_some()
-            .then(|| self.known.begin_write_admission(&self.location));
-        let mut forget = ForgetOnDrop::new(&self.known, [&self.location]);
+        let reservation = self.known.reserve_write(&self.location, staged);
         let result = self.upload.complete().await;
-        if matches!(&result, Err(object_store::Error::AlreadyExists { .. })) {
-            forget.keep_path_table();
-        }
-        forget
-            .complete_staged_write(result, staged, cache_store, admission)
-            .await
+        reservation.complete(result, None).await
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
-        self.cache_store = None;
         if let Some(staging) = self.staging.take() {
             staging.poison();
         }
@@ -984,8 +952,8 @@ impl MultipartUpload for ForgettingUpload {
 }
 
 pub(super) struct ObjectRead<'a> {
-    /// Only the current `get_opts` call can use an answer that the observation fence rejected.
-    fence_rejected_answer: Option<&'a OnceLock<Arc<KnownFile>>>,
+    /// The first GET supplies metadata for this read even if the fence rejects it.
+    answer: OnceLock<Arc<KnownFile>>,
     cache: &'a T4Caching,
     file: &'a Arc<KnownFile>,
     extensions: &'a Extensions,
@@ -998,16 +966,11 @@ impl<'a> ObjectRead<'a> {
         extensions: &'a Extensions,
     ) -> Self {
         Self {
-            fence_rejected_answer: None,
+            answer: OnceLock::new(),
             cache,
             file,
             extensions,
         }
-    }
-
-    fn with_fence_rejected_answer(mut self, slot: &'a OnceLock<Arc<KnownFile>>) -> Self {
-        self.fence_rejected_answer = Some(slot);
-        self
     }
 
     /// `range` through the cache, or `None` if it can't serve the file: without an e_tag,
@@ -1104,8 +1067,8 @@ impl RangeReader for ObjectRead<'_> {
                 return Err(error);
             }
         };
-        let accepted = known.remember_answer(&meta.location, &answer, &before);
-        let matches_bytes = KnownFile::answer_has_bytes_of(&answer, meta);
+        let snapshot = known.remember_answer(&meta.location, &answer, &before);
+        let matches_bytes = snapshot.has_bytes_of(meta);
         if meta.e_tag.is_some() && (!matches_bytes || answer.range != range) {
             let error = object_store::Error::Precondition {
                 path: meta.location.to_string(),
@@ -1128,11 +1091,7 @@ impl RangeReader for ObjectRead<'_> {
             return Err(error);
         }
         if matches_bytes {
-            if accepted {
-                self.file.record_later_answer(&answer);
-            } else if let Some(slot) = self.fence_rejected_answer {
-                slot.get_or_init(|| Arc::new(KnownFile::told_by(&meta.location, &answer)));
-            }
+            let _ = self.answer.set(snapshot);
         }
         Ok(known.observe_file_stream(self.file, answer.into_stream()))
     }

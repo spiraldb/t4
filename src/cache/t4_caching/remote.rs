@@ -146,15 +146,27 @@ impl RemoteCache {
             && let Some(cache) = self.inner.cache_store.local_cache()
         {
             let (key_path, tag) = file.key();
-            cache
-                .admit_written(key_path, tag, file.size(), admitted.as_slice())
-                .await;
+            match admitted {
+                AdmittedPieces::MetadataOnly => {
+                    cache.admit_written_metadata(key_path, tag, file.size())
+                }
+                AdmittedPieces::Payload(payload) => {
+                    cache
+                        .admit_written(key_path, tag, file.size(), payload.as_slice())
+                        .await
+                }
+            }
         }
         file
     }
 }
 
 enum AdmittedPieces {
+    MetadataOnly,
+    Payload(PayloadPieces),
+}
+
+enum PayloadPieces {
     Empty,
     Single(Bytes),
     Many(Vec<Bytes>),
@@ -164,7 +176,7 @@ impl AdmittedPieces {
     const MAX_PREALLOC: usize = 64;
     /// Matches `WriteStagingBudget::MAX_STAGED_PIECES` so pathological one-byte piece streams
     /// cannot retain unbounded `Vec<Bytes>` buffers before admission.
-    pub(super) const MAX_ADMITTED_PIECES: usize = 16_384;
+    const MAX_ADMITTED_PIECES: usize = 16_384;
 
     fn collect(
         key_path: &[u8],
@@ -177,7 +189,7 @@ impl AdmittedPieces {
         }
 
         let mut total_bytes = 0u64;
-        let mut collected = Self::Empty;
+        let mut collected = PayloadPieces::Empty;
         while let Some(piece) = iter.next() {
             if piece.is_empty() {
                 continue;
@@ -193,35 +205,37 @@ impl AdmittedPieces {
             };
             total_bytes = next_total;
             collected = match collected {
-                Self::Empty => Self::Single(piece),
-                Self::Single(first) => {
+                PayloadPieces::Empty => PayloadPieces::Single(piece),
+                PayloadPieces::Single(first) => {
                     let mut many =
                         Vec::with_capacity(iter.size_hint().0.min(Self::MAX_PREALLOC) + 2);
                     many.push(first);
                     many.push(piece);
-                    Self::Many(many)
+                    PayloadPieces::Many(many)
                 }
-                Self::Many(mut many) => {
+                PayloadPieces::Many(mut many) => {
                     if many.len() >= Self::MAX_ADMITTED_PIECES {
                         drop(piece);
                         drop(many);
                         let final_bytes = Self::sum_remaining(total_bytes, iter);
                         let displace_only =
-                            (final_bytes <= FileVersion::MAX_SIZE).then_some(Self::Empty);
+                            (final_bytes <= FileVersion::MAX_SIZE).then_some(Self::MetadataOnly);
                         return (final_bytes, displace_only);
                     }
                     many.push(piece);
-                    Self::Many(many)
+                    PayloadPieces::Many(many)
                 }
             };
         }
-        (total_bytes, Some(collected))
+        (total_bytes, Some(Self::Payload(collected)))
     }
 
     fn sum_remaining(initial: u64, iter: impl Iterator<Item = Bytes>) -> u64 {
         iter.fold(initial, |acc, piece| acc.saturating_add(piece.len() as u64))
     }
+}
 
+impl PayloadPieces {
     fn as_slice(&self) -> &[Bytes] {
         match self {
             Self::Empty => &[],
