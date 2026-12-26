@@ -705,7 +705,6 @@ impl SharedScenario {
 
 #[test]
 fn arbtest_shared_schedules() {
-    use std::time::{Duration, Instant};
     let check = |seed| {
         arbtest::arbtest(|u| {
             let schedule = u.arbitrary()?;
@@ -722,15 +721,10 @@ fn arbtest_shared_schedules() {
     };
     // A GET observed a put before the writer recorded its ETag.
     check(0x0459_bd54_0000_0080);
-    let start = Instant::now();
-    let mut count = 0_u32;
-    // An explicit arbtest seed runs one case. Its low word sets the input size.
-    // The time budget only changes the length of this reproducible sequence.
-    while start.elapsed() < Duration::from_secs(2) {
-        count += 1;
+    // Keep the seed sequence independent of machine speed. The low word sets the input size.
+    for count in 1..=110_u32 {
         check(u64::from(count.wrapping_mul(0x9e37_79b9)) << 32 | 128);
     }
-    eprintln!("checked {count} shared schedules");
 }
 
 #[test]
