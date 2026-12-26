@@ -18,6 +18,8 @@ struct ReplayTranscript {
 }
 
 impl ReplayTranscript {
+    const OPS_PER_SEED: usize = 48;
+
     fn run(seed: u64, ops: &[u8], entries: &[(String, Option<String>, Bytes)]) -> Self {
         const VERSIONS: [&str; 2] = ["v1", "v2"];
         const PATH_COUNT: usize = 4;
@@ -95,6 +97,33 @@ impl ReplayTranscript {
         }
         let warmup_eviction_bytes = sim.io_stats().bytes_written();
 
+        // Block five left RAM for disk when block six arrived. Check it before any
+        // injected fault can invalidate the log or force a remote retry.
+        exec.drive(cache.shutdown()).expect("warm-up shutdown");
+        drop(cache);
+        let gets = store.gets();
+        let disk_reads = sim.io_stats().chunk_reads();
+        cache = build();
+        verify_read(&cache, 1, 0, 1, 4, &mut reads, &mut wake_orders);
+        assert_eq!(
+            store.gets(),
+            gets,
+            "warm restart refetched a persisted block"
+        );
+        assert!(sim.io_stats().chunk_reads() > disk_reads);
+
+        // Each queued fault affects one append. Unused faults survive a crash
+        // or reboot, so use the absolute append index across cache lifetimes.
+        let mut faults = Vec::<u64>::new();
+        let shutdown = |cache: &RemoteCache, fault_at: Option<u64>| {
+            let result = exec.drive(cache.shutdown());
+            if fault_at.is_some_and(|at| sim.io_stats().log_appends() > at) {
+                assert!(result.is_err(), "shutdown lost an injected log failure");
+                assert_eq!(sim.file_size("t4.log").unwrap(), 0);
+            } else {
+                result.expect("clean shutdown");
+            }
+        };
         for &op in ops {
             match op % 14 {
                 0..=3 => {
@@ -164,7 +193,8 @@ impl ReplayTranscript {
                     sim.fail_next_chunk_write(io::ErrorKind::Other);
                 }
                 9 => {
-                    // Inject a one-shot persistence log append fault (EIO or torn tail).
+                    let next = sim.io_stats().log_appends();
+                    faults.push(faults.last().map_or(next, |last| next.max(last + 1)));
                     if (op / 14).is_multiple_of(2) {
                         sim.fail_next_log_append(io::ErrorKind::Other);
                     } else {
@@ -176,52 +206,31 @@ impl ReplayTranscript {
                     sim.advance_time(Duration::from_millis(u64::from(op) + 1));
                     let _ = sim.run_until_idle();
                 }
-                11 => {
-                    // Clean shutdown, warm restart, and verify readable state.
-                    let _ = exec.drive(cache.shutdown());
-                    drop(cache);
-                    cache = build();
+                restart => {
+                    // Clean shutdown, process crash and host reboot each exercise
+                    // a different block after the cache returns.
+                    match restart {
+                        11 => shutdown(&cache, faults.first().copied()),
+                        12 => {
+                            let _ = sim.step();
+                            sim.crash_process();
+                        }
+                        _ => sim.reboot_host(),
+                    }
+                    faults.retain(|&at| at >= sim.io_stats().log_appends());
+                    if restart == 11 {
+                        drop(cache);
+                        cache = build();
+                    } else {
+                        // Reopen before the dead process drops its handles.
+                        cache = build();
+                    }
                     let path_idx = (op as usize / 14) % PATH_COUNT;
                     verify_read(
                         &cache,
                         path_idx,
                         active_version[path_idx],
-                        0,
-                        op,
-                        &mut reads,
-                        &mut wake_orders,
-                    );
-                }
-                12 => {
-                    // Abrupt process crash (possibly mid-flight), same-boot restart, and verify read.
-                    let _ = sim.step();
-                    sim.crash_process();
-                    let next = build();
-                    drop(cache);
-                    cache = next;
-                    let path_idx = (op as usize / 14) % PATH_COUNT;
-                    verify_read(
-                        &cache,
-                        path_idx,
-                        active_version[path_idx],
-                        1,
-                        op,
-                        &mut reads,
-                        &mut wake_orders,
-                    );
-                }
-                _ => {
-                    // Host reboot, cold restart, and verify read.
-                    sim.reboot_host();
-                    let next = build();
-                    drop(cache);
-                    cache = next;
-                    let path_idx = (op as usize / 14) % PATH_COUNT;
-                    verify_read(
-                        &cache,
-                        path_idx,
-                        active_version[path_idx],
-                        2,
+                        u64::from(restart - 11),
                         op,
                         &mut reads,
                         &mut wake_orders,
@@ -231,8 +240,9 @@ impl ReplayTranscript {
         }
 
         // Final shutdown + restart pass verifying every active path/version remains readable.
-        let _ = exec.drive(cache.shutdown());
+        shutdown(&cache, faults.first().copied());
         drop(cache);
+        faults.retain(|&at| at >= sim.io_stats().log_appends());
         let verified = build();
         for (path_idx, &ver_idx) in active_version.iter().enumerate() {
             for block_idx in 0..BLOCKS_PER_FILE {
@@ -247,7 +257,7 @@ impl ReplayTranscript {
                 );
             }
         }
-        let _ = exec.drive(verified.shutdown());
+        shutdown(&verified, faults.first().copied());
         drop(verified);
         let _ = sim.run_until_idle();
 
@@ -273,7 +283,6 @@ impl ReplayTranscript {
 #[test]
 fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
     const SEEDS: [u64; 6] = [1, 7, 42, 99, 2025, 0x5eed_cafe];
-    const OPS_PER_SEED: usize = 48;
 
     let file_len = (3 * BLOCK) as usize;
     let entries: Vec<(String, Option<String>, Bytes)> = (0..4usize)
@@ -302,17 +311,16 @@ fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
     let seeds = DstSeedRange::resolve(&SEEDS);
     for (idx, &seed) in seeds.iter().enumerate() {
         DstSeedRange::announce(seed);
-        let ops = PatternBuilder::ops(seed, OPS_PER_SEED);
+        let ops = PatternBuilder::ops(seed, ReplayTranscript::OPS_PER_SEED);
         let first = ReplayTranscript::run(seed, &ops, &entries);
         if idx < SEEDS.len() {
             let second = ReplayTranscript::run(seed, &ops, &entries);
             assert_eq!(first, second, "seed {seed} produced divergent replay");
         }
-        // Within `verified`'s single uninterrupted lifetime (4 disk chunks = 4 * BLOCK bytes),
-        // writing > 4 * BLOCK successful bytes requires evicting and reusing disk chunks.
+        // More than four blocks of writes prove that the warm-up reused disk space.
         assert!(
             first.sweep_bytes_written > 4 * BLOCK,
-            "seed {seed} uninterrupted 12-block sweep must evict and reuse 4-chunk disk (wrote {} bytes)",
+            "seed {seed} uninterrupted 6-block sweep must evict and reuse 4-chunk disk (wrote {} bytes)",
             first.sweep_bytes_written
         );
         total_chunk_writes += first.chunk_writes;
@@ -335,4 +343,12 @@ fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
         assert!(total_chunk_reads > 0);
         assert!(total_log_appends > 0);
     }
+}
+
+#[test]
+fn nightly_seeds_select_distinct_operation_schedules() {
+    let schedules: std::collections::HashSet<_> = (0..4096)
+        .map(|seed| PatternBuilder::ops(seed, ReplayTranscript::OPS_PER_SEED))
+        .collect();
+    assert_eq!(schedules.len(), 4096);
 }

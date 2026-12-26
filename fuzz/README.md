@@ -44,6 +44,7 @@ Each script step targets any process and exercises:
 
 - Reads of every shape on the script thread, joined concurrently to interleave, or spawned on separate threads to complete later. The harness cancels some reads after a few polls.
 - Direct writes to the underlying store that bypass every cache.
+- Local writes, deletes and explicit invalidations through a process.
 - Process lifecycle events: dropping a process, dropping a process mid-read, killing a process, or rebuilding on the same files. Dropping an owner hands its files to the next process that opens them. Killing a process keeps its appended log without the last batch's add records.
 - Dropping every process and rebuilding on a different ordered subset of the three cache files. This simulates removing and re-adding a drive, so a log can sit beside files written by another build.
 - Holding a process's GET requests until released, advancing virtual time, and yielding the script thread so other threads run until blocked.
@@ -54,6 +55,8 @@ The generator chooses one of three tier sizes:
 - 16 memory chunks, matching the 16-block disk write batch size so two 8-block files fill a full batch.
 - Only a few chunks.
 
+Scripts can limit the path table and split or combine socket frames.
+
 Placement uses either `ClockPolicy` or disk-only admission. Simulated socket shutdowns can drop the wakeup of a thread reading its own end, matching macOS behavior. Virtual time advances while all threads wait so periodic re-checks wake up.
 
 The harness verifies these invariants:
@@ -62,7 +65,8 @@ The harness verifies these invariants:
 - Once no read is in flight, the owner's index and tiers agree and no claim or RPC waits. Every client's shared-memory region spans are free, and the owner maintains one session per connected client.
 - For a file written once, the cache fetches each block once, plus at most once per step that can drop it or cancel its fetch. Those steps are a process drop, kill, restart, or canceled read. The harness skips this fetch-count check when:
   - A file is overwritten. The owner tracks one version per path, so a process trusting an older version replaces it on each read.
-  - Fetched blocks plus blocks held by canceled reads exceed the harness's effective tier bound (`disk_blocks.min(memory_blocks)` in disk-only mode).
+  - Fetched blocks plus blocks held by canceled reads exceed the single-tier capacity (`disk_blocks.min(memory_blocks)` in disk-only mode, `memory_blocks` under `ClockPolicy`).
+  - The number of paths exceeds the path table limit.
 - Once no read is in flight, a restart after a kill would serve only valid bytes (`check_what_a_kill_keeps`). Every chunk named in the owner's on-disk log holds its block's bytes.
 - No thread remains blocked after all processes drop. Shuttle reports any deadlock.
 

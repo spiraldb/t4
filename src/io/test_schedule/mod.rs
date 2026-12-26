@@ -32,7 +32,12 @@ impl TestSchedule {
     pub(crate) fn once(test: impl Fn() + Send + Sync + 'static) {
         #[cfg(feature = "shuttle")]
         shuttle::Runner::new(
-            PctScheduler::new_from_seed(Self::SEEDS[0], Self::PCT_DEPTH, 1),
+            PctScheduler::new_from_seed(
+                std::env::var("T4_SHUTTLE_SEED")
+                    .map_or(Self::SEEDS[0], |seed| Self::parsed_seed(&seed)),
+                Self::PCT_DEPTH,
+                1,
+            ),
             Self::config(),
         )
         .run(test);

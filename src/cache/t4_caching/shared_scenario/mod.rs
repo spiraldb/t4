@@ -2,6 +2,7 @@
 //! clock; shuttle's PCT picks the interleaving. The multi-process counterpart of the
 //! `cache_equivalence` fuzz target (`fuzz/README.md`).
 
+mod generate;
 mod model;
 mod remote;
 mod run;
@@ -283,10 +284,12 @@ impl ScenarioRead {
             Ok(got) => got,
             Err(error) => return Self::classify_error(&error),
         };
+        let size = got.meta.size;
         let e_tag = got.meta.e_tag.clone();
         let range = got.range.clone();
         match got.bytes().await {
             Ok(bytes) => Answer::Bytes {
+                size,
                 range,
                 bytes,
                 e_tag,

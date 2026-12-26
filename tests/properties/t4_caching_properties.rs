@@ -114,3 +114,56 @@ fn t4_caching_deterministic_seeds() {
         "deterministic T4Caching seeds must exercise Op::Kill"
     );
 }
+
+#[test]
+fn switching_disk_file_sets_scopes_local_retirements_to_each_log() {
+    use arbtest::arbitrary::Unstructured;
+    use t4_models::{
+        BLOCK_SIZE, ByteRange, CacheFileNames, FileName, FileSize, PAGE_SIZE, ReadRequest,
+    };
+
+    let mut u = Unstructured::new(&[0u8; 256]);
+    let scenario = Scenario::arbitrary_bounded(&mut u, 1, 1, false).unwrap();
+    assert!(!scenario.config().is_memory_only());
+    let f0 = FileName::new(0);
+    let f1 = FileName::new(1);
+    let ops = [
+        Op::Restart {
+            on: Some(CacheFileNames::new(vec![0])),
+        },
+        Op::Put {
+            file: f0,
+            size: FileSize::new(2 * BLOCK_SIZE),
+        },
+        Op::Get(ReadRequest::new(f0, ByteRange::Full)),
+        // Spill f0's blocks from memory to cache0.log.
+        Op::Put {
+            file: f1,
+            size: FileSize::new(4 * BLOCK_SIZE),
+        },
+        Op::Get(ReadRequest::new(f1, ByteRange::Full)),
+        // Switch to independent file-set [1] and overwrite f0 there.
+        Op::Restart {
+            on: Some(CacheFileNames::new(vec![1])),
+        },
+        Op::Put {
+            file: f0,
+            size: FileSize::new(PAGE_SIZE),
+        },
+        // Switch back to untouched file-set [0]; cache0.log legitimately retains f0's first version
+        // until slot 0 itself retires or refreshes f0.
+        Op::Restart {
+            on: Some(CacheFileNames::new(vec![0])),
+        },
+        Op::Put {
+            file: f0,
+            size: FileSize::new(2 * PAGE_SIZE),
+        },
+        Op::Restart {
+            on: Some(CacheFileNames::new(vec![0])),
+        },
+        Op::Get(ReadRequest::new(f0, ByteRange::Full)),
+    ];
+    let mut harness = EquivalenceHarness::<ActiveInspector>::new(&scenario);
+    block_on(harness.run(&ops));
+}

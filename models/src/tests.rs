@@ -627,3 +627,74 @@ fn tier_config_covers_compaction_bounded_paths_and_write_through() {
     assert_eq!(FileName::from_path_str("file-8"), None);
     assert_eq!(FileName::from_path_str("other"), None);
 }
+
+#[test]
+fn same_boot_restart_rejects_retired_disk_blocks_per_log_slot() {
+    let mut store = ReferenceStore::with_log_slot(0);
+    let file = FileName::new(0);
+    let old = store.next_content(FileSize::new(64));
+    store.write_through(file, Some(old));
+    store.bind_current_etag(file, "old");
+
+    // Switching to log slot 1 and writing `"current"` retires `"old"` on slot 1, not slot 0.
+    store.restart_on(1);
+    let current = store.next_content(FileSize::new(64));
+    store.write_through(file, Some(current));
+    store.bind_current_etag(file, "current");
+
+    let path = file.path_str();
+    assert_eq!(
+        store.expected_version_bytes(path.as_bytes(), "old", 64, 0..16),
+        None
+    );
+    assert_eq!(
+        store.expected_version_bytes(path.as_bytes(), "current", 64, 0..16),
+        Some(current.bytes(0..16))
+    );
+
+    // Switching back to log slot 0 still permits `"old"` blocks persisted in slot 0's untouched log.
+    store.restart_on(0);
+    assert_eq!(
+        store.expected_version_bytes(path.as_bytes(), "old", 64, 0..16),
+        Some(old.bytes(0..16))
+    );
+
+    // Retiring on slot 0 now rejects `"old"` on slot 0 as well until `"old"` is re-established.
+    let newer = store.next_content(FileSize::new(64));
+    store.write_through(file, Some(newer));
+    store.bind_current_etag(file, "newer");
+    store.restart_on(0);
+    assert_eq!(
+        store.expected_version_bytes(path.as_bytes(), "old", 64, 0..16),
+        None
+    );
+}
+
+#[test]
+fn unambiguous_path_read_does_not_mark_current_observed_on_stale_hit() {
+    let mut store = ReferenceStore::new();
+    let file = FileName::new(0);
+    let v1 = store.next_content(FileSize::new(64));
+    store.write_through(file, Some(v1));
+    store.bind_current_etag(file, "e1");
+    store.observe_refresh(file, "e1");
+
+    // Overwrite behind cache's back to v2 (unobserved) and serve a cached stale v1 range read.
+    let v2 = store.next_content(FileSize::new(64));
+    store.write_behind(file, Some(v2));
+    store.bind_current_etag(file, "e2");
+    let req = ReadRequest::new(file, ByteRange::Bounded(0..32));
+    let stale_outcome = ReadOutcome::of(Some(v1), req.range());
+    store.observe_unambiguous_path_read(&req, &stale_outcome);
+    assert!(
+        !store.file(file).is_observed_by_cache(),
+        "serving cached v1 must not mark unobserved v2 as observed"
+    );
+
+    // A second external overwrite to v3 must NOT push unobserved v2 into `stale`.
+    let v3 = store.next_content(FileSize::new(64));
+    store.write_behind(file, Some(v3));
+    store.bind_current_etag(file, "e3");
+    assert_eq!(store.file(file).stale().len(), 1);
+    assert_eq!(store.file(file).stale()[0].content(), v1);
+}
