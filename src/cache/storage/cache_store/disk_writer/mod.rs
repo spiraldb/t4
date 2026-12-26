@@ -78,7 +78,7 @@ struct DiskQueue {
     blocks: Vec<PendingWrite>,
     active: bool,
     flush_partial: bool,
-    compact_after_batch: bool,
+    compaction_requested: bool,
     finalize_on_exit: bool,
     lifecycle: WriterLifecycle,
     /// Landings waiting for room in the queue; removed on future cancellation.
@@ -140,14 +140,16 @@ impl DiskQueue {
 
     fn try_take_batch(&mut self, batch_size: usize, max_batch: usize) -> (QueueBatch, Vec<Waker>) {
         let stopping = self.lifecycle != WriterLifecycle::Running;
-        if self.blocks.is_empty() {
+        if self.blocks.is_empty() && !self.compaction_requested {
             return if stopping {
                 (QueueBatch::Stopped, Vec::new())
             } else {
                 (QueueBatch::Empty, Vec::new())
             };
         }
-        let drain = stopping || self.needs_partial_batch();
+        let drain = std::mem::take(&mut self.compaction_requested)
+            || stopping
+            || self.needs_partial_batch();
         if drain || self.blocks.len() >= batch_size {
             self.active = true;
             let most = if drain { max_batch } else { batch_size };
@@ -170,7 +172,9 @@ impl DiskQueue {
     fn has_ready_work(&self, batch_size: usize) -> bool {
         match self.lifecycle {
             WriterLifecycle::Running => {
-                self.blocks.len() >= batch_size || self.needs_partial_batch()
+                self.compaction_requested
+                    || self.blocks.len() >= batch_size
+                    || self.needs_partial_batch()
             }
             WriterLifecycle::Stopping => true,
             WriterLifecycle::Finished | WriterLifecycle::Panicked => false,
@@ -182,15 +186,6 @@ pub(super) enum VictimEnqueue {
     Queued,
     Full,
     Closed,
-}
-
-pub(super) enum CompactionHandOff {
-    /// No batch is active or runnable; the caller should compact `<log>` inline.
-    Inline,
-    /// An active or stopping batch will compact `<log>` before going idle.
-    Deferred,
-    /// A parked partial victim batch was woken to flush and compact `<log>`.
-    WokeParkedBatch,
 }
 
 impl PendingDisk {
@@ -497,41 +492,22 @@ impl PendingDisk {
         panicked
     }
 
-    /// Hands a pending log compaction to `t4-disk-writer` whenever a batch is active or queued,
-    /// waking any parked partial victim batch so deferred compaction always completes in bounded
-    /// time. Returns [`CompactionHandOff::Inline`] only when the writer has neither an active
-    /// batch nor runnable queued blocks.
-    pub(super) fn hand_off_compaction(&self) -> CompactionHandOff {
+    /// A request drains parked victims or starts an empty maintenance batch.
+    pub(super) fn request_compaction(&self) {
         let mut queue = self.queue.lock().unwrap();
         if matches!(
             queue.lifecycle,
-            WriterLifecycle::Finished | WriterLifecycle::Panicked
+            WriterLifecycle::Running | WriterLifecycle::Stopping
         ) {
-            return CompactionHandOff::Inline;
-        }
-        if queue.active {
-            queue.compact_after_batch = true;
-            return CompactionHandOff::Deferred;
-        }
-        if queue.blocks.is_empty() {
-            return CompactionHandOff::Inline;
-        }
-        if queue.lifecycle == WriterLifecycle::Running && !queue.flush_partial {
-            queue.flush_partial = true;
+            queue.compaction_requested = true;
             self.changed.notify_all();
-            return CompactionHandOff::WokeParkedBatch;
         }
-        CompactionHandOff::Deferred
     }
 
-    fn completed(&self) -> bool {
+    fn completed(&self) {
         let mut queue = self.queue.lock().unwrap();
-        if std::mem::take(&mut queue.compact_after_batch) {
-            return false;
-        }
         queue.active = false;
         self.changed.notify_all();
-        true
     }
 
     /// Flushes any parked partial victim batch and blocks until no batch is active or queued (or
@@ -551,7 +527,7 @@ impl PendingDisk {
         while queue.active
             || (queue.lifecycle != WriterLifecycle::Finished
                 && queue.lifecycle != WriterLifecycle::Panicked
-                && !queue.blocks.is_empty())
+                && (queue.compaction_requested || !queue.blocks.is_empty()))
         {
             #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
             queue.signal_wait();
@@ -778,9 +754,7 @@ impl crate::sim::SimWriterTask for SimDiskWriter {
         match flush.as_mut().poll(&mut context) {
             Poll::Ready(()) => {
                 self.active_batch = None;
-                while !self.tiers.disk().pending.completed() {
-                    self.tiers.compact_log_if_needed();
-                }
+                self.tiers.disk().pending.completed();
                 true
             }
             Poll::Pending => true,
@@ -861,9 +835,7 @@ impl Tiers {
                     Poll::Pending => thread::park(),
                 }
             }
-            while !pending.completed() {
-                self.compact_log_if_needed();
-            }
+            pending.completed();
         }
     }
 
@@ -994,21 +966,15 @@ mod tests {
             taken.send(batch.len()).unwrap();
         });
         wait.recv_timeout(timeout).unwrap();
-        assert!(matches!(
-            pending.hand_off_compaction(),
-            CompactionHandOff::WokeParkedBatch
-        ));
+        pending.request_compaction();
         assert_eq!(ready.recv_timeout(timeout).unwrap(), 1);
         writer.join().unwrap();
 
-        assert!(matches!(
-            pending.hand_off_compaction(),
-            CompactionHandOff::Deferred
-        ));
-        assert!(!pending.completed());
+        pending.request_compaction();
+        pending.completed();
         {
             let mut queue = pending.queue.lock().unwrap();
-            assert!(queue.active);
+            assert!(!queue.active && queue.compaction_requested);
             queue.on_wait = Some(parked);
         }
         let observer = Arc::clone(&pending);
@@ -1019,7 +985,8 @@ mod tests {
         });
         wait.recv_timeout(timeout).unwrap();
         assert!(done.is_empty());
-        assert!(pending.completed());
+        assert!(pending.take_batch().unwrap().is_empty());
+        pending.completed();
         done.recv_timeout(timeout).unwrap();
         waiter.join().unwrap();
         assert!(!pending.queue.lock().unwrap().active);
