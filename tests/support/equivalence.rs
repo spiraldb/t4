@@ -26,7 +26,8 @@ use t4::policy::{
 use t4::{FileHandle, T4Caching, T4CachingBuilder};
 use t4_models::{
     BLOCK_SIZE, ByteRange, ByteScript, FileName, ObjectContent, Op, PAGE_SIZE, PageAlignment,
-    PolicyChoice, ReadOutcome, ReadRequest, ReadsChoice, ReferenceStore, Scenario, TierConfig,
+    PolicyChoice, ReadOutcome, ReadRequest, ReadsChoice, ReferenceStore, Scenario, StoreErrorKind,
+    TierConfig, assert_same_bytes, store_error_kind,
 };
 
 /// Lookup callback for expected bytes of a committed `(path, e_tag, size, range)` block.
@@ -74,7 +75,6 @@ struct PathReadResult {
     outcome: ReadOutcome<Bytes>,
     observed_etag: Option<String>,
     observed_size: Option<u64>,
-    not_found: bool,
 }
 
 /// Only a marked PUT suspends. The cache holds its write reservation across this yield.
@@ -189,45 +189,11 @@ impl StoreAdapter {
         }
     }
 
-    fn is_invalid_get_range(error: &(dyn std::error::Error + 'static)) -> bool {
-        fn has_cause<T: std::error::Error + 'static>(
-            _: &T,
-            mut current: Option<&(dyn std::error::Error + 'static)>,
-        ) -> bool {
-            while let Some(source) = current {
-                if source.is::<T>() {
-                    return true;
-                }
-                current = source.source();
-            }
-            false
-        }
-        let invalid = Range { start: 1, end: 0 };
-        has_cause(
-            &GetRange::Bounded(invalid).is_valid().unwrap_err(),
-            Some(error),
-        )
-    }
-
-    fn classify_error(error: &object_store::Error) -> ReadOutcome<Bytes> {
-        match error {
-            object_store::Error::NotFound { .. } => ReadOutcome::NotFound,
-            object_store::Error::Precondition { .. } => ReadOutcome::Precondition,
-            object_store::Error::Generic { source, .. }
-                if Self::is_invalid_get_range(&**source) =>
-            {
-                ReadOutcome::InvalidRange
-            }
-            _ => ReadOutcome::Other,
-        }
-    }
-
     fn failed_read(error: &object_store::Error) -> PathReadResult {
         PathReadResult {
-            outcome: Self::classify_error(error),
+            outcome: store_error_kind!(error).into(),
             observed_etag: None,
             observed_size: None,
-            not_found: matches!(error, object_store::Error::NotFound { .. }),
         }
     }
 
@@ -242,7 +208,6 @@ impl StoreAdapter {
                         outcome: ReadOutcome::Bytes { range, bytes },
                         observed_etag,
                         observed_size,
-                        not_found: false,
                     },
                     Err(error) => Self::failed_read(&error),
                 }
@@ -267,7 +232,6 @@ impl StoreAdapter {
                         },
                         observed_etag: None,
                         observed_size: None,
-                        not_found: false,
                     }
                 }
                 Err(error) => Self::failed_read(&error),
@@ -509,9 +473,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                             .zip(ranges)
                             .all(|(part, range)| *part == version.bytes(range))
                 }
-                (Err(err), None) => {
-                    matches!(StoreAdapter::classify_error(err), ReadOutcome::InvalidRange)
-                }
+                (Err(err), None) => store_error_kind!(err) == StoreErrorKind::InvalidRange,
                 _ => false,
             }
         };
@@ -573,20 +535,16 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 }
                 let version = self.model.version(path.as_ref(), &observed).unwrap();
                 assert_eq!(got.meta.size, version.size());
-                assert_eq!(got.range, range.resolve(version.size()).unwrap());
+                let resolved = range.resolve(version.size()).unwrap();
+                assert_eq!(got.range, resolved);
                 if !head {
-                    assert_eq!(
-                        got.bytes().await.unwrap(),
-                        version.bytes(range.resolve(version.size()).unwrap())
-                    );
+                    assert_same_bytes(&got.bytes().await.unwrap(), &version.bytes(resolved));
                 }
                 self.model.observe_refresh(file, &observed);
             }
             Err(error) => {
-                let invalid = matches!(
-                    StoreAdapter::classify_error(&error),
-                    ReadOutcome::InvalidRange
-                );
+                let kind = store_error_kind!(&error);
+                let invalid = kind == StoreErrorKind::InvalidRange;
                 if pinned
                     && invalid
                     && range
@@ -596,17 +554,13 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     return;
                 }
                 let expected = expected.unwrap_err();
-                assert_eq!(
-                    std::mem::discriminant(&error),
-                    std::mem::discriminant(&expected),
-                    "{error:?} vs {expected:?}"
-                );
+                StoreErrorKind::assert_same(&expected, &error);
                 if matches!(error, object_store::Error::Generic { .. }) {
                     assert!(invalid);
                 }
-                if matches!(error, object_store::Error::NotFound { .. }) {
+                if kind == StoreErrorKind::NotFound {
                     self.model.observe_not_found(file);
-                } else if matches!(error, object_store::Error::NotModified { .. }) {
+                } else if kind == StoreErrorKind::NotModified {
                     self.model.observe_refresh(file, &tag);
                 }
             }
@@ -980,7 +934,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                             bytes,
                         }
                     }
-                    Err(err) => StoreAdapter::classify_error(&err),
+                    Err(err) => store_error_kind!(&err).into(),
                 };
                 if kind.wrong_size() || meta.e_tag.as_deref() == Some("never-written") {
                     assert!(hit.is_none());
@@ -1134,7 +1088,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     fn retire_after_read(&mut self, read: &ReadRequest, result: &PathReadResult) {
         if let Some(e_tag) = result.observed_etag.as_deref() {
             self.model.observe_refresh(read.file(), e_tag);
-        } else if result.not_found {
+        } else if matches!(result.outcome, ReadOutcome::NotFound) {
             self.model.observe_not_found(read.file());
         } else {
             self.model
@@ -1274,7 +1228,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                         bytes,
                     }
                 }
-                Err(ref error) => StoreAdapter::classify_error(error),
+                Err(ref error) => store_error_kind!(error).into(),
             };
             assert!(
                 self.model.allows_pinned_read(

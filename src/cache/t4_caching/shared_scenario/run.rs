@@ -6,13 +6,16 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use futures_util::future::join_all;
-use object_store::ObjectStore;
+use object_store::{ObjectMeta, ObjectStore};
 use shuttle::future::block_on;
 
 use super::model::{Answer, Content, Model};
 use super::remote::{ProcessStore, Remote};
 use super::ticker::Ticker;
-use super::{Outcome, ScenarioRead, ScriptedReads, SharedOperation, SharedSettings, SpawnAction};
+use super::{
+    Outcome, ScenarioRead, ScriptedReads, SharedDiskFault, SharedOperation, SharedSettings,
+    SpawnAction,
+};
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::cache_stores::TestTransport;
 use crate::cache::policy::{Admit, FixedPlacementPolicy};
@@ -34,6 +37,7 @@ pub(super) struct ScenarioRun<'s> {
     spawned: Vec<Spawned>,
     held: bool,
     last_kill: usize,
+    counted_chunk_failures: usize,
     /// Steps that may make a block fetched again: an owner gone takes its tiers, a client gone
     /// or a read given up abandons its claims.
     disruptions: Vec<usize>,
@@ -62,16 +66,35 @@ struct Process {
 }
 
 impl Process {
-    fn check_shutdown(&self, result: crate::Result<()>) {
+    const LOG_CLOSED: &str = "the persistence log failed; disk writes are closed";
+
+    fn can_lose_log(&self, fs: &FileSystem) -> bool {
+        self.retirement_after_shutdown || fs.append_failed()
+    }
+
+    fn check_shutdown(&self, result: crate::Result<()>, fs: &FileSystem) {
         if let Err(error) = result {
             assert!(
-                self.retirement_after_shutdown
+                self.can_lose_log(fs)
                     && self.cache.cache_store().local_cache().is_some()
                     && matches!(&error, crate::Error::Io(io)
-                        if io.to_string() == "the persistence log failed; disk writes are closed"),
+                        if io.to_string() == Process::LOG_CLOSED
+                        || (io.kind() == std::io::ErrorKind::StorageFull
+                            && fs.append_failed())),
                 "unexpected shutdown error: {error}"
             );
         }
+    }
+
+    // An absent entry accepts any hint. A verified entry accepts the listed
+    // version and rejects an untagged hint for the same path.
+    fn verified_list_entry(&self, mut meta: ObjectMeta) -> bool {
+        let cache = self.cache.handle_backend();
+        if !cache.can_read_cache(&meta) {
+            return false;
+        }
+        meta.e_tag = None;
+        !cache.can_read_cache(&meta)
     }
 
     fn connected(&self) -> bool {
@@ -154,6 +177,7 @@ impl<'s> ScenarioRun<'s> {
             spawned: Vec::new(),
             held: false,
             last_kill: 0,
+            counted_chunk_failures: 0,
             disruptions: Vec::new(),
             given_up_chunks: 0,
         };
@@ -197,10 +221,65 @@ impl<'s> ScenarioRun<'s> {
                 proc.retirement_after_shutdown |= proc.shutdown_started;
             }
         }
+        // A constrained drive or a closed log can reject each new admission.
+        if (self.file_system.space_constrained() || self.file_system.append_failed())
+            && matches!(
+                operation,
+                SharedOperation::Read { .. }
+                    | SharedOperation::ReadAtOnce { .. }
+                    | SharedOperation::ReadListed { .. }
+                    | SharedOperation::Spawn { .. }
+            )
+        {
+            self.disruptions.push(step);
+        }
         self.carry_out(step, operation);
         if !self.held && self.spawned.is_empty() {
             self.check_quiet(step, operation);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn witnessed(&self, process: usize, file: usize) -> usize {
+        self.process(process).unwrap().witnessed[file]
+    }
+
+    #[cfg(test)]
+    pub(super) fn known_size(&self, process: usize, file: usize) -> Option<u64> {
+        let cache = &self.process(process).unwrap().cache;
+        block_on(cache.known_size(&Remote::path(file)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn append_failed(&self) -> bool {
+        self.file_system.append_failed()
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_log_closed(&self, process: usize) {
+        let cache = &self.process(process).unwrap().cache;
+        let error = block_on(cache.shutdown()).unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::Io(io)
+            if io.to_string() == Process::LOG_CLOSED),
+            "unexpected shutdown error: {error}"
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_rebase(&self) {
+        let path = std::path::PathBuf::from(format!("cache{}.log.tmp", self.files[0]));
+        self.file_system.fail_writes_to(&path);
+        let result = self.try_build(0);
+        self.file_system.allow_writes_to(&path);
+        assert!(
+            matches!(result, Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull)
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn fetched_blocks(&self) -> u32 {
+        self.remote.fetched().1.values().sum()
     }
 
     pub(super) fn finish(mut self, step: usize) {
@@ -396,7 +475,7 @@ impl<'s> ScenarioRun<'s> {
                     let mut cx = Context::from_waker(Waker::noop());
                     for _ in 0..polls {
                         if let Poll::Ready(result) = shutdown.as_mut().poll(&mut cx) {
-                            proc.check_shutdown(result);
+                            proc.check_shutdown(result, &self.file_system);
                             proc.shutdown = true;
                             break;
                         }
@@ -504,15 +583,58 @@ impl<'s> ScenarioRun<'s> {
                 self.drop_process(process, step);
                 self.build(self.slot(process), step);
             }
-            SharedOperation::MoveFiles { ref files } => {
+            SharedOperation::DiskFault(fault) => match fault {
+                SharedDiskFault::Read => {
+                    self.file_system.set_read_fault(true);
+                }
+                SharedDiskFault::Write => self.file_system.fail_next_chunk_write(),
+                SharedDiskFault::Log => {
+                    self.file_system.fail_next_log_append();
+                    self.disruptions.push(step);
+                }
+                SharedDiskFault::LowSpace => {
+                    // Stay below the 66 MiB reserve. A batch with an earlier space
+                    // sample still needs room for its chunks beside the log and owner pages.
+                    self.file_system.set_free_bytes(Some(48 * BLOCK_SIZE_U64));
+                    self.disruptions.push(step);
+                }
+                SharedDiskFault::RestoreSpace => self.file_system.set_free_bytes(None),
+            },
+            SharedOperation::MoveFiles { .. } | SharedOperation::RebootHost => {
                 // A read on a thread of its own holds its process, and that process's files,
                 // which the group on other files would find owned.
+                self.release_handshakes();
                 self.join_spawned();
-                for slot in 0..self.slots.len() {
-                    self.drop_process(slot, step);
+                if matches!(operation, SharedOperation::RebootHost) {
+                    for process in self.slots.iter().filter_map(|s| s.process.as_ref()) {
+                        if let Some(owner) = process.cache.cache_store().local_cache() {
+                            owner.abandon_persistence();
+                        }
+                    }
                 }
-                self.model.abandon();
-                self.files = Self::cache_files(files);
+                for slot in &mut self.slots {
+                    slot.process = None;
+                }
+                self.disruptions.push(step);
+                self.given_up_chunks = 0;
+                if let SharedOperation::MoveFiles { files } = operation {
+                    self.model.abandon();
+                    self.files = Self::cache_files(files);
+                } else {
+                    for _ in 0..Self::SETTLE_ROUNDS {
+                        if !self.file_system.has_open_files() {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                    assert!(
+                        !self.file_system.has_open_files(),
+                        "processes before RebootHost never closed their files"
+                    );
+                    // DiskLog rejects the old boot. A cold cache cannot serve retired bytes.
+                    // Keep confirmed floors. The old processes took pending floors with them.
+                    self.file_system.rotate_boot_id();
+                }
                 for slot in 0..self.slots.len() {
                     self.build(slot, step);
                 }
@@ -654,8 +776,15 @@ impl<'s> ScenarioRun<'s> {
         {
             process.expected_owner = owner.filter(|_| process.connected());
         }
+        // The writer can consume a fault as it drains. Count it after all I/O settles.
+        let failures = self.file_system.failed_chunks();
+        self.disruptions
+            .extend((self.counted_chunk_failures..failures).map(|_| step));
+        self.counted_chunk_failures = failures;
         self.check_fetches(step, after);
+        let armed = self.file_system.set_read_fault(false);
         self.check_what_a_kill_keeps(step, after);
+        self.file_system.set_read_fault(armed);
     }
 
     /// Each block the owner's log names, as a kill now would leave it, is the block's own.
@@ -672,7 +801,7 @@ impl<'s> ScenarioRun<'s> {
                 continue;
             };
             if let Err(error) = block_on(owner.check_what_a_kill_keeps(&expected)) {
-                if process.retirement_after_shutdown
+                if process.can_lose_log(&self.file_system)
                     && error == "the log no longer replays: a build after a kill would start cold"
                 {
                     continue;
@@ -991,11 +1120,21 @@ impl ScenarioRun<'_> {
                 return;
             }
             Outcome::List(objects) => {
+                let can_evict = self
+                    .settings
+                    .max_tracked_paths
+                    .is_some_and(|n| n < Model::FILES);
                 for meta in objects {
                     let (file, step) = self.remote.listed_step(&meta);
                     assert!(step >= current[file]);
-                    retired[file] = step;
                     proc.witnessed[file] = proc.witnessed[file].max(step);
+                    // FIFO eviction can fence out a later LIST result, or evict an earlier
+                    // entry before LIST returns. Post-LIST inspection skips both: the caller
+                    // sees every listed version, while only entries still verified at the end
+                    // are required to have retired on the owner.
+                    if !can_evict || proc.verified_list_entry(meta) {
+                        retired[file] = step;
+                    }
                 }
             }
             Outcome::Write(file) => {
@@ -1003,7 +1142,7 @@ impl ScenarioRun<'_> {
                 retired[file] = started;
             }
             Outcome::Shutdown(result) => {
-                proc.check_shutdown(result);
+                proc.check_shutdown(result, &self.file_system);
                 proc.shutdown = true;
                 self.disruptions.push(started);
             }

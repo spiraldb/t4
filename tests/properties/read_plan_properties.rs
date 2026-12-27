@@ -21,56 +21,14 @@ use t4::policy::{
 use t4::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
 use t4_models::{
     BLOCK_SIZE, ModelBlockSource, ModelPlannedGet, ObjectContent, PAGE_SIZE, PageAlignment,
-    ReadPlanOracle,
+    ReadPlanOracle, TestGate,
 };
 
 use super::PropertyBudget;
 
-struct AsyncGate {
-    state: Mutex<(bool, Vec<Waker>)>,
-}
-
-impl AsyncGate {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new((true, Vec::new())),
-        }
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.0 = false;
-        state.1.clear();
-    }
-
-    fn open(&self) {
-        let wakers = {
-            let mut state = self.state.lock().unwrap();
-            state.0 = true;
-            std::mem::take(&mut state.1)
-        };
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-
-    fn wait(self: &Arc<Self>) -> impl Future<Output = ()> {
-        let gate = Arc::clone(self);
-        std::future::poll_fn(move |cx| {
-            let mut state = gate.state.lock().unwrap();
-            if state.0 {
-                Poll::Ready(())
-            } else {
-                state.1.push(cx.waker().clone());
-                Poll::Pending
-            }
-        })
-    }
-}
-
 struct GateableSource {
     objects: Mutex<HashMap<String, ObjectContent>>,
-    gate: Arc<AsyncGate>,
+    gate: TestGate,
     gated_path: Mutex<Option<String>>,
 }
 
@@ -78,7 +36,7 @@ impl GateableSource {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             objects: Mutex::new(HashMap::new()),
-            gate: Arc::new(AsyncGate::new()),
+            gate: TestGate::default(),
             gated_path: Mutex::new(None),
         })
     }

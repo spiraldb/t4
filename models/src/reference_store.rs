@@ -448,19 +448,15 @@ impl ReferenceStore {
         let Some(pinned) = self.version(&file.path_str(), e_tag) else {
             return false;
         };
-        if range.resolve(pinned.size()).is_none() {
-            return matches!(outcome, ReadOutcome::InvalidRange);
-        }
         let state = self.file(file);
-        if state.is_locally_retired_on(self.active_log_slot, e_tag, pinned.size()) {
-            return matches!(outcome, ReadOutcome::Precondition | ReadOutcome::NotFound);
+        let retired = state.is_locally_retired_on(self.active_log_slot, e_tag, pinned.size());
+        if matches!(outcome, ReadOutcome::Bytes { .. }) {
+            return !retired && outcome.matches(Some(pinned), range);
         }
-        if outcome.matches(Some(pinned), range) {
-            return true;
-        }
-        let still_current = state.current_etag() == Some(e_tag)
+        let still_current = !retired
+            && state.current_etag() == Some(e_tag)
             && state.current().map(ObjectContent::size) == Some(pinned.size());
-        !still_current && matches!(outcome, ReadOutcome::Precondition | ReadOutcome::NotFound)
+        outcome.allows_pinned_error(range, pinned.size(), still_current)
     }
 
     /// Returns whether `bytes` is an allowed result of `FileHandle::try_read_memory` on a handle
