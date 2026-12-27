@@ -391,14 +391,6 @@ impl ControlledReads {
         }
     }
 
-    fn to_t4_plan(gets: &[ModelPlannedGet]) -> ReadPlan {
-        ReadPlan::new(
-            gets.iter()
-                .map(|get| PlannedGet::new(get.blocks(), get.race()))
-                .collect(),
-        )
-    }
-
     fn expected_io_events(
         oracle: &ReadPlanOracle,
         gets: &[ModelPlannedGet],
@@ -468,7 +460,8 @@ impl ReadPolicy for ReadsAdapter {
                     });
                     candidate.clone().unwrap_or(default_plan)
                 } else {
-                    FetchRuns::default().plan(read)
+                    // A retry can widen across blocks that the first round reserved for bypass.
+                    ReadPlan::new(vec![PlannedGet::once(0..read.file_blocks())])
                 }
             }
         }
@@ -490,6 +483,31 @@ impl ReadPolicy for ReadsAdapter {
 struct PlanCheckOutcome {
     accepted: bool,
     distinguishable_from_fallback: bool,
+}
+
+#[derive(Default)]
+struct ProbeOptions {
+    bypassed: Vec<u32>,
+    cancel: Vec<u32>,
+}
+
+impl ProbeOptions {
+    fn carved(&self, gets: &[ModelPlannedGet], targets: &[u32]) -> Vec<ModelPlannedGet> {
+        let mut result = Vec::new();
+        for get in gets {
+            let blocks: Vec<_> = get.blocks().collect();
+            for part in blocks.split(|b| self.bypassed.contains(b)) {
+                let Some((&first, &last)) = part.first().zip(part.last()) else {
+                    continue;
+                };
+                let range = first..last + 1;
+                if range == get.blocks() || part.iter().any(|b| targets.contains(b)) {
+                    result.push(ModelPlannedGet::new(range, get.race()));
+                }
+            }
+        }
+        result
+    }
 }
 
 struct ReadPlanHarness {
@@ -541,6 +559,16 @@ impl ReadPlanHarness {
         candidate: &[ModelPlannedGet],
         probe_range: Range<u64>,
     ) -> PlanCheckOutcome {
+        self.run_probe(oracle, candidate, probe_range, ProbeOptions::default())
+    }
+
+    fn run_probe(
+        &mut self,
+        oracle: ReadPlanOracle,
+        candidate: &[ModelPlannedGet],
+        probe_range: Range<u64>,
+        options: ProbeOptions,
+    ) -> PlanCheckOutcome {
         self.next_case_id += 1;
         let case_id = self.next_case_id;
         let path = format!("rp-{case_id}");
@@ -556,6 +584,10 @@ impl ReadPlanHarness {
         let mut in_flight_blocks = Vec::new();
         for (offset, &source) in oracle.sources().iter().enumerate() {
             let block = first_block + offset as u32;
+            if options.bypassed.contains(&block) {
+                admits.push((block, Admit::Bypass));
+                continue;
+            }
             match source {
                 ModelBlockSource::Memory => {
                     admits.push((block, Admit::Memory));
@@ -612,8 +644,13 @@ impl ReadPlanHarness {
                 }
             }
 
-            self.reads
-                .set_probe(Some(ControlledReads::to_t4_plan(candidate)));
+            let plan = ReadPlan::new(
+                candidate
+                    .iter()
+                    .map(|model| PlannedGet::new(model.blocks(), model.race()))
+                    .collect(),
+            );
+            self.reads.set_probe(Some(plan));
             let mut probe = pin!(file.read(probe_range.clone(), None));
 
             let actual_bytes = if holders.is_empty() {
@@ -621,6 +658,13 @@ impl ReadPlanHarness {
             } else {
                 let mut cx = Context::from_waker(Waker::noop());
                 let first_poll = probe.as_mut().poll(&mut cx);
+                let holders = holders
+                    .into_iter()
+                    .zip(in_flight_blocks)
+                    .filter_map(|(holder, (block, _))| {
+                        (!options.cancel.contains(&block)).then_some(holder)
+                    })
+                    .collect::<Vec<_>>();
                 self.source.release_gate();
                 match first_poll {
                     Poll::Ready(result) => {
@@ -648,20 +692,61 @@ impl ReadPlanHarness {
             PageAlignment::assert_offset(&actual_bytes, probe_range.start, "probe read");
 
             let (observed, mut actual_ios) = self.reads.take_probe_result();
-            let observed = observed.expect("ReadPolicy::plan must have been called");
-            assert_eq!(observed.file_size, oracle.file_size());
-            assert_eq!(observed.first_block, oracle.first_block());
-            assert_eq!(observed.sources, oracle.sources());
-
-            actual_ios.sort_by_key(|(range, racer)| (range.start, range.end, *racer));
-            let accepted = oracle.accepts_bitmap(candidate);
-            let fallback_ios =
-                ControlledReads::expected_io_events(&oracle, &observed.fallback_gets);
-            let expected_ios = if accepted {
-                ControlledReads::expected_io_events(&oracle, candidate)
+            let targets: Vec<_> = oracle
+                .sources()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, source)| {
+                    matches!(
+                        source,
+                        ModelBlockSource::Remote | ModelBlockSource::InFlight { .. }
+                    )
+                    .then_some(first_block + i as u32)
+                })
+                .collect();
+            assert_eq!(observed.is_none(), targets.is_empty());
+            let fallback = if let Some(observed) = observed {
+                assert_eq!(observed.file_size, oracle.file_size());
+                assert_eq!(observed.first_block, oracle.first_block());
+                assert_eq!(observed.sources, oracle.sources());
+                observed.fallback_gets
             } else {
-                fallback_ios.clone()
+                Vec::new()
             };
+            let accepted = oracle.accepts_bitmap(candidate);
+            let chosen = if accepted && !targets.is_empty() {
+                candidate
+            } else {
+                &fallback
+            };
+            let mut gets = options.carved(chosen, &targets);
+            let retry: Vec<_> = options
+                .cancel
+                .iter()
+                .copied()
+                .filter(|b| !chosen.iter().any(|g| g.blocks().contains(b)))
+                .collect();
+            if !retry.is_empty() {
+                gets.extend(
+                    options.carved(&[ModelPlannedGet::once(0..oracle.file_blocks())], &retry),
+                );
+            }
+            let fallback_ios = ControlledReads::expected_io_events(&oracle, &fallback);
+            let mut expected_ios = ControlledReads::expected_io_events(&oracle, &gets);
+            for run in options.bypassed.chunk_by(|a, b| *a + 1 == *b) {
+                let start = oracle.block_bytes(run[0]).start.max(probe_range.start);
+                let end = oracle
+                    .block_bytes(*run.last().unwrap())
+                    .end
+                    .min(probe_range.end);
+                expected_ios.push((start..end, 0));
+                for &block in run {
+                    let at = oracle.block_bytes(block).start;
+                    assert!(file.try_read_memory(at..at + 1).is_none());
+                }
+            }
+            actual_ios.sort_by_key(|(range, racer)| (range.start, range.end, *racer));
+            expected_ios.sort_by_key(|(range, racer)| (range.start, range.end, *racer));
             assert_eq!(
                 actual_ios, expected_ios,
                 "LocatedRead::accepts disagreed with bitmap oracle!\noracle={oracle:?}\ncandidate={candidate:?}\noracle_accepts={accepted}"
@@ -933,4 +1018,74 @@ fn arbtest_fetch_runs_plans_satisfy_validated_read_plan_and_skip_bypass() {
         std::env::var_os("ARBTEST_SEED").is_some() || inspected > 0,
         "expected unseeded arbtest sweep to exercise FetchRuns::default().plan(&located)"
     );
+}
+
+#[test]
+fn arbtest_custom_policy_bypass_carving_and_retry_oracle() {
+    use ModelBlockSource::{Disk, InFlight, Memory, Remote};
+    let mut harness = ReadPlanHarness::new();
+    // Guarantee a retry across both a bypass and a warm fragment even with a short budget.
+    harness.run_probe(
+        ReadPlanOracle::new(
+            6 * BLOCK_SIZE,
+            1,
+            vec![Memory, Memory, Remote, InFlight { requests: 2 }],
+        ),
+        &[ModelPlannedGet::once(3..4)],
+        BLOCK_SIZE + 17..5 * BLOCK_SIZE - 1,
+        ProbeOptions {
+            bypassed: vec![2],
+            cancel: vec![4],
+        },
+    );
+    arbtest(|u| {
+        let total = u.int_in_range(1u32..=10)?;
+        let first = u.int_in_range(0..=total - 1)?;
+        let last = u.int_in_range(first..=total - 1)?;
+        let size = u64::from(total - 1) * BLOCK_SIZE + u.int_in_range(1..=BLOCK_SIZE)?;
+        let start = u.int_in_range(
+            u64::from(first) * BLOCK_SIZE..=((u64::from(first) + 1) * BLOCK_SIZE).min(size) - 1,
+        )?;
+        let end = u.int_in_range(
+            (u64::from(last) * BLOCK_SIZE).max(start) + 1
+                ..=((u64::from(last) + 1) * BLOCK_SIZE).min(size),
+        )?;
+        let mut options = ProbeOptions::default();
+        let mut sources = Vec::new();
+        for block in first..=last {
+            sources.push(match u.choose_index(5)? {
+                0 => Memory,
+                1 if cfg!(unix) => Disk,
+                2 => {
+                    options.bypassed.push(block);
+                    Memory
+                }
+                3 => {
+                    if u.arbitrary()? {
+                        options.cancel.push(block);
+                    }
+                    InFlight {
+                        requests: u.int_in_range(1..=3)?,
+                    }
+                }
+                _ => Remote,
+            });
+        }
+        let oracle = ReadPlanOracle::new(size, first, sources);
+        let mut candidate = oracle.arbitrary_candidate_plan(u)?;
+        if u.choose_index(3)? == 0 {
+            candidate = vec![ModelPlannedGet::new(0..total, NonZeroU8::new(4).unwrap())];
+        } else {
+            for i in 0..candidate.len() {
+                let race = NonZeroU8::new(u.int_in_range(1..=4)?).unwrap();
+                candidate[i] = ModelPlannedGet::new(candidate[i].blocks(), race);
+                candidate.swap(i, u.int_in_range(0..=i)?);
+            }
+        }
+        harness.run_probe(oracle, &candidate, start..end, options);
+        Ok(())
+    })
+    .size_min(64)
+    .budget_ms(PropertyBudget::ms(180))
+    .run();
 }

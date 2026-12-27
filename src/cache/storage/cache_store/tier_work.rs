@@ -785,4 +785,210 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn arbtest_sparse_located_runs_clamp_widening_and_preserve_order() {
+        struct Widen {
+            extra: u32,
+            race: NonZeroU8,
+            late: Option<Duration>,
+        }
+        impl ReadPolicy for Widen {
+            fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+                let blocks = read.blocks();
+                let start = blocks.start.saturating_sub(self.extra);
+                let end = (blocks.end + self.extra).min(read.file_blocks());
+                let mut get = PlannedGet::new(start..end, self.race);
+                if let Some(delay) = self.late {
+                    get = get.with_late_race(delay);
+                }
+                ReadPlan::new(vec![get])
+            }
+            fn on_io(&self, _: &IoEvent<'_>) {}
+        }
+
+        arbtest::arbtest(|u| {
+            let span = TierWork::MAX_LOCATED_SPAN;
+            let gap_limit = TierWork::MAX_LOCATED_GAP;
+            let span_chain = u.choose_index(4)? == 0;
+            let mut indices = vec![u.int_in_range(0u32..=16)?];
+            if span_chain {
+                let base = indices[0];
+                let steps = (span / gap_limit) + u.int_in_range(1u32..=3)?;
+                for step in 1..=steps {
+                    indices.push(base + step * gap_limit);
+                }
+            } else {
+                for _ in 1..u.int_in_range(2..=10)? {
+                    let last = *indices.last().unwrap();
+                    let gap = *u.choose(&[1, 2, 255, 256, 257, 512])?;
+                    let next = match u.choose_index(5)? {
+                        0 => span + u.int_in_range(0..=2)? - 1,
+                        1 => u.int_in_range(0..=1023)?,
+                        _ => (last + gap) % 1024,
+                    };
+                    indices.push(next);
+                }
+            }
+            indices.sort_unstable();
+            indices.dedup();
+            if indices.len() == 1 {
+                indices.push(indices[0] + 1);
+            }
+            let claims = u.arbitrary::<u16>()?;
+            let bypass = u.arbitrary::<u16>()?;
+            let wait = u.arbitrary::<u16>()?;
+            let fail = u.choose_index(4)? == 0;
+            let reads = Widen {
+                extra: u.int_in_range(1..=8)?,
+                race: NonZeroU8::new(u.int_in_range(2..=4)?).unwrap(),
+                late: u
+                    .arbitrary::<bool>()?
+                    .then_some(Duration::from_millis(u.int_in_range(0..=25)?)),
+            };
+            TestSchedule::once(move || {
+                let policy = Arc::new(TestPolicy::new());
+                let cache = ObjectCache::new(NonZeroU32::MIN, None, policy.clone()).unwrap();
+                let size = (u64::from(*indices.last().unwrap()) + 10) * MIB;
+                let file = cache.resolve(b"sparse", Some("v1"), size).unwrap();
+                let blocks = indices
+                    .iter()
+                    .flat_map(|&i| {
+                        IndexReadPlan::new(
+                            &cache.tiers.blocks,
+                            file.version,
+                            file.version.block_range(i),
+                        )
+                        .into_blocks()
+                    })
+                    .collect();
+                let is_claimed = |pos: usize| claims & (1u16 << (pos % 16)) != 0;
+                let holders: Vec<_> = indices
+                    .iter()
+                    .enumerate()
+                    .filter(|&(n, _)| is_claimed(n))
+                    .map(|(_, &i)| {
+                        cache
+                            .in_flight
+                            .claim(BlockKey::new(file.version.id(), i), Admit::Memory)
+                            .unwrap()
+                    })
+                    .collect();
+                let mut read = PartialRead::deferred(file.version, 0..size);
+                let mut work = cache.retry(&file, 0..size, None, BlocksToFetch(blocks), &reads);
+                let mut retry = Vec::new();
+                let mut consumed_end = 0usize;
+                let mut end = 0;
+                while let Some(run) = work.next_run() {
+                    assert_eq!(run.start, consumed_end);
+                    consumed_end = run.end;
+                    let first = indices[run.start];
+                    let last = indices[run.end - 1];
+                    assert!(last - first < TierWork::MAX_LOCATED_SPAN);
+                    assert!(
+                        indices[run.clone()]
+                            .windows(2)
+                            .all(|w| w[1] - w[0] <= TierWork::MAX_LOCATED_GAP)
+                    );
+                    if let Some(&next) = indices.get(run.end) {
+                        assert!(
+                            next - last > TierWork::MAX_LOCATED_GAP
+                                || next - first >= TierWork::MAX_LOCATED_SPAN
+                        );
+                    }
+                    let bit = 1u16 << (run.start % 16);
+                    let run_bypassed = bypass & bit != 0;
+                    policy.set_admit(if run_bypassed {
+                        Admit::Bypass
+                    } else {
+                        Admit::Memory
+                    });
+                    let Some(held) = work.locate_run(&mut read, run.clone()).unwrap() else {
+                        continue;
+                    };
+                    assert_eq!(held.run().sources.len(), (last - first + 1) as usize);
+                    assert!(held.run().sources.len() <= TierWork::MAX_LOCATED_SPAN as usize);
+                    if wait & bit != 0 {
+                        retry.extend(run.clone().filter(|&n| is_claimed(n)).map(|n| indices[n]));
+                        let plan = held.run().planned_by(&FetchRuns::default(), &file, None);
+                        work.take_gets(&mut read, held, &plan);
+                        if !retry.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let before = read.planned_races().len();
+                    let plan = held.run().planned_by(&reads, &file, None);
+                    work.take_gets(&mut read, held, &plan);
+                    let left = if run.start == 0 {
+                        first.saturating_sub(reads.extra)
+                    } else {
+                        first
+                    };
+                    let right = last
+                        + 1
+                        + if run.end == indices.len() {
+                            reads.extra
+                        } else {
+                            0
+                        };
+                    let planned = read.planned_races();
+                    let gets = &planned[before..];
+                    assert!(!gets.is_empty());
+                    for (range, race, late) in gets {
+                        assert!(range.start >= end && range.start >= u64::from(left) * MIB);
+                        assert!(range.end <= u64::from(right) * MIB);
+                        assert_eq!((*race, *late), (reads.race.get(), reads.late));
+                        end = range.end;
+                    }
+                    if !run_bypassed {
+                        assert_eq!(gets[0].0, u64::from(left) * MIB..u64::from(right) * MIB);
+                    } else {
+                        // Unclaimed blocks in `run` were bypassed in `locate_run`, and widened
+                        // blocks also receive `Admit::Bypass`, so carving `[left, right)` on
+                        // `bypassed_blocks` retains iff a split fragment covers a claimed block.
+                        let bypassed_blocks: std::collections::BTreeSet<u32> = run
+                            .clone()
+                            .filter(|&n| !is_claimed(n))
+                            .map(|n| indices[n])
+                            .collect();
+                        let claimed_blocks: std::collections::BTreeSet<u32> = run
+                            .clone()
+                            .filter(|&n| is_claimed(n))
+                            .map(|n| indices[n])
+                            .collect();
+                        let wide: Vec<u32> = (left..right).collect();
+                        let expected: Vec<_> = wide
+                            .split(|b| bypassed_blocks.contains(b))
+                            .filter_map(|part| {
+                                let (&s, &e) = part.first().zip(part.last())?;
+                                part.iter()
+                                    .any(|b| claimed_blocks.contains(b))
+                                    .then(|| u64::from(s) * MIB..u64::from(e + 1) * MIB)
+                            })
+                            .collect();
+                        let actual: Vec<_> = gets.iter().map(|(r, _, _)| r.clone()).collect();
+                        assert_eq!(actual, expected);
+                    }
+                }
+                retry.extend_from_slice(&indices[consumed_end..]);
+                drop(holders);
+                let left = block_on(work.finish(&mut read, None)).unwrap();
+                assert_eq!(
+                    left.0.iter().map(|b| b.key().index()).collect::<Vec<_>>(),
+                    retry
+                );
+                if fail && !read.fetches().is_empty() {
+                    read.fail_output_allocation();
+                    assert!(read.prepare_fetches().is_err());
+                }
+                drop(read);
+                cache.check_at_rest().unwrap();
+            });
+            Ok(())
+        })
+        .size_min(32)
+        .budget_ms(125)
+        .run();
+    }
 }

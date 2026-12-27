@@ -1644,4 +1644,204 @@ mod tests {
             assert!(in_flight.is_empty());
         });
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn arbtest_wait_batch_deadlines_and_streaming_rearm() {
+        struct Batch<'a> {
+            wait: WaitBatch<'a, usize>,
+            claims: Vec<Option<FetchClaim>>,
+            fetches: Vec<Arc<BlockFetch>>,
+            expected: Vec<Option<FetchEnd>>,
+            last_progress_at: Duration,
+            flag: std::sync::Arc<FlagWaker>,
+            waker: Waker,
+        }
+
+        arbtest::arbtest(|u| {
+            let count = u.int_in_range(1usize..=4)?;
+            let timeout = Duration::from_millis(u.int_in_range(1..=10)?);
+            let sizes = (0..count)
+                .map(|_| u.int_in_range(1usize..=36))
+                .collect::<Result<Vec<_>, _>>()?;
+            let sessions = u.arbitrary::<u8>()?;
+            let steps = u.bytes(u.len().min(96))?.to_vec();
+            crate::io::test_schedule::TestSchedule::once(move || {
+                let flights = Arc::new(InFlight::default());
+                let clock = Clock::default();
+                let ticks = clock.clone();
+                let sleep: Sleep = Arc::new(move |delay| {
+                    let ticks = ticks.clone();
+                    let at = ticks.now() + delay;
+                    Box::pin(poll_fn(move |_| {
+                        if ticks.now() >= at {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }))
+                });
+
+                let deadlines = (0..count)
+                    .map(|_| WaitDeadline::default())
+                    .collect::<Vec<_>>();
+
+                let cache = {
+                    let chunks = std::num::NonZeroU32::MIN;
+                    let policy = crate::cache::policy::ClockPolicy::new(chunks, None);
+                    crate::cache::storage::ObjectCache::open(
+                        chunks,
+                        None,
+                        Arc::new(policy),
+                        None,
+                        clock.clone(),
+                        #[cfg(feature = "simulation")]
+                        None,
+                    )
+                    .unwrap()
+                    .with_in_flight_wait_timeout(Some(timeout))
+                };
+                let mut batches = Vec::new();
+                for (i, &size) in sizes.iter().enumerate() {
+                    let claims: Vec<_> = (0..size)
+                        .map(|j| {
+                            flights
+                                .claim(key((i * 36 + j) as u32), Admit::Memory)
+                                .unwrap()
+                        })
+                        .collect();
+                    let fetches: Vec<_> = claims.iter().map(|claim| claim.fetch.clone()).collect();
+
+                    let timer = if sessions & (1 << i) != 0 {
+                        WaitTimer::session(&deadlines[i])
+                    } else {
+                        WaitTimer::sleep(&sleep)
+                    };
+                    let wait = flights.wait_batch(
+                        fetches.iter().cloned().enumerate().collect(),
+                        Some(timeout),
+                        Some(timer),
+                        &clock,
+                    );
+                    let (flag, waker) = FlagWaker::new();
+                    batches.push(Some(Batch {
+                        wait,
+                        claims: claims.into_iter().map(Some).collect(),
+                        fetches,
+                        expected: vec![None; size],
+                        last_progress_at: Duration::ZERO,
+                        flag,
+                        waker,
+                    }));
+                }
+                let mut now = Duration::ZERO;
+                // Poll once to arm each timer. A final quiet window must drain all survivors.
+                for [op, index, advance] in std::iter::once([0; 3])
+                    .chain(steps.as_chunks::<3>().0.iter().copied())
+                    .chain([[0, 0, 255]])
+                {
+                    let delta = Duration::from_millis(
+                        u64::from(advance) % (timeout.as_millis() as u64 + 3),
+                    );
+                    let delta = if advance == 255 { timeout } else { delta };
+                    now += delta;
+                    clock.advance(delta);
+                    cache.wake_due_wait_deadlines(deadlines.iter());
+                    for (i, slot) in batches.iter_mut().enumerate() {
+                        let Some(batch) = slot else { continue };
+
+                        assert_eq!(
+                            batch.flag.take(),
+                            sessions & (1 << i) != 0 && now >= batch.last_progress_at + timeout
+                        );
+                        let selected = usize::from(op >> 4) % count == i;
+                        if selected && op & 7 == 7 {
+                            let dropped = slot.take().unwrap();
+                            drop(dropped.wait);
+                            assert!(dropped.fetches.iter().all(|f| f.state().waiters.is_empty()));
+                            continue;
+                        }
+                        let j = usize::from(index) % batch.claims.len();
+                        if selected
+                            && (1..=5).contains(&(op & 7))
+                            && let Some(claim) = batch.claims[j].take()
+                        {
+                            let bytes = Bytes::from(vec![index]);
+                            let end = match op & 7 {
+                                1 => {
+                                    claim.ended(Some(memory(1)));
+                                    FetchEnd::Cached(memory(1))
+                                }
+                                2 => {
+                                    claim.passed(vec![bytes.clone()]);
+                                    FetchEnd::Passed(bytes)
+                                }
+                                3 | 4 => {
+                                    claim.landed(bytes.clone());
+                                    claim.ended(
+                                        (op & 7 == 3).then_some(Location::Disk(ChunkId::new(1))),
+                                    );
+                                    FetchEnd::Passed(bytes)
+                                }
+                                _ => {
+                                    drop(claim);
+                                    FetchEnd::Abandoned
+                                }
+                            };
+                            assert!(batch.flag.take());
+                            batch.expected[j] = Some(end);
+                            batch.last_progress_at = now;
+                        }
+                        if op & 8 != 0 {
+                            (batch.flag, batch.waker) = FlagWaker::new();
+                        }
+                        let result =
+                            Pin::new(&mut batch.wait).poll(&mut Context::from_waker(&batch.waker));
+                        if now < batch.last_progress_at + timeout && batch.expected.contains(&None)
+                        {
+                            assert!(result.is_pending());
+                            for (fetch, end) in batch.fetches.iter().zip(&batch.expected) {
+                                let state = fetch.state();
+                                assert_eq!(state.waiters.len(), usize::from(end.is_none()));
+                                if end.is_none() {
+                                    assert!(state.waiters.entries[0].1.will_wake(&batch.waker));
+                                }
+                            }
+                        } else {
+                            let expected = batch
+                                .expected
+                                .iter()
+                                .cloned()
+                                .map(|e| e.unwrap_or(FetchEnd::Abandoned))
+                                .enumerate()
+                                .collect();
+                            assert_eq!(result, Poll::Ready(expected));
+                            assert!(batch.fetches.iter().all(|f| f.state().waiters.is_empty()));
+                            *slot = None;
+                        }
+                    }
+
+                    let remaining = batches
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, b)| {
+                            let left = b
+                                .as_ref()
+                                .filter(|_| sessions & (1 << i) != 0)
+                                .map(|b| b.last_progress_at + timeout - now);
+                            assert_eq!(deadlines[i].remaining(now), left);
+                            left
+                        })
+                        .min();
+                    assert_eq!(cache.next_wait_timeout(deadlines.iter()), remaining);
+                }
+                assert!(batches.iter().all(Option::is_none));
+                assert!(flights.is_empty());
+            });
+            Ok(())
+        })
+        .size_min(32)
+        .budget_ms(150)
+        .run();
+    }
 }
