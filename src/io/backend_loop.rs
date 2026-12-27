@@ -1453,7 +1453,9 @@ mod tests {
                 let &(user_data, _, _) = s.taken.last().unwrap();
                 s.completed.push_back(CompletionEvent {
                     user_data,
-                    result: -libc::EIO,
+                    result: CompletionEvent::encode_io_result(Err(std::io::Error::other(
+                        "io error",
+                    ))),
                 });
             });
             let (thread, live) = read_wake.wait();
@@ -1492,7 +1494,9 @@ mod tests {
                 let (user_data, _, _) = s.taken[0];
                 s.completed.push_back(CompletionEvent {
                     user_data,
-                    result: -libc::EIO,
+                    result: CompletionEvent::encode_io_result(Err(std::io::Error::other(
+                        "io error",
+                    ))),
                 });
             });
             assert_eq!(untaken_wake.wait().1, 0);
