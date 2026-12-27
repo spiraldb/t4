@@ -18,6 +18,7 @@ use super::{
 };
 
 pub(super) struct CompactionChurnBatchSample {
+    log_after_warmup: std::io::Result<std::fs::File>,
     measured_total: u64,
     expected_bytes: u64,
     counts_before: RequestCounts,
@@ -31,9 +32,6 @@ pub(super) struct CompactionChurnBatchSample {
 pub(super) struct CompactionChurnFixture {
     cache_files: Vec<PathBuf>,
     log_file: PathBuf,
-    initial_log_file: std::fs::File,
-    #[cfg(unix)]
-    initial_log_ino: u64,
     counter: Arc<RequestCounter>,
     cache: T4Caching,
 }
@@ -96,23 +94,10 @@ impl CompactionChurnFixture {
             ScopedCacheFiles::prepare(config, Self::cleanup_paths(&cache_files, &log_file))?;
         let (cache, counter) =
             Self::build_cache(config, objects, &cache_files, &log_file, Admit::Disk)?;
-        let initial_log_file = std::fs::File::open(&log_file)?;
-        let initial_meta = initial_log_file.metadata()?;
-        if initial_meta.len() == 0 {
-            return Err("compaction_path_churn initial log base was empty".into());
-        }
-        #[cfg(unix)]
-        let initial_log_ino = {
-            use std::os::unix::fs::MetadataExt;
-            initial_meta.ino()
-        };
         let _ = scoped.take_files();
         Ok(Self {
             cache_files,
             log_file,
-            initial_log_file,
-            #[cfg(unix)]
-            initial_log_ino,
             counter,
             cache,
         })
@@ -136,9 +121,6 @@ impl CompactionChurnFixture {
         let Self {
             cache_files,
             log_file,
-            initial_log_file,
-            #[cfg(unix)]
-            initial_log_ino,
             counter,
             cache,
         } = self;
@@ -169,13 +151,19 @@ impl CompactionChurnFixture {
         drop(cache);
 
         let verify_result: Result<Vec<CaseResult>, Error> = async {
-            let sample = result?;
             shutdown_result.map_err(|e| -> Error {
                 format!("compaction_path_churn cache shutdown reported persistence failure: {e}")
                     .into()
             })?;
+            let sample = result?;
+            let log_after_warmup = sample.log_after_warmup?;
+            let after_warmup_meta = log_after_warmup.metadata()?;
+            if after_warmup_meta.len() == 0 {
+                return Err("the persistence log was empty after warmup".into());
+            }
             let counts = counts_after.since(&sample.counts_before);
-            if counts.heads() != config.compaction_measured_files
+            if sample.expected_bytes == 0
+                || counts.heads() != config.compaction_measured_files
                 || counts.gets() != config.compaction_measured_files
                 || counts.get_bytes() != sample.expected_bytes
             {
@@ -204,19 +192,17 @@ impl CompactionChurnFixture {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if final_meta.ino() == initial_log_ino {
-                    return Err("persistence log inode did not rotate during compaction".into());
+                if final_meta.ino() == after_warmup_meta.ino() {
+                    return Err("the log did not rotate after warmup".into());
                 }
             }
-            drop(initial_log_file);
+            drop(log_after_warmup);
             let resident_paths = Self::verify_warm_disk_replay(
                 config,
                 objects,
                 &cache_files,
                 &log_file,
                 warm_probe_paths,
-                Self::min_resident_paths(config),
-                true,
             )
             .await?;
             Ok(vec![
@@ -249,41 +235,34 @@ impl CompactionChurnFixture {
         cache_files: &[PathBuf],
         log_file: &FsPath,
         paths: &[Path],
-        min_resident_paths: usize,
-        verify_oldest_evicted: bool,
     ) -> Result<usize, Error> {
         let (reopened, counter) =
             Self::build_cache(config, objects, cache_files, log_file, Admit::Disk)?;
         let check_result: Result<usize, Error> = async {
-            let mut resident: Vec<&Path> = Vec::new();
-            for path in paths {
+            // Only measured admissions count. A warmup hit cannot justify durable throughput.
+            let measured = &paths[usize::try_from(config.compaction_warmup_files)?..];
+            let min_resident_paths = Self::min_resident_paths(config);
+            let mut resident = 0;
+            for path in measured {
                 match reopened.known_size(path).await {
-                    Some(BLOCK_BYTES) => resident.push(path),
+                    Some(BLOCK_BYTES) => {
+                        let bytes = reopened.get_range(path, 0..BLOCK_BYTES).await?;
+                        ReadBatch::verify_block(objects, path, 0..BLOCK_BYTES, &bytes)?;
+                        resident += 1;
+                    }
                     Some(other) => return Err(format!("unexpected size {other} for {path}").into()),
                     None => {}
                 }
             }
-            if resident.len() < min_resident_paths {
+            if resident < min_resident_paths {
                 return Err(format!(
-                    "expected at least {min_resident_paths} disk-resident paths out of {}, found {}",
-                    paths.len(),
-                    resident.len()
-                )
-                .into());
-            }
-            let targets = match resident.as_slice() {
-                [only] => vec![*only],
-                [first, .., last] => vec![*first, *last],
-                [] => unreachable!(),
-            };
-            for target in targets {
-                let bytes = reopened.get_range(target, 0..POINT_BYTES).await?;
-                ReadBatch::verify_block(objects, target, 0..POINT_BYTES, &bytes)?;
+                    "expected at least {min_resident_paths} measured paths on disk, found {resident}"
+                ).into());
             }
             if counter.counts().gets() != 0 {
                 return Err(format!("warm replay issued {} GETs", counter.counts().gets()).into());
             }
-            if verify_oldest_evicted && let Some(oldest) = paths.first() {
+            if let Some(oldest) = paths.first() {
                 if reopened.known_size(oldest).await.is_some() {
                     return Err(format!("expected oldest {oldest} to stay evicted").into());
                 }
@@ -300,7 +279,7 @@ impl CompactionChurnFixture {
                     .into());
                 }
             }
-            Ok(resident.len())
+            Ok(resident)
         }
         .await;
         let shutdown_res = reopened.shutdown().await;
@@ -353,6 +332,8 @@ impl CompactionChurnFixture {
                 return Err("compaction_path_churn warmup request mismatch".into());
             }
         }
+        // Keep the inode alive when present so the file system cannot reuse it after a rotation.
+        let log_after_warmup = std::fs::File::open(&self.log_file);
         let counts_before = self.counter.counts();
         let cpu_before = ProcessCpuClock::sample();
         let started = Instant::now();
@@ -367,6 +348,7 @@ impl CompactionChurnFixture {
         let batch_elapsed = started.elapsed();
         let batch_cpu_elapsed = ProcessCpuClock::sample().saturating_sub(cpu_before);
         Ok(CompactionChurnBatchSample {
+            log_after_warmup,
             measured_total: u64::try_from(measured)?,
             expected_bytes: config.compaction_measured_files * BLOCK_BYTES,
             counts_before,

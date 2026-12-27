@@ -31,7 +31,11 @@ fn config_paths_affinity_and_keep_files() {
 
     let full_cfg =
         WorkloadConfig::from_args(&Args::parse_from(["tier_workload", "--dir", "/tmp/u"]));
-    assert_eq!(full_cfg.bypass_fixtures, 16);
+    assert_eq!(full_cfg.bypass_fixtures, 32);
+    assert_eq!(
+        full_cfg.bypass_fixtures as u64 * full_cfg.bypass_reads_per_fixture,
+        81_920
+    );
     assert_eq!(
         full_cfg.bypass_warmup_reads % full_cfg.bypass_workers as u64,
         0
@@ -151,25 +155,42 @@ async fn compaction_path_churn_and_replay_verification() {
     assert!(results[0].json_object().contains("\"durable_gb_per_s\":"));
     assert!(!root.path().join("t4-compaction-churn.cache").exists());
 
-    // Online compaction error surfaces on shutdown and cleans up files.
-    let fail_root = tempfile::tempdir().unwrap();
-    let fail_cfg = smoke_config(fail_root.path(), false);
-    let fail_runner = WorkloadRunner::new(&fail_cfg, ScenarioFilter::CompactionChurn);
-    let paths = Arc::new(WorkloadRunner::compaction_churn_paths(&fail_cfg));
-    let floor: u64 = paths.iter().map(|p| p.as_ref().len() as u64).sum();
-    let fixture = CompactionChurnFixture::open(&fail_cfg, &fail_runner.objects).unwrap();
-    let log_tmp = fail_root.path().join("t4-compaction-churn.cache.log.tmp");
+    let paths = Arc::new(WorkloadRunner::compaction_churn_paths(&cfg));
+    let floor = paths.iter().map(|p| p.as_ref().len() as u64).sum();
+    let log_tmp = root.path().join("t4-compaction-churn.cache.log.tmp");
+
+    // Shutdown succeeds. Only the size check detects the deferred rotation.
+    let fixture = CompactionChurnFixture::open(&cfg, &runner.objects).unwrap();
     std::fs::create_dir(&log_tmp).unwrap();
-    let measured = fixture
-        .measure(&fail_cfg, &fail_runner.objects, &paths)
-        .await;
+    let measured = fixture.measure(&cfg, &runner.objects, &paths).await;
     std::fs::remove_dir(&log_tmp).unwrap();
     let err = fixture
-        .finish_and_verify_log(&fail_cfg, &fail_runner.objects, &paths, floor, measured)
+        .finish_and_verify_log(&cfg, &runner.objects, &paths, floor, measured)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("persistence failure"));
-    assert!(!fail_root.path().join("t4-compaction-churn.cache").exists());
+    assert!(
+        err.to_string().contains("unexpected compacted log size"),
+        "{err}"
+    );
+    assert!(root.path().read_dir().unwrap().next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_reports_live_log_loss_at_shutdown() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = smoke_config(root.path(), false);
+    let runner = WorkloadRunner::new(&cfg, ScenarioFilter::CompactionChurn);
+    let log = root.path().join("t4-compaction-churn.cache.log");
+    let paths = Arc::new(WorkloadRunner::compaction_churn_paths(&cfg));
+    let fixture = CompactionChurnFixture::open(&cfg, &runner.objects).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    let measured = fixture.measure(&cfg, &runner.objects, &paths).await;
+    let err = fixture
+        .finish_and_verify_log(&cfg, &runner.objects, &paths, u64::MAX, measured)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("persistence failure"), "{err}");
+    assert!(root.path().read_dir().unwrap().next().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

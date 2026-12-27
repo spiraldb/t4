@@ -120,8 +120,7 @@ fn a_frame_half_come_is_held_till_the_rest_comes() {
 fn a_senders_frames_go_in_order_whoever_writes_them() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let (one, other) = UnixStream::pair().unwrap();
-        let sender =
-            FrameSender::start(FrameSocket::new(one).unwrap(), Duration::from_micros(200)).unwrap();
+        let sender = FrameSender::start(FrameSocket::new(one).unwrap()).unwrap();
         let mut other = FrameReceiver::new(FrameSocket::new(other).unwrap());
         // 8 MiB, far more than the socket holds unread: most wait for the writer.
         let frames: Vec<ClientFrame> = (0..2048)
@@ -165,9 +164,8 @@ fn a_senders_frames_go_in_order_whoever_writes_them() {
 fn a_caller_waiting_for_room_holds_up_no_other() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let (one, other) = UnixStream::pair().unwrap();
-        let wait = Duration::from_secs(1);
         let sender =
-            std::sync::Arc::new(FrameSender::start(FrameSocket::new(one).unwrap(), wait).unwrap());
+            std::sync::Arc::new(FrameSender::start(FrameSocket::new(one).unwrap()).unwrap());
         let mut other = FrameReceiver::new(FrameSocket::new(other).unwrap());
         // Far more than the socket holds unread: its caller waits for room.
         let first = ClientFrame::Land {
@@ -196,8 +194,7 @@ fn a_caller_waiting_for_room_holds_up_no_other() {
 fn a_callers_send_waits_for_no_room_on_linux() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let (one, _other) = UnixStream::pair().unwrap();
-        let wait = Duration::from_secs(1);
-        let sender = FrameSender::start(FrameSocket::new(one).unwrap(), wait).unwrap();
+        let sender = FrameSender::start(FrameSocket::new(one).unwrap()).unwrap();
         let frame = ClientFrame::Land {
             read: 1,
             fetch: 0,
@@ -232,4 +229,45 @@ fn a_batch_longer_than_a_write_takes_goes_whole() {
         }
         drop(sending.join().unwrap());
     });
+}
+
+#[test]
+fn take_gets_budget_matches_the_wire_at_the_late_race_boundary() {
+    let plain = PlannedGet::once(0..1);
+    let late = PlannedGet::once(0..1).with_late_race(Duration::from_secs(1));
+    // Pin `ROOM = MAX_BODY_BYTES - 21 = 4_194_283` across every shortcut and parity-reachable edge:
+    // - `233_015 = ROOM / 18` (all-late shortcut)
+    // - `(300_001, 149_284)` -> `4_194_303 = MAX_BODY_BYTES - 1`
+    // - `(300_002, 149_283)` -> `4_194_305 = MAX_BODY_BYTES + 1`
+    // - `419_428 = ROOM / 10` (plain-only shortcut)
+    for (len, lates, expected_fits) in [
+        (233_015, 233_015, true),
+        (233_016, 233_015, true),
+        (233_016, 233_016, false),
+        (300_001, 149_284, true),
+        (300_002, 149_283, false),
+        (419_428, 0, true),
+        (419_428, 1, false),
+        (419_429, 0, false),
+    ] {
+        let mut gets = Vec::with_capacity(len);
+        gets.resize(lates, late.clone());
+        gets.resize(len, plain.clone());
+        let plan = ReadPlan::new(gets);
+        let fits = ClientFrame::plan_fits(&plan);
+        let encoded = ClientFrame::TakeGets {
+            call: 1,
+            read: 1,
+            plan,
+        }
+        .encode();
+        let (len_prefix, wire_body) = encoded.split_at(8);
+        assert_eq!(
+            u64::from_le_bytes(len_prefix.try_into().unwrap()),
+            wire_body.len() as u64
+        );
+        assert_eq!(wire_body.len(), 21 + 10 * len + 8 * lates);
+        assert_eq!(fits, wire_body.len() as u64 <= ClientFrame::MAX_BODY_BYTES);
+        assert_eq!(fits, expected_fits, "len={len}, lates={lates}");
+    }
 }

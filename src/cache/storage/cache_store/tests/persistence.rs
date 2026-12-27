@@ -420,7 +420,7 @@ fn ram_replacement_retires_disk_chunk_before_reuse() {
 }
 
 #[test]
-fn online_compaction_failure_closes_disk_writes_gracefully() {
+fn temporary_log_enospc_preserves_disk_writes_and_retries_after_retirement() {
     let initial_data = vec![0x61u8; MIB as usize];
     let churn_data = vec![0x62u8; MIB as usize];
     let post_fail_data = vec![0x63u8; MIB as usize];
@@ -436,18 +436,37 @@ fn online_compaction_failure_closes_disk_writes_gracefully() {
         fixture
             .file_system
             .fail_writes_to(Path::new("cache.log.tmp"));
-        let mut step = 0usize;
-        while !cache.tiers.disk().files.is_closed() {
+        let files = &cache.tiers.disk().files;
+        let live = Path::new("cache.log");
+        let original = fixture.file_system.file_identity(live).unwrap();
+        for step in 0..12 {
             let name = format!("fail-churn-{step:04}-padding-to-hit-cap.parquet");
             let f = cache.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
             let (out, _) = read_through(&cache, &f, &churn_data, 0..MIB);
             assert_eq!(out, churn_data);
-            step += 1;
-            assert!(step < 64, "compaction failure must close disk writes");
+            disk_chunk(&cache, &f, 0);
+            assert!(!files.is_closed());
+            assert!(files.replay_log().is_some());
         }
-
-        // Disk writes are closed per Decision 12, but reads of disk, memory, and remote still work.
-        assert!(cache.tiers.disk().files.is_closed());
+        assert!(fixture.size("cache.log") > 512);
+        fixture
+            .file_system
+            .allow_writes_to(Path::new("cache.log.tmp"));
+        files.compact_log_if_needed(&cache.tiers.paths);
+        assert_eq!(fixture.file_system.file_identity(live).unwrap(), original);
+        let last = b"fail-churn-0011-padding-to-hit-cap.parquet";
+        let file = cache.resolve(last, Some("v1"), MIB).unwrap();
+        assert!(
+            read_through(&cache, &file, &churn_data, 0..MIB)
+                .1
+                .is_empty()
+        );
+        cache.forget_path(last, index::PathRetirement::All);
+        cache.wait_for_disk_writes();
+        assert_ne!(fixture.file_system.file_identity(live).unwrap(), original);
+        let base = files.replay_log().unwrap();
+        assert!(base.versions().iter().all(|version| version.path() != last));
+        assert!(!files.is_closed());
         policy.set_admit(Admit::Memory);
         let after = cache
             .resolve(b"memory-still-works", Some("v1"), MIB)
@@ -458,7 +477,7 @@ fn online_compaction_failure_closes_disk_writes_gracefully() {
         assert!(fetches.is_empty(), "memory tier keeps serving hits");
         assert_eq!(out, post_fail_data);
 
-        assert!(cache.tiers.disk().files.replay_log().is_none());
+        assert!(files.replay_log().is_some());
         cache.check_at_rest().unwrap();
     });
 }
@@ -613,7 +632,7 @@ fn retirement_modes_reach_fifo_evicted_persisted_versions_and_reject_size_mismat
 #[test]
 fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() {
     crate::io::test_schedule::TestSchedule::once(|| {
-        // 1. Clean `shutdown()` seals `<log>` and closes disk chunk allocation.
+        // Clean `shutdown()` seals `<log>` and closes disk chunk allocation.
         {
             let (cache, _policy) = cache(1, 1);
             assert!(!cache.tiers.disk().files.is_closed());
@@ -621,7 +640,7 @@ fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() 
             assert!(cache.tiers.disk().files.is_closed());
         }
 
-        // 2. Compaction against a failed `<log>` closes disk chunk allocation immediately.
+        // Compaction against a failed `<log>` closes disk chunk allocation immediately.
         {
             let (cache, _policy) = cache(1, 1);
             let files = &cache.tiers.disk().files;
@@ -631,7 +650,26 @@ fn chunk_close_stays_in_lockstep_with_seal_compact_failure_and_retire_failure() 
             assert!(files.is_closed());
         }
 
-        // 3. Version retirement against a failed `<log>` closes disk chunk allocation immediately.
+        // The temporary write races with removal of the live log.
+        {
+            let fixture = TruncationFixture::new(1);
+            let (cache, _) = fixture.open_with_max_log_bytes(1, 256, Admit::Disk);
+            let fs = fixture.file_system;
+            let pause = fs.pausing_next_write_to(Path::new("cache.log.tmp"));
+            let remove = crate::io::sync::thread::spawn(move || {
+                pause.wait_until_started();
+                fs.remove(Path::new("cache.log")).unwrap();
+                pause.resume();
+            });
+            let file = cache.resolve(b"live", Some(&"x".repeat(512)), 64).unwrap();
+            read_through(&cache, &file, &[1; 64], 0..64);
+            remove.join().unwrap();
+            let files = &cache.tiers.disk().files;
+            assert!(files.is_closed());
+            assert!(files.log_changes().unwrap().flush().is_err());
+        }
+
+        // Version retirement against a failed `<log>` closes disk chunk allocation immediately.
         {
             let (cache, policy) = cache(1, 1);
             policy.set_admit(Admit::Disk);
@@ -680,5 +718,59 @@ fn fifo_evicted_persisted_version_still_demotes_remaining_memory_block_to_disk()
             "FIFO-evicted version known to <log> must still demote its memory block to disk"
         );
         cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn foreground_promotion_and_retirement_survive_online_compaction() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let fixture = TruncationFixture::new(3);
+        let (cache, policy) = fixture.open_with_max_log_bytes(2, 512, Admit::Disk);
+        let cache = Arc::new(cache);
+        let promoted = cache.resolve(b"promote", Some("v1"), 64).unwrap();
+        let retired = cache.resolve(b"retire", Some("v1"), 64).unwrap();
+        read_through(&cache, &promoted, &[1; 64], 0..64);
+        read_through(&cache, &retired, &[2; 64], 0..64);
+        let pause = fixture
+            .file_system
+            .pausing_next_write_to(Path::new("cache.log.tmp"));
+        let foreground = Arc::clone(&cache);
+        let worker = crate::io::sync::thread::spawn(move || {
+            // The writer must release the log lock before the temporary write.
+            pause.wait_until_started();
+            policy.set_disk_hit(DiskHit::Promote);
+            let read =
+                block_on(foreground.read(&promoted, 0..64, None, &FetchRuns::default())).unwrap();
+            assert!(read.fetches().is_empty());
+            assert_eq!(&read.into_bytes().unwrap()[..], &[1; 64]);
+            memory_chunk(&foreground, &promoted, 0);
+            foreground.forget_path(b"retire", PathRetirement::All);
+            pause.resume();
+        });
+
+        let tag = "x".repeat(512);
+        let live = cache.resolve(b"live", Some(&tag), 64).unwrap();
+        read_through(&cache, &live, &[3; 64], 0..64);
+        worker.join().unwrap();
+        let files = &cache.tiers.disk().files;
+        assert!(!files.log_knows_version(retired.version().id()));
+        let base = files.replay_log().unwrap();
+        assert_eq!(base.versions().len(), 1);
+        assert_eq!(base.versions()[0].version(), live.version());
+        cache.check_at_rest().unwrap();
+        block_on(cache.shutdown()).unwrap();
+        drop(cache);
+
+        let (warm, _) = fixture.open_with_max_log_bytes(2, 512, Admit::Disk);
+        for path in [b"promote".as_slice(), b"retire"] {
+            let file = warm.resolve(path, Some("v1"), 64).unwrap();
+            assert_eq!(location(&warm, &file, 0), None);
+        }
+        let live = warm.resolve(b"live", Some(&tag), 64).unwrap();
+        disk_chunk(&warm, &live, 0);
+        let (bytes, fetches) = read_through(&warm, &live, &[3; 64], 0..64);
+        assert!(fetches.is_empty());
+        assert_eq!(bytes, [3; 64]);
+        warm.check_at_rest().unwrap();
     });
 }

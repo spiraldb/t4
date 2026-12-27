@@ -70,6 +70,22 @@ impl DiskChunks {
         })
     }
 
+    pub(super) fn allocate_masked(
+        &self,
+        skip_if_free_at_most: Option<u32>,
+        mask: &[std::sync::atomic::AtomicU64],
+        words: usize,
+        accept: impl FnMut(ChunkId) -> bool,
+    ) -> std::result::Result<DiskChunkWriter<'_>, u32> {
+        let lease = self
+            .table
+            .allocate_masked(skip_if_free_at_most, mask, words, accept)?;
+        Ok(DiskChunkWriter {
+            position: self.position(lease.chunk()),
+            lease,
+        })
+    }
+
     pub(super) fn read(&self, chunk: ChunkId, block: BlockKey) -> Option<DiskChunkReader<'_>> {
         Some(DiskChunkReader {
             pin: self.table.pin_block(chunk, block)?,
@@ -87,6 +103,24 @@ impl DiskChunks {
     pub(super) fn position(&self, chunk: ChunkId) -> FilePosition {
         let (file, offset) = self.striping.position(chunk.index());
         FilePosition::new(file, CacheFileOwner::PAGE + offset)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DiskStriping(ChunkStriping);
+
+impl DiskStriping {
+    pub(super) fn new(files: NonZeroU32, chunks_per_file: u32) -> Option<Self> {
+        ChunkStriping::new(files, chunks_per_file).map(Self)
+    }
+
+    pub(super) fn chunk_count(self) -> u32 {
+        self.0.chunk_count()
+    }
+
+    pub(super) fn file_and_slot(self, chunk: ChunkId) -> (usize, usize) {
+        let (file, offset) = self.0.position(chunk.index());
+        (file as usize, (offset / BLOCK_SIZE_U64) as usize)
     }
 }
 
@@ -210,7 +244,6 @@ pub(in crate::cache::storage) struct DiskChunkWriter<'chunks> {
 }
 
 impl<'chunks> DiskChunkWriter<'chunks> {
-    #[cfg(all(test, not(feature = "shuttle")))]
     pub(in crate::cache::storage) fn chunk(&self) -> ChunkId {
         self.lease.chunk()
     }

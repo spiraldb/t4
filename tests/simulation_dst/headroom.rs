@@ -219,7 +219,7 @@ fn multi_device_asymmetric_headroom_isolates_drives_and_recovers_when_freed() {
     sim.set_device_free_space(1, Some(drive1_initial));
 
     let exec = LocalExecutor::new(sim.clone());
-    let entries: Vec<(String, Option<String>, Bytes)> = (0..4u64)
+    let entries: Vec<(String, Option<String>, Bytes)> = (0..5u64)
         .map(|i| {
             (
                 format!("stripe-{i}"),
@@ -266,55 +266,33 @@ fn multi_device_asymmetric_headroom_isolates_drives_and_recovers_when_freed() {
         Some(drive1_initial - PAGE_SIZE as u64 - BLOCK)
     );
 
-    // Drop drive 0 strictly below 66 MiB (`KEEP_FREE - 4 KiB`) while drive 1 still has > 500 MiB.
-    // `DriveHeadroom` must gate disk writes across the striped tier without underflowing drive 0,
-    // while reads still serve exact bytes cleanly!
-    sim.set_device_free_space(0, Some(KEEP_FREE - PAGE_SIZE as u64));
-    let writes_before_low = sim.io_stats().chunk_writes();
-    let drive1_before_low = sim.device_free_space(1);
-    {
-        let (name, _, expected) = &entries[2];
-        let f = cache.open(name.as_str(), Some("v1".into()), BLOCK);
-        let got = exec.drive(f.read(0..BLOCK, None)).unwrap();
-        assert_eq!(&got, expected);
+    // One low drive blocks new allocations across the stripe. Both warm extents remain usable.
+    let low = KEEP_FREE - PAGE_SIZE as u64;
+    let writes = sim.io_stats().chunk_writes();
+    for index in 0..2 {
+        sim.set_device_free_space(index as u64, Some(low));
+        let other_free = sim.device_free_space(1);
+        let (name, _, expected) = &entries[index + 2];
+        let file = cache.open(name.as_str(), Some("v1".into()), BLOCK);
+        assert_eq!(&exec.drive(file.read(0..BLOCK, None)).unwrap(), expected);
         sim.run_until_idle();
+        assert_eq!(sim.io_stats().chunk_writes(), writes + index as u64 + 1);
+        assert_eq!(sim.device_free_space(0), Some(low));
+        assert_eq!(sim.device_free_space(1), other_free);
     }
-    assert_eq!(
-        sim.io_stats().chunk_writes(),
-        writes_before_low,
-        "asymmetric low headroom on drive 0 must gate striped disk writes"
-    );
-    assert_eq!(
-        sim.device_free_space(0),
-        Some(KEEP_FREE - PAGE_SIZE as u64),
-        "drive 0 reserve must not be consumed while below KEEP_FREE"
-    );
-    assert_eq!(sim.device_free_space(1), drive1_before_low);
 
-    // Drop BOTH drives below 66 MiB: reads continue succeeding from remote without stalling.
-    sim.set_device_free_space(1, Some(KEEP_FREE - PAGE_SIZE as u64));
-    {
-        let (name, _, expected) = &entries[3];
-        let f = cache.open(name.as_str(), Some("v1".into()), BLOCK);
-        let got = exec.drive(f.read(0..BLOCK, None)).unwrap();
-        assert_eq!(&got, expected);
-        sim.run_until_idle();
-    }
-    assert_eq!(sim.io_stats().chunk_writes(), writes_before_low);
-
-    // Restore headroom on both drives and verify disk admission resumes cleanly.
-    sim.set_device_free_space(0, Some(KEEP_FREE + 8 * BLOCK));
-    sim.set_device_free_space(1, Some(KEEP_FREE + 8 * BLOCK));
-    {
-        let (name, _, expected) = &entries[3];
-        let f = cache.open(name.as_str(), Some("v1".into()), BLOCK);
-        let got = exec.drive(f.read(0..BLOCK, None)).unwrap();
-        assert_eq!(&got, expected);
-        sim.run_until_idle();
-    }
-    assert!(
-        sim.io_stats().chunk_writes() > writes_before_low,
-        "disk writes must resume once both drives regain headroom"
+    // A new block can consume space again after both drives recover.
+    let restored = KEEP_FREE + 8 * BLOCK;
+    sim.set_device_free_space(0, Some(restored));
+    sim.set_device_free_space(1, Some(restored));
+    let (name, _, expected) = &entries[4];
+    let file = cache.open(name.as_str(), Some("v1".into()), BLOCK);
+    assert_eq!(&exec.drive(file.read(0..BLOCK, None)).unwrap(), expected);
+    sim.run_until_idle();
+    assert_eq!(sim.io_stats().chunk_writes(), writes + 3);
+    assert_eq!(
+        sim.device_free_space(0).unwrap() + sim.device_free_space(1).unwrap(),
+        2 * restored - BLOCK
     );
     exec.drive(cache.shutdown()).unwrap();
 }

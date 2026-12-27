@@ -119,29 +119,23 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
         assert_eq!(fa.read(0..8192, None).await.unwrap(), data_a.slice(0..8192));
         assert_eq!(store.gets(), 2);
 
-        // Simulate low disk free space (< 66 MiB headroom) -> `b` is served cleanly without disk caching.
-        sim.set_free_space(Some(1 << 20));
+        // Below the reserve, b can overwrite the only materialized chunk.
+        sim.set_free_space(Some(BLOCK));
+        let writes = sim.io_stats().chunk_writes();
         let fb = cache.open("b", Some("v1".into()), BLOCK);
         assert_eq!(fb.read(0..4096, None).await.unwrap(), data_b.slice(0..4096));
         assert_eq!(fb.read(0..4096, None).await.unwrap(), data_b.slice(0..4096));
-        assert_eq!(
-            store.gets(),
-            4,
-            "b should not be admitted while headroom is low"
-        );
+        assert_eq!(store.gets(), 3);
+        assert_eq!(sim.io_stats().chunk_writes(), writes + 1);
+        assert_eq!(sim.free_space(), Some(BLOCK));
 
-        // Restore free space -> `c` caches cleanly on disk.
+        // After space returns, c can use a sparse slot. The overwrite displaced a.
         sim.set_free_space(None);
         let fc = cache.open("c", Some("v1".into()), BLOCK);
         assert_eq!(fc.read(0..4096, None).await.unwrap(), data_c.slice(0..4096));
         assert_eq!(fc.read(0..4096, None).await.unwrap(), data_c.slice(0..4096));
-        assert_eq!(
-            store.gets(),
-            5,
-            "c should cache on disk once free space returns"
-        );
-
-        // Existing cached block `a` remains intact.
+        assert_eq!(fb.read(0..4096, None).await.unwrap(), data_b.slice(0..4096));
+        assert_eq!(store.gets(), 4);
         assert_eq!(fa.read(0..8192, None).await.unwrap(), data_a.slice(0..8192));
         assert_eq!(store.gets(), 5);
 

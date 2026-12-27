@@ -634,3 +634,432 @@ fn a_sparse_retry_plans_both_distant_gets_in_one_shared_round() {
         ));
     });
 }
+
+impl TestDirectory {
+    fn truncated_disk_hit(&self) -> (T4Caching, ObjectMeta, Bytes) {
+        let inner = Arc::new(InMemory::new());
+        let (data, meta) = put_file(&inner, &Path::from("mixed"), 2 * MIB);
+        let owner = shared(&inner, self)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap();
+        read_listed(&owner, &meta, 0..MIB).unwrap();
+        self.file_system
+            .open_existing(&self.path().join("cache"), true)
+            .unwrap()
+            .set_size(0)
+            .unwrap();
+
+        (owner, meta, data)
+    }
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn disk_failure_releases_claims_before_a_late_finish_and_defers_ended() {
+    let dir = TestDirectory::new();
+    let (owner, meta, _) = dir.truncated_disk_hit();
+    let (mut client, region) = RawClient::admitted_with_region(&dir);
+    let output = region.span(2 * MIB).unwrap();
+    client.send(&start_read_into(1, &meta, 0..2 * MIB, output.name()));
+    assert!(matches!(client.answer(), OwnerFrame::Started { .. }));
+    client.send(&ClientFrame::TakeGets {
+        call: 2,
+        read: 1,
+        plan: ReadPlan::new(vec![PlannedGet::once(1..2)]),
+    });
+    assert!(matches!(client.answer(), OwnerFrame::Next { .. }));
+    let frame = client
+        .frames
+        .receive(FrameSocket::MOST_BYTES)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        OwnerFrame::decode(frame).unwrap(),
+        OwnerFrame::DiskRead {
+            phase: IoPhase::Failed { .. },
+            ..
+        }
+    ));
+    assert!(owner.cache_store().owned().unwrap().in_flight_is_empty());
+
+    // The failed round ignores a late commit. Only Finish reports the tier error.
+    client.send(&ClientFrame::Commit {
+        call: 3,
+        read: 1,
+        fetch: 0,
+    });
+    client.send(&ClientFrame::Finish { call: 4, read: 1 });
+    assert_eq!(client.answer(), OwnerFrame::Failed { call: 4 });
+    assert!(client.quiet());
+    client.send(&ClientFrame::EndRead { read: 1 });
+    assert_eq!(client.answer(), OwnerFrame::Ended { read: 1 });
+    assert!(client.quiet());
+}
+
+#[test]
+fn disk_failure_cancels_a_stalled_client_get_and_keeps_the_session_usable() {
+    use crate::cache::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
+    use crate::io::sync::Mutex;
+
+    struct StalledGet {
+        data: Bytes,
+        requests: Mutex<Vec<Range<u64>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteStorage for StalledGet {
+        async fn get(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            range: Range<u64>,
+        ) -> RemoteResult<RemoteByteStream> {
+            let first = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(range.clone());
+                requests.len() == 1
+            };
+            if first {
+                assert_eq!(range, MIB..2 * MIB);
+                return std::future::pending().await;
+            }
+            assert_eq!(range, 0..2 * MIB);
+            let data = self.data.clone();
+            Ok(Box::pin(futures_util::stream::iter([Ok(data)])))
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let (owner, meta, data) = dir.truncated_disk_hit();
+        let remote = Arc::new(StalledGet {
+            data: data.clone(),
+            requests: Mutex::default(),
+        });
+        let client = dir
+            .configure(RemoteCache::builder(remote.clone()))
+            .build()
+            .unwrap();
+        let file = client.open("mixed", meta.e_tag.clone(), meta.size);
+        let (done, result) = mpsc::channel();
+        let reader = crate::io::sync::thread::spawn(move || {
+            done.send(block_on(file.read(0..2 * MIB, None))).unwrap();
+            file
+        });
+        #[cfg(not(feature = "shuttle"))]
+        let result = result.recv_timeout(Duration::from_secs(5)).unwrap();
+        #[cfg(feature = "shuttle")]
+        let result = result.recv().unwrap();
+        assert_eq!(result.unwrap(), data);
+        let file = reader.join().unwrap();
+        // The owner can reclaim block 1. The client must read it without another GET.
+        read_listed(&owner, &meta, MIB..2 * MIB).unwrap();
+        assert_eq!(
+            block_on(file.read(MIB..2 * MIB, None)).unwrap(),
+            data.slice(MIB as usize..)
+        );
+        assert_eq!(*remote.requests.lock().unwrap(), [MIB..2 * MIB, 0..2 * MIB]);
+    });
+}
+
+#[test]
+fn oversized_and_invalid_client_plans_use_default_gets_on_the_same_connection() {
+    use crate::cache::policy::{IoEvent, LocatedRead, ReadPolicy};
+
+    struct Fragmented;
+    impl ReadPolicy for Fragmented {
+        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+            let gets = (0..read.file_blocks().max(1024))
+                .map(|i| PlannedGet::once(i..i + 1))
+                .collect();
+            ReadPlan::new(gets)
+        }
+        fn on_io(&self, _: &IoEvent<'_>) {}
+    }
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let _owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir).build().unwrap();
+        let store = client.cache_store();
+        let connection = store.owner_connection().unwrap();
+        // The wide file permits all GETs but the frame exceeds 4 MiB.
+        // The short file rejects the extra GETs even though the frame fits.
+        for (path, size) in [(&b"wide"[..], 420_000 * MIB), (b"short", 2 * MIB)] {
+            let before = connection.socket_bytes().0;
+            let round = block_on(store.start_read(path, "v", size, 0..2 * MIB, None, &Fragmented))
+                .unwrap()
+                .unwrap();
+            let mut work = block_on(round.plan_gets()).unwrap();
+            assert!(connection.socket_bytes().0 - before < 4096);
+            assert_eq!(work.fetches.len(), 1);
+            let mut fetch = work.fetches.pop().unwrap();
+            assert_eq!(fetch.range(), 0..2 * MIB);
+            let data = Bytes::from(vec![5; 2 * MIB as usize]);
+            block_on(fetch.land(data.clone())).unwrap();
+            block_on(fetch.finish()).unwrap();
+            let crate::cache::cache_stores::RoundEnd::Served(output) =
+                block_on(work.ended).unwrap()
+            else {
+                panic!("the default plan covers both blocks");
+            };
+            assert_eq!(output.into_bytes().unwrap(), data);
+        }
+        block_on(connection.sync_barrier()).unwrap();
+    });
+}
+
+#[test]
+fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
+    use crate::cache::policy::{Io, IoEvent, LocatedRead, ReadPolicy};
+
+    #[derive(Clone)]
+    enum Choice {
+        ValidSplit {
+            reverse: bool,
+            race: NonZeroU8,
+            late: Option<Duration>,
+        },
+        Invalid(Vec<PlannedGet>),
+    }
+
+    #[derive(Default)]
+    struct PolicyState {
+        choice: Option<Choice>,
+        expected_fetches: Vec<(Range<u64>, NonZeroU8, Option<Duration>)>,
+        started_racer0: Vec<Range<u64>>,
+    }
+
+    #[derive(Clone, Default)]
+    struct ScriptedPolicy(Arc<std::sync::Mutex<PolicyState>>);
+
+    impl ReadPolicy for ScriptedPolicy {
+        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+            let mut state = self.0.lock().unwrap();
+            let candidate = match state.choice.clone().expect("choice armed") {
+                Choice::ValidSplit {
+                    reverse,
+                    race,
+                    late,
+                } => {
+                    let mut gets: Vec<PlannedGet> = read
+                        .remote_runs()
+                        .flat_map(|run| {
+                            (run.start..run.end).map(move |b| {
+                                let mut get = PlannedGet::new(b..b + 1, race);
+                                if let Some(delay) = late {
+                                    get = get.with_late_race(delay);
+                                }
+                                get
+                            })
+                        })
+                        .collect();
+                    if reverse {
+                        gets.reverse();
+                    }
+                    let plan = ReadPlan::new(gets);
+                    assert!(read.accepts(&plan) && ClientFrame::plan_fits(&plan));
+                    plan
+                }
+                Choice::Invalid(gets) => ReadPlan::new(gets),
+            };
+            let effective = if read.accepts(&candidate) && ClientFrame::plan_fits(&candidate) {
+                candidate.clone()
+            } else {
+                FetchRuns::default().plan(read)
+            };
+            state.expected_fetches = effective
+                .gets()
+                .iter()
+                .map(|get| {
+                    let blocks = get.blocks();
+                    let start = read.block_bytes(blocks.start).start;
+                    let end = read.block_bytes(blocks.end - 1).end;
+                    (start..end, get.race(), get.late_race())
+                })
+                .collect();
+            candidate
+        }
+
+        fn on_io(&self, event: &IoEvent<'_>) {
+            if let (
+                Io::Get {
+                    bytes, racer: 0, ..
+                },
+                IoPhase::Started,
+            ) = (event.io(), event.phase())
+            {
+                self.0.lock().unwrap().started_racer0.push(bytes.clone());
+            }
+        }
+    }
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let policy = ScriptedPolicy::default();
+        let _owner = shared(&inner, &dir).build().unwrap();
+        let client = shared(&inner, &dir)
+            .with_read_policy(policy.clone())
+            .build()
+            .unwrap();
+        let store = client.cache_store();
+        let connection = store.owner_connection().unwrap();
+        let files: Vec<(Bytes, ObjectMeta)> = (2u64..=3)
+            .map(|blocks| put_file(&inner, &Path::from(format!("arb-{blocks}")), blocks * MIB))
+            .collect();
+
+        let arm = |choice: Choice| {
+            let mut state = policy.0.lock().unwrap();
+            state.choice = Some(choice);
+            state.expected_fetches.clear();
+            state.started_racer0.clear();
+        };
+        let forget = |meta: &ObjectMeta| {
+            store.forget_path(
+                meta.location.as_ref().as_bytes(),
+                crate::cache::storage::PathRetirement::All,
+            );
+            block_on(store.sync_forgets());
+        };
+
+        // Deterministic prefix scenarios guarantee 100% mutation kills independent of CPU load:
+        // 1. Wire preservation of reversed ranges, `race = 2`, and `late_race` on a cold 3-block read.
+        let (ref three_bytes, ref three_meta) = files[1];
+        let race_two = NonZeroU8::new(2).unwrap();
+        let delay = Some(Duration::from_millis(37));
+        arm(Choice::ValidSplit {
+            reverse: true,
+            race: race_two,
+            late: delay,
+        });
+        let round = block_on(store.start_read(
+            three_meta.location.as_ref().as_bytes(),
+            three_meta.e_tag.as_deref().unwrap(),
+            three_meta.size,
+            0..3 * MIB,
+            None,
+            &policy,
+        ))
+        .unwrap()
+        .unwrap();
+        let work = block_on(round.plan_gets()).unwrap();
+        let actual: Vec<_> = work
+            .fetches
+            .iter()
+            .map(|f| (f.range(), f.race(), f.late_race()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (2 * MIB..3 * MIB, race_two, delay),
+                (MIB..2 * MIB, race_two, delay),
+                (0..MIB, race_two, delay),
+            ]
+        );
+        for mut fetch in work.fetches {
+            let r = fetch.range();
+            block_on(fetch.land(three_bytes.slice(r.start as usize..r.end as usize))).unwrap();
+            block_on(fetch.finish()).unwrap();
+        }
+        let crate::cache::cache_stores::RoundEnd::Served(out) = block_on(work.ended).unwrap()
+        else {
+            panic!("split plan covers all three blocks");
+        };
+        assert_eq!(out.into_bytes().unwrap(), *three_bytes);
+
+        // 2. End-to-end `read_listed` dispatch order for accepted reversed split vs. invalid fallback.
+        forget(three_meta);
+        arm(Choice::ValidSplit {
+            reverse: true,
+            race: NonZeroU8::MIN,
+            late: None,
+        });
+        assert_eq!(
+            read_listed(&client, three_meta, 0..3 * MIB).unwrap(),
+            *three_bytes
+        );
+        assert_eq!(
+            policy.0.lock().unwrap().started_racer0,
+            [2 * MIB..3 * MIB, MIB..2 * MIB, 0..MIB]
+        );
+
+        forget(three_meta);
+        arm(Choice::Invalid(vec![
+            PlannedGet::once(0..2),
+            PlannedGet::once(1..3),
+        ]));
+        assert_eq!(
+            read_listed(&client, three_meta, 0..3 * MIB).unwrap(),
+            *three_bytes
+        );
+        assert_eq!(
+            policy.0.lock().unwrap().started_racer0,
+            std::slice::from_ref(&(0..3 * MIB))
+        );
+
+        // Pure randomized property with zero wall-clock iteration-count assertions.
+        arbtest::arbtest(|u| {
+            let idx = u.int_in_range(0usize..=1)?;
+            let blocks = (idx + 2) as u32;
+            let (ref file_bytes, ref meta) = files[idx];
+            let size = meta.size;
+            let force_cold = u.arbitrary::<bool>()?;
+            if force_cold {
+                forget(meta);
+            }
+            let (start, end) = if force_cold {
+                (0, u64::from(u.int_in_range(2u32..=blocks)?) * MIB)
+            } else {
+                let s = u.int_in_range(0u64..=size - 1)?;
+                (s, u.int_in_range(s + 1..=size)?)
+            };
+
+            let choice = if u.arbitrary::<bool>()? {
+                let late = if u.arbitrary::<bool>()? {
+                    Some(Duration::from_millis(u.int_in_range(1u64..=50)?))
+                } else {
+                    None
+                };
+                Choice::ValidSplit {
+                    reverse: u.arbitrary()?,
+                    race: NonZeroU8::new(u.int_in_range(1u8..=2)?).unwrap(),
+                    late,
+                }
+            } else {
+                let count = u.int_in_range(0usize..=5)?;
+                let mut gets = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let a = u.int_in_range(0u32..=blocks + 2)?;
+                    let b = u.int_in_range(0u32..=blocks + 2)?;
+                    gets.push(PlannedGet::once(a..b));
+                }
+                Choice::Invalid(gets)
+            };
+            arm(choice);
+
+            let got = read_listed(&client, meta, start..end).unwrap();
+            assert_eq!(got, file_bytes.slice(start as usize..end as usize));
+            let state = policy.0.lock().unwrap();
+            let expected_ranges: Vec<_> = state
+                .expected_fetches
+                .iter()
+                .map(|(range, _, _)| range.clone())
+                .collect();
+            assert_eq!(state.started_racer0, expected_ranges);
+            drop(state);
+
+            assert!(
+                Arc::ptr_eq(&store.owner_connection().unwrap(), &connection),
+                "client ReadPlan handling must never drop or replace the shared connection"
+            );
+            Ok(())
+        })
+        .budget_ms(100)
+        .run();
+
+        block_on(connection.sync_barrier()).unwrap();
+    });
+}

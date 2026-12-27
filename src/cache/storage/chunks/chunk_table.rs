@@ -99,6 +99,30 @@ impl ChunkTable {
     pub(in crate::cache::storage) fn allocate(&self) -> Option<ChunkLease<'_>> {
         let mut free = self.free_chunks();
         let chunk = free.allocate()?;
+        Some(self.activate_lease(free, chunk))
+    }
+
+    /// Claims the first free chunk set in `mask` that `accept` approves, returning the current
+    /// free-chunk count on miss without scanning when `free_count == 0` or `<= skip_if_free_at_most`.
+    pub(in crate::cache::storage) fn allocate_masked(
+        &self,
+        skip_if_free_at_most: Option<u32>,
+        mask: &[std::sync::atomic::AtomicU64],
+        words: usize,
+        accept: impl FnMut(ChunkId) -> bool,
+    ) -> Result<ChunkLease<'_>, u32> {
+        let mut free = self.free_chunks();
+        let limit = words.min(mask.len());
+        let chunk = free.allocate_masked(
+            skip_if_free_at_most,
+            limit,
+            |w| mask[w].load(std::sync::atomic::Ordering::Relaxed),
+            accept,
+        )?;
+        Ok(self.activate_lease(free, chunk))
+    }
+
+    fn activate_lease(&self, free: MutexGuard<'_, FreeChunks>, chunk: ChunkId) -> ChunkLease<'_> {
         // Set `ACTIVE` while holding `free` so `blocks_at_rest` never observes `!is_free` with
         // `state == 0`, while preserving any transient speculative `pin` count unwinding on slot.
         let prev = self
@@ -111,7 +135,7 @@ impl ChunkTable {
             prev & Self::READERS < Self::READERS / 2,
             "{chunk:?} has too many holders"
         );
-        Some(ChunkLease { table: self, chunk })
+        ChunkLease { table: self, chunk }
     }
 
     #[inline]
@@ -471,6 +495,46 @@ mod tests {
 
     fn block(file: u64) -> BlockKey {
         BlockKey::new(FileVersionId::new(file), 0)
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn concurrent_pins_and_owned_holds_delay_reuse() {
+        let table = Arc::new(ChunkTable::new(1));
+        let chunk = ChunkId::new(0);
+        for generation in 1..=3 {
+            let key = block(generation);
+            let writer = table.allocate().unwrap().publish(key);
+            assert_eq!(writer.chunk(), chunk);
+            assert!(table.pin_block(chunk, block(generation - 1)).is_none());
+
+            let pinned = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                for by_key in [false, true] {
+                    let table = &table;
+                    let pinned = &pinned;
+                    scope.spawn(move || {
+                        let reader = if by_key {
+                            table.pin_block(chunk, key)
+                        } else {
+                            table.pin(chunk)
+                        };
+                        pinned.wait();
+                        let reader = reader.unwrap();
+                        let hold = reader.hold_owned(table);
+                        assert_eq!(reader.block(), key);
+                        drop(reader);
+                        assert!(table.allocate().is_none());
+                        drop(hold);
+                    });
+                }
+                pinned.wait();
+                assert!(table.unpublish_pinned(chunk));
+                drop(writer);
+                assert!(table.pin(chunk).is_none());
+            });
+            assert_eq!(table.free_count(), 1);
+        }
     }
 
     #[test]

@@ -195,6 +195,24 @@ impl ClientFrame {
 
     const MAGIC: [u8; 4] = *b"t4sh";
 
+    pub(in crate::cache::cache_stores::shared) const MAX_BODY_BYTES: u64 = 4 << 20;
+
+    pub(in crate::cache::cache_stores::shared) fn plan_fits(plan: &ReadPlan) -> bool {
+        // Exclude the tag, call, read and count from the body budget.
+        const ROOM: usize = ClientFrame::MAX_BODY_BYTES as usize - (1 + 8 + 8 + 4);
+        const GET: usize = 4 + 4 + 1 + 1; // Two block numbers, race and late-race flag.
+        const DURATION: usize = 8;
+        let gets = plan.gets();
+        if gets.len() <= ROOM / (GET + DURATION) {
+            return true;
+        }
+        if gets.len() > ROOM / GET {
+            return false;
+        }
+        let late = gets.iter().filter(|get| get.late_race().is_some()).count();
+        gets.len() * GET + late * DURATION <= ROOM
+    }
+
     /// A FIFO round trip independent of any read or fetch.
     #[cfg(any(
         feature = "object-store",

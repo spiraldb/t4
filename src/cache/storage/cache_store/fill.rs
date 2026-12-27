@@ -89,7 +89,8 @@ impl Tiers {
     }
 
     fn disk_landing_or_passing(&self, len: usize) -> Landing<'_> {
-        if self.takes_disk_block()
+        let write_len = (len as u64).next_multiple_of(crate::PAGE_SIZE_U64) as u32;
+        if self.takes_disk_block(write_len)
             && let Ok(pages) = ReadOutput::new_zeroed_padding(0..len as u64)
         {
             return Landing::Disk(pages);

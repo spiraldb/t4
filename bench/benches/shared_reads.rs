@@ -15,6 +15,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use pollster::block_on;
 use t4::policy::{Admit, FixedPlacementPolicy};
 use t4::{FileHandle, T4Caching, T4CachingBuilder};
+use t4_bench::fixture_pool::{FixturePool, RoundLifecycle};
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -33,27 +34,48 @@ const WARM_DISK_BLOCKS: u64 = 24;
 const WARM_DISK_BYTES: u64 = WARM_DISK_BLOCKS << 20;
 
 const READ_BYTES: [u64; 2] = [4 << 10, 1 << 20];
-/// Pool 5 live `HotFile` fixtures and run 64 single-block hits per sample (~11 µs, >350× ARM
-/// `CNTVCT_EL0` 30 ns timer precision), matching `cache_paths::warm_ram_read` so `owner_reads_hot`
-/// and `unshared_reads_hot` rotate across independent `mimalloc`/L2 physical-page placements
-/// instead of locking all 100 samples onto a single post-`WarmDiskFile` fixture layout.
-const HOT_RAM_FIXTURES: usize = 5;
+/// Unshared and owner reads use 16 fixtures for eight rounds each to vary cache placement.
+const HOT_RAM_FIXTURES: usize = 16;
+const HOT_RAM_CAPACITY_BYTES: u64 = 16 << 20;
+const HOT_RAM_SAMPLE_COUNT: u32 = (HOT_RAM_FIXTURES * 8) as u32;
 const HOT_RAM_SAMPLE_SIZE: u32 = 64;
+/// Each reader thread alternates between two client spans while `Ended` is in flight:
+/// single-thread `client_reads_hot` touches `5 × (1 + 2) = 15 MiB`, and four-thread
+/// `client_reads_hot_contended` touches `3 × (1 + 8) = 27 MiB` (below the 36 MiB Graviton4 SLC).
+const CLIENT_HOT_FIXTURES: usize = 5;
+const CLIENT_HOT_ROUNDS_PER_FIXTURE: usize = 20;
+const CLIENT_HOT_SAMPLE_COUNT: u32 = (CLIENT_HOT_FIXTURES * CLIENT_HOT_ROUNDS_PER_FIXTURE) as u32;
+const CLIENT_HOT_SAMPLE_SIZE: u32 = 16;
+const CLIENT_CONTENDED_THREADS: usize = 4;
+const CLIENT_WARMED_SPANS: usize = 2 * CLIENT_CONTENDED_THREADS;
+const CLIENT_CONTENDED_FIXTURES: usize = 3;
+const CLIENT_CONTENDED_ROUNDS_PER_FIXTURE: usize = 8;
+const CLIENT_CONTENDED_SAMPLE_COUNT: u32 = (CLIENT_CONTENDED_FIXTURES
+    * CLIENT_CONTENDED_ROUNDS_PER_FIXTURE
+    * CLIENT_CONTENDED_THREADS) as u32;
+const CLIENT_CONTENDED_SAMPLE_SIZE: u32 = 32;
 const WARM_DISK_SAMPLE_SIZE: u32 = WARM_DISK_BLOCKS as u32;
 
-struct BenchTempDir;
+struct BenchCache;
 
-impl BenchTempDir {
+impl BenchCache {
     /// Uses `T4_BENCH_DISK_DIR` when provided by `run-suite.py` so disk-tier shared benchmarks
     /// measure real local NVMe instead of `/tmp`, falling back to `tempfile::tempdir()`.
     fn create() -> tempfile::TempDir {
         if let Some(root) = std::env::var_os("T4_BENCH_DISK_DIR") {
-            let path = PathBuf::from(root);
-            if path.is_dir() {
-                return tempfile::tempdir_in(path).unwrap();
-            }
+            return tempfile::tempdir_in(root).unwrap();
         }
         tempfile::tempdir().unwrap()
+    }
+
+    fn build(builder: T4CachingBuilder) -> T4Caching {
+        if std::env::var("T4_BENCH_ALLOW_BUFFERED_IO").as_deref() == Ok("1") {
+            eprintln!("Buffered I/O is active. Exclude this run from comparisons.");
+            return builder.with_direct_io(false).build().unwrap();
+        }
+        builder.with_direct_io(true).build().unwrap_or_else(|error| {
+            panic!("Cannot open the benchmark cache with direct I/O (O_DIRECT or F_NOCACHE): {error}. For local tests only, set T4_BENCH_ALLOW_BUFFERED_IO=1.")
+        })
     }
 }
 
@@ -66,26 +88,45 @@ struct HotFile {
 }
 
 impl HotFile {
-    fn new() -> Self {
-        let dir = BenchTempDir::create();
+    fn pattern_bytes(len: u64) -> Bytes {
+        (0..len).map(|byte| (byte % 251) as u8).collect()
+    }
+
+    fn with_payload(data: &Bytes) -> Self {
+        let dir = BenchCache::create();
         let store = Arc::new(InMemory::new());
         let path = Path::from("hot");
-        let data: Bytes = (0..FILE_BYTES).map(|byte| (byte % 251) as u8).collect();
-        block_on(store.put(&path, data.into())).unwrap();
+        block_on(store.put(&path, data.clone().into())).unwrap();
         let meta = block_on(store.head(&path)).unwrap();
 
         let shared_file = dir.path().join("t4.cache");
-        let plain =
-            Self::build_with_direct_fallback(&store, dir.path().join("unshared.cache"), false);
-        let owner = Self::build_with_direct_fallback(&store, shared_file.clone(), true);
-        let client = Self::build_with_direct_fallback(&store, shared_file, true);
+        let plain = Self::build_cache(&store, dir.path().join("unshared.cache"), false);
+        let owner = Self::build_cache(&store, shared_file.clone(), true);
+        let client = Self::build_cache(&store, shared_file, true);
         let unshared = plain.open_listed(meta.clone());
         let through_owner = owner.open_listed(meta.clone());
         block_on(unshared.read(0..FILE_BYTES, None)).unwrap();
         block_on(through_owner.read(0..FILE_BYTES, None)).unwrap();
         block_on(store.delete(&path)).unwrap();
+        let through_client = client.open_listed(meta);
+
+        // Each contended reader alternates between two spans before `Ended` arrives, so hold
+        // `2 * CLIENT_CONTENDED_THREADS` results alive to pre-fault all eight 1 MiB spans.
+        let mut held_client_spans: Vec<Bytes> = Vec::with_capacity(CLIENT_WARMED_SPANS);
+        for _ in 0..CLIENT_WARMED_SPANS {
+            let bytes = block_on(through_client.read(0..1 << 20, None)).unwrap();
+            assert_eq!(bytes.len(), 1 << 20);
+            for held in &held_client_spans {
+                assert_ne!(bytes.as_ptr(), held.as_ptr());
+            }
+            held_client_spans.push(bytes);
+        }
+        drop(held_client_spans);
+        // A short round trip lets the owner process the previous EndRead frames.
+        Self::read(&through_client, 4 << 10);
+
         Self {
-            through_client: client.open_listed(meta),
+            through_client,
             unshared,
             through_owner,
             _dir: dir,
@@ -93,29 +134,15 @@ impl HotFile {
         }
     }
 
-    fn builder(store: &Arc<InMemory>, cache_file: PathBuf, shared: bool) -> T4CachingBuilder {
+    fn build_cache(store: &Arc<InMemory>, cache_file: PathBuf, shared: bool) -> T4Caching {
         let builder = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(64 << 20)
-            .with_disk_file(cache_file, 64 << 20);
-        if shared {
+            .with_memory_capacity(HOT_RAM_CAPACITY_BYTES)
+            .with_disk_file(cache_file, HOT_RAM_CAPACITY_BYTES);
+        BenchCache::build(if shared {
             builder.with_multiprocess_sharing()
         } else {
             builder
-        }
-    }
-
-    fn build_with_direct_fallback(
-        store: &Arc<InMemory>,
-        cache_file: PathBuf,
-        shared: bool,
-    ) -> T4Caching {
-        match Self::builder(store, cache_file.clone(), shared).build() {
-            Ok(cache) => cache,
-            Err(_) => Self::builder(store, cache_file, shared)
-                .with_direct_io(false)
-                .build()
-                .unwrap(),
-        }
+        })
     }
 
     /// Drops the bytes inside the timed call: a client's read ends then, with a frame to its owner.
@@ -138,7 +165,7 @@ struct WarmDiskFile {
 
 impl WarmDiskFile {
     fn new() -> Self {
-        let dir = BenchTempDir::create();
+        let dir = BenchCache::create();
         let store = Arc::new(InMemory::new());
         let path = Path::from("warm-disk");
         let data: Bytes = (0..WARM_DISK_BYTES)
@@ -149,10 +176,9 @@ impl WarmDiskFile {
 
         let shared_file = dir.path().join("t4-disk.cache");
         let log_file = dir.path().join("t4-disk.cache.log");
-        let direct_io = Self::probe_direct_io(&store, &shared_file, &log_file);
         Self::prewrite_disk_prefix(&shared_file);
 
-        let initial_owner = Self::build_owner(&store, &shared_file, &log_file, direct_io);
+        let initial_owner = Self::build_cache(&store, &shared_file, &log_file);
         let warm_handle = initial_owner.open_listed(meta.clone());
         for block in 0..WARM_DISK_BLOCKS {
             let offset = block << 20;
@@ -163,15 +189,8 @@ impl WarmDiskFile {
         drop(initial_owner);
         block_on(store.delete(&path)).unwrap();
 
-        let owner = Self::build_owner(&store, &shared_file, &log_file, direct_io);
-        let client = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(64 << 20)
-            .with_disk_file(shared_file, 64 << 20)
-            .with_log_file(log_file)
-            .with_direct_io(direct_io)
-            .with_multiprocess_sharing()
-            .build()
-            .unwrap();
+        let owner = Self::build_cache(&store, &shared_file, &log_file);
+        let client = Self::build_cache(&store, &shared_file, &log_file);
         let through_client = client.open_listed(meta);
         let disk = Self {
             through_client,
@@ -202,92 +221,73 @@ impl WarmDiskFile {
         file.sync_all().unwrap();
     }
 
-    fn probe_direct_io(store: &Arc<InMemory>, cache_file: &PathBuf, log_file: &PathBuf) -> bool {
-        let probe = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(16 << 20)
-            .with_disk_file(cache_file, 64 << 20)
-            .with_log_file(log_file)
-            .build();
-        match probe {
-            Ok(cache) => {
-                block_on(cache.shutdown()).unwrap();
-                drop(cache);
-                let _ = std::fs::remove_file(cache_file);
-                let _ = std::fs::remove_file(log_file);
-                true
-            }
-            Err(_) => {
-                let _ = std::fs::remove_file(cache_file);
-                let _ = std::fs::remove_file(log_file);
-                false
-            }
-        }
-    }
-
-    fn build_owner(
-        store: &Arc<InMemory>,
-        cache_file: &PathBuf,
-        log_file: &PathBuf,
-        direct_io: bool,
-    ) -> T4Caching {
-        T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(64 << 20)
-            .with_disk_file(cache_file, 64 << 20)
-            .with_log_file(log_file)
-            .with_direct_io(direct_io)
-            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
-            .with_multiprocess_sharing()
-            .build()
-            .unwrap()
+    fn build_cache(store: &Arc<InMemory>, cache_file: &FsPath, log_file: &FsPath) -> T4Caching {
+        BenchCache::build(
+            T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
+                .with_memory_capacity(64 << 20)
+                .with_disk_file(cache_file, 64 << 20)
+                .with_log_file(log_file)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .with_multiprocess_sharing(),
+        )
     }
 }
 
-struct HotFilePool {
-    fixtures: [HotFile; HOT_RAM_FIXTURES],
-    next: Cell<usize>,
-}
+impl RoundLifecycle for HotFile {}
 
-impl HotFilePool {
-    fn new() -> Self {
-        Self {
-            fixtures: std::array::from_fn(|_| HotFile::new()),
-            next: Cell::new(0),
-        }
-    }
-
-    fn next(&self) -> &HotFile {
-        let index = self.next.get();
-        self.next.set((index + 1) % self.fixtures.len());
-        &self.fixtures[index]
-    }
-}
-
-#[divan::bench(args = READ_BYTES, sample_size = HOT_RAM_SAMPLE_SIZE)]
+#[divan::bench(
+    args = READ_BYTES,
+    sample_count = HOT_RAM_SAMPLE_COUNT,
+    sample_size = HOT_RAM_SAMPLE_SIZE,
+)]
 fn unshared_reads_hot(bencher: Bencher, len: u64) {
-    let pool = HotFilePool::new();
+    let payload = HotFile::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(HOT_RAM_FIXTURES, || HotFile::with_payload(&payload));
     bencher
-        .with_inputs(|| &pool.next().unshared)
-        .bench_local_values(|file| HotFile::read(file, len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| HotFile::read(&lease.fixture().unshared, len));
 }
 
-#[divan::bench(args = READ_BYTES, sample_size = HOT_RAM_SAMPLE_SIZE)]
+#[divan::bench(
+    args = READ_BYTES,
+    sample_count = HOT_RAM_SAMPLE_COUNT,
+    sample_size = HOT_RAM_SAMPLE_SIZE,
+)]
 fn owner_reads_hot(bencher: Bencher, len: u64) {
-    let pool = HotFilePool::new();
+    let payload = HotFile::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(HOT_RAM_FIXTURES, || HotFile::with_payload(&payload));
     bencher
-        .with_inputs(|| &pool.next().through_owner)
-        .bench_local_values(|file| HotFile::read(file, len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| HotFile::read(&lease.fixture().through_owner, len));
 }
 
-#[divan::bench(args = READ_BYTES)]
+#[divan::bench(
+    args = READ_BYTES,
+    sample_count = CLIENT_HOT_SAMPLE_COUNT,
+    sample_size = CLIENT_HOT_SAMPLE_SIZE,
+)]
 fn client_reads_hot(bencher: Bencher, len: u64) {
-    let hot = HotFile::new();
-    bencher.bench_local(|| HotFile::read(&hot.through_client, len));
+    let payload = HotFile::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(CLIENT_HOT_FIXTURES, || HotFile::with_payload(&payload));
+    bencher
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| HotFile::read(&lease.fixture().through_client, len));
 }
 
-#[divan::bench(threads = [4], args = READ_BYTES, sample_size = 32)]
+#[divan::bench(
+    threads = [CLIENT_CONTENDED_THREADS],
+    args = READ_BYTES,
+    sample_count = CLIENT_CONTENDED_SAMPLE_COUNT,
+    sample_size = CLIENT_CONTENDED_SAMPLE_SIZE,
+)]
 fn client_reads_hot_contended(bencher: Bencher, len: u64) {
-    let hot = HotFile::new();
-    bencher.bench(|| HotFile::read(&hot.through_client, len));
+    let payload = HotFile::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(CLIENT_CONTENDED_FIXTURES, || {
+        HotFile::with_payload(&payload)
+    });
+    bencher
+        .with_inputs(|| pool.acquire())
+        .bench_refs(|lease| HotFile::read(&lease.fixture().through_client, len));
 }
 
 #[divan::bench(args = READ_BYTES, sample_size = WARM_DISK_SAMPLE_SIZE)]

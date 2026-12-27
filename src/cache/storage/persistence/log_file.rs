@@ -130,51 +130,10 @@ impl PersistenceLog {
         self.replace_base(kept.unwrap_or(&empty))
     }
 
-    fn write_base_file(&self, base: &LogBase) -> io::Result<(OpenFile, u64)> {
-        self.write_base_file_inner(DiskLog::base(base, &self.layout, self.boot), None, || {})
-            .map_err(BaseWriteError::into_io)
-    }
-
-    fn write_base_file_inner<F: FnOnce()>(
-        &self,
-        encoded: Vec<u8>,
-        expected_target: Option<FileIdentity>,
-        after_rename: F,
-    ) -> Result<(OpenFile, u64), BaseWriteError> {
+    fn temporary_path(&self) -> PathBuf {
         let mut temporary = self.path.as_os_str().to_owned();
         temporary.push(".tmp");
-        let temporary = PathBuf::from(temporary);
-        let file = self
-            .file_system
-            .write_and_open_read_append(&temporary, &encoded)
-            .map_err(BaseWriteError::Io)
-            .and_then(|file| {
-                if let Some(expected) = expected_target {
-                    match self.file_system.file_identity(&self.path) {
-                        Ok(id) if id == expected => {}
-                        Ok(_) => {
-                            return Err(BaseWriteError::DamagedDestination(
-                                "the persistence log pathname changed before publication",
-                            ));
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            return Err(BaseWriteError::DamagedDestination(
-                                "the persistence log pathname was removed before publication",
-                            ));
-                        }
-                        Err(error) => return Err(BaseWriteError::Io(error)),
-                    }
-                }
-                self.file_system
-                    .rename(&temporary, &self.path)
-                    .map_err(BaseWriteError::Io)?;
-                after_rename();
-                Ok(file)
-            });
-        if file.is_err() {
-            let _ = self.file_system.remove(&temporary);
-        }
-        Ok((file?, encoded.len() as u64))
+        temporary.into()
     }
 
     fn known_versions_of(base: &LogBase) -> VersionIdSet {
@@ -187,9 +146,6 @@ impl PersistenceLog {
     }
 
     fn read_exact_len(file: &OpenFile, expected_bytes: u64) -> io::Result<Option<Vec<u8>>> {
-        if file.size()? != expected_bytes {
-            return Ok(None);
-        }
         let len = usize::try_from(expected_bytes)
             .map_err(|_| io::Error::other("log file exceeds usize"))?;
         let mut out = vec![0u8; len];
@@ -212,8 +168,15 @@ impl PersistenceLog {
     }
 
     fn replace_base(&self, base: &LogBase) -> io::Result<()> {
-        let (file, base_bytes) = self.write_base_file(base)?;
-        *self.append.lock().unwrap() = Some(LogAppend::from_base(file, base_bytes, base));
+        let temporary = self.temporary_path();
+        let result = self.prepare_base(base, &temporary).and_then(|append| {
+            self.file_system.rename(&temporary, &self.path)?;
+            Ok(append)
+        });
+        if result.is_err() {
+            let _ = self.file_system.remove(&temporary);
+        }
+        *self.append.lock().unwrap() = Some(result?);
         Ok(())
     }
 
@@ -268,12 +231,92 @@ impl PersistenceLog {
         after_replay: impl FnOnce(),
         after_rename: impl FnOnce(),
     ) -> io::Result<bool> {
-        let mut guard = self.append.lock().unwrap();
-        let Some(append) = guard.as_mut() else {
+        let Some(mut attempt) = self.begin_compaction(paths)? else {
             return Ok(false);
         };
+        let replayed = self.replay_prefix(&mut attempt)?;
+        // Only the disk writer logs `Path` entries; unlogged IDs minted during preparation need
+        // not advance `base.next_id` (Decision 11) and advance replay via `Path` if persisted later.
+        let next_id = replayed.next_id().max(paths.next_id());
+        after_replay();
+        let compacted = LogBase::new(next_id, replayed.into_versions());
+        let prepared = self.prepare_base(&compacted, &attempt.temporary);
+        drop(compacted);
+
+        let mut guard = self.append.lock().unwrap();
+        let append = guard.as_mut().unwrap();
+        let result = self.publish_compaction(append, &attempt, prepared);
+        append.compaction = None;
+        attempt.settled = true;
+        if let Ok(Some(old)) = result {
+            after_rename();
+            drop(guard);
+            drop(old);
+            return Ok(true);
+        }
+        drop(guard);
+        let _ = self.file_system.remove(&attempt.temporary);
+        result.map(|_| false)
+    }
+
+    /// Return the old log so that the caller can drop it outside the append lock.
+    fn publish_compaction(
+        &self,
+        append: &mut LogAppend,
+        attempt: &Compaction<'_>,
+        prepared: io::Result<LogAppend>,
+    ) -> io::Result<Option<LogAppend>> {
         if append.state.is_closed_cleanly() {
-            return Ok(false);
+            return Ok(None);
+        }
+        if append.state == AppendState::Failed {
+            return Err(io::Error::other("The persistence log failed."));
+        }
+        // On failure the live log still owns both pending and flushed frees.
+        let delta = append.compaction.as_ref().unwrap();
+        let result = prepared.and_then(|mut replacement| {
+            delta.apply(&mut replacement)?;
+            Ok(replacement)
+        });
+        match self.file_system.file_identity(&self.path) {
+            Ok(id) if id != attempt.identity => {
+                return Err(self.fail_damaged_log(
+                    append,
+                    "the persistence log pathname changed before publication",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(self.fail_damaged_log(
+                    append,
+                    "the persistence log pathname was removed before publication",
+                ));
+            }
+            Err(_) => return Ok(self.defer_compaction(append)),
+            Ok(_) => {}
+        }
+        let result = result.and_then(|replacement| {
+            self.file_system.rename(&attempt.temporary, &self.path)?;
+            Ok(replacement)
+        });
+        let Ok(replacement) = result else {
+            return Ok(self.defer_compaction(append));
+        };
+        Ok(Some(std::mem::replace(append, replacement)))
+    }
+
+    fn defer_compaction(&self, append: &mut LogAppend) -> Option<LogAppend> {
+        let step = (self.max_log_bytes.get() / 8).max(1 << 20);
+        append.retry_at = append.appended_bytes.saturating_add(step);
+        None
+    }
+
+    fn begin_compaction(&self, paths: &PathTable) -> io::Result<Option<Compaction<'_>>> {
+        let mut guard = self.append.lock().unwrap();
+        let Some(append) = guard.as_mut() else {
+            return Ok(None);
+        };
+        if append.state.is_closed_cleanly() {
+            return Ok(None);
         }
         if append.state == AppendState::Failed {
             return Err(io::Error::other(
@@ -282,25 +325,20 @@ impl PersistenceLog {
         }
         let paths_cap = paths.capacity().get();
         if !append.needs_compaction(self.max_log_bytes.get(), paths_cap) {
-            return Ok(false);
+            return Ok(None);
         }
-        self.rebase_live_log_locked(append, paths, after_replay, after_rename)?;
-        Ok(true)
-    }
-
-    fn rebase_live_log_locked(
-        &self,
-        append: &mut LogAppend,
-        paths: &PathTable,
-        after_replay: impl FnOnce(),
-        after_rename: impl FnOnce(),
-    ) -> io::Result<()> {
         append.write_pending(&self.cache_files)?;
-        let Some(expected_bytes) = append.base_bytes.checked_add(append.appended_bytes) else {
+        let Some(expected) = append.base_bytes.checked_add(append.appended_bytes) else {
             return Err(self.fail_damaged_log(append, "the persistence log byte length overflowed"));
         };
-        let bytes = match Self::read_exact_len(&append.file, expected_bytes) {
-            Ok(Some(bytes)) => bytes,
+        let snapshot = (|| {
+            if append.file.size()? != expected {
+                return Ok(None);
+            }
+            Ok(Some((append.file.identity()?, append.file.try_clone()?)))
+        })();
+        let (identity, reader) = match snapshot {
+            Ok(Some(pair)) => pair,
             Ok(None) => {
                 return Err(self.fail_damaged_log(
                     append,
@@ -312,36 +350,52 @@ impl PersistenceLog {
                 return Err(error);
             }
         };
-        let Some(replayed) = DiskLog::replay_complete(&bytes, &self.layout, self.boot) else {
-            return Err(self.fail_damaged_log(
-                append,
-                "the persistence log could not be replayed completely for compaction",
-            ));
-        };
-        after_replay();
-        let open_identity = match append.file.identity() {
-            Ok(id) => id,
-            Err(error) => {
-                append.mark_failed(&self.cache_files);
-                return Err(error);
-            }
-        };
-        let next_id = replayed.next_id().max(paths.next_id());
-        let compacted = LogBase::new(next_id, replayed.into_versions());
-        let encoded = DiskLog::base(&compacted, &self.layout, self.boot);
-        let (file, base_bytes) =
-            match self.write_base_file_inner(encoded, Some(open_identity), after_rename) {
-                Ok(written) => written,
-                Err(BaseWriteError::DamagedDestination(message)) => {
-                    return Err(self.fail_damaged_log(append, message));
-                }
-                Err(BaseWriteError::Io(error)) => {
+        append.compaction = Some(CompactionDelta::default());
+        Ok(Some(Compaction {
+            log: self,
+            reader,
+            expected,
+            identity,
+            temporary: self.temporary_path(),
+            settled: false,
+        }))
+    }
+
+    fn replay_prefix(&self, attempt: &mut Compaction<'_>) -> io::Result<LogBase> {
+        // Foreground retirement can append beyond the immutable prefix.
+        let replay = Self::read_exact_len(&attempt.reader, attempt.expected).map(|bytes| {
+            bytes.and_then(|bytes| DiskLog::replay_complete(&bytes, &self.layout, self.boot))
+        });
+        match replay {
+            Ok(Some(base)) => Ok(base),
+            result => {
+                let mut guard = self.append.lock().unwrap();
+                let append = guard.as_mut().unwrap();
+                append.compaction = None;
+                attempt.settled = true;
+                if let Err(error) = result {
                     append.mark_failed(&self.cache_files);
+                    drop(guard);
+                    let _ = self.file_system.remove(&attempt.temporary);
                     return Err(error);
                 }
-            };
-        *append = LogAppend::from_base(file, base_bytes, &compacted);
-        Ok(())
+                let err = self.fail_damaged_log(
+                    append,
+                    "the persistence log could not be replayed completely for compaction",
+                );
+                drop(guard);
+                let _ = self.file_system.remove(&attempt.temporary);
+                Err(err)
+            }
+        }
+    }
+
+    fn prepare_base(&self, base: &LogBase, temporary: &Path) -> io::Result<LogAppend> {
+        let encoded = DiskLog::base(base, &self.layout, self.boot);
+        let file = self
+            .file_system
+            .write_and_open_read_append(temporary, &encoded)?;
+        Ok(LogAppend::from_base(file, encoded.len() as u64, base))
     }
 
     #[cfg(all(unix, test, not(feature = "shuttle")))]
@@ -421,18 +475,50 @@ pub(in crate::cache::storage) struct LogChanges<'a> {
     append: MutexGuard<'a, Option<LogAppend>>,
 }
 
-enum BaseWriteError {
-    DamagedDestination(&'static str),
-    Io(io::Error),
+/// Only the disk writer can add paths or blocks. Other threads can only remove them.
+#[derive(Default)]
+struct CompactionDelta {
+    frees: Vec<LogEntry>,
+    retired: Vec<u64>,
 }
 
-impl BaseWriteError {
-    fn into_io(self) -> io::Error {
-        match self {
-            Self::DamagedDestination(message) => {
-                io::Error::new(io::ErrorKind::InvalidData, message)
-            }
-            Self::Io(error) => error,
+impl CompactionDelta {
+    fn apply(&self, replacement: &mut LogAppend) -> io::Result<()> {
+        for id in &self.retired {
+            replacement.known_versions.remove(id);
+        }
+        let per_record = LogAppend::MAX_RECORD_BODY_BYTES / LogEntry::Free(0).encoded_len();
+        for frees in self.frees.chunks(per_record) {
+            let record = DiskLog::record(frees);
+            replacement.file.append(&record)?;
+            replacement.appended_bytes += record.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+struct Compaction<'a> {
+    reader: OpenFile,
+    expected: u64,
+    identity: FileIdentity,
+    log: &'a PersistenceLog,
+    temporary: PathBuf,
+    settled: bool,
+}
+
+impl Drop for Compaction<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let _ = self.log.file_system.remove(&self.temporary);
+        let mut guard = self
+            .log
+            .append
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(append) = guard.as_mut() {
+            append.compaction = None;
         }
     }
 }
@@ -504,8 +590,7 @@ impl LogChanges<'_> {
             && append.accepts_entries()
             && append.known_versions.contains(&version.get())
         {
-            append.pending.push(LogEntry::Free(chunk.index()));
-            append.has_pending_frees = true;
+            append.queue_free(chunk);
         }
     }
 
@@ -591,7 +676,12 @@ impl LogChanges<'_> {
         }
         let mut retired_known = false;
         for id in retired {
-            retired_known |= append.known_versions.remove(&id.get());
+            if append.known_versions.remove(&id.get()) {
+                retired_known = true;
+                if let Some(delta) = &mut append.compaction {
+                    delta.retired.push(id.get());
+                }
+            }
         }
         if !retired_known {
             return Ok(false);
@@ -605,6 +695,7 @@ impl LogChanges<'_> {
         }
         if append.has_pending_frees {
             append.write_pending(cache_files)?;
+            append.retry_at = 0;
         }
         Ok(append.needs_compaction(log.max_log_bytes.get(), paths_cap))
     }
@@ -614,8 +705,7 @@ impl LogChanges<'_> {
         if let Some(append) = self.append.as_mut()
             && append.accepts_entries()
         {
-            append.pending.push(LogEntry::Free(chunk.index()));
-            append.has_pending_frees = true;
+            append.queue_free(chunk);
         }
     }
 }
@@ -748,6 +838,8 @@ struct LogAppend {
     base_paths: BasePaths,
     logged_paths: HashMap<Box<[u8]>, PathStamp>,
     state: AppendState,
+    compaction: Option<CompactionDelta>,
+    retry_at: u64,
 }
 
 impl LogAppend {
@@ -773,11 +865,21 @@ impl LogAppend {
             base_paths,
             logged_paths: HashMap::new(),
             state: AppendState::Active,
+            compaction: None,
+            retry_at: 0,
         }
     }
 
     fn accepts_entries(&self) -> bool {
         self.state.accepts_entries()
+    }
+
+    fn queue_free(&mut self, chunk: ChunkId) {
+        self.pending.push(LogEntry::Free(chunk.index()));
+        self.has_pending_frees = true;
+        if let Some(delta) = &mut self.compaction {
+            delta.frees.push(LogEntry::Free(chunk.index()));
+        }
     }
 
     fn queue_path(&mut self, path: &[u8], e_tag: &str, version: FileVersion) {
@@ -811,6 +913,8 @@ impl LogAppend {
 
     fn needs_compaction(&self, max_log_bytes: u64, paths_capacity: usize) -> bool {
         self.state == AppendState::Active
+            && self.compaction.is_none()
+            && self.appended_bytes >= self.retry_at
             && (self.appended_bytes >= max_log_bytes.max(self.base_bytes)
                 || self.flushed_versions >= self.flushed_version_threshold(paths_capacity)
                 || self.logged_paths.len() > self.logged_paths_limit(paths_capacity))
@@ -908,6 +1012,41 @@ impl LogAppend {
 #[cfg(all(unix, test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_stops_before_a_foreground_retirement_after_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FileSystem::default();
+        let files = [fs
+            .open_cache_file(&dir.path().join("cache"), false)
+            .unwrap()];
+        CacheFileOwner::new([7; 16]).claim(&files).unwrap();
+        let log = PersistenceLog::at(&fs, &dir.path().join("log"), &files, 1)
+            .unwrap()
+            .unwrap()
+            .with_max_log_bytes(NonZeroU64::MIN);
+        log.rebase(None).unwrap();
+        let paths = PathTable::new();
+        let tag = "x".repeat(512);
+        let (version, _) = paths.name(b"a", &tag, 64);
+        let chunk = ChunkId::new(0);
+        let mut changes = log.changes();
+        changes.path(b"a", &tag, version);
+        changes.add(BlockKey::new(version.id(), 0), chunk);
+        changes.flush().unwrap();
+        drop(changes);
+
+        let mut attempt = log.begin_compaction(&paths).unwrap().unwrap();
+        let mut changes = log.changes();
+        changes.free(version.id(), chunk);
+        changes.retire_versions(&paths, &[version.id()]).unwrap();
+        drop(changes);
+        assert!(attempt.reader.size().unwrap() > attempt.expected);
+        assert!(log.replay().unwrap().versions().is_empty());
+        let prefix = log.replay_prefix(&mut attempt).unwrap();
+        assert_eq!(prefix.versions().len(), 1);
+        assert_eq!(prefix.versions()[0].blocks(), &[(0, chunk)]);
+    }
 
     #[test]
     fn scoped_retirement_tracks_base_and_pending_versions() {

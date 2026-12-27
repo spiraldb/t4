@@ -8,7 +8,7 @@ use crate::cache::storage::memory::{MemoryChunkReader, MemoryChunkWriter};
 use crate::io::error::Result;
 
 #[cfg(all(test, feature = "shuttle"))]
-use crate::cache::{ChunkId, storage::disk::DiskChunkWriter};
+use crate::cache::ChunkId;
 
 use super::Tiers;
 use super::disk_writer::VictimEnqueue;
@@ -71,16 +71,6 @@ impl Drop for PickedVictims<'_> {
 }
 
 impl Tiers {
-    /// Evicts nothing if the tier takes no block: a freed chunk keeps its room in the file.
-    #[cfg(all(test, feature = "shuttle"))]
-    pub(super) fn allocate_disk(&self) -> Option<DiskChunkWriter<'_>> {
-        let files = &self.disk.as_ref()?.files;
-        if !files.takes_a_block() {
-            return None;
-        }
-        self.allocate_disk_chunk(files)
-    }
-
     #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn evict_from_disk(&self, chunk: ChunkId) -> bool {
         let Some(victim) = self.disk().files.pin_chunk_for_eviction(chunk) else {
@@ -90,6 +80,7 @@ impl Tiers {
     }
 
     pub(super) fn allocate_memory(&self) -> Option<MemoryChunkWriter<'_>> {
+        let mut queued_or_full = false;
         for _ in 0..Self::EVICTION_ROUNDS {
             if let Some(writer) = self.memory.allocate() {
                 return Some(writer);
@@ -100,20 +91,29 @@ impl Tiers {
                 remaining: self.placement.pick_memory_victims(batch).into_iter(),
             };
             if victims.remaining.as_slice().is_empty() {
-                return None;
+                break;
             }
             if !self.evict_memory_victims(victims) {
+                queued_or_full = true;
                 break;
             }
         }
-        self.memory.allocate()
+        let writer = self.memory.allocate();
+        // Flush any parked partial batch once eviction can queue no further victims toward a full batch.
+        if writer.is_none()
+            && !queued_or_full
+            && let Some(disk) = &self.disk
+        {
+            disk.request_partial_flush();
+        }
+        writer
     }
 
-    /// Checks that the disk tier exists, is open, and every drive retains headroom for a block.
-    pub(super) fn takes_disk_block(&self) -> bool {
+    /// Checks that the disk tier exists, is open, and can take or overwrite `len` bytes.
+    pub(super) fn takes_disk_block(&self, len: u32) -> bool {
         self.disk
             .as_ref()
-            .is_some_and(|disk| disk.files.takes_a_block())
+            .is_some_and(|disk| disk.files.takes_a_block(len))
     }
 
     /// Retry if this round freed a chunk or found only stale policy bits.
@@ -129,8 +129,9 @@ impl Tiers {
             let Some(held) = self.memory.pin_for_eviction(selection.chunk()) else {
                 continue;
             };
+            let len = held.write_len();
             let victim = victims.memory.victim(held.chunk(), held.block());
-            if disk.files.takes_a_block()
+            if disk.files.takes_a_block(len)
                 && disk
                     .files
                     .can_persist_version(&self.paths, held.block().file_version())
@@ -141,7 +142,7 @@ impl Tiers {
                         victim.resolved();
                         continue;
                     }
-                    VictimEnqueue::Full if disk.files.takes_a_block() => {
+                    VictimEnqueue::Full if disk.files.takes_a_block(len) => {
                         returned_full = true;
                         victim.keep_in_memory();
                         continue;
@@ -439,6 +440,120 @@ mod tests {
             assert_eq!(waiter.join().unwrap(), vec![0x7E; 4096]);
             drop(held_reader);
         });
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn exhausted_memory_flushes_new_and_previously_queued_victims() {
+        use crate::io::io_worker::IoWorker;
+
+        for parked in [3, 4] {
+            crate::io::test_schedule::TestSchedule::once(move || {
+                let file = FileSystem::default()
+                    .open_cache_file(Path::new("partial"), false)
+                    .unwrap();
+                let pause = file.pausing_next_write();
+                let count = NonZeroU32::new(16).unwrap();
+                let io = IoWorker::new(count, vec![file]).unwrap();
+                let disk = CacheFiles::on(io, NonZeroU32::MIN, count.get()).unwrap();
+                let policy = Arc::new(ClockPolicy::new(count, Some(count)));
+                let cache = ObjectCache::new(count, disk, policy.clone()).unwrap();
+                let tiers = &cache.tiers;
+                let held: Vec<_> = (0..12).map(|_| tiers.memory.allocate().unwrap()).collect();
+                let object = cache.resolve(b"a", Some("v1"), 4 * BLOCK_SIZE_U64).unwrap();
+                let key = |index| BlockKey::new(object.version().id(), index);
+                for index in 0..4 {
+                    tiers.publish_memory(
+                        &tiers.memory.allocate().unwrap().publish(key(index)),
+                        None,
+                    );
+                }
+                let victims = policy.pick_memory_victims(parked);
+                assert_eq!(victims.len(), parked);
+                for victim in victims {
+                    let reader = tiers.memory.pin_for_eviction(victim.chunk()).unwrap();
+                    assert!(tiers.disk().enqueue(reader.chunk(), reader.block()));
+                }
+                if parked == 3 {
+                    // Enqueuing the 4th victim stays parked below the 16-block batch threshold.
+                    assert!(tiers.allocate_memory().is_none());
+                    assert_eq!(tiers.memory.free_count(), 0);
+                }
+                // Once no further victims remain to enqueue, `allocate_memory` flushes the partial batch.
+                assert!(tiers.allocate_memory().is_none());
+                // The idle helper requests a flush itself. Observe the write first.
+                pause.wait_until_started();
+                pause.resume();
+                cache.wait_for_disk_writes();
+                assert_eq!(tiers.memory.free_count(), 4);
+                for index in 0..4 {
+                    assert!(matches!(
+                        tiers.blocks.get(key(index)),
+                        Some(Location::Disk(_))
+                    ));
+                }
+                assert!(tiers.allocate_memory().is_some());
+                drop(held);
+                cache.check_at_rest().unwrap();
+            });
+        }
+    }
+
+    #[cfg(all(feature = "simulation", not(feature = "shuttle")))]
+    #[test]
+    fn simulated_exhausted_memory_flushes_parked_partial_victims() {
+        for manual in [true, false] {
+            let sim = if manual {
+                crate::sim::Simulation::manual(7)
+            } else {
+                crate::sim::Simulation::new(7)
+            };
+            let count = NonZeroU32::new(16).unwrap();
+            let disk_file = DiskFile::new("partial.cache".into(), 16 * BLOCK_SIZE_U64);
+            let disk =
+                CacheFiles::open(&sim.file_system(), &[disk_file], None, count, false).unwrap();
+            let policy = Arc::new(ClockPolicy::new(count, Some(count)));
+            let epoch = sim.core().process_epoch();
+            let cache = ObjectCache::open(
+                count,
+                Some(disk),
+                policy,
+                None,
+                crate::io::time::Clock::default(),
+                Some((sim.clone(), epoch)),
+            )
+            .unwrap();
+            let tiers = &cache.tiers;
+
+            let held: Vec<_> = (0..12).map(|_| tiers.memory.allocate().unwrap()).collect();
+            let object = cache.resolve(b"a", Some("v1"), 4 * BLOCK_SIZE_U64).unwrap();
+            let key = |index| BlockKey::new(object.version().id(), index);
+            for index in 0..4 {
+                tiers.publish_memory(&tiers.memory.allocate().unwrap().publish(key(index)), None);
+            }
+            // First four failed allocations each park one victim below the 16-block batch threshold.
+            for _ in 0..4 {
+                assert!(tiers.allocate_memory().is_none());
+                assert!(!sim.has_pending_work());
+            }
+            // Fifth failed allocation finds zero remaining victims and wakes the partial batch.
+            assert!(tiers.allocate_memory().is_none());
+            if manual {
+                assert!(sim.has_pending_work());
+                sim.run_until_idle();
+            } else {
+                assert!(!sim.has_pending_work());
+            }
+            assert_eq!(tiers.memory.free_count(), 4);
+            for index in 0..4 {
+                assert!(matches!(
+                    tiers.blocks.get(key(index)),
+                    Some(Location::Disk(_))
+                ));
+            }
+            assert!(tiers.allocate_memory().is_some());
+            drop(held);
+        }
     }
 
     #[cfg(feature = "shuttle")]

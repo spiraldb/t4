@@ -515,6 +515,7 @@ struct ClientRetirements {
     capacity: usize,
     overflowed_at_gen: Option<u64>,
     paths: HashMap<Box<[u8]>, (u64, protocol::OwnedPathRetirement)>,
+    // Latest queued retirement, even when the outbox coalesces paths.
     generation: u64,
     flushed: Option<RetirementReceipt>,
     confirmed: Option<RetirementReceipt>,
@@ -652,14 +653,12 @@ impl ClientRetirements {
             return;
         }
         self.confirmed = Some(receipt);
-        if self
-            .overflowed_at_gen
-            .is_some_and(|at| at <= receipt.generation)
-        {
-            self.overflowed_at_gen = None;
+        if receipt.generation >= self.generation {
+            self.clear();
+        } else if self.overflowed_at_gen.is_none() {
+            self.paths
+                .retain(|_, (generation, _)| *generation > receipt.generation);
         }
-        self.paths
-            .retain(|_, (generation, _)| *generation > receipt.generation);
     }
 
     fn flush_to_local(&self, store: &InProcessCacheStore) {
@@ -854,6 +853,29 @@ mod retirement_unit_tests {
             assert!(replayed.windows(1).any(|w| w == b"b"));
             retirements.confirm(receipt);
             assert!(retirements.is_empty());
+        });
+    }
+
+    #[test]
+    fn partial_receipts_preserve_forget_all_until_the_latest_generation() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let retirements = ClientRetirements::new(1);
+            let mut pending = retirements.lock().unwrap();
+            pending.record_path(b"a", PathRetirement::All).unwrap();
+            let first = pending.flush_pending_to(1, |_| {}).unwrap();
+            pending.record_path(b"b", PathRetirement::All).unwrap();
+            let overflow = pending.flush_pending_to(1, |_| {}).unwrap();
+            pending.record_path(b"c", PathRetirement::All).unwrap();
+            let latest = pending.flush_pending_to(1, |_| {}).unwrap();
+            for receipt in [first, overflow] {
+                pending.confirm(receipt);
+                assert_eq!(
+                    pending.replay_since(0),
+                    protocol::ClientFrame::ForgetAllPaths.encode()
+                );
+            }
+            pending.confirm(latest);
+            assert!(pending.is_empty());
         });
     }
 

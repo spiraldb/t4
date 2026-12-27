@@ -4,9 +4,14 @@ use super::super::publication::{PinnedBlock, Victim};
 use super::{LandedBlock, PendingWrite, Tiers};
 use crate::cache::BlockKey;
 use crate::cache::policy::{PlacementPolicy, Tier};
-use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
+use crate::cache::storage::disk::{
+    CacheFiles, DiskBatchHeadroom, DiskChunkReader, DiskChunkWriter,
+};
 use crate::cache::storage::index::BlockTable;
-use crate::cache::storage::memory::MemoryChunkReader;
+use crate::cache::storage::memory::{MemoryChunkReader, MemoryPool};
+use crate::io::aligned_buf::AlignedBuf;
+use crate::io::io_task::PageWrite;
+use crate::io::sync::Arc;
 
 impl Tiers {
     pub(in crate::cache::storage::cache_store) async fn write_disk_batch(
@@ -38,29 +43,28 @@ impl Tiers {
             };
             if !files.can_persist_version(&self.paths, moving.block().file_version())
                 || files.is_closed()
-                || !headroom.has_free_space()
             {
                 self.discard_unwritten(moving);
                 continue;
             }
-            let Some(writer) = self.allocate_disk_chunk(files) else {
-                // A reader or another write can hold the last disk chunk.
-                // Only a successful batch can return this victim to CLOCK.
+            let len = moving.write_len();
+            let can_allocate = headroom.can_allocate();
+            let Some(writer) = self.allocate_disk_chunk_for_write(files, &mut headroom, len) else {
                 match moving {
-                    DiskMove::Victim { victim, .. } => deferred.push(victim),
-                    DiskMove::Landed(landed) => self.leave_uncached(landed),
+                    DiskMove::Victim { victim, .. } if can_allocate => deferred.push(victim),
+                    other => self.discard_unwritten(other),
                 }
                 continue;
             };
-            if !headroom.try_reserve(writer.position().file()) {
-                drop(writer);
-                self.discard_unwritten(moving);
-                continue;
-            }
-            moves.push((moving, writer));
+            let hold = files.hold_chunk_for_write(&writer);
+            let buf = moving.write_buffer(&self.memory, hold);
+            debug_assert_eq!(len, buf.len_u32());
+            headroom.reserve_selected_chunk(writer.chunk(), len);
+            moves.push((moving, writer, buf, len));
         }
-        let discard_all = |moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>)>| {
-            for (moving, writer) in moves {
+        let discard_all = |moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>, AlignedBuf, u32)>| {
+            for (moving, writer, buf, _) in moves {
+                drop(buf);
                 drop(writer);
                 self.discard_unwritten(moving);
             }
@@ -68,7 +72,7 @@ impl Tiers {
         // On unwind the log guard must drop before a retired victim calls the policy.
         let mut retired = Vec::new();
         let flushed = files.flush_batch_paths(&self.paths, |ensure_path| {
-            retired.extend(moves.extract_if(.., |(moving, _)| {
+            retired.extend(moves.extract_if(.., |(moving, _, _, _)| {
                 !ensure_path(moving.block().file_version())
             }));
         });
@@ -81,32 +85,29 @@ impl Tiers {
             }
             return;
         }
-        let write_ok = if moves.is_empty() {
+        let (moves, writes): (Vec<_>, Vec<_>) = moves
+            .into_iter()
+            .map(|(moving, writer, buf, len)| {
+                let at = writer.position();
+                ((moving, writer, len), PageWrite { buf, at })
+            })
+            .unzip();
+        let write_ok = if writes.is_empty() {
             true
         } else {
-            let writes = moves
-                .iter()
-                .map(|(moving, writer)| {
-                    let hold = files.hold_chunk_for_write(writer);
-                    let buf = match moving {
-                        DiskMove::Victim { reader, .. } => {
-                            reader.lend_for_write(&self.memory, hold)
-                        }
-                        DiskMove::Landed(landed) => landed.write_buffer(hold),
-                    };
-                    crate::io::io_task::PageWrite {
-                        buf,
-                        at: writer.position(),
-                    }
-                })
-                .collect();
             headroom.mark_writes_submitted();
             files.write_batch(writes).await.is_ok()
         };
         drop(headroom);
         if !write_ok {
-            discard_all(moves);
+            for (moving, writer, _) in moves {
+                drop(writer);
+                self.discard_unwritten(moving);
+            }
         } else if !moves.is_empty() {
+            for (_, writer, len) in &moves {
+                files.record_write(writer.chunk(), *len);
+            }
             self.publish_disk_moves(moves);
         }
         files.compact_log_if_needed(&self.paths);
@@ -119,7 +120,69 @@ impl Tiers {
         }
     }
 
-    fn publish_disk_moves(&self, moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>)>) {
+    /// Evicts nothing if the tier takes no block: a freed chunk keeps its room in the file.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::cache::storage::cache_store) fn allocate_disk(
+        &self,
+    ) -> Option<DiskChunkWriter<'_>> {
+        let files = &self.disk.as_ref()?.files;
+        let len = crate::cache::BLOCK_SIZE as u32;
+        if !files.takes_a_block(len) {
+            return None;
+        }
+        let mut headroom = files.begin_disk_batch();
+        self.allocate_disk_chunk_for_write(files, &mut headroom, len)
+    }
+
+    fn allocate_disk_chunk_for_write<'a>(
+        &'a self,
+        files: &'a CacheFiles,
+        headroom: &mut DiskBatchHeadroom<'a>,
+        len: u32,
+    ) -> Option<DiskChunkWriter<'a>> {
+        if let Some(writer) = headroom.allocate_free(len) {
+            return Some(writer);
+        }
+        if !headroom.can_place(len) {
+            return None;
+        }
+        // CLOCK forgets each selected chunk. Restore skipped victims after the scan,
+        // outside the log lock, so the next round cannot select them again.
+        let mut skipped = DiskAdmissions {
+            files,
+            blocks: &self.blocks,
+            pending: VecDeque::new(),
+        };
+        let mut selected = None;
+        for _ in 0..Self::EVICTION_ROUNDS {
+            let batch = Self::eviction_batch(files.chunk_count());
+            let mut victims = self.placement.pick_disk_victims(batch);
+            if victims.is_empty() {
+                break;
+            }
+            for chunk in victims.extract_if(.., |chunk| !headroom.can_write(*chunk, len)) {
+                if let Some(reader) = files.pin_chunk_for_eviction(chunk) {
+                    skipped.pending.push_back(reader);
+                }
+            }
+            if !victims.is_empty() {
+                let mut changes = self.changes_guard();
+                for chunk in victims {
+                    if let Some(victim) = files.pin_chunk_for_eviction(chunk) {
+                        self.evict_disk_reader_locked(victim, &mut changes);
+                    }
+                }
+            }
+            if let Some(writer) = headroom.allocate_free(len) {
+                selected = Some(writer);
+                break;
+            }
+        }
+        skipped.finish(&*self.placement);
+        selected
+    }
+
+    fn publish_disk_moves(&self, moves: Vec<(DiskMove<'_>, DiskChunkWriter<'_>, u32)>) {
         let mut admitted = DiskAdmissions {
             files: &self.disk().files,
             blocks: &self.blocks,
@@ -129,8 +192,8 @@ impl Tiers {
         // The log guard must drop before unresolved victims call the policy on unwind.
         let mut pending = moves.into_iter();
         let mut moving;
-        let mut changes = self.log_changes();
-        for (next, writer) in &mut pending {
+        let mut changes = self.changes_guard();
+        for (next, writer, _) in &mut pending {
             moving = next;
             let block = moving.block();
             let on_disk = writer.publish(block);
@@ -138,8 +201,7 @@ impl Tiers {
                 DiskMove::Victim { reader, .. } => Some(PinnedBlock::Memory(reader)),
                 DiskMove::Landed(_) => None,
             };
-            let published =
-                self.publish_block(PinnedBlock::Disk(&on_disk), source, changes.as_mut());
+            let published = self.publish_block(PinnedBlock::Disk(&on_disk, &mut changes), source);
             if published {
                 admitted.pending.push_back(on_disk);
             }
@@ -190,9 +252,9 @@ impl DiskAdmissions<'_> {
 impl Drop for DiskAdmissions<'_> {
     fn drop(&mut self) {
         if !self.pending.is_empty() {
-            let mut changes = self.files.log_changes();
+            let mut changes = self.files.changes_guard();
             for reader in self.pending.drain(..) {
-                PinnedBlock::Disk(&reader).evict(self.blocks, changes.as_mut());
+                PinnedBlock::Disk(&reader, &mut changes).evict(self.blocks);
             }
         }
     }
@@ -207,6 +269,24 @@ enum DiskMove<'c> {
 }
 
 impl DiskMove<'_> {
+    fn write_len(&self) -> u32 {
+        match self {
+            Self::Victim { reader, .. } => reader.write_len(),
+            Self::Landed(landed) => landed.write_len(),
+        }
+    }
+
+    fn write_buffer(
+        &self,
+        memory: &Arc<MemoryPool>,
+        hold: impl std::any::Any + Send + Sync,
+    ) -> AlignedBuf {
+        match self {
+            Self::Victim { reader, .. } => reader.lend_for_write(memory, hold),
+            Self::Landed(landed) => landed.write_buffer(hold),
+        }
+    }
+
     fn block(&self) -> BlockKey {
         match self {
             Self::Victim { reader, .. } => reader.block(),

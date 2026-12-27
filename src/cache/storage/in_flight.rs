@@ -138,22 +138,52 @@ impl WakerSlots {
     }
 }
 
+#[repr(align(64))]
 #[derive(Debug, Default)]
+struct FetchShard(Mutex<HashMap<u64, Arc<BlockFetch>>>);
+
+impl FetchShard {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, Arc<BlockFetch>>> {
+        // Each change is one insert or remove. A panic leaves the map whole.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug)]
 pub(in crate::cache) struct InFlight {
-    fetches: Mutex<HashMap<u64, Arc<BlockFetch>>>,
+    shards: [FetchShard; Self::SHARDS],
+}
+
+impl Default for InFlight {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| FetchShard::default()),
+        }
+    }
 }
 
 impl InFlight {
+    const SHARDS: usize = 64;
+    const SHARD_SHIFT: u32 = u64::BITS - Self::SHARDS.trailing_zeros();
+
     #[cfg(all(test, any(unix, not(feature = "shuttle"))))]
     pub(in crate::cache) fn waiting_reads(&self) -> usize {
-        self.fetches()
-            .values()
-            .map(|fetch| fetch.state().waiters.len())
+        self.shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .lock()
+                    .values()
+                    .map(|fetch| fetch.state().waiters.len())
+                    .sum::<usize>()
+            })
             .sum()
     }
 
     pub(in crate::cache) fn get(&self, key: BlockKey) -> Option<Arc<BlockFetch>> {
-        Self::live(&self.fetches(), key).cloned()
+        Self::live(&self.shard(key).lock(), key).cloned()
     }
 
     pub(in crate::cache) fn claim(
@@ -161,7 +191,7 @@ impl InFlight {
         key: BlockKey,
         admit: Admit,
     ) -> Result<FetchClaim, Arc<BlockFetch>> {
-        let mut fetches = self.fetches();
+        let mut fetches = self.shard(key).lock();
         if let Some(fetch) = Self::live(&fetches, key) {
             return Err(Arc::clone(fetch));
         }
@@ -204,7 +234,7 @@ impl InFlight {
 
     #[cfg(any(test, feature = "__fuzz"))]
     pub(in crate::cache) fn is_empty(&self) -> bool {
-        self.fetches().is_empty()
+        self.shards.iter().all(|shard| shard.lock().is_empty())
     }
 
     /// An ended fetch stays until its thread removes it; a read must not wait on it. A landed one
@@ -217,7 +247,7 @@ impl InFlight {
 
     /// A new fetch may have replaced this ended one.
     fn remove(&self, fetch: &Arc<BlockFetch>) {
-        let mut fetches = self.fetches();
+        let mut fetches = self.shard(fetch.key).lock();
         if fetches
             .get(&fetch.key.packed())
             .is_some_and(|in_flight| Arc::ptr_eq(in_flight, fetch))
@@ -226,11 +256,10 @@ impl InFlight {
         }
     }
 
-    fn fetches(&self) -> MutexGuard<'_, HashMap<u64, Arc<BlockFetch>>> {
-        // Each change is one insert or remove: a panic leaves the map whole.
-        self.fetches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn shard(&self, key: BlockKey) -> &FetchShard {
+        // The high six product bits depend on both the file version and the block index.
+        let hash = key.packed().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &self.shards[(hash >> Self::SHARD_SHIFT) as usize]
     }
 }
 
@@ -252,10 +281,12 @@ struct FetchState {
 
 impl FetchState {
     fn ready_end(&self) -> Option<FetchEnd> {
-        if let Some(ended) = &self.ended {
-            Some(ended.clone())
-        } else {
-            self.landed.as_ref().cloned().map(FetchEnd::Passed)
+        match (&self.landed, &self.ended) {
+            (
+                Some(bytes),
+                None | Some(FetchEnd::Cached(Location::Disk(_)) | FetchEnd::Abandoned),
+            ) => Some(FetchEnd::Passed(bytes.clone())),
+            (_, ended) => ended.clone(),
         }
     }
 }
@@ -530,33 +561,40 @@ impl<T: Unpin> Future for WaitBatch<'_, T> {
         if this.entries.is_empty() {
             return Poll::Ready(Vec::new());
         }
-        // Sample the clock before polling any waiter so a concurrent clock advance
-        // cannot push an initial or re-armed deadline past the caller's configured wait timeout.
-        let sampled_now = this
-            .timed
-            .as_ref()
-            .and_then(|(_, timer)| timer.sample_clock(this.clock));
-        let mut any_pending = false;
-        let mut made_progress = false;
-        for (_, entry) in &mut this.entries {
-            if let WaitEntry::Pending { fetch, slot } = entry {
-                match fetch.poll_ended_slot(slot, cx) {
-                    Poll::Ready(end) => {
-                        *entry = WaitEntry::Ready(end);
-                        made_progress = true;
+        let mut expired = false;
+        loop {
+            // Sample the clock before polling any waiter so a concurrent clock advance
+            // cannot push an initial or re-armed deadline past the caller's configured wait timeout.
+            let sampled_now = this
+                .timed
+                .as_ref()
+                .and_then(|(_, timer)| timer.sample_clock(this.clock));
+            let mut any_pending = false;
+            let mut made_progress = false;
+            for (_, entry) in &mut this.entries {
+                if let WaitEntry::Pending { fetch, slot } = entry {
+                    match fetch.poll_ended_slot(slot, cx) {
+                        Poll::Ready(end) => {
+                            *entry = WaitEntry::Ready(end);
+                            made_progress = true;
+                        }
+                        Poll::Pending => any_pending = true,
                     }
-                    Poll::Pending => any_pending = true,
                 }
             }
-        }
-        if any_pending {
+            // A producer can finish inside the timer poll. Only a second pass
+            // without progress permits abandonment of the rest of the batch.
+            if !any_pending || (expired && !made_progress) {
+                break;
+            }
             let Some((timeout, timer)) = &mut this.timed else {
                 return Poll::Pending;
             };
             if made_progress {
                 timer.reset();
             }
-            if !timer.poll_expired(*timeout, this.clock, sampled_now, cx) {
+            expired = timer.poll_expired(*timeout, this.clock, sampled_now, cx);
+            if !expired {
                 return Poll::Pending;
             }
         }
@@ -690,6 +728,67 @@ mod tests {
             assert!(
                 in_flight.claim(key(0), Admit::Memory).is_ok(),
                 "fetched anew"
+            );
+        });
+    }
+
+    #[test]
+    fn joined_waiter_keeps_landed_bytes_after_disk_success_or_failure() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let in_flight = Arc::new(InFlight::default());
+            let bytes = Bytes::from_static(b"downloaded");
+            for location in [Some(Location::Disk(ChunkId::new(3))), None] {
+                let claim = in_flight.claim(key(0), Admit::Disk).unwrap();
+                let fetch = in_flight.claim(key(0), Admit::Memory).unwrap_err();
+                let mut waiter = fetch.ended();
+                assert_eq!((&mut waiter).now_or_never(), None);
+                claim.landed(bytes.clone());
+                claim.ended(location);
+                // Passed serves the waiter directly, without a disk read or a retry GET.
+                assert_eq!(waiter.now_or_never(), Some(FetchEnd::Passed(bytes.clone())));
+                assert!(in_flight.get(key(0)).is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn progress_during_expiry_rearms_the_batch_before_any_abandonment() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let in_flight = Arc::new(InFlight::default());
+            let clock = Clock::default();
+            let sibling = in_flight.claim(key(0), Admit::Memory).unwrap();
+            let last = in_flight.claim(key(1), Admit::Memory).unwrap();
+            let waits = vec![
+                (0, Arc::clone(sibling.fetch())),
+                (1, Arc::clone(last.fetch())),
+            ];
+            let completion = Mutex::new(Some(last));
+            let sleep: Sleep = Arc::new(move |_| {
+                let last = completion.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(last) = last {
+                        last.ended(Some(memory(1)));
+                    } else {
+                        std::future::pending().await
+                    }
+                })
+            });
+            let mut batch = in_flight.wait_batch(
+                waits,
+                Some(Duration::from_secs(1)),
+                Some(WaitTimer::sleep(&sleep)),
+                &clock,
+            );
+            assert_eq!((&mut batch).now_or_never(), None);
+            assert!(in_flight.get(key(0)).is_some());
+            assert_eq!((&mut batch).now_or_never(), None);
+            sibling.ended(Some(memory(0)));
+            assert_eq!(
+                batch.now_or_never(),
+                Some(vec![
+                    (0, FetchEnd::Cached(memory(0))),
+                    (1, FetchEnd::Cached(memory(1))),
+                ])
             );
         });
     }

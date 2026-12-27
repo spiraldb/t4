@@ -315,6 +315,10 @@ impl MemoryChunkReader<'_> {
         }
     }
 
+    pub(in crate::cache::storage) fn write_len(&self) -> u32 {
+        self.inner.table.initialized_len(self.chunk()).get()
+    }
+
     pub(in crate::cache) fn lend_for_write(
         &self,
         pool: &Arc<MemoryPool>,

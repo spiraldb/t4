@@ -240,9 +240,16 @@ fn a_cache_file_takes_room_as_blocks_are_written() {
 }
 
 #[test]
-fn a_drive_short_of_room_takes_no_block_and_evicts_none() {
+fn low_space_rejects_sparse_chunks_but_reuses_warm_extents() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let file_system = FileSystem::default();
+        let b = file_bytes(MIB);
+        {
+            let (cold, _) = disk_admitting_cache(&file_system, 4, u64::MAX);
+            let file = cold.resolve(b"cold", Some("v1"), MIB).unwrap();
+            read_through(&cold, &file, &b, 0..MIB);
+            assert_eq!(location(&cold, &file, 0), None);
+        }
         let a = file_bytes(4 * MIB);
         {
             // A cache with room fills the tier, and keeps it as it drops.
@@ -255,17 +262,20 @@ fn a_drive_short_of_room_takes_no_block_and_evicts_none() {
         let kept = policy.queued(Tier::Disk);
         assert_eq!(kept.len(), 4, "taken back");
 
-        let b = file_bytes(MIB);
-        let other = cache.resolve(b"b", Some("v1"), MIB).unwrap();
-        let (out, _) = read_through(&cache, &other, &b, 0..MIB);
-        assert_eq!(out, b);
-        assert_eq!(location(&cache, &other, 0), None, "not cached");
-        assert_eq!(policy.queued(Tier::Disk), kept, "no victim picked");
-
+        let allocated = file_system.allocated(Path::new("cache")).unwrap();
         let file = cache.resolve(b"a", Some("v1"), 4 * MIB).unwrap();
         let (out, fetches) = read_through(&cache, &file, &a, 0..4 * MIB);
         assert_eq!(out, a);
-        assert_eq!(fetches, Vec::<Range<u64>>::new(), "served from disk");
+        assert!(fetches.is_empty());
+        let other = cache.resolve(b"b", Some("v1"), MIB).unwrap();
+        let (out, _) = read_through(&cache, &other, &b, 0..MIB);
+        assert_eq!(out, b);
+        disk_chunk(&cache, &other, 0);
+        assert!(read_through(&cache, &other, &b, 0..MIB).1.is_empty());
+        assert_eq!(
+            file_system.allocated(Path::new("cache")).unwrap(),
+            allocated
+        );
         cache.check_at_rest().unwrap();
     });
 }
@@ -356,5 +366,212 @@ fn a_batched_memory_tier_scan_lands_overflow_on_disk_without_dropping() {
             assert_eq!(out, *data);
         }
         cache.check_at_rest().unwrap();
+    });
+}
+
+fn seed_short_and_full_chunks(fs: &FileSystem) -> (ChunkId, ChunkId) {
+    let (cold, _) = disk_admitting_cache(fs, 2, 0);
+    let page = crate::PAGE_SIZE_U64;
+    let tail = cold.resolve(b"a", Some("v1"), page).unwrap();
+    let block = cold.resolve(b"b", Some("v1"), MIB).unwrap();
+    read_through(&cold, &tail, &vec![5; page as usize], 0..page);
+    read_through(&cold, &block, &vec![7; MIB as usize], 0..MIB);
+    let chunks = (disk_chunk(&cold, &tail, 0), disk_chunk(&cold, &block, 0));
+    block_on(cold.shutdown()).unwrap();
+    chunks
+}
+
+#[test]
+fn low_space_skips_short_free_chunks_and_preserves_short_victims() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let fs = FileSystem::default();
+        let page = crate::PAGE_SIZE_U64;
+        let small = vec![5; page as usize];
+        let full = vec![7; MIB as usize];
+        let (short, long) = seed_short_and_full_chunks(&fs);
+        assert_eq!(short, ChunkId::new(0));
+        let (warm, policy) = disk_admitting_cache(&fs, 2, u64::MAX);
+        let allocated = fs.allocated(Path::new("cache")).unwrap();
+        assert_eq!(policy.queued(Tier::Disk), [short, long]);
+        let tail = warm.resolve(b"a", Some("v1"), page).unwrap();
+        let incoming = warm.resolve(b"c", Some("v1"), MIB).unwrap();
+        read_through(&warm, &incoming, &full, 0..MIB);
+        assert_eq!(disk_chunk(&warm, &incoming, 0), long);
+        assert_eq!(disk_chunk(&warm, &tail, 0), short);
+        assert!(read_through(&warm, &tail, &small, 0..page).1.is_empty());
+        warm.check_at_rest().unwrap();
+
+        // Hold the only large extent. A full write must leave the tail intact.
+        assert!(warm.tiers.evict_from_disk(long));
+        let held = warm.tiers.disk().files.allocate_chunk().unwrap();
+        assert_eq!(held.chunk(), long);
+        let refused = warm.resolve(b"large", Some("v1"), MIB).unwrap();
+        read_through(&warm, &refused, &full, 0..MIB);
+        assert_eq!(location(&warm, &refused, 0), None);
+        assert_eq!(disk_chunk(&warm, &tail, 0), short);
+        drop(held);
+        assert!(warm.tiers.evict_from_disk(short));
+        // The bitmap offers chunk zero first. Only chunk one fits the full block.
+        let next = warm.resolve(b"d", Some("v1"), MIB).unwrap();
+        read_through(&warm, &next, &full, 0..MIB);
+        assert_eq!(disk_chunk(&warm, &next, 0), long);
+        assert_eq!(warm.tiers.disk().files.free_chunk_count(), 1);
+        let last = warm.resolve(b"e", Some("v1"), page).unwrap();
+        read_through(&warm, &last, &small, 0..page);
+        assert_eq!(disk_chunk(&warm, &last, 0), short);
+        assert_eq!(fs.allocated(Path::new("cache")).unwrap(), allocated);
+        warm.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn a_short_move_reuses_the_chunk_that_a_full_move_skipped_in_the_same_batch() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let fs = FileSystem::default();
+        let page = crate::PAGE_SIZE_U64;
+        let (short, long) = seed_short_and_full_chunks(&fs);
+        let disk = CacheFiles::open(
+            &fs,
+            &[DiskFile::new("cache".into(), 2 * MIB)],
+            Some(Path::new("cache.log")),
+            NonZeroU32::new(8).unwrap(),
+            true,
+        )
+        .unwrap()
+        .keeping_free(u64::MAX);
+        let clock = Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::new(2)));
+        let warm = ObjectCache::new(NonZeroU32::MIN, disk, clock).unwrap();
+        assert!(warm.tiers.evict_from_disk(short));
+        let allocated = fs.allocated(Path::new("cache")).unwrap();
+        let incoming = warm.resolve(b"c", Some("v1"), MIB + page).unwrap();
+        let data = file_bytes(MIB + page);
+        let landed = |index, bytes: &[u8]| {
+            let mut pages =
+                crate::cache::read_output::ReadOutput::new_zeroed_padding(0..bytes.len() as u64)
+                    .unwrap();
+            pages.copy_in(0, bytes);
+            disk_writer::PendingWrite::Landed(
+                disk_writer::LandedBlock::new(key(&incoming, index), pages, None).unwrap(),
+            )
+        };
+        block_on(warm.tiers.write_disk_batch(vec![
+            landed(0, &data[..MIB as usize]),
+            landed(1, &data[MIB as usize..]),
+        ]));
+        assert_eq!(disk_chunk(&warm, &incoming, 0), long);
+        assert_eq!(disk_chunk(&warm, &incoming, 1), short);
+        let (out, fetches) = read_through(&warm, &incoming, &data, 0..MIB + page);
+        assert!(fetches.is_empty());
+        assert_eq!(out, data);
+        assert_eq!(fs.allocated(Path::new("cache")).unwrap(), allocated);
+        warm.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn short_disk_extent_below_reserve_keeps_full_ram_admission_rate() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let fs = FileSystem::default();
+        let page = crate::PAGE_SIZE_U64;
+        {
+            let (cold, _) = disk_admitting_cache(&fs, 2, 0);
+            let tail = cold.resolve(b"tail", Some("v1"), page).unwrap();
+            read_through(&cold, &tail, &vec![3; page as usize], 0..page);
+            disk_chunk(&cold, &tail, 0);
+            block_on(cold.shutdown()).unwrap();
+        }
+        let disk = CacheFiles::open(
+            &fs,
+            &[DiskFile::new("cache".into(), 2 * MIB)],
+            Some(Path::new("cache.log")),
+            NonZeroU32::new(8).unwrap(),
+            true,
+        )
+        .unwrap()
+        .keeping_free(u64::MAX);
+        let clock = Arc::new(ClockPolicy::new(NonZeroU32::MIN, NonZeroU32::new(2)));
+        let warm = ObjectCache::new(NonZeroU32::MIN, disk, clock).unwrap();
+        let allocated = fs.allocated(Path::new("cache")).unwrap();
+
+        // With 1 RAM chunk and only a 4 KiB disk extent below the reserve, every 1 MiB miss must
+        // evict synchronously in RAM and remain cached on its immediate re-read.
+        for index in 0..8u8 {
+            let name = format!("ram-{index}");
+            let file = warm.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
+            let data = vec![index; MIB as usize];
+            let (out, fetches) = read_through(&warm, &file, &data, 0..MIB);
+            assert_eq!(out, data);
+            assert_eq!(fetches, [0..MIB]);
+            assert!(
+                matches!(location(&warm, &file, 0), Some(Location::Memory(_))),
+                "miss {index} must stay cached in RAM"
+            );
+            assert!(read_through(&warm, &file, &data, 0..MIB).1.is_empty());
+        }
+        assert_eq!(fs.allocated(Path::new("cache")).unwrap(), allocated);
+        warm.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn pinned_full_extent_below_reserve_discards_ram_victims_without_scanning_sparse_tier() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let fs = FileSystem::default();
+        let sparse_chunks = 512u32;
+        {
+            let (cold, _) = disk_admitting_cache(&fs, sparse_chunks, 0);
+            let seed = cold.resolve(b"seed", Some("v1"), MIB).unwrap();
+            read_through(&cold, &seed, &vec![9; MIB as usize], 0..MIB);
+            disk_chunk(&cold, &seed, 0);
+            block_on(cold.shutdown()).unwrap();
+        }
+        let disk = CacheFiles::open(
+            &fs,
+            &[DiskFile::new(
+                "cache".into(),
+                u64::from(sparse_chunks) * MIB,
+            )],
+            Some(Path::new("cache.log")),
+            NonZeroU32::new(8).unwrap(),
+            true,
+        )
+        .unwrap()
+        .keeping_free(u64::MAX);
+        let clock = Arc::new(ClockPolicy::new(
+            NonZeroU32::MIN,
+            NonZeroU32::new(sparse_chunks),
+        ));
+        let warm = ObjectCache::new(NonZeroU32::MIN, disk, clock).unwrap();
+        let seed = warm.resolve(b"seed", Some("v1"), MIB).unwrap();
+        let seed_chunk = disk_chunk(&warm, &seed, 0);
+        // Pin the lone 1 MiB warm chunk so `max_overwrite == 1 MiB` enters `allocate_disk_chunk_for_write`,
+        // finds zero evictable fitting chunks, and reaches the `!can_allocate` discard path.
+        let held = warm
+            .tiers
+            .disk()
+            .files
+            .pin_chunk_for_eviction(seed_chunk)
+            .unwrap();
+        let allocated = fs.allocated(Path::new("cache")).unwrap();
+
+        for index in 0..6u8 {
+            let name = format!("stream-{index}");
+            let file = warm.resolve(name.as_bytes(), Some("v1"), MIB).unwrap();
+            let data = vec![index.wrapping_add(10); MIB as usize];
+            let (out, _) = read_through(&warm, &file, &data, 0..MIB);
+            assert_eq!(out, data);
+            warm.wait_for_disk_writes();
+        }
+        // After the writer drains, the lone RAM chunk must be available for a fresh 1 MiB block.
+        let fresh = warm.resolve(b"fresh", Some("v1"), MIB).unwrap();
+        let fresh_data = vec![0x77; MIB as usize];
+        read_through(&warm, &fresh, &fresh_data, 0..MIB);
+        assert!(matches!(
+            location(&warm, &fresh, 0),
+            Some(Location::Memory(_))
+        ));
+        drop(held);
+        assert_eq!(fs.allocated(Path::new("cache")).unwrap(), allocated);
+        warm.check_at_rest().unwrap();
     });
 }

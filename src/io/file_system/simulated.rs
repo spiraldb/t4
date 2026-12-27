@@ -90,6 +90,13 @@ impl FileSystem {
         path: &Path,
         bytes: &[u8],
     ) -> io::Result<OpenFile> {
+        #[cfg(all(test, feature = "shuttle"))]
+        {
+            let pause = self.disk().paused_paths.remove(path);
+            if let Some(pause) = pause {
+                pause.wait();
+            }
+        }
         let now = self.now();
         let mut disk = self.disk();
         #[cfg(all(test, feature = "shuttle"))]
@@ -148,11 +155,18 @@ impl FileSystem {
     }
 
     #[cfg(all(test, feature = "shuttle"))]
+    pub(crate) fn pausing_next_write_to(&self, path: &Path) -> WritePause {
+        let (paused, pause) = PausedWrite::pair();
+        self.disk().paused_paths.insert(path.to_owned(), paused);
+        pause
+    }
+
+    #[cfg(all(test, feature = "shuttle"))]
     pub(crate) fn fail_writes_to(&self, path: &Path) {
         self.disk().fail_writes_to.insert(path.to_owned());
     }
 
-    #[cfg(all(unix, test, feature = "object-store", feature = "shuttle"))]
+    #[cfg(all(test, feature = "shuttle"))]
     pub(crate) fn allow_writes_to(&self, path: &Path) {
         self.disk().fail_writes_to.remove(path);
     }
@@ -258,6 +272,8 @@ pub(crate) struct InMemoryDisk {
     #[cfg(feature = "simulation")]
     free_space_overrides: BTreeMap<u64, u64>,
     #[cfg(all(test, feature = "shuttle"))]
+    paused_paths: BTreeMap<PathBuf, PausedWrite>,
+    #[cfg(all(test, feature = "shuttle"))]
     fail_writes_to: BTreeSet<PathBuf>,
     #[cfg(all(test, feature = "shuttle"))]
     fail_data_inodes: BTreeSet<u64>,
@@ -291,6 +307,8 @@ impl InMemoryDisk {
             prefix_devices: BTreeMap::new(),
             #[cfg(feature = "simulation")]
             free_space_overrides: BTreeMap::new(),
+            #[cfg(all(test, feature = "shuttle"))]
+            paused_paths: BTreeMap::new(),
             #[cfg(all(test, feature = "shuttle"))]
             fail_writes_to: BTreeSet::new(),
             #[cfg(all(test, feature = "shuttle"))]
@@ -724,6 +742,10 @@ impl OpenFile {
         Some(self.0.file_system.disk().inode(self.0.inode).created)
     }
 
+    pub(crate) fn overwrites_allocate_blocks(&self) -> bool {
+        false
+    }
+
     pub(crate) fn free_bytes(&self) -> io::Result<u64> {
         let disk = self.0.file_system.disk();
         let device = disk.inode(self.0.inode).device;
@@ -846,18 +868,13 @@ impl OpenFile {
     /// The next `write_at` waits, before it lands, until the test resumes it.
     #[cfg(all(test, feature = "shuttle"))]
     pub(crate) fn pausing_next_write(&self) -> WritePause {
-        let (announce, started) = crate::io::sync::mpsc::channel();
-        let (release, resume) = crate::io::sync::mpsc::channel();
-        let paused = PausedWrite {
-            started: announce,
-            release: resume,
-        };
+        let (paused, pause) = PausedWrite::pair();
         *self
             .0
             .paused_write
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(paused);
-        WritePause { started, release }
+        pause
     }
 }
 
@@ -920,8 +937,7 @@ impl OpenDescription {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(paused) = paused {
-            paused.started.send(()).unwrap();
-            paused.release.recv().unwrap();
+            paused.wait();
         }
     }
 }
@@ -1049,6 +1065,24 @@ impl SparsePages {
 struct PausedWrite {
     started: crate::io::sync::mpsc::Sender<()>,
     release: crate::io::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+impl PausedWrite {
+    fn pair() -> (Self, WritePause) {
+        let (announce, started) = crate::io::sync::mpsc::channel();
+        let (release, resume) = crate::io::sync::mpsc::channel();
+        let paused = PausedWrite {
+            started: announce,
+            release: resume,
+        };
+        (paused, WritePause { started, release })
+    }
+
+    fn wait(self) {
+        self.started.send(()).unwrap();
+        self.release.recv().unwrap();
+    }
 }
 
 #[cfg(all(test, feature = "shuttle"))]

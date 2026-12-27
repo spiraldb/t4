@@ -73,7 +73,16 @@ Verus proves safety and structural invariants across 12 modules under `src/cache
 
 Proofs compile only when Verus sets `cfg(verus_only)` alongside `--features verus`. Run `cargo verus focus --features verus` to prove `t4` alone, or `cargo verus verify --features verus` to prove dependencies with Verus metadata such as `bbtree`.
 
-In CI, `nix build -L .#proofs` runs `cargo verus focus` and enforces `errors == 0` and `verified >= 122`. Keep `vstd` in `Cargo.toml` (`=0.0.0-2026-11-01-0251`), `bbtree` (`0.2.2`), and `verusVersion` in `flake.nix` (`0.2026.11.02.8bf68ee`) in sync whenever upgrading Verus.
+In CI, `nix build -L .#proofs` runs `cargo verus focus`. The check requires exactly 125 verified items and zero errors.
+
+The `SeqCst` fences in `Tiers::publish_block` and `BlockTable::remove_version_with` depend on the atomic visibility rules in `bbtree 0.2.2`.
+The manifest pins that exact version.
+
+For a Verus upgrade, check these versions together.
+
+- `vstd` in `Cargo.toml` (`=0.0.0-2026-11-01-0251`)
+- `bbtree` in `Cargo.toml` (`=0.2.2`)
+- `verusVersion` in `flake.nix` (`0.2026.11.02.8bf68ee`)
 
 ## Weak-memory model checking (Loom)
 
@@ -81,7 +90,7 @@ Shuttle schedules threads under sequential consistency. To catch missing `Acquir
 
 - `ChunkTable` and `ClockPolicy` (`src/cache/storage/chunks/chunk_table.rs`, `src/cache/policy/clock/mod.rs`): tests check concurrent publish, pin, unpublish, reallocation ownership and free-count accounting, unindex-then-pinned-evict retirement against stale refills and tier moves, and `ClockPolicy` victim visibility across retirement and refill.
 - `CallerPins` and `MemoryPool` (`src/cache/storage/memory/caller_pins.rs`, `src/cache/storage/memory/mod.rs`): tests check `UNSTRIPED -> STRIPED` promotion Dekker fences, single-winner stripe-drain release, bounded chunk reclamation, and raw-`Arc` `PoolInner` drop lifetime across speculative reads.
-- `AdmissionGate` (`src/cache/storage/index/paths.rs`): checks that observing zero active write admissions publishes the slot retirement completed before decrementing `active_admissions`.
+- The `AdmissionGate` test in `src/cache/storage/write_admission.rs` checks that a reader sees slot retirement when it observes zero active admissions.
 - `SessionWaker` / `BellLatch` (`src/cache/cache_stores/shared/owner/session_waker.rs`): tests check the Store-Load wakeup protocol between single or dual producer threads and the owner session consumer.
 - `IoTask` and `WakerRelay` (`src/io/io_task.rs`, `src/io/waker_relay.rs`): tests check waker replacement, cancellation, disconnect delivery, and relay teardown races.
 
@@ -98,6 +107,10 @@ CI runs `nix build -L .#loom` (Clippy with `-D warnings` plus the Loom test suit
 Miri runs in CI only. The workflow in `.github/workflows/rust-ci.yml` runs both nextest profiles from `.github/miri-nextest.toml`.
 Both profiles disable default features. The `default` profile uses no extra features. The `simulation` profile enables the `simulation` feature.
 
+The default profile runs `concurrent_pins_and_owned_holds_delay_reuse` directly on `ChunkTable`.
+Two readers pin the same block while the publisher removes it.
+The test checks that the allocator can reuse the chunk only after the last hold ends.
+
 - Test selection: `.github/miri-nextest.toml` defines `test(/.../)` filter clauses targeting pure-Rust unit tests (excluding Linux `io_uring`, `madvise`, sockets, shared-memory `mmap` pools, clocks, and filesystem syscalls). Do not annotate tests with `#[cfg_attr(miri, ignore)]`. Add a filter clause to `.github/miri-nextest.toml` to run a test under Miri.
 - Zero-match CI guard: before running Miri, the `miri` CI job lists tests and fails if any filter clause in `.github/miri-nextest.toml` matches zero tests.
 - Miri allocation path: under `cfg(miri)`, `PoolMemory` (`src/cache/storage/memory/mod.rs`) allocates 2 MiB-aligned zeroed buffers via `std::alloc::alloc_zeroed` / `dealloc` instead of `mmap` or `VirtualAlloc`, and skips Linux `madvise`.
@@ -109,6 +122,10 @@ Multi-threaded cache, network, policy, I/O-worker, and shared-mode tests run und
 ```bash
 cargo test --locked --features shuttle
 ```
+
+In `shared_scenario`, each read captures the version floor for its process and file at the start.
+Each completed observation raises that floor to the maximum version step seen so far.
+A late answer can satisfy its own start floor but cannot lower the floor for later reads.
 
 See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed replay (`T4_SHUTTLE_REPLAY`), simulated OS boundaries, and real-OS test coverage. Nightly CI (`fuzz.yml`) runs `shuttle-fresh-seeds` for 25 minutes on fresh random seeds at `T4_SHUTTLE_BUDGET=8`.
 
@@ -137,6 +154,9 @@ See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed 
 
 `ephyra/tests/store_transparency.rs` (`ephyra/README.md`) tests `T4Caching` against the underlying store across `ObjectStore` operations (`get`, `get_opts` conditional reads, `get_ranges`, `head`, `list`, `put`, `delete`, `copy`, `rename`, `open_listed`, and restarts). Every operation must return the same result, including errors.
 
+The cancellation tests use the same checks as ordinary reads for each result or error that arrives within the poll budget.
+For a current or superseded hint, `open_listed` must preserve the location, size, and ETag.
+
 - PR gate: `.#workspace` runs `EPHYRA_SEED=1 EPHYRA_TESTS=20000 cargo test --locked --offline --package t4-ephyra`.
 - Nightly CI: `fuzz.yml` runs `ephyra-fresh-seed` for 25 minutes on a fresh random seed and uploads regression artifacts on failure.
 
@@ -146,8 +166,8 @@ See [`12-seeded-concurrency-tests.md`](12-seeded-concurrency-tests.md) for seed 
 
 - `cache_equivalence` tests full `T4Caching` vs. `ReferenceStore` equivalence on real tmpfs cache files (`TMPDIR=/dev/shm`) with scripted placement and read policies, dropped reads, restarts, and kill checks.
 - `frames` tests shared-mode protocol frame decode/encode round-trips.
-- `log_base` tests persistence log base decoding and cache-state consistency.
-- `log_records` tests persistence log appended record replay, CRC32C checks, and torn-tail prefix recovery.
+- `log_base` checks that each accepted base encodes to the original bytes. `FuzzedLogBase` restores the indexes and checks chunk ownership against the placement policy. It creates no files or worker threads.
+- `log_records` tests persistence log appended record replay, CRC32C checks, and torn-tail prefix recovery. It also checks the full `ObjectCache` restore path.
 - `shared_owner` (`RUSTFLAGS="--cfg t4_simulated"`) sends adversarial client frames against a live Shuttle-simulated owner and a well-behaved peer client.
 - `shared_mode` (`RUSTFLAGS="--cfg t4_simulated"`) runs multi-client shared-mode scripts under Shuttle's seeded random scheduler.
 
@@ -167,7 +187,15 @@ PR CI compiles all `t4-fuzz` binaries with `RUSTFLAGS="--cfg t4_simulated"` in `
 - `.github/workflows/fuzz.yml` runs nightly at 10:00 UTC (and on `workflow_dispatch`) for the 6 libFuzzer targets, `dst-and-chaos-sweep`, `shuttle-fresh-seeds`, and `ephyra-fresh-seed`, reporting failures through `.github/actions/report-ci-failure`.
 - `.github/workflows/benchmarks.yml` and `.github/workflows/benchmarks-trigger.yml` manage paired bare-metal benchmarks:
   - The workflows run on RunsOn `c8gd.metal-24xl` (ARM64 Graviton4 with local NVMe RAID0) for `benchmark`-labeled internal PRs, benchmark-relevant `merge_group` batches, and daily `main` runs (`benchmarks-trigger.yml`).
-  - Each run compares base and head symmetrically on the same host in a single pass and reports through the stable `benchmarks-required` check target. It gates primary latency (`p50`), throughput (`gb_per_s`, `durable_gb_per_s`, `throughput`), and restart (`build_ms`, `log_replay_ms`) metrics across `micro`, `workloads`, and `nvme` (including single-file `t4` and 3-file `t4-striped`). The default threshold is 10%. For single-thread, single-block reads, the threshold is 6% for warm-RAM reads and 8% for `try_read_memory_hit`. The absolute noise floors are 5.0 ns, 0.25 ms, and 0.003 s/GB. For `net_straggler_raced`, the Tokio timer floors are 0.5 ms for `p50` and 1.2 ms for `p99`. CI fails if a regression meets both limits, a benchmark is absent, or no gated metric compares. Tail-latency (`p99_ns`, `p99_us`) and one-shot teardown (`drop_ms`, `shutdown_ms`) metrics are reported informationally except `net_straggler_raced` (`p99_ns`), which is gated alongside `compaction_path_churn` (`gb_per_s` and `durable_gb_per_s`).
+  - Only gated full runs with the `[scheduled]` tag can advance the daily reference. Manual dispatches carry the `[manual]` tag.
+  - The suite requires direct I/O for `shared_reads`. The standalone binary accepts `T4_BENCH_ALLOW_BUFFERED_IO=1` for local tests.
+  - `compaction_lazy_path_churn` requires log rotation after warmup and checks disk hits for measured paths after restart. Warmup paths do not count. Both rates use requested bytes, and `durable_gb_per_s` includes shutdown time.
+  - Each paired run compares base and head on the same host in one pass. The workflow reports the result through `benchmarks-required`.
+  - The suite checks primary latency (`p50`), throughput, and restart times across `micro`, `workloads`, and `nvme`. The NVMe tests cover one file and three striped files.
+  - The default threshold is 10%. Single-thread reads of one block use 6% for warm RAM and 8% for `try_read_memory_hit`.
+  - The absolute noise floors are 5.0 ns, 0.25 ms, and 0.003 s/GB. For `net_straggler_raced`, the Tokio timer floors are 0.5 ms for `p50` and 1.2 ms for `p99`.
+  - CI fails if a regression meets both limits, a benchmark is absent, or no primary metric compares.
+  - Only `net_straggler_raced` uses `p99` as a regression gate. Other tail latencies and teardown times provide context.
   - The retained `v0.3.2` snapshot (`bench/baselines/c781563-v0.3.2.json`, `bench/baselines/README.md`) records the release reference; checked-in `main` snapshots track informational drift.
 
 ## Code map

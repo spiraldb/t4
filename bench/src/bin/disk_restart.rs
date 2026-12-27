@@ -537,9 +537,7 @@ impl RestartBench {
             let start = Instant::now();
             drop(cache);
             let dropped = start.elapsed();
-            if restart == 1 {
-                self.quiesce_fill_writes()?;
-            }
+            self.quiesce_fill_writes()?;
             let log_bytes = self.log_bytes();
             if restart == 1 && self.churn_blocks > 0 {
                 self.verify_churn_fill()?;

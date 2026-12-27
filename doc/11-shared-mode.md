@@ -269,12 +269,13 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      (optionally) its region. On Linux, the owner receives `SCM_RIGHTS`
      descriptors atomically with `MSG_CMSG_CLOEXEC`. macOS (Darwin XNU) lacks
      `MSG_CMSG_CLOEXEC` on `recvmsg`, so the owner applies `FD_CLOEXEC` via
-     `fcntl` immediately after `recvmsg`; embedders that spawn subprocesses
-     concurrently on macOS should close non-standard descriptors in child
-     processes (for example via `POSIX_SPAWN_CLOEXEC_DEFAULT` or closing
-     descriptors `>= 3` before `exec`) so a child forked during that narrow
-     receive-to-`fcntl` window does not retain a session descriptor across
-     `exec`. Because XNU installs every in-flight descriptor before truncating
+     `fcntl` immediately after `recvmsg`. On macOS, Rust's
+     `std::process::Command` does not set `POSIX_SPAWN_CLOEXEC_DEFAULT`.
+     For concurrent handshakes, embedders can use `posix_spawn` with
+     `POSIX_SPAWN_CLOEXEC_DEFAULT` or close unneeded descriptors `>= 3` in
+     `CommandExt::pre_exec`.
+
+     Because XNU installs every in-flight descriptor before it truncates
      `msg_controllen`, Darwin `FrameSocket` receives reserve room for XNU's
      254-descriptor `AF_UNIX` limit, drain any excess descriptors during
      `Hello`, and reject unexpected descriptors after `Hello`. The owner then
@@ -359,10 +360,11 @@ IPC overhead for its own reads.
    `read`. That batching wakes the session once per batch.
 3. **Direct send and single-thread session loop (`FrameSender`,
    `SessionWaker`):** Callers write to the socket when it has room and fall
-   back to `"t4-client-writer"` on backpressure. On macOS, where
-   `MSG_DONTWAIT` is ignored on Unix sockets, direct sends use a 200 µs write
-   timeout. Each session thread polls its client socket and wakeup bell,
-   holding incomplete frames in `FrameReceiver` until the rest arrive.
+   back to `"t4-client-writer"` on backpressure. On macOS, the client sets
+   `O_NONBLOCK` after the handshake because XNU ignores `MSG_DONTWAIT` on
+   Unix socket sends. The client reader and writer poll the socket and the
+   shutdown bell. Each session thread retains incomplete frames in
+   `FrameReceiver` until the rest arrive.
 4. **Short spin before sleep (`SpinWait::BEFORE_SLEEP = 100 µs`):** A short
    spin avoids deep CPU idle exit latency (such as C6 ~190 µs on Linux VMs)
    during active reads. Idle processes do not spin. `WaitingCall` spins for

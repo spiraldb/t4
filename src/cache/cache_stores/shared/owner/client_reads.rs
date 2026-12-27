@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use futures_util::FutureExt;
-use futures_util::future::{LocalBoxFuture, join};
+use futures_util::future::{LocalBoxFuture, try_join};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use super::session_waker::SessionWaker;
@@ -685,19 +685,21 @@ impl<'c> ServedRead<'c> {
                 .map(|blocks| FetchSpec::new(blocks.range(), blocks.race(), blocks.late_race()))
                 .collect();
             (self.outbox).send(answer_fetches.with(NextStep::Fetch(specs)));
-            let landed = self.land(fetches, finish, output_span);
+            // A tier error cancels landing and drops its claims before we wait for Finish.
+            // A successful round still needs every fetch to commit.
             let ended = fetching.ended_for_session(self.wait_deadline.as_deref());
-            let (landed, ended) = join(landed, ended).await;
-            let Some(landed) = landed else {
-                return;
+            let landed = self.land(fetches, &mut finish, output_span);
+            let end = match try_join(ended, landed.map(Ok)).await {
+                Ok((end, Some(true))) => end,
+                Ok((_, None)) => return, // Protocol error.
+                Ok((_, Some(false))) | Err(_) => {
+                    self.fail_finish(finish).await;
+                    return;
+                }
             };
-            let call = landed.finish;
-            if !landed.all_committed {
-                self.outbox.send(OwnerFrame::Failed { call });
-                return;
-            }
-            match ended {
-                Ok(RoundEnd::Served(read)) => {
+            let call = finish.expect("a landed round includes Finish");
+            match end {
+                RoundEnd::Served(read) => {
                     let served = if !in_span {
                         let bytes = read.into_bytes();
                         OwnerFrame::Served { call, bytes }
@@ -711,16 +713,33 @@ impl<'c> ServedRead<'c> {
                     self.outbox.send(served);
                     return;
                 }
-                Ok(RoundEnd::Retry(next)) => {
+                RoundEnd::Retry(next) => {
                     round = next;
                     answer = StepAnswer::Retry { call };
                 }
-                Err(_) => {
-                    self.outbox.send(OwnerFrame::Failed { call });
-                    return;
-                }
             }
         }
+    }
+
+    /// A failed Finish cancels pending Commit calls. A failed Commit signals a length error.
+    async fn fail_finish(&self, finish: Option<u64>) {
+        let call = match finish {
+            Some(call) => call,
+            None => loop {
+                match self.next_frame().await {
+                    ClientFrame::Finish { call, .. } => break call,
+                    ClientFrame::Land { .. }
+                    | ClientFrame::LandStaged { .. }
+                    | ClientFrame::Commit { .. }
+                    | ClientFrame::Abandon { .. } => {}
+                    _ => {
+                        self.outbox.break_protocol("frame: the finish was due");
+                        return;
+                    }
+                }
+            },
+        };
+        self.outbox.send(OwnerFrame::Failed { call });
     }
 
     /// The answer the round's fetches go in: a run's GETs are taken in a call of their own.
@@ -770,9 +789,9 @@ impl<'c> ServedRead<'c> {
     async fn land(
         &self,
         fetches: Vec<FetchedBlocks<'_>>,
-        mut finish: Option<u64>,
+        finish: &mut Option<u64>,
         output: Option<SpanName>,
-    ) -> Option<Landed> {
+    ) -> Option<bool> {
         let mut fetches: Vec<_> = fetches
             .into_iter()
             .map(|blocks| LandingFetch::Landing(Box::new(blocks)))
@@ -819,7 +838,7 @@ impl<'c> ServedRead<'c> {
                     None => Err("fetch number: of no fetch"),
                 },
                 ClientFrame::Finish { call, .. } if finish.is_none() => {
-                    finish = Some(call);
+                    *finish = Some(call);
                     Ok(())
                 }
                 _ => Err("frame: a fetch's or the finish was due"),
@@ -829,10 +848,7 @@ impl<'c> ServedRead<'c> {
                 return None;
             }
         }
-        finish.map(|finish| Landed {
-            finish,
-            all_committed,
-        })
+        Some(all_committed)
     }
 
     /// The read's task is dropped if the client ends the read first.
@@ -859,11 +875,6 @@ impl Drop for ServedRead<'_> {
     fn drop(&mut self) {
         self.frames.borrow_mut().queued.clear();
     }
-}
-
-struct Landed {
-    finish: u64,
-    all_committed: bool,
 }
 
 enum LandingFetch<'c> {
