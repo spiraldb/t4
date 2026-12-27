@@ -33,7 +33,8 @@ pub trait RemoteStorage: Send + Sync {
 /// A cache over a read-only source. A clone shares the cache.
 #[derive(Clone)]
 pub struct RemoteCache {
-    inner: Cache<Arc<dyn RemoteStorage>>,
+    backend: Arc<dyn RemoteStorage>,
+    inner: Cache,
 }
 
 impl fmt::Debug for RemoteCache {
@@ -48,12 +49,8 @@ pub type RemoteCacheBuilder = CacheBuilder<RemoteCache>;
 impl RemoteCache {
     pub fn builder(storage: Arc<dyn RemoteStorage>) -> RemoteCacheBuilder {
         CacheBuilder::new("RemoteCacheBuilder", |resources| Self {
-            inner: Cache::new(
-                storage,
-                resources.cache_store,
-                resources.network,
-                resources.reads,
-            ),
+            backend: storage,
+            inner: resources.cache,
         })
     }
 
@@ -147,10 +144,10 @@ impl RemoteCache {
         };
         file.size = total_bytes;
         if let Some(admitted) = admitted
-            && let Some(cache) = self.inner.cache_store.local_cache()
+            && let Some(cache) = self.inner.local_cache()
         {
             let (key_path, tag) = file.key();
-            match admitted {
+            let version = match admitted {
                 AdmittedPieces::MetadataOnly => {
                     cache.admit_written_metadata(key_path, tag, file.size())
                 }
@@ -159,6 +156,9 @@ impl RemoteCache {
                         .admit_written(key_path, tag, file.size(), payload.as_slice())
                         .await
                 }
+            };
+            if let Some(version) = version {
+                file.version_hint.store(version);
             }
         }
         file
@@ -368,7 +368,6 @@ impl RangeReader for RemoteFile {
 
     async fn get(&self, range: Range<u64>) -> RemoteResult<RemoteByteStream> {
         self.cache
-            .inner
             .backend
             .get(&self.path, self.version.as_deref(), range)
             .await

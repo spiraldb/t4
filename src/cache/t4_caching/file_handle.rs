@@ -1,3 +1,4 @@
+use std::fmt;
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -5,27 +6,41 @@ use futures_util::future::BoxFuture;
 use object_store::path::Path;
 use object_store::{Extensions, ObjectMeta};
 
+use super::T4Caching;
 use super::known_files::KnownFile;
 use super::object_store_integration::{ObjectBackend, ObjectRead};
-use super::{Cache, T4Caching};
 use crate::cache::policy::ReadIntent;
+use crate::cache::storage::ObjectCache;
 use crate::io::sync::Arc;
 
 /// A remote file opened through a [`T4Caching`]. When [`Self::meta`] carries an `e_tag`, reads
 /// are pinned to the version opened via `If-Match`: a read of a file changed since fails rather
 /// than mix two versions. Objects without an `e_tag` bypass the cache and forward unconditioned
 /// range `GET`s to the inner store, which can observe concurrent overwrites.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FileHandle {
-    store: Cache<ObjectBackend>,
+    /// Inline handle for in-process caches (`None` in shared mode), declared before `store` so any
+    /// direct reference drops first and avoids chasing `Arc<ObjectBackend>` and `Arc<CacheStore>`
+    /// across cache lines on memory hits.
+    direct_local_cache: Option<Arc<ObjectCache>>,
+    store: Arc<ObjectBackend>,
     file: Arc<KnownFile>,
+}
+
+impl fmt::Debug for FileHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileHandle")
+            .field("store", &self.store)
+            .field("file", &self.file)
+            .finish_non_exhaustive()
+    }
 }
 
 impl T4Caching {
     /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
     pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
         let file = self.known_file(location).await?;
-        Ok(FileHandle::new(self.handle_cache(), file))
+        Ok(FileHandle::new(self.handle_backend(), file))
     }
 
     /// Opens `listed` without a `HEAD`. The handle reuses verified metadata only
@@ -44,13 +59,26 @@ impl T4Caching {
     /// the store for attributes only if a list through the cache named the file.
     pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
         let file = self.remember_listed(listed);
-        FileHandle::new(self.handle_cache(), file)
+        FileHandle::new(self.handle_backend(), file)
     }
 }
 
 impl FileHandle {
-    fn new(store: Cache<ObjectBackend>, file: Arc<KnownFile>) -> Self {
-        Self { store, file }
+    fn new(store: Arc<ObjectBackend>, file: Arc<KnownFile>) -> Self {
+        let direct_local_cache = store.direct_local_cache();
+        Self {
+            direct_local_cache,
+            store,
+            file,
+        }
+    }
+
+    #[inline]
+    fn local_cache(&self) -> Option<&ObjectCache> {
+        match &self.direct_local_cache {
+            Some(cache) => Some(cache),
+            None => self.store.local_cache(),
+        }
     }
 
     pub fn meta(&self) -> &ObjectMeta {
@@ -67,7 +95,7 @@ impl FileHandle {
     ///
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
-        let cache = self.store.local_cache()?;
+        let cache = self.local_cache()?;
         let meta = self.file.meta();
         let e_tag = meta.e_tag.as_deref()?;
         let size = meta.size;
@@ -117,7 +145,7 @@ impl FileHandle {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> Option<Bytes> {
-        let cache = self.store.local_cache()?;
+        let cache = self.local_cache()?;
         let meta = self.file.meta();
         let e_tag = meta.e_tag.as_deref()?;
         let path = meta.location.as_ref().as_bytes();
@@ -146,6 +174,6 @@ impl FileHandle {
         {
             return Ok(bytes);
         }
-        self.store.fetch_direct(&reader, range).await
+        reader.fetch_direct(range).await
     }
 }

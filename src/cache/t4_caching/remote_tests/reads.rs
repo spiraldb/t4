@@ -55,6 +55,46 @@ fn immutable_and_versioned_reads_use_distinct_keys() {
 }
 
 #[test]
+fn admit_committed_primes_the_hint_and_overwrites_retire_it() {
+    let source = TestStorage::new(|_, _, _| Err("unexpected GET".into()));
+    let cache = source.builder().build().unwrap();
+    let admit = |tag: &str, bytes: &'static [u8]| {
+        block_on(cache.admit_committed("file", Some(tag.into()), [Bytes::from_static(bytes)]))
+    };
+    let unread_payload = admit("v0", b"pre");
+    assert!(unread_payload.version_hint.get().is_some());
+
+    let first = admit("v1", b"old");
+    assert_eq!(unread_payload.try_read_memory(0..3), None);
+    assert_eq!(unread_payload.version_hint.get(), None);
+    let first_id = first.version_hint.get().expect("v1 hint before any read");
+    assert_eq!(first.try_read_memory(0..3).unwrap(), "old");
+    assert_eq!(block_on(first.read(0..3, None)).unwrap(), "old");
+
+    let second = admit("v2", b"new");
+    let second_id = second.version_hint.get().expect("v2 hint before any read");
+    assert_ne!(first_id, second_id);
+    assert_eq!(first.try_read_memory(0..3), None);
+    assert_eq!(first.version_hint.get(), None);
+    assert_eq!(block_on(second.read(0..3, None)).unwrap(), "new");
+    assert_eq!(second.try_read_memory(0..3).unwrap(), "new");
+
+    let pieces = std::iter::repeat_n(
+        Bytes::from_static(b"x"),
+        AdmittedPieces::MAX_ADMITTED_PIECES + 1,
+    );
+    let metadata = block_on(cache.admit_committed("file", Some("v3".into()), pieces));
+    assert!(metadata.version_hint.get().is_some());
+    assert_eq!(second.try_read_memory(0..3), None);
+
+    let fourth = admit("v4", b"after");
+    assert_eq!(metadata.try_read_memory(0..1), None);
+    assert_eq!(metadata.version_hint.get(), None);
+    assert_eq!(fourth.try_read_memory(0..5).unwrap(), "after");
+    assert_eq!(source.get_count(), 0);
+}
+
+#[test]
 fn failed_stale_read_preserves_warm_newer_version() {
     let v2 = Bytes::from(vec![0x22u8; 200]);
     let v2_for_source = v2.clone();

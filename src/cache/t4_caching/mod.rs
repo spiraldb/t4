@@ -12,8 +12,7 @@ use super::Sleep;
 #[cfg(unix)]
 use super::cache_stores::SharedCacheStore;
 use super::cache_stores::{
-    BoxedRoundEnd, CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches,
-    TierSettings,
+    CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches, TierSettings,
 };
 use super::network::{Network, RangeReader};
 #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
@@ -32,21 +31,18 @@ use futures_util::future::join;
 use futures_util::future::join_all;
 
 #[derive(Clone)]
-struct Cache<B> {
-    backend: B,
-    /// Fast-path handle for in-process caches (`None` in shared mode), declared before
-    /// `cache_store` so any direct reference drops first and avoids per-hit `dyn CacheStore`
-    /// vtable dispatch on memory hits.
+struct Cache {
+    /// Inline handle for in-process caches (`None` in shared mode), declared before `cache_store`
+    /// so any direct reference drops first and avoids chasing `Arc<CacheStore>` across cache lines
+    /// on memory hits.
     direct_local_cache: Option<Arc<ObjectCache>>,
-    cache_store: Arc<dyn CacheStore>,
+    cache_store: Arc<CacheStore>,
     network: Network,
     reads: Arc<dyn ReadPolicy>,
 }
 
 struct CacheResources {
-    cache_store: Arc<dyn CacheStore>,
-    network: Network,
-    reads: Arc<dyn ReadPolicy>,
+    cache: Cache,
     #[cfg(feature = "object-store")]
     known_files_capacity: NonZeroUsize,
     #[cfg(feature = "object-store")]
@@ -417,8 +413,8 @@ impl<T> CacheBuilder<T> {
             self.simulation,
         );
         #[cfg(unix)]
-        let cache_store: Arc<dyn CacheStore> = if self.sharing {
-            Arc::new(SharedCacheStore::open(
+        let cache_store = if self.sharing {
+            CacheStore::Shared(SharedCacheStore::open(
                 tiers,
                 Self::OWNER_WAIT,
                 clock.clone(),
@@ -426,10 +422,10 @@ impl<T> CacheBuilder<T> {
                 self.transport,
             )?)
         } else {
-            Arc::new(InProcessCacheStore::open(&mut tiers)?)
+            CacheStore::InProcess(InProcessCacheStore::open(&mut tiers)?)
         };
         #[cfg(not(unix))]
-        let cache_store: Arc<dyn CacheStore> = Arc::new(InProcessCacheStore::open(&mut tiers)?);
+        let cache_store = CacheStore::InProcess(InProcessCacheStore::open(&mut tiers)?);
         let network = Network::new(
             Arc::clone(&reads),
             bytes_in_flight,
@@ -438,10 +434,14 @@ impl<T> CacheBuilder<T> {
             self.in_flight_wait_timeout,
             clock,
         );
+        let direct_local_cache = cache_store.direct_local_cache();
         Ok((self.finish)(CacheResources {
-            cache_store,
-            network,
-            reads,
+            cache: Cache {
+                direct_local_cache,
+                cache_store: Arc::new(cache_store),
+                network,
+                reads,
+            },
             #[cfg(feature = "object-store")]
             known_files_capacity,
             #[cfg(feature = "object-store")]
@@ -482,29 +482,29 @@ impl<T> fmt::Debug for CacheBuilder<T> {
     }
 }
 
-impl<B> Cache<B> {
-    fn new(
-        backend: B,
-        cache_store: Arc<dyn CacheStore>,
-        network: Network,
-        reads: Arc<dyn ReadPolicy>,
-    ) -> Self {
-        let direct_local_cache = cache_store.direct_local_cache();
-        Self {
-            backend,
-            direct_local_cache,
-            cache_store,
-            network,
-            reads,
-        }
+impl Cache {
+    #[cfg(feature = "object-store")]
+    fn known_files(&self, capacity: NonZeroUsize) -> known_files::KnownFiles {
+        known_files::KnownFiles::new(capacity, Arc::downgrade(&self.cache_store))
+    }
+
+    #[cfg(feature = "object-store")]
+    async fn known_size(&self, path: &[u8]) -> Option<u64> {
+        self.cache_store.known_size(path).await
     }
 
     async fn shutdown(&self) -> crate::Result<()> {
         self.cache_store.shutdown().await
     }
 
+    #[cfg(feature = "object-store")]
     #[inline]
-    pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
+    fn direct_local_cache(&self) -> Option<Arc<ObjectCache>> {
+        self.direct_local_cache.clone()
+    }
+
+    #[inline]
+    fn local_cache(&self) -> Option<&ObjectCache> {
         match &self.direct_local_cache {
             Some(cache) => Some(cache),
             None => self.cache_store.local_cache(),
@@ -528,7 +528,7 @@ impl<B> Cache<B> {
         clippy::manual_async_fn,
         reason = "explicit + Send bound avoids rustc higher-ranked Send inference failure across ObjectRead<'a>"
     )]
-    pub(super) fn read_through_slow<'a, R: RangeReader>(
+    fn read_through_slow<'a, R: RangeReader>(
         &'a self,
         reader: &'a R,
         path: &'a [u8],
@@ -536,10 +536,7 @@ impl<B> Cache<B> {
         size: u64,
         range: Range<u64>,
         intent: Option<ReadIntent>,
-    ) -> impl Future<Output = Result<Option<Bytes>, R::Error>> + Send + 'a
-    where
-        B: Sync,
-    {
+    ) -> impl Future<Output = Result<Option<Bytes>, R::Error>> + Send + 'a {
         async move {
             let started = self
                 .cache_store
@@ -601,14 +598,14 @@ impl<B> Cache<B> {
 
     #[cfg(feature = "object-store")]
     #[inline]
-    pub(super) fn is_local_owner(&self) -> bool {
+    fn is_local_owner(&self) -> bool {
         self.local_cache().is_some()
     }
 
-    async fn drive_round_fetches<'s, E>(
-        mut ended: BoxFuture<'s, crate::Result<BoxedRoundEnd<'s>>>,
+    async fn drive_round_fetches<End, E>(
+        mut ended: BoxFuture<'_, crate::Result<End>>,
         mut poll_fetches: impl FnMut(&mut Context<'_>) -> Result<bool, E>,
-    ) -> Result<crate::Result<BoxedRoundEnd<'s>>, E> {
+    ) -> Result<crate::Result<End>, E> {
         let mut ended_ok = None;
         std::future::poll_fn(|cx| {
             let fetches_done = poll_fetches(cx)?;
@@ -662,6 +659,16 @@ impl<B> Cache<B> {
         }
     }
 
+    #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
+    fn gets_waiting(&self) -> usize {
+        self.network.gets_waiting()
+    }
+
+    #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
+    fn unconfirmed_client_retirements(&self) -> usize {
+        self.cache_store.unconfirmed_retirements()
+    }
+
     #[cfg(any(
         all(test, not(feature = "shuttle")),
         all(
@@ -670,7 +677,7 @@ impl<B> Cache<B> {
             any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
         )
     ))]
-    fn cache_store(&self) -> Arc<dyn CacheStore> {
+    fn cache_store(&self) -> Arc<CacheStore> {
         Arc::clone(&self.cache_store)
     }
 }

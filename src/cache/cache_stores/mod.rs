@@ -41,19 +41,36 @@ use shared::OwnerConnection;
 #[cfg(unix)]
 pub(super) use shared::SharedCacheStore;
 
-pub(super) trait CacheStore: Send + Sync {
+pub(super) enum CacheStore {
+    InProcess(InProcessCacheStore),
+    #[cfg(unix)]
+    Shared(SharedCacheStore),
+}
+
+impl CacheStore {
     /// Clone of the local `Arc<ObjectCache>` when owned unconditionally from open (`Some`
     /// in-process; `None` in shared mode where ownership can hand off and listener drop order
     /// precedes the store).
-    fn direct_local_cache(&self) -> Option<crate::io::sync::Arc<ObjectCache>> {
-        None
+    #[inline]
+    pub(super) fn direct_local_cache(&self) -> Option<crate::io::sync::Arc<ObjectCache>> {
+        match self {
+            Self::InProcess(store) => Some(store.cache_arc()),
+            #[cfg(unix)]
+            Self::Shared(_) => None,
+        }
     }
 
-    /// The local `ObjectCache` when this process owns it directly (`Some` in-process and on the
-    /// shared-mode owner; `None` on shared-mode clients).
-    fn local_cache(&self) -> Option<&ObjectCache>;
+    /// A shared client has no local cache until it takes ownership.
+    #[inline]
+    pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
+        match self {
+            Self::InProcess(store) => Some(store.local_cache()),
+            #[cfg(unix)]
+            Self::Shared(store) => store.local_cache(),
+        }
+    }
 
-    fn start_read<'s>(
+    pub(super) fn start_read<'s>(
         &'s self,
         path: &'s [u8],
         e_tag: &'s str,
@@ -61,47 +78,78 @@ pub(super) trait CacheStore: Send + Sync {
         range: Range<u64>,
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
-    ) -> BoxFuture<'s, Result<Option<Box<dyn ReadRound<'s> + 's>>>>;
-
-    #[cfg(feature = "object-store")]
-    fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>>;
-
-    /// Retires matching entries for `path` from `PathTable` (locally or on the shared-mode owner).
-    #[cfg(feature = "object-store")]
-    fn forget_path(&self, path: &[u8], scope: crate::cache::storage::PathRetirement<'_>) {
-        if let Some(cache) = self.local_cache() {
-            cache.forget_path(path, scope);
+    ) -> BoxFuture<'s, Result<Option<Box<dyn ReadRound<'s> + 's>>>> {
+        match self {
+            Self::InProcess(store) => store.start_read(path, e_tag, size, range, intent, reads),
+            #[cfg(unix)]
+            Self::Shared(store) => store.start_read(path, e_tag, size, range, intent, reads),
         }
     }
 
-    /// Retires every entry in `PathTable` (locally or on the shared-mode owner).
     #[cfg(feature = "object-store")]
-    fn forget_all_paths(&self) {
+    pub(super) async fn known_size(&self, path: &[u8]) -> Option<u64> {
         if let Some(cache) = self.local_cache() {
-            cache.forget_all_paths();
+            return cache.known_size(path);
+        }
+        #[cfg(unix)]
+        if let Self::Shared(store) = self {
+            return store.known_size(path).await;
+        }
+        None
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(super) fn forget_path(
+        &self,
+        path: &[u8],
+        scope: crate::cache::storage::PathRetirement<'_>,
+    ) {
+        match self {
+            Self::InProcess(store) => store.local_cache().forget_path(path, scope),
+            #[cfg(unix)]
+            Self::Shared(store) => store.forget_path(path, scope),
         }
     }
 
-    /// Waits for any queued one-way client path retirements to be applied by the live shared-mode
-    /// owner (reconnecting and replaying first if the prior owner connection dropped).
     #[cfg(feature = "object-store")]
-    fn sync_forgets(&self) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::ready(()))
+    pub(super) fn forget_all_paths(&self) {
+        match self {
+            Self::InProcess(store) => store.local_cache().forget_all_paths(),
+            #[cfg(unix)]
+            Self::Shared(store) => store.forget_all_paths(),
+        }
     }
 
-    fn shutdown(&self) -> BoxFuture<'_, Result<()>>;
+    /// Waits for the shared owner to apply queued client retirements.
+    #[cfg(feature = "object-store")]
+    pub(super) fn sync_forgets(&self) -> BoxFuture<'_, ()> {
+        match self {
+            Self::InProcess(_) => Box::pin(std::future::ready(())),
+            #[cfg(unix)]
+            Self::Shared(store) => Box::pin(store.sync_forgets()),
+        }
+    }
+
+    pub(super) async fn shutdown(&self) -> Result<()> {
+        match self {
+            Self::InProcess(store) => store.local_cache().shutdown().await,
+            #[cfg(unix)]
+            Self::Shared(store) => store.shutdown().await,
+        }
+    }
 
     #[cfg(all(
         unix,
         any(test, all(feature = "shuttle", t4_simulated)),
         any(feature = "object-store", not(feature = "shuttle"))
     ))]
-    fn shared_role(&self) -> Option<&shared::CacheRole> {
-        None
+    pub(super) fn shared_role(&self) -> Option<&shared::CacheRole> {
+        match self {
+            Self::InProcess(_) => None,
+            Self::Shared(store) => Some(store.role()),
+        }
     }
-}
 
-impl dyn CacheStore {
     #[cfg(any(
         all(test, not(feature = "shuttle")),
         all(unix, test, feature = "object-store")
@@ -197,8 +245,7 @@ impl<R, O> RoundEnd<R, O> {
     }
 }
 
-pub(super) type BoxedRoundEnd<'s> =
-    RoundEnd<Box<dyn ReadRound<'s> + 's>, Box<dyn ServedOutput + 's>>;
+type BoxedRoundEnd<'s> = RoundEnd<Box<dyn ReadRound<'s> + 's>, Box<dyn ServedOutput + 's>>;
 
 /// Taken once the round's fetches are done: till then they may be landing in it.
 pub(super) trait ServedOutput: Send {

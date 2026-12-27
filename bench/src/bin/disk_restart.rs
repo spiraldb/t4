@@ -69,6 +69,20 @@ struct Args {
 }
 
 impl Args {
+    fn cache_files(&self) -> Vec<PathBuf> {
+        self.dir
+            .iter()
+            .map(|dir| dir.join("t4-restart.cache"))
+            .collect()
+    }
+
+    fn prepare(&self) -> Result<RestartBench, Error> {
+        for dir in &self.dir {
+            std::fs::create_dir_all(dir)?;
+        }
+        Ok(RestartBench::new(self))
+    }
+
     fn effective_churn_blocks(&self) -> u64 {
         if self.churn {
             (self.blocks / 4).max(1)
@@ -188,7 +202,8 @@ impl RestartBench {
     const MIN_CHURN_TIER_BLOCKS: u64 = 16;
 
     fn new(args: &Args) -> Self {
-        let dir_count = args.dir.len() as u64;
+        let cache_files = args.cache_files();
+        let dir_count = cache_files.len() as u64;
         let churn_blocks = args.effective_churn_blocks();
         let (file_capacity, churn_fill_blocks) = if churn_blocks > 0 {
             let tier_blocks = args.blocks.max(Self::MIN_CHURN_TIER_BLOCKS);
@@ -221,9 +236,8 @@ impl RestartBench {
             Arc::clone(&objects) as Arc<dyn ObjectStore>,
             Arc::clone(&gets),
         ));
-        let cache_files = args.dir.iter().map(|dir| dir.join("t4-restart.cache"));
         Self {
-            cache_files: cache_files.collect(),
+            cache_files,
             file_capacity,
             blocks: args.blocks,
             file_blocks: args.file_blocks,
@@ -631,10 +645,7 @@ impl RestartRow {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args = Args::parse();
-    for dir in &args.dir {
-        std::fs::create_dir_all(dir)?;
-    }
-    let bench = Arc::new(RestartBench::new(&args));
+    let bench = Arc::new(args.prepare()?);
     let mut out = BufWriter::new(File::create(&args.out)?);
     writeln!(out, "{}", RestartRow::CSV_COLUMNS)?;
     bench

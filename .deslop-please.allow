@@ -1,8 +1,4 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
-field-leak t4::cache::t4_caching::Cache::backend
-field-leak t4::cache::t4_caching::Cache::cache_store
-field-leak t4_bench::Args::dir
-shallow-module t4::cache::cache_stores
 shallow-module t4::cache::policy
 time-in-test t4::equivalence::EquivalenceHarness::build
