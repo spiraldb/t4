@@ -84,23 +84,16 @@ pub(super) trait RangeReader: Sync {
     ) -> impl Future<Output = Result<Self::Body<'_>, Self::Error>> + Send;
     fn cache_error(error: crate::io::error::Error) -> Self::Error;
     fn wrong_length(message: String) -> Self::Error;
-
-    fn collect_range<'a>(
-        &'a self,
-        body: Self::Body<'a>,
-        range: Range<u64>,
-    ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send + 'a {
-        RangeCollector::collect::<Self>(body, range, || {})
-    }
 }
 
 struct RangeCollector;
 
 impl RangeCollector {
-    async fn collect<R: RangeReader + ?Sized>(
+    async fn collect<R: RangeReader>(
         mut body: R::Body<'_>,
         range: Range<u64>,
-        on_piece: impl Fn() + Send,
+        place: &get_queue::GetPlace,
+        mut copy: impl FnMut(&mut ReadOutput, u64, &[u8]) + Send,
     ) -> Result<Bytes, R::Error> {
         let mut output = ReadOutput::new(range.clone()).map_err(R::cache_error)?;
         let mut at = range.start;
@@ -114,10 +107,10 @@ impl RangeCollector {
                 return Err(wrong_length());
             }
             if !piece.is_empty() {
-                on_piece();
+                place.note_progress();
+                copy(&mut output, at, &piece);
+                at += piece.len() as u64;
             }
-            output.copy_in(at, &piece);
-            at += piece.len() as u64;
         }
         if at != range.end {
             return Err(wrong_length());

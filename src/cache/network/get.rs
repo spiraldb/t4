@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::Network;
 use super::RangeCollector;
 use super::RangeReader;
+use super::ReadOutput;
 use super::get_queue::{GetPlace, GetTurn, JoinedOutcome, JoinedParts};
 use crate::cache::cache_stores::CacheStoreFetch;
 use crate::cache::io_report::IoReport;
@@ -119,6 +120,43 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
 }
 
 impl Network {
+    pub(in crate::cache) async fn fetch_direct<R: RangeReader>(
+        &self,
+        reader: &R,
+        range: Range<u64>,
+    ) -> Result<Bytes, R::Error> {
+        let waiting = self.clock.now();
+        let wait = self.wait_timeout.zip(self.sleep.as_ref());
+        let place = self
+            .gets
+            .take_direct(range.clone(), wait)
+            .await
+            .map_err(R::cache_error)?;
+        let waited = self.clock.now() - waiting;
+        let (answer, report) = self
+            .first_answer(reader, reader.path().as_bytes(), &range, NonZeroU8::MIN)
+            .await?;
+        let mut landing = Duration::ZERO;
+        let result = RangeCollector::collect::<R>(answer, range, &place, |output, at, piece| {
+            let started = self.clock.now();
+            output.copy_in(at, piece);
+            landing += self.clock.now() - started;
+        })
+        .await;
+        let received_at = self.clock.now();
+        drop(place);
+        match result {
+            Ok(bytes) => {
+                report.landed(received_at, landing, waited);
+                Ok(bytes)
+            }
+            Err(error) => {
+                report.failed();
+                Err(error)
+            }
+        }
+    }
+
     pub(in crate::cache) async fn fetch<'c, R: RangeReader>(
         &self,
         reader: &R,
@@ -297,7 +335,7 @@ impl Network {
             }
         };
         report.answered();
-        match RangeCollector::collect::<R>(answer, rest.clone(), || place.note_progress()).await {
+        match RangeCollector::collect::<R>(answer, rest.clone(), place, ReadOutput::copy_in).await {
             Ok(body) => Some((rest.start, body, report)),
             Err(_) => {
                 report.failed();

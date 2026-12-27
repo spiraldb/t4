@@ -200,7 +200,7 @@ fn short_and_oversized_remote_bodies_fail_fast() {
         .with_memory_capacity(4 << 20)
         .build()
         .unwrap();
-    // Force ReadOutput::collect_range fallback using a >1023-byte immutable path.
+    // An immutable path over 1023 bytes forces a direct GET.
     let file = cache.open("x".repeat(1024), None, 4);
     assert!(block_on(file.read(0..4, None)).is_err());
     assert_eq!(polls.load(Ordering::Relaxed), 1);
@@ -494,6 +494,115 @@ impl ReadPolicy for GetEvents {
             self.0.lock().unwrap().push((*racer, event.phase()));
         }
     }
+}
+
+#[test]
+fn direct_reads_hold_the_byte_budget_until_the_body_ends() {
+    use crate::cache::policy::IoPhase::*;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    let source = TestStorage::new(|_, _, range| match range.start {
+        0 => Ok(stream::iter([Ok(Bytes::from_static(b"a"))])
+            .chain(stream::pending())
+            .boxed()),
+        4 => Ok(stream::iter([Ok(Bytes::from_static(b"efgh"))]).boxed()),
+        8 => Ok(stream::iter([Err("body failed".into())]).boxed()),
+        _ => Ok(stream::empty().boxed()),
+    });
+    let events = GetEvents::default();
+    let cache = source
+        .builder()
+        .with_read_policy(events.clone())
+        .with_network_rate(4, Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let file = cache.open("x".repeat(1025), None, 16);
+    let mut first = Box::pin(file.read(0..4, None));
+    let mut second = Box::pin(file.read(4..8, None));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(source.get_count(), 1);
+    drop(first);
+    let bytes = block_on(second).unwrap();
+    assert_eq!(bytes, "efgh");
+    assert_eq!(bytes.as_ptr() as usize % crate::PAGE_SIZE, 4);
+    assert!(block_on(file.read(8..12, None)).is_err());
+    assert!(block_on(file.read(12..16, None)).is_err());
+    assert_eq!(source.get_count(), 4);
+    let events = events.0.lock().unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                (0, Started),
+                (0, Answered { .. }),
+                (0, Cancelled { .. }),
+                (0, Started),
+                (0, Answered { .. }),
+                (0, Finished { bytes: 4, .. }),
+                (0, Landed { .. }),
+                (0, Started),
+                (0, Answered { .. }),
+                (0, Failed { .. }),
+                (0, Started),
+                (0, Answered { .. }),
+                (0, Failed { .. }),
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn a_direct_get_needs_a_full_window_without_progress_to_free_its_budget() {
+    use crate::cache::policy::IoPhase;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    let sim = crate::sim::Simulation::new(12);
+    let window = Duration::from_secs(1);
+    let clock = sim.clone();
+    let source = TestStorage::new(move |_, _, range| {
+        if range.start == 0 {
+            let clock = clock.clone();
+            return Ok(stream::once(async move {
+                clock.sleep(window / 2).await;
+                Ok(Bytes::from_static(b"a"))
+            })
+            .chain(stream::pending())
+            .boxed());
+        }
+        Ok(stream::iter([Ok(Bytes::from_static(b"cd"))]).boxed())
+    });
+    let events = GetEvents::default();
+    let cache = source
+        .builder()
+        .with_simulation(&sim)
+        .with_network_rate(2, window)
+        .with_in_flight_wait_timeout(window)
+        .with_read_policy(events.clone())
+        .build()
+        .unwrap();
+    let file = cache.open("x".repeat(1025), None, 4);
+    let mut first = Box::pin(file.read(0..2, None));
+    let mut next = Box::pin(file.read(2..4, None));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    sim.advance_time(window / 2);
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    sim.advance_time(window / 2);
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    sim.advance_time(window);
+    assert!(
+        matches!(next.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(bytes)) if bytes == "cd")
+    );
+    assert!(
+        matches!(events.0.lock().unwrap().last(), Some((0, IoPhase::Landed { waited, .. })) if *waited == window * 2)
+    );
 }
 
 #[test]

@@ -99,6 +99,39 @@ impl GetQueue {
         allow_merge: bool,
         wait: Option<(Duration, &Sleep)>,
     ) -> crate::Result<GetTurn> {
+        self.reserve(
+            bytes,
+            requests,
+            allow_merge.then_some(file),
+            late_race,
+            wait,
+        )
+        .await
+    }
+
+    /// A direct GET has no file version, so it cannot join another GET.
+    pub(super) async fn take_direct(
+        self: &Arc<Self>,
+        bytes: Range<u64>,
+        wait: Option<(Duration, &Sleep)>,
+    ) -> crate::Result<GetPlace> {
+        match self
+            .reserve(bytes, NonZeroU8::MIN, None, None, wait)
+            .await?
+        {
+            GetTurn::Send { place, .. } => Ok(place),
+            GetTurn::Joined(_) => unreachable!("a direct GET has no merge key"),
+        }
+    }
+
+    async fn reserve(
+        self: &Arc<Self>,
+        bytes: Range<u64>,
+        requests: NonZeroU8,
+        merge_file: Option<FileVersionKey>,
+        late_race: Option<Duration>,
+        wait: Option<(Duration, &Sleep)>,
+    ) -> crate::Result<GetTurn> {
         debug_assert!(
             wait.is_none() || self.track_stalls,
             "wait timeout requires stall tracking on GetQueue"
@@ -133,15 +166,17 @@ impl GetQueue {
                     late_race,
                 });
             }
-            let key = MergeKey {
-                file,
-                has_late_race: late_race.is_some(),
-            };
-            let merges = (allow_merge
-                && !bytes.is_empty()
-                && requests == NonZeroU8::MIN
-                && self.merged_up_to > 0)
-                .then_some((key, bytes));
+            let merges = merge_file
+                .filter(|_| {
+                    !bytes.is_empty() && requests == NonZeroU8::MIN && self.merged_up_to > 0
+                })
+                .map(|file| {
+                    let key = MergeKey {
+                        file,
+                        has_late_race: late_race.is_some(),
+                    };
+                    (key, bytes)
+                });
             let slot = Arc::new(TaskCompletion::new());
             let number = state.wait(WaitingGet {
                 cost,

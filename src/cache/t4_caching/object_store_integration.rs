@@ -342,8 +342,7 @@ impl T4Caching {
         if let Some(bytes) = reader.read_cached(known.clone()).await? {
             return Ok(bytes);
         }
-        let body = reader.get(known.clone()).await?;
-        reader.collect_range(body, known).await
+        self.inner.fetch_direct(&reader, known).await
     }
 
     /// Fetches one coalesced span for an untagged object, validating the returned range,

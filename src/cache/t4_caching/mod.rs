@@ -511,6 +511,14 @@ impl<B> Cache<B> {
         }
     }
 
+    fn fetch_direct<'a, R: RangeReader>(
+        &'a self,
+        reader: &'a R,
+        range: Range<u64>,
+    ) -> impl Future<Output = Result<Bytes, R::Error>> + Send + 'a {
+        self.network.fetch_direct(reader, range)
+    }
+
     #[expect(
         clippy::manual_async_fn,
         reason = "explicit + Send bound avoids rustc higher-ranked Send inference failure across ObjectRead<'a>"

@@ -312,6 +312,57 @@ fn a_clients_read_waiting_on_another_when_the_owner_goes_reads_from_its_store() 
     });
 }
 
+#[test]
+fn direct_reads_share_the_client_budget_after_owner_disconnect() {
+    crate::io::test_schedule::TestSchedule::iterations(16, || {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let path = Path::from("disconnect");
+        let data = file_bytes(128, 8);
+        let shared = |inner: &Arc<CountingStore>| {
+            sharing_builder(inner, &dir, &transport).with_network_rate(64, Duration::from_secs(1))
+        };
+        let (owner, _, _) = process(&path, &data, shared);
+        let (client, store, _) = process(&path, &data, shared);
+        let handle = block_on(client.open(&path)).unwrap();
+        assert!(handle.meta().e_tag.is_some());
+        store.take_asked();
+        store.stall_next_body(1);
+        let first = thread::spawn(move || block_on(handle.read(0..64, None)).unwrap());
+        wait_until(
+            || store.stalled.load(Ordering::Relaxed),
+            "the block GET stalls",
+        );
+        let observer = client.clone();
+        let second =
+            thread::spawn(move || block_on(client.get_ranges(&path, &[64..96, 96..128])).unwrap());
+        wait_until(
+            || owner.cache_store().owned().unwrap().waiting_reads() == 1,
+            "the pinned read waits for the same block",
+        );
+
+        let (entered, release) = store.gate_next_get_signaled();
+        drop(owner);
+        entered.recv().unwrap();
+        wait_until(
+            || observer.gets_waiting() == 1 || store.most_gets_out() > 1,
+            "both reads fall back to the store",
+        );
+        drop(release);
+        assert_eq!(first.join().unwrap(), data.slice(..64));
+        assert_eq!(
+            second.join().unwrap(),
+            [data.slice(64..96), data.slice(96..)]
+        );
+        assert_eq!(store.most_gets_out(), 1);
+        let mut requests = store.take_asked();
+        assert_eq!(requests.remove(0), bounded(0..128));
+        assert_eq!(requests.len(), 2);
+        assert!(requests.contains(&bounded(0..64)));
+        assert!(requests.contains(&bounded(64..128)));
+    });
+}
+
 fn owns(cache: &T4Caching) -> bool {
     cache.cache_store().owned().is_some()
 }
@@ -415,11 +466,7 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         let (owner, _, _) = process(&b, &b_data, shared);
         let (client, clients, b_meta) = process(&b, &b_data, shared);
         put(clients.as_ref(), &c, &c_data);
-        // Too long to cache: a read of it hands the cache over and names no version.
-        let long = Path::from("l".repeat(1025));
-        let long_data = file_bytes(10, 15);
-        put(clients.as_ref(), &long, &long_data);
-        let (c_meta, long_meta) = (listed(&clients, &c), listed(&clients, &long));
+        let c_meta = listed(&clients, &c);
 
         let open = clients.gate_next_get();
         let first = read_on_thread(client.clone(), b_meta.clone(), 0..2 * MIB);
@@ -441,22 +488,25 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         dir.file_system.remove(&dir.log()).unwrap();
         wait_until(
             || {
-                assert_eq!(read_listed(&client, &long_meta, 0..10), long_data);
+                // A size probe can trigger takeover while the first GET holds the full budget.
+                block_on(client.known_size(&c));
                 owns(&client)
             },
-            "a read makes the client the owner",
+            "the size probe makes the client the owner",
         );
         // `c`'s second block, just before `b`'s third.
         let second = read_on_thread(client.clone(), c_meta, MIB..2 * MIB);
         wait_until(|| client.gets_waiting() == 2, "c's second block waits");
 
         drop(open);
-        assert_eq!(first.recv().unwrap(), b_data.slice(..2 * MIB as usize));
+        // If the reads merged, the second read must wait for a poll of the third read.
         assert_eq!(
             second.recv().unwrap(),
             c_data.slice(MIB as usize..2 * MIB as usize)
         );
+        // The first read needs the full budget for its direct retry.
         assert_eq!(block_on(third).unwrap(), b_data.slice(2 * MIB as usize..));
+        assert_eq!(first.recv().unwrap(), b_data.slice(..2 * MIB as usize));
     });
 }
 
