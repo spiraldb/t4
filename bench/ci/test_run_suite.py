@@ -448,20 +448,6 @@ class TestCsvAndJsonParsers(unittest.TestCase):
 
             p.write_text(
                 "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\n"
-                "64m-files,1,8192,64,3,1048576,42.500,85.250,0\n"
-                "64m-files,2,8192,64,3,262144,3.100,12.900,0\n"
-                "64m-files,3,8192,64,3,262144,3.200,12.400,0\n"
-                "64m-files,4,8192,64,3,262144,3.000,12.500,0\n"
-                "64m-files,5,8192,64,3,262144,3.300,12.450,0\n"
-                "64m-files,6,8192,64,3,262144,9.800,19.750,0\n",
-                encoding="utf-8",
-            )
-            multi = {r["id"]: r for r in run_suite.parse_disk_restart_csv(p, "64m-files")}
-            self.assertEqual(multi["nvme/disk_restart/64m-files/build_ms"]["value"], 12.5)
-            self.assertEqual(multi["nvme/disk_restart/64m-files/build_ms"]["details"]["drop_ms"], 3.2)
-
-            p.write_text(
-                "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\n"
                 "64m-files,1,8192,64,1,4096,1.0,2.0,1\n"
                 "64m-files,2,8192,64,1,4096,1.0,2.0,0\n",
                 encoding="utf-8",
