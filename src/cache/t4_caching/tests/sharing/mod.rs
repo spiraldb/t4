@@ -1079,7 +1079,111 @@ fn a_clients_forget_path_delete_and_put_retire_its_owners_path_table() {
 }
 
 #[test]
-fn read_only_client_replays_overflow_once_after_reconnect() {
+fn a_ready_delete_batch_confirms_retirements_once_before_the_first_result() {
+    use super::super::known_files::{InFlightDeletes, KnownFiles};
+    use crate::cache::storage::PathRetirement;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let build = || sharing_builder(&inner, &dir, &transport).build().unwrap();
+        let _owner = build();
+        let client = build();
+        let store = client.cache_store();
+        let known = Arc::new(KnownFiles::new(
+            std::num::NonZeroUsize::MIN,
+            Arc::downgrade(&store),
+        ));
+        let input = stream::iter((0..64).map(|i| Ok(Path::from(format!("delete/{i}")))));
+        let mut results = InFlightDeletes::wrap_stream(&known, input.boxed(), |paths| {
+            paths
+                .map(|_| {
+                    std::future::ready(Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "delete failed".into(),
+                    }))
+                })
+                .buffered(32)
+                .boxed()
+        });
+        for _ in 0..2 {
+            assert!(block_on(results.next()).unwrap().is_err());
+            assert_eq!(client.unconfirmed_client_retirements(), 0);
+            // A second barrier for this batch also confirms this unrelated retirement.
+            store.forget_path(b"later", PathRetirement::All);
+            assert_eq!(block_on(results.by_ref().take(31).count()), 31);
+            assert_eq!(client.unconfirmed_client_retirements(), 1);
+        }
+        assert!(block_on(results.next()).is_none());
+    });
+}
+
+#[test]
+fn standalone_heads_and_forwarded_reads_confirm_only_superseded_versions() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let inner = Arc::new(CountingStore::default());
+        let build = || {
+            sharing_builder(&inner, &dir, &transport)
+                .with_max_tracked_paths(4)
+                .build()
+                .unwrap()
+        };
+        let owner = build();
+        let client = build();
+        let connection = client.cache_store().owner_connection().unwrap();
+        let warm = Path::from("warm");
+        let bytes = file_bytes(64, 1);
+        put(inner.as_ref(), &warm, &bytes);
+        assert_eq!(get_range(&owner, &warm, 0..64), bytes);
+        for forwarded in [false, true] {
+            let probe = |path: &Path| {
+                let meta = if forwarded {
+                    let options = GetOptions::new().with_if_none_match(Some("different"));
+                    block_on(client.get_opts(path, options)).unwrap().meta
+                } else {
+                    block_on(client.head(path)).unwrap()
+                };
+                assert_eq!(client.unconfirmed_client_retirements(), 0);
+                meta
+            };
+            for i in 0..16 {
+                let path = Path::from(format!("cold-{forwarded}-{i}"));
+                put(inner.as_ref(), &path, &bytes);
+                let meta = probe(&path);
+                let before = connection.socket_bytes();
+                assert_eq!(probe(&path), meta);
+                assert_eq!(connection.socket_bytes(), before);
+            }
+            let changed = Path::from(format!("changed-{forwarded}"));
+            put(inner.as_ref(), &changed, &bytes);
+            assert_eq!(get_range(&owner, &changed, 0..64), bytes);
+            assert_eq!(block_on(owner.known_size(&changed)), Some(64));
+            put(inner.as_ref(), &changed, &file_bytes(128, 2));
+            assert_eq!(probe(&changed).size, 128);
+            assert_eq!(block_on(owner.known_size(&changed)), None);
+            inner.take_asked();
+            assert_eq!(get_range(&owner, &warm, 0..64), bytes);
+            assert!(inner.take_asked().is_empty());
+        }
+    });
+}
+
+// Model cancellation between remember_answer and sync_forgets.
+fn interrupt_head(client: &T4Caching, inner: &CountingStore, path: &Path) {
+    use super::super::known_files::KnownFiles;
+
+    let store = client.cache_store();
+    let known = KnownFiles::new(std::num::NonZeroUsize::MIN, Arc::downgrade(&store));
+    let before = known.before(path);
+    let head = block_on(inner.get_opts(path, GetOptions::new().with_head(true))).unwrap();
+    known.remember_answer(path, &head, &before);
+}
+
+#[test]
+fn interrupted_reads_replay_overflow_once_after_reconnect() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let dir = CacheDirectory::new();
         let transport = crate::cache::cache_stores::TestTransport::default();
@@ -1091,7 +1195,7 @@ fn read_only_client_replays_overflow_once_after_reconnect() {
         for name in ["first", "second"] {
             let path = Path::from(name);
             put(inner.as_ref(), &path, &file_bytes(64, 1));
-            block_on(client.head(&path)).unwrap();
+            interrupt_head(&client, &inner, &path);
         }
         drop(first);
         wait_until(|| old.owner_gone(), "first owner disconnects");
@@ -1128,7 +1232,7 @@ fn a_size_probe_replays_other_paths_after_reconnect() {
             &[file_bytes(64, 1)],
         ));
         put(inner.as_ref(), &path, &file_bytes(64, 2));
-        block_on(client.head(&path)).unwrap();
+        interrupt_head(&client, &inner, &path);
         assert_eq!(client.unconfirmed_client_retirements(), 1);
         assert_eq!(block_on(next.known_size(&path)), Some(64));
         assert_eq!(block_on(client.known_size(&Path::from("other"))), None);
@@ -1159,10 +1263,9 @@ fn first_size_probe_after_takeover_waits_for_local_retirement() {
         assert_eq!(block_on(client.known_size(&path)), Some(64));
         drop(owner);
         wait_until(|| connection.owner_gone(), "the owner disconnects");
-        // Overwrite remotely while disconnected: `client.head` records `ExceptVersion(v2, 128)`
-        // before takeover, which `own()` must apply to the replayed log before `known_size` reads.
+        // After takeover, `own()` must apply the retirement before `known_size` reads the log.
         put(inner.as_ref(), &path, &file_bytes(128, 2));
-        block_on(client.head(&path)).unwrap();
+        interrupt_head(&client, &inner, &path);
         assert!(!owns(&client));
         assert_eq!(block_on(client.known_size(&path)), None);
         assert!(owns(&client));
@@ -1243,6 +1346,25 @@ fn large_list_drains_confirmed_retirements_and_preserves_warm_cache_across_recon
         let listed_a: Vec<_> =
             block_on(client.list(Some(&Path::from("listed-a"))).try_collect()).unwrap();
         assert_eq!(listed_a.len(), 320);
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+
+        // A HEAD that adds attributes to the same bytes needs no retirement.
+        let before = old.socket_bytes();
+        block_on(client.head(&listed_a[0].location)).unwrap();
+        assert_eq!(old.socket_bytes(), before);
+
+        // A warm HEAD must leave unrelated retirements alone.
+        client
+            .cache_store()
+            .forget_path(b"other", crate::cache::storage::PathRetirement::All);
+        let before = old.socket_bytes();
+        assert_eq!(
+            block_on(client.head(&listed_a[0].location)).unwrap(),
+            listed_a[0]
+        );
+        assert_eq!(old.socket_bytes(), before);
+        assert_eq!(client.unconfirmed_client_retirements(), 1);
+        block_on(client.head(&listed_a[1].location)).unwrap();
         assert_eq!(client.unconfirmed_client_retirements(), 0);
 
         // A duplicate list needs no IPC.

@@ -11,7 +11,9 @@ use crate::io::sync::{Mutex, MutexGuard};
 #[derive(Default)]
 pub(in crate::cache) struct ObservationCounters {
     current: AtomicU64,
-    max_evicted: AtomicU64,
+    // Shuttle atomics can yield under the uninstrumented BBTreeMap leaf latch.
+    // The latch protects publication, so model the switch after removal instead.
+    max_evicted: std::sync::atomic::AtomicU64,
 }
 
 pub(in crate::cache) trait SlotObservation: Copy {
@@ -549,16 +551,18 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
                             if slot.fifo_gen != fifo_gen {
                                 return false;
                             }
+                            // A reader on another stripe must see the fence if it sees a miss.
+                            G::record_evicted(&self.observations, slot.observed_gen.into_gen());
                             self.index.on_remove(&slot.value);
                             true
                         })
-                        .map(|(_, slot)| (slot.observed_gen.into_gen(), slot.value))
+                        .map(|(_, slot)| slot.value)
                 }) else {
                     break;
                 };
-                if let Some((evicted_obs, value)) = removed {
+                if let Some(value) = removed {
+                    crate::io::sync::cooperative_yield();
                     state.live -= 1;
-                    G::record_evicted(&self.observations, evicted_obs);
                     evicted.push(value);
                 }
             }

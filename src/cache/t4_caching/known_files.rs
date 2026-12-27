@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use futures_util::stream::{BoxStream, Stream, StreamExt};
+use futures_util::stream::{self, BoxStream, Stream, StreamExt};
 use object_store::path::Path;
 use object_store::{Attributes, GetOptions, GetResult, GetResultPayload, ObjectMeta, PutResult};
 #[cfg(verus_only)]
@@ -152,6 +152,14 @@ impl KnownEntry {
         }
     }
 
+    fn listed_hit(&self, meta: &ObjectMeta) -> Option<Arc<KnownFile>> {
+        match self {
+            Self::Verified { file, .. } if file.has_bytes_of(meta) => Some(Arc::clone(file)),
+            Self::Listed(file) if file.meta == *meta => Some(Arc::clone(file)),
+            _ => None,
+        }
+    }
+
     fn file(&self) -> &KnownFile {
         match self {
             Self::Verified { file, .. } | Self::Listed(file) => file,
@@ -219,24 +227,24 @@ enum MetasMutation {
 
 #[cfg_attr(verus_only, verus_verify)]
 impl MetasMutation {
-    // A cold probe can replace a caller's hint. A compatible store error gives that
-    // hint new evidence, so the epoch must fence cold probes too.
+    // Only a live verified slot can fence both cold probes and late LIST results.
+    // FIFO eviction on another stripe can remove it before the bump.
     #[cfg_attr(verus_only, verus_spec(advance =>
-        ensures advance == self.changes_epoch(),
+        ensures advance == self.changes_epoch(slot_present),
     ))]
-    fn advances_epoch(&self) -> bool {
-        !matches!(self, Self::BumpCompatibleObservation { verified: true })
+    fn advances_epoch(&self, slot_present: bool) -> bool {
+        !slot_present || !matches!(self, Self::BumpCompatibleObservation { verified: true })
     }
 
     #[cfg(verus_only)]
     verus_impl! {
-        spec fn changes_epoch(&self) -> bool {
-            *self != (Self::BumpCompatibleObservation { verified: true })
+        spec fn changes_epoch(&self, slot_present: bool) -> bool {
+            !slot_present || *self != (Self::BumpCompatibleObservation { verified: true })
         }
     }
 }
 
-/// One path under the writes lock. The map assigns fresh observations and records
+/// One path under the path's stripe lock. The map assigns fresh observations and records
 /// the largest observation that FIFO eviction removes.
 #[cfg_attr(verus_only, verus_verify)]
 struct ObservationFence {
@@ -303,18 +311,19 @@ impl ObservationFence {
         }
 
         spec fn apply_bump_compatible(self, n: Self) -> bool {
+            let slot_present = self.kind != SlotKind::Absent;
+            // After eviction, cover the case where the earlier lookup saw a verified slot.
             let action = MetasMutation::BumpCompatibleObservation {
-                verified: self.kind == SlotKind::Verified,
+                verified: self.kind != SlotKind::Listed,
             };
-            &&& self.kind != SlotKind::Absent
             &&& n.kind == self.kind
-            &&& self.fresh_slot(n)
-            &&& (action.changes_epoch() ==> n.epoch > self.epoch)
+            &&& (if slot_present { self.fresh_slot(n) } else { n.slot_obs == 0 })
+            &&& (action.changes_epoch(slot_present) ==> n.epoch > self.epoch)
         }
 
         spec fn apply_remove(self, n: Self) -> bool {
             &&& n.kind == SlotKind::Absent && n.slot_obs == 0
-            &&& (MetasMutation::Remove.changes_epoch() ==> n.epoch > self.epoch)
+            &&& (MetasMutation::Remove.changes_epoch(self.kind != SlotKind::Absent) ==> n.epoch > self.epoch)
         }
 
         spec fn apply_fifo_evict(self, n: Self) -> bool {
@@ -371,6 +380,13 @@ impl ObservationFence {
 }
 
 const EPOCH_STRIPES: usize = 1024;
+const READY_BATCH: usize = 1024;
+
+#[derive(Default)]
+struct PathStripe {
+    writes: AdmissionGate,
+    epoch: AtomicU64,
+}
 
 /// One LIST captures the epochs once. Each result uses its own path's stripe.
 pub(super) struct ListingSnapshot {
@@ -387,15 +403,14 @@ impl ListingSnapshot {
     }
 }
 
-/// Lock order invariant: whenever `writes` is held alongside `PersistenceLog`, `PathTable`, or
-/// `metas`, `writes` is always acquired first (`writes` -> `PersistenceLog::append` ->
-/// `PathTable::provisional` -> `BoundedPathMap::eviction` -> `BBTreeMap` leaf latch).
+/// Each mutation locks one stripe. Only a full clear locks all stripes in index order.
+/// The lock order is `PathStripe::writes` -> `PersistenceLog::append` ->
+/// `PathTable::provisional` -> `BoundedPathMap::eviction` -> `BBTreeMap` leaf latch.
+/// FIFO eviction never takes the lock for the evicted path.
 pub(super) struct KnownFiles {
     metas: ObservedPathMap<KnownEntry>,
     cache_store: Weak<dyn CacheStore>,
-    writes: AdmissionGate,
-    /// Under `writes`, a path invalidation fences cold probes on its stripe.
-    epochs: Box<[AtomicU64; EPOCH_STRIPES]>,
+    stripes: Box<[PathStripe; EPOCH_STRIPES]>,
 }
 
 impl KnownFiles {
@@ -403,8 +418,12 @@ impl KnownFiles {
         Self {
             metas: ObservedPathMap::new_observed(capacity),
             cache_store,
-            writes: AdmissionGate::default(),
-            epochs: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            // Build on the heap because the stripe array exceeds a Shuttle task's stack.
+            stripes: (0..EPOCH_STRIPES)
+                .map(|_| PathStripe::default())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
         }
     }
 
@@ -496,23 +515,29 @@ impl KnownFiles {
         Self::stripe(Self::key(location))
     }
 
-    fn epoch(&self, key: &[u8]) -> &AtomicU64 {
-        &self.epochs[Self::stripe(key)]
+    fn stripe_for(&self, key: &[u8]) -> &PathStripe {
+        &self.stripes[Self::stripe(key)]
+    }
+
+    fn current_observation(&self) -> u64 {
+        self.metas.current_observation()
     }
 
     pub(super) fn before_listing(&self) -> ListingSnapshot {
         ListingSnapshot {
             epochs: Box::new(std::array::from_fn(|i| {
-                self.epochs[i].load(Ordering::Acquire)
+                self.stripes[i].epoch.load(Ordering::Acquire)
             })),
-            observation: self.metas.current_observation(),
+            observation: self.current_observation(),
         }
     }
 
     fn before_path(&self, location: &Path) -> KnownBeforeSnapshot {
         KnownBeforeSnapshot::capture_before_listing(
-            self.epoch(Self::key(location)).load(Ordering::Acquire),
-            self.metas.current_observation(),
+            self.stripe_for(Self::key(location))
+                .epoch
+                .load(Ordering::Acquire),
+            self.current_observation(),
         )
     }
 
@@ -546,14 +571,15 @@ impl KnownFiles {
         before: &KnownBeforeSnapshot,
     ) -> Arc<KnownFile> {
         let key = Self::key(location);
-        if self.writes.no_active_admissions()
+        let stripe = self.stripe_for(key);
+        if stripe.writes.no_active_admissions()
             && let Some(Some(file)) = self
                 .metas
                 .read(key, |entry| entry.duplicate(meta, attributes))
         {
             return file;
         }
-        let mut writes = self.writes.lock();
+        let mut writes = stripe.writes.lock();
         writes.note_mutation(key);
         // Copy the slot under the latch. Read its hint only after the latch releases.
         let current = self
@@ -572,24 +598,26 @@ impl KnownFiles {
         let fence = ObservationFence {
             kind,
             slot_obs,
-            epoch: self.epoch(key).load(Ordering::Acquire),
-            current_obs: self.metas.current_observation(),
+            epoch: stripe.epoch.load(Ordering::Acquire),
+            current_obs: self.current_observation(),
             max_evicted_obs: self.metas.max_evicted_observation(),
         };
         debug_assert!(fence.slot_obs <= fence.current_obs);
         if !fence.decides_to_keep(before) {
             return KnownFile::snapshot(location, meta, attributes, None);
         }
-        let scope = meta.e_tag.as_deref().map_or(PathRetirement::All, |e_tag| {
-            PathRetirement::ExceptVersion {
-                e_tag,
-                size: meta.size,
-            }
-        });
-        self.retire_cache_paths(Some((key, scope)));
         let compatible = current
             .map(|(_, entry)| entry)
             .filter(|entry| entry.file().has_bytes_of(meta));
+        if !matches!(&compatible, Some(KnownEntry::Verified { .. })) {
+            let scope = meta.e_tag.as_deref().map_or(PathRetirement::All, |e_tag| {
+                PathRetirement::ExceptVersion {
+                    e_tag,
+                    size: meta.size,
+                }
+            });
+            self.retire_cache_paths(Some((key, scope)));
+        }
         let file = KnownFile::snapshot(
             location,
             meta,
@@ -611,18 +639,16 @@ impl KnownFiles {
     }
 
     pub(super) fn remember_listed(&self, meta: ObjectMeta) -> Arc<KnownFile> {
-        let _writes = self.writes.lock();
         let key = Self::key(&meta.location);
-        let detached_hint = match self.metas.read(key, Clone::clone) {
-            Some(KnownEntry::Verified { file, .. }) => {
-                if file.has_bytes_of(&meta) {
-                    return file;
-                }
-                true
-            }
-            Some(KnownEntry::Listed(file)) if file.meta == meta => return file,
-            _ => false,
-        };
+        if let Some(Some(file)) = self.metas.read(key, |entry| entry.listed_hit(&meta)) {
+            return file;
+        }
+        let _writes = self.stripe_for(key).writes.lock();
+        let current = self.metas.read(key, Clone::clone);
+        if let Some(file) = current.as_ref().and_then(|entry| entry.listed_hit(&meta)) {
+            return file;
+        }
+        let detached_hint = matches!(current, Some(KnownEntry::Verified { .. }));
         let file = Arc::new(KnownFile {
             meta,
             attributes: None,
@@ -651,10 +677,11 @@ impl KnownFiles {
             .and_then(|staged| {
                 let store = self.cache_store.upgrade()?;
                 let key = Self::key(location);
-                let mut writes = self.writes.lock();
+                let stripe = self.stripe_for(key);
+                let mut writes = stripe.writes.lock();
                 let cache_ticket = store.local_cache()?.begin_write_admission(key);
                 let known_ticket = writes.begin(key);
-                self.writes.started(&writes);
+                stripe.writes.started(&writes);
                 Some(PendingWrite::Admit {
                     store,
                     known_ticket,
@@ -678,20 +705,18 @@ impl KnownFiles {
         retirement: Option<PathRetirement<'_>>,
     ) {
         writes.note_mutation(key);
-        match metas_action {
-            MetasMutation::Remove => {
-                self.metas.remove(key);
-            }
+        let slot_present = match metas_action {
+            MetasMutation::Remove => self.metas.remove(key).is_some(),
             MetasMutation::BumpCompatibleObservation { .. } => {
-                if let Some((obs, Some(lease))) =
-                    self.metas.bump_observation(key, KnownEntry::lease)
-                {
-                    lease.publish(obs);
+                let bumped = self.metas.bump_observation(key, KnownEntry::lease);
+                if let Some((obs, Some(lease))) = &bumped {
+                    lease.publish(*obs);
                 }
+                bumped.is_some()
             }
-        }
-        if metas_action.advances_epoch() {
-            self.epoch(key).fetch_add(1, Ordering::Release);
+        };
+        if metas_action.advances_epoch(slot_present) {
+            self.stripe_for(key).epoch.fetch_add(1, Ordering::Release);
         }
         if let Some(scope) = retirement {
             self.retire_cache_paths(Some((key, scope)));
@@ -699,33 +724,30 @@ impl KnownFiles {
     }
 
     fn forget_write(&self, location: &Path, retirement: Option<PathRetirement<'_>>) {
-        let mut writes = self.writes.lock();
-        self.apply_path_invalidation(
-            &mut writes,
-            Self::key(location),
-            MetasMutation::Remove,
-            retirement,
-        );
+        let key = Self::key(location);
+        let mut writes = self.stripe_for(key).writes.lock();
+        self.apply_path_invalidation(&mut writes, key, MetasMutation::Remove, retirement);
     }
 
     fn forget_in_flight<'p>(&self, clear_all: bool, paths: impl IntoIterator<Item = &'p Path>) {
-        let mut writes = self.writes.lock();
-        if clear_all {
-            writes.note_clear_all();
-            self.metas.retain(|_, _| false);
-            self.retire_cache_paths(None);
-            for epoch in self.epochs.iter() {
-                epoch.fetch_add(1, Ordering::Release);
-            }
-        } else {
+        if !clear_all {
             for path in paths {
-                self.apply_path_invalidation(
-                    &mut writes,
-                    Self::key(path),
-                    MetasMutation::Remove,
-                    Some(PathRetirement::All),
-                );
+                self.forget_path(path);
             }
+            return;
+        }
+        let mut guards: Vec<_> = self
+            .stripes
+            .iter()
+            .map(|stripe| stripe.writes.lock())
+            .collect();
+        for writes in &mut guards {
+            writes.note_clear_all();
+        }
+        self.metas.retain(|_, _| false);
+        self.retire_cache_paths(None);
+        for stripe in &self.stripes[..] {
+            stripe.epoch.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -781,7 +803,7 @@ impl KnownFiles {
             _ => PathRetirement::All,
         };
         let key = Self::key(location);
-        let mut writes = self.writes.lock();
+        let mut writes = self.stripe_for(key).writes.lock();
         let kept_state = self.metas.read(key, |entry| {
             let failed = conditions.check_preconditions(&entry.file().meta).err();
             let stale = failed.map(|failed| discriminant(&failed)) != Some(discriminant(error));
@@ -886,7 +908,6 @@ impl KnownFiles {
         before: ListingSnapshot,
         listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        const READY_BATCH: usize = 1024;
         let known = Arc::clone(self);
         listed
             .ready_chunks(READY_BATCH)
@@ -901,7 +922,7 @@ impl KnownFiles {
                     if remembered_any {
                         known.sync_forgets().await;
                     }
-                    futures_util::stream::iter(batch)
+                    stream::iter(batch)
                 }
             })
             .flatten()
@@ -987,7 +1008,12 @@ impl Stream for ObservedFileStream<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.stream.size_hint()
+        let (low, high) = self.stream.size_hint();
+        if self.syncing.is_some() {
+            (low.saturating_add(1), high.and_then(|n| n.checked_add(1)))
+        } else {
+            (low, high)
+        }
     }
 }
 
@@ -1102,7 +1128,8 @@ impl WriteReservation<'_> {
             return None;
         };
         let key = KnownFiles::key(self.location);
-        let mut writes = self.known.writes.lock();
+        let stripe = self.known.stripe_for(key);
+        let mut writes = stripe.writes.lock();
         self.known.metas.remove(key);
         // The owner keeps the cache for its lifetime once it reserves a ticket.
         let cache = store
@@ -1126,8 +1153,8 @@ impl WriteReservation<'_> {
         {
             store.forget_path(key, scope);
         }
-        self.known.epoch(key).fetch_add(1, Ordering::Release);
-        self.known.writes.finished(&writes);
+        stripe.epoch.fetch_add(1, Ordering::Release);
+        stripe.writes.finished(&writes);
         drop(writes);
         Some(WriteFill {
             store,
@@ -1146,7 +1173,7 @@ impl Drop for WriteReservation<'_> {
 /// Bounds in-flight `delete_stream` path tracking while forgetting paths on start, completion,
 /// mid-stream error, or early stream drop.
 ///
-/// Lock order: `state` -> `KnownFiles::writes` -> `PersistenceLog::append` ->
+/// Lock order: `state` -> `PathStripe::writes` -> `PersistenceLog::append` ->
 /// `PathTable::provisional` -> `BoundedPathMap::eviction`.
 pub(super) struct InFlightDeletes {
     known: Arc<KnownFiles>,
@@ -1158,6 +1185,9 @@ struct InFlightDeleteState {
     paths: HashMap<Path, usize>,
     pending: usize,
     input_errors: usize,
+    last_input_failure: Option<u64>,
+    batch_started: bool,
+    paused_input: Option<std::task::Waker>,
     overflowed: bool,
 }
 
@@ -1181,32 +1211,94 @@ impl InFlightDeletes {
         ) -> BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let in_flight = Arc::new(Self::new(known));
-        let taken = Arc::clone(&in_flight);
-        let locations = locations
-            .inspect(move |location| match location {
-                Ok(path) => taken.started(path),
-                Err(_) => taken.failed_input(),
-            })
-            .boxed();
-        let output = DeleteOutputGuard(in_flight);
-        run_delete(locations)
-            .then(move |item| {
-                match &item {
-                    Ok(path) => output.0.completed(path),
-                    Err(_) => output.0.failed_output(),
+        let input = Arc::clone(&in_flight);
+        let mut locations = locations;
+        let locations = stream::poll_fn(move |cx| {
+            if input.pause_input(cx) {
+                return Poll::Pending;
+            }
+            let item = locations.poll_next_unpin(cx);
+            if let Poll::Ready(Some(location)) = &item {
+                match location {
+                    Ok(path) => input.started(path),
+                    Err(_) => input.failed_input(),
                 }
-                let known = Arc::clone(&output.0.known);
-                async move {
-                    known.sync_forgets().await;
-                    item
-                }
-            })
-            .boxed()
+            }
+            item
+        });
+        let mut results = run_delete(locations.boxed()).fuse();
+        let output = DeleteOutputGuard(Arc::clone(&in_flight));
+        stream::poll_fn(move |cx| {
+            let Some(first) = std::task::ready!(results.poll_next_unpin(cx)) else {
+                return Poll::Ready(None);
+            };
+            // Stop at the last accepted input. Another poll can ask the store for new work.
+            let limit = {
+                let mut state = in_flight.lock_state();
+                state.batch_started = true;
+                READY_BATCH.min(state.pending + state.input_errors)
+            };
+            let mut batch = vec![first];
+            while batch.len() < limit {
+                let Poll::Ready(Some(item)) = results.poll_next_unpin(cx) else {
+                    break;
+                };
+                batch.push(item);
+            }
+            Poll::Ready(Some(batch))
+        })
+        .then(move |batch| {
+            output.0.finish_batch(&batch);
+            let known = Arc::clone(&output.0.known);
+            async move {
+                known.sync_forgets().await;
+                stream::iter(batch)
+            }
+        })
+        .flatten()
+        .boxed()
+    }
+
+    // Extra polls for a ready batch must not refill the store's input buffer.
+    // A background task can also poll the input. Clone and drop its waker outside the lock.
+    fn pause_input(&self, cx: &Context<'_>) -> bool {
+        if !self.lock_state().batch_started {
+            return false;
+        }
+        let waker = cx.waker().clone();
+        let mut state = self.lock_state();
+        if !state.batch_started {
+            return false;
+        }
+        let previous = state.paused_input.replace(waker);
+        drop(state);
+        drop(previous);
+        true
+    }
+
+    fn finish_batch(&self, batch: &[object_store::Result<Path>]) {
+        let mut errors = 0;
+        for item in batch {
+            match item {
+                Ok(path) => self.completed(path),
+                Err(_) => errors += 1,
+            }
+        }
+        if errors > 0 {
+            self.failed_outputs(errors);
+        }
+        let paused = {
+            let mut state = self.lock_state();
+            state.batch_started = false;
+            state.paused_input.take()
+        };
+        crate::io::waker_relay::WakerRelay::wake_inline(paused);
     }
 
     fn started(&self, path: &Path) {
         let mut state = self.lock_state();
         state.pending += 1;
+        state.last_input_failure = None;
         if !state.overflowed {
             if let Some(count) = state.paths.get_mut(path) {
                 *count += 1;
@@ -1237,16 +1329,22 @@ impl InFlightDeletes {
     fn failed_input(&self) {
         let mut state = self.lock_state();
         state.input_errors += 1;
-        self.forget_pending(&state);
+        // Sample before the pass so a concurrent insertion forces another pass.
+        let observation = self.known.current_observation();
+        if state.last_input_failure != Some(observation) {
+            self.forget_pending(&state);
+            state.last_input_failure = Some(observation);
+        }
     }
 
-    fn failed_output(&self) {
+    fn failed_outputs(&self, errors: usize) {
         let mut state = self.lock_state();
+        // Invalidate before the last failure can clear the pending paths.
         self.forget_pending(&state);
-        // The store can forward an input error without a corresponding start.
-        if state.input_errors > 0 {
-            state.input_errors -= 1;
-        } else {
+        // The store can forward input errors without corresponding starts.
+        let forwarded = errors.min(state.input_errors);
+        state.input_errors -= forwarded;
+        for _ in forwarded..errors {
             state.finish_item();
         }
     }
@@ -1296,7 +1394,7 @@ impl Drop for DeleteOutputGuard {
 mod unit_tests {
     use super::*;
 
-    fn verified(path: &str) -> ObjectMeta {
+    pub(super) fn verified(path: &str) -> ObjectMeta {
         ObjectMeta {
             location: Path::from(path),
             size: 16,
@@ -1345,6 +1443,97 @@ mod unit_tests {
     }
 
     #[test]
+    fn input_errors_repeat_invalidation_only_after_new_work_or_an_observation() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
+            let deletes = InFlightDeletes::new(&known);
+            let meta = verified("pending");
+            let path = &meta.location;
+            let epoch = || known.before(path).epoch;
+            deletes.started(path);
+            deletes.failed_input();
+            let first = epoch();
+            for _ in 0..64 {
+                deletes.failed_input();
+            }
+            assert_eq!(epoch(), first);
+            known.remember_meta(&meta, &known.before(path));
+            deletes.failed_input();
+            assert!(known.get(path).is_none());
+            assert_eq!(epoch(), first + 1);
+            deletes.started(path);
+            deletes.failed_input();
+            assert_eq!(epoch(), first + 3);
+            drop(deletes);
+            assert_eq!(epoch(), first + 4);
+        });
+    }
+
+    #[test]
+    fn ready_delete_errors_retire_each_pending_path_once_per_batch() {
+        use futures_util::{FutureExt, stream};
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(64).unwrap()));
+            let metas: Vec<_> = (0..64).map(|i| verified(&format!("delete/{i}"))).collect();
+            let inputs = metas
+                .iter()
+                .map(|m| Ok(m.location.clone()))
+                .collect::<Vec<_>>();
+            let mut results =
+                InFlightDeletes::wrap_stream(&known, stream::iter(inputs).boxed(), |paths| {
+                    let paths = paths.collect::<Vec<_>>().now_or_never().unwrap();
+                    for meta in &metas {
+                        known.remember_meta(meta, &known.before(&meta.location));
+                    }
+                    stream::iter(paths.into_iter().enumerate().map(|(i, path)| {
+                        if i % 4 == 0 {
+                            path
+                        } else {
+                            Err(object_store::Error::Generic {
+                                store: "test",
+                                source: "failed".into(),
+                            })
+                        }
+                    }))
+                    .boxed()
+                });
+            let before = known.before_listing();
+            let mut expected = before.epochs;
+            for meta in &metas {
+                assert!(known.get(&meta.location).is_some());
+                expected[KnownFiles::stripe(KnownFiles::key(&meta.location))] += 1;
+            }
+            for i in 0..metas.len() {
+                let item = results.next().now_or_never().unwrap().unwrap();
+                assert_eq!(item.is_ok(), i % 4 == 0);
+            }
+            assert!(metas.iter().all(|meta| known.get(&meta.location).is_none()));
+            assert_eq!(known.before_listing().epochs, expected);
+        });
+    }
+
+    #[test]
+    fn observed_stream_counts_the_error_until_sync_finishes() {
+        use futures_util::{FutureExt, stream};
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
+            let file = known.remember_listed(verified("stream"));
+            let mut observed =
+                known.observe_file_stream(&file, stream::iter([Ok(Bytes::new())]).boxed());
+            assert_eq!(observed.size_hint(), (1, Some(1)));
+            observed.syncing = Some(Box::pin(std::future::ready(object_store::Error::Generic {
+                store: "test",
+                source: "failed".into(),
+            })));
+            assert_eq!(observed.size_hint(), (2, Some(2)));
+            assert!(observed.next().now_or_never().unwrap().unwrap().is_err());
+            assert_eq!(observed.size_hint(), (1, Some(1)));
+        });
+    }
+
+    #[test]
     fn in_flight_deletes_bound_memory_and_clear_only_on_overflowed_error_or_drop() {
         crate::io::test_schedule::TestSchedule::once(|| {
             let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(8).unwrap()));
@@ -1355,11 +1544,11 @@ mod unit_tests {
             let pre = Path::from("pre");
             deletes.started(&pre);
             deletes.failed_input();
-            deletes.failed_output();
+            deletes.failed_outputs(1);
             assert_eq!(deletes.lock_state().pending, 1);
             deletes.completed(&pre);
             deletes.started(&pre);
-            deletes.failed_output();
+            deletes.failed_outputs(1);
             assert_eq!(deletes.lock_state().pending, 0);
 
             let keep = Path::from("keep");
@@ -1381,7 +1570,7 @@ mod unit_tests {
             }
             let stale_before = known.before(&keep);
             let stale_list = known.before_listing();
-            failing.failed_output();
+            failing.failed_outputs(1);
             let after_clear = known.before_listing();
             assert!(
                 stale_list
@@ -1396,6 +1585,30 @@ mod unit_tests {
                 known.get(&keep).is_none(),
                 "cold HEAD started before overflowed error must not install stale entry"
             );
+        });
+    }
+
+    #[test]
+    fn verification_of_a_listed_hint_retires_old_bytes() {
+        #[cfg(not(feature = "shuttle"))]
+        use pollster::block_on;
+        #[cfg(feature = "shuttle")]
+        use shuttle::future::block_on;
+
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let store = test_store();
+            let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
+            let cache = store.local_cache().unwrap();
+            let mut meta = verified("a");
+            let bytes = Bytes::from(vec![1; meta.size as usize]);
+            block_on(cache.admit_written(b"a", "v1", meta.size, std::slice::from_ref(&bytes)));
+            let old_bytes = || cache.try_read_memory(b"a", "v1", meta.size, 0..meta.size, None);
+
+            meta.e_tag = Some("v2".into());
+            known.remember_listed(meta.clone());
+            assert_eq!(old_bytes(), Some(bytes));
+            known.remember_meta(&meta, &known.before(&meta.location));
+            assert_eq!(old_bytes(), None);
         });
     }
 
@@ -1488,11 +1701,12 @@ mod unit_tests {
             let store = test_store();
             let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
             let path = Path::from("write");
+            let writes = &known.stripe_for(KnownFiles::key(&path)).writes;
             let reserve = || known.reserve_write(&path, staged(&path));
             let cache = store.local_cache().unwrap();
             let assert_released = || {
-                assert!(known.writes.no_active_admissions());
-                assert_eq!(known.writes.lock().track_count(), 0);
+                assert!(writes.no_active_admissions());
+                assert_eq!(writes.lock().track_count(), 0);
                 assert_eq!(cache.write_admission_tracks(), 0);
             };
             let oversized = "x".repeat(crate::cache::storage::PathTable::MAX_ETAG_LEN + 1);
@@ -1522,10 +1736,10 @@ mod unit_tests {
             let mut first = reserve();
             let mut second = reserve();
             // Independent probes detect a missing clear in either ticket table.
-            let local = known.writes.lock().begin(b"local");
+            let local = writes.lock().begin(b"local");
             let owner = cache.begin_write_admission(b"owner");
             known.forget_in_flight(true, []);
-            assert!(!known.writes.lock().complete(b"local", local));
+            assert!(!writes.lock().complete(b"local", local));
             assert!(
                 cache
                     .begin_admit_written(b"owner", "stale", 128, owner)
@@ -1550,37 +1764,19 @@ mod unit_tests {
         use object_store::{Attribute, AttributeValue, Extensions};
 
         crate::io::test_schedule::TestSchedule::once(|| {
-            let known = KnownFiles::with_capacity(NonZeroUsize::new(8).unwrap());
-
             for listed_first in [false, true] {
-                let path = Path::from(if listed_first {
-                    "listed-before-list"
-                } else {
-                    "list-before-open-listed"
-                });
-                let meta = ObjectMeta {
-                    location: path.clone(),
-                    size: 256,
-                    e_tag: Some("etag-v1".into()),
-                    last_modified: std::time::UNIX_EPOCH.into(),
-                    version: None,
-                };
-
-                let before_handle = listed_first.then(|| known.remember_listed(meta.clone()));
-                if let Some(handle) = &before_handle {
-                    assert!(!handle.is_live_verified());
+                let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
+                let meta = verified("a");
+                let path = &meta.location;
+                let mut handles = Vec::new();
+                if listed_first {
+                    let hint = known.remember_listed(meta.clone());
+                    assert!(!hint.is_live_verified());
+                    handles.push(hint);
                 }
-
-                // Store `list` installs `Verified` metadata without `Attributes`.
-                let before_list = known.before_listing();
-                known.remember_list_result(&meta, &before_list);
-
-                // `open_listed` after `list` receives the live `Verified` entry.
-                let after_handle = known.remember_listed(meta.clone());
-                assert!(after_handle.is_live_verified());
-                if let Some(handle) = &before_handle {
-                    assert!(handle.is_live_verified());
-                }
+                known.remember_list_result(&meta, &known.before_listing());
+                handles.push(known.remember_listed(meta.clone()));
+                assert!(handles.iter().all(|h| h.is_live_verified()));
 
                 // Another caller's `get_opts` / `HEAD` upgrades the entry with `Attributes`.
                 let mut attributes = Attributes::new();
@@ -1595,27 +1791,12 @@ mod unit_tests {
                     attributes: attributes.clone(),
                     extensions: Extensions::default(),
                 };
-                let before_get = known.before(&path);
-                known.remember_answer(&path, &answer, &before_get);
+                known.remember_answer(path, &answer, &known.before(path));
+                assert_eq!(known.get(path).unwrap().attributes(), Some(&attributes));
+                assert!(handles.iter().all(|h| h.is_live_verified()));
 
-                assert_eq!(known.get(&path).unwrap().attributes(), Some(&attributes));
-                assert!(
-                    after_handle.is_live_verified(),
-                    "open_listed handle must retain live observation across Attributes upgrade (listed_first={listed_first})"
-                );
-                if let Some(handle) = &before_handle {
-                    assert!(
-                        handle.is_live_verified(),
-                        "pre-list open_listed handle must retain live observation across Attributes upgrade"
-                    );
-                }
-
-                // Invalidation still clears `observation` on both the upgraded entry and `listed`.
-                known.forget_path(&path);
-                assert!(!after_handle.is_live_verified());
-                if let Some(handle) = &before_handle {
-                    assert!(!handle.is_live_verified());
-                }
+                known.forget_path(path);
+                assert!(handles.iter().all(|h| !h.is_live_verified()));
             }
         });
     }
@@ -1623,26 +1804,125 @@ mod unit_tests {
 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_unit_tests {
+    use super::unit_tests::verified;
     use super::*;
+
+    #[test]
+    fn active_admissions_only_serialize_hits_on_their_stripe() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let store = unit_tests::test_store();
+            let known = KnownFiles::new(NonZeroUsize::new(4).unwrap(), Arc::downgrade(&store));
+            let a = Path::from("a");
+            let stripe = |path: &Path| known.stripe_for(KnownFiles::key(path));
+            let collision = (0..)
+                .map(|i| verified(&format!("other/{i}")))
+                .find(|m| std::ptr::eq(stripe(&a), stripe(&m.location)))
+                .unwrap();
+            let b = verified("b");
+            let b_gate = &stripe(&b.location).writes;
+            let a_gate = &stripe(&a).writes;
+            let hint = verified("a");
+            let listed_a = known.remember_listed(hint.clone());
+            let pending = known.reserve_write(&a, unit_tests::staged(&a));
+            {
+                let _held = a_gate.lock();
+                assert!(Arc::ptr_eq(&listed_a, &known.remember_listed(hint)));
+            }
+            assert!(!a_gate.no_active_admissions());
+            assert!(b_gate.no_active_admissions());
+            let listed = known.remember_listed(b.clone());
+            {
+                // Shuttle reports a deadlock if a warm hit takes this lock.
+                let _held = b_gate.lock();
+                assert!(Arc::ptr_eq(&listed, &known.remember_listed(b.clone())));
+            }
+            let before = known.before(&b.location);
+            let file = known.remember_meta(&b, &before);
+            {
+                let _held = b_gate.lock();
+                assert!(Arc::ptr_eq(&file, &known.remember_meta(&b, &before)));
+                assert!(Arc::ptr_eq(&file, &known.remember_listed(b)));
+            }
+            let path = &collision.location;
+            known.remember_meta(&collision, &known.before(path));
+            let key = KnownFiles::key(path);
+            let ticket = a_gate.lock().begin(key);
+            known.remember_meta(&collision, &known.before(path));
+            assert!(!a_gate.lock().complete(key, ticket));
+            drop(pending);
+            assert!(a_gate.no_active_admissions());
+        });
+    }
+
+    #[test]
+    fn compatible_error_racing_fifo_eviction_keeps_the_fence() {
+        crate::io::test_schedule::TestSchedule::iterations(2_000, || {
+            let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
+            let a = verified("a");
+            let path = &a.location;
+            files.remember_meta(&a, &files.before(path));
+            let listing = files.before_listing();
+            assert_ne!(KnownFiles::stripe(b"a"), KnownFiles::stripe(b"b"));
+            let writer = Arc::clone(&files);
+            let eviction = shuttle::thread::spawn(move || {
+                let b = verified("b");
+                writer.remember_meta(&b, &writer.before(&b.location));
+            });
+            let condition = GetOptions::new().with_if_match(Some("x"));
+            let error = object_store::Error::Precondition {
+                path: path.to_string(),
+                source: "wrong tag".into(),
+            };
+            assert!(files.forget_on_error(path, &condition, &error));
+            eviction.join().unwrap();
+
+            let mut contradicted_x = a;
+            contradicted_x.e_tag = Some("x".into());
+            assert!(
+                !files
+                    .remember_list_result(&contradicted_x, &listing)
+                    .is_live_verified()
+            );
+        });
+    }
+
+    #[test]
+    fn striped_fifo_eviction_never_revives_a_cold_probe() {
+        crate::io::test_schedule::TestSchedule::iterations(64, || {
+            let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
+            let stale = verified("a");
+            let path = &stale.location;
+            let cold = files.before(path);
+            let mut fresh = stale.clone();
+            fresh.e_tag = Some("v2".into());
+            let installed = files.remember_meta(&fresh, &cold);
+            assert!(installed.is_live_verified());
+            let other = verified("b");
+            assert_ne!(KnownFiles::stripe(b"a"), KnownFiles::stripe(b"b"));
+            let reader = Arc::clone(&files);
+            let answer = stale.clone();
+            let job = shuttle::thread::spawn(move || {
+                assert!(!reader.remember_meta(&answer, &cold).is_live_verified());
+            });
+            files.remember_meta(&other, &files.before(&other.location));
+            job.join().unwrap();
+            assert!(!installed.is_live_verified());
+            assert!(files.get(path).is_none());
+            assert!(files.get(&other.location).is_some());
+        });
+    }
 
     #[test]
     fn listed_if_match_read_concurrent_with_forget_write_never_deadlocks() {
         shuttle::check_dfs(
             || {
-                let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(1).unwrap()));
-                let meta = |path: &str| ObjectMeta {
-                    location: Path::from(path),
-                    size: 42,
-                    e_tag: Some("t".to_string()),
-                    last_modified: std::time::UNIX_EPOCH.into(),
-                    version: None,
-                };
-                files.remember_listed(meta("a"));
-                files.remember_listed(meta("b"));
-                files.remember_listed(meta("a"));
+                let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
+                for path in ["a", "b", "a"] {
+                    files.remember_listed(verified(path));
+                }
                 let reader = Arc::clone(&files);
                 let job = shuttle::thread::spawn(move || {
-                    let _ = reader.get_if_match(&Path::from("a"), "t");
+                    let _ = reader.get_if_match(&Path::from("a"), "v1");
                 });
                 files.forget_path(&Path::from("a"));
                 job.join().unwrap();
@@ -1660,21 +1940,19 @@ mod shuttle_unit_tests {
                     NonZeroUsize::new(4).unwrap(),
                     Arc::downgrade(&store),
                 ));
-                let path = Path::from("mc29-dfs");
-                let v1 = ObjectMeta {
-                    location: path.clone(),
-                    size: 64,
-                    e_tag: Some("v1".into()),
-                    last_modified: std::time::UNIX_EPOCH.into(),
-                    version: None,
-                };
-                let v1 = known.remember_meta(&v1, &known.before(&path));
+                let meta = verified("mc29-dfs");
+                let path = meta.location.clone();
+                let v1 = known.remember_meta(&meta, &known.before(&path));
                 let mut guard = known.reserve_write(&path, super::unit_tests::staged(&path));
                 let reader_known = Arc::clone(&known);
                 let reader_v1 = Arc::clone(&v1);
                 let reader_path = path.clone();
                 let reader = shuttle::thread::spawn(move || {
-                    if reader_known.writes.no_active_admissions() {
+                    if reader_known
+                        .stripe_for(KnownFiles::key(&reader_path))
+                        .writes
+                        .no_active_admissions()
+                    {
                         assert!(
                             !reader_v1.is_live_verified(),
                             "zero admissions must imply retirement of v1"

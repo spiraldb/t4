@@ -329,7 +329,9 @@ table.
     `delete_stream` caps in-flight path tracking at
     `InFlightDeletes::MAX_IN_FLIGHT = 32_768`. On mid-stream errors or early
     stream drop, it invalidates in-flight paths or clears all cached metadata
-    if tracking overflowed.
+    if tracking overflowed. The cache groups up to 1,024 ready results
+    from work that the store already accepted. Each batch requests one
+    retirement confirmation and needs at most one pass over pending paths.
 
 11. **`T4Caching` caches object metadata in `KnownFiles` and guards against
     stale updates.** `KnownFiles` caches `ObjectMeta` and `Attributes` per path
@@ -358,8 +360,19 @@ table.
     Otherwise, the cache replaces the metadata and drops the old attributes.
     A different ETag or size also retires superseded versions in `PathTable`.
 
-    Each path hashes to one of 1,024 stripes. A local mutation or removal
-    advances the epoch of that stripe. A full clear advances all epochs.
+    Each path hashes to one of 1,024 stripes. Each stripe owns a lock
+    and an epoch. A local mutation or removal advances that epoch.
+    A full clear locks all stripes in index order and advances all epochs.
+    A compatible `open_listed` hit bypasses the lock.
+    Duplicate store responses bypass the lock only if the stripe has
+    no active write admissions.
+
+    FIFO eviction records the observation under the leaf latch for the
+    evicted path. A reader that sees an absent path also sees that record.
+    A compatible conditional error advances the observation of a verified slot.
+    If FIFO eviction removes the slot before that update, the error advances
+    the stripe epoch instead.
+
     A single-path request reads one epoch. Each `LIST` takes one 8 KiB
     snapshot of all epochs and uses the stripe for each result.
 
@@ -388,6 +401,12 @@ table.
     If a verified entry lacks attributes, `head` sends a `HEAD`.
     A `get_opts` call that finds cached bytes but lacks attributes also
     sends a `HEAD`. Concurrent reads can each send a `HEAD`.
+    An attribute update for the same verified bytes needs no new retirement.
+
+    A shared client requests confirmation of pending retirements before
+    it returns a successful store response to a `HEAD` or forwarded read.
+    A `HEAD` hit with cached attributes needs no IPC.
+    For cached body reads, `StartRead` confirms earlier retirements.
 
     `open_listed` reuses a verified entry only when the caller supplies
     a matching ETag and size. A conflicting hint stays on the handle

@@ -289,7 +289,9 @@ impl T4Caching {
                 return Err(error);
             }
         };
-        Ok(known.remember_answer(location, &head, &before))
+        let file = known.remember_answer(location, &head, &before);
+        known.sync_forgets().await;
+        Ok(file)
     }
 
     /// `file` once its attributes are known, with a HEAD if nothing told them yet. The store may
@@ -452,6 +454,7 @@ impl T4Caching {
             }
         }
         known.remember_answer(location, &answer, &before);
+        known.sync_forgets().await;
         Ok(known.observe_answer_stream(location, conditions, answer))
     }
 }
