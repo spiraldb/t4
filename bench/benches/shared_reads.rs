@@ -34,17 +34,25 @@ const WARM_DISK_BLOCKS: u64 = 24;
 const WARM_DISK_BYTES: u64 = WARM_DISK_BLOCKS << 20;
 
 const READ_BYTES: [u64; 2] = [4 << 10, 1 << 20];
-/// Pool 16 live `HotFile` fixtures across 128 balanced rounds so `unshared_reads_hot`,
-/// `owner_reads_hot`, `client_reads_hot`, and 4-thread `client_reads_hot_contended` all rotate
-/// across independent `mimalloc`, shared-memory region, and Graviton4 CMN-700 `HN-F` placements
-/// instead of locking onto a single fixture layout.
+/// Unshared and owner reads use 16 fixtures for eight rounds each to vary cache placement.
 const HOT_RAM_FIXTURES: usize = 16;
 const HOT_RAM_CAPACITY_BYTES: u64 = 16 << 20;
 const HOT_RAM_SAMPLE_COUNT: u32 = (HOT_RAM_FIXTURES * 8) as u32;
 const HOT_RAM_SAMPLE_SIZE: u32 = 64;
+/// Each reader thread alternates between two client spans while `Ended` is in flight:
+/// single-thread `client_reads_hot` touches `5 × (1 + 2) = 15 MiB`, and four-thread
+/// `client_reads_hot_contended` touches `3 × (1 + 8) = 27 MiB` (below the 36 MiB Graviton4 SLC).
+const CLIENT_HOT_FIXTURES: usize = 5;
+const CLIENT_HOT_ROUNDS_PER_FIXTURE: usize = 20;
+const CLIENT_HOT_SAMPLE_COUNT: u32 = (CLIENT_HOT_FIXTURES * CLIENT_HOT_ROUNDS_PER_FIXTURE) as u32;
 const CLIENT_HOT_SAMPLE_SIZE: u32 = 16;
 const CLIENT_CONTENDED_THREADS: usize = 4;
-const CLIENT_CONTENDED_SAMPLE_COUNT: u32 = (HOT_RAM_FIXTURES * 2 * CLIENT_CONTENDED_THREADS) as u32;
+const CLIENT_WARMED_SPANS: usize = 2 * CLIENT_CONTENDED_THREADS;
+const CLIENT_CONTENDED_FIXTURES: usize = 3;
+const CLIENT_CONTENDED_ROUNDS_PER_FIXTURE: usize = 8;
+const CLIENT_CONTENDED_SAMPLE_COUNT: u32 = (CLIENT_CONTENDED_FIXTURES
+    * CLIENT_CONTENDED_ROUNDS_PER_FIXTURE
+    * CLIENT_CONTENDED_THREADS) as u32;
 const CLIENT_CONTENDED_SAMPLE_SIZE: u32 = 32;
 const WARM_DISK_SAMPLE_SIZE: u32 = WARM_DISK_BLOCKS as u32;
 
@@ -100,8 +108,25 @@ impl HotFile {
         block_on(unshared.read(0..FILE_BYTES, None)).unwrap();
         block_on(through_owner.read(0..FILE_BYTES, None)).unwrap();
         block_on(store.delete(&path)).unwrap();
+        let through_client = client.open_listed(meta);
+
+        // Each contended reader alternates between two spans before `Ended` arrives, so hold
+        // `2 * CLIENT_CONTENDED_THREADS` results alive to pre-fault all eight 1 MiB spans.
+        let mut held_client_spans: Vec<Bytes> = Vec::with_capacity(CLIENT_WARMED_SPANS);
+        for _ in 0..CLIENT_WARMED_SPANS {
+            let bytes = block_on(through_client.read(0..1 << 20, None)).unwrap();
+            assert_eq!(bytes.len(), 1 << 20);
+            for held in &held_client_spans {
+                assert_ne!(bytes.as_ptr(), held.as_ptr());
+            }
+            held_client_spans.push(bytes);
+        }
+        drop(held_client_spans);
+        // A short round trip lets the owner process the previous EndRead frames.
+        Self::read(&through_client, 4 << 10);
+
         Self {
-            through_client: client.open_listed(meta),
+            through_client,
             unshared,
             through_owner,
             _dir: dir,
@@ -238,12 +263,12 @@ fn owner_reads_hot(bencher: Bencher, len: u64) {
 
 #[divan::bench(
     args = READ_BYTES,
-    sample_count = HOT_RAM_SAMPLE_COUNT,
+    sample_count = CLIENT_HOT_SAMPLE_COUNT,
     sample_size = CLIENT_HOT_SAMPLE_SIZE,
 )]
 fn client_reads_hot(bencher: Bencher, len: u64) {
     let payload = HotFile::pattern_bytes(FILE_BYTES);
-    let pool = FixturePool::pooled(HOT_RAM_FIXTURES, || HotFile::with_payload(&payload));
+    let pool = FixturePool::pooled(CLIENT_HOT_FIXTURES, || HotFile::with_payload(&payload));
     bencher
         .with_inputs(|| pool.acquire())
         .bench_local_refs(|lease| HotFile::read(&lease.fixture().through_client, len));
@@ -257,7 +282,9 @@ fn client_reads_hot(bencher: Bencher, len: u64) {
 )]
 fn client_reads_hot_contended(bencher: Bencher, len: u64) {
     let payload = HotFile::pattern_bytes(FILE_BYTES);
-    let pool = FixturePool::pooled(HOT_RAM_FIXTURES, || HotFile::with_payload(&payload));
+    let pool = FixturePool::pooled(CLIENT_CONTENDED_FIXTURES, || {
+        HotFile::with_payload(&payload)
+    });
     bencher
         .with_inputs(|| pool.acquire())
         .bench_refs(|lease| HotFile::read(&lease.fixture().through_client, len));

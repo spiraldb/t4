@@ -58,6 +58,10 @@ const COPY_POOL_SAMPLE_COUNT: u32 = (COPY_POOL_FIXTURES * COPY_POOL_ROUNDS_PER_F
 const POOLED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
 const SINGLE_BLOCK_SAMPLE_SIZE: u32 = 64;
 const COLD_POINT_SAMPLE_SIZE: u32 = 8;
+const MULTI_BLOCK_COPY_FIXTURES: usize = 8;
+const MULTI_BLOCK_COPY_ROUNDS_PER_FIXTURE: usize = 16;
+const MULTI_BLOCK_COPY_SAMPLE_COUNT: u32 =
+    (MULTI_BLOCK_COPY_FIXTURES * MULTI_BLOCK_COPY_ROUNDS_PER_FIXTURE) as u32;
 const MULTI_BLOCK_COPY_SAMPLE_SIZE: u32 = 1;
 const TRY_READ_MISS_SAMPLE_SIZE: u32 = 128;
 const PINS_EXHAUSTED_FIXTURES: usize = 32;
@@ -414,12 +418,23 @@ struct ColdFixture {
 }
 
 impl ColdFixture {
-    fn with_capacity(admit: Admit, capacity_bytes: u64) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+    fn pool(admit: Admit) -> FixturePool<Self> {
         let path = Path::from("cold.vortex");
         let store = Arc::new(SyntheticObjects::new([(path.clone(), COLD_FILE_BYTES)]));
         let meta = block_on(store.head(&path)).unwrap();
-        let cache = T4Caching::builder(store as Arc<dyn ObjectStore>)
+        FixturePool::pooled(COPY_POOL_FIXTURES, move || {
+            Self::with_objects(&store, meta.clone(), admit, WARM_FIXTURE_CAPACITY_BYTES)
+        })
+    }
+
+    fn with_objects(
+        store: &Arc<SyntheticObjects>,
+        meta: ObjectMeta,
+        admit: Admit,
+        capacity_bytes: u64,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(capacity_bytes)
             .with_disk_file(dir.path().join("t4.cache"), capacity_bytes)
             .with_placement_policy(move |sizes| FixedPlacementPolicy::new(sizes, admit))
@@ -444,14 +459,12 @@ impl ColdFixture {
     }
 }
 
-// Pool 32 live WarmFixture instances across 128 balanced rounds on single-block zero-copy sizes
-// (and 16 × 16 MiB fixtures across 128 rounds on the 2 MiB multi-block copy fallback) so every
-// hot-RAM benchmark averages across independent L1D/L2 page alignments and Graviton4 CMN-700
-// `HN-F` home-node slices. Pin sample_size=SINGLE_BLOCK_SAMPLE_SIZE (64) across single-block sizes
-// so sub-microsecond ops run >10 µs per sample (>300× ARM CNTVCT_EL0 precision) and an occasional
-// first-sample fault cannot freeze Divan's auto-tuner at sample_size=1, while keeping
-// sample_size=1 on the 2 MiB multi-block copy fallback so every sample rotates to the next pooled
-// fixture (`--smoke` CLI flags still override both).
+// Single-block reads use 32 fixtures to vary page alignment and Graviton4 home nodes.
+// Each sample includes 64 reads so that a first-page fault cannot set the sample size to one.
+//
+// Both 2 MiB copy benchmarks rotate through eight fixtures for 16 rounds each.
+// One copy per sample keeps the active data near 18 MiB, half of the 36 MiB Graviton4 SLC.
+// The smoke test overrides both sample sizes.
 mod warm_ram_read {
     use super::*;
 
@@ -510,13 +523,13 @@ mod warm_ram_read {
 
     #[divan::bench(
         name = "2097152",
-        sample_count = COPY_POOL_SAMPLE_COUNT,
+        sample_count = MULTI_BLOCK_COPY_SAMPLE_COUNT,
         sample_size = MULTI_BLOCK_COPY_SAMPLE_SIZE,
     )]
     fn multi_block_copy_2m(bencher: Bencher) {
         run_pooled(
             bencher,
-            COPY_POOL_FIXTURES,
+            MULTI_BLOCK_COPY_FIXTURES,
             POOLED_FIXTURE_CAPACITY_BYTES,
             2 << 20,
         );
@@ -576,13 +589,13 @@ mod try_read_memory_hit {
 
     #[divan::bench(
         name = "2097152",
-        sample_count = COPY_POOL_SAMPLE_COUNT,
+        sample_count = MULTI_BLOCK_COPY_SAMPLE_COUNT,
         sample_size = MULTI_BLOCK_COPY_SAMPLE_SIZE,
     )]
     fn multi_block_copy_2m(bencher: Bencher) {
         run_pooled(
             bencher,
-            COPY_POOL_FIXTURES,
+            MULTI_BLOCK_COPY_FIXTURES,
             POOLED_FIXTURE_CAPACITY_BYTES,
             2 << 20,
         );
@@ -609,9 +622,7 @@ fn try_read_memory_miss(bencher: Bencher) {
     sample_size = COLD_POINT_SAMPLE_SIZE,
 )]
 fn cold_point_read_bypass(bencher: Bencher, len: u64) {
-    let pool = FixturePool::pooled(COPY_POOL_FIXTURES, || {
-        ColdFixture::with_capacity(Admit::Bypass, WARM_FIXTURE_CAPACITY_BYTES)
-    });
+    let pool = ColdFixture::pool(Admit::Bypass);
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
@@ -624,9 +635,7 @@ fn cold_point_read_bypass(bencher: Bencher, len: u64) {
     sample_size = COLD_POINT_SAMPLE_SIZE,
 )]
 fn cold_point_read_discard(bencher: Bencher, len: u64) {
-    let pool = FixturePool::pooled(COPY_POOL_FIXTURES, || {
-        ColdFixture::with_capacity(Admit::Discard, WARM_FIXTURE_CAPACITY_BYTES)
-    });
+    let pool = ColdFixture::pool(Admit::Discard);
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
