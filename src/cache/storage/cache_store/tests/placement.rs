@@ -446,7 +446,9 @@ fn a_short_move_reuses_the_chunk_that_a_full_move_skipped_in_the_same_batch() {
         let incoming = warm.resolve(b"c", Some("v1"), MIB + page).unwrap();
         let data = file_bytes(MIB + page);
         let landed = |index, bytes: &[u8]| {
-            let mut pages = ReadOutput::new_zeroed_padding(0..bytes.len() as u64).unwrap();
+            let mut pages =
+                crate::cache::read_output::ReadOutput::new_zeroed_padding(0..bytes.len() as u64)
+                    .unwrap();
             pages.copy_in(0, bytes);
             disk_writer::PendingWrite::Landed(
                 disk_writer::LandedBlock::new(key(&incoming, index), pages, None).unwrap(),
