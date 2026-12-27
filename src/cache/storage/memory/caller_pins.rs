@@ -304,11 +304,16 @@ impl CallerPins {
     #[inline]
     pub(super) fn current_stripe() -> usize {
         let anchor = 0u8;
-        let sp = (&raw const anchor) as usize;
-        let mixed = (sp >> 21)
-            .wrapping_add((sp >> 14) << 1)
-            .wrapping_add((sp >> 12) << 1);
-        mixed & (Self::STRIPE_COUNT - 1)
+        Self::stripe_for_stack_pointer((&raw const anchor) as u64)
+    }
+
+    #[cfg(not(all(loom, test)))]
+    #[inline]
+    fn stripe_for_stack_pointer(sp: u64) -> usize {
+        // Fibonacci hashing spreads 16 contiguous 2 MiB stacks across 16 stripes even at
+        // the 0x206000 stride on aarch64 Linux. Depth changes within a slot keep its stripe.
+        ((sp >> 21).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            >> (u64::BITS - Self::STRIPE_COUNT.trailing_zeros())) as usize
     }
 
     /// Resets per-generation warming hints when `ChunkTable::allocate` hands out a fresh lease.
@@ -861,6 +866,7 @@ impl CallerPins {
     }
 }
 
+const _: () = assert!(CallerPins::STRIPE_COUNT.is_power_of_two());
 const _: () = assert!(CallerPins::STRIPE_COUNT <= u32::BITS as usize);
 const _: () = assert!(CallerPins::STRIPE_COUNT < CallerPins::UNSTRIPED_SLICE as usize);
 
@@ -925,6 +931,51 @@ mod tests {
         }
         pins.release_striped(stripe, chunk, |c| {
             table_holds[c.index() as usize].fetch_sub(1, Ordering::AcqRel);
+        });
+    }
+
+    #[test]
+    fn stack_pointer_hash_distributes_contiguous_thread_stacks_across_stripes() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let check_layout = |start: u64, step: i64| {
+                let mut counts = [0; CallerPins::STRIPE_COUNT];
+                for k in 0..16 {
+                    let sp = start.checked_add_signed(k * step).unwrap();
+                    let stripe = CallerPins::stripe_for_stack_pointer(sp);
+                    counts[stripe] += 1;
+                    let deeper = sp - 64 * 1024;
+                    if sp >> 21 == deeper >> 21 {
+                        assert_eq!(
+                            stripe,
+                            CallerPins::stripe_for_stack_pointer(deeper),
+                            "sp={sp:#x}"
+                        );
+                    }
+                }
+
+                let unique = counts.iter().filter(|&&count| count != 0).count();
+                if step.abs() < 0x40_0000 {
+                    assert_eq!(unique, 16, "start={start:#x} step={step}");
+                } else {
+                    let max_per_stripe = counts.into_iter().max().unwrap();
+                    assert!(
+                        unique >= 11 && max_per_stripe <= 2,
+                        "start={start:#x} step={step} counts={counts:?}"
+                    );
+                }
+            };
+
+            for base in [0x7fff_0000_0000, 0xffff_8000_0000, 0x7f12_3400_0000] {
+                for page_offset in (0..0x20_0000u64).step_by(0x1000) {
+                    for stride in [
+                        0x20_0000, 0x20_1000, 0x20_4000, 0x20_6000, 0x20_c000, 0x40_6000,
+                        0x80_1000, 0x100_1000,
+                    ] {
+                        check_layout(base + page_offset, -stride);
+                        check_layout(base + page_offset, stride);
+                    }
+                }
+            }
         });
     }
 
