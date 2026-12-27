@@ -18,6 +18,10 @@ struct ListenerRegistration {
 pub(crate) struct Transport {
     clock: crate::io::time::Clock,
     listeners: Arc<Mutex<Vec<ListenerRegistration>>>,
+    fail_listen: Arc<Mutex<bool>>,
+    handshakes: Arc<(Mutex<bool>, Condvar)>,
+    partial: bool,
+    sender_limits: Option<(usize, usize)>,
     loses_wakeups: bool,
     region_bytes: Option<u64>,
     coalesces_frames: bool,
@@ -61,12 +65,51 @@ impl Transport {
         self
     }
 
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn with_partial_direct_sends(mut self) -> Self {
+        self.partial = true;
+        self
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn with_sender_limits(mut self, frames: usize, bytes: usize) -> Self {
+        assert!(frames >= 64 && bytes >= 2 * crate::cache::BLOCK_SIZE + 65_536);
+        self.sender_limits = Some((frames, bytes));
+        self
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn fail_next_listen(&self) {
+        *self.fail_listen.lock().unwrap() = true;
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn hold_handshakes(&self) {
+        *self.handshakes.0.lock().unwrap() = true;
+    }
+
+    #[cfg(feature = "object-store")]
+    pub(in crate::cache) fn release_handshakes(&self) {
+        *self.handshakes.0.lock().unwrap() = false;
+        self.handshakes.1.notify_all();
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn await_handshake(&self) {
+        let (held, changed) = &*self.handshakes;
+        let mut guard = held.lock().unwrap();
+        while *guard {
+            guard = changed.wait(guard).unwrap();
+        }
+    }
+
     pub(in crate::cache::cache_stores::shared) fn listen(
         &self,
         file: FileIdentity,
     ) -> io::Result<Listener> {
         let mut listeners = self.listeners.lock().unwrap();
-        if listeners.iter().any(|listener| listener.file == file) {
+        if std::mem::take(&mut *self.fail_listen.lock().unwrap())
+            || listeners.iter().any(|listener| listener.file == file)
+        {
             return Err(io::ErrorKind::AddrInUse.into());
         }
         let (send, receive) = mpsc::channel();
@@ -85,11 +128,13 @@ impl Transport {
             .iter()
             .find(|listener| listener.file == file)
             .ok_or(io::ErrorKind::ConnectionRefused)?;
-        let (client, owner) = FrameSocket::pair_on(
+        let (mut client, owner) = FrameSocket::pair_on(
             self.clock.clone(),
             self.loses_wakeups,
             self.coalesces_frames,
         )?;
+        client.partial = self.partial;
+        client.sender_limits = self.sender_limits;
         listener
             .connections
             .send(owner)
@@ -136,6 +181,7 @@ struct PipeState {
     readers: Vec<thread::Thread>,
     descriptors: Option<(OpenFile, Option<RegionDescriptor>)>,
     read_steps: usize,
+    send_steps: usize,
 }
 impl Pipe {
     fn notify(&self, state: &mut PipeState) {
@@ -160,6 +206,8 @@ pub(in crate::cache::cache_stores::shared) struct FrameSocket {
     incoming: Arc<Pipe>,
     outgoing: Arc<Pipe>,
     life: Arc<()>,
+    partial: bool,
+    sender_limits: Option<(usize, usize)>,
     clock: crate::io::time::Clock,
     timeout: Arc<Mutex<Option<Duration>>>,
     loses_wakeups: bool,
@@ -169,6 +217,10 @@ impl FrameSocket {
     const FRAGMENT_STEPS: [usize; 6] = [3, 7, Self::CAPACITY, 1, 19, Self::CAPACITY];
 
     /// Zero when the pipe holds nothing: a read here never parks.
+    pub(super) fn sender_limits(&self) -> Option<(usize, usize)> {
+        self.sender_limits
+    }
+
     pub(super) fn read_queued_into(&self, buffer: &mut bytes::BytesMut) -> io::Result<usize> {
         let mut state = self.incoming.state.lock().unwrap();
         let read = (buffer.capacity() - buffer.len()).min(state.bytes.len());
@@ -228,6 +280,8 @@ impl FrameSocket {
                 incoming: a.clone(),
                 outgoing: b.clone(),
                 life: Arc::new(()),
+                partial: false,
+                sender_limits: None,
                 clock: clock.clone(),
                 timeout: Arc::new(Mutex::new(None)),
                 loses_wakeups,
@@ -237,6 +291,8 @@ impl FrameSocket {
                 incoming: b,
                 outgoing: a,
                 life: Arc::new(()),
+                partial: false,
+                sender_limits: None,
                 clock: clock.clone(),
                 timeout: Arc::new(Mutex::new(None)),
                 loses_wakeups,
@@ -257,7 +313,7 @@ impl FrameSocket {
         for frame in frames {
             let mut bytes = frame.as_ref();
             while !bytes.is_empty() {
-                match self.send_some(&[bytes]) {
+                match self.send_chunk(&[bytes], false) {
                     Ok(sent) => bytes = &bytes[sent..],
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         let mut state = self.outgoing.state.lock().unwrap();
@@ -272,6 +328,10 @@ impl FrameSocket {
         Ok(())
     }
     pub(super) fn send_some(&self, frames: &[impl AsRef<[u8]>]) -> io::Result<usize> {
+        self.send_chunk(frames, self.partial)
+    }
+
+    fn send_chunk(&self, frames: &[impl AsRef<[u8]>], partial: bool) -> io::Result<usize> {
         let mut state = self.outgoing.state.lock().unwrap();
         if state.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -279,6 +339,10 @@ impl FrameSocket {
         let mut room = Self::CAPACITY - state.bytes.len();
         if room == 0 {
             return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if partial {
+            room = room.min([13, 257, 4096][state.send_steps % 3]);
+            state.send_steps += 1;
         }
         let before = room;
         for frame in frames {

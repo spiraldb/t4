@@ -7,12 +7,12 @@ use bytes::Bytes;
 use super::shared_files::SharedFiles;
 use super::{FuzzedHello, FuzzedPath, FuzzedSpan, FuzzedStep};
 use crate::cache::cache_stores::shared::protocol::{
-    ClientFrame, ClientRegion, FrameReceiver, FrameSocket, Hello, NextStep, OwnerAddress,
-    OwnerFrame, PROTOCOL_VERSION, RegionSpan, SpanName, Transport,
+    ClientFrame, ClientRegion, FrameReceiver, FrameSocket, Hello, NextStep, OwnedPathRetirement,
+    OwnerAddress, OwnerFrame, PROTOCOL_VERSION, RegionSpan, SpanName, Transport,
 };
 use crate::cache::policy::FetchRuns;
 use crate::cache::read_output::ReadOutput;
-use crate::cache::storage::{CacheableFile, FileVersion, LocatedRun};
+use crate::cache::storage::{CacheableFile, FileVersion, LocatedRun, PathTable};
 use crate::io::file_system::{FileSystem, OpenFile};
 use crate::io::sync::thread::{self, JoinHandle};
 use crate::io::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -29,8 +29,19 @@ pub(in crate::cache) struct MisbehavingClient {
     reads: BTreeMap<u64, ReadOfFile>,
     calls: BTreeMap<u64, CallOf>,
     stream: StreamShape,
+    batch: Option<Vec<u8>>,
+    refuse_hello: bool,
     probes_answered: u64,
     next_call: u64,
+}
+
+impl FuzzedPath {
+    fn bytes(&self) -> Bytes {
+        match self {
+            Self::Picked(pick) => SharedFiles::path(*pick),
+            Self::Named(path) => Bytes::copy_from_slice(path),
+        }
+    }
 }
 
 impl MisbehavingClient {
@@ -43,12 +54,15 @@ impl MisbehavingClient {
         hello: &FuzzedHello,
         steps: &[FuzzedStep],
         files: &SharedFiles,
+        fence_before_close: bool,
     ) -> impl Fn() -> bool + use<> {
         let mut client = Self::connect(file_system, transport, hello);
         for step in steps {
             client.take(step, files);
         }
-        client.fence();
+        if fence_before_close {
+            client.fence();
+        }
         let region = client.close();
         move || region.as_ref().is_none_or(|region| !region.lent_to_owner())
     }
@@ -80,7 +94,9 @@ impl MisbehavingClient {
             thread::spawn(move || heard.listen(frames))
         };
         let wants_region = match *hello {
-            FuzzedHello::Admitted { region }
+            FuzzedHello::WrongFile { region }
+            | FuzzedHello::DescriptorMismatch { region }
+            | FuzzedHello::Admitted { region }
             | FuzzedHello::Versioned { region, .. }
             | FuzzedHello::ReadOnly { region }
             | FuzzedHello::Raw { region, .. } => region,
@@ -95,6 +111,13 @@ impl MisbehavingClient {
             reads: BTreeMap::new(),
             calls: BTreeMap::new(),
             stream: StreamShape::default(),
+            batch: None,
+            refuse_hello: matches!(
+                hello,
+                FuzzedHello::DescriptorMismatch { .. }
+                    | FuzzedHello::WrongFile { .. }
+                    | FuzzedHello::ReadOnly { .. }
+            ),
             probes_answered: 0,
             next_call: Self::FIRST_OWN_CALL,
         };
@@ -105,6 +128,43 @@ impl MisbehavingClient {
     fn take(&mut self, step: &FuzzedStep, files: &SharedFiles) {
         self.take_heard();
         match step {
+            FuzzedStep::Batch(steps) => {
+                assert!((2..=4).contains(&steps.len()));
+                self.batch = Some(Vec::new());
+                for step in steps {
+                    assert!(!matches!(
+                        step,
+                        FuzzedStep::Batch(_) | FuzzedStep::Fence | FuzzedStep::Proceed { .. }
+                    ));
+                    self.take(step, files);
+                }
+                let bytes = self.batch.take().unwrap();
+                self.send(&bytes);
+            }
+            FuzzedStep::ForgetPath {
+                path,
+                scope,
+                e_tag,
+                size,
+            } => {
+                let path = path.bytes();
+                let (tag, len) = files.version_of(&path);
+                let e_tag = e_tag.clone().unwrap_or(tag).into_boxed_str();
+                let scope = match scope {
+                    0 => OwnedPathRetirement::All,
+                    1 => OwnedPathRetirement::OnlyETag(e_tag),
+                    2 => OwnedPathRetirement::ExceptETag(e_tag),
+                    _ => OwnedPathRetirement::ExceptVersion {
+                        e_tag,
+                        size: size.unwrap_or(len),
+                    },
+                };
+                self.send_frame(&ClientFrame::ForgetPath {
+                    path: path.as_ref().into(),
+                    scope,
+                });
+            }
+            FuzzedStep::ForgetAllPaths => self.send_frame(&ClientFrame::ForgetAllPaths),
             FuzzedStep::StartRead {
                 call,
                 read,
@@ -115,10 +175,7 @@ impl MisbehavingClient {
                 intent,
                 output,
             } => {
-                let path = match path {
-                    FuzzedPath::Picked(pick) => SharedFiles::path(*pick),
-                    FuzzedPath::Named(path) => Bytes::copy_from_slice(path),
-                };
+                let path = path.bytes();
                 let (true_e_tag, true_size) = files.version_of(&path);
                 let size = size.unwrap_or(true_size);
                 let output = match output {
@@ -189,10 +246,7 @@ impl MisbehavingClient {
                 self.send_frame(&ClientFrame::EndRead { read });
             }
             FuzzedStep::KnownSize { call, path } => {
-                let path = match path {
-                    FuzzedPath::Picked(pick) => SharedFiles::path(*pick),
-                    FuzzedPath::Named(path) => Bytes::copy_from_slice(path),
-                };
+                let path = path.bytes();
                 let call = u64::from(*call);
                 self.send_frame(&ClientFrame::KnownSize { call, path });
             }
@@ -313,6 +367,10 @@ impl MisbehavingClient {
                     self.take_in(frame);
                 }
                 if self.probes_answered >= probes {
+                    assert!(
+                        !self.stream.invalid_retirement,
+                        "owner accepted an over-limit retirement"
+                    );
                     break;
                 }
                 if closed {
@@ -329,6 +387,7 @@ impl MisbehavingClient {
         if let Some(listener) = self.listener.take() {
             listener.join().expect("the listener only takes frames");
         }
+        self.take_heard();
         self.region.take()
     }
 
@@ -337,6 +396,20 @@ impl MisbehavingClient {
         let region = self.region.is_some();
         let hello_of = |version| ClientFrame::Hello { version, region }.encode();
         let (frame, cache_file) = match hello {
+            FuzzedHello::WrongFile { .. } => (
+                hello_of(PROTOCOL_VERSION),
+                file_system
+                    .open_cache_file(Path::new("other-cache"), false)
+                    .unwrap(),
+            ),
+            FuzzedHello::DescriptorMismatch { .. } => (
+                ClientFrame::Hello {
+                    version: PROTOCOL_VERSION,
+                    region: !region,
+                }
+                .encode(),
+                cache_file,
+            ),
             FuzzedHello::Admitted { .. } => (hello_of(PROTOCOL_VERSION), cache_file),
             &FuzzedHello::Versioned { version, .. } => (hello_of(version), cache_file),
             FuzzedHello::ReadOnly { .. } => (
@@ -361,6 +434,10 @@ impl MisbehavingClient {
 
     /// The owner may have closed the connection: what follows goes nowhere.
     fn send(&mut self, bytes: &[u8]) {
+        if let Some(batch) = &mut self.batch {
+            batch.extend_from_slice(bytes);
+            return;
+        }
         self.stream.sent(bytes);
         let _ = self.socket.send(bytes);
     }
@@ -407,11 +484,11 @@ impl MisbehavingClient {
                     read.done();
                 }
             }
-            OwnerFrame::Welcome { .. }
-            | OwnerFrame::Committed { .. }
-            | OwnerFrame::Ended { .. }
-            | OwnerFrame::DiskRead { .. }
-            | OwnerFrame::KnownSize { .. } => {}
+            OwnerFrame::DiskRead { .. } | OwnerFrame::Ended { .. } => self.stream.check(frame),
+            OwnerFrame::Welcome { .. } => {
+                assert!(!self.refuse_hello, "owner accepted mismatched descriptors")
+            }
+            OwnerFrame::Committed { .. } | OwnerFrame::KnownSize { .. } => {}
         }
     }
 
@@ -616,6 +693,10 @@ impl FetchLanding {
 /// Where the bytes sent so far leave the owner's framing: a hello of `Hello::FRAME_BYTES`, then
 /// frames, each a little-endian `u64` length and its body.
 struct StreamShape {
+    started: std::collections::BTreeSet<u64>,
+    ends: BTreeMap<u64, usize>,
+    body: Vec<u8>,
+    invalid_retirement: bool,
     hello_left: usize,
     length: Vec<u8>,
     body_left: u64,
@@ -625,6 +706,10 @@ impl Default for StreamShape {
     fn default() -> Self {
         Self {
             hello_left: Hello::FRAME_BYTES,
+            started: Default::default(),
+            ends: Default::default(),
+            body: Vec::new(),
+            invalid_retirement: false,
             length: Vec::new(),
             body_left: 0,
         }
@@ -632,6 +717,21 @@ impl Default for StreamShape {
 }
 
 impl StreamShape {
+    fn check(&mut self, frame: OwnerFrame) {
+        match frame {
+            OwnerFrame::DiskRead { read, .. } => assert!(
+                self.started.contains(&read),
+                "disk event before start {read}"
+            ),
+            OwnerFrame::Ended { read } => {
+                let count = self.ends.entry(read).or_default();
+                assert!(*count > 0, "unmatched Ended for {read}");
+                *count -= 1;
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn sent(&mut self, mut bytes: &[u8]) {
         let hello = bytes.len().min(self.hello_left);
         self.hello_left -= hello;
@@ -640,6 +740,22 @@ impl StreamShape {
             if self.body_left > 0 {
                 let body = (bytes.len() as u64).min(self.body_left);
                 self.body_left -= body;
+                self.body.extend_from_slice(&bytes[..body as usize]);
+                if self.body_left == 0 {
+                    match ClientFrame::decode(std::mem::take(&mut self.body).into()) {
+                        Ok(ClientFrame::ForgetPath { path, scope }) => {
+                            self.invalid_retirement |=
+                                path.len() > PathTable::MAX_PATH_LEN || !scope.within_bounds();
+                        }
+                        Ok(ClientFrame::StartRead { read, .. }) => {
+                            self.started.insert(read);
+                        }
+                        Ok(ClientFrame::EndRead { read }) => {
+                            *self.ends.entry(read).or_default() += 1
+                        }
+                        _ => {}
+                    }
+                }
                 bytes = &bytes[body as usize..];
                 continue;
             }

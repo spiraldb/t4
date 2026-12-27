@@ -5,6 +5,12 @@ use crate::cache::policy::{ReadIntent, ReadPlan};
 
 #[derive(Clone, Debug)]
 pub enum FuzzedHello {
+    DescriptorMismatch {
+        region: bool,
+    },
+    WrongFile {
+        region: bool,
+    },
     Admitted {
         region: bool,
     },
@@ -27,6 +33,14 @@ pub enum FuzzedHello {
 /// true bytes where the client knows the fetch, as a shared file's must be.
 #[derive(Clone, Debug)]
 pub enum FuzzedStep {
+    Batch(Vec<FuzzedStep>),
+    ForgetPath {
+        path: FuzzedPath,
+        scope: u8,
+        e_tag: Option<String>,
+        size: Option<u64>,
+    },
+    ForgetAllPaths,
     StartRead {
         call: u8,
         read: u8,

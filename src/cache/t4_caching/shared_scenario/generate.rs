@@ -56,6 +56,26 @@ impl SharedScenario {
         if u.arbitrary()? {
             settings = settings.coalescing_frames();
         }
+        settings = settings.with_region_bytes(*u.choose(&[1 << 30, 2 * BLOCK, BLOCK])?);
+        if u.arbitrary()? {
+            settings = settings.write_through();
+        }
+        if u.arbitrary()? {
+            settings = settings.congested_ipc();
+        }
+        if u.arbitrary()? {
+            settings = settings.with_poll_lock_executor();
+        }
+        if u.arbitrary()? {
+            settings = settings.with_custom_reads();
+        }
+        if let Some(timeout) = *u.choose(&[
+            None,
+            Some(Duration::from_millis(500)),
+            Some(Duration::from_secs(2)),
+        ])? {
+            settings = settings.with_in_flight_wait_timeout(timeout);
+        }
         let settings = match u.ratio(1, 4)? {
             true => settings.on_disk(),
             false => settings,
@@ -69,7 +89,7 @@ impl SharedScenario {
     /// Reads two times in five, many on threads of their own.
     fn operation(u: &mut Unstructured<'_>) -> arbitrary::Result<SharedOperation> {
         let process = u.choose_index(Self::PROCESSES)?;
-        Ok(match u.choose_index(25)? {
+        Ok(match u.choose_index(39)? {
             0..=3 => SharedOperation::Read {
                 process,
                 read: Self::read(u)?,
@@ -80,9 +100,9 @@ impl SharedScenario {
                     .map(|_| Self::read(u))
                     .collect::<arbitrary::Result<_>>()?,
             },
-            5..=8 => SharedOperation::Spawn {
+            5..=8 | 35..=38 => SharedOperation::Spawn {
                 process,
-                read: Self::read(u)?,
+                action: Self::action(u)?,
             },
             9 => SharedOperation::Join,
             10 => SharedOperation::GiveUp {
@@ -124,6 +144,43 @@ impl SharedScenario {
                 process,
                 file: u.choose_index(Self::FILES)?,
             },
+            24 => ForgetUnsynced {
+                process,
+                file: u.choose_index(Self::FILES)?,
+                all: u.arbitrary()?,
+            },
+            25 => List {
+                process,
+                delimiter: u.arbitrary()?,
+            },
+            26 => KnownSize {
+                process,
+                file: u.choose_index(Self::FILES)?,
+            },
+            27 | 28 => ReadListed {
+                process,
+                file: u.choose_index(Self::FILES)?,
+                stale: u.arbitrary()?,
+                range: Self::listed_range(u)?,
+            },
+            29 => ConditionalRead {
+                process,
+                file: u.choose_index(Self::FILES)?,
+                kind: *u.choose(&[
+                    Condition::Match,
+                    Condition::Mismatch,
+                    Condition::NoneMatch,
+                    Condition::NoneMismatch,
+                ])?,
+                head: u.arbitrary()?,
+            },
+            30 => Shutdown { process },
+            31 => CancelShutdown {
+                process,
+                polls: u.int_in_range(1..=4)?,
+            },
+            32 => FailNextListen,
+            33 => HoldHandshakes,
             _ => SharedOperation::Settle,
         })
     }
@@ -137,6 +194,40 @@ impl SharedScenario {
             files.push(left.remove(u.choose_index(left.len())?));
         }
         Ok(files)
+    }
+
+    fn listed_range(u: &mut Unstructured<'_>) -> arbitrary::Result<Range<u64>> {
+        let start = Self::offset(u)?;
+        Ok(start..start + Self::offset(u)? + 1)
+    }
+
+    fn action(u: &mut Unstructured<'_>) -> arbitrary::Result<SpawnAction> {
+        let file = u.choose_index(Self::FILES)?;
+        Ok(match u.choose_index(10)? {
+            0 => SpawnAction::ReadListed {
+                file,
+                stale: u.arbitrary()?,
+                range: Self::listed_range(u)?,
+            },
+            1 => SpawnAction::Write {
+                file,
+                size: if u.arbitrary()? {
+                    Some(Self::size(u)?)
+                } else {
+                    None
+                },
+            },
+            2 => SpawnAction::List {
+                delimiter: u.arbitrary()?,
+            },
+            3 => SpawnAction::KnownSize { file },
+            4 => SpawnAction::ForgetUnsynced {
+                file,
+                all: u.arbitrary()?,
+            },
+            5 => SpawnAction::Shutdown,
+            _ => SpawnAction::Read(Self::read(u)?),
+        })
     }
 
     fn read(u: &mut Unstructured<'_>) -> arbitrary::Result<ScenarioRead> {
@@ -181,11 +272,10 @@ impl SharedScenario {
         let processes = u.int_in_range(2..=3)?;
         let mut settings = SharedSettings::new(processes)
             .with_tiers(4, 4)
-            .with_max_tracked_paths(u.int_in_range(1..=2)?);
-        // Non-test fuzz builds check `owner.region_all_free()` against `ClientRegion::BYTES`.
-        #[cfg(test)]
-        {
-            settings = settings.with_region_bytes(8 * crate::PAGE_SIZE_U64);
+            .with_max_tracked_paths(u.int_in_range(1..=2)?)
+            .with_region_bytes(u.int_in_range(1..=2)? * PAGE);
+        if u.arbitrary()? {
+            settings = settings.congested_ipc();
         }
         if u.arbitrary()? {
             settings = settings.coalescing_frames();
@@ -204,13 +294,16 @@ impl SharedScenario {
             let process = u.choose_index(processes)?;
             let file = u.choose_index(Model::FILES)?;
             let read = whole(file);
-            operations.push(match u.choose_index(16)? {
+            operations.push(match u.choose_index(18)? {
                 0..=2 => Read { process, read },
                 3 | 4 => ReadAtOnce {
                     process,
                     reads: vec![read, whole(u.choose_index(Model::FILES)?)],
                 },
-                5 | 6 => Spawn { process, read },
+                5 | 6 => Spawn {
+                    process,
+                    action: SpawnAction::Read(read),
+                },
                 7 => GiveUp {
                     process,
                     read,
@@ -230,6 +323,13 @@ impl SharedScenario {
                 12 => Kill { process: 0 },
                 13 => Restart { process },
                 14 => HoldGets { process },
+                15 => KnownSize { process, file },
+                16 => ReadListed {
+                    process,
+                    file,
+                    stale: true,
+                    range: 0..64,
+                },
                 _ => Tick,
             });
         }

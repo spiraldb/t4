@@ -3,6 +3,7 @@ use super::region::RegionDescriptor;
 use std::fs::File;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 use std::io::IoSlice;
+#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 use std::io::Read;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 use std::mem::MaybeUninit;
@@ -116,24 +117,30 @@ impl Hello {
         let mut frame = [0; Self::FRAME_BYTES];
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         let descriptors = {
-            let (bytes, descriptors) = socket.receive_with_descriptors(&mut frame)?;
-            let descriptors = descriptors
-                .filter(|fds| fds.len() <= Self::MOST_DESCRIPTORS)
-                .ok_or_else(|| FrameReader::malformed("hello: more than two descriptors"))?;
-            if bytes == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            let mut read = 0;
+            let mut all_descriptors = Vec::new();
+            while read < frame.len() {
+                let (bytes, chunk_fds) = socket.receive_with_descriptors(&mut frame[read..])?;
+                // Set at once after the receive, though a process spawned meanwhile could inherit them.
+                #[cfg(not(target_os = "linux"))]
+                if let Some(fds) = &chunk_fds {
+                    for descriptor in fds {
+                        rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC)
+                            .map_err(std::io::Error::from)?;
+                    }
+                }
+                let fds = chunk_fds
+                    .ok_or_else(|| FrameReader::malformed("hello: more than two descriptors"))?;
+                all_descriptors.extend(fds);
+                if all_descriptors.len() > Self::MOST_DESCRIPTORS {
+                    return Err(FrameReader::malformed("hello: more than two descriptors"));
+                }
+                if bytes == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+                read += bytes;
             }
-            // Set at once after the receive, but a process started meanwhile could still inherit them.
-            #[cfg(all(
-                not(target_os = "linux"),
-                not(all(feature = "shuttle", any(test, t4_simulated)))
-            ))]
-            for descriptor in &descriptors {
-                rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC)
-                    .map_err(std::io::Error::from)?;
-            }
-            (&*socket).read_exact(&mut frame[bytes..])?;
-            descriptors
+            all_descriptors
         };
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         let (cache_file, region_descriptor) = {
@@ -204,6 +211,48 @@ mod tests {
 
     use super::{FrameSocket, Hello};
     use crate::cache::cache_stores::shared::protocol::frames::{ClientFrame, PROTOCOL_VERSION};
+
+    #[test]
+    fn second_hello_fragment_rejects_and_closes_extra_descriptors() {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        use std::io::{self, IoSlice};
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        let frame = ClientFrame::Hello {
+            version: PROTOCOL_VERSION,
+            region: false,
+        }
+        .encode();
+        assert_eq!(frame.len(), Hello::FRAME_BYTES);
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let owner = FrameSocket::new(receiver).unwrap();
+        let (mut reader, writer) = io::pipe().unwrap();
+        rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).unwrap();
+        for fragment in frame.chunks(9) {
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            let descriptors = [writer.as_fd()];
+            assert!(control.push(SendAncillaryMessage::ScmRights(&descriptors)));
+            assert_eq!(
+                sendmsg(
+                    &sender,
+                    &[IoSlice::new(fragment)],
+                    &mut control,
+                    SendFlags::empty()
+                )
+                .unwrap(),
+                fragment.len()
+            );
+        }
+        drop(writer);
+        assert!(matches!(
+            Hello::receive(&owner),
+            Err(crate::io::error::Error::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
 
     #[test]
     fn receive_closes_all_received_descriptors_on_ctrunc() {

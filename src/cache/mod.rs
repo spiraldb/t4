@@ -15,10 +15,20 @@ mod seeded_bytes;
 mod storage;
 mod t4_caching;
 #[cfg(all(
-    test,
+    any(
+        test,
+        all(
+            unix,
+            feature = "shuttle",
+            feature = "object-store",
+            feature = "__fuzz",
+            t4_simulated
+        )
+    ),
     not(loom),
     any(feature = "shuttle", all(unix, feature = "object-store"))
 ))]
+#[cfg_attr(not(test), allow(dead_code))]
 mod test_waker;
 
 pub use network::{RemoteByteStream, RemoteError, RemoteResult};

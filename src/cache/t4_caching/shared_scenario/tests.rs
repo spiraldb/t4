@@ -58,12 +58,12 @@ fn a_claim_waited_on_as_the_owner_goes_is_fetched_once_more_at_most() {
             HoldGets { process: 1 },
             Spawn {
                 process: 1,
-                read: whole(0),
+                action: SpawnAction::Read(whole(0)),
             },
             Settle,
             Spawn {
                 process: 2,
-                read: whole(0),
+                action: SpawnAction::Read(whole(0)),
             },
             Settle,
             Drop { process: 0 },
@@ -100,19 +100,19 @@ fn a_get_waiting_as_its_owner_goes_takes_no_bytes_of_the_next_caches_files() {
             HoldGets { process: 1 },
             Spawn {
                 process: 1,
-                read: bounded(1, 0..2 * MIB),
+                action: SpawnAction::Read(bounded(1, 0..2 * MIB)),
             },
             Settle,
             Spawn {
                 process: 1,
-                read: bounded(1, 2 * MIB..3 * MIB),
+                action: SpawnAction::Read(bounded(1, 2 * MIB..3 * MIB)),
             },
             Settle,
             Kill { process: 0 },
             Settle,
             Spawn {
                 process: 1,
-                read: bounded(2, MIB..2 * MIB),
+                action: SpawnAction::Read(bounded(2, MIB..2 * MIB)),
             },
             Settle,
             Join,
@@ -138,7 +138,7 @@ fn a_client_dropped_mid_read_leaves_its_claims_to_others() {
             },
             Spawn {
                 process: 2,
-                read: bounded(0, 4096..MIB + 1),
+                action: SpawnAction::Read(bounded(0, 4096..MIB + 1)),
             },
             Read {
                 process: 0,
@@ -147,7 +147,7 @@ fn a_client_dropped_mid_read_leaves_its_claims_to_others() {
             HoldGets { process: 2 },
             Spawn {
                 process: 2,
-                read: bounded(0, 2 * MIB..2 * MIB + 5),
+                action: SpawnAction::Read(bounded(0, 2 * MIB..2 * MIB + 5)),
             },
             Settle,
             ReleaseGets,
@@ -186,11 +186,11 @@ fn owners_come_and_go_over_a_disk_tier_while_files_change() {
             },
             Spawn {
                 process: 1,
-                read: whole(0),
+                action: SpawnAction::Read(whole(0)),
             },
             Spawn {
                 process: 2,
-                read: whole(1),
+                action: SpawnAction::Read(whole(1)),
             },
             WriteBehind {
                 file: 0,
@@ -241,7 +241,7 @@ fn a_shutdown_whose_wakeup_is_lost_hangs_no_process() {
             Drop { process: 1 },
             Spawn {
                 process: 2,
-                read: whole(0),
+                action: SpawnAction::Read(whole(0)),
             },
             Drop { process: 0 },
             Join,
@@ -302,7 +302,7 @@ fn a_read_given_up_holds_a_disk_chunk_while_its_write_goes_on() {
                 // settle, and the given-up write may outlast the reads.
                 Spawn {
                     process: 1,
-                    read: whole(0),
+                    action: SpawnAction::Read(whole(0)),
                 },
                 GiveUp {
                     process: 0,
@@ -371,7 +371,7 @@ fn a_full_disk_batch_under_a_killed_owner_names_only_its_written_chunks() {
             },
             Spawn {
                 process: 1,
-                read: whole(0),
+                action: SpawnAction::Read(whole(0)),
             },
             Read {
                 process: 1,
@@ -402,7 +402,7 @@ fn a_group_moves_files_once_its_reads_on_threads_are_answered() {
             HoldGets { process: 0 },
             Spawn {
                 process: 0,
-                read: whole(0),
+                action: SpawnAction::Read(whole(0)),
             },
             Settle,
             MoveFiles { files: vec![1, 0] },
@@ -468,8 +468,9 @@ fn witnessed_version_watermark_forbids_stale_regression_on_subsequent_reads() {
 fn a_small_shared_region_overflows_to_backpressured_inline_lands_and_owner_takeover() {
     // 1. Roomy tiers verify that multi-block reads overflowing the 2 MiB region still land and
     //    commit through chunked 1 MiB inline `ClientFrame::Land` frames with zero redundant GETs.
+    let settings = roomy(3, 2).with_region_bytes(2 * MIB).congested_ipc();
     SharedScenario::new(
-        roomy(3, 2).with_region_bytes(2 * MIB),
+        settings,
         vec![
             WriteBehind {
                 file: 0,
@@ -515,7 +516,7 @@ fn a_small_shared_region_overflows_to_backpressured_inline_lands_and_owner_takeo
             },
             Spawn {
                 process: 1,
-                read: bounded(2, 0..MIB + 4096),
+                action: SpawnAction::Read(bounded(2, 0..MIB + 4096)),
             },
             GiveUp {
                 process: 1,
@@ -541,7 +542,7 @@ fn a_small_shared_region_overflows_to_backpressured_inline_lands_and_owner_takeo
             },
             Spawn {
                 process: 2,
-                read: whole(0),
+                action: SpawnAction::Read(whole(0)),
             },
             Kill { process: 0 },
             Join,
@@ -579,7 +580,7 @@ fn coalesced_and_fragmented_frames_pipeline_end_read_into_start_read() {
             HoldGets { process: 2 },
             Spawn {
                 process: 2,
-                read: whole(1),
+                action: SpawnAction::Read(whole(1)),
             },
             GiveUp {
                 process: 1,
@@ -699,20 +700,38 @@ fn arbtest_shared_schedules() {
 
 #[test]
 fn arbtest_general_shared_scenarios() {
-    for count in 1..=32_u32 {
-        let seed = u64::from(count.wrapping_mul(0x85eb_ca6b)) << 32 | 128;
+    let run_seed = |seed: u64, pct: bool| {
         arbtest::arbtest(|u| {
             let schedule = u.arbitrary()?;
             let scenario: SharedScenario = u.arbitrary()?;
-            crate::io::test_schedule::TestSchedule::check_with_default_seeds(
-                &[schedule],
-                1,
-                move || scenario.play(),
-            );
+            if pct {
+                crate::io::test_schedule::TestSchedule::iterations(1, move || scenario.play());
+            } else {
+                crate::io::test_schedule::TestSchedule::check_with_default_seeds(
+                    &[schedule],
+                    1,
+                    move || scenario.play(),
+                );
+            }
             Ok(())
         })
         .seed(seed)
         .run();
+    };
+    // Exercises owner-side `ClientFrame::ForgetPath` floor enforcement via `KnownSize`.
+    run_seed(0x298f_d519_0000_0080, true);
+    run_seed(0x298f_d519_0000_0080, false);
+
+    // Mix `T4_SHUTTLE_SEED` into the high 32 bits only: `arbtest` reads the low 32 bits as the
+    // entropy buffer size.
+    let env_mix = std::env::var("T4_SHUTTLE_SEED").ok().map_or(0_u32, |raw| {
+        let parsed = u64::from_str_radix(raw.trim().trim_start_matches("0x"), 16)
+            .expect("T4_SHUTTLE_SEED must be hexadecimal");
+        (parsed as u32) ^ ((parsed >> 32) as u32)
+    });
+    for count in 1..=32_u32 {
+        let seed = u64::from(count.wrapping_mul(0x85eb_ca6b) ^ env_mix) << 32 | 128;
+        run_seed(seed, count <= 16);
     }
 }
 
@@ -775,4 +794,141 @@ fn growth_requires_a_refresh_across_the_old_eof() {
         &Answer::InvalidRange,
         None
     ));
+}
+
+#[test]
+fn retirement_barriers_exclude_old_listed_bytes_on_other_processes() {
+    use crate::io::test_schedule::TestSchedule;
+    for (seed, barrier) in [
+        List {
+            process: 1,
+            delimiter: false,
+        },
+        List {
+            process: 1,
+            delimiter: true,
+        },
+        Forget {
+            process: 1,
+            file: 0,
+        },
+        Shutdown { process: 1 },
+        KnownSize {
+            process: 1,
+            file: 0,
+        },
+        Write {
+            process: 1,
+            file: 0,
+            size: Some(103),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let settings = roomy(3, 2)
+            .with_region_bytes(MIB)
+            .congested_ipc()
+            .write_through()
+            .with_poll_lock_executor();
+        let mut operations = vec![
+            WriteBehind {
+                file: 0,
+                size: Some(67),
+            },
+            Read {
+                process: 2,
+                read: whole(0),
+            },
+            WriteBehind {
+                file: 0,
+                size: Some(95),
+            },
+        ];
+        if matches!(barrier, Shutdown { .. } | KnownSize { .. }) {
+            operations.push(ForgetUnsynced {
+                process: 1,
+                file: 0,
+                all: true,
+            });
+        }
+        operations.extend([
+            barrier,
+            KnownSize {
+                process: 2,
+                file: 0,
+            },
+            ReadListed {
+                process: 2,
+                file: 0,
+                stale: true,
+                range: 0..64,
+            },
+            Read {
+                process: 1,
+                read: whole(0),
+            },
+            KnownSize {
+                process: 1,
+                file: 0,
+            },
+        ]);
+        let scenario = SharedScenario::new(settings, operations);
+        TestSchedule::fuzzed(seed as u64, move || scenario.play());
+    }
+}
+
+#[test]
+fn handoff_retries_listener_and_cancels_shutdown_during_handshake() {
+    let settings = roomy(3, 2)
+        .on_disk()
+        .with_poll_lock_executor()
+        .with_custom_reads()
+        .with_in_flight_wait_timeout(Duration::from_millis(500));
+    let scenario = SharedScenario::new(
+        settings,
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(256),
+            },
+            Drop { process: 0 },
+            FailNextListen,
+            Tick,
+            KnownSize {
+                process: 2,
+                file: 0,
+            },
+            // A listener error delays the next probe for Hello::WAIT.
+            Tick,
+            Tick,
+            Tick,
+            Tick,
+            Tick,
+            Read {
+                process: 2,
+                read: whole(0),
+            },
+            HoldHandshakes,
+            Spawn {
+                process: 1,
+                action: SpawnAction::KnownSize { file: 0 },
+            },
+            Settle,
+            CancelShutdown {
+                process: 1,
+                polls: 2,
+            },
+            Join,
+            Restart { process: 1 },
+            HoldGets { process: 1 },
+            DropMidRead {
+                process: 1,
+                read: whole(0),
+                polls: 1,
+            },
+            Join,
+        ],
+    );
+    crate::io::test_schedule::TestSchedule::once(move || scenario.play());
 }

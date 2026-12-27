@@ -28,14 +28,23 @@ impl Content {
 /// A content and its bytes, made once as it is written: a read is checked against a slice of them.
 #[derive(Clone)]
 pub(super) struct Version {
+    step: usize,
     content: Content,
     bytes: Bytes,
 }
 
 impl Version {
-    fn of(content: Content) -> Self {
+    fn of(step: usize, content: Content) -> Self {
         let bytes = SeededBytes::new(content.id).over(0..content.size).into();
-        Self { content, bytes }
+        Self {
+            step,
+            content,
+            bytes,
+        }
+    }
+
+    pub(super) fn step(&self) -> usize {
+        self.step
     }
 
     pub(super) fn content(&self) -> Content {
@@ -130,6 +139,7 @@ impl fmt::Debug for Answer {
 #[derive(Debug, Default)]
 pub(super) struct Model {
     files: [Vec<Written>; Model::FILES],
+    retired_before: [usize; Model::FILES],
     next_id: u64,
 }
 
@@ -145,10 +155,13 @@ impl Model {
     pub(super) fn write(&mut self, file: usize, step: usize, size: Option<u64>) -> Option<Version> {
         let version = size.map(|size| {
             self.next_id += 1;
-            Version::of(Content {
-                id: self.next_id,
-                size,
-            })
+            Version::of(
+                step,
+                Content {
+                    id: self.next_id,
+                    size,
+                },
+            )
         });
         let written = Written {
             step,
@@ -156,6 +169,34 @@ impl Model {
         };
         self.files[file].push(written);
         version
+    }
+
+    pub(super) fn current_steps(&self) -> [usize; Self::FILES] {
+        std::array::from_fn(|file| self.files[file].last().map_or(0, |w| w.step))
+    }
+
+    pub(super) fn retire(&mut self, floors: [usize; Self::FILES]) {
+        for (floor, new) in self.retired_before.iter_mut().zip(floors) {
+            *floor = (*floor).max(new);
+        }
+    }
+
+    pub(super) fn abandon(&mut self) {
+        self.retired_before.fill(0);
+    }
+
+    pub(super) fn floor(&self, file: usize) -> usize {
+        self.retired_before[file]
+    }
+
+    pub(super) fn check_size(&self, file: usize, floor: usize, size: u64) {
+        assert!(
+            self.files[file]
+                .iter()
+                .any(|w| w.step >= floor && w.content().is_some_and(|c| c.size == size)),
+            "known size {size} of file {file} predates floor {floor}: {:?}",
+            self.files[file]
+        );
     }
 
     pub(super) fn current(&self, file: usize) -> Option<Content> {

@@ -10,6 +10,8 @@ impl fmt::Debug for ArbitrarySession {
 impl<'a> Arbitrary<'a> for ArbitrarySession {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let seed = u.arbitrary()?;
+        let coalescing = u.arbitrary()?;
+        let fence = u.arbitrary()?;
         let hello = Self::hello(u)?;
         let reads = (0..u.int_in_range(0..=MOST_READS)?)
             .map(|_| Ok(FuzzedRead::new(u.arbitrary()?, Self::range(u)?)))
@@ -18,7 +20,9 @@ impl<'a> Arbitrary<'a> for ArbitrarySession {
         while !u.is_empty() && steps.len() < MOST_STEPS {
             steps.push(Self::step(u)?);
         }
-        Ok(Self(FuzzedSession::new(seed, hello, steps, reads)))
+        Ok(Self(
+            FuzzedSession::new(seed, hello, steps, reads).with_transport(coalescing, fence),
+        ))
     }
 }
 
@@ -35,12 +39,47 @@ impl ArbitrarySession {
                 bytes: Self::bytes(u, 24)?,
                 region,
             },
+            3 => FuzzedHello::DescriptorMismatch { region },
+            4 => FuzzedHello::WrongFile { region },
             _ => FuzzedHello::Admitted { region },
         })
     }
 
     fn step(u: &mut Unstructured<'_>) -> arbitrary::Result<FuzzedStep> {
-        Ok(match u.int_in_range(0..=19)? {
+        Ok(match u.int_in_range(0..=24)? {
+            14..=16 => Self::retire(u)?,
+            17 | 18 => {
+                let read = Self::read(u)?;
+                let mut batch = vec![
+                    FuzzedStep::StartRead {
+                        call: Self::call(u)?,
+                        read,
+                        path: FuzzedPath::Picked(0),
+                        e_tag: None,
+                        size: None,
+                        range: 0..1,
+                        intent: None,
+                        output: None,
+                    },
+                    if u.arbitrary()? {
+                        FuzzedStep::ForgetAllPaths
+                    } else {
+                        FuzzedStep::ForgetPath {
+                            path: FuzzedPath::Picked(0),
+                            scope: u.int_in_range(0..=3)?,
+                            e_tag: None,
+                            size: None,
+                        }
+                    },
+                ];
+                if u.arbitrary()? {
+                    batch.push(FuzzedStep::EndRead { read });
+                }
+                if u.arbitrary()? {
+                    batch.push(Self::retire(u)?);
+                }
+                FuzzedStep::Batch(batch)
+            }
             0 | 1 => FuzzedStep::StartRead {
                 call: Self::call(u)?,
                 read: Self::read(u)?,
@@ -133,6 +172,27 @@ impl ArbitrarySession {
                 file: u.int_in_range(0..=3)?,
                 staged: u.arbitrary()?,
             },
+        })
+    }
+
+    fn retire(u: &mut Unstructured<'_>) -> arbitrary::Result<FuzzedStep> {
+        if u.ratio(1, 4)? {
+            return Ok(FuzzedStep::ForgetAllPaths);
+        }
+        let bounds = u.int_in_range(0..=9)?;
+        Ok(FuzzedStep::ForgetPath {
+            path: if bounds == 0 {
+                FuzzedPath::Named(vec![b'p'; 1025])
+            } else {
+                Self::path(u)?
+            },
+            scope: u.int_in_range(0..=3)?,
+            e_tag: match bounds {
+                1 => Some("e".repeat(1025)),
+                2 => Some(u.arbitrary()?),
+                _ => None,
+            },
+            size: u.arbitrary()?,
         })
     }
 

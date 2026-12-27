@@ -17,6 +17,8 @@ use crate::io::test_schedule::TestSchedule;
 #[derive(Debug)]
 pub struct FuzzedSession {
     seed: u64,
+    coalescing_frames: bool,
+    fence_before_close: bool,
     hello: FuzzedHello,
     steps: Vec<FuzzedStep>,
     reads: Vec<FuzzedRead>,
@@ -48,10 +50,18 @@ impl FuzzedSession {
     ) -> Self {
         Self {
             seed,
+            coalescing_frames: false,
+            fence_before_close: true,
             hello,
             steps,
             reads,
         }
+    }
+
+    pub fn with_transport(mut self, coalescing_frames: bool, fence_before_close: bool) -> Self {
+        self.coalescing_frames = coalescing_frames;
+        self.fence_before_close = fence_before_close;
+        self
     }
 
     /// Panics if the owner panics or hangs, if the well-behaved client reads a wrong byte, or
@@ -71,7 +81,10 @@ impl FuzzedSession {
 
     fn run(&self) {
         let files = Arc::new(SharedFiles::put());
-        let transport = TestTransport::default();
+        let mut transport = TestTransport::default();
+        if self.coalescing_frames {
+            transport = transport.coalescing_frames();
+        }
         let file_system = FileSystem::default();
         let owner = Self::cache(&file_system, &files, &transport).expect("the owner");
         let reader = Self::cache(&file_system, &files, &transport).expect("a client of the owner");
@@ -88,8 +101,14 @@ impl FuzzedSession {
             })
         };
 
-        let region_released =
-            MisbehavingClient::play(&file_system, &transport, &self.hello, &self.steps, &files);
+        let region_released = MisbehavingClient::play(
+            &file_system,
+            &transport,
+            &self.hello,
+            &self.steps,
+            &files,
+            self.fence_before_close,
+        );
         reading.join().expect("the well-behaved client's reads");
 
         let cache_store = owner.cache_store();
@@ -158,6 +177,38 @@ mod tests {
     const MOST_STEPS: usize = 16;
 
     include!("session_generator.rs");
+
+    #[test]
+    fn mismatched_descriptors_and_oversized_retirements_end_the_session() {
+        for region in [false, true] {
+            for hello in [
+                FuzzedHello::DescriptorMismatch { region },
+                FuzzedHello::WrongFile { region },
+            ] {
+                FuzzedSession::new(9, hello, vec![], vec![]).check();
+            }
+        }
+        for scope in 0..=3 {
+            let step = FuzzedStep::ForgetPath {
+                path: if scope == 0 {
+                    FuzzedPath::Named(vec![b'p'; 1025])
+                } else {
+                    FuzzedPath::Picked(0)
+                },
+                scope,
+                e_tag: Some("e".repeat(1025)),
+                size: None,
+            };
+            FuzzedSession::new(
+                14,
+                FuzzedHello::Admitted { region: true },
+                vec![step],
+                vec![],
+            )
+            .with_transport(true, true)
+            .check();
+        }
+    }
 
     #[test]
     fn arbtest_shared_owner_fuzzed_session_replay() {

@@ -1063,3 +1063,160 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
         block_on(connection.sync_barrier()).unwrap();
     });
 }
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn arbtest_sparse_plans_collect_every_run_before_fetch() {
+    use crate::cache::cache_stores::ReadRound;
+    arbtest::arbtest(|u| {
+        let count = u.int_in_range(2..=4u32)?;
+        let stride = u.int_in_range(258..=320u32)?;
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let (socket, peer) = FrameSocket::pair().unwrap();
+            let frames = FrameReceiver::new(socket.try_clone().unwrap());
+            let connection = std::sync::Arc::new(
+                OwnerConnection::start_with_call_timeout(
+                    socket,
+                    frames,
+                    None,
+                    ClientRetirements::new(16),
+                    1,
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            );
+            let size = u64::from((count - 1) * stride + 1) * MIB;
+            // The stand-in owner sends only the sparse retry's control frames.
+            let owner = crate::io::sync::thread::spawn(move || {
+                let mut frames = FrameReceiver::new(peer.try_clone().unwrap());
+                let mut receive = || {
+                    ClientFrame::decode(frames.receive(FrameSocket::MOST_BYTES).unwrap().unwrap())
+                        .unwrap()
+                };
+                let ClientFrame::StartRead { mut call, read, .. } = receive() else {
+                    panic!("expected StartRead")
+                };
+                assert!(matches!(receive(), ClientFrame::Finish { read: id, .. } if id == read));
+                let version = FileVersion::named(FileVersionId::new(0), size).unwrap();
+                let mut specs = Vec::new();
+                for i in 0..count {
+                    let block = i * stride;
+                    let start = u64::from(block) * MIB;
+                    let range = start..start + MIB;
+                    let next = NextStep::Plan(LocatedRun::new(
+                        block,
+                        range.clone(),
+                        vec![BlockSource::Remote],
+                    ));
+                    let reply = if i == 0 {
+                        OwnerFrame::Started {
+                            call,
+                            version,
+                            next,
+                        }
+                    } else {
+                        OwnerFrame::Next { call, next }
+                    };
+                    peer.send(&reply.encode()).unwrap();
+                    let ClientFrame::TakeGets {
+                        call: next_call,
+                        read: id,
+                        plan,
+                    } = receive()
+                    else {
+                        panic!("expected TakeGets")
+                    };
+                    assert_eq!(id, read);
+                    assert_eq!(
+                        plan,
+                        ReadPlan::new(vec![PlannedGet::once(block..block + 1)])
+                    );
+                    call = next_call;
+                    specs.push(FetchSpec::new(range, NonZeroU8::MIN, None));
+                }
+                peer.send(
+                    &OwnerFrame::Next {
+                        call,
+                        next: NextStep::Fetch(specs),
+                    }
+                    .encode(),
+                )
+                .unwrap();
+                peer
+            });
+            let policy = FetchRuns::default();
+            let round = block_on(ClientRead::start(
+                connection.clone(),
+                b"sparse",
+                "v1",
+                size,
+                0..size,
+                None,
+                &policy,
+            ))
+            .unwrap()
+            .unwrap();
+            let work = block_on(Box::new(round).plan_gets()).unwrap();
+            assert_eq!(work.fetches.len(), count as usize);
+            for (i, fetch) in work.fetches.iter().enumerate() {
+                let start = i as u64 * u64::from(stride) * MIB;
+                assert_eq!(fetch.range(), start..start + MIB);
+            }
+            assert!(!connection.owner_gone());
+            drop(work);
+            drop(owner.join().unwrap());
+        });
+        Ok(())
+    })
+    .budget_ms(200);
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn dropping_a_client_during_handoff_prevents_late_listener_bind() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let dir = TestDirectory::new();
+        let inner = Arc::new(InMemory::new());
+        let owner = shared(&inner, &dir).build().unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = crate::io::sync::Mutex::new(release_rx);
+        let client = shared(&inner, &dir)
+            .with_placement_policy(move |sizes| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                FixedPlacementPolicy::new(sizes, Admit::Memory)
+            })
+            .build()
+            .unwrap();
+        assert!(client.cache_store().owner_connection().is_some());
+
+        block_on(owner.shutdown()).unwrap();
+        drop(owner);
+        wait_until(|| owner_gone(&client));
+
+        {
+            let store = client.cache_store();
+            store.forget_all_paths();
+            loop {
+                let mut sync = std::pin::pin!(store.sync_forgets());
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let _ = sync.as_mut().poll(&mut cx);
+                if entered_rx.try_recv().is_ok() {
+                    break;
+                }
+                crate::io::sync::thread::yield_now();
+            }
+        }
+        drop(client);
+        dir.transport.fail_next_listen();
+        release_tx.send(()).unwrap();
+
+        let next = shared(&inner, &dir).build();
+        assert!(
+            matches!(next, Err(crate::Error::Io(_))),
+            "dropped client's handoff worker must not consume fail_next_listen after drop"
+        );
+    });
+}

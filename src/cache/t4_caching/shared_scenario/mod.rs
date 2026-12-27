@@ -10,8 +10,15 @@ mod run;
 mod tests;
 mod ticker;
 
-use object_store::{GetOptions, GetRange, ObjectStore};
+use std::ops::Range;
+use std::time::Duration;
 
+use futures_util::TryStreamExt;
+use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
+
+use crate::cache::T4Caching;
+use crate::cache::policy::{FetchRuns, IoEvent, LocatedRead, PlannedGet, ReadPlan, ReadPolicy};
+use crate::io::sync::thread;
 use model::{Answer, Model};
 use remote::Remote;
 use run::ScenarioRun;
@@ -37,26 +44,59 @@ pub struct SharedSettings {
     loses_wakeups: bool,
     region_bytes: Option<u64>,
     coalesces_frames: bool,
+    congested_ipc: bool,
+    write_through: bool,
+    poll_lock_executor: bool,
+    custom_reads: bool,
+    in_flight_wait_timeout: Option<Duration>,
 }
 
 /// Each aimed at a process by its index, of a file by its index, both taken modulo their count; a
 /// process dropped does nothing till restarted.
 #[derive(Clone, Debug)]
 pub enum SharedOperation {
-    Read {
-        process: usize,
-        read: ScenarioRead,
-    },
+    /// Reads one file or range to completion on the script's thread.
+    Read { process: usize, read: ScenarioRead },
     /// Joined on the script's thread, so they interleave at each await.
     ReadAtOnce {
         process: usize,
         reads: Vec<ScenarioRead>,
     },
     /// On a thread of its own, answered by the next `Join`.
-    Spawn {
+    Spawn { process: usize, action: SpawnAction },
+    /// Queues a local or client retirement without waiting for an IPC barrier.
+    ForgetUnsynced {
         process: usize,
-        read: ScenarioRead,
+        file: usize,
+        all: bool,
     },
+    /// Lists the store through the process, draining and confirming queued retirements.
+    List { process: usize, delimiter: bool },
+    /// Queries cached metadata size, confirming any queued retirements first.
+    KnownSize { process: usize, file: usize },
+    /// Reads through `open_listed` using either a current or older listed `ObjectMeta`.
+    ReadListed {
+        process: usize,
+        file: usize,
+        stale: bool,
+        range: Range<u64>,
+    },
+    /// Issues a conditional `get_opts` (`If-Match` / `If-None-Match` / `HEAD`) against the cache.
+    ConditionalRead {
+        process: usize,
+        file: usize,
+        kind: Condition,
+        head: bool,
+    },
+    /// Shuts down the process's cache handle cleanly.
+    Shutdown { process: usize },
+    /// Polls `shutdown()` `polls` times and then drops the shutdown future.
+    CancelShutdown { process: usize, polls: u8 },
+    /// Injects one listener-bind error on the next local takeover attempt.
+    FailNextListen,
+    /// Holds incoming client socket handshakes until released or synced.
+    HoldHandshakes,
+    /// Joins all currently spawned actions in order.
     Join,
     /// Polled a few times, then dropped.
     GiveUp {
@@ -65,52 +105,72 @@ pub enum SharedOperation {
         polls: u8,
     },
     /// Straight to the store, behind every cache's back; `None` deletes.
-    WriteBehind {
-        file: usize,
-        size: Option<u64>,
-    },
+    WriteBehind { file: usize, size: Option<u64> },
     /// A put or delete through the process also retires its cached metadata.
     Write {
         process: usize,
         file: usize,
         size: Option<u64>,
     },
-    Forget {
-        process: usize,
-        file: usize,
-    },
+    /// Retires one file's cached metadata and waits for confirmation.
+    Forget { process: usize, file: usize },
     /// The owner's files go to the next to try them.
-    Drop {
-        process: usize,
-    },
+    Drop { process: usize },
     /// Gone as a kill goes: its log keeps what it appended, less the last batch's adds.
-    Kill {
-        process: usize,
-    },
+    Kill { process: usize },
+    /// Drops the process handle after polling an in-flight read `polls` times.
     DropMidRead {
         process: usize,
         read: ScenarioRead,
         polls: u8,
     },
     /// Dropped, and built again on the same files.
-    Restart {
-        process: usize,
-    },
+    Restart { process: usize },
     /// Every process dropped, once the reads on threads of their own are answered, and built
     /// again on these cache files, by number modulo three, in order: a machine whose config
     /// drops a drive and later adds it back. A file named twice counts once; none names file 0.
-    MoveFiles {
-        files: Vec<usize>,
-    },
+    MoveFiles { files: Vec<usize> },
     /// The process's GETs wait until `ReleaseGets`, or until the script waits on a read.
-    HoldGets {
-        process: usize,
-    },
+    HoldGets { process: usize },
+    /// Releases all held backing-store GETs across every process.
     ReleaseGets,
     /// A second passes: a client tries for the cache again, a waiting thread looks again.
     Tick,
     /// The script's thread steps aside, so the others run till they wait.
     Settle,
+}
+
+#[derive(Clone, Debug)]
+pub enum SpawnAction {
+    Read(ScenarioRead),
+    ReadListed {
+        file: usize,
+        stale: bool,
+        range: Range<u64>,
+    },
+    Write {
+        file: usize,
+        size: Option<u64>,
+    },
+    List {
+        delimiter: bool,
+    },
+    KnownSize {
+        file: usize,
+    },
+    ForgetUnsynced {
+        file: usize,
+        all: bool,
+    },
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Condition {
+    Match,
+    Mismatch,
+    NoneMatch,
+    NoneMismatch,
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +223,11 @@ impl SharedSettings {
             loses_wakeups: false,
             region_bytes: None,
             coalesces_frames: false,
+            congested_ipc: false,
+            write_through: false,
+            poll_lock_executor: false,
+            custom_reads: false,
+            in_flight_wait_timeout: None,
         }
     }
 
@@ -211,12 +276,57 @@ impl SharedSettings {
         self
     }
 
+    pub fn congested_ipc(mut self) -> Self {
+        self.congested_ipc = true;
+        self
+    }
+
+    pub fn write_through(mut self) -> Self {
+        self.write_through = true;
+        self
+    }
+
+    pub fn with_poll_lock_executor(mut self) -> Self {
+        self.poll_lock_executor = true;
+        self
+    }
+
+    pub fn with_custom_reads(mut self) -> Self {
+        self.custom_reads = true;
+        self
+    }
+
+    pub fn with_in_flight_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.in_flight_wait_timeout = Some(timeout);
+        self
+    }
+
     pub(super) fn region_bytes(&self) -> Option<u64> {
         self.region_bytes
     }
 
     pub(super) fn coalesces_frames(&self) -> bool {
         self.coalesces_frames
+    }
+
+    pub(super) fn is_congested_ipc(&self) -> bool {
+        self.congested_ipc
+    }
+
+    pub(super) fn is_write_through(&self) -> bool {
+        self.write_through
+    }
+
+    pub(super) fn uses_poll_lock_executor(&self) -> bool {
+        self.poll_lock_executor
+    }
+
+    pub(super) fn uses_custom_reads(&self) -> bool {
+        self.custom_reads
+    }
+
+    pub(super) fn in_flight_wait_timeout(&self) -> Option<Duration> {
+        self.in_flight_wait_timeout
     }
 
     /// Blocks the placement policy keeps in one tier: fetched no more than that, none was evicted
@@ -296,5 +406,128 @@ impl ScenarioRead {
             },
             Err(error) => Self::classify_error(&error),
         }
+    }
+}
+
+enum Outcome {
+    Read(ScenarioRead, Answer),
+    Listed(Option<(usize, usize)>),
+    Size(usize, Option<u64>),
+    List(Vec<ObjectMeta>),
+    Write(usize),
+    Forget(usize, bool),
+    Shutdown(crate::Result<()>),
+}
+
+impl SpawnAction {
+    async fn execute(
+        self,
+        cache: &T4Caching,
+        listed: Option<(model::Version, ObjectMeta)>,
+        version: Option<model::Version>,
+        floor: usize,
+    ) -> Outcome {
+        match self {
+            Self::Read(read) => {
+                let answer = read.answer(cache).await;
+                Outcome::Read(read, answer)
+            }
+            Self::Write { file, .. } => {
+                Remote::apply(cache, file % Model::FILES, version.as_ref()).await;
+                Outcome::Write(file % Model::FILES)
+            }
+            Self::ReadListed { file, range, .. } => {
+                if let Some((version, meta)) = listed {
+                    let start = range.start.min(meta.size - 1);
+                    let range = start..range.end.clamp(start + 1, meta.size);
+                    let handle = cache.open_listed(meta);
+                    let result = handle.read(range.clone(), None).await;
+                    match result {
+                        Ok(bytes) => {
+                            assert!(
+                                version.step() >= floor,
+                                "served retired version {version:?} below {floor}"
+                            );
+                            assert_eq!(
+                                bytes,
+                                version
+                                    .bytes()
+                                    .slice(range.start as usize..range.end as usize)
+                            );
+                        }
+                        Err(
+                            object_store::Error::Precondition { .. }
+                            | object_store::Error::NotFound { .. },
+                        ) => return Outcome::Listed(Some((file % Model::FILES, version.step()))),
+                        Err(error) => panic!("listed read of {version:?}: {error}"),
+                    }
+                }
+                Outcome::Listed(None)
+            }
+            Self::List { delimiter } => {
+                let objects = if delimiter {
+                    cache.list_with_delimiter(None).await.unwrap().objects
+                } else {
+                    cache.list(None).try_collect().await.unwrap()
+                };
+                Outcome::List(objects)
+            }
+            Self::KnownSize { file } => {
+                let file = file % Model::FILES;
+                Outcome::Size(file, cache.known_size(&Remote::path(file)).await)
+            }
+            Self::ForgetUnsynced { file, all } => {
+                let file = file % Model::FILES;
+                let store = cache.cache_store();
+                if all {
+                    store.forget_all_paths();
+                } else {
+                    store.forget_path(
+                        Remote::path(file).as_ref().as_bytes(),
+                        crate::cache::storage::PathRetirement::All,
+                    );
+                }
+                Outcome::Forget(file, all)
+            }
+            Self::Shutdown => Outcome::Shutdown(cache.shutdown().await),
+        }
+    }
+}
+
+struct ScriptedReads {
+    custom: bool,
+    next: crate::io::sync::atomic::AtomicUsize,
+}
+
+impl ReadPolicy for ScriptedReads {
+    fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+        use crate::io::sync::atomic::Ordering;
+        if !self.custom {
+            return FetchRuns::default().plan(read);
+        }
+        match self.next.fetch_add(1, Ordering::Relaxed) % 3 {
+            0 => {
+                let blocks = read.file_size().div_ceil(crate::cache::BLOCK_SIZE_U64) as u32;
+                let wide = ReadPlan::new(vec![PlannedGet::once(0..blocks)]);
+                if read.accepts(&wide) {
+                    wide
+                } else {
+                    FetchRuns::default().plan(read)
+                }
+            }
+            1 => ReadPlan::new(
+                read.remote_runs()
+                    .map(|run| PlannedGet::new(run, 2.try_into().unwrap()))
+                    .collect(),
+            ),
+            _ => ReadPlan::new(vec![PlannedGet::once(0..0)]),
+        }
+    }
+
+    fn on_io(&self, _: &IoEvent<'_>) {
+        assert!(!matches!(
+            thread::current().name(),
+            Some("t4-client-reader" | "t4-client-writer")
+        ));
     }
 }

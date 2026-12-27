@@ -115,6 +115,8 @@ impl OwnerConnection {
             let descriptor = region.descriptor();
             hello = hello.with_region(descriptor);
         }
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        transport.await_handshake();
         hello.send(&socket)?;
         let mut frames = FrameReceiver::new(socket.try_clone()?);
         let welcome = frames
@@ -418,10 +420,9 @@ impl OwnerConnection {
     /// Every span free: none lent to the owner, none held by a caller's bytes.
     #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
     pub(in crate::cache) fn region_all_free(&self) -> bool {
-        let all = ClientRegion::BYTES / crate::PAGE_SIZE_U64;
         self.region
             .as_ref()
-            .is_none_or(|region| region.free_pages() == all)
+            .is_none_or(|region| region.free_pages() == region.total_pages())
     }
 
     #[cfg(all(test, feature = "object-store"))]
@@ -457,7 +458,7 @@ impl OwnerConnection {
         waiting
     }
 
-    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
+    #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
     pub(in crate::cache) fn open_read_count(&self) -> usize {
         self.calls.calls().reads.len()
     }
