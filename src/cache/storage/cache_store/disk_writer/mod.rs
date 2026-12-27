@@ -54,6 +54,10 @@ impl DiskTier {
         self.pending.enqueue_victim(chunk, block)
     }
 
+    pub(super) fn request_partial_flush(&self) {
+        self.pending.request_partial_flush();
+    }
+
     #[cfg(feature = "simulation")]
     pub(super) fn step_writer(&self) {
         self.pending.auto_step_if_enabled();
@@ -407,8 +411,8 @@ impl PendingDisk {
     }
 
     /// A landed block goes at once, with whatever else waits: reads find it meanwhile, but a kill
-    /// loses it. Victims wait for a full batch, a compaction hand-off, or for the writer to stop:
-    /// a drop writes all.
+    /// loses it. Victims wait for a full batch, an exhausted memory-eviction flush, a compaction
+    /// hand-off, or for the writer to stop: a drop writes all.
     fn take_batch(&self) -> Option<Dequeued> {
         let mut queue = self.queue.lock().unwrap();
         loop {
@@ -562,10 +566,7 @@ impl PendingDisk {
         self.changed.notify_all();
     }
 
-    /// Flushes any parked partial victim batch and blocks until no batch is active or queued (or
-    /// the writer has terminated).
-    #[cfg(any(all(unix, test), all(test, feature = "shuttle"), feature = "__fuzz"))]
-    fn wait_for_idle(&self) {
+    fn request_partial_flush(&self) {
         {
             let mut queue = self.queue.lock().unwrap();
             if !queue.blocks.is_empty() && queue.lifecycle == WriterLifecycle::Running {
@@ -575,6 +576,13 @@ impl PendingDisk {
         }
         #[cfg(feature = "simulation")]
         self.auto_step_if_enabled();
+    }
+
+    /// Flushes any parked partial victim batch and blocks until no batch is active or queued (or
+    /// the writer has terminated).
+    #[cfg(any(all(unix, test), all(test, feature = "shuttle"), feature = "__fuzz"))]
+    fn wait_for_idle(&self) {
+        self.request_partial_flush();
         let mut queue = self.queue.lock().unwrap();
         while queue.active
             || (queue.lifecycle.finished_panicked().is_none()
