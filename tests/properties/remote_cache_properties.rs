@@ -247,12 +247,13 @@ impl<'a> Arbitrary<'a> for RemoteScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         // Small memory pools (1 or 2 blocks) force CallerPins copy fallback and disk spillover.
         let memory_blocks = u.int_in_range(1u64..=2)?;
-        #[cfg(unix)]
         let disk_blocks = if u.arbitrary()? {
             Some(u.int_in_range(2u64..=4)?)
         } else {
             None
         };
+        #[cfg(not(unix))]
+        let _ = disk_blocks;
         let policy = if u.arbitrary()? {
             RemotePolicyMode::Clock
         } else {
@@ -1404,12 +1405,13 @@ impl StalledPeerScenario {
 impl<'a> Arbitrary<'a> for StalledPeerScenario {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let memory_blocks = u.int_in_range(1u64..=2)?;
-        #[cfg(unix)]
         let disk_blocks = if u.arbitrary()? {
             Some(u.int_in_range(2u64..=4)?)
         } else {
             None
         };
+        #[cfg(not(unix))]
+        let _ = disk_blocks;
         let placement = match u.choose_index(5)? {
             0 => StallPlacementMode::Clock,
             1 => StallPlacementMode::Memory,
