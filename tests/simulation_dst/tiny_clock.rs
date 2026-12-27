@@ -15,6 +15,7 @@ struct TinyClockDstSummary {
 
 struct TinyClockDstWorkload {
     seed: u64,
+    with_log: bool,
 }
 
 impl TinyClockDstWorkload {
@@ -24,7 +25,10 @@ impl TinyClockDstWorkload {
     const VERSIONS: [Option<&'static str>; 3] = [Some("v1"), Some("v2"), None];
 
     fn new(seed: u64) -> Self {
-        Self { seed }
+        Self {
+            seed,
+            with_log: !seed.is_multiple_of(3),
+        }
     }
 
     fn next_u64(state: &mut u64) -> u64 {
@@ -52,6 +56,10 @@ impl TinyClockDstWorkload {
         format!("clock-dst/spill-{index:02}-padding-for-online-compaction.parquet")
     }
 
+    fn restart_path(step: usize) -> String {
+        format!("clock-dst/restart-probe-{step:03}.parquet")
+    }
+
     fn build_entries() -> Vec<(String, Option<String>, Bytes)> {
         let mut entries = Vec::new();
         for path_idx in 0..Self::PATH_COUNT {
@@ -72,6 +80,16 @@ impl TinyClockDstWorkload {
                         Self::spill_path(extra_v),
                         Some(format!("v{extra_v}")),
                         PatternBuilder::bytes(100 + extra_v, size),
+                    ));
+                }
+                for step in 0..70usize {
+                    entries.push((
+                        Self::restart_path(step),
+                        Some("v1".into()),
+                        PatternBuilder::bytes(
+                            200_u8.wrapping_add(step as u8),
+                            Self::object_size(3) as usize,
+                        ),
                     ));
                 }
             }
@@ -164,22 +182,54 @@ impl TinyClockDstWorkload {
         Arc::get_mut(&mut store).unwrap().yield_on_get = true;
         let build = || {
             // Intentionally uses production-default `ClockPolicy` (no `.with_placement_policy`).
-            RemoteCache::builder(store.clone())
+            let builder = RemoteCache::builder(store.clone())
                 .with_memory_capacity(2 * BLOCK)
                 .with_disk_file("drive0/a.cache", 2 * BLOCK)
                 .with_disk_file("drive1/b.cache", 2 * BLOCK)
-                .with_log_file("drive0/t4.log")
-                .with_max_log_bytes(2048)
                 .with_max_tracked_paths(4)
-                .with_simulation(&sim)
-                .build()
-                .unwrap()
+                .with_simulation(&sim);
+            let builder = if self.with_log {
+                builder
+                    .with_log_file("drive0/t4.log")
+                    .with_max_log_bytes(2048)
+            } else {
+                builder
+            };
+            builder.build().unwrap()
         };
 
         let exec = LocalExecutor::new(sim.clone());
         let mut cache = build();
         assert_eq!(sim.file_device("drive0/a.cache").unwrap(), 0);
         assert_eq!(sim.file_device("drive1/b.cache").unwrap(), 1);
+
+        // The hot block and three cold files fit in the path FIFO. Only CLOCK can evict it.
+        let hot_file = cache.open(Self::path_name(1), Some("v1".into()), 4097);
+        drop(exec.drive(hot_file.read(0..4097, None)).unwrap());
+        for index in [2, 3, 5] {
+            let path = Self::path_name(index);
+            let size = Self::object_size(index);
+            let cold = cache.open(&path, Some("v1".into()), size);
+            for start in (0..size).step_by(BLOCK as usize) {
+                let gets = store.gets();
+                assert!(hot_file.try_read_memory(0..4097).is_some());
+                assert_eq!(
+                    exec.drive(hot_file.read(0..4097, None)).unwrap(),
+                    store.expected(hot_file.path(), Some("v1"), 0..4097)
+                );
+                assert_eq!(store.gets(), gets);
+                let range = start..(start + 1).min(size);
+                assert_eq!(
+                    exec.drive(cold.read(range.clone(), None)).unwrap(),
+                    store.expected(&path, Some("v1"), range)
+                );
+                sim.run_until_idle();
+                assert!(hot_file.try_read_memory(0..4097).is_some());
+            }
+        }
+        drop(hot_file);
+        drop(cache);
+        cache = build();
 
         let mut active_ver = [0usize; Self::PATH_COUNT];
         // Path 6 exercises immutable `None` version alongside versioned `"v1"`/`"v2"` paths.
@@ -188,8 +238,23 @@ impl TinyClockDstWorkload {
         let mut prev_log_size = sim.file_size("drive0/t4.log").unwrap_or(0);
         let mut summary = TinyClockDstSummary::default();
 
-        for step in 0..STEP_COUNT {
-            let op = Self::next_u64(&mut rng) % 20;
+        // A queued append fault survives a restart until the first append consumes it.
+        let mut fault_at = None;
+        let log_fault_fired =
+            |at: Option<u64>| at.is_some_and(|n| sim.io_stats().log_appends() > n);
+        let shutdown = |cache: &RemoteCache, at: Option<u64>| {
+            let result = exec.drive(cache.shutdown());
+            assert_eq!(result.is_err(), log_fault_fired(at));
+        };
+        // Exercise both restart contracts before the first injected I/O error.
+        let mut write_faults = 0u64;
+        for step in 0..STEP_COUNT + 2 {
+            let op = match step {
+                0 => 20,
+                1 => 18,
+                _ => Self::next_u64(&mut rng) % 21,
+            };
+            let writes = sim.io_stats().chunk_writes();
             match op {
                 // Single read across 0-byte and unaligned multi-block objects.
                 0..=6 => {
@@ -305,12 +370,31 @@ impl TinyClockDstWorkload {
                     }
                 }
                 // Fault injection: chunk read/write EIO & positive short reads/writes.
-                15 | 16 => match Self::next_u64(&mut rng) % 4 {
-                    0 => sim.fail_next_chunk_read(io::ErrorKind::Other),
-                    1 => sim.fail_next_chunk_write(io::ErrorKind::Other),
-                    2 => sim.short_write_next_chunk(PAGE_SIZE),
-                    _ => sim.short_read_next_chunk(PAGE_SIZE),
-                },
+                15 | 16 => {
+                    let fault = Self::next_u64(&mut rng) % 8;
+                    if matches!(fault, 1 | 2 | 5) {
+                        // A positive short write issues a second resumed `pwrite`, advancing
+                        // `chunk_writes()` twice for one injected fault.
+                        write_faults += if fault == 2 { 2 } else { 1 };
+                    }
+                    match fault {
+                        0 => sim.fail_next_chunk_read(io::ErrorKind::Other),
+                        1 => sim.fail_next_chunk_write(io::ErrorKind::Other),
+                        2 => sim.short_write_next_chunk(PAGE_SIZE),
+                        3 => sim.short_read_next_chunk(PAGE_SIZE),
+                        4 => sim.short_read_next_chunk(0),
+                        5 => sim.short_write_next_chunk(0),
+                        fault if self.with_log && fault_at.is_none() => {
+                            fault_at = Some(sim.io_stats().log_appends());
+                            if fault == 6 {
+                                sim.fail_next_log_append(io::ErrorKind::Other);
+                            } else {
+                                sim.tear_next_log_append(9);
+                            }
+                        }
+                        _ => sim.fail_next_chunk_read(io::ErrorKind::Other),
+                    }
+                }
                 // `admit_committed` with unaligned multi-piece streaming (including 0-byte).
                 17 => {
                     let path_idx = (Self::next_u64(&mut rng) as usize) % Self::PATH_COUNT;
@@ -325,14 +409,105 @@ impl TinyClockDstWorkload {
                     assert_eq!(admitted.size(), size);
                 }
                 // Graceful `shutdown().await` warm restart.
-                18 => {
+                18 | 20 => {
                     sim.run_until_idle();
                     Self::assert_cache_at_rest(&cache);
-                    exec.drive(cache.shutdown()).unwrap();
+                    degraded = Self::apply_headroom_phase(&sim, 0);
+                    // Write a fresh 1-block path to disk in Batch 1, then trigger one more
+                    // `<= 2`-block Batch 2 (`<= 4` disk chunks total, `<= 4` tracked paths) so
+                    // Batch 2's `flush_batch_paths` commits `path`'s `Add` record to `<log>`.
+                    let path = Self::restart_path(step);
+                    let size = if op == 18 {
+                        Self::object_size(3)
+                    } else {
+                        Self::object_size(1)
+                    };
+                    let bytes = store.expected(&path, Some("v1"), 0..size);
+                    let before = sim.io_stats().chunk_writes();
+                    exec.drive(cache.admit_committed(&path, Some("v1".into()), [bytes]));
+                    sim.run_until_idle();
+                    if op == 20 {
+                        for idx in 0..3_u8 {
+                            if sim.io_stats().chunk_writes() > before {
+                                break;
+                            }
+                            let flush_p = format!("clock-dst/restart-flush-{step:03}-{idx}");
+                            let flush_b = PatternBuilder::bytes(150 + idx, size as usize);
+                            exec.drive(cache.admit_committed(
+                                &flush_p,
+                                Some("v1".into()),
+                                [flush_b],
+                            ));
+                            sim.run_until_idle();
+                        }
+                    }
+                    if op == 20 && step == 0 {
+                        // Touch `path` once on disk (`DiskHit::Stay`) so its disk CLOCK reference
+                        // bit protects it while Batch 2's `flush_batch_paths` commits `path`'s
+                        // `Add` record to `<log>` before `drop(cache)` without `shutdown()`.
+                        let probe_gets = store.gets();
+                        let warm_probe = cache.open(&path, Some("v1".into()), size);
+                        assert_eq!(
+                            exec.drive(warm_probe.read(0..size, None)).unwrap(),
+                            store.expected(&path, Some("v1"), 0..size)
+                        );
+                        drop(warm_probe);
+                        assert_eq!(store.gets(), probe_gets);
+                        let after_batch1 = sim.io_stats().chunk_writes();
+                        for idx in 0..3_u8 {
+                            if sim.io_stats().chunk_writes() > after_batch1 {
+                                break;
+                            }
+                            let flush_p = format!("clock-dst/restart-flush-{step:03}-{idx}");
+                            let flush_b = PatternBuilder::bytes(160 + idx, size as usize);
+                            exec.drive(cache.admit_committed(
+                                &flush_p,
+                                Some("v2".into()),
+                                [flush_b],
+                            ));
+                            sim.run_until_idle();
+                        }
+                    }
+                    let committed = write_faults == 0 && !log_fault_fired(fault_at);
+                    if committed {
+                        assert!(sim.io_stats().chunk_writes() > before);
+                    }
+                    if op == 18 {
+                        shutdown(&cache, fault_at);
+                        if self.with_log && committed {
+                            assert!(sim.file_size("drive0/t4.log").unwrap() > 0);
+                        }
+                        exec.drive(cache.admit_committed(&path, Some("empty".into()), []));
+                        if self.with_log {
+                            assert_eq!(sim.file_size("drive0/t4.log").unwrap(), 0);
+                        }
+                        Self::assert_cache_at_rest(&cache);
+                        summary.warm_restarts += 1;
+                    }
+                    if log_fault_fired(fault_at) {
+                        fault_at = None;
+                    }
                     drop(cache);
+                    if !self.with_log {
+                        assert!(sim.file_size("drive0/t4.log").is_err());
+                    }
                     cache = build();
+                    let persisted = 0..4097;
+                    let file = cache.open(&path, Some("v1".into()), size);
+                    let gets = store.gets();
+                    let reads = sim.io_stats().chunk_reads();
+                    assert_eq!(
+                        exec.drive(file.read(persisted.clone(), None)).unwrap(),
+                        store.expected(&path, Some("v1"), persisted)
+                    );
+                    if op == 18 || !self.with_log {
+                        assert_eq!(store.gets(), gets + 1);
+                        assert_eq!(sim.io_stats().chunk_reads(), reads);
+                    } else if committed && step == 0 {
+                        assert_eq!(sim.io_stats().chunk_reads(), reads + 1);
+                        assert_eq!(store.gets(), gets);
+                    }
                     prev_log_size = sim.file_size("drive0/t4.log").unwrap_or(0);
-                    summary.warm_restarts += 1;
                 }
                 // Abrupt `sim.crash_process()` restart.
                 _ => {
@@ -349,7 +524,10 @@ impl TinyClockDstWorkload {
                             break;
                         }
                     }
-                    assert!(sim.pending_io_count() > 0);
+                    assert!(sim.pending_io_count() > 0 || log_fault_fired(fault_at));
+                    if log_fault_fired(fault_at) {
+                        fault_at = None;
+                    }
                     sim.crash_process();
                     let next = build();
                     drop(cache);
@@ -371,6 +549,7 @@ impl TinyClockDstWorkload {
 
             sim.run_until_idle();
             Self::assert_cache_at_rest(&cache);
+            write_faults = write_faults.saturating_sub(sim.io_stats().chunk_writes() - writes);
             if let Ok(log_size) = sim.file_size("drive0/t4.log") {
                 if log_size < prev_log_size {
                     summary.compactions += 1;
@@ -382,10 +561,13 @@ impl TinyClockDstWorkload {
         // Deterministic degraded-pinned `Landing::Passing` probe + post-restore compaction sweep
         // so every seed exercises both `A1` and `A4` even under sparse random draws.
         // Start with both RAM slots free, independent of the last random operation.
-        exec.drive(cache.shutdown()).unwrap();
+        shutdown(&cache, fault_at);
+        if log_fault_fired(fault_at) {
+            fault_at = None;
+        }
         drop(cache);
         cache = build();
-        prev_log_size = sim.file_size("drive0/t4.log").unwrap();
+        prev_log_size = sim.file_size("drive0/t4.log").unwrap_or(0);
         degraded = Self::apply_headroom_phase(&sim, 3);
         assert!(degraded);
         {
@@ -412,20 +594,10 @@ impl TinyClockDstWorkload {
             drop((pin1, pin2));
         }
 
-        // Restore both devices and keep one hot RAM block across disk compaction.
-        let _ = Self::apply_headroom_phase(&sim, 0);
-        let hot_path = Self::path_name(2);
-        let hot_size = Self::object_size(2);
-        let hot_file = cache.open(hot_path.as_str(), Some("v1".into()), hot_size);
-        let _ = exec.drive(hot_file.read(0..4097, None)).unwrap();
+        Self::apply_headroom_phase(&sim, 0);
         let churn_size = Self::object_size(1);
         for extra_v in 3..=36u8 {
             let churn_path = Self::spill_path(extra_v);
-            // Touch hot RAM block before every 1-block cold miss so Clock keeps it in RAM.
-            let hot_bytes = exec.drive(hot_file.read(0..4097, None)).unwrap();
-            assert_eq!(hot_bytes, store.expected(&hot_path, Some("v1"), 0..4097));
-            drop(hot_bytes);
-
             let ver = format!("v{extra_v}");
             let f = cache.open(churn_path.as_str(), Some(ver.clone()), churn_size);
             let got = exec.drive(f.read(0..churn_size, None)).unwrap();
@@ -440,14 +612,9 @@ impl TinyClockDstWorkload {
                 prev_log_size = log_size;
             }
         }
-        let post_compact = exec.drive(hot_file.read(0..4097, None)).unwrap();
-        assert_eq!(post_compact, store.expected(&hot_path, Some("v1"), 0..4097));
-        drop(post_compact);
-        assert!(hot_file.try_read_memory(0..4097).is_some());
-
         sim.run_until_idle();
         Self::assert_cache_at_rest(&cache);
-        exec.drive(cache.shutdown()).unwrap();
+        shutdown(&cache, fault_at);
         drop(cache);
         sim.run_until_idle();
 
@@ -461,7 +628,7 @@ impl TinyClockDstWorkload {
 
 #[test]
 fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations() {
-    const SEEDS: [u64; 6] = [1, 19, 73, 404, 2026, 0x0400_c10c];
+    const SEEDS: [u64; 6] = [1, 18, 73, 404, 2025, 0x0400_c10c];
 
     let entries = TinyClockDstWorkload::build_entries();
     let mut total_compactions = 0usize;
@@ -479,7 +646,11 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
             let replay = workload.run(&entries);
             assert_eq!(first, replay, "seed {seed} must replay deterministically");
         }
-        total_compactions += first.compactions;
+        if workload.with_log {
+            total_compactions += first.compactions;
+        } else {
+            assert_eq!(first.compactions, 0);
+        }
         total_degraded_ram_hits += first.degraded_ram_hits;
         total_cancellations += first.cancellations;
         total_warm_restarts += first.warm_restarts;
@@ -488,7 +659,7 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
 
     if seeds.len() >= SEEDS.len() {
         assert!(
-            total_compactions > 0,
+            seeds.iter().all(|seed| seed.is_multiple_of(3)) || total_compactions > 0,
             "expected online log compactions under max_log_bytes=2048 and max_tracked_paths=4"
         );
         assert!(
@@ -503,5 +674,405 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
             total_warm_restarts > 0 && total_crash_restarts > 0,
             "expected both graceful warm restarts and abrupt crash restarts"
         );
+    }
+}
+
+/// Places chosen objects on disk alone, then reopens them under the production CLOCK policy, so
+/// each scenario starts with a known tier for every block.
+struct ClockTierFixture {
+    sim: Simulation,
+    exec: LocalExecutor,
+    store: Arc<ReferenceStore>,
+    memory_blocks: u64,
+    disk_blocks: u64,
+}
+
+impl ClockTierFixture {
+    const LOG: &'static str = "tiers.log";
+    const VERSION: &'static str = "v1";
+    const QUEUE_DEPTH: usize = 4;
+    const MAX_LOG_BYTES: u64 = 512;
+
+    fn new(
+        seed: u64,
+        memory_blocks: u64,
+        disk_blocks: u64,
+        objects: impl IntoIterator<Item = (String, u64)>,
+    ) -> Self {
+        let sim = Simulation::manual(seed);
+        let store = ReferenceStore::new(objects.into_iter().enumerate().map(
+            |(index, (path, size))| {
+                let bytes = PatternBuilder::bytes(index as u8, size as usize);
+                (path, Some(Self::VERSION.to_owned()), bytes)
+            },
+        ));
+        Self {
+            exec: LocalExecutor::new(sim.clone()),
+            sim,
+            store,
+            memory_blocks,
+            disk_blocks,
+        }
+    }
+
+    fn open_cache(&self, on_disk_only: bool) -> RemoteCache {
+        let builder = RemoteCache::builder(self.store.clone())
+            .with_memory_capacity(self.memory_blocks * BLOCK)
+            .with_disk_file("tiers.cache", self.disk_blocks * BLOCK)
+            .with_log_file(Self::LOG)
+            .with_queue_depth(Self::QUEUE_DEPTH as u32)
+            .with_max_log_bytes(Self::MAX_LOG_BYTES)
+            .with_max_tracked_paths(4)
+            .with_simulation(&self.sim);
+        let builder = if on_disk_only {
+            builder.with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+        } else {
+            builder
+        };
+        builder.build().unwrap()
+    }
+
+    /// Reopening clears the CLOCK bits, so the next hit on each path is its first.
+    fn reopen_with_on_disk(&self, paths: &[String]) -> RemoteCache {
+        let cache = self.open_cache(true);
+        for path in paths {
+            self.read(&cache, path);
+            // Write each block while its path is still tracked.
+            self.sim.run_until_idle();
+        }
+        self.exec.drive(cache.shutdown()).unwrap();
+        drop(cache);
+        self.open_cache(false)
+    }
+
+    fn contents(&self, path: &str) -> Bytes {
+        self.store.expected(path, Some(Self::VERSION), 0..u64::MAX)
+    }
+
+    fn file(&self, cache: &RemoteCache, path: &str) -> t4::RemoteFile {
+        let size = self.contents(path).len() as u64;
+        cache.open(path, Some(Self::VERSION.into()), size)
+    }
+
+    fn read(&self, cache: &RemoteCache, path: &str) {
+        let file = self.file(cache, path);
+        let bytes = self.exec.drive(file.read(0..file.size(), None)).unwrap();
+        assert_eq!(bytes, self.contents(path), "{path}");
+    }
+
+    fn read_twice(&self, cache: &RemoteCache, path: &str) {
+        self.read(cache, path);
+        self.read(cache, path);
+    }
+
+    /// Counts tracked paths only: a memory probe does not adopt a version from the log.
+    fn count_in_memory(&self, cache: &RemoteCache, paths: &[String]) -> usize {
+        paths
+            .iter()
+            .filter(|path| {
+                let file = self.file(cache, path);
+                file.try_read_memory(0..file.size()).is_some()
+            })
+            .count()
+    }
+
+    fn assert_all_in_memory(&self, cache: &RemoteCache, paths: &[String]) {
+        let before = (self.sim.io_stats(), self.store.gets());
+        for path in paths {
+            self.read(cache, path);
+        }
+        assert_eq!((self.sim.io_stats(), self.store.gets()), before);
+    }
+
+    fn drain(&self, cache: &RemoteCache) {
+        self.sim.run_until_idle();
+        TinyClockDstWorkload::assert_cache_at_rest(cache);
+    }
+}
+
+#[test]
+fn clock_promotions_without_room_evict_each_failed_disk_block() {
+    let fillers = ["ram-0".to_owned(), "ram-1".to_owned()];
+    for seed in DstSeedRange::resolve(&[2, 3]) {
+        DstSeedRange::announce(seed);
+        let objects = [("three".to_owned(), 2 * BLOCK + 4095)]
+            .into_iter()
+            .chain(fillers.iter().map(|path| (path.clone(), 4096)));
+        let tiers = ClockTierFixture::new(seed, 2, 6, objects);
+        let (sim, exec, store) = (&tiers.sim, &tiers.exec, &tiers.store);
+        let cache = tiers.reopen_with_on_disk(&["three".to_owned()]);
+
+        // The first hit marks all three blocks, so the next one asks to promote each.
+        let three = tiers.file(&cache, "three");
+        let range = 17..three.size() - 12;
+        let expected = store.expected("three", three.version(), range.clone());
+        let first = exec.drive(three.read(range.clone(), None)).unwrap();
+        assert_eq!(first, expected);
+        for path in &fillers {
+            tiers.read(&cache, path);
+        }
+        assert!(!sim.has_pending_work());
+
+        let (reads, gets) = (sim.io_stats().chunk_reads(), store.gets());
+        let mut second = Box::pin(three.read(range, None));
+        let mut noop = Context::from_waker(Waker::noop());
+        assert!(second.as_mut().poll(&mut noop).is_pending());
+        assert_eq!(sim.pending_io_count(), 3);
+        assert_eq!(
+            tiers.count_in_memory(&cache, &fillers),
+            2,
+            "no promotion can have found a chunk"
+        );
+
+        // Fail the outer two blocks. The middle one reads in full, so their later GETs cannot merge.
+        if seed.is_multiple_of(2) {
+            sim.fail_next_chunk_read(io::ErrorKind::Other);
+        } else {
+            sim.short_read_next_chunk(0);
+        }
+        sim.short_read_next_chunk(BLOCK as usize);
+        if seed.is_multiple_of(2) {
+            sim.short_read_next_chunk(0);
+        } else {
+            sim.fail_next_chunk_read(io::ErrorKind::Other);
+        }
+        // A step runs the disk writer first. Only a refused promotion can have queued a victim.
+        assert!(sim.step());
+        assert!(sim.pending_io_count() > 3);
+
+        // A disk error sends the whole read to the remote store once and caches nothing.
+        assert_eq!(exec.drive(second).unwrap(), expected);
+        assert_eq!(sim.io_stats().chunk_reads() - reads, 3);
+        assert_eq!(store.gets() - gets, 1);
+        // Each failed read evicted its own chunk, and the middle block is still on disk.
+        tiers.read(&cache, "three");
+        assert_eq!(store.gets() - gets, 3);
+        assert_eq!(sim.io_stats().chunk_reads() - reads, 4);
+        tiers.drain(&cache);
+        exec.drive(cache.shutdown()).unwrap();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchFault {
+    None,
+    LogError,
+    TornLog,
+    WriteError,
+    ZeroWrite,
+}
+
+impl BatchFault {
+    const ALL: [Self; 5] = [
+        Self::None,
+        Self::LogError,
+        Self::TornLog,
+        Self::WriteError,
+        Self::ZeroWrite,
+    ];
+
+    fn hits_log(self) -> bool {
+        matches!(self, Self::LogError | Self::TornLog)
+    }
+
+    /// Fails the next log append, or the chunk write after `whole_writes` complete ones.
+    fn inject(self, sim: &Simulation, whole_writes: usize) {
+        if matches!(self, Self::WriteError | Self::ZeroWrite) {
+            for _ in 0..whole_writes {
+                sim.short_write_next_chunk(BLOCK as usize);
+            }
+        }
+        match self {
+            Self::None => {}
+            Self::LogError => sim.fail_next_log_append(io::ErrorKind::Other),
+            Self::TornLog => sim.tear_next_log_append(9),
+            Self::WriteError => sim.fail_next_chunk_write(io::ErrorKind::Other),
+            Self::ZeroWrite => sim.short_write_next_chunk(0),
+        }
+    }
+}
+
+/// Readers pin three or four of the four disk chunks while the writer takes two RAM victims.
+/// A victim without a chunk stays in RAM if its batch succeeds and leaves RAM if it fails.
+#[test]
+fn clock_deferred_victims_follow_the_outcome_of_their_batch() {
+    let on_disk: Vec<_> = (0..4).map(|index| format!("disk-{index}")).collect();
+    let victims: Vec<_> = (0..2).map(|index| format!("victim-{index}")).collect();
+    let misses: Vec<_> = (0..2).map(|index| format!("miss-{index}")).collect();
+    for pinned in [3, 4] {
+        for fault in BatchFault::ALL {
+            // With every chunk pinned the batch writes nothing, so no write can fail.
+            if pinned == 4 && matches!(fault, BatchFault::WriteError | BatchFault::ZeroWrite) {
+                continue;
+            }
+            let context = format!("pinned={pinned}, fault={fault:?}");
+            let objects = on_disk.iter().chain(&victims).chain(&misses);
+            let tiers = ClockTierFixture::new(7, 2, 4, objects.map(|path| (path.clone(), 4096)));
+            let sim = &tiers.sim;
+            let cache = tiers.reopen_with_on_disk(&on_disk);
+
+            let mut readers: Vec<BoxFuture<'_, ()>> = Vec::new();
+            for path in &on_disk[..pinned] {
+                let file = tiers.file(&cache, path);
+                let expected = tiers.contents(path);
+                readers.push(Box::pin(async move {
+                    assert_eq!(file.read(0..4096, None).await.unwrap(), expected);
+                }));
+            }
+            let mut noop = Context::from_waker(Waker::noop());
+            for reader in &mut readers {
+                assert!(reader.as_mut().poll(&mut noop).is_pending());
+            }
+            assert_eq!(sim.pending_io_count(), pinned);
+
+            // The victims fill RAM. Each miss then queues one victim and its own bytes.
+            for path in victims.iter().chain(&misses) {
+                tiers.read(&cache, path);
+            }
+            assert_eq!(tiers.count_in_memory(&cache, &victims), 2, "{context}");
+            let before = sim.io_stats();
+            fault.inject(sim, 0);
+            assert!(sim.step());
+            assert!(sim.io_stats().log_appends() > before.log_appends());
+            tiers.exec.drive_all(readers);
+            tiers.drain(&cache);
+
+            let placed = 4 - pinned;
+            let writes = if fault.hits_log() { 0 } else { placed };
+            assert_eq!(
+                sim.io_stats().chunk_writes() - before.chunk_writes(),
+                writes as u64,
+                "{context}"
+            );
+            let kept = if fault == BatchFault::None {
+                victims.len() - placed
+            } else {
+                0
+            };
+            assert_eq!(tiers.count_in_memory(&cache, &victims), kept, "{context}");
+            let shutdown = tiers.exec.drive(cache.shutdown());
+            assert_eq!(shutdown.is_err(), fault.hits_log(), "{context}");
+        }
+    }
+}
+
+/// Sixteen memory chunks let CLOCK victims wait for a batch of `QUEUE_DEPTH` blocks.
+///
+/// Four tracked paths are fewer than the blocks in RAM, and only a tracked or logged version may
+/// move to disk. So every block here starts on disk, which logs its version.
+#[test]
+fn batched_clock_policy_partial_victim_compaction_and_faults() {
+    const BATCH: usize = ClockTierFixture::QUEUE_DEPTH;
+    let logged: Vec<_> = (0..20).map(|index| format!("logged-{index:02}")).collect();
+    let fresh: Vec<_> = (0..BATCH + 3)
+        .map(|index| format!("fresh-{index}"))
+        .collect();
+    let (in_ram, on_disk) = logged.split_at(16);
+    for seed in DstSeedRange::resolve(&[0, 1, 2, 3]) {
+        DstSeedRange::announce(seed);
+        let fault = [
+            BatchFault::None,
+            BatchFault::WriteError,
+            BatchFault::ZeroWrite,
+            BatchFault::TornLog,
+        ][(seed % 4) as usize];
+        let sizes = (0..).map(|index| 1 + (seed % 8192 + index * 1021) % 8192);
+        let paths = logged.iter().chain(&fresh).cloned();
+        let tiers = ClockTierFixture::new(seed, 16, 20, paths.zip(sizes));
+        let sim = &tiers.sim;
+        sim.set_completion_order(IoCompletionOrder::SeededRandom);
+        let cache = tiers.reopen_with_on_disk(&logged);
+        let log_size = || sim.file_size(ClockTierFixture::LOG).unwrap();
+        let writes = || sim.io_stats().chunk_writes();
+        let log_base = log_size();
+
+        // The second hit on a disk block promotes it. Once RAM is full it queues a victim
+        // instead. Unlike a miss it lands no bytes, so nothing flushes a partial batch.
+        for path in in_ram {
+            tiers.read_twice(&cache, path);
+        }
+        tiers.assert_all_in_memory(&cache, in_ram);
+        let before = writes();
+        let (filling, parking) = on_disk.split_last().unwrap();
+        for path in parking {
+            tiers.read_twice(&cache, path);
+            assert!(!sim.has_pending_work(), "a partial batch woke the writer");
+        }
+        tiers.read(&cache, filling);
+        assert_eq!(writes(), before);
+        // The fourth victim completes the batch, so the writer runs while this read waits.
+        fault.inject(sim, seed as usize % BATCH);
+        tiers.read(&cache, filling);
+        let submitted = if fault.hits_log() { 0 } else { BATCH };
+        assert_eq!(
+            sim.pending_io_count() + (writes() - before) as usize,
+            submitted
+        );
+        tiers.drain(&cache);
+        assert_eq!(writes() - before, submitted as u64);
+
+        if fault.hits_log() {
+            tiers.exec.drive(cache.shutdown()).unwrap_err();
+            for path in &logged {
+                tiers.read(&cache, path);
+            }
+            continue;
+        }
+
+        // Refill the four chunks. The next miss flushes whatever the batch left pending, so the
+        // log then has the same shape after each fault. It frees one chunk, which the last read
+        // refills.
+        let (refill, spill) = fresh.split_at(BATCH);
+        for path in refill {
+            tiers.read(&cache, path);
+        }
+        assert!(!sim.has_pending_work());
+        tiers.read(&cache, &spill[0]);
+        tiers.drain(&cache);
+        tiers.read(&cache, &spill[1]);
+
+        // Spill one object whose long path brings the log just below its limit.
+        let limit = log_base + log_base.max(ClockTierFixture::MAX_LOG_BYTES);
+        let unused = limit - log_size();
+        let padding = "p".repeat(unused as usize - 100);
+        let admit = |version: &str, pieces: &[Bytes]| {
+            let admitted = cache.admit_committed(&padding, Some(version.into()), pieces.to_vec());
+            tiers.exec.drive(admitted)
+        };
+        let padded = admit("v1", &[Bytes::from_static(b"padding")]);
+        tiers.drain(&cache);
+        tiers.read(&cache, &spill[2]);
+
+        let before = writes();
+        let parked = 1 + seed as usize % (BATCH - 1);
+        for path in &on_disk[..parked] {
+            tiers.read(&cache, path);
+        }
+        assert!(!sim.has_pending_work());
+        // An empty version retires its predecessor and places no block, so only the log's
+        // compaction request can wake the writer here.
+        let full_log = log_size();
+        assert!(full_log < limit);
+        assert_eq!(admit("v2", &[]).size(), 0);
+        assert!(padded.try_read_memory(0..1).is_none());
+        assert!(sim.has_pending_work(), "retirement must request compaction");
+        tiers.drain(&cache);
+        assert_eq!(writes() - before, parked as u64);
+        assert!(log_size() < full_log);
+        tiers.exec.drive(cache.shutdown()).unwrap();
+        drop((padded, cache));
+
+        // The refused promotions stayed on disk. The victims of each batch that landed joined
+        // them, and so did the two that left with the spilled objects.
+        let landed = if fault == BatchFault::None { BATCH } else { 0 };
+        let warm = on_disk.len() + landed + 2 + parked;
+        let cache = tiers.open_cache(false);
+        let gets = tiers.store.gets();
+        for path in &logged {
+            tiers.read(&cache, path);
+        }
+        assert_eq!(tiers.store.gets() - gets, logged.len() - warm);
+        tiers.drain(&cache);
+        tiers.exec.drive(cache.shutdown()).unwrap();
     }
 }

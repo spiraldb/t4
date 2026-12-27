@@ -869,7 +869,10 @@ mod tests {
     use super::*;
     use crate::cache::FileVersionId;
     #[cfg(feature = "shuttle")]
-    use crate::io::sync::{Arc, thread};
+    use crate::{
+        cache::storage::chunks::ChunkTable,
+        io::sync::{Arc, Barrier, thread},
+    };
 
     fn block(id: u64) -> BlockKey {
         BlockKey::new(FileVersionId::new(id), 0)
@@ -1102,6 +1105,188 @@ mod tests {
                 });
                 assert_eq!(table_holds[id as usize].load(Ordering::Acquire), 0);
             }
+        });
+    }
+
+    /// `ChunkTable` and `CallerPins` used together as `MemoryPool` does, without its 1 MiB chunks.
+    #[cfg(feature = "shuttle")]
+    struct PinnedTable {
+        table: ChunkTable,
+        pins: CallerPins,
+    }
+
+    #[cfg(feature = "shuttle")]
+    impl PinnedTable {
+        fn published(chunk_count: u32) -> Self {
+            let table = Self {
+                table: ChunkTable::new(chunk_count),
+                pins: CallerPins::new(chunk_count),
+            };
+            for _ in 0..chunk_count {
+                table.refill(0);
+            }
+            table
+        }
+
+        fn key(chunk: ChunkId, generation: u32) -> BlockKey {
+            BlockKey::new(FileVersionId::new(u64::from(chunk.index())), generation)
+        }
+
+        fn refill(&self, generation: u32) {
+            if let Some(lease) = self.table.allocate() {
+                self.pins.on_allocate(lease.chunk());
+                let key = Self::key(lease.chunk(), generation);
+                lease.publish(key);
+            }
+        }
+
+        fn evict(&self, chunk: ChunkId) {
+            let victim = self.table.pin(chunk).unwrap();
+            assert!(victim.unpublish());
+            self.pins
+                .drain_chunk(chunk, |c| self.table.release_shared_hold(c));
+        }
+
+        fn acquire(&self, stripe: usize, chunk: ChunkId, generation: u32) -> Option<u8> {
+            let key = Self::key(chunk, generation);
+            let is_published = |c| self.table.has_published_flag(c);
+            let on_unpin = |c| self.table.release_shared_hold(c);
+            let striped =
+                self.pins
+                    .try_acquire_striped_on(stripe, chunk, key, is_published, on_unpin);
+            if striped.is_some() {
+                return striped;
+            }
+            let pin = self.table.pin_block(chunk, key)?;
+            let promoted =
+                self.pins
+                    .try_promote_or_join(chunk, key, stripe, is_published, |_| {}, on_unpin);
+            match promoted {
+                PromoteOutcome::AdoptedUnstriped => {
+                    std::mem::forget(pin);
+                    Some(CallerPins::UNSTRIPED_SLICE)
+                }
+                PromoteOutcome::AdoptedAndStriped { stripe } => {
+                    std::mem::forget(pin);
+                    Some(stripe)
+                }
+                PromoteOutcome::JoinedExisting { stripe } => Some(stripe),
+                PromoteOutcome::Exhausted => None,
+            }
+        }
+
+        fn release(&self, chunk: ChunkId, stripe: u8) {
+            if stripe == CallerPins::UNSTRIPED_SLICE {
+                self.table.release_shared_hold(chunk);
+                // SAFETY: an unstriped slice owns `UNSTRIPED_OWNER` until this release.
+                unsafe { CallerPins::release_unstriped_raw(&self.pins, chunk) };
+                return;
+            }
+            self.pins
+                .release_striped(stripe, chunk, |c| self.table.release_shared_hold(c));
+        }
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn promotions_joins_and_drains_race_for_reclaimed_tokens_across_cursor_wraparound() {
+        const CHUNKS: u32 = 68;
+        const BUSY: u32 = 57;
+        const PARKED: u32 = 60;
+        crate::io::test_schedule::TestSchedule::iterations(500, || {
+            let table = Arc::new(PinnedTable::published(CHUNKS));
+            assert_eq!(table.pins.limit(), PARKED);
+            // Busy and parked chunks own every token. A cold chunk must reclaim a parked one.
+            let mut held = Vec::new();
+            for chunk in (0..PARKED).map(ChunkId::new) {
+                let unstriped = table.acquire(0, chunk, 0).unwrap();
+                assert_eq!(unstriped, CallerPins::UNSTRIPED_SLICE);
+                if chunk.index() < BUSY {
+                    held.push((chunk, unstriped));
+                } else {
+                    let striped = table.acquire(0, chunk, 0).unwrap();
+                    table.release(chunk, unstriped);
+                    table.release(chunk, striped);
+                }
+            }
+            assert_eq!(table.pins.free_tokens.load(Ordering::Acquire), 0);
+            // With stride 43 the first window misses 57..60. A truncated product visits 59.
+            // The cursor wraps to 8 and the next window reaches 58.
+            table
+                .pins
+                .reclaim_cursor
+                .store(u32::MAX - 7, Ordering::Relaxed);
+            let cold = ChunkId::new(PARKED);
+            assert_eq!(table.acquire(0, cold, 0), None);
+            assert_eq!(table.pins.reclaim_cursor.load(Ordering::Relaxed), 8);
+            held.push((
+                cold,
+                table
+                    .acquire(0, cold, 0)
+                    .expect("idle donor in second window"),
+            ));
+
+            let start = Arc::new(Barrier::new(4));
+            let workers: Vec<_> = (0..4u32)
+                .map(|worker| {
+                    let (table, start) = (Arc::clone(&table), Arc::clone(&start));
+                    thread::spawn(move || {
+                        let parked = ChunkId::new(BUSY);
+                        let stripe = worker as usize % 2;
+                        start.wait();
+                        if worker == 3 {
+                            table.evict(parked);
+                            table.refill(1);
+                        }
+                        let mut held = Vec::new();
+                        let own_cold = ChunkId::new(CHUNKS - 1 - worker);
+                        for chunk in [own_cold, parked, cold] {
+                            for generation in 0..2 {
+                                if let Some(hold) = table.acquire(stripe, chunk, generation) {
+                                    held.push((chunk, hold));
+                                }
+                            }
+                        }
+                        // Release half here, so that releases race the other promotions.
+                        for (chunk, hold) in held.split_off(held.len() / 2) {
+                            table.release(chunk, hold);
+                        }
+                        held
+                    })
+                })
+                .collect();
+            for worker in workers {
+                held.extend(worker.join().unwrap());
+            }
+            // Only here do no holds change while the chunks are counted.
+            assert!(table.pins.pinned_chunks() >= BUSY);
+            assert!(table.pins.pinned_chunks() <= table.pins.limit());
+            assert!(table.pins.reclaim_cursor.load(Ordering::Relaxed) < u32::MAX - 7);
+
+            let releaser = {
+                let table = Arc::clone(&table);
+                let later = held.split_off(held.len() / 2);
+                thread::spawn(move || {
+                    for (chunk, hold) in later {
+                        table.release(chunk, hold);
+                    }
+                })
+            };
+            for (chunk, hold) in held {
+                table.release(chunk, hold);
+            }
+            for chunk in (0..CHUNKS).map(ChunkId::new) {
+                if table.table.has_published_flag(chunk) {
+                    table.evict(chunk);
+                }
+            }
+            releaser.join().unwrap();
+            assert_eq!(table.pins.pinned_chunks(), 0);
+            assert_eq!(
+                table.pins.free_tokens.load(Ordering::Acquire),
+                table.pins.limit()
+            );
+            assert_eq!(table.table.free_count(), CHUNKS);
         });
     }
 

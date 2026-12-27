@@ -2,7 +2,7 @@ use std::num::NonZeroU32;
 
 use super::MemoryPool;
 use crate::cache::{BlockKey, ChunkId, FileVersionId};
-use crate::io::sync::{Arc, thread};
+use crate::io::sync::{Arc, Barrier, thread};
 
 fn block(file: u64) -> BlockKey {
     BlockKey::new(FileVersionId::new(file), 0)
@@ -73,5 +73,67 @@ fn the_last_to_leave_frees_the_chunk_once() {
             handle.join().unwrap();
         }
         assert_eq!(pool.free_count(), 1);
+    });
+}
+
+#[test]
+fn slices_outlive_eviction_chunk_reuse_and_the_pool() {
+    crate::io::test_schedule::TestSchedule::iterations(200, || {
+        let pool = Arc::new(MemoryPool::new(NonZeroU32::new(3).unwrap()).unwrap());
+        let chunks = [1, 2, 3].map(|file| (publish(&pool, block(file)).unwrap(), block(file)));
+        let slice = |pool: &MemoryPool, (chunk, block): (ChunkId, BlockKey), from_table: bool| {
+            let reader = if from_table {
+                pool.read_from_table(chunk, block)
+            } else {
+                pool.read(chunk, block)
+            };
+            reader?.try_into_bytes(4095..8193).ok()
+        };
+        let survivor = slice(&pool, chunks[2], false).unwrap();
+        let inner = Arc::downgrade(&pool.inner);
+        let start = Arc::new(Barrier::new(4));
+        let readers = [0, 1, 2].map(|_| {
+            let (pool, start) = (Arc::clone(&pool), Arc::clone(&start));
+            thread::spawn(move || {
+                start.wait();
+                // Force promotion and a table join before the direct striped read.
+                let mut holds = [true, true, false]
+                    .map(|table| (slice(&pool, chunks[2], table).unwrap(), 3))
+                    .to_vec();
+                if let Some(bytes) = slice(&pool, chunks[0], false) {
+                    holds.push((bytes, 1));
+                }
+                holds
+            })
+        });
+        start.wait();
+        assert!(pool.pin_for_eviction(chunks[0].0).unwrap().unpublish());
+        let mut slices = vec![(survivor, 3)];
+        if let Some(chunk) = publish(&pool, block(4))
+            && let Some(bytes) = slice(&pool, (chunk, block(4)), false)
+        {
+            slices.push((bytes, 4));
+        }
+        drop(pool);
+        for reader in readers {
+            slices.extend(reader.join().unwrap());
+        }
+        assert!(inner.upgrade().is_some());
+        let drop_start = Arc::new(Barrier::new(slices.len()));
+        let droppers: Vec<_> = slices
+            .into_iter()
+            .map(|(bytes, tag)| {
+                let drop_start = Arc::clone(&drop_start);
+                thread::spawn(move || {
+                    assert!(bytes.iter().all(|byte| *byte == tag));
+                    drop_start.wait();
+                    drop(bytes);
+                })
+            })
+            .collect();
+        for dropper in droppers {
+            dropper.join().unwrap();
+        }
+        assert!(inner.upgrade().is_none());
     });
 }

@@ -7,11 +7,31 @@ use libfuzzer_sys::fuzz_target;
 use log_version::{ArbitraryVersion, MIB};
 use t4::__fuzz::{FuzzedLogEntry, FuzzedLogRecords};
 
-fuzz_target!(|input: Input| {
-    let records = input.into_fuzzed();
+fuzz_target!(|target: TargetInput| {
     let dir = tempfile::tempdir().unwrap();
-    records.check(dir.path());
+    match target {
+        TargetInput::ValidMultiRecord(records) => records.check_valid_multi_record(dir.path()),
+        TargetInput::General(input) => input.into_fuzzed().check(dir.path()),
+    }
 });
+
+#[derive(Debug)]
+enum TargetInput {
+    ValidMultiRecord(FuzzedLogRecords),
+    General(Input),
+}
+
+impl<'a> Arbitrary<'a> for TargetInput {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        if u.arbitrary()? {
+            Ok(Self::ValidMultiRecord(
+                FuzzedLogRecords::arbitrary_valid_multi_record(u)?,
+            ))
+        } else {
+            Ok(Self::General(Input::arbitrary(u)?))
+        }
+    }
+}
 
 #[derive(Debug)]
 enum Input {
