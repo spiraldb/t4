@@ -522,6 +522,83 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn miri_simulated_cache_unaligned_disk_read_and_partial_failure() {
+        use crate::policy::{Admit, FixedPlacementPolicy};
+        use crate::{RemoteByteStream, RemoteCache, RemoteFile, RemoteResult, RemoteStorage};
+        use bytes::Bytes;
+        use pollster::block_on;
+
+        struct Offline;
+
+        #[async_trait::async_trait]
+        impl RemoteStorage for Offline {
+            async fn get(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: std::ops::Range<u64>,
+            ) -> RemoteResult<RemoteByteStream> {
+                Err(io::Error::from(io::ErrorKind::NotConnected).into())
+            }
+        }
+
+        let sim = Simulation::manual(73);
+        let build = || {
+            RemoteCache::builder(Arc::new(Offline))
+                .with_memory_capacity(1 << 20)
+                .with_disk_file("miri.cache", 2 << 20)
+                .with_log_file("miri.log")
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .with_simulation(&sim)
+                .build()
+                .unwrap()
+        };
+        let mut data = vec![0x3c; 2 * PAGE_SIZE];
+        data[137] = 0x11;
+        data[PAGE_SIZE..].fill(0xa5);
+        let data = Bytes::from(data);
+        let range = 137..PAGE_SIZE_U64 + 29;
+        let check_hit = |file: &RemoteFile| {
+            let before = sim.io_stats().bytes_read();
+            let bytes = block_on(file.read(range.clone(), None)).unwrap();
+            assert_eq!(sim.io_stats().bytes_read() - before, 2 * PAGE_SIZE_U64);
+            assert_eq!(bytes.as_ptr() as usize % PAGE_SIZE, 137);
+            assert_eq!(bytes, data[137..PAGE_SIZE + 29]);
+        };
+
+        let cache = build();
+        let file = block_on(cache.admit_committed("a", Some("v1".into()), [data.clone()]));
+        assert!(sim.run_until_idle() > 0);
+        sim.set_manual_stepping(false);
+        check_hit(&file);
+
+        drop(file);
+        block_on(cache.shutdown()).unwrap();
+        drop(cache);
+
+        let warm = build();
+        let file = warm.open("a", Some("v1".into()), data.len() as u64);
+        check_hit(&file);
+
+        // A failed second page must discard the partial output and fall back to the offline source.
+        let before = sim.io_stats();
+        sim.short_read_next_chunk(PAGE_SIZE);
+        sim.fail_next_chunk_read(io::ErrorKind::Other);
+        let error = block_on(file.read(range, None)).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            sim.io_stats().bytes_read() - before.bytes_read(),
+            PAGE_SIZE_U64
+        );
+        assert_eq!(sim.io_stats().chunk_reads() - before.chunk_reads(), 2);
+        block_on(warm.shutdown()).unwrap();
+    }
+
     #[test]
     fn multi_page_write_reserves_disjoint_submission_sequences_under_lifo() {
         use std::future::Future;

@@ -21,7 +21,7 @@ pub(in crate::cache::cache_stores::shared) type RegionDescriptor = OwnedFd;
 use crate::PAGE_SIZE_U64;
 use crate::cache::read_output::ReadOutput;
 use crate::io::error::{Error, Result};
-use crate::io::sync::atomic::{AtomicBool, Ordering};
+use crate::io::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cache::cache_stores::shared) struct SpanName {
@@ -124,6 +124,49 @@ impl SharedMapping {
         })
     }
 
+    /// # Safety
+    /// The source and destination must span `len` disjoint bytes for reads and writes, respectively.
+    unsafe fn copy_volatile(start: NonNull<u8>, mut dst: *mut u8, len: usize) {
+        let word = size_of::<usize>();
+        let mut src = start.as_ptr().cast_const();
+        let mut remaining = len;
+
+        let prefix = src.align_offset(align_of::<usize>()).min(remaining);
+        for _ in 0..prefix {
+            // SAFETY: `src` stays within `start..start+len` and `dst` within the destination.
+            unsafe {
+                dst.write(src.read_volatile());
+                src = src.add(1);
+                dst = dst.add(1);
+            }
+        }
+        remaining -= prefix;
+
+        let words = remaining / word;
+        debug_assert!(words == 0 || src.cast::<usize>().is_aligned());
+        for _ in 0..words {
+            // SAFETY: when `words > 0`, `prefix == align_offset(align_of::<usize>())`, so `src`
+            // is `usize`-aligned with at least `word` bytes left, and `dst` has at least `word`
+            // bytes left in the destination.
+            unsafe {
+                dst.cast::<usize>()
+                    .write_unaligned(src.cast::<usize>().read_volatile());
+                src = src.add(word);
+                dst = dst.add(word);
+            }
+        }
+        remaining %= word;
+
+        for _ in 0..remaining {
+            // SAFETY: `src` stays within `start..start+len` and `dst` within the destination.
+            unsafe {
+                dst.write(src.read_volatile());
+                src = src.add(1);
+                dst = dst.add(1);
+            }
+        }
+    }
+
     fn at(&self, span: SpanName) -> Option<NonNull<u8>> {
         let end = span.offset.checked_add(span.len)?;
         if end > self.len as u64 {
@@ -166,6 +209,9 @@ pub(in crate::cache::cache_stores::shared) struct ClientRegion {
     backing: RegionBacking,
     mapping: Arc<SharedMapping>,
     free: Mutex<FreeSpans>,
+    // The allocator publishes a hint for output retention under the same lock.
+    free_pages: AtomicU64,
+    reserve_pages: u64,
 }
 
 impl ClientRegion {
@@ -184,16 +230,30 @@ impl ClientRegion {
     ))]
     const NAME_TRIES: u32 = 16;
 
+    fn new(
+        mapping: Arc<SharedMapping>,
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))] backing: RegionBacking,
+    ) -> Arc<Self> {
+        let pages = mapping.len as u64 / PAGE_SIZE_U64;
+        Arc::new(Self {
+            #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+            backing,
+            mapping,
+            free: Mutex::new(FreeSpans::new(pages)),
+            free_pages: AtomicU64::new(pages),
+            reserve_pages: (pages / 8).max(1),
+        })
+    }
+
     pub(in crate::cache::cache_stores::shared) fn make() -> io::Result<Arc<Self>> {
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         {
             let memory = Self::shared_memory()?;
             let mapping = SharedMapping::map(memory.as_fd(), Self::BYTES as usize)?;
-            Ok(Arc::new(Self {
-                backing: RegionBacking::SharedMemory(memory),
-                mapping: Arc::new(mapping),
-                free: Mutex::new(FreeSpans::new(Self::BYTES / PAGE_SIZE_U64)),
-            }))
+            Ok(Self::new(
+                Arc::new(mapping),
+                RegionBacking::SharedMemory(memory),
+            ))
         }
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         {
@@ -206,11 +266,7 @@ impl ClientRegion {
         let len = usize::try_from(pages.saturating_mul(PAGE_SIZE_U64))
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let mapping = Arc::new(SharedMapping::heap_zeroed(len)?);
-        let client = Arc::new(Self {
-            backing: RegionBacking::Heap,
-            mapping: Arc::clone(&mapping),
-            free: Mutex::new(FreeSpans::new(pages)),
-        });
+        let client = Self::new(Arc::clone(&mapping), RegionBacking::Heap);
         let owner = Arc::new(OwnerRegion {
             mapping,
             active: Mutex::default(),
@@ -229,10 +285,7 @@ impl ClientRegion {
         let len =
             usize::try_from(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let mapping = SharedMapping::allocate(len)?;
-        Ok(Arc::new(Self {
-            mapping: Arc::new(mapping),
-            free: Mutex::new(FreeSpans::new(bytes / PAGE_SIZE_U64)),
-        }))
+        Ok(Self::new(Arc::new(mapping)))
     }
 
     #[cfg(all(
@@ -297,7 +350,12 @@ impl ClientRegion {
         len: u64,
     ) -> Option<RegionSpan> {
         let pages = len.div_ceil(PAGE_SIZE_U64).max(1);
-        let first_page = self.free().take(pages)?;
+        let first_page = {
+            let mut free = self.free();
+            let first = free.take(pages)?;
+            self.free_pages.store(free.free_pages, Ordering::Relaxed);
+            first
+        };
         Some(RegionSpan {
             region: Arc::clone(self),
             first_page,
@@ -324,7 +382,9 @@ impl ClientRegion {
                 pages * PAGE_SIZE_U64,
             );
         }
-        self.free().give_back(first_page, pages);
+        let mut free = self.free();
+        free.give_back(first_page, pages);
+        self.free_pages.store(free.free_pages, Ordering::Relaxed);
     }
 
     /// Writes the bytes `span` names, as a client may at any time, lent or not.
@@ -414,15 +474,48 @@ impl RegionSpan {
         Arc::new(self).into_shared_bytes(within)
     }
 
-    pub(in crate::cache::cache_stores::shared) fn into_shared_bytes(
-        self: &Arc<Self>,
-        within: Range<usize>,
-    ) -> Bytes {
+    pub(in crate::cache::cache_stores::shared) fn into_output_bytes(
+        self: Arc<Self>,
+        asked: Range<u64>,
+    ) -> Option<Bytes> {
+        let at = (asked.start % PAGE_SIZE_U64) as usize;
+        let len = usize::try_from(asked.end.checked_sub(asked.start)?).ok()?;
+        let within = at..at.checked_add(len)?;
+        if within.end > self.name().len() as usize {
+            return None;
+        }
+        if self.region.free_pages.load(Ordering::Relaxed) >= self.region.reserve_pages {
+            return Some(self.into_shared_bytes(within));
+        }
+        let Ok(mut out) = ReadOutput::new(asked.clone()) else {
+            return Some(self.into_shared_bytes(within));
+        };
+        let start = self.region.mapping.at(self.name())?;
+        let page = asked.start - at as u64;
+        let (mut buf, fill) = out
+            .lend(page..page + ReadOutput::padded_len(&asked).ok()?)
+            .ok()?;
+        // SAFETY: The span covers `within`. The fresh loan covers the same range
+        // plus both margins. Initialize all three parts before the fill completes.
+        unsafe {
+            let dst = buf.as_mut_ptr();
+            dst.write_bytes(0, at);
+            SharedMapping::copy_volatile(start.add(at), dst.add(at), len);
+            dst.add(within.end).write_bytes(0, buf.len() - within.end);
+            fill.assume_filled();
+        }
+        drop(buf);
+        // The protocol retains its own handle until Ended.
+        drop(self);
+        out.into_bytes()
+    }
+
+    fn into_shared_bytes(self: Arc<Self>, within: Range<usize>) -> Bytes {
         assert!(
             within.end <= self.name().len() as usize,
             "{within:?} lie within the span"
         );
-        Bytes::from_owner(ServedSpan(Arc::clone(self))).slice(within)
+        Bytes::from_owner(ServedSpan(self)).slice(within)
     }
 
     /// Marks the span so dropping its final handle skips freeing or hole-punching its pages: the
@@ -638,46 +731,8 @@ impl OwnerRegion {
     /// SAFETY: `start` must be valid for volatile reads of `len` bytes.
     unsafe fn copy_volatile(start: NonNull<u8>, len: usize) -> Bytes {
         let mut out = Vec::<u8>::with_capacity(len);
-        let word = size_of::<usize>();
-        let mut src = start.as_ptr().cast_const();
-        let mut dst = out.as_mut_ptr();
-        let mut remaining = len;
-
-        let prefix = src.align_offset(align_of::<usize>()).min(remaining);
-        for _ in 0..prefix {
-            // SAFETY: `src` stays within `start..start+len` and `dst` within `out`.
-            unsafe {
-                dst.write(src.read_volatile());
-                src = src.add(1);
-                dst = dst.add(1);
-            }
-        }
-        remaining -= prefix;
-
-        let words = remaining / word;
-        debug_assert!(words == 0 || src.cast::<usize>().is_aligned());
-        for _ in 0..words {
-            // SAFETY: when `words > 0`, `prefix == align_offset(align_of::<usize>())`, so `src`
-            // is `usize`-aligned with at least `word` bytes left, and `dst` has at least `word`
-            // bytes left in `out`.
-            unsafe {
-                dst.cast::<usize>()
-                    .write_unaligned(src.cast::<usize>().read_volatile());
-                src = src.add(word);
-                dst = dst.add(word);
-            }
-        }
-        remaining %= word;
-
-        for _ in 0..remaining {
-            // SAFETY: `src` stays within `start..start+len` and `dst` within `out`.
-            unsafe {
-                dst.write(src.read_volatile());
-                src = src.add(1);
-                dst = dst.add(1);
-            }
-        }
-
+        // SAFETY: The caller supplies the source. The fresh allocation fits all `len` bytes.
+        unsafe { SharedMapping::copy_volatile(start, out.as_mut_ptr(), len) };
         // SAFETY: all `len` bytes of `out` have been initialized above.
         unsafe {
             out.set_len(len);
@@ -717,18 +772,21 @@ impl OwnerRegion {
 }
 
 struct FreeSpans {
+    free_pages: u64,
     runs: BTreeMap<u64, u64>,
 }
 
 impl FreeSpans {
     fn new(pages: u64) -> Self {
         Self {
+            free_pages: pages,
             runs: BTreeMap::from([(0, pages)]),
         }
     }
 
     fn take(&mut self, pages: u64) -> Option<u64> {
         let (&first, &run) = self.runs.iter().find(|&(_, &run)| run >= pages)?;
+        self.free_pages -= pages;
         self.runs.remove(&first);
         if run > pages {
             self.runs.insert(first + pages, run - pages);
@@ -737,6 +795,7 @@ impl FreeSpans {
     }
 
     fn give_back(&mut self, mut first: u64, mut pages: u64) {
+        self.free_pages += pages;
         if let Some((&before, &run)) = self.runs.range(..first).next_back() {
             debug_assert!(before + run <= first, "pages given back twice");
             if before + run == first {
