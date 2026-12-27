@@ -323,15 +323,22 @@ impl T4Caching {
                 Err(error) => return Err(error),
             }
         }
+        self.forward_range(location, range).await
+    }
+
+    #[cold]
+    fn forward_range<'a>(
+        &'a self,
+        location: &'a Path,
+        range: Range<u64>,
+    ) -> BoxFuture<'a, object_store::Result<Bytes>> {
         let options = GetOptions::new().with_range(Some(range.clone()));
-        self.inner
-            .collect_forwarded(
-                location,
-                range,
-                self.forward(location, options),
-                ObjectRead::wrong_length,
-            )
-            .await
+        self.inner.collect_forwarded(
+            location,
+            range,
+            self.forward(location, options),
+            ObjectRead::wrong_length,
+        )
     }
 
     /// Reads `range` strictly pinned to `file`'s `(e_tag, size)`: returns `Err(Precondition)` if
@@ -358,7 +365,7 @@ impl T4Caching {
         location: &Path,
         merged: Range<u64>,
         pinned_version: Option<&str>,
-        check_meta: impl FnOnce(&ObjectMeta) -> Result<(), String>,
+        check_meta: impl FnOnce(&ObjectMeta) -> Result<(), String> + Send,
     ) -> object_store::Result<Bytes> {
         let get = async {
             let answer = if let Some(version) = pinned_version {
@@ -855,27 +862,26 @@ impl Cache<ObjectBackend> {
         }
     }
 
-    async fn collect_forwarded(
-        &self,
-        location: &Path,
+    #[cold]
+    fn collect_forwarded<'a>(
+        &'a self,
+        location: &'a Path,
         requested: Range<u64>,
-        get: impl Future<Output = object_store::Result<GetResult>>,
-        wrong_length: impl Fn(String) -> object_store::Error,
-    ) -> object_store::Result<Bytes> {
-        self.network
-            .fetch_uncached(
-                location.as_ref(),
-                // The store handles invalid ranges. They reserve zero bytes.
-                requested.start..requested.end.max(requested.start),
-                async {
-                    // An unconditional GET can return a shorter range at a new EOF.
-                    let answer = get.await?;
-                    Ok((answer.range.clone(), answer.into_stream()))
-                },
-                Self::cache_error,
-                wrong_length,
-            )
-            .await
+        get: impl Future<Output = object_store::Result<GetResult>> + Send + 'a,
+        wrong_length: impl Fn(String) -> object_store::Error + Send + Sync + 'a,
+    ) -> BoxFuture<'a, object_store::Result<Bytes>> {
+        Box::pin(self.network.fetch_uncached(
+            location.as_ref(),
+            // The store handles invalid ranges. They reserve zero bytes.
+            requested.start..requested.end.max(requested.start),
+            async move {
+                // An unconditional GET can return a shorter range at a new EOF.
+                let answer = get.await?;
+                Ok((answer.range.clone(), answer.into_stream()))
+            },
+            Self::cache_error,
+            wrong_length,
+        ))
     }
 
     pub(super) fn can_read_cache(&self, meta: &ObjectMeta) -> bool {

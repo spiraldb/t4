@@ -511,12 +511,13 @@ impl<B> Cache<B> {
         }
     }
 
+    #[cold]
     fn read_uncached<'a, R: RangeReader>(
         &'a self,
         reader: &'a R,
         range: Range<u64>,
-    ) -> impl Future<Output = Result<Bytes, R::Error>> + Send + 'a {
-        self.network.fetch_uncached(
+    ) -> BoxFuture<'a, Result<Bytes, R::Error>> {
+        Box::pin(self.network.fetch_uncached(
             reader.path(),
             range.clone(),
             async move {
@@ -525,7 +526,7 @@ impl<B> Cache<B> {
             },
             R::cache_error,
             R::wrong_length,
-        )
+        ))
     }
 
     #[expect(
