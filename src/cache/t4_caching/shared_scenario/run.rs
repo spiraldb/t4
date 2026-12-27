@@ -603,7 +603,6 @@ impl<'s> ScenarioRun<'s> {
             SharedOperation::MoveFiles { .. } | SharedOperation::RebootHost => {
                 // A read on a thread of its own holds its process, and that process's files,
                 // which the group on other files would find owned.
-                self.release_handshakes();
                 self.join_spawned();
                 if matches!(operation, SharedOperation::RebootHost) {
                     for process in self.slots.iter().filter_map(|s| s.process.as_ref()) {
