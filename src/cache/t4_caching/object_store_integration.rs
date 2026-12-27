@@ -24,18 +24,18 @@ use crate::cache::policy::ReadIntent;
 use crate::cache::storage::PathTable;
 use crate::io::sync::{Arc, Mutex};
 
-#[derive(Clone, Debug)]
 pub(super) struct ObjectBackend {
     inner: Arc<dyn ObjectStore>,
     known: Arc<KnownFiles>,
     staging: WriteStagingBudget,
+    cache: Cache,
 }
 
 /// A cache of an [`ObjectStore`]'s reads, in memory and optionally on disk, and an [`ObjectStore`]
 /// itself. A clone shares the cache.
 #[derive(Clone)]
 pub struct T4Caching {
-    inner: Cache<ObjectBackend>,
+    backend: Arc<ObjectBackend>,
 }
 
 /// See [`CacheBuilder`] for configuration methods.
@@ -88,42 +88,35 @@ impl CacheBuilder<T4Caching> {
 
 impl fmt::Debug for T4Caching {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.inner.fmt(f)
+        self.backend.fmt(f)
     }
 }
 
-impl fmt::Debug for Cache<ObjectBackend> {
+impl fmt::Debug for ObjectBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("T4Caching")
-            .field("inner", &self.backend.inner)
+            .field("inner", &self.inner)
             .finish_non_exhaustive()
     }
 }
 
 impl fmt::Display for T4Caching {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "t4 cache over {}", self.inner.backend.inner)
+        write!(f, "t4 cache over {}", self.backend.inner)
     }
 }
 
 impl T4Caching {
     pub fn builder(inner: Arc<dyn ObjectStore>) -> T4CachingBuilder {
         CacheBuilder::new("T4CachingBuilder", |resources| {
-            let known = Arc::new(KnownFiles::new(
-                resources.known_files_capacity,
-                Arc::downgrade(&resources.cache_store),
-            ));
+            let known = Arc::new(resources.cache.known_files(resources.known_files_capacity));
             Self {
-                inner: Cache::new(
-                    ObjectBackend {
-                        inner,
-                        known,
-                        staging: WriteStagingBudget::new(resources.write_through_limit),
-                    },
-                    resources.cache_store,
-                    resources.network,
-                    resources.reads,
-                ),
+                backend: Arc::new(ObjectBackend {
+                    inner,
+                    known,
+                    staging: WriteStagingBudget::new(resources.write_through_limit),
+                    cache: resources.cache,
+                }),
             }
         })
         .with_write_through_limit(0)
@@ -143,8 +136,8 @@ impl T4Caching {
     /// The size of the version of `location` the cache holds, asking the inner store nothing: a
     /// file changed since the cache read it answers the old version's size.
     pub async fn known_size(&self, location: &Path) -> Option<u64> {
-        self.inner
-            .cache_store
+        self.backend
+            .cache
             .known_size(location.as_ref().as_bytes())
             .await
     }
@@ -155,16 +148,16 @@ impl T4Caching {
     /// `Simulation::crash_process`. In multiprocess shared mode, the owner shuts down the disk
     /// tier while clients flush pending retirements and disconnect cleanly.
     pub async fn shutdown(&self) -> crate::Result<()> {
-        self.inner.shutdown().await
+        self.backend.cache.shutdown().await
     }
 
-    pub(super) fn handle_cache(&self) -> Cache<ObjectBackend> {
-        self.inner.clone()
+    pub(super) fn handle_backend(&self) -> Arc<ObjectBackend> {
+        Arc::clone(&self.backend)
     }
 
     #[cfg(all(unix, test, not(loom)))]
     pub(super) fn can_read_cache(&self, meta: &ObjectMeta) -> bool {
-        self.inner.can_read_cache(meta)
+        self.backend.can_read_cache(meta)
     }
 
     /// For the fuzz target, not part of the API.
@@ -173,7 +166,7 @@ impl T4Caching {
     pub fn check_at_rest(
         &self,
     ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
-        self.inner.check_at_rest()
+        self.backend.cache.check_at_rest()
     }
 
     #[cfg(feature = "__fuzz")]
@@ -182,7 +175,7 @@ impl T4Caching {
         &self,
         timeout: std::time::Duration,
     ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
-        self.inner.wait_until_at_rest(timeout)
+        self.backend.cache.wait_until_at_rest(timeout)
     }
 
     /// For the fuzz target, not part of the API.
@@ -192,56 +185,56 @@ impl T4Caching {
         &self,
         expected: &crate::cache::storage::VersionBytes<'_>,
     ) -> Result<(), String> {
-        self.inner.check_what_a_kill_keeps(expected).await
+        self.backend.cache.check_what_a_kill_keeps(expected).await
     }
 
     #[cfg(feature = "__fuzz")]
     #[doc(hidden)]
     pub fn abandon_persistence(&self) {
-        self.inner.abandon_persistence();
+        self.backend.cache.abandon_persistence();
     }
 
     #[cfg(all(
         unix,
         any(test, all(feature = "__fuzz", feature = "shuttle", t4_simulated))
     ))]
-    pub(in crate::cache) fn cache_store(&self) -> Arc<dyn crate::cache::cache_stores::CacheStore> {
-        self.inner.cache_store()
+    pub(in crate::cache) fn cache_store(&self) -> Arc<crate::cache::cache_stores::CacheStore> {
+        self.backend.cache.cache_store()
     }
 
     #[cfg(all(unix, test, feature = "shuttle"))]
     pub(super) fn gets_waiting(&self) -> usize {
-        self.inner.network.gets_waiting()
+        self.backend.cache.gets_waiting()
     }
 
     #[cfg(all(unix, test))]
     pub(super) fn known_files_len(&self) -> usize {
-        self.inner.backend.known.len()
+        self.backend.known.len()
     }
 
     #[cfg(all(unix, test))]
     pub(super) fn known_files_queue_len(&self) -> usize {
-        self.inner.backend.known.queue_len()
+        self.backend.known.queue_len()
     }
 
     #[cfg(all(unix, test))]
     pub(super) fn known_files_capacity(&self) -> usize {
-        self.inner.backend.known.capacity().get()
+        self.backend.known.capacity().get()
     }
 
     #[cfg(all(unix, test))]
     pub(super) fn staged_bytes(&self) -> u64 {
-        self.inner.backend.staging.used_bytes()
+        self.backend.staging.used_bytes()
     }
 
     #[cfg(all(unix, test))]
     pub(super) fn staged_pieces(&self) -> usize {
-        self.inner.backend.staging.used_pieces()
+        self.backend.staging.used_pieces()
     }
 
     #[cfg(all(unix, test, feature = "shuttle"))]
     pub(super) fn unconfirmed_client_retirements(&self) -> usize {
-        self.inner.cache_store.unconfirmed_retirements()
+        self.backend.cache.unconfirmed_client_retirements()
     }
 
     fn range_crosses_eof(range: &GetRange, size: u64) -> bool {
@@ -253,7 +246,7 @@ impl T4Caching {
     }
 
     pub(super) fn remember_listed(&self, listed: ObjectMeta) -> Arc<KnownFile> {
-        self.inner.backend.known.remember_listed(listed)
+        self.backend.known.remember_listed(listed)
     }
 
     pub(super) async fn known_file(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
@@ -266,7 +259,7 @@ impl T4Caching {
         &self,
         location: &Path,
     ) -> object_store::Result<(Arc<KnownFile>, bool)> {
-        let known = &self.inner.backend.known;
+        let known = &self.backend.known;
         if let Some(file) = known.get(location) {
             return Ok((file, true));
         }
@@ -276,10 +269,10 @@ impl T4Caching {
 
     /// The store's own answer, whether or not it is kept.
     async fn ask_store(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
-        let known = &self.inner.backend.known;
+        let known = &self.backend.known;
         let before = known.before(location);
         let options = GetOptions::new().with_head(true);
-        let head = match self.inner.backend.inner.get_opts(location, options).await {
+        let head = match self.backend.inner.get_opts(location, options).await {
             Ok(head) => head,
             Err(error) => {
                 if matches!(error, object_store::Error::NotFound { .. }) {
@@ -297,7 +290,7 @@ impl T4Caching {
     /// `file` once its attributes are known, with a HEAD if nothing told them yet. The store may
     /// answer with another version.
     async fn with_attributes(&self, file: &Arc<KnownFile>) -> object_store::Result<Arc<KnownFile>> {
-        let known = &self.inner.backend.known;
+        let known = &self.backend.known;
         let file = known.refreshed(file);
         if file.attributes().is_some() {
             return Ok(file);
@@ -318,7 +311,7 @@ impl T4Caching {
             && let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size)
         {
             let extensions = Extensions::new();
-            let reader = ObjectRead::new(&self.inner, &file, &extensions);
+            let reader = ObjectRead::new(&self.backend, &file, &extensions);
             match reader.read_cached(known).await {
                 Ok(Some(bytes)) => return Ok(bytes),
                 Ok(None) | Err(object_store::Error::Precondition { .. }) => {}
@@ -338,11 +331,11 @@ impl T4Caching {
     ) -> object_store::Result<Bytes> {
         let known = ObjectRead::bytes_of(&GetRange::Bounded(range), file.meta().size)?;
         let extensions = Extensions::new();
-        let reader = ObjectRead::new(&self.inner, file, &extensions);
+        let reader = ObjectRead::new(&self.backend, file, &extensions);
         if let Some(bytes) = reader.read_cached(known.clone()).await? {
             return Ok(bytes);
         }
-        self.inner.fetch_direct(&reader, known).await
+        reader.fetch_direct(known).await
     }
 
     /// Fetches one coalesced span for an untagged object, validating the returned range,
@@ -363,7 +356,7 @@ impl T4Caching {
             };
             // Call the inner store directly so named-version reads never overwrite
             // current `KnownFiles` metadata or trigger `forget_not_found`.
-            self.inner.backend.inner.get_opts(location, options).await?
+            self.backend.inner.get_opts(location, options).await?
         } else {
             let options = GetOptions::new().with_range(Some(merged.clone()));
             self.forward(location, options).await?
@@ -425,10 +418,10 @@ impl T4Caching {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        let known = &self.inner.backend.known;
+        let known = &self.backend.known;
         let before = known.before(location);
         let conditions = options.clone();
-        let answer = match self.inner.backend.inner.get_opts(location, options).await {
+        let answer = match self.backend.inner.get_opts(location, options).await {
             Ok(answer) => answer,
             Err(error) => {
                 if known.forget_on_error(location, &conditions, &error) {
@@ -467,29 +460,24 @@ impl ObjectStore for T4Caching {
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         let staged = self
-            .inner
+            .backend
+            .cache
             .is_local_owner()
             .then(|| {
-                self.inner
-                    .backend
+                self.backend
                     .staging
                     .stage_payload(location.as_ref().as_bytes(), &payload)
             })
             .flatten();
-        let reservation = self.inner.backend.known.reserve_write(location, staged);
+        let reservation = self.backend.known.reserve_write(location, staged);
         let update_etag = match &opts.mode {
             // A shared owner can hold a stale version other than the rejected tag.
-            PutMode::Update(v) if v.version.is_none() && self.inner.is_local_owner() => {
+            PutMode::Update(v) if v.version.is_none() && self.backend.cache.is_local_owner() => {
                 KnownFiles::single_etag(v.e_tag.as_deref()).map(str::to_owned)
             }
             _ => None,
         };
-        let result = self
-            .inner
-            .backend
-            .inner
-            .put_opts(location, payload, opts)
-            .await;
+        let result = self.backend.inner.put_opts(location, payload, opts).await;
         reservation.complete(result, update_etag.as_deref()).await
     }
 
@@ -499,21 +487,20 @@ impl ObjectStore for T4Caching {
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         let upload = self
-            .inner
             .backend
             .inner
             .put_multipart_opts(location, opts)
             .await?;
-        let staging = if self.inner.is_local_owner()
+        let staging = if self.backend.cache.is_local_owner()
             && PathTable::cacheable(location.as_ref().as_bytes(), Some(""), 0).is_ok()
         {
-            self.inner.backend.staging.start_multipart()
+            self.backend.staging.start_multipart()
         } else {
             None
         };
         Ok(Box::new(ForgettingUpload {
             upload,
-            known: Arc::clone(&self.inner.backend.known),
+            known: Arc::clone(&self.backend.known),
             location: location.clone(),
             staging,
         }))
@@ -526,7 +513,7 @@ impl ObjectStore for T4Caching {
     ) -> object_store::Result<GetResult> {
         if options.version.is_some() {
             // Of a version named, not of the file as it is: nothing to keep.
-            return self.inner.backend.inner.get_opts(location, options).await;
+            return self.backend.inner.get_opts(location, options).await;
         }
         if !Self::serves(&options) {
             return self.forward(location, options).await;
@@ -537,7 +524,7 @@ impl ObjectStore for T4Caching {
             return Ok(Self::answer(&file, 0..file.meta().size, Bytes::new()));
         }
         let (file, is_listed) = if let Some(expected) = options.if_match.as_deref() {
-            match self.inner.backend.known.get_if_match(location, expected) {
+            match self.backend.known.get_if_match(location, expected) {
                 Some((file, false)) => (file, false),
                 Some((file, true))
                     if file.meta().size > 0
@@ -578,7 +565,7 @@ impl ObjectStore for T4Caching {
             None => 0..file.meta().size,
         };
         if !is_listed || !range.is_empty() {
-            let reader = ObjectRead::new(&self.inner, &file, &options.extensions);
+            let reader = ObjectRead::new(&self.backend, &file, &options.extensions);
             match reader.read_cached(range.clone()).await {
                 Ok(Some(bytes)) => {
                     let told = match reader.resolved_file(is_listed) {
@@ -717,17 +704,16 @@ impl ObjectStore for T4Caching {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        InFlightDeletes::wrap_stream(&self.inner.backend.known, locations, |locations| {
-            self.inner.backend.inner.delete_stream(locations)
+        InFlightDeletes::wrap_stream(&self.backend.known, locations, |locations| {
+            self.backend.inner.delete_stream(locations)
         })
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let before = self.inner.backend.known.before_listing();
-        self.inner
-            .backend
+        let before = self.backend.known.before_listing();
+        self.backend
             .known
-            .remembering(before, self.inner.backend.inner.list(prefix))
+            .remembering(before, self.backend.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -735,20 +721,19 @@ impl ObjectStore for T4Caching {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let before = self.inner.backend.known.before_listing();
-        self.inner.backend.known.remembering(
-            before,
-            self.inner.backend.inner.list_with_offset(prefix, offset),
-        )
+        let before = self.backend.known.before_listing();
+        self.backend
+            .known
+            .remembering(before, self.backend.inner.list_with_offset(prefix, offset))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        let before = self.inner.backend.known.before_listing();
-        let listed = self.inner.backend.inner.list_with_delimiter(prefix).await?;
+        let before = self.backend.known.before_listing();
+        let listed = self.backend.inner.list_with_delimiter(prefix).await?;
         for meta in &listed.objects {
-            self.inner.backend.known.remember_list_result(meta, &before);
+            self.backend.known.remember_list_result(meta, &before);
         }
-        self.inner.backend.known.sync_forgets().await;
+        self.backend.known.sync_forgets().await;
         Ok(listed)
     }
 
@@ -758,10 +743,10 @@ impl ObjectStore for T4Caching {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        let forget = ForgetOnDrop::new(&self.inner.backend.known, [to]);
-        let result = self.inner.backend.inner.copy_opts(from, to, options).await;
+        let forget = ForgetOnDrop::new(&self.backend.known, [to]);
+        let result = self.backend.inner.copy_opts(from, to, options).await;
         if matches!(result, Err(object_store::Error::NotFound { .. })) {
-            self.inner.backend.known.forget_path(from);
+            self.backend.known.forget_path(from);
         }
         forget.complete_mutation(result).await
     }
@@ -772,13 +757,8 @@ impl ObjectStore for T4Caching {
         to: &Path,
         options: RenameOptions,
     ) -> object_store::Result<()> {
-        let forget = ForgetOnDrop::new(&self.inner.backend.known, [from, to]);
-        let result = self
-            .inner
-            .backend
-            .inner
-            .rename_opts(from, to, options)
-            .await;
+        let forget = ForgetOnDrop::new(&self.backend.known, [from, to]);
+        let result = self.backend.inner.rename_opts(from, to, options).await;
         forget.complete_mutation(result).await
     }
 }
@@ -845,16 +825,21 @@ impl MultipartUpload for ForgettingUpload {
     }
 }
 
-impl Cache<ObjectBackend> {
+impl ObjectBackend {
+    #[inline]
+    pub(super) fn local_cache(&self) -> Option<&crate::cache::storage::ObjectCache> {
+        self.cache.local_cache()
+    }
+
     pub(super) fn can_read_cache(&self, meta: &ObjectMeta) -> bool {
-        self.backend.known.can_read_cache(meta)
+        self.known.can_read_cache(meta)
     }
 }
 
 pub(super) struct ObjectRead<'a> {
     /// The first GET supplies metadata for this read even if the fence rejects it.
     answer: OnceLock<Arc<KnownFile>>,
-    cache: &'a Cache<ObjectBackend>,
+    store: &'a ObjectBackend,
     file: &'a Arc<KnownFile>,
     extensions: &'a Extensions,
 }
@@ -889,13 +874,13 @@ impl<'a> ObjectRead<'a> {
     }
 
     pub(super) fn new(
-        cache: &'a Cache<ObjectBackend>,
+        store: &'a ObjectBackend,
         file: &'a Arc<KnownFile>,
         extensions: &'a Extensions,
     ) -> Self {
         Self {
             answer: OnceLock::new(),
-            cache,
+            store,
             file,
             extensions,
         }
@@ -908,14 +893,14 @@ impl<'a> ObjectRead<'a> {
         range: Range<u64>,
     ) -> object_store::Result<Option<Bytes>> {
         let meta = self.file.meta();
-        if !self.file.is_live_verified() && !self.cache.can_read_cache(meta) {
+        if !self.file.is_live_verified() && !self.store.can_read_cache(meta) {
             return Ok(None);
         }
         let Some(e_tag) = meta.e_tag.as_deref() else {
             return Ok(None);
         };
         let intent = self.extensions.get::<ReadIntent>().copied();
-        if let Some(cache) = self.cache.local_cache() {
+        if let Some(cache) = self.store.local_cache() {
             let path = meta.location.as_ref().as_bytes();
             let resident = cache.try_read_resident_block(
                 path,
@@ -953,9 +938,14 @@ impl<'a> ObjectRead<'a> {
             return Ok(None);
         };
         let path = meta.location.as_ref().as_bytes();
-        self.cache
+        self.store
+            .cache
             .read_through_slow(self, path, e_tag, meta.size, range, intent)
             .await
+    }
+
+    pub(super) async fn fetch_direct(&self, range: Range<u64>) -> object_store::Result<Bytes> {
+        self.store.cache.fetch_direct(self, range).await
     }
 
     /// Returns metadata already resolved by an in-flight GET or `open_listed`, or `None` when the
@@ -963,7 +953,7 @@ impl<'a> ObjectRead<'a> {
     fn resolved_file(self, is_listed: bool) -> Option<Arc<KnownFile>> {
         self.answer.into_inner().or_else(|| {
             // A listed handle must not trigger an extra HEAD for attributes.
-            is_listed.then(|| self.cache.backend.known.refreshed(self.file))
+            is_listed.then(|| self.store.known.refreshed(self.file))
         })
     }
 }
@@ -980,7 +970,7 @@ impl RangeReader for ObjectRead<'_> {
     }
 
     async fn get(&self, range: Range<u64>) -> object_store::Result<Self::Body<'_>> {
-        let known = &self.cache.backend.known;
+        let known = &self.store.known;
         let meta = self.file.meta();
         let before = known.before_for_file(self.file);
         let options = GetOptions {
@@ -989,13 +979,7 @@ impl RangeReader for ObjectRead<'_> {
             extensions: self.extensions.clone(),
             ..Default::default()
         };
-        let answer = match self
-            .cache
-            .backend
-            .inner
-            .get_opts(&meta.location, options)
-            .await
-        {
+        let answer = match self.store.inner.get_opts(&meta.location, options).await {
             Ok(answer) => answer,
             Err(error) => {
                 let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());

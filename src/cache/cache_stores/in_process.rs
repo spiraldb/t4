@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 
 use super::{
-    CacheStore, CacheStoreFetch, FileVersionKey, ReadRound, RoundEnd, RoundFetches, ServedOutput,
+    CacheStoreFetch, FileVersionKey, ReadRound, RoundEnd, RoundFetches, ServedOutput,
     VersionIdSource,
 };
 use crate::cache::Sleep;
@@ -271,18 +271,13 @@ impl InProcessCacheStore {
     pub(super) fn cache_arc(&self) -> Arc<ObjectCache> {
         Arc::clone(&self.cache)
     }
-}
 
-impl CacheStore for InProcessCacheStore {
-    fn direct_local_cache(&self) -> Option<Arc<ObjectCache>> {
-        Some(Arc::clone(&self.cache))
+    #[inline]
+    pub(super) fn local_cache(&self) -> &ObjectCache {
+        &self.cache
     }
 
-    fn local_cache(&self) -> Option<&ObjectCache> {
-        Some(&self.cache)
-    }
-
-    fn start_read<'s>(
+    pub(super) fn start_read<'s>(
         &'s self,
         path: &'s [u8],
         e_tag: &'s str,
@@ -308,15 +303,6 @@ impl CacheStore for InProcessCacheStore {
             Ok(Some(<dyn ReadRound>::boxed(round)))
         })
     }
-
-    #[cfg(feature = "object-store")]
-    fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
-        Box::pin(std::future::ready(self.cache.known_size(path)))
-    }
-
-    fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(self.cache.shutdown())
-    }
 }
 
 /// The owner serves a client's read through it as well, with the client's plan.
@@ -332,7 +318,7 @@ pub(in crate::cache::cache_stores) struct InProcessRound<'s> {
 }
 
 impl<'s> InProcessRound<'s> {
-    pub(in crate::cache::cache_stores) fn start(
+    fn start(
         cache: &'s ObjectCache,
         sleep: Option<&'s Sleep>,
         reads: &'s dyn ReadPolicy,

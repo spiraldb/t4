@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
-use super::{CacheStore, InProcessCacheStore, ReadRound, TierSettings};
+use super::{InProcessCacheStore, ReadRound, TierSettings};
 use crate::cache::policy::{ReadIntent, ReadPolicy};
 use crate::cache::storage::ObjectCache;
 use crate::io::error::{Error, Result};
@@ -377,7 +377,7 @@ impl CacheRole {
             done.wait().await;
         };
         if let Some(store) = self.local_store() {
-            return store.shutdown().await;
+            return store.local_cache().shutdown().await;
         }
         if let Some(owner) = owner {
             owner.disconnect();
@@ -703,10 +703,10 @@ impl ClientRetirements {
 
     fn flush_to_local(&self, store: &InProcessCacheStore) {
         if self.overflowed_at_gen.is_some() {
-            store.forget_all_paths();
+            store.local_cache().forget_all_paths();
         } else {
             for (path, (_, scope)) in &self.paths {
-                store.forget_path(path, scope.as_ref());
+                store.local_cache().forget_path(path, scope.as_ref());
             }
         }
     }
@@ -720,12 +720,14 @@ impl ClientRetirements {
     }
 }
 
-impl CacheStore for SharedCacheStore {
-    fn local_cache(&self) -> Option<&ObjectCache> {
-        self.role.local_store().and_then(CacheStore::local_cache)
+impl SharedCacheStore {
+    pub(super) fn local_cache(&self) -> Option<&ObjectCache> {
+        self.role
+            .local_store()
+            .map(InProcessCacheStore::local_cache)
     }
 
-    fn start_read<'s>(
+    pub(super) fn start_read<'s>(
         &'s self,
         path: &'s [u8],
         e_tag: &'s str,
@@ -755,70 +757,68 @@ impl CacheStore for SharedCacheStore {
     }
 
     #[cfg(feature = "object-store")]
-    fn known_size<'s>(&'s self, path: &'s [u8]) -> BoxFuture<'s, Option<u64>> {
-        Box::pin(async move {
-            match self.role.server(Probe::Size).await {
-                Server::Owned(store) => store.known_size(path).await,
-                Server::Owner(owner) => owner.known_size(path).await.ok().flatten(),
-                Server::NoOwner => None,
-            }
-        })
+    pub(super) async fn known_size(&self, path: &[u8]) -> Option<u64> {
+        match self.role.server(Probe::Size).await {
+            Server::Owned(store) => store.local_cache().known_size(path),
+            Server::Owner(owner) => owner.known_size(path).await.ok().flatten(),
+            Server::NoOwner => None,
+        }
     }
 
     #[cfg(feature = "object-store")]
-    fn forget_path(&self, path: &[u8], scope: crate::cache::storage::PathRetirement<'_>) {
+    pub(super) fn forget_path(
+        &self,
+        path: &[u8],
+        scope: crate::cache::storage::PathRetirement<'_>,
+    ) {
         self.role.record_retirement(
-            |store| store.forget_path(path, scope),
+            |store| store.local_cache().forget_path(path, scope),
             |ret| ret.record_path(path, scope),
         );
     }
 
     #[cfg(feature = "object-store")]
-    fn forget_all_paths(&self) {
+    pub(super) fn forget_all_paths(&self) {
         self.role.record_retirement(
-            |store| store.forget_all_paths(),
+            |store| store.local_cache().forget_all_paths(),
             ClientRetirements::record_all,
         );
     }
 
     #[cfg(feature = "object-store")]
-    fn sync_forgets(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
+    pub(super) async fn sync_forgets(&self) {
+        if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
+            return;
+        }
+        // Try an existing connection first; force at most one fresh barrier probe per call.
+        if let Server::Owner(owner) = self.role.live() {
+            if owner.sync_barrier().await.is_ok() {
                 return;
             }
-            // Try an existing connection first; force at most one fresh barrier probe per call.
-            if let Server::Owner(owner) = self.role.live() {
-                if owner.sync_barrier().await.is_ok() {
-                    return;
-                }
-                owner.disconnect();
-            }
-            if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
-                return;
-            }
-            if let Server::Owner(owner) = self.role.server(Probe::Barrier).await
-                && owner.sync_barrier().await.is_err()
-            {
-                owner.disconnect();
-            }
-        })
+            owner.disconnect();
+        }
+        if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
+            return;
+        }
+        if let Server::Owner(owner) = self.role.server(Probe::Barrier).await
+            && owner.sync_barrier().await.is_err()
+        {
+            owner.disconnect();
+        }
     }
 
-    fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            #[cfg(feature = "object-store")]
-            self.sync_forgets().await;
-            self.role.shutdown().await
-        })
+    pub(super) async fn shutdown(&self) -> Result<()> {
+        #[cfg(feature = "object-store")]
+        self.sync_forgets().await;
+        self.role.shutdown().await
     }
 
     #[cfg(all(
         any(test, all(feature = "shuttle", t4_simulated)),
         any(feature = "object-store", not(feature = "shuttle"))
     ))]
-    fn shared_role(&self) -> Option<&CacheRole> {
-        Some(&self.role)
+    pub(super) fn role(&self) -> &CacheRole {
+        &self.role
     }
 }
 

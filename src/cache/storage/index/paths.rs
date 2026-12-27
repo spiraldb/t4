@@ -197,8 +197,21 @@ impl VersionHint {
             .map(FileVersionId::new)
     }
 
+    /// The version must belong to the same cache, path, ETag, and size as this hint.
+    pub(in crate::cache) fn store(&self, version: FileVersion) {
+        self.set(version.id());
+    }
+
     fn set(&self, id: FileVersionId) {
         self.0.store(id.get() + 1, Ordering::Relaxed);
+    }
+
+    fn refresh(&self, previous: Option<FileVersionId>, found: Option<FileVersion>) {
+        match found {
+            Some(version) => self.store(version),
+            None if previous.is_some() => self.clear(),
+            None => {}
+        }
     }
 
     fn clear(&self) {
@@ -536,11 +549,7 @@ impl PathTable {
             }
         }
         let found = self.find(path, e_tag, size);
-        match found {
-            Some(version) => hint.set(version.id()),
-            None if hinted.is_some() => hint.clear(),
-            None => {}
-        }
+        hint.refresh(hinted, found);
         found
     }
 

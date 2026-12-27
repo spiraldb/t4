@@ -5,9 +5,9 @@ use futures_util::future::BoxFuture;
 use object_store::path::Path;
 use object_store::{Extensions, ObjectMeta};
 
+use super::T4Caching;
 use super::known_files::KnownFile;
 use super::object_store_integration::{ObjectBackend, ObjectRead};
-use super::{Cache, T4Caching};
 use crate::cache::policy::ReadIntent;
 use crate::io::sync::Arc;
 
@@ -17,7 +17,7 @@ use crate::io::sync::Arc;
 /// range `GET`s to the inner store, which can observe concurrent overwrites.
 #[derive(Clone, Debug)]
 pub struct FileHandle {
-    store: Cache<ObjectBackend>,
+    store: Arc<ObjectBackend>,
     file: Arc<KnownFile>,
 }
 
@@ -25,7 +25,7 @@ impl T4Caching {
     /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
     pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
         let file = self.known_file(location).await?;
-        Ok(FileHandle::new(self.handle_cache(), file))
+        Ok(FileHandle::new(self.handle_backend(), file))
     }
 
     /// Opens `listed` without a `HEAD`. The handle reuses verified metadata only
@@ -44,12 +44,12 @@ impl T4Caching {
     /// the store for attributes only if a list through the cache named the file.
     pub fn open_listed(&self, listed: ObjectMeta) -> FileHandle {
         let file = self.remember_listed(listed);
-        FileHandle::new(self.handle_cache(), file)
+        FileHandle::new(self.handle_backend(), file)
     }
 }
 
 impl FileHandle {
-    fn new(store: Cache<ObjectBackend>, file: Arc<KnownFile>) -> Self {
+    fn new(store: Arc<ObjectBackend>, file: Arc<KnownFile>) -> Self {
         Self { store, file }
     }
 
@@ -146,6 +146,6 @@ impl FileHandle {
         {
             return Ok(bytes);
         }
-        self.store.fetch_direct(&reader, range).await
+        reader.fetch_direct(range).await
     }
 }

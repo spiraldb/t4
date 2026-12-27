@@ -409,12 +409,12 @@ impl ListingSnapshot {
 /// FIFO eviction never takes the lock for the evicted path.
 pub(super) struct KnownFiles {
     metas: ObservedPathMap<KnownEntry>,
-    cache_store: Weak<dyn CacheStore>,
+    cache_store: Weak<CacheStore>,
     stripes: Box<[PathStripe; EPOCH_STRIPES]>,
 }
 
 impl KnownFiles {
-    pub(super) fn new(capacity: NonZeroUsize, cache_store: Weak<dyn CacheStore>) -> Self {
+    pub(super) fn new(capacity: NonZeroUsize, cache_store: Weak<CacheStore>) -> Self {
         Self {
             metas: ObservedPathMap::new_observed(capacity),
             cache_store,
@@ -429,10 +429,7 @@ impl KnownFiles {
 
     #[cfg(test)]
     fn with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::new(
-            capacity,
-            Weak::<crate::cache::cache_stores::InProcessCacheStore>::new(),
-        )
+        Self::new(capacity, Weak::new())
     }
 
     pub(super) fn get(&self, location: &Path) -> Option<Arc<KnownFile>> {
@@ -1068,7 +1065,7 @@ pub(super) struct WriteReservation<'a> {
 enum PendingWrite {
     Invalidate,
     Admit {
-        store: Arc<dyn CacheStore>,
+        store: Arc<CacheStore>,
         known_ticket: u64,
         cache_ticket: u64,
         staged: StagedWrite,
@@ -1076,7 +1073,7 @@ enum PendingWrite {
 }
 
 struct WriteFill {
-    store: Arc<dyn CacheStore>,
+    store: Arc<CacheStore>,
     version: FileVersion,
     staged: StagedWrite,
 }
@@ -1404,7 +1401,7 @@ mod unit_tests {
         }
     }
 
-    pub(super) fn test_store() -> Arc<dyn CacheStore> {
+    pub(super) fn test_store() -> Arc<CacheStore> {
         use crate::cache::cache_stores::{InProcessCacheStore, TierSettings};
         use crate::io::file_system::FileSystem;
         use std::num::NonZeroU32;
@@ -1418,7 +1415,9 @@ mod unit_tests {
             false,
             None,
         );
-        Arc::new(InProcessCacheStore::open(&mut tiers).unwrap())
+        Arc::new(CacheStore::InProcess(
+            InProcessCacheStore::open(&mut tiers).unwrap(),
+        ))
     }
 
     pub(super) fn staged(path: &Path) -> Option<StagedWrite> {

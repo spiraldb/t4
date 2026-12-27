@@ -41,8 +41,14 @@ impl ObjectCache {
     }
 
     /// Replace the old version even when the piece limit prevents a block fill.
-    pub(in crate::cache) fn admit_written_metadata(&self, path: &[u8], e_tag: &str, size: u64) {
-        let _ = self.tiers.resolve_for_write(path, e_tag, size);
+    pub(in crate::cache) fn admit_written_metadata(
+        &self,
+        path: &[u8],
+        e_tag: &str,
+        size: u64,
+    ) -> Option<FileVersion> {
+        let (version, _) = self.tiers.resolve_for_write(path, e_tag, size).ok()?;
+        Some(version)
     }
 
     /// Best-effort write-through admission for an object whose bytes have already been
@@ -55,15 +61,14 @@ impl ObjectCache {
         e_tag: &str,
         size: u64,
         pieces: &[Bytes],
-    ) {
+    ) -> Option<FileVersion> {
         if !Self::pieces_match_size(pieces, size) {
-            return;
+            return None;
         }
-        let Ok((version, fresh_version)) = self.tiers.resolve_for_write(path, e_tag, size) else {
-            return;
-        };
+        let (version, fresh_version) = self.tiers.resolve_for_write(path, e_tag, size).ok()?;
         self.admit_written_version_checked(path, version, pieces, fresh_version)
             .await;
+        Some(version)
     }
 
     /// Admits committed bytes directly under a pre-resolved `version` without touching `PathTable`
