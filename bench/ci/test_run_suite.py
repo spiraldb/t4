@@ -543,6 +543,24 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     run_suite.parse_cold_reads_csv(bad, "t4")
 
+    def test_compaction_requires_measured_disk_replay(self) -> None:
+        row = wl_row("compaction_lazy_path_churn", durable_gb_per_s=1.5, shutdown_ms=1.0, resident_paths=16)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wl.json"
+            path.write_text(json.dumps([row]), encoding="utf-8")
+            records = run_suite.parse_tier_workload_json(path)
+            self.assertEqual(run_suite.SCHEMA_V3_ADDED_IDS, {
+                r["id"] for r in records if not run_suite.is_informational_record(r)
+            })
+            for invalid in (
+                {"resident_paths": 0}, {"resident_paths": 129}, {"durable_gb_per_s": None},
+                {"durable_gb_per_s": 1.8}, {"p99_ns": 0}, {"shutdown_ms": None},
+                {"source_gets": 127}, {"fetched_bytes": 1}, {"asked_bytes": 0, "fetched_bytes": 0},
+            ):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    path.write_text(json.dumps([row | invalid]), encoding="utf-8")
+                    run_suite.parse_tier_workload_json(path)
+
     def test_tier_workload_json_parses_durability_straggler_p99_and_validates_fields(self) -> None:
         payload = [
             wl_row(

@@ -473,6 +473,46 @@ mod tests {
         BlockKey::new(FileVersionId::new(file), 0)
     }
 
+    #[cfg(not(loom))]
+    #[test]
+    fn concurrent_pins_and_owned_holds_delay_reuse() {
+        let table = Arc::new(ChunkTable::new(1));
+        let chunk = ChunkId::new(0);
+        for generation in 1..=3 {
+            let key = block(generation);
+            let writer = table.allocate().unwrap().publish(key);
+            assert_eq!(writer.chunk(), chunk);
+            assert!(table.pin_block(chunk, block(generation - 1)).is_none());
+
+            let pinned = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                for by_key in [false, true] {
+                    let table = &table;
+                    let pinned = &pinned;
+                    scope.spawn(move || {
+                        let reader = if by_key {
+                            table.pin_block(chunk, key)
+                        } else {
+                            table.pin(chunk)
+                        };
+                        pinned.wait();
+                        let reader = reader.unwrap();
+                        let hold = reader.hold_owned(table);
+                        assert_eq!(reader.block(), key);
+                        drop(reader);
+                        assert!(table.allocate().is_none());
+                        drop(hold);
+                    });
+                }
+                pinned.wait();
+                assert!(table.unpublish_pinned(chunk));
+                drop(writer);
+                assert!(table.pin(chunk).is_none());
+            });
+            assert_eq!(table.free_count(), 1);
+        }
+    }
+
     #[test]
     fn allocates_until_exhausted_and_a_dropped_lease_frees() {
         for count in [3, 16, 20, 64, 70] {

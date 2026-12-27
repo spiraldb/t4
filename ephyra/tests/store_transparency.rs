@@ -917,21 +917,9 @@ impl CachedStore {
                 head,
                 condition,
             } => {
-                let options = GetOptions {
-                    range: range.into(),
-                    head,
-                    ..self.conditional(name, condition).await
-                };
-                // Its caller asked that the store be asked nothing (`doc/03-cache.md`, decision 11):
-                // empty attributes are permitted only on a zero-request cache hit served from
-                // `Listed(current_etag)` provenance.
-                let current_etag = self.stored(name).await.and_then(|meta| meta.e_tag);
-                let may_lack_attributes = !head
-                    && matches!(condition, Some(ReadCondition::Match(ETags::Current)))
-                    && self.may_lack_attributes_for_if_match(name, current_etag.as_deref());
-                self.compare_get(name, options, may_lack_attributes).await;
+                self.compare_get(name, range, head, condition, None).await;
             }
-            Read::GetRanges { name, ref spans } => self.compare_get_ranges(name, spans).await,
+            Read::GetRanges { name, ref spans } => self.compare_get_ranges(name, spans, None).await,
             Read::List {
                 listing,
                 only_table,
@@ -943,21 +931,16 @@ impl CachedStore {
                     self.stored(name).await
                 };
                 if let Some(meta) = listed {
-                    let listed_etag = meta.e_tag.clone().expect("InMemory assigns an e_tag");
-                    let handle = self.cache().open_listed(meta);
-                    let handle_etag = handle
-                        .meta()
-                        .e_tag
-                        .clone()
-                        .expect("opened handle carries an e_tag");
-                    if !superseded {
-                        assert_eq!(handle_etag, listed_etag, "open_listed current e_tag");
-                    }
+                    let handle = self.cache().open_listed(meta.clone());
+                    assert_eq!(handle.meta().location, meta.location);
+                    assert_eq!(handle.meta().size, meta.size);
+                    assert_eq!(handle.meta().e_tag, meta.e_tag);
+                    let handle_etag = meta.e_tag.expect("InMemory assigns an e_tag");
                     assert!(
                         self.versions.contains_key(&(name, handle_etag.clone())),
                         "open_listed returned unknown version ({name:?}, {handle_etag})"
                     );
-                    self.provenance.open_listed(name, listed_etag);
+                    self.provenance.open_listed(name, handle_etag.clone());
                     self.check_handle_memory_probe(&handle, name, &handle_etag, 0..PAGE_SIZE);
                     if self.retained_handles.len() >= 4 {
                         self.retained_handles.remove(0);
@@ -1122,41 +1105,12 @@ impl CachedStore {
                 head,
                 condition,
             } => {
-                let options = GetOptions {
-                    range: range.into(),
-                    head,
-                    ..self.conditional(name, condition).await
-                };
-                self.store.gets.lock().unwrap().clear();
-                self.store.begin_cancel();
-                {
-                    let cache = self.cache();
-                    let path = name.path();
-                    let _ = Self::poll_n_times(
-                        async move {
-                            let res = cache.get_opts(&path, options).await?;
-                            if !head {
-                                let _ = res.bytes().await?;
-                            }
-                            Ok::<_, Error>(())
-                        },
-                        cancel.polls,
-                    );
-                }
-                let _ = self.store.end_cancel();
-                self.apply_recorded_gets().await;
+                self.compare_get(name, range, head, condition, Some(cancel.polls))
+                    .await;
             }
             CancelTarget::GetRanges { name, ref spans } => {
-                let ranges: Vec<Range<u64>> = spans.iter().map(|&span| span.into()).collect();
-                self.store.gets.lock().unwrap().clear();
-                self.store.begin_cancel();
-                {
-                    let cache = self.cache();
-                    let path = name.path();
-                    let _ = Self::poll_n_times(cache.get_ranges(&path, &ranges), cancel.polls);
-                }
-                let _ = self.store.end_cancel();
-                self.apply_recorded_gets().await;
+                self.compare_get_ranges(name, spans, Some(cancel.polls))
+                    .await;
             }
             CancelTarget::Put { name, size, mode } => {
                 let mut before = Vec::new();
@@ -1444,55 +1398,86 @@ impl CachedStore {
         options
     }
 
-    /// Attributes may be lacking only where the cache asked the store nothing: an answer it got
-    /// tells them.
-    async fn compare_get(
-        &mut self,
-        name: ObjectName,
-        options: GetOptions,
-        may_lack_attributes: bool,
-    ) {
-        let path = name.path();
-        let head = options.head;
-        let expected = self.store.memory.get_opts(&path, options.clone()).await;
+    /// The poll budget covers the response and its body. Each ready result passes through
+    /// the same assertions before the next await can suspend the read.
+    async fn poll_read(&self, polls: Option<u8>, check: impl Future<Output = ()>) {
         self.store.gets.lock().unwrap().clear();
-        let answered = self.cache().get_opts(&path, options).await;
-        let asked = self
-            .store
-            .gets
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| event.path == path);
-        self.apply_recorded_gets().await;
-        let Some((expected, answered)) = Self::both_succeed(expected, answered) else {
-            return;
-        };
-        assert_eq!(answered.meta, expected.meta, "metadata");
-        assert_eq!(answered.range, expected.range, "range");
-        if !(may_lack_attributes && !asked && answered.attributes.is_empty()) {
-            assert_eq!(answered.attributes, expected.attributes, "attributes");
-        }
-        // `InMemory` sends a HEAD's body all the same.
-        if !head {
-            Self::assert_same_bytes(&Self::body(answered).await, &Self::body(expected).await);
+        if let Some(polls) = polls {
+            self.store.begin_cancel();
+            Self::poll_n_times(check, polls);
+            self.store.end_cancel();
+        } else {
+            check.await;
         }
     }
 
-    async fn compare_get_ranges(&mut self, name: ObjectName, spans: &[ByteSpan]) {
+    async fn compare_get(
+        &mut self,
+        name: ObjectName,
+        range: ReadRange,
+        head: bool,
+        condition: Option<ReadCondition>,
+        polls: Option<u8>,
+    ) {
+        let path = name.path();
+        let options = GetOptions {
+            range: range.into(),
+            head,
+            ..self.conditional(name, condition).await
+        };
+        // Only a zero-request hit from Listed(current_etag) can lack attributes (decision 11).
+        let current_etag = self.stored(name).await.and_then(|meta| meta.e_tag);
+        let may_lack_attributes = !head
+            && matches!(condition, Some(ReadCondition::Match(ETags::Current)))
+            && self.may_lack_attributes_for_if_match(name, current_etag.as_deref());
+        let expected = self.store.memory.get_opts(&path, options.clone()).await;
+        self.poll_read(polls, async {
+            let answered = self.cache().get_opts(&path, options).await;
+            let Some((expected, answered)) = Self::both_succeed(expected, answered) else {
+                return;
+            };
+            let asked = self
+                .store
+                .gets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.path == path);
+            assert_eq!(answered.meta, expected.meta, "metadata");
+            assert_eq!(answered.range, expected.range, "range");
+            if !(may_lack_attributes && !asked && answered.attributes.is_empty()) {
+                assert_eq!(answered.attributes, expected.attributes, "attributes");
+            }
+            // InMemory also sends a body for HEAD.
+            if !head {
+                Self::assert_same_bytes(&Self::body(answered).await, &Self::body(expected).await);
+            }
+        })
+        .await;
+        self.apply_recorded_gets().await;
+    }
+
+    async fn compare_get_ranges(
+        &mut self,
+        name: ObjectName,
+        spans: &[ByteSpan],
+        polls: Option<u8>,
+    ) {
         let path = name.path();
         let ranges: Vec<Range<u64>> = spans.iter().map(|&span| span.into()).collect();
         let expected = self.store.memory.get_ranges(&path, &ranges).await;
-        self.store.gets.lock().unwrap().clear();
-        let answered = self.cache().get_ranges(&path, &ranges).await;
+        self.poll_read(polls, async {
+            let answered = self.cache().get_ranges(&path, &ranges).await;
+            let Some((expected, answered)) = Self::both_succeed(expected, answered) else {
+                return;
+            };
+            assert_eq!(answered.len(), expected.len(), "ranges answered");
+            for (answered, expected) in answered.iter().zip(&expected) {
+                Self::assert_same_bytes(answered, expected);
+            }
+        })
+        .await;
         self.apply_recorded_gets().await;
-        let Some((expected, answered)) = Self::both_succeed(expected, answered) else {
-            return;
-        };
-        assert_eq!(answered.len(), expected.len(), "ranges answered");
-        for (answered, expected) in answered.iter().zip(&expected) {
-            Self::assert_same_bytes(answered, expected);
-        }
     }
 
     async fn compare_listing(&mut self, listing: Listing, only_table: bool) {

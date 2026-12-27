@@ -56,11 +56,12 @@ jobs:
           head_sha="$(gh api "repos/${GH_REPO}/commits/main" --jq '.sha')"
           echo "main HEAD: ${head_sha} (mode=${mode})"
 
-          # Query active runs directly so older completed runs cannot hide an in-flight main run.
+          # Query active non-manual runs directly so older completed runs cannot hide an in-flight
+          # scheduled main run, while ad-hoc `[manual]` runs on separate spot hosts do not skip ticks.
           for active_status in queued in_progress; do
             active_count="$(gh api \
               "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&status=${active_status}&per_page=20" \
-              --jq '[.workflow_runs[] | select(.event == "workflow_dispatch" or .event == "push")] | length')"
+              --jq '[.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and (((.display_title // "") | contains("[manual]")) | not))] | length')"
             if [[ "${active_count}" -gt 0 ]]; then
               echo "A Benchmarks run is already ${active_status} on main; skipping this interval."
               exit 0
@@ -68,12 +69,14 @@ jobs:
           done
 
           runs_json="$(gh api "repos/${GH_REPO}/actions/workflows/benchmarks.yml/runs?branch=main&per_page=50")"
-          # Only gated daily commit-over-commit full-suite runs (`[suite=all]` and `[paired]`
-          # without `[anchor-only]` or `[advisory]`) suppress today's scheduled comparison or
-          # advance the daily reference commit.
-          paired_full_suite_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and ((.display_title // "") | (contains("[suite=all]") and contains("[paired]") and (contains("[anchor-only]") | not) and (contains("[advisory]") | not))))'
-          anchor_full_suite_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and ((.display_title // "") | (contains("[suite=all]") and contains("[paired]") and (contains("[anchor]") or contains("[anchor-only]")) and (contains("[advisory]") | not))))'
-          any_gated_full_suite_filter='.workflow_runs[] | select((.event == "workflow_dispatch" or .event == "push") and ((.display_title // "") | (contains("[suite=all]") and (contains("[advisory]") | not))))'
+          # Manual runs (`[manual]`) cannot advance the reference or satisfy a scheduled check.
+          # Accept pre-tag bot-dispatched runs (neither `[scheduled]` nor `[manual]`, actor
+          # `github-actions[bot]`) so the first tick after merge preserves the existing green base.
+          scheduled_or_legacy_bot='(((.display_title // "") | contains("[scheduled]")) or (((.display_title // "") | (contains("[manual]") | not)) and ((.actor.login // "") == "github-actions[bot]")))'
+          any_gated_full_suite_filter='.workflow_runs[] | select(.event == "workflow_dispatch" and '"${scheduled_or_legacy_bot}"' and
+            ((.display_title // "") | (contains("[suite=all]") and (contains("[advisory]") | not))))'
+          paired_full_suite_filter="${any_gated_full_suite_filter}"' | select((.display_title // "") | (contains("[paired]") and (contains("[anchor-only]") | not)))'
+          anchor_full_suite_filter="${any_gated_full_suite_filter}"' | select((.display_title // "") | (contains("[paired]") and (contains("[anchor]") or contains("[anchor-only]"))))'
 
           # Query status=success directly so failed runs can never push the last successful
           # paired full-suite main reference out of the pagination window, and confirm its
@@ -133,6 +136,11 @@ jobs:
             exit 0
           fi
 
+          dispatch_args=(-f ref="main" -f "inputs[suite]=all" -f "inputs[anchor_ref]=latest-release")
+          if [[ "${EVENT_NAME}" == "schedule" ]]; then
+            dispatch_args+=(-f "inputs[scheduled]=true")
+          fi
+
           if [[ "${mode}" == "anchor" ]]; then
             anchor_done="$(find_successful_sha "${anchor_full_suite_filter}" "${head_sha}")"
             if [[ -n "${anchor_done}" ]]; then
@@ -146,9 +154,7 @@ jobs:
             echo "Dispatching cumulative release-anchor benchmarks.yml for main (${head_sha}, anchor_ref=latest-release)..."
             gh api --method POST \
               "repos/${GH_REPO}/actions/workflows/benchmarks.yml/dispatches" \
-              -f ref="main" \
-              -f "inputs[suite]=all" \
-              -f "inputs[anchor_ref]=latest-release"
+              "${dispatch_args[@]}"
             exit 0
           fi
 
@@ -208,7 +214,6 @@ jobs:
             fi
           fi
 
-          dispatch_args=(-f ref="main" -f "inputs[suite]=all" -f "inputs[anchor_ref]=latest-release")
           if [[ -n "${last_sha}" ]]; then
             echo "Dispatching benchmarks.yml for main (${head_sha}, compare_base=${last_sha}, anchor_ref=latest-release)..."
             dispatch_args+=(-f "inputs[compare_base]=${last_sha}")

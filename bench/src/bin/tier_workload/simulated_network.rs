@@ -244,3 +244,39 @@ impl WorkloadRunner<'_> {
         scoped.finish(measured)
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn straggler_counts_distinguish_small_and_large_gets() {
+    use t4_bench::synthetic_objects::SyntheticObjects;
+
+    let small = (Path::from("small"), 16 << 10);
+    let large = (Path::from("large"), 4 << 20);
+    let objects = Arc::new(SyntheticObjects::new([small.clone(), large.clone()]));
+    let counter = Arc::new(RequestCounter::default());
+    let counted = CountedStore::new(objects.clone(), counter.clone());
+    let cache = T4Caching::builder(Arc::new(counted) as Arc<dyn ObjectStore>)
+        .with_memory_capacity(8 << 20)
+        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+        .with_read_policy(RaceStragglers::at(0.90))
+        .with_sleep(|_| Box::pin(std::future::pending()))
+        .build()
+        .unwrap();
+
+    // The timer never fires. Each object fits in one GET, independent of the learned delay.
+    for (path, size) in [&small, &large, &small, &large] {
+        let handle = cache.open_listed(objects.head(path).await.unwrap());
+        let before = counter.counts();
+        let bytes = handle
+            .read(0..*size, Some(ReadIntent::Latency))
+            .await
+            .unwrap();
+        ReadBatch::verify_block(&objects, path, 0..*size, &bytes).unwrap();
+        let counts = counter.counts().since(&before);
+        assert_eq!(counts.gets(), 1);
+        assert_eq!(counts.get_bytes(), *size);
+    }
+    // Four GETs for three reads pass the count gate, but these sizes cannot represent
+    // the benchmark's fixed one-block GETs.
+    assert!(WorkloadRunner::verify_straggler_amplification(3, counter.counts()).is_err());
+}

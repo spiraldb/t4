@@ -50,9 +50,6 @@ struct Process {
     cache: T4Caching,
     built: usize,
     witnessed: [usize; Model::FILES],
-    in_flight_spawns: [usize; Model::FILES],
-    overlap_min: [Option<usize>; Model::FILES],
-    tainted_overlap: [bool; Model::FILES],
 }
 
 struct SpawnedRead {
@@ -167,9 +164,6 @@ impl<'s> ScenarioRun<'s> {
             cache,
             built: step,
             witnessed: [0; Model::FILES],
-            in_flight_spawns: [0; Model::FILES],
-            overlap_min: [None; Model::FILES],
-            tainted_overlap: [false; Model::FILES],
         });
     }
 
@@ -211,15 +205,10 @@ impl<'s> ScenarioRun<'s> {
             }
             SharedOperation::Spawn { process, ref read } => {
                 let slot = self.slot(process);
-                let Some(proc) = self.slots[slot].process.as_mut() else {
+                let Some(proc) = self.slots[slot].process.as_ref() else {
                     return;
                 };
                 let file = read.file();
-                if proc.in_flight_spawns[file] == 0 {
-                    proc.overlap_min[file] = None;
-                    proc.tainted_overlap[file] = false;
-                }
-                proc.in_flight_spawns[file] += 1;
                 let (cache, built, witnessed, asked) = (
                     proc.cache.clone(),
                     proc.built,
@@ -252,10 +241,6 @@ impl<'s> ScenarioRun<'s> {
                 };
                 if let Some(answer) = self.give_up(&cache, read, polls, built, witnessed, step) {
                     self.record_witnessed(slot, built, read, step, &answer);
-                } else if let Some(proc) = self.slots[slot].process.as_mut()
-                    && proc.in_flight_spawns[read.file()] > 0
-                {
-                    proc.tainted_overlap[read.file()] = true;
                 }
                 self.note_given_up(read, step);
             }
@@ -396,28 +381,13 @@ impl<'s> ScenarioRun<'s> {
                 spawned.started,
                 &answer,
             );
-            let file = spawned.read.file();
-            let observed = self.observed_step(&spawned.read, spawned.started, &answer);
-            if let Some(proc) = self.slots[spawned.slot].process.as_mut()
-                && proc.built == spawned.built
-            {
-                if let Some(obs_step) = observed {
-                    proc.overlap_min[file] =
-                        Some(proc.overlap_min[file].map_or(obs_step, |m| m.min(obs_step)));
-                } else {
-                    proc.tainted_overlap[file] = true;
-                }
-                proc.in_flight_spawns[file] -= 1;
-                if proc.in_flight_spawns[file] == 0 {
-                    if !proc.tainted_overlap[file]
-                        && let Some(min_obs) = proc.overlap_min[file].take()
-                    {
-                        proc.witnessed[file] = proc.witnessed[file].max(min_obs);
-                    }
-                    proc.overlap_min[file] = None;
-                    proc.tainted_overlap[file] = false;
-                }
-            }
+            self.record_witnessed(
+                spawned.slot,
+                spawned.built,
+                &spawned.read,
+                spawned.started,
+                &answer,
+            );
         }
     }
 
@@ -441,22 +411,12 @@ impl<'s> ScenarioRun<'s> {
         answer: &Answer,
     ) {
         let file = read.file();
-        let observed = self.observed_step(read, started, answer);
-        let Some(proc) = self.slots[slot].process.as_mut() else {
-            return;
-        };
-        if proc.built != built {
-            return;
-        }
-        if proc.in_flight_spawns[file] == 0 {
-            if let Some(obs_step) = observed {
-                proc.witnessed[file] = proc.witnessed[file].max(obs_step);
-            }
-        } else if let Some(obs_step) = observed {
-            proc.overlap_min[file] =
-                Some(proc.overlap_min[file].map_or(obs_step, |m| m.min(obs_step)));
-        } else {
-            proc.tainted_overlap[file] = true;
+        // Each read uses its start floor. A late answer cannot lower the floor for new reads.
+        if let Some(step) = self.observed_step(read, started, answer)
+            && let Some(proc) = self.slots[slot].process.as_mut()
+            && proc.built == built
+        {
+            proc.witnessed[file] = proc.witnessed[file].max(step);
         }
     }
 
@@ -651,4 +611,52 @@ impl fmt::Display for FetchedBlocks<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self.0.iter()).finish()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn completed_read_advances_the_floor_before_join() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(1);
+        let mut run = ScenarioRun::start(&settings);
+        let read = ScenarioRead::new(0, None);
+        let write = |size| SharedOperation::WriteBehind {
+            file: 0,
+            size: Some(size),
+        };
+        run.carry_out(1, &write(64));
+        let source = run.remote.process_store();
+        let old = block_on(read.answer(&source));
+        run.slots[0].store.hold();
+        run.carry_out(
+            2,
+            &SharedOperation::Spawn {
+                process: 0,
+                read: read.clone(),
+            },
+        );
+        run.carry_out(3, &write(128));
+        let new = block_on(read.answer(&source));
+        run.check_answer(&read, 0, 0, 4, &new);
+        run.record_witnessed(0, 0, &read, 4, &new);
+
+        let floor = run.process(0).unwrap().witnessed[0];
+        let regression = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run.check_answer(&read, 0, floor, 5, &old);
+        }));
+        assert!(regression.is_err());
+        let earlier = &run.spawned[0];
+        let (earlier_built, earlier_started) = (earlier.built, earlier.started);
+        run.check_answer(
+            &read,
+            earlier_built,
+            earlier.witnessed,
+            earlier_started,
+            &old,
+        );
+        run.record_witnessed(0, earlier_built, &read, earlier_started, &old);
+        assert_eq!(run.process(0).unwrap().witnessed[0], 3);
+        run.join_spawned();
+        assert_eq!(run.process(0).unwrap().witnessed[0], 3);
+    });
 }
