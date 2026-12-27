@@ -1,12 +1,14 @@
 use std::io;
 use std::sync::PoisonError;
 
-use crate::cache::BLOCK_SIZE_U64;
-use crate::io::file_system::{FileIdentity, OpenFile};
+use super::disk_chunks::{DiskChunkWriter, DiskChunks, DiskStriping};
+use crate::cache::{BLOCK_SIZE_U64, ChunkId};
+use crate::io::file_system::OpenFile;
 #[cfg(all(unix, test))]
 use crate::io::sync::Arc;
 use crate::io::sync::Mutex;
-use crate::io::sync::atomic::{AtomicU64, Ordering};
+use crate::io::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64 as MaskWord, Ordering as MaskOrdering};
 
 #[cfg(all(unix, test))]
 type FreeSpaceProbeHook = Arc<dyn Fn() -> io::Result<u64> + Send + Sync>;
@@ -163,28 +165,39 @@ impl MonitoredDrive {
     }
 }
 
-/// Each distinct filesystem must have space for a block plus all outstanding batch reservations.
+struct FileExtents {
+    drive: usize,
+    /// Only in-place files track the largest page-aligned prefix written to each chunk.
+    lengths: Option<Box<[AtomicU32]>>,
+}
+
 pub(super) struct DriveHeadroom {
-    /// One entry per distinct underlying filesystem device (deduplicated via `FileIdentity::device`).
     drives: Vec<MonitoredDrive>,
-    /// Maps cache file index (`FilePosition::file()`) to its index in `drives`.
-    file_to_drive: Vec<usize>,
+    files: Vec<FileExtents>,
+    striping: DiskStriping,
     keep_free: u64,
+    /// Advisory only. The writer checks the exact chunk and length before each write.
+    max_overwrite: AtomicU32,
+    extent_words: AtomicUsize,
+    full_extents: Box<[MaskWord]>,
+    partial_extents: Box<[MaskWord]>,
 }
 
 impl DriveHeadroom {
     /// Kismet's rule: 64 MiB free, and twice the block a write may take.
     const KEEP_FREE: u64 = (64 << 20) + 2 * BLOCK_SIZE_U64;
 
-    pub(super) fn of(opened: &[OpenFile]) -> io::Result<Self> {
+    pub(super) fn of(
+        opened: &[OpenFile],
+        chunks_per_file: u32,
+        striping: DiskStriping,
+    ) -> io::Result<Self> {
         let mut drives = Vec::new();
         let mut drive_devices = Vec::new();
-        let mut file_to_drive = Vec::with_capacity(opened.len());
-
+        let mut files = Vec::with_capacity(opened.len());
         for file in opened {
-            let device = file.identity().ok().map(FileIdentity::device);
-            let drive_idx = if let Some(dev) = device
-                && let Some(existing) = drive_devices.iter().position(|&d| d == Some(dev))
+            let device = file.identity()?.device();
+            let drive_idx = if let Some(existing) = drive_devices.iter().position(|&d| d == device)
             {
                 existing
             } else {
@@ -193,13 +206,24 @@ impl DriveHeadroom {
                 drive_devices.push(device);
                 idx
             };
-            file_to_drive.push(drive_idx);
+            files.push(FileExtents {
+                drive: drive_idx,
+                lengths: (!file.overwrites_allocate_blocks())
+                    .then(|| (0..chunks_per_file).map(|_| AtomicU32::new(0)).collect()),
+            });
         }
+        let words = (striping.chunk_count() as usize).div_ceil(u64::BITS as usize);
+        let mask = || (0..words).map(|_| MaskWord::new(0)).collect();
 
         Ok(Self {
             drives,
-            file_to_drive,
+            files,
+            striping,
             keep_free: Self::KEEP_FREE,
+            max_overwrite: AtomicU32::new(0),
+            extent_words: AtomicUsize::new(0),
+            full_extents: mask(),
+            partial_extents: mask(),
         })
     }
 
@@ -208,67 +232,169 @@ impl DriveHeadroom {
         self.keep_free = keep_free;
     }
 
-    pub(super) fn has_free_space(&self) -> bool {
-        self.drives
-            .iter()
-            .all(|drive| drive.has_free_space(self.keep_free))
+    fn extent(&self, chunk: ChunkId) -> (usize, Option<&AtomicU32>) {
+        let (file_idx, slot_idx) = self.striping.file_and_slot(chunk);
+        let file = &self.files[file_idx];
+        let extent = file.lengths.as_ref().map(|lengths| &lengths[slot_idx]);
+        (file.drive, extent)
+    }
+
+    fn has_extent(&self, chunk: ChunkId, len: u32) -> bool {
+        let (_, extent) = self.extent(chunk);
+        extent.is_some_and(|bytes| bytes.load(Ordering::Relaxed) >= len)
+    }
+
+    pub(super) fn record_write(&self, chunk: ChunkId, len: u32) {
+        let (_, Some(extent)) = self.extent(chunk) else {
+            return;
+        };
+        if extent.load(Ordering::Relaxed) >= len {
+            return;
+        }
+        let prev = extent.fetch_max(len, Ordering::Relaxed);
+        if len <= prev {
+            return;
+        }
+        let index = chunk.index() as usize;
+        let word = index / u64::BITS as usize;
+        let bit = 1u64 << (index % u64::BITS as usize);
+        if len >= BLOCK_SIZE_U64 as u32 {
+            if prev > 0 {
+                self.partial_extents[word].fetch_and(!bit, MaskOrdering::Relaxed);
+            }
+            self.full_extents[word].fetch_or(bit, MaskOrdering::Release);
+        } else if prev == 0 {
+            self.partial_extents[word].fetch_or(bit, MaskOrdering::Release);
+        }
+        self.extent_words.fetch_max(word + 1, Ordering::Release);
+        self.max_overwrite.fetch_max(len, Ordering::Release);
+    }
+
+    pub(super) fn can_take(&self, len: u32) -> bool {
+        self.max_overwrite.load(Ordering::Acquire) >= len
+            || self
+                .drives
+                .iter()
+                .all(|drive| drive.has_free_space(self.keep_free))
     }
 
     pub(super) fn begin_batch(&self) -> HeadroomBatch<'_> {
         HeadroomBatch {
             headroom: self,
-            remaining_per_drive: None,
-            reserved_per_drive: vec![0; self.drives.len()],
+            budgets: Vec::new(),
+            miss_state: None,
             writes_submitted: false,
         }
     }
 }
 
-/// RAII reservation guard for the single `DiskWriter`'s active write batch: samples `fstatvfs` at
-/// most once per distinct drive into batch-local `remaining_per_drive`, reserves `BLOCK_SIZE_U64`
-/// per admitted chunk without re-reading shared atomics mid-batch, and releases every reservation
-/// on completion, abort, or unwind.
+struct DriveBudget {
+    remaining: Option<u64>,
+    reserved: u64,
+}
+
+/// The writer samples each drive once, before the first allocation decision.
 pub(super) struct HeadroomBatch<'a> {
     headroom: &'a DriveHeadroom,
-    remaining_per_drive: Option<Vec<Option<u64>>>,
-    reserved_per_drive: Vec<u64>,
+    budgets: Vec<DriveBudget>,
+    /// `(free_count_at_miss, min_failed_len)`: no chunk can become free without raising `free_count`.
+    miss_state: Option<(u32, u32)>,
     writes_submitted: bool,
 }
 
-impl HeadroomBatch<'_> {
-    fn ensure_sampled(&mut self) -> &mut [Option<u64>] {
-        let headroom = self.headroom;
-        self.remaining_per_drive.get_or_insert_with(|| {
-            headroom
+impl<'a> HeadroomBatch<'a> {
+    pub(super) fn can_allocate(&mut self) -> bool {
+        if self.budgets.is_empty() {
+            self.budgets = self
+                .headroom
                 .drives
                 .iter()
-                .map(MonitoredDrive::sample_for_batch)
-                .collect()
+                .map(|drive| DriveBudget {
+                    remaining: drive.sample_for_batch(),
+                    reserved: 0,
+                })
+                .collect();
+        }
+        self.budgets.iter().all(|budget| {
+            budget
+                .remaining
+                .is_some_and(|bytes| bytes >= self.headroom.keep_free)
         })
     }
 
-    pub(super) fn has_free_space(&mut self) -> bool {
-        let keep_free = self.headroom.keep_free;
-        self.ensure_sampled()
-            .iter()
-            .all(|&free| free.is_some_and(|bytes| bytes >= keep_free))
+    fn max_overwrite(&self) -> u32 {
+        self.headroom.max_overwrite.load(Ordering::Acquire)
     }
 
-    pub(super) fn try_reserve(&mut self, file_idx: u32) -> bool {
-        let Some(&drive_idx) = self.headroom.file_to_drive.get(file_idx as usize) else {
-            return false;
-        };
-        let keep_free = self.headroom.keep_free;
-        let Some(remaining) = self.ensure_sampled()[drive_idx].as_mut() else {
-            return false;
-        };
-        if *remaining < keep_free {
-            return false;
+    pub(super) fn can_place(&mut self, len: u32) -> bool {
+        self.can_allocate() || self.max_overwrite() >= len
+    }
+
+    pub(super) fn can_write(&mut self, chunk: ChunkId, len: u32) -> bool {
+        self.headroom.has_extent(chunk, len) || self.can_allocate()
+    }
+
+    pub(super) fn allocate_free(
+        &mut self,
+        chunks: &'a DiskChunks,
+        len: u32,
+    ) -> Option<DiskChunkWriter<'a>> {
+        if self.can_allocate() {
+            return chunks.allocate();
         }
-        *remaining = remaining.saturating_sub(BLOCK_SIZE_U64);
-        self.headroom.drives[drive_idx].record_reserve(BLOCK_SIZE_U64);
-        self.reserved_per_drive[drive_idx] += BLOCK_SIZE_U64;
-        true
+        if self.max_overwrite() < len {
+            return None;
+        }
+        let skip = self
+            .miss_state
+            .and_then(|(free_at_miss, min_len)| (len >= min_len).then_some(free_at_miss));
+        let words = self.headroom.extent_words.load(Ordering::Acquire);
+        let note_hit = |miss: &mut Option<(u32, u32)>| {
+            if let Some((free_at_miss, _)) = miss {
+                *free_at_miss = free_at_miss.saturating_sub(1);
+            }
+        };
+        let free_count =
+            match chunks.allocate_masked(skip, &self.headroom.full_extents, words, |_| true) {
+                Ok(writer) => {
+                    note_hit(&mut self.miss_state);
+                    return Some(writer);
+                }
+                Err(free_count) if len >= BLOCK_SIZE_U64 as u32 => free_count,
+                Err(_) => match chunks.allocate_masked(
+                    skip,
+                    &self.headroom.partial_extents,
+                    words,
+                    |chunk| self.headroom.has_extent(chunk, len),
+                ) {
+                    Ok(writer) => {
+                        note_hit(&mut self.miss_state);
+                        return Some(writer);
+                    }
+                    Err(free_count) => free_count,
+                },
+            };
+        self.miss_state = Some(match self.miss_state {
+            Some((prev_free, prev_len)) if prev_free == free_count => {
+                (free_count, prev_len.min(len))
+            }
+            _ => (free_count, len),
+        });
+        None
+    }
+
+    pub(super) fn reserve_selected_chunk(&mut self, chunk: ChunkId, len: u32) {
+        let (drive, extent) = self.headroom.extent(chunk);
+        if extent.is_some_and(|bytes| bytes.load(Ordering::Relaxed) >= len) {
+            return;
+        }
+        assert!(self.can_allocate());
+        let budget = &mut self.budgets[drive];
+        budget.remaining = budget
+            .remaining
+            .map(|free| free.saturating_sub(BLOCK_SIZE_U64));
+        budget.reserved += BLOCK_SIZE_U64;
+        self.headroom.drives[drive].record_reserve(BLOCK_SIZE_U64);
     }
 
     pub(super) fn mark_writes_submitted(&mut self) {
@@ -278,8 +404,8 @@ impl HeadroomBatch<'_> {
 
 impl Drop for HeadroomBatch<'_> {
     fn drop(&mut self) {
-        for (drive, &bytes) in self.headroom.drives.iter().zip(&self.reserved_per_drive) {
-            drive.release(bytes, self.writes_submitted);
+        for (drive, budget) in self.headroom.drives.iter().zip(&self.budgets) {
+            drive.release(budget.reserved, self.writes_submitted);
         }
     }
 }
@@ -301,9 +427,10 @@ mod tests {
         let file_a = fs.open_cache_file(&path_a, false).unwrap();
         let file_b = fs.open_cache_file(&path_b, false).unwrap();
 
-        let mut headroom = DriveHeadroom::of(&[file_a, file_b]).unwrap();
+        let striping = DiskStriping::new(std::num::NonZeroU32::new(2).unwrap(), 8).unwrap();
+        let mut headroom = DriveHeadroom::of(&[file_a, file_b], 8, striping).unwrap();
         assert_eq!(headroom.drives.len(), 1);
-        assert_eq!(headroom.file_to_drive, [0, 0]);
+        assert!(headroom.files.iter().all(|file| file.drive == 0));
 
         // Tight 66 MiB drive: block 0 on file 0 reserves 1 MiB, block 1 on sibling file 1 declines.
         let simulated_disk = Arc::new(AtomicU64::new(DriveHeadroom::KEEP_FREE));
@@ -313,8 +440,10 @@ mod tests {
         })));
 
         let mut batch = headroom.begin_batch();
-        assert!(batch.has_free_space() && batch.try_reserve(0));
-        assert!(!batch.has_free_space() && !batch.try_reserve(1));
+        let len = BLOCK_SIZE_U64 as u32;
+        assert!(batch.can_write(ChunkId::new(0), len));
+        batch.reserve_selected_chunk(ChunkId::new(0), len);
+        assert!(!batch.can_write(ChunkId::new(1), len));
         assert_eq!(
             headroom.drives[0].state.lock().unwrap().reserved_bytes,
             BLOCK_SIZE_U64
@@ -329,7 +458,7 @@ mod tests {
         );
 
         let mut submitted = headroom.begin_batch();
-        assert!(submitted.try_reserve(0));
+        submitted.reserve_selected_chunk(ChunkId::new(0), len);
         submitted.mark_writes_submitted();
         drop(submitted);
         assert_eq!(headroom.drives[0].state.lock().unwrap().reserved_bytes, 0);
@@ -343,7 +472,7 @@ mod tests {
         // Ample free space: 16 admission checks + 16-block batch perform at most 1 fstatvfs probe.
         headroom.drives[0].set_probe_hook(None);
         headroom.keep_free = 0;
-        assert!(headroom.has_free_space());
+        assert!(headroom.can_take(len));
         if headroom.drives[0]
             .advisory_available
             .load(Ordering::Acquire)
@@ -351,12 +480,12 @@ mod tests {
         {
             let before = headroom.drives[0].probe_count.load(Ordering::Relaxed);
             for _ in 0..16 {
-                assert!(headroom.has_free_space());
+                assert!(headroom.can_take(len));
             }
             let mut ample = headroom.begin_batch();
             for i in 0..16u32 {
-                assert!(ample.has_free_space() && ample.try_reserve(i % 2));
-                assert!(headroom.has_free_space());
+                ample.reserve_selected_chunk(ChunkId::new(i % 2), len);
+                assert!(headroom.can_take(len));
             }
             assert_eq!(
                 headroom.drives[0].probe_count.load(Ordering::Relaxed),
@@ -364,6 +493,93 @@ mod tests {
             );
             drop(ample);
             assert_eq!(headroom.drives[0].state.lock().unwrap().reserved_bytes, 0);
+        }
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn only_materialized_pages_on_in_place_files_skip_the_reserve() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = FileSystem::default()
+            .open_cache_file(&dir.path().join("cache"), false)
+            .unwrap();
+        let striping = DiskStriping::new(std::num::NonZeroU32::MIN, 2).unwrap();
+        let mut headroom = DriveHeadroom::of(&[file], 2, striping).unwrap();
+        headroom.drives[0].set_probe_hook(Some(Arc::new(|| Ok(0))));
+        let chunk = ChunkId::new(0);
+        let page = crate::PAGE_SIZE as u32;
+        headroom.files[0].lengths = None;
+        headroom.record_write(chunk, page);
+        assert!(!headroom.begin_batch().can_write(chunk, page));
+        headroom.files[0].lengths = Some((0..2).map(|_| AtomicU32::new(0)).collect());
+        headroom.record_write(chunk, 2 * page);
+        headroom.record_write(chunk, page);
+        assert!(headroom.can_take(2 * page));
+        assert!(!headroom.can_take(3 * page));
+        let mut batch = headroom.begin_batch();
+        assert_eq!(batch.max_overwrite(), 2 * page);
+        assert!(batch.can_write(chunk, 2 * page));
+        batch.reserve_selected_chunk(chunk, 2 * page);
+        assert!(!batch.can_write(chunk, 3 * page));
+        assert!(!batch.can_write(ChunkId::new(1), page));
+        assert_eq!(headroom.drives[0].lock_state().reserved_bytes, 0);
+    }
+
+    #[cfg(all(feature = "simulation", not(feature = "shuttle")))]
+    #[test]
+    fn simulated_overwrite_preserves_the_reserve_after_the_last_sparse_write() {
+        use crate::policy::{Admit, FixedPlacementPolicy};
+        use crate::{RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
+        use bytes::Bytes;
+
+        #[derive(Debug)]
+        struct Source;
+
+        #[async_trait::async_trait]
+        impl RemoteStorage for Source {
+            async fn get(
+                &self,
+                path: &str,
+                _: Option<&str>,
+                range: std::ops::Range<u64>,
+            ) -> RemoteResult<RemoteByteStream> {
+                let bytes =
+                    Bytes::from(vec![path.as_bytes()[0]; (range.end - range.start) as usize]);
+                Ok(Box::pin(futures_util::stream::once(async { Ok(bytes) })))
+            }
+        }
+
+        for (chunks, fail_first) in [(1, false), (2, false), (1, true)] {
+            let sim = crate::sim::Simulation::new(15);
+            let cache = RemoteCache::builder(Arc::new(Source))
+                .with_memory_capacity(BLOCK_SIZE_U64)
+                .with_disk_file("cache", chunks * BLOCK_SIZE_U64)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .with_simulation(&sim)
+                .build()
+                .unwrap();
+            sim.set_free_space(Some(DriveHeadroom::KEEP_FREE));
+            pollster::block_on(async {
+                if fail_first {
+                    sim.fail_next_chunk_write(io::ErrorKind::Other);
+                }
+                let constrained = DriveHeadroom::KEEP_FREE - BLOCK_SIZE_U64;
+                for path in ["a", "b", "b"] {
+                    let file = cache.open(path, Some("v1".into()), BLOCK_SIZE_U64);
+                    let bytes = file.read(0..BLOCK_SIZE_U64, None).await.unwrap();
+                    assert!(bytes.iter().all(|&byte| byte == path.as_bytes()[0]));
+                    if fail_first && path == "a" {
+                        assert_eq!(sim.free_space(), Some(DriveHeadroom::KEEP_FREE));
+                        sim.set_free_space(Some(constrained));
+                    }
+                    assert_eq!(sim.free_space(), Some(constrained));
+                }
+                cache.shutdown().await.unwrap();
+            });
+            // A sparse neighbor does not prevent reuse. A failed write leaves no extent.
+            let reused = !fail_first;
+            assert_eq!(sim.io_stats().chunk_reads(), u64::from(reused));
+            assert_eq!(sim.io_stats().chunk_writes(), 1 + u64::from(reused));
         }
     }
 
@@ -381,7 +597,8 @@ mod tests {
             let path = Path::new("mc23.cache");
 
             let file = fs.open_cache_file(path, false).unwrap();
-            let headroom = Arc::new(DriveHeadroom::of(&[file]).unwrap());
+            let striping = DiskStriping::new(std::num::NonZeroU32::MIN, 4).unwrap();
+            let headroom = Arc::new(DriveHeadroom::of(&[file], 4, striping).unwrap());
 
             // Start at 68 MiB (`KEEP_FREE + 2 MiB`): exactly 3 blocks can be admitted before
             // hitting 65 MiB (< KEEP_FREE = 66 MiB), or 2 blocks down to 66 MiB followed by 1 more.
@@ -408,7 +625,7 @@ mod tests {
             })));
 
             let reader_headroom = Arc::clone(&headroom);
-            let reader = thread::spawn(move || reader_headroom.has_free_space());
+            let reader = thread::spawn(move || reader_headroom.can_take(BLOCK_SIZE_U64 as u32));
 
             // 1. Reader samples `67 MiB` and pauses before storing.
             assert_eq!(sampled_rx.recv().unwrap(), initial_free);
@@ -417,9 +634,9 @@ mod tests {
             //    and releases reservations (`consume_cached = true`), leaving 65 MiB (< 66 MiB).
             {
                 let mut batch1 = headroom.begin_batch();
-                assert!(batch1.try_reserve(0));
-                assert!(batch1.try_reserve(0));
-                assert!(!batch1.try_reserve(0));
+                batch1.reserve_selected_chunk(ChunkId::new(0), BLOCK_SIZE_U64 as u32);
+                batch1.reserve_selected_chunk(ChunkId::new(0), BLOCK_SIZE_U64 as u32);
+                assert!(!batch1.can_write(ChunkId::new(0), BLOCK_SIZE_U64 as u32));
                 physical_free.fetch_sub(2 * BLOCK_SIZE_U64, Ordering::AcqRel);
                 batch1.mark_writes_submitted();
             }
@@ -435,7 +652,7 @@ mod tests {
             // 3. Writer begins Batch 2 (samples 65 MiB < 66 MiB), then stalled reader wakes up and
             //    attempts to store its stale 67 MiB sample.
             let mut batch2 = headroom.begin_batch();
-            assert!(!batch2.has_free_space());
+            assert!(!batch2.can_allocate());
             resume_tx.send(()).unwrap();
             assert!(
                 !reader.join().unwrap(),
@@ -450,12 +667,95 @@ mod tests {
                     .load(Ordering::Acquire),
                 post_batch1
             );
-            assert!(!batch2.try_reserve(0));
+            assert!(!batch2.can_write(ChunkId::new(0), BLOCK_SIZE_U64 as u32));
             drop(batch2);
 
             let mut batch3 = headroom.begin_batch();
-            assert!(!batch3.has_free_space());
-            assert!(!batch3.try_reserve(0));
+            assert!(!batch3.can_allocate());
+            assert!(!batch3.can_write(ChunkId::new(0), BLOCK_SIZE_U64 as u32));
         });
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn masked_low_space_allocation_skips_full_tiers_and_handles_mixed_cow_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_inplace = FileSystem::default()
+            .open_cache_file(&dir.path().join("inplace"), false)
+            .unwrap();
+        let file_cow = FileSystem::default()
+            .open_cache_file(&dir.path().join("cow"), false)
+            .unwrap();
+        let count = std::num::NonZeroU32::new(2).unwrap();
+        let per_file = 64u32;
+        let striping = DiskStriping::new(count, per_file).unwrap();
+        let chunks = DiskChunks::new(count, per_file).unwrap();
+        let mut headroom =
+            DriveHeadroom::of(&[file_inplace, file_cow], per_file, striping).unwrap();
+        for drive in &headroom.drives {
+            drive.set_probe_hook(Some(Arc::new(|| Ok(0))));
+        }
+        // File 0 (even chunks) tracks in-place extents; file 1 (odd chunks) models CoW.
+        headroom.files[0].lengths = Some((0..per_file).map(|_| AtomicU32::new(0)).collect());
+        headroom.files[1].lengths = None;
+
+        let full = BLOCK_SIZE_U64 as u32;
+        let page = crate::PAGE_SIZE as u32;
+
+        // Materialize all even chunks (full) except chunk 2 (short page), and lease every chunk.
+        let mut leases: Vec<Option<DiskChunkWriter<'_>>> = (0..chunks.chunk_count())
+            .map(|_| Some(chunks.allocate().unwrap()))
+            .collect();
+        for idx in (0..chunks.chunk_count()).step_by(2) {
+            let len = if idx == 2 { page } else { full };
+            headroom.record_write(ChunkId::new(idx), len);
+        }
+
+        // 1. Full tier (`free_count == 0`): `allocate_masked` exits immediately without visiting
+        //    the mask or calling `accept`.
+        assert!(
+            chunks
+                .allocate_masked(
+                    None,
+                    &headroom.full_extents,
+                    headroom.extent_words.load(Ordering::Acquire),
+                    |_| panic!("must not visit when no chunk is free"),
+                )
+                .is_err_and(|free| free == 0)
+        );
+        let mut batch = headroom.begin_batch();
+        assert!(batch.allocate_free(&chunks, full).is_none());
+
+        // 2. Freeing only the short chunk (chunk 2) still returns `None` for full-block moves,
+        //    caches `(free_count = 1, 1 MiB)` so repeated full moves skip scanning, yet still
+        //    allocates chunk 2 for a 1-page move on the mixed in-place + CoW tier!
+        let _ = leases[2].take();
+        assert!(batch.allocate_free(&chunks, full).is_none());
+        assert_eq!(batch.miss_state, Some((1, full)));
+        assert!(
+            chunks
+                .allocate_masked(
+                    Some(1),
+                    &headroom.full_extents,
+                    headroom.extent_words.load(Ordering::Acquire),
+                    |_| panic!("must skip scan when free_count <= skip_if_free_at_most"),
+                )
+                .is_err_and(|free| free == 1)
+        );
+        let short_writer = batch
+            .allocate_free(&chunks, page)
+            .expect("mixed tier must find free in-place extent");
+        assert_eq!(short_writer.chunk(), ChunkId::new(2));
+        assert_eq!(batch.miss_state, Some((0, full)));
+
+        // 3. Freeing an in-place full chunk (chunk 4) alongside a free CoW chunk (chunk 5)
+        //    selects only the materialized in-place chunk 4.
+        let _ = leases[5].take();
+        let _ = leases[4].take();
+        let full_writer = batch
+            .allocate_free(&chunks, full)
+            .expect("must find free full extent");
+        assert_eq!(full_writer.chunk(), ChunkId::new(4));
+        drop((short_writer, full_writer, leases));
     }
 }

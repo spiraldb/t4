@@ -742,6 +742,10 @@ impl OpenFile {
         Some(self.0.file_system.disk().inode(self.0.inode).created)
     }
 
+    pub(crate) fn overwrites_allocate_blocks(&self) -> bool {
+        false
+    }
+
     pub(crate) fn free_bytes(&self) -> io::Result<u64> {
         let disk = self.0.file_system.disk();
         let device = disk.inode(self.0.inode).device;

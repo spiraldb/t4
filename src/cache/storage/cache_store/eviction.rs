@@ -8,7 +8,7 @@ use crate::cache::storage::memory::{MemoryChunkReader, MemoryChunkWriter};
 use crate::io::error::Result;
 
 #[cfg(all(test, feature = "shuttle"))]
-use crate::cache::{ChunkId, storage::disk::DiskChunkWriter};
+use crate::cache::ChunkId;
 
 use super::Tiers;
 use super::disk_writer::VictimEnqueue;
@@ -71,16 +71,6 @@ impl Drop for PickedVictims<'_> {
 }
 
 impl Tiers {
-    /// Evicts nothing if the tier takes no block: a freed chunk keeps its room in the file.
-    #[cfg(all(test, feature = "shuttle"))]
-    pub(super) fn allocate_disk(&self) -> Option<DiskChunkWriter<'_>> {
-        let files = &self.disk.as_ref()?.files;
-        if !files.takes_a_block() {
-            return None;
-        }
-        self.allocate_disk_chunk(files)
-    }
-
     #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn evict_from_disk(&self, chunk: ChunkId) -> bool {
         let Some(victim) = self.disk().files.pin_chunk_for_eviction(chunk) else {
@@ -119,11 +109,11 @@ impl Tiers {
         writer
     }
 
-    /// Checks that the disk tier exists, is open, and every drive retains headroom for a block.
-    pub(super) fn takes_disk_block(&self) -> bool {
+    /// Checks that the disk tier exists, is open, and can take or overwrite `len` bytes.
+    pub(super) fn takes_disk_block(&self, len: u32) -> bool {
         self.disk
             .as_ref()
-            .is_some_and(|disk| disk.files.takes_a_block())
+            .is_some_and(|disk| disk.files.takes_a_block(len))
     }
 
     /// Retry if this round freed a chunk or found only stale policy bits.
@@ -139,8 +129,9 @@ impl Tiers {
             let Some(held) = self.memory.pin_for_eviction(selection.chunk()) else {
                 continue;
             };
+            let len = held.write_len();
             let victim = victims.memory.victim(held.chunk(), held.block());
-            if disk.files.takes_a_block()
+            if disk.files.takes_a_block(len)
                 && disk
                     .files
                     .can_persist_version(&self.paths, held.block().file_version())
@@ -151,7 +142,7 @@ impl Tiers {
                         victim.resolved();
                         continue;
                     }
-                    VictimEnqueue::Full if disk.files.takes_a_block() => {
+                    VictimEnqueue::Full if disk.files.takes_a_block(len) => {
                         returned_full = true;
                         victim.keep_in_memory();
                         continue;

@@ -149,6 +149,7 @@ cfg_if::cfg_if! {
                     pub(crate) fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
                     pub(crate) fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize>;
                     pub(crate) fn append(&self, bytes: &[u8]) -> io::Result<()>;
+                    pub(crate) fn overwrites_allocate_blocks(&self) -> bool;
                     pub(crate) fn free_bytes(&self) -> io::Result<u64>;
                     pub(crate) fn try_clone(&self) -> io::Result<Self> => open_file;
                     #[cfg(unix)]

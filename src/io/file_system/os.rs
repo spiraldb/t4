@@ -265,6 +265,20 @@ impl OpenFile {
         (&self.file).write_all(bytes)
     }
 
+    /// Unknown or copy-on-write filesystems keep the full reservation for each overwrite.
+    pub(crate) fn overwrites_allocate_blocks(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = rustix::fs::fstatfs(&self.file) {
+            const EXT4_SUPER_MAGIC: i128 = 0xef53;
+            const XFS_SUPER_MAGIC: i128 = 0x5846_5342;
+            let fs_type = i128::from(stat.f_type);
+            return fs_type != EXT4_SUPER_MAGIC
+                && fs_type != XFS_SUPER_MAGIC
+                && fs_type != i128::from(libc::TMPFS_MAGIC);
+        }
+        true
+    }
+
     /// What the file's drive has free for a writer that isn't root.
     #[cfg(unix)]
     pub(crate) fn free_bytes(&self) -> io::Result<u64> {

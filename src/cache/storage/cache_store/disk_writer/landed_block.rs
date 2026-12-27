@@ -56,6 +56,10 @@ impl LandedBlock {
         self.block
     }
 
+    pub(in crate::cache::storage::cache_store) fn write_len(&self) -> u32 {
+        self.pages.get()
+    }
+
     /// Its pages, for the write, kept alive along with `with` until the write lets go.
     pub(in crate::cache) fn write_buffer(&self, with: impl Any + Send + Sync) -> AlignedBuf {
         let start =
