@@ -122,11 +122,7 @@ impl<'c> ClientReads<'c> {
                     }),
                     ..ReadFrames::default()
                 }));
-                let wait_deadline = self
-                    .cache
-                    .in_flight_wait_timeout()
-                    .is_some()
-                    .then(|| Rc::new(WaitDeadline::default()));
+                let wait_deadline = self.cache.new_wait_deadline().map(Rc::new);
                 let end = std::sync::Arc::new(ReadEnd {
                     read,
                     outbox: self.outbox.clone(),
@@ -234,25 +230,19 @@ impl<'c> ClientReads<'c> {
         frames >= Self::MAX_QUEUED_INBOX_FRAMES / 2 || bytes >= Self::MAX_QUEUED_INBOX_BYTES / 2
     }
 
+    fn wait_deadlines(&self) -> impl Iterator<Item = &WaitDeadline> {
+        self.reads
+            .values()
+            .filter_map(|inbox| inbox.wait_deadline.as_deref())
+    }
+
     pub(super) fn run(&mut self, cx: &mut Context<'_>) {
-        if self.cache.in_flight_wait_timeout().is_some() {
-            let now = self.cache.clock().now();
-            for inbox in self.reads.values() {
-                if let Some(deadline) = &inbox.wait_deadline {
-                    deadline.wake_if_due(now);
-                }
-            }
-        }
+        self.cache.wake_due_wait_deadlines(self.wait_deadlines());
         while let Poll::Ready(Some(_)) = self.tasks.poll_next_unpin(cx) {}
     }
 
     pub(super) fn next_wait_timeout(&self) -> Option<Duration> {
-        self.cache.in_flight_wait_timeout()?;
-        let now = self.cache.clock().now();
-        self.reads
-            .values()
-            .filter_map(|inbox| inbox.wait_deadline.as_ref()?.remaining(now))
-            .min()
+        self.cache.next_wait_timeout(self.wait_deadlines())
     }
 
     pub(super) fn take_outgoing(&self) -> Result<Vec<OwnerFrame>> {
