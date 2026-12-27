@@ -1219,4 +1219,74 @@ mod tests {
             assert_eq!(pool.free_count(), pool.chunk_count());
         });
     }
+
+    #[cfg(not(any(loom, feature = "shuttle")))]
+    #[test]
+    fn miri_concurrent_striped_memory_slice_drop_and_eviction_drain() {
+        const ROUNDS: u32 = if cfg!(miri) { 16 } else { 256 };
+        let pool = pool(2);
+        for round in 0..ROUNDS {
+            let block = BlockKey::new(FileVersionId::new(7), round);
+            let mut writer = pool.allocate().unwrap();
+            let expected = round.to_le_bytes();
+            writer.bytes_mut()[..4].copy_from_slice(&expected);
+            let reader = writer.publish(block);
+            let chunk = reader.chunk();
+            // The first slice warms the chunk. Independent hits then share one striped hold.
+            drop(reader.try_into_bytes(0..4).ok().unwrap());
+            let pin = |stripe| {
+                pool.read_from_table_on_stripe(chunk, block, stripe)
+                    .unwrap()
+                    .try_into_bytes(0..4)
+                    .ok()
+                    .unwrap()
+            };
+            let first = pin(0);
+            let victim = pool.pin_for_eviction(chunk).unwrap();
+            let gate = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let gate = &gate;
+                scope.spawn(move || {
+                    // Race both a same-stripe decrement and a separate stripe's drain.
+                    let second = pin((round % 2) as u8);
+                    let clone = second.clone();
+                    drop(second);
+                    gate.wait();
+                    assert_eq!(&clone[..], &expected);
+                    drop(clone);
+                });
+                gate.wait();
+                assert!(victim.unpublish());
+                drop(victim);
+                assert_eq!(pool.free_count(), 1);
+                assert_eq!(&first[..], &expected);
+                drop(first);
+            });
+            assert_eq!(pool.caller_pinned_chunks(), 0);
+            assert_eq!(pool.free_count(), 2);
+        }
+
+        // Race the last slice against pool teardown, then force it to outlive the pool.
+        for after_drop in [false, true] {
+            let (pool, _, _, last) = striped_chunk();
+            let inner = Arc::downgrade(&pool.inner);
+            let gate = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    gate.wait();
+                    assert_eq!(&last[..], &[77]);
+                    drop(last);
+                });
+                if after_drop {
+                    drop(pool);
+                    assert_eq!(inner.strong_count(), 1);
+                    gate.wait();
+                } else {
+                    gate.wait();
+                    drop(pool);
+                }
+            });
+            assert!(inner.upgrade().is_none());
+        }
+    }
 }
