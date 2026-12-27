@@ -321,7 +321,7 @@ struct ClientSession {
 
 impl ClientSession {
     /// Inline `Land` frames chunk at `BLOCK_SIZE` (1 MiB), and control frames are a few KiB.
-    const MOST_CLIENT_FRAME_BYTES: u64 = 4 << 20;
+    const MOST_CLIENT_FRAME_BYTES: u64 = ClientFrame::MAX_BODY_BYTES;
 
     fn run(self) {
         // Shut it however the session ended: the listener's handle would keep it open.

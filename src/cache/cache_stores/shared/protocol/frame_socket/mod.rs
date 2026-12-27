@@ -230,36 +230,22 @@ impl FrameSender {
         self.queue.state().close(&self.queue);
     }
 
-    /// A frame takes a few µs to send: an owner not reading for this long is busy, or stuck.
-    pub(in crate::cache::cache_stores::shared) const SEND_WAIT: Duration =
-        Duration::from_micros(200);
     const MAX_QUEUED_FRAMES: usize = 4096;
     const MAX_QUEUED_BYTES: usize = 32 << 20;
 
-    pub(in crate::cache::cache_stores::shared) fn start(
-        socket: FrameSocket,
-        wait: Duration,
-    ) -> io::Result<Self> {
-        Self::start_with_limits(
-            socket,
-            wait,
-            Self::MAX_QUEUED_FRAMES,
-            Self::MAX_QUEUED_BYTES,
-        )
+    pub(in crate::cache::cache_stores::shared) fn start(socket: FrameSocket) -> io::Result<Self> {
+        Self::start_with_limits(socket, Self::MAX_QUEUED_FRAMES, Self::MAX_QUEUED_BYTES)
     }
 
     fn start_with_limits(
         socket: FrameSocket,
-        wait: Duration,
         max_frames: usize,
         max_bytes: usize,
     ) -> io::Result<Self> {
-        #[cfg(target_vendor = "apple")]
-        socket.set_write_timeout(Some(wait))?;
-        #[cfg(not(target_vendor = "apple"))]
-        let _ = wait;
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         let (socket, wake) = {
+            #[cfg(target_vendor = "apple")]
+            socket.start_client_io()?;
             let (wake, bell) = super::ShutdownWake::pair()?;
             (socket.with_shutdown_bell(Arc::new(bell)), wake)
         };
@@ -674,13 +660,8 @@ mod tests {
                 #[cfg(feature = "shuttle")]
                 let (sender_sock, receiver_sock) = FrameSocket::pair().unwrap();
 
-                let sender = FrameSender::start_with_limits(
-                    sender_sock,
-                    FrameSender::SEND_WAIT,
-                    max_frames,
-                    max_bytes,
-                )
-                .unwrap();
+                let sender =
+                    FrameSender::start_with_limits(sender_sock, max_frames, max_bytes).unwrap();
                 let frame = vec![0xAB; payload_len];
                 for _ in 0..sends {
                     sender.send(vec![frame.clone()]);
@@ -706,6 +687,49 @@ mod tests {
                 drop(sender);
             }
         });
+    }
+
+    #[cfg(all(target_vendor = "apple", not(feature = "shuttle")))]
+    #[test]
+    fn apple_client_hands_off_partial_and_blocked_writes_without_a_socket_wait() {
+        use std::time::Instant;
+
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let socket = FrameSocket::new(client).unwrap();
+        let mut reader = FrameReceiver::new(socket.try_clone().unwrap());
+        let sender = FrameSender::start(socket).unwrap();
+        sender.share_shutdown_and_relay(&mut reader);
+        assert!(
+            rustix::fs::fcntl_getfl(&reader.socket)
+                .unwrap()
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+
+        let payload = vec![1; 2 << 20];
+        let start = Instant::now();
+        let sent = sender.queue.socket.send_some(&[&payload]).unwrap();
+        assert!(sent > 0 && sent < payload.len());
+        assert_eq!(
+            sender.queue.socket.send_some(&[b"x"]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        sender.send(vec![vec![2; 8192]]);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < FrameSocket::RECHECK / 2,
+            "inline writes took {elapsed:?}"
+        );
+        assert!(sender.queue.state().has_pending_frames());
+
+        // Drain the queued suffix and exercise the reader on the same file description.
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut received = vec![0; sent + 8192];
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(received[..sent], payload[..sent]);
+        assert_eq!(received[sent..], [2; 8192]);
+        peer.write_all(&1u64.to_le_bytes()).unwrap();
+        peer.write_all(b"x").unwrap();
+        assert_eq!(reader.receive(1).unwrap().unwrap(), &b"x"[..]);
     }
 
     #[cfg(not(feature = "shuttle"))]
@@ -832,13 +856,9 @@ mod tests {
 
         for overflow in [true, false] {
             let (socket, stalled_peer) = UnixStream::pair().unwrap();
-            let sender = FrameSender::start_with_limits(
-                FrameSocket::new(socket).unwrap(),
-                FrameSender::SEND_WAIT,
-                4,
-                4 << 20,
-            )
-            .unwrap();
+            let sender =
+                FrameSender::start_with_limits(FrameSocket::new(socket).unwrap(), 4, 4 << 20)
+                    .unwrap();
             sender.send(vec![vec![1; 4 << 20]]);
             let deadline = Instant::now() + Duration::from_secs(2);
             while !sender.queue.state().writing {
@@ -899,8 +919,7 @@ mod tests {
                 };
                 #[cfg(feature = "shuttle")]
                 let (socket, _peer) = FrameSocket::pair().unwrap();
-                let mut sender =
-                    FrameSender::start_with_limits(socket, FrameSender::SEND_WAIT, 1, 1).unwrap();
+                let mut sender = FrameSender::start_with_limits(socket, 1, 1).unwrap();
                 let writer = sender.writer.take().unwrap();
                 let queue = &sender.queue;
                 // Hold the socket and fill the queue behind the active write.
@@ -965,8 +984,7 @@ mod tests {
             };
             #[cfg(feature = "shuttle")]
             let (socket, peer) = FrameSocket::pair().unwrap();
-            let sender =
-                FrameSender::start_with_limits(socket, FrameSender::SEND_WAIT, 4, 8).unwrap();
+            let sender = FrameSender::start_with_limits(socket, 4, 8).unwrap();
             assert!(sender.try_send_uncongested(vec![0]));
 
             // Hold a direct write across concurrent submissions. Only its first byte fits.
@@ -1010,8 +1028,7 @@ mod tests {
 
             let max_bytes = 64 << 10;
             let sender = std::sync::Arc::new(
-                FrameSender::start_with_limits(sender_sock, FrameSender::SEND_WAIT, 16, max_bytes)
-                    .unwrap(),
+                FrameSender::start_with_limits(sender_sock, 16, max_bytes).unwrap(),
             );
             let chunk_len = 16 << 10;
             let chunks = 48usize;
@@ -1066,8 +1083,7 @@ mod tests {
             #[cfg(feature = "shuttle")]
             let (socket, _peer) = FrameSocket::pair().unwrap();
 
-            let sender =
-                FrameSender::start_with_limits(socket, FrameSender::SEND_WAIT, 4, 8).unwrap();
+            let sender = FrameSender::start_with_limits(socket, 4, 8).unwrap();
             #[cfg(not(feature = "shuttle"))]
             pollster::block_on(sender.send_backpressured(vec![0; 9]));
             #[cfg(feature = "shuttle")]

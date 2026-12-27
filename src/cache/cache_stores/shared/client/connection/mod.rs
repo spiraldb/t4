@@ -181,7 +181,7 @@ impl OwnerConnection {
     ) -> Result<Self> {
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         let _ = call_timeout;
-        let outgoing = std::sync::Arc::new(FrameSender::start(socket, FrameSender::SEND_WAIT)?);
+        let outgoing = std::sync::Arc::new(FrameSender::start(socket)?);
         let mut frames = frames;
         let calls = std::sync::Arc::new(CallTable {
             #[cfg(feature = "object-store")]
