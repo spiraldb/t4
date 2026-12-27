@@ -3,6 +3,7 @@ use super::region::RegionDescriptor;
 use std::fs::File;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 use std::io::IoSlice;
+#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
 use std::io::Read;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 use std::mem::MaybeUninit;
@@ -116,24 +117,30 @@ impl Hello {
         let mut frame = [0; Self::FRAME_BYTES];
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         let descriptors = {
-            let (bytes, descriptors) = socket.receive_with_descriptors(&mut frame)?;
-            let descriptors = descriptors
-                .filter(|fds| fds.len() <= Self::MOST_DESCRIPTORS)
-                .ok_or_else(|| FrameReader::malformed("hello: more than two descriptors"))?;
-            if bytes == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            let mut read = 0;
+            let mut all_descriptors = Vec::new();
+            while read < frame.len() {
+                let (bytes, chunk_fds) = socket.receive_with_descriptors(&mut frame[read..])?;
+                // Set at once after the receive, though a process spawned meanwhile could inherit them.
+                #[cfg(not(target_os = "linux"))]
+                if let Some(fds) = &chunk_fds {
+                    for descriptor in fds {
+                        rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC)
+                            .map_err(std::io::Error::from)?;
+                    }
+                }
+                let fds = chunk_fds
+                    .ok_or_else(|| FrameReader::malformed("hello: more than two descriptors"))?;
+                all_descriptors.extend(fds);
+                if all_descriptors.len() > Self::MOST_DESCRIPTORS {
+                    return Err(FrameReader::malformed("hello: more than two descriptors"));
+                }
+                if bytes == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+                read += bytes;
             }
-            // Set at once after the receive, but a process started meanwhile could still inherit them.
-            #[cfg(all(
-                not(target_os = "linux"),
-                not(all(feature = "shuttle", any(test, t4_simulated)))
-            ))]
-            for descriptor in &descriptors {
-                rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC)
-                    .map_err(std::io::Error::from)?;
-            }
-            (&*socket).read_exact(&mut frame[bytes..])?;
-            descriptors
+            all_descriptors
         };
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         let (cache_file, region_descriptor) = {
