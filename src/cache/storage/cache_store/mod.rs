@@ -2,7 +2,6 @@
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
-use std::sync::PoisonError;
 use std::time::Duration;
 
 use super::disk::CacheFiles;
@@ -23,7 +22,7 @@ use crate::cache::read_output::ReadOutput;
 use crate::cache::{BlockKey, FileVersionId};
 use crate::io::error::Result;
 use crate::io::sync::atomic::{AtomicBool, Ordering};
-use crate::io::sync::{Arc, Mutex, MutexGuard};
+use crate::io::sync::{Arc, Mutex};
 use disk_writer::{DiskTier, DiskWriter};
 
 #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
@@ -324,9 +323,9 @@ impl ObjectCache {
         if let Some(version) = self.tiers.paths.find(path, e_tag, size) {
             return Ok((CacheableFile { path, version }, None));
         }
-        let changes = self.tiers.log_changes();
+        let changes = self.tiers.changes_guard();
         if let Some(version) = changes
-            .as_ref()
+            .log()
             .and_then(|log| log.adopt_matching(&self.tiers.paths, path, e_tag, size))
         {
             return Ok((CacheableFile { path, version }, None));
@@ -467,23 +466,66 @@ impl ObjectCache {
     }
 }
 
-enum ChangesGuard<'a> {
-    Log(super::persistence::LogChanges<'a>),
-    Memory { _guard: MutexGuard<'a, ()> },
-}
+use changes::ChangesGuard;
 
-impl<'a> ChangesGuard<'a> {
-    fn log(&self) -> Option<&super::persistence::LogChanges<'a>> {
-        match self {
-            Self::Log(log) => Some(log),
-            Self::Memory { .. } => None,
+mod changes {
+    use super::{CacheFiles, Tiers};
+    use crate::cache::storage::persistence::LogChanges;
+    use crate::io::sync::MutexGuard;
+    use std::sync::PoisonError;
+
+    pub(super) enum ChangesGuard<'a> {
+        Logged(LogChanges<'a>),
+        Unlogged(Unlogged<'a>),
+    }
+
+    /// Only this module can establish that a tier needs no log.
+    pub(super) struct Unlogged<'a>(Option<MutexGuard<'a, ()>>);
+
+    impl<'a> ChangesGuard<'a> {
+        fn new(log: Option<LogChanges<'a>>) -> Self {
+            match log {
+                Some(log) => Self::Logged(log),
+                None => Self::Unlogged(Unlogged(None)),
+            }
+        }
+
+        pub(super) fn log(&self) -> Option<&LogChanges<'a>> {
+            match self {
+                Self::Logged(log) => Some(log),
+                Self::Unlogged(_) => None,
+            }
+        }
+
+        pub(super) fn log_mut(&mut self) -> Option<&mut LogChanges<'a>> {
+            match self {
+                Self::Logged(log) => Some(log),
+                Self::Unlogged(_) => None,
+            }
         }
     }
 
-    fn log_mut(&mut self) -> Option<&mut super::persistence::LogChanges<'a>> {
-        match self {
-            Self::Log(log) => Some(log),
-            Self::Memory { .. } => None,
+    impl CacheFiles {
+        pub(super) fn changes_guard(&self) -> ChangesGuard<'_> {
+            ChangesGuard::new(self.log_changes())
+        }
+    }
+
+    impl Tiers {
+        pub(super) fn changes_guard(&self) -> ChangesGuard<'_> {
+            ChangesGuard::new(self.log_changes())
+        }
+
+        pub(super) fn changes_lock(&self) -> ChangesGuard<'_> {
+            let mut changes = self.changes_guard();
+            if let ChangesGuard::Unlogged(Unlogged(retirement)) = &mut changes {
+                *retirement = Some(
+                    self.retire_lock
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
+            }
+            changes
         }
     }
 }
@@ -520,18 +562,6 @@ impl Tiers {
 
     fn log_changes(&self) -> Option<super::persistence::LogChanges<'_>> {
         self.disk.as_ref().and_then(|disk| disk.files.log_changes())
-    }
-
-    fn changes_lock(&self) -> ChangesGuard<'_> {
-        match self.log_changes() {
-            Some(log) => ChangesGuard::Log(log),
-            None => ChangesGuard::Memory {
-                _guard: self
-                    .retire_lock
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            },
-        }
     }
 
     pub(super) fn resolve_for_write(
@@ -629,16 +659,15 @@ impl Tiers {
                     }
                     Location::Disk(chunk) => {
                         if let Some(held) = self.disk().files.read_chunk_handle(chunk, block) {
-                            self.evict_disk_reader_locked(held, changes.log_mut());
+                            self.evict_disk_reader_locked(held, &mut changes);
                         }
                     }
                 }
             });
         }
         if let Some(disk) = &self.disk
-            && disk
-                .files
-                .retire_logged_versions(changes.log_mut(), &self.paths, retired)
+            && let Some(log) = changes.log_mut()
+            && disk.files.retire_logged_versions(log, &self.paths, retired)
         {
             disk.request_compaction(changes);
         }

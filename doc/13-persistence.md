@@ -14,8 +14,11 @@ pending disk writes and seal the log (`AppendState::Sealed`).
 | Process termination | Stage 1 (snapshot, superseded) | Stage 2 (current log) |
 |---|---|---|
 | Clean drop or `shutdown().await` | Warm | Warm |
-| `SIGKILL` or process crash | Cold | Warm (at most 48 MiB lost) |
+| `SIGKILL` or process crash | Cold | Warm in steady state (at most 48 MiB lost). A crash during owner rotation can cause a cold start. |
 | Any exit followed by host reboot | Warm after clean drop, else cold | Cold |
+
+The 48 MiB limit excludes the startup interval between `CacheFileOwner::claim` and `PersistenceLog::rebase`.
+If the process dies in this interval, the next build rejects the old owner ID and starts cold.
 
 ## Terms
 
@@ -75,9 +78,12 @@ pending disk writes and seal the log (`AppendState::Sealed`).
 
 4. **Appends never call `fsync`.** After a process dies, the OS page cache
    retains appended log bytes, and completed direct-I/O chunk writes are
-   already on the drive. A `SIGKILL` loses at most the last written batch
-   awaiting piggybacked `Add` entries, the batch in flight, and the queued
-   batch waiting behind it (at most 48 MiB to refetch).
+   already on the drive. In steady state, a `SIGKILL` can cost at most
+   three batches (48 MiB to refetch).
+
+   - The last written batch without a flushed `Add` record
+   - The batch in flight
+   - The queued batch
 
 5. **Log lifetime is scoped to one host boot.** A machine crash can lose dirty
    page-cache bytes or reorder volatile drive writes, which breaks the
@@ -162,8 +168,7 @@ pending disk writes and seal the log (`AppendState::Sealed`).
 8. **The disk writer compacts the live log.** The writer checks the
    thresholds between batches. If retirement crosses a threshold, it
    requests compaction and wakes the writer. The writer drains partial
-   batches and can compact an empty queue before shutdown. Only the writer
-   rewrites the live log under the append lock.
+   batches and can compact an empty queue before shutdown.
 
    Any of these conditions triggers compaction.
 
@@ -178,20 +183,29 @@ pending disk writes and seal the log (`AppendState::Sealed`).
      small relative to a block-heavy base, this bound takes precedence over
      `base_bytes` amortization.
 
-   The writer flushes pending entries and checks the file length against
-   `base_bytes + appended_bytes`. It calls `DiskLog::replay_complete`,
-   which rejects a torn tail. It writes `<log>.tmp` and checks that
-   `<log>` still names the open file. It renames `<log>.tmp` over `<log>`.
+   Under the append lock, the writer flushes pending entries and checks
+   that the log length equals `base_bytes + appended_bytes`. It releases the
+   lock to replay that prefix and write the new base to `<log>.tmp`.
+   `DiskLog::replay_complete` rejects a torn tail.
+   Foreground operations can still adopt versions and record frees in the live log.
+   Each disk eviction needs a `ChangesGuard` so that it records a `Free`
+   when the cache uses a log.
+
+   The writer takes the lock again to apply concurrent frees and retirements.
+   It checks that `<log>` still names the open file before the atomic rename.
    The cache must own both paths exclusively because POSIX `rename` cannot
    check the destination identity atomically.
 
-   The new base contains only versions with disk blocks. Compaction leaves
-   `PathTable` and provisional reads intact. A later disk write can record
-   an omitted ID again. A compaction error invalidates the log and closes
-   disk writes.
-   On a length mismatch, destination swap, or corrupt live log, compaction also
-   clears leading cache-file owner stamps
-   (`CacheFileOwner::clear_leading_owners`).
+   Only versions with disk blocks enter the base. Compaction preserves
+   `PathTable` and provisional reads. A later disk write can register an omitted ID again.
+
+   If a temporary write, a transient `stat` on `<log>`, or the rename fails,
+   the live log stays active.
+   After an error such as `ENOSPC`, the writer retries after another
+   `max(1 MiB, max_log_bytes / 8)` bytes or a retirement flush.
+   Live log damage, removal of `<log>`, or a change to the destination identity
+   invalidates the log and closes disk writes. In all three cases, the writer
+   clears the owner stamps.
 
 9. **Disk writes run off the read path.** `ObjectCache::cache_landed`
    publishes memory-admitted blocks without performing disk I/O. All disk
@@ -232,7 +246,7 @@ pending disk writes and seal the log (`AppendState::Sealed`).
     the maximum of its current value and the new ID plus one.
     A restart can reuse IDs that never reached the log.
 
-12. **Persistence fails closed on any log error.** Any failed log append
+12. **Persistence fails closed on live log errors.** Any failed log append
     latches `AppendState::Failed`, clears pending metadata, invalidates `<log>`,
     and closes disk chunk allocation before the batch writes to disk. Nothing
     appends after a doubtful write, and the next restart starts cold. Memory
@@ -317,9 +331,9 @@ files. Stage 2 removed those syncs.
 - **Periodic snapshots holding freed chunks back until durable:** Periodic
   snapshots require syncs and reserve free chunks that trigger unnecessary
   evictions.
-- **Lock-free concurrent base snapshots:** Lock-free snapshots would force
-  replay to tolerate duplicate frees and paths. Compacting between batches
-  under the append lock keeps replay unchanged (decision 8).
+- **Lock-free concurrent base snapshots.** The append lock protects the
+  prefix boundary and the final rename. The writer applies each concurrent
+  `Free` once, so replay can still reject duplicates (decision 8).
 - **Rebasing the log on drop:** Rebasing at drop is redundant because the
   next build rebases before writing any chunk.
 - **Clean-exit mark for planned reboots:** A clean-exit mark required

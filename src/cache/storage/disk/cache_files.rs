@@ -323,13 +323,10 @@ impl CacheFiles {
 
     pub(in crate::cache::storage) fn retire_logged_versions(
         &self,
-        log: Option<&mut LogChanges<'_>>,
+        log: &mut LogChanges<'_>,
         paths: &PathTable,
         retired: &[FileVersionId],
     ) -> bool {
-        let Some(log) = log else {
-            return false;
-        };
         match log.retire_versions(paths, retired) {
             Ok(needs_compaction) => needs_compaction,
             Err(_) => {

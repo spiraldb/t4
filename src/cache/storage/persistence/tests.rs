@@ -302,7 +302,7 @@ fn online_compaction_triggers_at_max_of_cap_and_base_and_preserves_memory_only_p
 }
 
 #[test]
-fn online_compaction_failure_invalidates_the_log() {
+fn temporary_write_failure_defers_compaction_without_damage() {
     use std::num::NonZeroU64;
 
     let dir = tempfile::tempdir().unwrap();
@@ -327,7 +327,182 @@ fn online_compaction_failure_invalidates_the_log() {
     let tmp_dir = dir.path().join("log.tmp");
     std::fs::create_dir(&tmp_dir).unwrap();
 
+    let before = std::fs::read(&log_path).unwrap();
+    assert!(!log.compact_if_needed(&paths).unwrap());
+    assert_eq!(std::fs::read(&log_path).unwrap(), before);
+    assert!(log.replay().is_some());
+    std::fs::remove_dir(&tmp_dir).unwrap();
+    let (version, _) = paths.name(b"another", "new", MIB);
+    let mut changes = log.changes();
+    changes.path(b"another", "new", version);
+    changes.free(FileVersionId::new(3), ChunkId::new(0));
+    changes.flush().unwrap();
+    drop(changes);
+    assert!(!log.compact_if_needed(&paths).unwrap(), "retry must wait");
+    assert_eq!(
+        log.replay().unwrap().versions()[0].blocks(),
+        &[(0, ChunkId::new(5))]
+    );
+    let mut changes = log.changes();
+    changes.free(FileVersionId::new(3), ChunkId::new(5));
+    assert!(
+        changes
+            .retire_versions(&paths, &[FileVersionId::new(3)])
+            .unwrap()
+    );
+    drop(changes);
+    assert!(log.compact_if_needed(&paths).unwrap());
+    assert_eq!(log.replay().unwrap().versions().len(), 1);
+}
+
+#[test]
+fn compaction_preserves_foreground_changes_and_cancels_on_unwind() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = opened(dir.path(), &["cache0", "cache1"]);
+    let log = PersistenceLog::at(&FileSystem::default(), &dir.path().join("log"), &files, 4)
+        .unwrap()
+        .unwrap()
+        .with_max_log_bytes(std::num::NonZeroU64::MIN);
+    log.rebase(Some(&sample_base())).unwrap();
+    let paths = PathTable::new();
+    paths.resume_ids_at(9);
+    let (version, _) = paths.name(b"keep", "tag", MIB);
+    let mut changes = log.changes();
+    changes.path(b"keep", "tag", version);
+    changes.add(
+        crate::cache::BlockKey::new(version.id(), 0),
+        ChunkId::new(1),
+    );
+    let padding = "x".repeat(512);
+    let (other, _) = paths.name(b"pad", &padding, MIB);
+    changes.path(b"pad", &padding, other);
+    changes.flush().unwrap();
+    drop(changes);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            log.compact_if_needed_with_hooks(&paths, || panic!("interrupt replay"), || {})
+        }))
+        .is_err()
+    );
+    let snapshot_next_id = paths.next_id();
+    let a = FileVersionId::new(3);
+    let b = FileVersionId::new(8);
+    let mut minted_during_prep = None;
+    let foreground = || {
+        assert!(!log.compact_if_needed(&paths).unwrap());
+        let mut changes = log.changes();
+        let adopted = changes
+            .adopt_matching(&paths, b"digest/a.vortex", "e3", 2 * MIB)
+            .unwrap();
+        assert_eq!(adopted.id(), a);
+        changes.free(a, ChunkId::new(0));
+        changes.free(b, ChunkId::new(2));
+        assert!(!changes.retire_versions(&paths, &[b]).unwrap());
+        changes.free(a, ChunkId::new(5));
+        minted_during_prep = Some(paths.name(b"new", "v", MIB).0);
+    };
+    assert!(
+        log.compact_if_needed_with_hooks(&paths, foreground, || {})
+            .unwrap()
+    );
+    assert!(!log.knows_version(b));
+    assert_eq!(
+        log.replay(),
+        Some(LogBase::new(
+            snapshot_next_id,
+            vec![VersionOnDisk::new(
+                b"keep".as_slice().into(),
+                "tag".into(),
+                version,
+                vec![(0, ChunkId::new(1))]
+            )]
+        ))
+    );
+
+    // An ID minted during `<log>.tmp` preparation registers cleanly later and advances `next_id`,
+    // and the next snapshot must count the `Free` records appended after the new base.
+    let minted = minted_during_prep.unwrap();
+    log.changes().path(b"new", "v", minted);
+    let (another, _) = paths.name(b"more", &padding, MIB);
+    log.changes().path(b"more", &padding, another);
+    log.changes().flush().unwrap();
+    assert_eq!(log.replay().unwrap().next_id(), paths.next_id());
+    assert!(log.compact_if_needed(&paths).unwrap());
+    assert_eq!(log.replay().unwrap().versions()[0].version(), version);
+
+    // A clean seal during the unlocked preparation window discards `<log>.tmp` without publishing.
+    let (before_seal, _) = paths.name(b"seal-pad", &padding, MIB);
+    log.changes().path(b"seal-pad", &padding, before_seal);
+    log.changes().flush().unwrap();
+    let sealed_bytes = std::fs::read(log.path()).unwrap();
+    assert!(
+        !log.compact_if_needed_with_hooks(
+            &paths,
+            || log.finish_and_seal().unwrap(),
+            || panic!("published over a sealed log"),
+        )
+        .unwrap()
+    );
+    assert!(!dir.path().join("log.tmp").exists());
+    assert_eq!(std::fs::read(log.path()).unwrap(), sealed_bytes);
+}
+
+#[test]
+fn a_missing_log_before_rename_invalidates_the_open_log_and_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = opened(dir.path(), &["cache0", "cache1"]);
+    let path = dir.path().join("log");
+    let log = PersistenceLog::at(&FileSystem::default(), &path, &files, 4)
+        .unwrap()
+        .unwrap()
+        .with_max_log_bytes(std::num::NonZeroU64::MIN);
+    log.rebase(Some(&sample_base())).unwrap();
+    let descriptor = std::fs::File::open(&path).unwrap();
+    let paths = PathTable::new();
+    sample_base().restore_paths(&paths);
+    let tag = "x".repeat(512);
+    let (version, _) = paths.name(b"pad", &tag, MIB);
+    log.changes().path(b"pad", &tag, version);
+    log.changes().flush().unwrap();
+    let error = log
+        .compact_if_needed_with_hooks(
+            &paths,
+            || std::fs::remove_file(&path).unwrap(),
+            || panic!("published over a missing log"),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!path.exists());
+    assert_eq!(descriptor.metadata().unwrap().len(), 0);
+    assert!(CacheFileOwner::of(&files[0]).unwrap().is_none());
+    assert!(log.changes().flush().is_err());
     assert!(log.compact_if_needed(&paths).is_err());
+}
+
+#[test]
+fn live_log_failure_stays_latched_and_discards_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = opened(dir.path(), &["cache0", "cache1"]);
+    let log = PersistenceLog::at(&FileSystem::default(), &dir.path().join("log"), &files, 4)
+        .unwrap()
+        .unwrap()
+        .with_max_log_bytes(std::num::NonZeroU64::MIN);
+    log.rebase(Some(&sample_base())).unwrap();
+    let paths = PathTable::new();
+    sample_base().restore_paths(&paths);
+    let padding = "x".repeat(512);
+    let (version, _) = paths.name(b"pad", &padding, MIB);
+    log.changes().path(b"pad", &padding, version);
+    log.changes().flush().unwrap();
+    assert!(
+        log.compact_if_needed_with_hooks(
+            &paths,
+            || log.mark_failed(),
+            || panic!("published a failed log")
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::metadata(log.path()).unwrap().len(), 0);
     assert!(log.replay().is_none());
     assert!(
         CacheFileOwner::of(&files[0]).unwrap().is_some(),

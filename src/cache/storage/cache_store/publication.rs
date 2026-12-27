@@ -1,9 +1,8 @@
-use super::Tiers;
+use super::{ChangesGuard, Tiers};
 use crate::cache::policy::{PlacementPolicy, Tier};
 use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
 use crate::cache::storage::index::{BlockTable, Location};
 use crate::cache::storage::memory::{MemoryChunkReader, MemoryPool};
-use crate::cache::storage::persistence::LogChanges;
 use crate::cache::{BlockKey, ChunkId};
 use crate::io::sync::atomic::{Ordering, fence};
 use crate::io::sync::catch_foreign_unwind;
@@ -28,10 +27,10 @@ impl Tiers {
             if victims.is_empty() {
                 return None;
             }
-            let mut changes = files.log_changes();
+            let mut changes = files.changes_guard();
             for chunk in victims {
                 if let Some(victim) = files.pin_chunk_for_eviction(chunk) {
-                    self.evict_disk_reader_locked(victim, changes.as_mut());
+                    self.evict_disk_reader_locked(victim, &mut changes);
                 }
             }
         }
@@ -59,22 +58,22 @@ impl Tiers {
     }
 
     pub(super) fn evict_memory_reader(&self, victim: MemoryChunkReader<'_>) -> bool {
-        PinnedBlock::Memory(&victim).evict(&self.blocks, None)
+        PinnedBlock::Memory(&victim).evict(&self.blocks)
     }
 
     /// Evicts the disk chunk pinned by `victim`, logging `Free` if this call closed it,
     /// and releases the reader pin.
     pub(super) fn evict_disk_reader(&self, victim: DiskChunkReader<'_>) -> bool {
-        self.evict_disk_reader_locked(victim, self.log_changes().as_mut())
+        self.evict_disk_reader_locked(victim, &mut self.changes_guard())
     }
 
     /// As `evict_disk_reader`, when the caller already holds the persistence log lock.
     pub(super) fn evict_disk_reader_locked(
         &self,
         victim: DiskChunkReader<'_>,
-        changes: Option<&mut LogChanges<'_>>,
+        changes: &mut ChangesGuard<'_>,
     ) -> bool {
-        PinnedBlock::Disk(&victim).evict(&self.blocks, changes)
+        PinnedBlock::Disk(&victim, changes).evict(&self.blocks)
     }
 
     pub(super) fn publish_memory(
@@ -82,13 +81,14 @@ impl Tiers {
         reader: &MemoryChunkReader<'_>,
         from: Option<&DiskChunkReader<'_>>,
     ) {
-        let mut changes = from.and_then(|_| self.log_changes());
-        let admitted = self.publish_block(
-            PinnedBlock::Memory(reader),
-            from.map(PinnedBlock::Disk),
-            changes.as_mut(),
-        );
-        drop(changes);
+        let destination = PinnedBlock::Memory(reader);
+        let admitted = match from {
+            Some(source) => self.publish_block(
+                destination,
+                Some(PinnedBlock::Disk(source, &mut self.changes_guard())),
+            ),
+            None => self.publish_block(destination, None),
+        };
         if admitted {
             self.memory_placement()
                 .victim(reader.chunk(), reader.block())
@@ -100,9 +100,8 @@ impl Tiers {
     /// The caller reports the admission after it releases the log lock.
     pub(super) fn publish_block(
         &self,
-        destination: PinnedBlock<'_>,
-        source: Option<PinnedBlock<'_>>,
-        mut changes: Option<&mut LogChanges<'_>>,
+        destination: PinnedBlock<'_, '_>,
+        source: Option<PinnedBlock<'_, '_>>,
     ) -> bool {
         let (block, to) = destination.identity();
         let expected = source.as_ref().map(|reader| {
@@ -113,13 +112,13 @@ impl Tiers {
         // The log lock protects a registered disk ID even after FIFO eviction; memory promotions
         // check `paths.contains_id` (new reads re-adopt at resolve; older reads serve from disk).
         let version = block.file_version();
-        let logged = match (&changes, to) {
-            (Some(log), Location::Disk(_)) => Some(log.knows_version(version)),
-            _ => None,
+        let logged = match &destination {
+            PinnedBlock::Disk(_, changes) => changes.log().map(|log| log.knows_version(version)),
+            PinnedBlock::Memory(_) => None,
         };
         let live = || logged.unwrap_or_else(|| self.paths.contains_id(version));
         if !live() || !self.blocks.install(block, expected, to) {
-            destination.unpublish(None);
+            destination.cancel_before_add();
             return false;
         }
         // Pairs with `BlockTable::remove_version_with`'s SeqCst fence so `install` -> `live()`
@@ -128,10 +127,10 @@ impl Tiers {
         // A retirement scan can finish between the first check and install.
         let still_live = live();
         if let Some(reader) = source {
-            reader.unpublish(changes.as_deref_mut());
+            reader.unpublish();
         }
         if !still_live {
-            destination.unpublish(None);
+            destination.cancel_before_add();
             self.blocks.remove_if(block, to);
             return false;
         }
@@ -140,49 +139,57 @@ impl Tiers {
         // The pin prevents reuse until remove_if clears the stale entry.
         let published = match destination {
             PinnedBlock::Memory(reader) => self.memory.is_published(reader.chunk()),
-            PinnedBlock::Disk(reader) => reader.is_published(),
+            PinnedBlock::Disk(reader, _) => reader.is_published(),
         };
         if !published {
             self.blocks.remove_if(block, to);
             return false;
         }
-        if let Location::Disk(chunk) = to
-            && let Some(log) = changes
+        if let PinnedBlock::Disk(reader, changes) = destination
+            && let Some(log) = changes.log_mut()
         {
-            log.add(block, chunk);
+            log.add(block, reader.chunk());
         }
         true
     }
 }
 
-pub(super) enum PinnedBlock<'a> {
+pub(super) enum PinnedBlock<'a, 'log> {
     Memory(&'a MemoryChunkReader<'a>),
-    Disk(&'a DiskChunkReader<'a>),
+    Disk(&'a DiskChunkReader<'a>, &'a mut ChangesGuard<'log>),
 }
 
-impl PinnedBlock<'_> {
+impl PinnedBlock<'_, '_> {
     fn identity(&self) -> (BlockKey, Location) {
         match self {
             Self::Memory(reader) => (reader.block(), Location::Memory(reader.chunk())),
-            Self::Disk(reader) => (reader.block(), Location::Disk(reader.chunk())),
+            Self::Disk(reader, _) => (reader.block(), Location::Disk(reader.chunk())),
         }
     }
 
-    pub(super) fn evict(self, blocks: &BlockTable, changes: Option<&mut LogChanges<'_>>) -> bool {
+    pub(super) fn evict(self, blocks: &BlockTable) -> bool {
         let (block, location) = self.identity();
-        let closed = self.unpublish(changes);
+        let closed = self.unpublish();
         if closed {
             blocks.remove_if(block, location);
         }
         closed
     }
 
-    fn unpublish(self, changes: Option<&mut LogChanges<'_>>) -> bool {
+    /// The log contains no `Add` for this destination, so cancellation needs no `Free`.
+    fn cancel_before_add(&self) {
         match self {
             Self::Memory(reader) => reader.unpublish(),
-            Self::Disk(reader) => {
+            Self::Disk(reader, _) => reader.unpublish(),
+        };
+    }
+
+    fn unpublish(self) -> bool {
+        match self {
+            Self::Memory(reader) => reader.unpublish(),
+            Self::Disk(reader, changes) => {
                 let closed = reader.unpublish();
-                if closed && let Some(log) = changes {
+                if closed && let Some(log) = changes.log_mut() {
                     log.free(reader.block().file_version(), reader.chunk());
                 }
                 closed
@@ -221,7 +228,7 @@ impl<'a> MemoryPlacement<'a> {
         })
         .is_none()
         {
-            PinnedBlock::Memory(held).evict(self.blocks, None);
+            PinnedBlock::Memory(held).evict(self.blocks);
         }
     }
 }
@@ -253,7 +260,7 @@ impl<'a> Victim<'a> {
 
     fn drop_memory_block(&self) {
         if let Some(held) = self.read() {
-            PinnedBlock::Memory(&held).evict(self.memory.blocks, None);
+            PinnedBlock::Memory(&held).evict(self.memory.blocks);
         }
     }
 

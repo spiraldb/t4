@@ -129,7 +129,7 @@ impl Tiers {
         // The log guard must drop before unresolved victims call the policy on unwind.
         let mut pending = moves.into_iter();
         let mut moving;
-        let mut changes = self.log_changes();
+        let mut changes = self.changes_guard();
         for (next, writer) in &mut pending {
             moving = next;
             let block = moving.block();
@@ -138,8 +138,7 @@ impl Tiers {
                 DiskMove::Victim { reader, .. } => Some(PinnedBlock::Memory(reader)),
                 DiskMove::Landed(_) => None,
             };
-            let published =
-                self.publish_block(PinnedBlock::Disk(&on_disk), source, changes.as_mut());
+            let published = self.publish_block(PinnedBlock::Disk(&on_disk, &mut changes), source);
             if published {
                 admitted.pending.push_back(on_disk);
             }
@@ -190,9 +189,9 @@ impl DiskAdmissions<'_> {
 impl Drop for DiskAdmissions<'_> {
     fn drop(&mut self) {
         if !self.pending.is_empty() {
-            let mut changes = self.files.log_changes();
+            let mut changes = self.files.changes_guard();
             for reader in self.pending.drain(..) {
-                PinnedBlock::Disk(&reader).evict(self.blocks, changes.as_mut());
+                PinnedBlock::Disk(&reader, &mut changes).evict(self.blocks);
             }
         }
     }
