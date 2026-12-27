@@ -6,6 +6,7 @@ use std::pin::{Pin, pin};
 use std::time::Duration;
 
 use super::Network;
+use super::RangeCollector;
 use super::RangeReader;
 use super::get_queue::{GetPlace, GetTurn, JoinedOutcome, JoinedParts};
 use crate::cache::cache_stores::CacheStoreFetch;
@@ -80,6 +81,27 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
         }
     }
 
+    async fn land_rest<R: RangeReader>(
+        &mut self,
+        bytes: &Range<u64>,
+        from: u64,
+        rest: Bytes,
+    ) -> Result<(), R::Error> {
+        let skip = bytes
+            .start
+            .checked_add(self.landed.load(Ordering::Relaxed))
+            .and_then(|landed| landed.checked_sub(from))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|&skip| skip <= rest.len())
+            .ok_or_else(|| {
+                R::wrong_length(format!(
+                    "the inner store's body for {bytes:?} landed past late range {from}..{}",
+                    bytes.end
+                ))
+            })?;
+        self.land::<R>(rest.slice(skip..)).await
+    }
+
     async fn land<R: RangeReader>(&mut self, mut piece: Bytes) -> Result<(), R::Error> {
         let started = self.clock.now();
         let len = piece.len() as u64;
@@ -120,35 +142,31 @@ impl Network {
             let Some((after, sleep)) = late_race.zip(self.sleep.as_ref()) else {
                 return pending().await;
             };
-            sleep(after).await;
+            let elapsed = self.clock.now().saturating_sub(sent);
+            if elapsed < after {
+                sleep(after - elapsed).await;
+            }
             let from = bytes.start.saturating_add(landed.load(Ordering::Relaxed));
             let racer = racers.get();
             let rest = from..bytes.end;
-            match self.late_answer(reader, path, rest, racer, sent).await {
+            match self
+                .late_answer(reader, path, rest, racer, sent, &place)
+                .await
+            {
                 Some(answer) => answer,
                 None => pending().await,
             }
         };
         let first = self.first_answer(reader, path, &bytes, racers);
-        let expected_len = bytes.end - bytes.start;
-        let (mut report, finish_first) = match body.land_first::<R, _>(first, pin!(late)).await? {
-            Either::Left(report) => (report, true),
+        let report = match body.land_first::<R, _>(first, pin!(late)).await? {
+            Either::Left(report) => report,
             // The first request may have landed more since the late one asked.
             Either::Right((from, rest, report)) => {
-                let skip = bytes
-                    .start
-                    .checked_add(landed.load(Ordering::Relaxed))
-                    .and_then(|landed| landed.checked_sub(from))
-                    .and_then(|offset| usize::try_from(offset).ok())
-                    .filter(|&skip| skip <= rest.len())
-                    .ok_or_else(|| {
-                        R::wrong_length(format!(
-                            "the inner store's body for {bytes:?} landed past late range {from}..{}",
-                            bytes.end
-                        ))
-                    })?;
-                body.land::<R>(rest.slice(skip..)).await?;
-                (report, false)
+                if let Err(error) = body.land_rest::<R>(&bytes, from, rest).await {
+                    report.failed();
+                    return Err(error);
+                }
+                report
             }
         };
         let (blocks, mut landing) = body.into_parts();
@@ -157,16 +175,11 @@ impl Network {
         drop(place);
         let finish_started = self.clock.now();
         if let Err(error) = blocks.finish().await.map_err(R::cache_error) {
-            if finish_first {
-                report.failed();
-            }
+            report.failed();
             return Err(error);
         }
         landing += self.clock.now().saturating_sub(finish_started);
-        if finish_first {
-            report.finished_at(expected_len, received_at);
-        }
-        report.landed(landing, waited);
+        report.landed(received_at, landing, waited);
         Ok(())
     }
 
@@ -265,6 +278,7 @@ impl Network {
         rest: Range<u64>,
         racer: u8,
         sent: Duration,
+        place: &GetPlace,
     ) -> Option<(u64, Bytes, IoReport<'a>)> {
         if rest.is_empty() {
             return None;
@@ -283,12 +297,8 @@ impl Network {
             }
         };
         report.answered();
-        let expected = rest.end - rest.start;
-        match reader.collect_range(answer, rest.clone()).await {
-            Ok(body) => {
-                report.finished(expected);
-                Some((rest.start, body, report))
-            }
+        match RangeCollector::collect::<R>(answer, rest.clone(), || place.note_progress()).await {
+            Ok(body) => Some((rest.start, body, report)),
             Err(_) => {
                 report.failed();
                 None

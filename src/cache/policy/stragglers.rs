@@ -1,28 +1,25 @@
 use std::time::Duration;
 
 use super::read::{FetchRuns, Io, IoEvent, IoPhase, LocatedRead, ReadPlan, ReadPolicy};
+use crate::cache::BLOCK_SIZE_U64;
 use crate::io::sync::Mutex;
-use crate::io::sync::atomic::{AtomicU64, Ordering};
 
-/// Races a normal or [`super::ReadIntent::Latency`] read's GET once more if it runs past a
-/// quantile of recent GET times. Not a bulk ([`super::ReadIntent::Throughput`] or
-/// [`super::ReadIntent::Warm`]) read: its GETs may be huge, and a late racer's bytes are held
-/// whole.
+/// Races normal and latency GETs once after a size-dependent delay.
+/// Bulk GETs contribute samples but never race.
 #[derive(Debug)]
 pub struct RaceStragglers {
     fetches: FetchRuns,
     quantile: f64,
-    heard: Mutex<HeardTimes>,
-    trigger_us: AtomicU64,
+    heard: Mutex<Heard>,
 }
 
 impl RaceStragglers {
     pub const HEARD: usize = 64;
-    /// The trigger until [`Self::HEARD`] times are heard: past almost every GET of a few MiB,
-    /// yet a fresh cache still races a GET that stalls.
+    const MIN_RATE_BYTES: u64 = 256 << 10;
+    /// The initial delay before the cache learns the request and transfer times.
     pub const START: Duration = Duration::from_millis(500);
 
-    /// Races a GET once it runs past `quantile` of the GET times heard: 0.9 for the p90.
+    /// Uses `quantile` for both the base latency window and transfer time per MiB.
     pub fn at(quantile: f64) -> Self {
         assert!(
             quantile > 0.0 && quantile < 1.0,
@@ -31,8 +28,7 @@ impl RaceStragglers {
         Self {
             fetches: FetchRuns::default(),
             quantile,
-            heard: Mutex::new(HeardTimes::default()),
-            trigger_us: AtomicU64::new(HeardTimes::micros(Self::START)),
+            heard: Mutex::default(),
         }
     }
 
@@ -41,12 +37,18 @@ impl RaceStragglers {
         Self { fetches, ..self }
     }
 
+    /// The delay for a one-block GET.
     pub fn trigger(&self) -> Duration {
-        Duration::from_micros(self.trigger_us.load(Ordering::Relaxed))
+        self.trigger_for(BLOCK_SIZE_U64)
+    }
+
+    /// The delay for a GET of exactly `bytes` bytes.
+    pub fn trigger_for(&self, bytes: u64) -> Duration {
+        self.heard.lock().unwrap().trigger_for(bytes)
     }
 }
 
-/// t4's default read policy: races at the p90.
+/// The default policy for a cache with a timer.
 impl Default for RaceStragglers {
     fn default() -> Self {
         Self::at(0.9)
@@ -59,28 +61,77 @@ impl ReadPolicy for RaceStragglers {
         if read.is_bulk() {
             return plan;
         }
+        let heard = self.heard.lock().unwrap();
         ReadPlan::new(
             plan.gets()
                 .iter()
-                .map(|get| get.clone().with_late_race(self.trigger()))
+                .map(|get| {
+                    let blocks = get.blocks();
+                    let start = read.block_bytes(blocks.start).start;
+                    let end = read.block_bytes(blocks.end - 1).end;
+                    get.clone().with_late_race(heard.trigger_for(end - start))
+                })
                 .collect(),
         )
     }
 
     fn on_io(&self, event: &IoEvent<'_>) {
-        if let (Io::Get { .. }, IoPhase::Finished { bytes, after }) = (event.io(), event.phase())
-            && bytes <= FetchRuns::NORMAL_GET_MOST
+        let Io::Get { .. } = event.io() else { return };
+        if let IoPhase::Landed {
+            answered, received, ..
+        } = event.phase()
         {
-            let learned = self
-                .heard
-                .lock()
-                .expect("hearing a time doesn't panic")
-                .hear(after, self.quantile);
-            if let Some(trigger) = learned {
-                self.trigger_us
-                    .store(HeardTimes::micros(trigger), Ordering::Relaxed);
-            }
+            self.heard.lock().unwrap().on_landed(
+                event.io().bytes(),
+                answered,
+                received,
+                self.quantile,
+            );
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Heard {
+    base: HeardTimes,
+    per_mib: HeardTimes,
+}
+
+impl Heard {
+    fn body_for(&self, bytes: u64) -> Duration {
+        match self.per_mib.estimate {
+            Some(rate) => Self::scale(rate, bytes, BLOCK_SIZE_U64),
+            None => Self::scale(RaceStragglers::START, bytes, FetchRuns::NORMAL_GET_MOST),
+        }
+    }
+
+    fn on_landed(&mut self, bytes: u64, answered: Duration, received: Duration, quantile: f64) {
+        let base_sample = if bytes >= RaceStragglers::MIN_RATE_BYTES {
+            let rate = Self::scale(received.saturating_sub(answered), BLOCK_SIZE_U64, bytes);
+            self.per_mib.hear(rate, quantile);
+            answered
+        } else {
+            answered.max(received.saturating_sub(self.body_for(bytes)))
+        };
+        self.base.hear(base_sample, quantile);
+    }
+
+    fn trigger_for(&self, bytes: u64) -> Duration {
+        let Some(base) = self.base.estimate else {
+            return RaceStragglers::START;
+        };
+        let trigger = base.saturating_add(self.body_for(bytes));
+        if self.per_mib.estimate.is_none() && bytes >= RaceStragglers::MIN_RATE_BYTES {
+            trigger.max(RaceStragglers::START)
+        } else {
+            trigger
+        }
+    }
+
+    fn scale(time: Duration, numerator: u64, denominator: u64) -> Duration {
+        let us =
+            u128::from(HeardTimes::micros(time)) * u128::from(numerator) / u128::from(denominator);
+        Duration::from_micros(u64::try_from(us).unwrap_or(u64::MAX))
     }
 }
 
@@ -88,15 +139,16 @@ impl ReadPolicy for RaceStragglers {
 struct HeardTimes {
     times: Vec<u64>,
     next: usize,
+    estimate: Option<Duration>,
 }
 
 impl HeardTimes {
-    fn hear(&mut self, time: Duration, quantile: f64) -> Option<Duration> {
+    fn hear(&mut self, time: Duration, quantile: f64) {
         let us = Self::micros(time);
         if self.times.len() < RaceStragglers::HEARD {
             self.times.push(us);
             if self.times.len() < RaceStragglers::HEARD {
-                return None;
+                return;
             }
         } else {
             self.times[self.next] = us;
@@ -106,7 +158,7 @@ impl HeardTimes {
         times.copy_from_slice(&self.times);
         let at = ((times.len() as f64 * quantile) as usize).min(times.len() - 1);
         let (_, nth, _) = times.select_nth_unstable(at);
-        Some(Duration::from_micros(*nth))
+        self.estimate = Some(Duration::from_micros(*nth));
     }
 
     fn micros(time: Duration) -> u64 {
@@ -120,23 +172,27 @@ mod tests {
     use crate::cache::BLOCK_SIZE_U64;
     use crate::cache::policy::{BlockSource, ReadIntent};
 
-    fn finished(ms: u64) -> IoEvent<'static> {
+    fn landed(ms: u64) -> IoEvent<'static> {
+        let total = Duration::from_millis(ms);
         IoEvent::new(
             Io::Get {
                 path: b"f",
                 bytes: 0..BLOCK_SIZE_U64,
                 racer: 0,
             },
-            IoPhase::Finished {
-                bytes: BLOCK_SIZE_U64,
-                after: Duration::from_millis(ms),
+            IoPhase::Landed {
+                answered: Duration::ZERO,
+                received: total,
+                landing: Duration::ZERO,
+                after: total,
+                waited: Duration::ZERO,
             },
         )
     }
 
     fn late_races(policy: &RaceStragglers, intent: Option<ReadIntent>) -> Vec<Option<Duration>> {
-        let sources = [BlockSource::Remote; 2];
-        let size = 2 * BLOCK_SIZE_U64;
+        let sources = [BlockSource::Remote];
+        let size = BLOCK_SIZE_U64;
         let read = LocatedRead::new(b"f", size, 0..size, intent, 0, &sources);
         policy
             .plan(&read)
@@ -151,14 +207,14 @@ mod tests {
         crate::io::test_schedule::TestSchedule::once(|| {
             let policy = RaceStragglers::at(0.9);
             for ms in 1..RaceStragglers::HEARD as u64 {
-                policy.on_io(&finished(ms));
+                policy.on_io(&landed(ms));
             }
             assert_eq!(
                 late_races(&policy, None),
                 [Some(RaceStragglers::START)],
                 "not learned yet"
             );
-            policy.on_io(&finished(RaceStragglers::HEARD as u64));
+            policy.on_io(&landed(RaceStragglers::HEARD as u64));
             // 1..=64 ms heard: their p90, the 58th.
             let trigger = Duration::from_millis(58);
             assert_eq!(policy.trigger(), trigger);
@@ -177,32 +233,190 @@ mod tests {
         crate::io::test_schedule::TestSchedule::once(|| {
             let policy = RaceStragglers::at(0.5);
             for _ in 0..RaceStragglers::HEARD {
-                policy.on_io(&finished(1000));
+                policy.on_io(&landed(1000));
             }
             for _ in 0..RaceStragglers::HEARD {
-                policy.on_io(&finished(10));
+                policy.on_io(&landed(10));
             }
             assert_eq!(policy.trigger(), Duration::from_millis(10));
+        });
+    }
 
-            let oversized = IoEvent::new(
-                Io::Get {
-                    path: b"bulk",
-                    bytes: 0..FetchRuns::NORMAL_GET_MOST + BLOCK_SIZE_U64,
+    #[test]
+    fn small_gets_do_not_set_the_transfer_rate_for_large_gets() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            let policy = RaceStragglers::default();
+            let small = 4096;
+            let large = 4 * BLOCK_SIZE_U64;
+            let ttfb = Duration::from_millis(30);
+            let complete = |bytes, body_ms| {
+                let io = Io::Get {
+                    path: b"f",
+                    bytes: 0..bytes,
                     racer: 0,
-                },
-                IoPhase::Finished {
-                    bytes: FetchRuns::NORMAL_GET_MOST + BLOCK_SIZE_U64,
-                    after: Duration::from_secs(30),
-                },
-            );
+                };
+                let received = ttfb + Duration::from_millis(body_ms);
+                for phase in [
+                    IoPhase::Answered { after: ttfb },
+                    IoPhase::Finished {
+                        bytes,
+                        after: received,
+                    },
+                    IoPhase::Landed {
+                        answered: ttfb,
+                        received,
+                        landing: Duration::ZERO,
+                        after: received,
+                        waited: Duration::ZERO,
+                    },
+                ] {
+                    policy.on_io(&IoEvent::new(io.clone(), phase));
+                }
+            };
             for _ in 0..RaceStragglers::HEARD {
-                policy.on_io(&oversized);
+                complete(small, 100);
             }
+            assert_eq!(policy.trigger_for(small), Duration::from_millis(130));
+            for _ in 0..RaceStragglers::HEARD {
+                complete(small, 0);
+            }
+            assert_eq!(policy.trigger_for(small), Duration::from_micros(30_488));
+            assert_eq!(policy.trigger(), RaceStragglers::START);
+            assert_eq!(policy.trigger_for(large), Duration::from_millis(530));
+            for _ in 1..RaceStragglers::HEARD {
+                complete(large, 80);
+            }
+            assert_eq!(policy.trigger(), RaceStragglers::START);
+            assert_eq!(policy.trigger_for(large), Duration::from_millis(530));
+            // The 64th rate sample comes from a bulk GET; verify the all-large TTFB/body split
+            // before refilling TTFB with zero-body small GETs.
+            complete(2 * large, 160);
+            assert_eq!(policy.trigger_for(large), Duration::from_millis(110));
+            for _ in 0..RaceStragglers::HEARD {
+                complete(small, 0);
+            }
+            assert_eq!(policy.trigger(), Duration::from_millis(50));
+            let size = large + small;
+            let sources = [BlockSource::Remote; 5];
+            let read = LocatedRead::new(b"f", size, 0..size, None, 0, &sources);
+            let plan = policy.plan(&read);
+            assert_eq!(plan.gets()[0].late_race(), Some(Duration::from_millis(110)));
             assert_eq!(
-                policy.trigger(),
-                Duration::from_millis(10),
-                "unsplit bulk GETs past NORMAL_GET_MOST must not poison straggler trigger"
+                plan.gets()[1].late_race(),
+                Some(Duration::from_micros(30_078))
             );
+            // Slow small-GET bodies raise the base estimate, then age out once large GETs resume.
+            for _ in 0..RaceStragglers::HEARD {
+                complete(small, 100);
+            }
+            assert_eq!(policy.trigger_for(small), Duration::from_millis(130));
+            for _ in 0..RaceStragglers::HEARD {
+                complete(large, 80);
+            }
+            assert_eq!(policy.trigger_for(large), Duration::from_millis(110));
+            assert_eq!(policy.trigger_for(small), Duration::from_micros(30_078));
+        });
+    }
+
+    #[test]
+    fn arbtest_trigger_is_monotonic_in_size_and_isolates_small_transfer_rates() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            arbtest::arbtest(|u| {
+                let q = f64::from(u.int_in_range(1u8..=99)?) / 100.0;
+                let policy = RaceStragglers::at(q);
+                let fast_small_only = RaceStragglers::at(q);
+                let steps = u.int_in_range(64usize..=160)?;
+
+                for _ in 0..steps {
+                    let is_large = u.arbitrary::<bool>()?;
+                    let bytes = if is_large {
+                        u.int_in_range(RaceStragglers::MIN_RATE_BYTES..=16 * BLOCK_SIZE_U64)?
+                    } else {
+                        u.int_in_range(1u64..=RaceStragglers::MIN_RATE_BYTES - 1)?
+                    };
+                    let ttfb = Duration::from_micros(u.int_in_range(0u64..=800_000)?);
+                    let body = if u.arbitrary::<bool>()? {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_micros(u.int_in_range(0u64..=2_000_000)?)
+                    };
+                    let received = ttfb + body;
+                    let io = Io::Get {
+                        path: b"f",
+                        bytes: 0..bytes,
+                        racer: u.int_in_range(0u8..=1)?,
+                    };
+                    if u.ratio(1, 5)? {
+                        // Non-Landed phases must never mutate learned latency estimates.
+                        let before = (
+                            policy.trigger_for(4096),
+                            policy.trigger_for(4 * BLOCK_SIZE_U64),
+                        );
+                        let phase = match u.int_in_range(0u8..=3)? {
+                            0 => IoPhase::Started,
+                            1 => IoPhase::Answered { after: ttfb },
+                            2 => IoPhase::Finished {
+                                bytes,
+                                after: received,
+                            },
+                            _ => IoPhase::Cancelled { after: received },
+                        };
+                        policy.on_io(&IoEvent::new(io, phase));
+                        assert_eq!(
+                            before,
+                            (
+                                policy.trigger_for(4096),
+                                policy.trigger_for(4 * BLOCK_SIZE_U64)
+                            )
+                        );
+                        continue;
+                    }
+
+                    let event = IoEvent::new(
+                        io,
+                        IoPhase::Landed {
+                            answered: ttfb,
+                            received,
+                            landing: Duration::ZERO,
+                            after: received,
+                            waited: Duration::ZERO,
+                        },
+                    );
+                    policy.on_io(&event);
+                    let fast_ttfb = ttfb.min(Duration::from_millis(50));
+                    let small_bytes = if is_large { 4096 } else { bytes };
+                    fast_small_only.on_io(&IoEvent::new(
+                        Io::Get {
+                            path: b"f",
+                            bytes: 0..small_bytes,
+                            racer: 0,
+                        },
+                        IoPhase::Landed {
+                            answered: fast_ttfb,
+                            received: fast_ttfb,
+                            landing: Duration::ZERO,
+                            after: fast_ttfb,
+                            waited: Duration::ZERO,
+                        },
+                    ));
+
+                    let a = u.int_in_range(0u64..=16 * BLOCK_SIZE_U64)?;
+                    let b = u.int_in_range(a..=16 * BLOCK_SIZE_U64)?;
+                    assert!(
+                        policy.trigger_for(a) <= policy.trigger_for(b),
+                        "non-monotonic trigger: {a} -> {:?} > {b} -> {:?}",
+                        policy.trigger_for(a),
+                        policy.trigger_for(b),
+                    );
+                    assert!(
+                        fast_small_only.trigger_for(4 * BLOCK_SIZE_U64) >= RaceStragglers::START,
+                        "fast small GETs must never populate per_mib or drop bulk trigger below START"
+                    );
+                }
+                Ok(())
+            })
+            .budget_ms(200)
+            .run();
         });
     }
 }

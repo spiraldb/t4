@@ -9,7 +9,9 @@ struct TimedReads {
 }
 impl ReadPolicy for TimedReads {
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
-        FetchRuns::default().plan(read)
+        ReadPlan::new(vec![
+            PlannedGet::once(read.blocks()).with_late_race(Duration::from_millis(25)),
+        ])
     }
     fn on_io(&self, event: &IoEvent<'_>) {
         self.events.lock().unwrap().push(event.phase());
@@ -51,6 +53,38 @@ fn network_timings_come_from_the_builders_owned_clock() {
         assert!(
             matches!(events[3], IoPhase::Landed { received, landing, waited, .. }
             if received == Duration::from_millis(18) && landing == Duration::ZERO && waited == Duration::ZERO)
+        );
+    });
+}
+
+#[test]
+fn a_late_timer_counts_the_first_poll_against_its_deadline() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let clock = Clock::default();
+        let inner = Arc::new(CountingStore::default());
+        let dir = CacheDirectory::new();
+        let store = dir
+            .builder(&inner)
+            .with_test_clock(clock.clone())
+            .with_read_policy(TimedReads {
+                clock,
+                events: Arc::default(),
+            })
+            .with_sleep(|delay| {
+                // Started and Answered took 7 ms and 11 ms before the body stalled.
+                assert_eq!(delay, Duration::from_millis(7));
+                Box::pin(std::future::ready(()))
+            })
+            .build()
+            .unwrap();
+        let path = Path::from("slow");
+        let data = file_bytes(64, 9);
+        put(inner.as_ref(), &path, &data);
+        inner.stall_next_body(16);
+        assert_eq!(get_range(&store, &path, 0..64), data);
+        assert_eq!(
+            inner.take_asked(),
+            [Asked::Head, bounded(0..64), bounded(16..64)]
         );
     });
 }

@@ -139,9 +139,9 @@ PVLDB 16(11), 2023) establish five constraints:
    It drops a split fragment if the fragment contains no remote or raced
    block.
 
-   In-process reads plan all runs in one round. A shared owner requests
-   one plan per round and returns the remaining blocks with any retries.
-   A round with only hits or bypasses needs no plan exchange.
+   In both modes, one round can cover multiple runs. A shared owner can
+   request successive plans from the client before it returns the GETs for
+   that round. A round with only hits or bypasses needs no plan exchange.
 
 4. **Immediate racing sends all requests together.** `PlannedGet::new(blocks,
    race)` sends `race` identical requests concurrently and takes the first
@@ -189,24 +189,41 @@ PVLDB 16(11), 2023) establish five constraints:
    background widening is added later, `t4` will accept a caller-supplied
    spawner rather than own an executor.
 
-8. **Stragglers are raced late, once.** Transport timeouts and retries below
-   `t4` handle requests that never answer. A GET that answers or streams
-   slowly can trigger one late race. `PlannedGet::with_late_race(after)`
-   issues one additional request for the remaining unlanded bytes if the full
-   body has not arrived within `after`. Whichever request finishes the
-   remaining bytes first wins, and the other drops.
+8. **A slow GET can trigger one late race.** The delay in
+   `PlannedGet::with_late_race(after)` starts at dispatch. The first poll
+   can consume part or all of the delay. At the deadline, the late request
+   asks only for bytes that the first request still owes. The first request
+   to deliver those bytes wins.
 
-   `RaceStragglers` wraps `FetchRuns` and attaches a late race to every GET
-   on `None` and `ReadIntent::Latency` reads. It skips bulk `Throughput` and
-   `Warm` reads because their GETs can be large. It computes a quantile over
-   the last 64 finished GET durations (`RaceStragglers::HEARD`). Until 64
-   samples arrive, it falls back to 500 ms (`RaceStragglers::START`).
-   `RaceStragglers::default()` races at the p90 (`RaceStragglers::at(0.9)`).
+   `RaceStragglers` adds a deadline to each normal or `Latency` GET from
+   `FetchRuns`. Bulk GETs supply samples but never race. For each planned
+   GET, the policy counts the exact bytes up to the end of the file.
 
-   A cold cache still needs protection against multi-second stalls on early
-   footers and queries. The 64-sample window checks each GET against the
-   500 ms startup threshold until 64 GETs finish, then switches to the recent
-   quantile. Earlier tests used a 4,096-sample window with a 256-sample
+   The delay equals a base latency estimate plus a transfer allowance
+   (`size_in_MiB` times the transfer time per MiB). The policy takes the p90 of
+   two 64-sample sliding windows (`RaceStragglers::HEARD`): a base window and a
+   transfer-rate window. Until the transfer-rate window fills, the transfer
+   allowance uses a fallback rate of 125 ms per MiB (`START / NORMAL_GET_MOST`).
+
+   - GETs of at least 256 KiB supply `answered` (time to first byte) to the
+     base window and `(received - answered) / size_in_MiB` to the transfer-rate
+     window. This includes merged GETs and bulk GETs above 4 MiB.
+   - GETs below 256 KiB leave the transfer-rate window untouched and supply
+     `max(answered, received - allowance)` to the base window, where `allowance`
+     is that GET's transfer allowance. Body or landing delays on small requests
+     therefore raise deadlines without skewing the per-MiB rate and age out
+     naturally as later GETs of any size complete.
+
+   The initial delay is 500 ms (`RaceStragglers::START`). Once the base window
+   fills (64 GETs), the deadline is the base estimate plus the transfer
+   allowance (floored by 500 ms for requests of at least 256 KiB until the
+   transfer-rate window also fills). When `GetQueue` merges waiting GETs, the
+   merged dispatch keeps the earliest member deadline (item 11).
+
+   For example, 64 small footers cannot set a 30 ms deadline for a 4 MiB GET.
+   With a 30 ms first-byte estimate and 20 ms per MiB, the deadline is 110 ms.
+
+   Earlier tests used a 4,096-sample window with a 256-sample
    warmup. That setup left early 1.1 s footer GETs and a 6.3 s stalled body
    unraced. Offline modeling on October 2026 ClickBench traces estimated that
    uncapped p90 late racing adds ~10% more GETs and 8–10% more bytes. In
@@ -221,9 +238,16 @@ PVLDB 16(11), 2023) establish five constraints:
    (`after`), and queue wait time (`waited`). Policies maintain their own
    internal state over these events.
 
-10. **Default read policy balances tail latency and request cost.** The
-    default read policy is `RaceStragglers::default()` over
-    `FetchRuns::default()`:
+   Both winners follow the same rule. The cache reports `Finished` and
+   `Landed` only after the block writes succeed. A failure or cancellation
+   during a block write produces `Failed` or `Cancelled`, respectively.
+
+10. **The timer determines the default read policy.** Without a timer,
+    the cache uses `FetchRuns::default()` and collects no latency samples.
+    With a timer, it uses `RaceStragglers::default()` over
+    `FetchRuns::default()`. An explicit `with_read_policy` takes precedence
+    in both cases.
+
     - Normal and `ReadIntent::Latency` reads split runs at 4 MiB, send each
       GET once initially, and race stragglers late at p90 when `with_sleep`
       is configured.

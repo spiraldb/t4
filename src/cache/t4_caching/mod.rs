@@ -249,7 +249,7 @@ impl<T> CacheBuilder<T> {
         self
     }
 
-    /// [`RaceStragglers`] at the p90 unless set.
+    /// The default is [`FetchRuns`] without a timer and [`RaceStragglers`] at p90 with a timer.
     pub fn with_read_policy(mut self, policy: impl ReadPolicy + 'static) -> Self {
         self.reads = Some(Arc::new(policy));
         self
@@ -396,10 +396,10 @@ impl<T> CacheBuilder<T> {
             crate::Error::InvalidArgument("the network's bytes in flight must be > 0"),
         )?;
         let clock = self.clock.unwrap_or_default();
-        let reads = self
-            .reads
-            .take()
-            .unwrap_or_else(|| Arc::new(RaceStragglers::default()));
+        let reads = self.reads.take().unwrap_or_else(|| match self.sleep {
+            Some(_) => Arc::new(RaceStragglers::default()),
+            None => Arc::new(FetchRuns::default()),
+        });
         let mut tiers = TierSettings::new(
             self.file_system,
             memory_chunks,

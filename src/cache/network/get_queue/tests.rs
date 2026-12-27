@@ -292,20 +292,34 @@ mod late_race {
                 assert!(polled(waiter).is_none());
             }
             drop(blocker);
+            let before = network.clock.now();
             assert!(polled(&mut lower).is_none());
             assert!(polled(&mut upper).is_none());
-            let requests = reader.0.lock().unwrap();
-            if timed && low.late_race().is_some() != high.late_race().is_some() {
-                assert_eq!(*requests, [0..MIB, MIB..2 * MIB]);
-            } else {
-                assert_eq!(requests.as_slice(), std::slice::from_ref(&(0..2 * MIB)));
-            }
+            let elapsed = network.clock.now() - before;
+            let mut requests = reader.0.lock().unwrap();
             let expected = [low.late_race(), high.late_race()]
                 .into_iter()
                 .flatten()
                 .min()
                 .filter(|_| timed);
-            assert_eq!(delays.lock().unwrap().as_slice(), expected.as_slice());
+            match (expected, delays.lock().unwrap().as_slice()) {
+                (None, []) => {}
+                (Some(after), [delay]) => {
+                    assert!((after.saturating_sub(elapsed)..=after).contains(delay));
+                }
+                // A preemption can consume the entire delay before the first timer poll.
+                (Some(after), []) if elapsed >= after => {
+                    let sent = requests.len();
+                    requests.dedup();
+                    assert_eq!(sent, requests.len() + 1, "one immediate retry");
+                }
+                pair => panic!("unexpected late timer {pair:?}"),
+            }
+            if timed && low.late_race().is_some() != high.late_race().is_some() {
+                assert_eq!(*requests, [0..MIB, MIB..2 * MIB]);
+            } else {
+                assert_eq!(requests.as_slice(), std::slice::from_ref(&(0..2 * MIB)));
+            }
         }
     }
 
@@ -335,15 +349,19 @@ mod late_race {
         crate::io::test_schedule::TestSchedule::once(|| {
             let policy = RaceStragglers::default();
             let learn = |us| {
+                let total = Duration::from_micros(us);
                 policy.on_io(&IoEvent::new(
                     Io::Get {
                         path: b"f",
                         bytes: 0..MIB,
                         racer: 0,
                     },
-                    IoPhase::Finished {
-                        bytes: MIB,
-                        after: Duration::from_micros(us),
+                    IoPhase::Landed {
+                        answered: Duration::ZERO,
+                        received: total,
+                        landing: Duration::ZERO,
+                        after: total,
+                        waited: Duration::ZERO,
                     },
                 ))
             };

@@ -11,7 +11,6 @@ pub(super) struct IoReport<'r> {
     clock: Clock,
     ended: bool,
     answered: Duration,
-    received: Duration,
 }
 
 impl<'r> IoReport<'r> {
@@ -34,7 +33,6 @@ impl<'r> IoReport<'r> {
             clock: clock.clone(),
             ended: false,
             answered: Duration::ZERO,
-            received: Duration::ZERO,
         }
     }
 
@@ -45,23 +43,20 @@ impl<'r> IoReport<'r> {
         });
     }
 
-    pub(super) fn finished(&mut self, bytes: u64) {
-        self.finished_at(bytes, self.clock.now());
-    }
-
-    pub(super) fn finished_at(&mut self, bytes: u64, at: Duration) {
+    fn finished_at(&mut self, at: Duration) -> Duration {
+        let bytes = self.io.bytes();
         self.ended = true;
-        self.received = at.saturating_sub(self.started);
-        self.report(IoPhase::Finished {
-            bytes,
-            after: self.received,
-        });
+        let after = at.saturating_sub(self.started);
+        self.report(IoPhase::Finished { bytes, after });
+        after
     }
 
-    pub(super) fn landed(self, landing: Duration, waited: Duration) {
+    /// Only a successful commit completes a GET. Its transfer time excludes the commit.
+    pub(super) fn landed(mut self, received_at: Duration, landing: Duration, waited: Duration) {
+        let received = self.finished_at(received_at);
         self.report(IoPhase::Landed {
             answered: self.answered,
-            received: self.received,
+            received,
             landing,
             after: self.clock.now().saturating_sub(self.started),
             waited,
@@ -82,8 +77,7 @@ impl<'r> IoReport<'r> {
         let done = io.await;
         match &done {
             Ok(_) => {
-                let bytes = self.io.bytes();
-                self.finished(bytes);
+                self.finished_at(self.clock.now());
             }
             Err(_) => self.failed(),
         }
