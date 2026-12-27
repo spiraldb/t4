@@ -15,8 +15,8 @@ use crate::io::error::{Error, Result};
 use crate::io::sync::Arc;
 
 use super::disk_writer::LandedBlock;
-use super::partial_read::{BlockFate, FetchBlockPlan, FetchedOutput, PartialRead, PlannedFetch};
-use super::{ObjectCache, ProvisionalRead};
+use super::partial_read::{BlockFate, FetchedOutput, PartialRead, PreparedFetch};
+use super::{ObjectCache, ProvisionalRead, Tiers};
 
 impl ObjectCache {
     #[cfg(all(test, any(unix, feature = "shuttle")))]
@@ -25,89 +25,17 @@ impl ObjectCache {
         read: &mut PartialRead,
         fetch: Range<u64>,
     ) -> Result<FetchedBlocks<'_>> {
-        let at = read
-            .fetches
-            .iter()
-            .position(|planned| planned.bytes == fetch)
-            .expect("a fetch is one the read planned, taken once");
-        let planned = read.fetches.remove(at);
-        self.prepare_fetch(read, planned)
+        Ok(FetchedBlocks::for_read(
+            &self.tiers,
+            read.prepare_fetch(fetch)?,
+        ))
     }
 
     pub(in crate::cache) fn prepare_fetches(
         &self,
         read: &mut PartialRead,
     ) -> Result<Vec<FetchedBlocks<'_>>> {
-        std::mem::take(&mut read.fetches)
-            .into_iter()
-            .map(|fetch| self.prepare_fetch(read, fetch))
-            .collect()
-    }
-
-    fn prepare_fetch(
-        &self,
-        read: &mut PartialRead,
-        planned: PlannedFetch,
-    ) -> Result<FetchedBlocks<'_>> {
-        let PlannedFetch {
-            bytes: fetch,
-            race,
-            late,
-            first,
-            blocks: planned,
-        } = planned;
-        let blocks = if planned.len() == 1 {
-            let FetchBlockPlan { fate, claim } =
-                planned.into_iter().next().expect("single planned block");
-            let (landing, output) = Self::plan_landing(read, first, fate)?;
-            FetchedBlockSlots::Single([FetchedBlock {
-                landing,
-                output,
-                claim,
-            }])
-        } else {
-            let mut blocks = Vec::with_capacity(planned.len());
-            for (index, FetchBlockPlan { fate, claim }) in (first..).zip(planned) {
-                let (landing, output) = Self::plan_landing(read, index, fate)?;
-                blocks.push(FetchedBlock {
-                    landing,
-                    output,
-                    claim,
-                });
-            }
-            FetchedBlockSlots::Many(blocks)
-        };
-        Ok(FetchedBlocks {
-            cache: self,
-            version: read.version,
-            provisional: read.provisional.clone(),
-            range: fetch,
-            race,
-            late,
-            received: 0,
-            first,
-            blocks,
-        })
-    }
-
-    fn plan_landing(
-        read: &mut PartialRead,
-        index: u32,
-        fate: BlockFate,
-    ) -> Result<(Landing<'static>, Option<FetchedOutput>)> {
-        let (landing, output) = match fate {
-            BlockFate::Asked(admit) => (
-                Landing::Due(admit),
-                read.lend_for_block(read.version.block_range(index))?,
-            ),
-            BlockFate::Widened(admit) => (Landing::Due(admit), None),
-            BlockFate::Bypass => (
-                Landing::Nowhere,
-                read.lend_for_block(read.version.block_range(index))?,
-            ),
-            BlockFate::Dropped => (Landing::Nowhere, None),
-        };
-        Ok((landing, output))
+        FetchedBlocks::prepare_fetches(&self.tiers, read)
     }
 
     #[cfg(all(test, feature = "shuttle"))]
@@ -121,18 +49,20 @@ impl ObjectCache {
         blocks.land(fetched).await?;
         blocks.finish().await
     }
+}
 
+impl Tiers {
     /// A block bound for disk lands in pages of its own, outside the memory tier: every fetch
     /// in flight lands its blocks however small the tier. A memory-admitted block whose tier is
     /// still full after eviction falls back to disk when the placement policy allows spillover
     /// and disk can take a block; whenever neither tier can cache a non-`Bypass` block, its bytes
     /// are passed directly to all concurrent `InFlight` waiters via `Landing::Passing`.
     fn landing(&self, key: BlockKey, admit: Admit, len: usize) -> Landing<'_> {
-        if self.tiers.blocks.get(key).is_some() {
+        if self.blocks.get(key).is_some() {
             return Landing::Nowhere;
         }
         let admit = match admit {
-            Admit::Disk if self.tiers.disk.is_none() => Admit::Discard,
+            Admit::Disk if self.disk.is_none() => Admit::Discard,
             other => other,
         };
         match admit {
@@ -141,12 +71,12 @@ impl ObjectCache {
                     .ok()
                     .and_then(NonZeroU32::new)
                     .expect("a block is a chunk's bytes or fewer, one or more");
-                match self.tiers.allocate_memory() {
+                match self.allocate_memory() {
                     Some(writer) => {
-                        let (chunk, lent) = writer.lend_for_read(&self.tiers.memory, actual_len);
+                        let (chunk, lent) = writer.lend_for_read(&self.memory, actual_len);
                         Landing::Memory { chunk, lent }
                     }
-                    None if self.tiers.placement.spill_to_disk_when_memory_full() => {
+                    None if self.placement.spill_to_disk_when_memory_full() => {
                         self.disk_landing_or_passing(len)
                     }
                     None => Landing::Passing(Passing::new(len)),
@@ -159,7 +89,7 @@ impl ObjectCache {
     }
 
     fn disk_landing_or_passing(&self, len: usize) -> Landing<'_> {
-        if self.tiers.takes_disk_block()
+        if self.takes_disk_block()
             && let Ok(pages) = ReadOutput::new_zeroed_padding(0..len as u64)
         {
             return Landing::Disk(pages);
@@ -173,13 +103,13 @@ impl ObjectCache {
         let Some(landed) = LandedBlock::new(key, pages, claim) else {
             return;
         };
-        self.tiers.enqueue_landed(landed).await;
+        self.enqueue_landed(landed).await;
     }
 
     fn cache_landed(&self, key: BlockKey, landing: Landing<'_>) {
         match landing {
             Landing::Memory { chunk, lent } => {
-                self.tiers.publish_memory(&lent.publish(chunk, key), None);
+                self.publish_memory(&lent.publish(chunk, key), None);
             }
             Landing::Due(_) | Landing::Disk(_) | Landing::Passing(_) | Landing::Nowhere => {}
         }
@@ -187,7 +117,7 @@ impl ObjectCache {
 }
 
 pub(in crate::cache) struct FetchedBlocks<'c> {
-    cache: &'c ObjectCache,
+    tiers: &'c Tiers,
     version: FileVersion,
     provisional: Option<Arc<ProvisionalRead>>,
     /// Whole blocks from a block's start, or exact requested bytes for a bypass fetch.
@@ -260,13 +190,13 @@ impl FetchedBlocks<'_> {
         while piece.has_remaining() {
             let at = self.range.start + self.received;
             let block_number = at / BLOCK_SIZE_U64;
-            let index = PartialRead::offset(block_number - u64::from(self.first));
-            let within = PartialRead::offset(at % BLOCK_SIZE_U64);
+            let index = Self::offset(block_number - u64::from(self.first));
+            let within = Self::offset(at % BLOCK_SIZE_U64);
             if within == 0 {
                 self.decide_landing(index);
             }
             let block_end = ((block_number + 1) * BLOCK_SIZE_U64).min(self.range.end);
-            let taken = piece.chunk().len().min(PartialRead::offset(block_end - at));
+            let taken = piece.chunk().len().min(Self::offset(block_end - at));
             let block = &mut self.blocks[index];
             if let Some(output) = &mut block.output {
                 output.copy_in(at, &piece.chunk()[..taken]);
@@ -309,12 +239,12 @@ impl FetchedBlocks<'_> {
                     claim.passed(passing.into_pieces());
                 }
             }
-            Landing::Disk(pages) => self.cache.write_landed(key, pages, claim).await,
+            Landing::Disk(pages) => self.tiers.write_landed(key, pages, claim).await,
             landing => {
-                self.cache.cache_landed(key, landing);
+                self.tiers.cache_landed(key, landing);
                 // Ends with wherever a tier holds the block, even if another fetch put it there.
                 if let Some(claim) = claim {
-                    claim.ended(self.cache.tiers.blocks.get(key));
+                    claim.ended(self.tiers.blocks.get(key));
                 }
             }
         }
@@ -323,7 +253,7 @@ impl FetchedBlocks<'_> {
     fn decide_landing(&mut self, index: usize) {
         if let Landing::Due(admit) = self.blocks[index].landing {
             let key = self.key(index);
-            let landing = self.cache.landing(key, admit, self.block_len(index));
+            let landing = self.tiers.landing(key, admit, self.block_len(index));
             self.blocks[index].landing = landing;
         }
     }
@@ -333,9 +263,13 @@ impl FetchedBlocks<'_> {
         BlockKey::new(self.version.id(), number)
     }
 
+    fn offset(within_fetch: u64) -> usize {
+        usize::try_from(within_fetch).expect("a fetch's bytes fit in memory")
+    }
+
     fn block_len(&self, index: usize) -> usize {
         let start = index as u64 * BLOCK_SIZE_U64;
-        PartialRead::offset((self.range.end - self.range.start - start).min(BLOCK_SIZE_U64))
+        Self::offset((self.range.end - self.range.start - start).min(BLOCK_SIZE_U64))
     }
 
     fn wrong_length(range: &Range<u64>, more_or_fewer: &str) -> Error {
@@ -347,14 +281,53 @@ impl FetchedBlocks<'_> {
 }
 
 impl<'c> FetchedBlocks<'c> {
+    fn prepare_fetches(tiers: &'c Tiers, read: &mut PartialRead) -> Result<Vec<Self>> {
+        Ok(read
+            .prepare_fetches()?
+            .into_iter()
+            .map(|prepared| Self::for_read(tiers, prepared))
+            .collect())
+    }
+
+    fn for_read(tiers: &'c Tiers, prepared: PreparedFetch) -> Self {
+        let single = prepared.blocks.len() == 1;
+        let mut blocks = prepared.blocks.into_iter().map(|(fate, output, claim)| {
+            let landing = match fate {
+                BlockFate::Asked(admit) | BlockFate::Widened(admit) => Landing::Due(admit),
+                BlockFate::Bypass | BlockFate::Dropped => Landing::Nowhere,
+            };
+            FetchedBlock {
+                landing,
+                output,
+                claim,
+            }
+        });
+        let blocks = if single {
+            FetchedBlockSlots::Single([blocks.next().expect("single planned block")])
+        } else {
+            FetchedBlockSlots::Many(blocks.collect())
+        };
+        Self {
+            tiers,
+            version: prepared.version,
+            provisional: prepared.provisional,
+            range: prepared.bytes,
+            race: prepared.race,
+            late: prepared.late,
+            received: 0,
+            first: prepared.first,
+            blocks,
+        }
+    }
+
     pub(super) fn for_single_write(
-        cache: &'c ObjectCache,
+        tiers: &'c Tiers,
         version: FileVersion,
         admit: Admit,
         claim: FetchClaim,
     ) -> Self {
         Self {
-            cache,
+            tiers,
             version,
             provisional: None,
             range: 0..version.size(),
@@ -371,7 +344,7 @@ impl<'c> FetchedBlocks<'c> {
     }
 
     pub(super) fn for_write(
-        cache: &'c ObjectCache,
+        tiers: &'c Tiers,
         version: FileVersion,
         first: u32,
         range: Range<u64>,
@@ -393,7 +366,7 @@ impl<'c> FetchedBlocks<'c> {
             })
             .collect();
         Self {
-            cache,
+            tiers,
             version,
             provisional: None,
             range,

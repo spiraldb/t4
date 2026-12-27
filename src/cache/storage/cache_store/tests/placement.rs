@@ -154,8 +154,13 @@ fn a_lost_promotion_serves_its_private_copy_until_the_reader_drops() {
             .unwrap();
         assert!(cache.tiers.evict_from_disk(chunk));
 
-        let promoted =
-            block_on(cache.promote(source, &plan.into_blocks()[0], &FetchRuns::default())).unwrap();
+        let promoted = block_on(cache.tiers.promote(
+            source,
+            &plan.into_blocks()[0],
+            &FetchRuns::default(),
+            &cache.clock,
+        ))
+        .unwrap();
         let eviction::Promotion::InMemory(reader) = promoted else {
             panic!("the free memory chunk must hold the private copy");
         };

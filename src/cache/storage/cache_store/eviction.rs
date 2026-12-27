@@ -10,20 +10,20 @@ use crate::io::error::Result;
 #[cfg(all(test, feature = "shuttle"))]
 use crate::cache::{ChunkId, storage::disk::DiskChunkWriter};
 
+use super::Tiers;
 use super::disk_writer::VictimEnqueue;
 use super::publication::MemoryPlacement;
-use super::{ObjectCache, Tiers};
 
-impl ObjectCache {
+impl Tiers {
     /// If the block left disk meanwhile, the memory copy still serves the caller, then goes back.
     pub(super) async fn promote<'c>(
         &'c self,
         on_disk: DiskChunkReader<'c>,
         block: &PlannedBlock,
         reads: &dyn ReadPolicy,
+        clock: &crate::io::time::Clock,
     ) -> Result<Promotion<'c>> {
-        let tiers = &*self.tiers;
-        let Some(writer) = tiers.allocate_memory() else {
+        let Some(writer) = self.allocate_memory() else {
             return Ok(Promotion::NoRoom(on_disk));
         };
         let range = block.object_range();
@@ -31,27 +31,27 @@ impl ObjectCache {
             .ok()
             .and_then(NonZeroU32::new)
             .expect("a block is a chunk's bytes or fewer, one or more");
-        let (buffer, lent) = writer.lend_for_read(&tiers.memory, actual_len);
+        let (buffer, lent) = writer.lend_for_read(&self.memory, actual_len);
         let report = IoReport::start(
             reads,
             Io::DiskRead {
                 drive: on_disk.position().file(),
                 bytes: buffer.len_u32(),
             },
-            &self.clock,
+            clock,
         );
         let filled = match report
-            .awaiting(tiers.disk().files.read_chunk_start(&on_disk, buffer))
+            .awaiting(self.disk().files.read_chunk_start(&on_disk, buffer))
             .await
         {
             Ok(filled) => filled,
             Err(err) => {
-                tiers.evict_disk_reader(on_disk);
+                self.evict_disk_reader(on_disk);
                 return Err(err);
             }
         };
         let in_memory = lent.publish(filled, on_disk.block());
-        tiers.publish_memory(&in_memory, Some(&on_disk));
+        self.publish_memory(&in_memory, Some(&on_disk));
         Ok(Promotion::InMemory(in_memory))
     }
 }
@@ -176,13 +176,12 @@ mod tests {
     #[cfg(feature = "shuttle")]
     use shuttle::future::block_on;
 
-    use super::*;
     use crate::cache::BLOCK_SIZE_U64;
     use crate::cache::policy::{
         Admit, BlockRead, ClockPolicy, DiskHit, FetchRuns, MemoryVictim, PlacementPolicy, Tier,
     };
     use crate::cache::storage::index::Location;
-    use crate::cache::storage::{CacheFiles, DiskFile};
+    use crate::cache::storage::{CacheFiles, DiskFile, ObjectCache};
     use crate::cache::{BlockKey, ChunkId};
     use crate::io::file_system::FileSystem;
     use crate::io::sync::{Arc, thread};

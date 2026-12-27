@@ -176,7 +176,9 @@ fn a_stale_entry_reads_as_remote() {
         read_through(&cache, &other, &data, 0..MIB);
         assert_eq!(location(&cache, &other, 0), Some(Location::Memory(chunk)));
         assert!(matches!(
-            cache.hold(key(&old, 0), Some(Location::Memory(chunk))),
+            cache
+                .tiers
+                .hold(key(&old, 0), Some(Location::Memory(chunk))),
             HeldBlock::Remote
         ));
     });

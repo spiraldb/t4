@@ -1620,7 +1620,7 @@ fn disk_republish_vs_delayed_plan_io_error_leaves_no_stale_index_entry() {
             spawn(&cache, move |cache| read(cache, &a, true)),
             spawn(&cache, move |cache| {
                 for _ in 0..8 {
-                    if let super::locate::HeldBlock::Disk(reader) = cache.hold(key, old) {
+                    if let super::locate::HeldBlock::Disk(reader) = cache.tiers.hold(key, old) {
                         cache.tiers.evict_disk_reader(reader);
                         break;
                     }
