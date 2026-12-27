@@ -13,7 +13,7 @@ use futures_util::future::BoxFuture;
 use super::Sleep;
 use crate::cache::cache_stores::FileVersionKey;
 use crate::io::io_task::TaskCompletion;
-use crate::io::sync::atomic::{AtomicU64, Ordering};
+use crate::io::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 use crate::io::waker_relay::WakerRelay;
 
@@ -159,10 +159,10 @@ impl GetQueue {
     }
 
     fn start_place(self: &Arc<Self>, state: &mut QueueState, cost: u64) -> GetPlace {
+        state.unfrozen += u128::from(cost);
         let active = if self.track_stalls {
             ActivePermit::Tracked(state.start_active(cost))
         } else {
-            state.in_flight += cost;
             ActivePermit::Untracked(cost)
         };
         GetPlace {
@@ -175,15 +175,10 @@ impl GetQueue {
         let turns = {
             let mut state = self.state();
             match done {
-                ActivePermit::Untracked(cost) => {
-                    state.in_flight -= *cost;
-                    self.admit(&mut state)
-                }
-                ActivePermit::Tracked(done) => {
-                    state.remove_active(done);
-                    self.admit(&mut state)
-                }
+                ActivePermit::Untracked(cost) => state.unfrozen -= u128::from(*cost),
+                ActivePermit::Tracked(done) => state.remove_active(done),
             }
+            self.admit(&mut state)
         };
         self.hand_all(turns);
     }
@@ -336,7 +331,7 @@ impl GetQueue {
 
     #[cfg(test)]
     pub(super) fn in_flight(&self) -> u64 {
-        self.state().unfrozen_in_flight()
+        u64::try_from(self.state().unfrozen).unwrap_or(u64::MAX)
     }
 
     #[cfg(test)]
@@ -346,7 +341,7 @@ impl GetQueue {
             .iter()
             .filter(|active| active.is_stalled())
             .map(|active| active.cost)
-            .sum()
+            .fold(0, u64::saturating_add)
     }
 
     #[cfg(test)]
@@ -385,50 +380,75 @@ impl ActivePermit {
 #[derive(Debug)]
 struct ActiveGet {
     cost: u64,
-    stalled_at: AtomicU64,
-    /// `0` until `start_stall_window` samples an already-running transfer (`progress >= 1`).
+    /// Only the queue lock permits access to this swap-remove index.
+    index: AtomicUsize,
+    /// Zero until the first full stall window.
     sampled_at: AtomicU64,
-    progress: AtomicU64,
+    progress_and_frozen: AtomicU64,
 }
 
 impl ActiveGet {
-    fn new(cost: u64) -> Self {
+    const FROZEN: u64 = 1;
+
+    fn new(cost: u64, index: usize) -> Self {
         Self {
             cost,
-            stalled_at: AtomicU64::new(0),
+            index: AtomicUsize::new(index),
             sampled_at: AtomicU64::new(0),
-            progress: AtomicU64::new(1),
+            progress_and_frozen: AtomicU64::new(2),
         }
     }
 
-    fn note_progress(&self) {
-        self.progress.fetch_add(1, Ordering::AcqRel);
+    fn remove_from(&self, active: &mut Vec<Arc<Self>>) {
+        let at = self.index.load(Ordering::Relaxed);
+        active.swap_remove(at);
+        if let Some(moved) = active.get(at) {
+            moved.index.store(at, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the frozen generation that needs a charge under the queue lock.
+    fn note_progress(&self) -> Option<u64> {
+        let previous = self.progress_and_frozen.fetch_add(2, Ordering::Relaxed);
+        (previous & Self::FROZEN != 0).then_some(previous.wrapping_add(2))
+    }
+
+    fn thaw(&self, frozen: u64) -> bool {
+        self.progress_and_frozen
+            .compare_exchange(
+                frozen,
+                frozen & !Self::FROZEN,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
     }
 
     fn progress(&self) -> u64 {
-        self.progress.load(Ordering::Acquire)
+        // Freeze and thaw do not count as progress for joined readers.
+        self.progress_and_frozen.load(Ordering::Relaxed) & !Self::FROZEN
     }
 
     fn sample_window(&self) {
-        self.sampled_at.store(self.progress(), Ordering::Release);
+        self.sampled_at.store(self.progress(), Ordering::Relaxed);
     }
 
     fn is_stalled(&self) -> bool {
-        let stalled_at = self.stalled_at.load(Ordering::Acquire);
-        stalled_at != 0 && self.progress() <= stalled_at
+        self.progress_and_frozen.load(Ordering::Relaxed) & Self::FROZEN != 0
     }
 
-    /// Freezes this GET if it was sampled at the start of the current window, is not already
-    /// stalled, and its progress has not advanced since. Transfers started mid-window have
-    /// `sampled_at == 0` and wait for the next window.
     fn freeze_if_unchanged(&self) -> bool {
-        let observed = self.sampled_at.load(Ordering::Acquire);
-        if observed != 0 && !self.is_stalled() && self.progress() == observed {
-            self.stalled_at.store(observed, Ordering::Release);
-            true
-        } else {
-            false
-        }
+        let sampled = self.sampled_at.load(Ordering::Relaxed);
+        sampled != 0
+            && self
+                .progress_and_frozen
+                .compare_exchange(
+                    sampled,
+                    sampled | Self::FROZEN,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
     }
 }
 
@@ -440,7 +460,8 @@ struct MergeKey {
 
 #[derive(Default)]
 struct QueueState {
-    in_flight: u64,
+    // Several oversized GETs can resume together. Keep the exact sum until release.
+    unfrozen: u128,
     active: Vec<Arc<ActiveGet>>,
     stall_window: u64,
     next: u64,
@@ -453,14 +474,15 @@ struct QueueState {
 
 impl QueueState {
     fn start_active(&mut self, cost: u64) -> Arc<ActiveGet> {
-        let active = Arc::new(ActiveGet::new(cost));
+        let active = Arc::new(ActiveGet::new(cost, self.active.len()));
         self.active.push(Arc::clone(&active));
         active
     }
 
     fn remove_active(&mut self, done: &Arc<ActiveGet>) {
-        if let Some(at) = self.active.iter().position(|a| Arc::ptr_eq(a, done)) {
-            self.active.swap_remove(at);
+        done.remove_from(&mut self.active);
+        if !done.is_stalled() {
+            self.unfrozen -= u128::from(done.cost);
         }
     }
 
@@ -473,30 +495,20 @@ impl QueueState {
         }
     }
 
-    fn freeze_stalled(&self) -> bool {
+    fn freeze_stalled(&mut self) -> bool {
         let mut froze_any = false;
         for active in &self.active {
-            froze_any |= active.freeze_if_unchanged();
+            if active.freeze_if_unchanged() {
+                self.unfrozen -= u128::from(active.cost);
+                froze_any = true;
+            }
         }
         froze_any
     }
 
-    fn unfrozen_in_flight(&self) -> u64 {
-        if self.active.is_empty() {
-            return self.in_flight;
-        }
-        self.active
-            .iter()
-            .filter(|active| !active.is_stalled())
-            .fold(self.in_flight, |sum, active| {
-                sum.saturating_add(active.cost)
-            })
-    }
-
-    /// A GET bigger than the cap goes alone, or it would never go.
+    /// A GET bigger than the cap goes alone.
     fn has_room(&self, bytes: u64, most: u64) -> bool {
-        let unfrozen = self.unfrozen_in_flight();
-        unfrozen == 0 || most.checked_sub(unfrozen).is_some_and(|room| bytes <= room)
+        self.unfrozen == 0 || self.unfrozen + u128::from(bytes) <= u128::from(most)
     }
 
     fn wait(&mut self, waiting: WaitingGet) -> u64 {
@@ -647,8 +659,15 @@ pub(super) struct GetPlace {
 
 impl GetPlace {
     pub(super) fn note_progress(&self) {
-        if let ActivePermit::Tracked(active) = &self.active {
-            active.note_progress();
+        if let ActivePermit::Tracked(active) = &self.active
+            && let Some(frozen) = active.note_progress()
+        {
+            // The queue lock keeps the bit and charge in sync. Only the latest
+            // progress update can thaw the GET, and this borrow excludes release.
+            let mut state = self.queue.state();
+            if active.thaw(frozen) {
+                state.unfrozen += u128::from(active.cost);
+            }
         }
     }
 }
@@ -857,3 +876,74 @@ mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
+
+#[cfg(all(test, not(any(feature = "shuttle", loom))))]
+#[test]
+fn arbtest_stall_charges_match_active_permits() {
+    arbtest::arbtest(|u| {
+        let queue = Arc::new(GetQueue::new(NonZeroU64::MAX, 0, true, true));
+        let mut places = Vec::<GetPlace>::new();
+        for &op in u.bytes(u.len().min(128))? {
+            let index = usize::from(op / 5) % places.len().max(1);
+            match op % 5 {
+                0 => queue.state().start_stall_window(),
+                1 => {
+                    queue.state().freeze_stalled();
+                }
+                2 if !places.is_empty() => drop(places.swap_remove(index)),
+                3 if !places.is_empty() => places[index].note_progress(),
+                _ => {
+                    let cost = if op & 128 == 0 {
+                        u64::from(op)
+                    } else {
+                        u64::MAX
+                    };
+                    let mut state = queue.state();
+                    if state.has_room(cost, queue.most) {
+                        places.push(queue.start_place(&mut state, cost));
+                    }
+                }
+            }
+            let state = queue.state();
+            let expected: u128 = places
+                .iter()
+                .filter_map(|place| place.active.tracked())
+                .filter(|get| !get.is_stalled())
+                .map(|get| u128::from(get.cost))
+                .sum();
+            assert_eq!(state.unfrozen, expected);
+            assert_eq!(state.active.len(), places.len());
+        }
+        drop(places);
+        assert_eq!(queue.in_flight(), 0);
+        Ok(())
+    });
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+#[test]
+fn progress_races_freeze_and_restores_oversized_charges_once() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let queue = Arc::new(GetQueue::new(NonZeroU64::MIN, 0, true, true));
+        let first = Arc::new(queue.start_place(&mut queue.state(), u64::MAX));
+        queue.state().start_stall_window();
+        assert!(queue.state().freeze_stalled());
+        let second = queue.start_place(&mut queue.state(), u64::MAX);
+        queue.state().start_stall_window();
+        let resumed = Arc::clone(&first);
+        let worker = crate::io::sync::thread::spawn(move || {
+            resumed.note_progress();
+            second.note_progress();
+            second
+        });
+        first.note_progress();
+        queue.state().freeze_stalled();
+        let second = worker.join().unwrap();
+        assert_eq!(queue.state().unfrozen, 2 * u128::from(u64::MAX));
+        drop(first);
+        assert_eq!(queue.in_flight(), u64::MAX);
+        assert!(!queue.state().has_room(1, queue.most));
+        drop(second);
+        assert_eq!(queue.in_flight(), 0);
+    });
+}
