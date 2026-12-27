@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
@@ -28,6 +28,7 @@ use t4::{
     FileHandle, PAGE_SIZE_U64, RemoteByteStream, RemoteCache, RemoteFile, RemoteResult,
     RemoteStorage, T4Caching,
 };
+use t4_bench::fixture_pool::{FixturePool, RoundLifecycle};
 use t4_bench::request_cost::{CountedStore, RequestCounter};
 use t4_bench::synthetic_objects::SyntheticObjects;
 
@@ -47,9 +48,20 @@ const UNALIGNED_OFFSET: u64 = 137;
 const COLD_POINT_SIZES: [u64; 2] = [4 << 10, 64 << 10];
 const REMOTE_TRY_READ_SIZES: [u64; 3] = [64, 4 << 10, 1 << 20];
 const SINGLE_BLOCK_READ_SIZES: [u64; 2] = [4 << 10, 1 << 20];
-const POOLED_FIXTURES: usize = 5;
+const WARM_POOL_FIXTURES: usize = 32;
+const WARM_POOL_ROUNDS_PER_FIXTURE: usize = 4;
+const WARM_POOL_SAMPLE_COUNT: u32 = (WARM_POOL_FIXTURES * WARM_POOL_ROUNDS_PER_FIXTURE) as u32;
+const WARM_FIXTURE_CAPACITY_BYTES: u64 = 8 << 20;
+const COPY_POOL_FIXTURES: usize = 16;
+const COPY_POOL_ROUNDS_PER_FIXTURE: usize = 8;
+const COPY_POOL_SAMPLE_COUNT: u32 = (COPY_POOL_FIXTURES * COPY_POOL_ROUNDS_PER_FIXTURE) as u32;
 const POOLED_FIXTURE_CAPACITY_BYTES: u64 = 16 << 20;
 const SINGLE_BLOCK_SAMPLE_SIZE: u32 = 64;
+const COLD_POINT_SAMPLE_SIZE: u32 = 8;
+const MULTI_BLOCK_COPY_FIXTURES: usize = 8;
+const MULTI_BLOCK_COPY_ROUNDS_PER_FIXTURE: usize = 16;
+const MULTI_BLOCK_COPY_SAMPLE_COUNT: u32 =
+    (MULTI_BLOCK_COPY_FIXTURES * MULTI_BLOCK_COPY_ROUNDS_PER_FIXTURE) as u32;
 const MULTI_BLOCK_COPY_SAMPLE_SIZE: u32 = 1;
 const TRY_READ_MISS_SAMPLE_SIZE: u32 = 128;
 const PINS_EXHAUSTED_FIXTURES: usize = 32;
@@ -83,20 +95,13 @@ struct WarmFixture {
 }
 
 impl WarmFixture {
-    const DEFAULT_CAPACITY_BYTES: u64 = 64 << 20;
-
-    fn new() -> Self {
-        Self::with_capacity(Self::DEFAULT_CAPACITY_BYTES)
-    }
-
-    fn with_capacity(capacity_bytes: u64) -> Self {
+    fn with_capacity_and_payload(capacity_bytes: u64, data: &Bytes) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(InMemory::new());
         let hot_path = Path::from("hot");
         let cold_path = Path::from("cold");
-        let data = Self::pattern_bytes(FILE_BYTES);
         block_on(store.put(&hot_path, data.clone().into())).unwrap();
-        block_on(store.put(&cold_path, data.into())).unwrap();
+        block_on(store.put(&cold_path, data.clone().into())).unwrap();
         let hot_meta = block_on(store.head(&hot_path)).unwrap();
         let cold_meta = block_on(store.head(&cold_path)).unwrap();
 
@@ -246,14 +251,14 @@ struct RemoteWarmFixture {
 }
 
 impl RemoteWarmFixture {
-    fn new() -> Self {
+    fn with_payload(payload: &Bytes) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let storage = Arc::new(StaticRemoteStorage::new(WarmFixture::pattern_bytes(
-            FILE_BYTES,
-        )));
+        let storage = Arc::new(StaticRemoteStorage::new(payload.clone()));
+        // Both `versioned` (4 MiB) and `immutable` (4 MiB) stay resident concurrently (8 MiB), so
+        // 16 MiB keeps 50% memory-pool headroom across all 32 pooled fixtures.
         let cache = RemoteCache::builder(Arc::clone(&storage) as Arc<dyn RemoteStorage>)
-            .with_memory_capacity(64 << 20)
-            .with_disk_file(dir.path().join("t4.cache"), 64 << 20)
+            .with_memory_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+            .with_disk_file(dir.path().join("t4.cache"), POOLED_FIXTURE_CAPACITY_BYTES)
             .build()
             .unwrap();
         let versioned = cache.open("hot", Some("v1".into()), FILE_BYTES);
@@ -413,14 +418,25 @@ struct ColdFixture {
 }
 
 impl ColdFixture {
-    fn new(admit: Admit) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+    fn pool(admit: Admit) -> FixturePool<Self> {
         let path = Path::from("cold.vortex");
         let store = Arc::new(SyntheticObjects::new([(path.clone(), COLD_FILE_BYTES)]));
         let meta = block_on(store.head(&path)).unwrap();
-        let cache = T4Caching::builder(store as Arc<dyn ObjectStore>)
-            .with_memory_capacity(64 << 20)
-            .with_disk_file(dir.path().join("t4.cache"), 64 << 20)
+        FixturePool::pooled(COPY_POOL_FIXTURES, move || {
+            Self::with_objects(&store, meta.clone(), admit, WARM_FIXTURE_CAPACITY_BYTES)
+        })
+    }
+
+    fn with_objects(
+        store: &Arc<SyntheticObjects>,
+        meta: ObjectMeta,
+        admit: Admit,
+        capacity_bytes: u64,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
+            .with_memory_capacity(capacity_bytes)
+            .with_disk_file(dir.path().join("t4.cache"), capacity_bytes)
             .with_placement_policy(move |sizes| FixedPlacementPolicy::new(sizes, admit))
             .build()
             .unwrap();
@@ -443,19 +459,19 @@ impl ColdFixture {
     }
 }
 
-// Pool 5 live WarmFixture instances so the 2 MiB multi-block copy fallback (and zero-copy
-// sizes) rotate across distinct physical-page layouts instead of locking onto a single fixture's
-// L2/THP placement. Pin sample_size=SINGLE_BLOCK_SAMPLE_SIZE (64) across the single-block sizes
-// so sub-microsecond ops run >10 µs per sample (>300× ARM CNTVCT_EL0 precision) and an occasional
-// first-sample page fault or scheduler tick cannot freeze Divan's auto-tuner at sample_size=1,
-// while keeping sample_size=1 on the 2 MiB multi-block copy fallback so every sample rotates to
-// the next pooled fixture (`--smoke` CLI flags still override both).
+// Single-block reads use 32 fixtures to vary page alignment and Graviton4 home nodes.
+// Each sample includes 64 reads so that a first-page fault cannot set the sample size to one.
+//
+// Both 2 MiB copy benchmarks rotate through eight fixtures for 16 rounds each.
+// One copy per sample keeps the active data near 18 MiB, half of the 36 MiB Graviton4 SLC.
+// The smoke test overrides both sample sizes.
 mod warm_ram_read {
     use super::*;
 
-    fn run(bencher: Bencher, len: u64) {
-        let pool = FixturePool::new(POOLED_FIXTURES, || {
-            WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+    fn run_pooled(bencher: Bencher, fixtures: usize, capacity_bytes: u64, len: u64) {
+        let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+        let pool = FixturePool::pooled(fixtures, || {
+            WarmFixture::with_capacity_and_payload(capacity_bytes, &payload)
         });
         bencher
             .counter(BytesCount::new(len))
@@ -463,33 +479,70 @@ mod warm_ram_read {
             .bench_local_refs(|lease| lease.fixture().read_hot(len));
     }
 
-    #[divan::bench(name = "4096", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    #[divan::bench(
+        name = "4096",
+        sample_count = WARM_POOL_SAMPLE_COUNT,
+        sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+    )]
     fn zero_copy_4k(bencher: Bencher) {
-        run(bencher, 4 << 10);
+        run_pooled(
+            bencher,
+            WARM_POOL_FIXTURES,
+            WARM_FIXTURE_CAPACITY_BYTES,
+            4 << 10,
+        );
     }
 
-    #[divan::bench(name = "65536", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    #[divan::bench(
+        name = "65536",
+        sample_count = WARM_POOL_SAMPLE_COUNT,
+        sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+    )]
     fn zero_copy_64k(bencher: Bencher) {
-        run(bencher, 64 << 10);
+        run_pooled(
+            bencher,
+            WARM_POOL_FIXTURES,
+            WARM_FIXTURE_CAPACITY_BYTES,
+            64 << 10,
+        );
     }
 
-    #[divan::bench(name = "1048576", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    #[divan::bench(
+        name = "1048576",
+        sample_count = WARM_POOL_SAMPLE_COUNT,
+        sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+    )]
     fn zero_copy_1m(bencher: Bencher) {
-        run(bencher, 1 << 20);
+        run_pooled(
+            bencher,
+            WARM_POOL_FIXTURES,
+            WARM_FIXTURE_CAPACITY_BYTES,
+            1 << 20,
+        );
     }
 
-    #[divan::bench(name = "2097152", sample_size = MULTI_BLOCK_COPY_SAMPLE_SIZE)]
+    #[divan::bench(
+        name = "2097152",
+        sample_count = MULTI_BLOCK_COPY_SAMPLE_COUNT,
+        sample_size = MULTI_BLOCK_COPY_SAMPLE_SIZE,
+    )]
     fn multi_block_copy_2m(bencher: Bencher) {
-        run(bencher, 2 << 20);
+        run_pooled(
+            bencher,
+            MULTI_BLOCK_COPY_FIXTURES,
+            POOLED_FIXTURE_CAPACITY_BYTES,
+            2 << 20,
+        );
     }
 }
 
 mod try_read_memory_hit {
     use super::*;
 
-    fn run(bencher: Bencher, len: u64) {
-        let pool = FixturePool::new(POOLED_FIXTURES, || {
-            WarmFixture::with_capacity(POOLED_FIXTURE_CAPACITY_BYTES)
+    fn run_pooled(bencher: Bencher, fixtures: usize, capacity_bytes: u64, len: u64) {
+        let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+        let pool = FixturePool::pooled(fixtures, || {
+            WarmFixture::with_capacity_and_payload(capacity_bytes, &payload)
         });
         bencher
             .counter(BytesCount::new(len))
@@ -497,117 +550,196 @@ mod try_read_memory_hit {
             .bench_local_refs(|lease| lease.fixture().try_read_hot(len));
     }
 
-    #[divan::bench(name = "64", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    #[divan::bench(
+        name = "64",
+        sample_count = WARM_POOL_SAMPLE_COUNT,
+        sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+    )]
     fn zero_copy_64b(bencher: Bencher) {
-        run(bencher, 64);
+        run_pooled(bencher, WARM_POOL_FIXTURES, WARM_FIXTURE_CAPACITY_BYTES, 64);
     }
 
-    #[divan::bench(name = "4096", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    #[divan::bench(
+        name = "4096",
+        sample_count = WARM_POOL_SAMPLE_COUNT,
+        sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+    )]
     fn zero_copy_4k(bencher: Bencher) {
-        run(bencher, 4 << 10);
+        run_pooled(
+            bencher,
+            WARM_POOL_FIXTURES,
+            WARM_FIXTURE_CAPACITY_BYTES,
+            4 << 10,
+        );
     }
 
-    #[divan::bench(name = "1048576", sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+    #[divan::bench(
+        name = "1048576",
+        sample_count = WARM_POOL_SAMPLE_COUNT,
+        sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+    )]
     fn zero_copy_1m(bencher: Bencher) {
-        run(bencher, 1 << 20);
+        run_pooled(
+            bencher,
+            WARM_POOL_FIXTURES,
+            WARM_FIXTURE_CAPACITY_BYTES,
+            1 << 20,
+        );
     }
 
-    #[divan::bench(name = "2097152", sample_size = MULTI_BLOCK_COPY_SAMPLE_SIZE)]
+    #[divan::bench(
+        name = "2097152",
+        sample_count = MULTI_BLOCK_COPY_SAMPLE_COUNT,
+        sample_size = MULTI_BLOCK_COPY_SAMPLE_SIZE,
+    )]
     fn multi_block_copy_2m(bencher: Bencher) {
-        run(bencher, 2 << 20);
+        run_pooled(
+            bencher,
+            MULTI_BLOCK_COPY_FIXTURES,
+            POOLED_FIXTURE_CAPACITY_BYTES,
+            2 << 20,
+        );
     }
 }
 
-#[divan::bench(sample_size = TRY_READ_MISS_SAMPLE_SIZE)]
+#[divan::bench(
+    sample_count = WARM_POOL_SAMPLE_COUNT,
+    sample_size = TRY_READ_MISS_SAMPLE_SIZE,
+)]
 fn try_read_memory_miss(bencher: Bencher) {
-    let fixture = WarmFixture::new();
-    bencher.bench_local(|| fixture.try_read_cold());
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(WARM_POOL_FIXTURES, || {
+        WarmFixture::with_capacity_and_payload(WARM_FIXTURE_CAPACITY_BYTES, &payload)
+    });
+    bencher
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().try_read_cold());
 }
 
-#[divan::bench(args = COLD_POINT_SIZES)]
+#[divan::bench(
+    args = COLD_POINT_SIZES,
+    sample_count = COPY_POOL_SAMPLE_COUNT,
+    sample_size = COLD_POINT_SAMPLE_SIZE,
+)]
 fn cold_point_read_bypass(bencher: Bencher, len: u64) {
-    let fixture = ColdFixture::new(Admit::Bypass);
+    let pool = ColdFixture::pool(Admit::Bypass);
     bencher
         .counter(BytesCount::new(len))
-        .bench_local(|| fixture.read(len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().read(len));
 }
 
-#[divan::bench(args = COLD_POINT_SIZES)]
+#[divan::bench(
+    args = COLD_POINT_SIZES,
+    sample_count = COPY_POOL_SAMPLE_COUNT,
+    sample_size = COLD_POINT_SAMPLE_SIZE,
+)]
 fn cold_point_read_discard(bencher: Bencher, len: u64) {
-    let fixture = ColdFixture::new(Admit::Discard);
+    let pool = ColdFixture::pool(Admit::Discard);
     bencher
         .counter(BytesCount::new(len))
-        .bench_local(|| fixture.read(len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().read(len));
 }
 
-#[divan::bench(args = REMOTE_TRY_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+#[divan::bench(
+    args = REMOTE_TRY_READ_SIZES,
+    sample_count = WARM_POOL_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
 fn remote_try_read_memory_hit(bencher: Bencher, len: u64) {
-    let fixture = RemoteWarmFixture::new();
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(WARM_POOL_FIXTURES, || {
+        RemoteWarmFixture::with_payload(&payload)
+    });
     bencher
         .counter(BytesCount::new(len))
-        .bench_local(|| fixture.try_read_versioned(len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().try_read_versioned(len));
 }
 
-#[divan::bench(args = REMOTE_TRY_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+#[divan::bench(
+    args = REMOTE_TRY_READ_SIZES,
+    sample_count = WARM_POOL_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
 fn remote_immutable_try_read_memory_hit(bencher: Bencher, len: u64) {
-    let fixture = RemoteWarmFixture::new();
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(WARM_POOL_FIXTURES, || {
+        RemoteWarmFixture::with_payload(&payload)
+    });
     bencher
         .counter(BytesCount::new(len))
-        .bench_local(|| fixture.try_read_immutable(len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().try_read_immutable(len));
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+#[divan::bench(
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = WARM_POOL_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
 fn remote_warm_ram_read(bencher: Bencher, len: u64) {
-    let fixture = RemoteWarmFixture::new();
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(WARM_POOL_FIXTURES, || {
+        RemoteWarmFixture::with_payload(&payload)
+    });
     bencher
         .counter(BytesCount::new(len))
-        .bench_local(|| fixture.read_versioned(len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().read_versioned(len));
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+#[divan::bench(
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = WARM_POOL_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
 fn remote_immutable_warm_ram_read(bencher: Bencher, len: u64) {
-    let fixture = RemoteWarmFixture::new();
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(WARM_POOL_FIXTURES, || {
+        RemoteWarmFixture::with_payload(&payload)
+    });
     bencher
         .counter(BytesCount::new(len))
-        .bench_local(|| fixture.read_immutable(len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().read_immutable(len));
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+#[divan::bench(
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = WARM_POOL_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
 fn object_store_get_range_warm(bencher: Bencher, len: u64) {
-    let fixture = WarmFixture::new();
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(WARM_POOL_FIXTURES, || {
+        WarmFixture::with_capacity_and_payload(WARM_FIXTURE_CAPACITY_BYTES, &payload)
+    });
     bencher
         .counter(BytesCount::new(len))
-        .bench_local(|| fixture.get_range_hot(len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().get_range_hot(len));
 }
 
-#[divan::bench(sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+#[divan::bench(
+    sample_count = WARM_POOL_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
 fn object_store_get_ranges_warm(bencher: Bencher) {
-    let fixture = WarmFixture::new();
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(WARM_POOL_FIXTURES, || {
+        WarmFixture::with_capacity_and_payload(WARM_FIXTURE_CAPACITY_BYTES, &payload)
+    });
     bencher
         .counter(BytesCount::new(4u64 * (4 << 10)))
-        .bench_local(|| fixture.get_ranges_hot());
-}
-
-/// Keeps `count` live fixtures simultaneously so `mimalloc` assigns distinct heap/physical pages
-/// (and CMN-700 HN-F slices on Graviton4) across fixtures, and rotates away from single-fixture
-/// L2 cache-capacity cliffs (such as 1 MiB -> 1 MiB copies sitting at Neoverse V2's 2 MiB L2).
-///
-/// Divan invokes `with_inputs` `sample_size` times per thread before its start barrier (outside the
-/// timed loop), runs `bench_refs` / `bench_local_refs` over the stored `FixtureLease`s with zero
-/// atomics inside the timed loop, and drops every lease after `sync_threads(false)` before starting
-/// the next round. Tracking `(slot, live_leases)` in one `AtomicU64` (top 6 bits bounded slot
-/// index, low 58 bits live lease count) advances the fixture slot exactly once per round (whenever
-/// `live_leases` transitions `0 -> 1`), so all threads in every round hit the exact same fixture
-/// regardless of `--threads`, `--sample-size`, `--sample-count`, or `--smoke`.
-trait RoundLifecycle {
-    #[inline]
-    fn enter_round(&self) {}
-
-    #[inline]
-    fn leave_round(&self) {}
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().get_ranges_hot());
 }
 
 impl RoundLifecycle for WarmFixture {}
+impl RoundLifecycle for RemoteWarmFixture {}
+impl RoundLifecycle for ColdFixture {}
 impl RoundLifecycle for RemoteWriteThroughFixture {}
 impl RoundLifecycle for T4WriteThroughFixture {}
 impl RoundLifecycle for DistinctBlocksFixture {}
@@ -624,85 +756,6 @@ impl RoundLifecycle for PinsExhaustedFixture {
     }
 }
 
-struct FixturePool<T: RoundLifecycle> {
-    fixtures: Vec<T>,
-    state: AtomicU64,
-}
-
-impl<T: RoundLifecycle> FixturePool<T> {
-    const SLOT_SHIFT: u32 = 58;
-    const LIVE_MASK: u64 = (1u64 << Self::SLOT_SHIFT) - 1;
-    const MAX_FIXTURES: usize = 1 << (64 - Self::SLOT_SHIFT);
-
-    fn new(count: usize, mut build: impl FnMut() -> T) -> Self {
-        assert!(
-            count > 0 && count <= Self::MAX_FIXTURES,
-            "FixturePool count {count} must be in 1..={}",
-            Self::MAX_FIXTURES
-        );
-        let fixtures = (0..count).map(|_| build()).collect();
-        // Start at the last slot so the very first `0 -> 1` transition advances to slot 0.
-        let initial_state = ((count - 1) as u64) << Self::SLOT_SHIFT;
-        Self {
-            fixtures,
-            state: AtomicU64::new(initial_state),
-        }
-    }
-
-    fn acquire(&self) -> FixtureLease<'_, T> {
-        let mut current = self.state.load(Ordering::Acquire);
-        loop {
-            let slot = (current >> Self::SLOT_SHIFT) as usize;
-            let live = current & Self::LIVE_MASK;
-            let (next_slot, next_live) = if live == 0 {
-                ((slot + 1) % self.fixtures.len(), 1)
-            } else {
-                assert!(live < Self::LIVE_MASK, "FixtureLease count overflowed");
-                (slot, live + 1)
-            };
-            let next = ((next_slot as u64) << Self::SLOT_SHIFT) | next_live;
-            match self.state.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    let fixture = &self.fixtures[next_slot];
-                    if live == 0 {
-                        fixture.enter_round();
-                    }
-                    return FixtureLease {
-                        pool: self,
-                        fixture,
-                    };
-                }
-                Err(observed) => current = observed,
-            }
-        }
-    }
-}
-
-struct FixtureLease<'a, T: RoundLifecycle> {
-    pool: &'a FixturePool<T>,
-    fixture: &'a T,
-}
-
-impl<T: RoundLifecycle> FixtureLease<'_, T> {
-    fn fixture(&self) -> &T {
-        self.fixture
-    }
-}
-
-impl<T: RoundLifecycle> Drop for FixtureLease<'_, T> {
-    fn drop(&mut self) {
-        let prev = self.pool.state.fetch_sub(1, Ordering::AcqRel);
-        if (prev & FixturePool::<T>::LIVE_MASK) == 1 {
-            self.fixture.leave_round();
-        }
-    }
-}
-
 // Pool 32 live memory-only PinsExhaustedFixture instances across 128 rounds (4 rounds per fixture)
 // instead of 5 so the 1 MiB -> 1 MiB copy fallback averages across 32 independent physical-page
 // pairings on Graviton4's 2 MiB 8-way L2 cache boundary (shrinking median page-coloring jitter
@@ -715,7 +768,7 @@ impl<T: RoundLifecycle> Drop for FixtureLease<'_, T> {
     sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
 )]
 fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(PINS_EXHAUSTED_FIXTURES, || PinsExhaustedFixture::new(len));
+    let pool = FixturePool::pooled(PINS_EXHAUSTED_FIXTURES, || PinsExhaustedFixture::new(len));
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
@@ -734,8 +787,9 @@ fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
     sample_size = CONTENDED_SAMPLE_SIZE,
 )]
 fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(CONTENDED_FIXTURES, || {
-        WarmFixture::with_capacity(CONTENDED_FIXTURE_CAPACITY_BYTES)
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(CONTENDED_FIXTURES, || {
+        WarmFixture::with_capacity_and_payload(CONTENDED_FIXTURE_CAPACITY_BYTES, &payload)
     });
     bencher
         .counter(BytesCount::new(len))
@@ -750,8 +804,9 @@ fn contended_try_read_memory_hit(bencher: Bencher, len: u64) {
     sample_size = CONTENDED_SAMPLE_SIZE,
 )]
 fn contended_warm_ram_read(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(CONTENDED_FIXTURES, || {
-        WarmFixture::with_capacity(CONTENDED_FIXTURE_CAPACITY_BYTES)
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(CONTENDED_FIXTURES, || {
+        WarmFixture::with_capacity_and_payload(CONTENDED_FIXTURE_CAPACITY_BYTES, &payload)
     });
     bencher
         .counter(BytesCount::new(len))
@@ -871,13 +926,17 @@ impl Drop for T4WriteThroughFixture {
     }
 }
 
-// Pool 5 live write-through fixtures (5 × 16 MiB) so the 1 MiB copy path rotates across distinct
-// source payloads and physical-page / L2-cache layouts instead of locking onto one 1 MiB buffer's
-// THP or L2-set placement. Pin sample_size=SINGLE_BLOCK_SAMPLE_SIZE (64) so Divan's auto-tuner
-// cannot freeze at sample_size=1 on 4 KiB writes (overridden by `--smoke`).
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+// Pool 16 live write-through fixtures (16 × 16 MiB across 128 balanced rounds) so the 1 MiB copy
+// path rotates across distinct source payloads and physical-page / L2-cache layouts instead of
+// locking onto one buffer's THP or L2-set placement. Pin sample_size=SINGLE_BLOCK_SAMPLE_SIZE (64)
+// so Divan's auto-tuner cannot freeze at sample_size=1 on 4 KiB writes (overridden by `--smoke`).
+#[divan::bench(
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = COPY_POOL_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
 fn remote_admit_committed_try_read(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(POOLED_FIXTURES, || RemoteWriteThroughFixture::new(len));
+    let pool = FixturePool::pooled(COPY_POOL_FIXTURES, || RemoteWriteThroughFixture::new(len));
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| {
@@ -892,9 +951,13 @@ fn remote_admit_committed_try_read(bencher: Bencher, len: u64) {
         });
 }
 
-#[divan::bench(args = SINGLE_BLOCK_READ_SIZES, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+#[divan::bench(
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = COPY_POOL_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
 fn t4_caching_write_through_put_read(bencher: Bencher, len: u64) {
-    let pool = FixturePool::new(POOLED_FIXTURES, || T4WriteThroughFixture::new(len));
+    let pool = FixturePool::pooled(COPY_POOL_FIXTURES, || T4WriteThroughFixture::new(len));
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
@@ -970,7 +1033,7 @@ impl ThreadSlotMap {
 )]
 fn distinct_try_read_memory_hit(bencher: Bencher, len: u64) {
     let payload = WarmFixture::pattern_bytes(DistinctBlocksFixture::TOTAL_BYTES);
-    let pool = FixturePool::new(DISTINCT_FIXTURES, || {
+    let pool = FixturePool::pooled(DISTINCT_FIXTURES, || {
         DistinctBlocksFixture::with_payload(&payload)
     });
     let thread_slots = ThreadSlotMap::new();

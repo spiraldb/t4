@@ -15,6 +15,7 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use pollster::block_on;
 use t4::policy::{Admit, FixedPlacementPolicy};
 use t4::{FileHandle, T4Caching, T4CachingBuilder};
+use t4_bench::fixture_pool::{FixturePool, RoundLifecycle};
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -33,12 +34,26 @@ const WARM_DISK_BLOCKS: u64 = 24;
 const WARM_DISK_BYTES: u64 = WARM_DISK_BLOCKS << 20;
 
 const READ_BYTES: [u64; 2] = [4 << 10, 1 << 20];
-/// Pool 5 live `HotFile` fixtures and run 64 single-block hits per sample (~11 µs, >350× ARM
-/// `CNTVCT_EL0` 30 ns timer precision), matching `cache_paths::warm_ram_read` so `owner_reads_hot`
-/// and `unshared_reads_hot` rotate across independent `mimalloc`/L2 physical-page placements
-/// instead of locking all 100 samples onto a single post-`WarmDiskFile` fixture layout.
-const HOT_RAM_FIXTURES: usize = 5;
+/// Unshared and owner reads use 16 fixtures for eight rounds each to vary cache placement.
+const HOT_RAM_FIXTURES: usize = 16;
+const HOT_RAM_CAPACITY_BYTES: u64 = 16 << 20;
+const HOT_RAM_SAMPLE_COUNT: u32 = (HOT_RAM_FIXTURES * 8) as u32;
 const HOT_RAM_SAMPLE_SIZE: u32 = 64;
+/// Each reader thread alternates between two client spans while `Ended` is in flight:
+/// single-thread `client_reads_hot` touches `5 × (1 + 2) = 15 MiB`, and four-thread
+/// `client_reads_hot_contended` touches `3 × (1 + 8) = 27 MiB` (below the 36 MiB Graviton4 SLC).
+const CLIENT_HOT_FIXTURES: usize = 5;
+const CLIENT_HOT_ROUNDS_PER_FIXTURE: usize = 20;
+const CLIENT_HOT_SAMPLE_COUNT: u32 = (CLIENT_HOT_FIXTURES * CLIENT_HOT_ROUNDS_PER_FIXTURE) as u32;
+const CLIENT_HOT_SAMPLE_SIZE: u32 = 16;
+const CLIENT_CONTENDED_THREADS: usize = 4;
+const CLIENT_WARMED_SPANS: usize = 2 * CLIENT_CONTENDED_THREADS;
+const CLIENT_CONTENDED_FIXTURES: usize = 3;
+const CLIENT_CONTENDED_ROUNDS_PER_FIXTURE: usize = 8;
+const CLIENT_CONTENDED_SAMPLE_COUNT: u32 = (CLIENT_CONTENDED_FIXTURES
+    * CLIENT_CONTENDED_ROUNDS_PER_FIXTURE
+    * CLIENT_CONTENDED_THREADS) as u32;
+const CLIENT_CONTENDED_SAMPLE_SIZE: u32 = 32;
 const WARM_DISK_SAMPLE_SIZE: u32 = WARM_DISK_BLOCKS as u32;
 
 struct BenchCache;
@@ -73,12 +88,15 @@ struct HotFile {
 }
 
 impl HotFile {
-    fn new() -> Self {
+    fn pattern_bytes(len: u64) -> Bytes {
+        (0..len).map(|byte| (byte % 251) as u8).collect()
+    }
+
+    fn with_payload(data: &Bytes) -> Self {
         let dir = BenchCache::create();
         let store = Arc::new(InMemory::new());
         let path = Path::from("hot");
-        let data: Bytes = (0..FILE_BYTES).map(|byte| (byte % 251) as u8).collect();
-        block_on(store.put(&path, data.into())).unwrap();
+        block_on(store.put(&path, data.clone().into())).unwrap();
         let meta = block_on(store.head(&path)).unwrap();
 
         let shared_file = dir.path().join("t4.cache");
@@ -90,8 +108,25 @@ impl HotFile {
         block_on(unshared.read(0..FILE_BYTES, None)).unwrap();
         block_on(through_owner.read(0..FILE_BYTES, None)).unwrap();
         block_on(store.delete(&path)).unwrap();
+        let through_client = client.open_listed(meta);
+
+        // Each contended reader alternates between two spans before `Ended` arrives, so hold
+        // `2 * CLIENT_CONTENDED_THREADS` results alive to pre-fault all eight 1 MiB spans.
+        let mut held_client_spans: Vec<Bytes> = Vec::with_capacity(CLIENT_WARMED_SPANS);
+        for _ in 0..CLIENT_WARMED_SPANS {
+            let bytes = block_on(through_client.read(0..1 << 20, None)).unwrap();
+            assert_eq!(bytes.len(), 1 << 20);
+            for held in &held_client_spans {
+                assert_ne!(bytes.as_ptr(), held.as_ptr());
+            }
+            held_client_spans.push(bytes);
+        }
+        drop(held_client_spans);
+        // A short round trip lets the owner process the previous EndRead frames.
+        Self::read(&through_client, 4 << 10);
+
         Self {
-            through_client: client.open_listed(meta),
+            through_client,
             unshared,
             through_owner,
             _dir: dir,
@@ -101,8 +136,8 @@ impl HotFile {
 
     fn build_cache(store: &Arc<InMemory>, cache_file: PathBuf, shared: bool) -> T4Caching {
         let builder = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(64 << 20)
-            .with_disk_file(cache_file, 64 << 20);
+            .with_memory_capacity(HOT_RAM_CAPACITY_BYTES)
+            .with_disk_file(cache_file, HOT_RAM_CAPACITY_BYTES);
         BenchCache::build(if shared {
             builder.with_multiprocess_sharing()
         } else {
@@ -198,52 +233,61 @@ impl WarmDiskFile {
     }
 }
 
-struct HotFilePool {
-    fixtures: [HotFile; HOT_RAM_FIXTURES],
-    next: Cell<usize>,
-}
+impl RoundLifecycle for HotFile {}
 
-impl HotFilePool {
-    fn new() -> Self {
-        Self {
-            fixtures: std::array::from_fn(|_| HotFile::new()),
-            next: Cell::new(0),
-        }
-    }
-
-    fn next(&self) -> &HotFile {
-        let index = self.next.get();
-        self.next.set((index + 1) % self.fixtures.len());
-        &self.fixtures[index]
-    }
-}
-
-#[divan::bench(args = READ_BYTES, sample_size = HOT_RAM_SAMPLE_SIZE)]
+#[divan::bench(
+    args = READ_BYTES,
+    sample_count = HOT_RAM_SAMPLE_COUNT,
+    sample_size = HOT_RAM_SAMPLE_SIZE,
+)]
 fn unshared_reads_hot(bencher: Bencher, len: u64) {
-    let pool = HotFilePool::new();
+    let payload = HotFile::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(HOT_RAM_FIXTURES, || HotFile::with_payload(&payload));
     bencher
-        .with_inputs(|| &pool.next().unshared)
-        .bench_local_values(|file| HotFile::read(file, len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| HotFile::read(&lease.fixture().unshared, len));
 }
 
-#[divan::bench(args = READ_BYTES, sample_size = HOT_RAM_SAMPLE_SIZE)]
+#[divan::bench(
+    args = READ_BYTES,
+    sample_count = HOT_RAM_SAMPLE_COUNT,
+    sample_size = HOT_RAM_SAMPLE_SIZE,
+)]
 fn owner_reads_hot(bencher: Bencher, len: u64) {
-    let pool = HotFilePool::new();
+    let payload = HotFile::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(HOT_RAM_FIXTURES, || HotFile::with_payload(&payload));
     bencher
-        .with_inputs(|| &pool.next().through_owner)
-        .bench_local_values(|file| HotFile::read(file, len));
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| HotFile::read(&lease.fixture().through_owner, len));
 }
 
-#[divan::bench(args = READ_BYTES)]
+#[divan::bench(
+    args = READ_BYTES,
+    sample_count = CLIENT_HOT_SAMPLE_COUNT,
+    sample_size = CLIENT_HOT_SAMPLE_SIZE,
+)]
 fn client_reads_hot(bencher: Bencher, len: u64) {
-    let hot = HotFile::new();
-    bencher.bench_local(|| HotFile::read(&hot.through_client, len));
+    let payload = HotFile::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(CLIENT_HOT_FIXTURES, || HotFile::with_payload(&payload));
+    bencher
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| HotFile::read(&lease.fixture().through_client, len));
 }
 
-#[divan::bench(threads = [4], args = READ_BYTES, sample_size = 32)]
+#[divan::bench(
+    threads = [CLIENT_CONTENDED_THREADS],
+    args = READ_BYTES,
+    sample_count = CLIENT_CONTENDED_SAMPLE_COUNT,
+    sample_size = CLIENT_CONTENDED_SAMPLE_SIZE,
+)]
 fn client_reads_hot_contended(bencher: Bencher, len: u64) {
-    let hot = HotFile::new();
-    bencher.bench(|| HotFile::read(&hot.through_client, len));
+    let payload = HotFile::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(CLIENT_CONTENDED_FIXTURES, || {
+        HotFile::with_payload(&payload)
+    });
+    bencher
+        .with_inputs(|| pool.acquire())
+        .bench_refs(|lease| HotFile::read(&lease.fixture().through_client, len));
 }
 
 #[divan::bench(args = READ_BYTES, sample_size = WARM_DISK_SAMPLE_SIZE)]

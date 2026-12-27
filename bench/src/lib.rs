@@ -1,4 +1,5 @@
 pub mod disk_caches;
+pub mod fixture_pool;
 pub mod host_counters;
 #[cfg(feature = "query-bench")]
 pub mod io_latency;

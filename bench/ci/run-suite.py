@@ -960,13 +960,17 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
         return {k: int(row[k]) for k in ("blocks", "file_blocks", "cache_files", "log_bytes")}
 
     first, last = restart_rows[0], restart_rows[-1]
-    build_ms = _require_positive_float(float(last["build_ms"]), f"disk_restart {case_name} build_ms")
+    build_ms = _require_positive_float(
+        float(last["build_ms"]), f"disk_restart {case_name} build_ms"
+    )
     last_drop_ms = (
         _require_finite_float(float(last["drop_ms"]), f"disk_restart {case_name} drop_ms")
         if last["drop_ms"]
         else 0.0
     )
-    first_build_ms = _require_positive_float(float(first["build_ms"]), f"disk_restart {case_name} log_replay_ms")
+    first_build_ms = _require_positive_float(
+        float(first["build_ms"]), f"disk_restart {case_name} log_replay_ms"
+    )
     first_details = row_details(first)
 
     records = [
