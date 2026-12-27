@@ -7,9 +7,12 @@ use std::future::poll_fn;
 use std::ops::Range;
 use std::task::{Poll, Waker};
 
+use super::Condition;
+use crate::cache::T4Caching;
+use crate::io::sync::mpsc;
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, stream::BoxStream};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -27,7 +30,7 @@ type FetchCounts = Arc<Mutex<BTreeMap<(String, u64), u32>>>;
 pub(super) struct Remote {
     store: InMemory,
     /// Each version put, by e-tag, with its file.
-    versions: Mutex<BTreeMap<String, (usize, Version)>>,
+    versions: Mutex<BTreeMap<String, (usize, Version, ObjectMeta)>>,
     fetched: FetchCounts,
 }
 
@@ -36,21 +39,95 @@ impl Remote {
         Path::from(format!("file-{file}"))
     }
 
-    pub(super) async fn write(
-        &self,
-        store: Option<&dyn ObjectStore>,
-        file: usize,
-        version: Option<Version>,
-    ) {
-        let store = store.unwrap_or(&self.store);
+    pub(super) async fn write(&self, file: usize, version: Option<Version>) {
+        Self::apply(&self.store, file, version.as_ref()).await;
+        self.record(file, version).await;
+    }
+
+    pub(super) async fn apply(store: &dyn ObjectStore, file: usize, version: Option<&Version>) {
         let path = Self::path(file);
-        let Some(version) = version else {
+        if let Some(version) = version {
+            store
+                .put(&path, version.bytes().clone().into())
+                .await
+                .unwrap();
+        } else {
             store.delete(&path).await.unwrap();
-            return;
+        }
+    }
+
+    pub(super) async fn record(&self, file: usize, version: Option<Version>) {
+        if let Some(version) = version {
+            let meta = self.store.head(&Self::path(file)).await.unwrap();
+            let tag = meta.e_tag.clone().unwrap();
+            self.versions
+                .lock()
+                .unwrap()
+                .insert(tag, (file, version, meta));
+        }
+    }
+
+    pub(super) fn listed(
+        &self,
+        file: usize,
+        current: usize,
+        floor: usize,
+        stale: bool,
+    ) -> Option<(Version, ObjectMeta)> {
+        self.versions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(index, version, meta)| {
+                *index == file && meta.size > 0 && (version.step() < current) == stale
+            })
+            .min_by_key(|(_, version, _)| (version.step() >= floor, version.step()))
+            .map(|(_, version, meta)| (version.clone(), meta.clone()))
+    }
+
+    pub(super) fn listed_step(&self, meta: &ObjectMeta) -> (usize, usize) {
+        let versions = self.versions.lock().unwrap();
+        let (file, version, stored) = &versions[meta.e_tag.as_ref().unwrap()];
+        assert_eq!(stored, meta);
+        (*file, version.step())
+    }
+
+    pub(super) async fn conditional(
+        &self,
+        cache: &T4Caching,
+        file: usize,
+        kind: Condition,
+        head: bool,
+    ) {
+        let path = Self::path(file);
+        let current = self.store.head(&path).await.ok();
+        let tag = current
+            .as_ref()
+            .and_then(|meta| meta.e_tag.clone())
+            .unwrap_or_default();
+        let options = GetOptions::new().with_head(head);
+        let options = match kind {
+            Condition::Match => options.with_if_match(Some(tag)),
+            Condition::Mismatch => options.with_if_match(Some("absent")),
+            Condition::NoneMatch => options.with_if_none_match(Some(tag)),
+            Condition::NoneMismatch => options.with_if_none_match(Some("absent")),
         };
-        let put = store.put(&path, version.bytes().clone().into()).await;
-        let e_tag = put.unwrap().e_tag.expect("the memory store tags every put");
-        self.versions.lock().unwrap().insert(e_tag, (file, version));
+        match (
+            self.store.get_opts(&path, options.clone()).await,
+            cache.get_opts(&path, options).await,
+        ) {
+            (Ok(expected), Ok(got)) => {
+                assert_eq!(expected.meta, got.meta);
+                if !head {
+                    assert_eq!(expected.bytes().await.unwrap(), got.bytes().await.unwrap());
+                }
+            }
+            (Err(expected), Err(got)) => assert_eq!(
+                std::mem::discriminant(&expected),
+                std::mem::discriminant(&got)
+            ),
+            (expected, got) => panic!("conditional {kind:?} expected {expected:?}, got {got:?}"),
+        }
     }
 
     /// `None` for a version the store never held at `path`, or of another size.
@@ -62,7 +139,7 @@ impl Remote {
         range: Range<u64>,
     ) -> Option<Bytes> {
         let versions = self.versions.lock().unwrap();
-        let (file, version) = versions.get(e_tag)?;
+        let (file, version, _) = versions.get(e_tag)?;
         let held = Self::path(*file).as_ref().as_bytes() == path
             && version.content().size() == size
             && range.end <= size;
@@ -87,7 +164,7 @@ impl Remote {
             .unwrap()
             .iter()
             .map(|((tag, block), count)| {
-                let (file, version) = &versions[tag];
+                let (file, version, _) = &versions[tag];
                 files[*file] = true;
                 ((version.content(), *block), *count)
             })
@@ -97,7 +174,7 @@ impl Remote {
 
     pub(super) fn content_of_etag(&self, file: usize, e_tag: &str) -> Option<Content> {
         let versions = self.versions.lock().unwrap();
-        let (stored_file, version) = versions.get(e_tag)?;
+        let (stored_file, version, _) = versions.get(e_tag)?;
         (*stored_file == file).then(|| version.content())
     }
 
@@ -106,6 +183,7 @@ impl Remote {
             store: self.store.clone(),
             fetched: Arc::clone(&self.fetched),
             gate: Mutex::default(),
+            applied: Default::default(),
         }
     }
 }
@@ -116,15 +194,25 @@ pub(super) struct ProcessStore {
     store: InMemory,
     fetched: FetchCounts,
     gate: Mutex<Gate>,
+    applied: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 #[derive(Debug, Default)]
 struct Gate {
     holding: bool,
+    observations: usize,
     waiting: Vec<Waker>,
 }
 
 impl ProcessStore {
+    // Serialize remote mutations in script order. A spawned write can still
+    // race every other operation while it retires metadata or fills the cache.
+    pub(super) fn next_mutation(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        *self.applied.lock().unwrap() = Some(tx);
+        rx
+    }
+
     fn count_fetch(&self, options: &GetOptions, got: &GetResult) {
         let Some(e_tag) = &options.if_match else {
             return;
@@ -134,6 +222,10 @@ impl ProcessStore {
         for block in blocks {
             *fetched.entry((e_tag.clone(), block)).or_default() += 1;
         }
+    }
+
+    pub(super) fn observations(&self) -> usize {
+        self.gate.lock().unwrap().observations
     }
 
     pub(super) fn hold(&self) {
@@ -182,7 +274,11 @@ impl ObjectStore for ProcessStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.store.put_opts(location, payload, opts).await
+        let result = self.store.put_opts(location, payload, opts).await;
+        if let Some(tx) = self.applied.lock().unwrap().take() {
+            tx.send(()).unwrap();
+        }
+        result
     }
 
     async fn put_multipart_opts(
@@ -201,6 +297,7 @@ impl ObjectStore for ProcessStore {
         if !options.head {
             self.pass().await;
         }
+        self.gate.lock().unwrap().observations += 1;
         let got = self.store.get_opts(location, options.clone()).await?;
         self.count_fetch(&options, &got);
         Ok(got)
@@ -210,7 +307,15 @@ impl ObjectStore for ProcessStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.store.delete_stream(locations)
+        let mut applied = self.applied.lock().unwrap().take();
+        self.store
+            .delete_stream(locations)
+            .inspect(move |_| {
+                if let Some(tx) = applied.take() {
+                    tx.send(()).unwrap();
+                }
+            })
+            .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -228,5 +333,51 @@ impl ObjectStore for ProcessStore {
         options: CopyOptions,
     ) -> object_store::Result<()> {
         self.store.copy_opts(from, to, options).await
+    }
+}
+
+// A cancelled timer must release its thread even if the script never ticks again.
+struct Timer {
+    thread: crate::io::sync::thread::Thread,
+    cancelled: Arc<crate::io::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, crate::io::sync::atomic::Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+impl Remote {
+    pub(super) async fn sleep(clock: crate::io::time::Clock, delay: std::time::Duration) {
+        use crate::io::sync::{
+            atomic::{AtomicBool, Ordering},
+            thread,
+        };
+        let deadline = clock.now() + delay;
+        let done = Arc::new(crate::io::io_task::TaskCompletion::new());
+        let signal = Arc::clone(&done);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let worker = thread::spawn(move || {
+            loop {
+                clock.register_timer();
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if clock.now() >= deadline {
+                    signal.complete(Ok(()));
+                    return;
+                }
+                thread::park();
+            }
+        });
+        let _timer = Timer {
+            thread: worker.thread().clone(),
+            cancelled,
+        };
+        poll_fn(|cx| done.poll_result(cx)).await.unwrap();
     }
 }

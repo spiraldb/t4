@@ -39,7 +39,7 @@ impl FrameReceiver {
         self.socket.share_shutdown(sender);
     }
 
-    const READ_AHEAD: usize = 64 << 10;
+    pub(super) const READ_AHEAD: usize = 64 << 10;
 
     const LENGTH: usize = size_of::<u64>();
 
@@ -137,7 +137,16 @@ impl FrameReceiver {
         &mut self,
         most: u64,
     ) -> io::Result<Option<Bytes>> {
-        let Some((length, body)) = self.read.split_first_chunk::<{ Self::LENGTH }>() else {
+        let frame = Self::decode_next(&mut self.read, most)?;
+        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+        if frame.is_some() && self.read.is_empty() {
+            self.partial_since = None;
+        }
+        Ok(frame)
+    }
+
+    pub(super) fn decode_next(read: &mut BytesMut, most: u64) -> io::Result<Option<Bytes>> {
+        let Some((length, body)) = read.split_first_chunk::<{ Self::LENGTH }>() else {
             return Ok(None);
         };
         let length = u64::from_le_bytes(*length);
@@ -151,12 +160,8 @@ impl FrameReceiver {
         if body.len() < length {
             return Ok(None);
         }
-        self.read.advance(Self::LENGTH);
-        let frame = self.read.split_to(length).freeze();
-        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-        if self.read.is_empty() {
-            self.partial_since = None;
-        }
+        read.advance(Self::LENGTH);
+        let frame = read.split_to(length).freeze();
         Ok(Some(frame))
     }
 
@@ -234,6 +239,10 @@ impl FrameSender {
     const MAX_QUEUED_BYTES: usize = 32 << 20;
 
     pub(in crate::cache::cache_stores::shared) fn start(socket: FrameSocket) -> io::Result<Self> {
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        if let Some((frames, bytes)) = socket.sender_limits() {
+            return Self::start_with_limits(socket, frames, bytes);
+        }
         Self::start_with_limits(socket, Self::MAX_QUEUED_FRAMES, Self::MAX_QUEUED_BYTES)
     }
 

@@ -12,11 +12,12 @@ use shuttle::future::block_on;
 use super::model::{Answer, Content, Model};
 use super::remote::{ProcessStore, Remote};
 use super::ticker::Ticker;
-use super::{ScenarioRead, SharedOperation, SharedSettings};
+use super::{Outcome, ScenarioRead, ScriptedReads, SharedOperation, SharedSettings, SpawnAction};
 use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::cache_stores::TestTransport;
 use crate::cache::policy::{Admit, FixedPlacementPolicy};
 use crate::cache::t4_caching::T4Caching;
+use crate::cache::test_waker::HostileExecutor;
 use crate::io::file_system::FileSystem;
 use crate::io::sync::Arc;
 use crate::io::sync::thread::{self, JoinHandle};
@@ -30,7 +31,9 @@ pub(super) struct ScenarioRun<'s> {
     remote: Remote,
     model: Model,
     slots: Vec<Slot>,
-    spawned: Vec<SpawnedRead>,
+    spawned: Vec<Spawned>,
+    held: bool,
+    last_kill: usize,
     /// Steps that may make a block fetched again: an owner gone takes its tiers, a client gone
     /// or a read given up abandons its claims.
     disruptions: Vec<usize>,
@@ -50,15 +53,55 @@ struct Process {
     cache: T4Caching,
     built: usize,
     witnessed: [usize; Model::FILES],
+    pending: [usize; Model::FILES],
+    unsynced: bool,
+    shutdown: bool,
+    expected_owner: Option<(usize, usize)>,
+    shutdown_started: bool,
+    retirement_after_shutdown: bool,
 }
 
-struct SpawnedRead {
+impl Process {
+    fn check_shutdown(&self, result: crate::Result<()>) {
+        if let Err(error) = result {
+            assert!(
+                self.retirement_after_shutdown
+                    && self.cache.cache_store().local_cache().is_some()
+                    && matches!(&error, crate::Error::Io(io)
+                        if io.to_string() == "the persistence log failed; disk writes are closed"),
+                "unexpected shutdown error: {error}"
+            );
+        }
+    }
+
+    fn connected(&self) -> bool {
+        let store = self.cache.cache_store();
+        store.local_cache().is_some() || store.owner_connection().is_some_and(|o| !o.owner_gone())
+    }
+
+    fn unconfirmed(&self) -> usize {
+        self.cache
+            .cache_store()
+            .shared_role()
+            .unwrap()
+            .unconfirmed_retirements()
+    }
+}
+
+struct Spawned {
+    start: ActionStart,
+    thread: JoinHandle<Outcome>,
+}
+
+struct ActionStart {
     slot: usize,
-    read: ScenarioRead,
+    current: [usize; Model::FILES],
+    floor: usize,
+    connected: bool,
+    concurrent: bool,
     built: usize,
     witnessed: usize,
     started: usize,
-    thread: JoinHandle<Answer>,
 }
 
 impl<'s> ScenarioRun<'s> {
@@ -87,6 +130,11 @@ impl<'s> ScenarioRun<'s> {
         if settings.coalesces_frames() {
             transport = transport.coalescing_frames();
         }
+        if settings.is_congested_ipc() {
+            transport = transport
+                .with_partial_direct_sends()
+                .with_sender_limits(64, 2 * crate::cache::BLOCK_SIZE + 65_536);
+        }
         let remote = Remote::default();
         let slots = (0..settings.processes)
             .map(|_| Slot {
@@ -104,6 +152,8 @@ impl<'s> ScenarioRun<'s> {
             model: Model::default(),
             slots,
             spawned: Vec::new(),
+            held: false,
+            last_kill: 0,
             disruptions: Vec::new(),
             given_up_chunks: 0,
         };
@@ -115,14 +165,50 @@ impl<'s> ScenarioRun<'s> {
 
     pub(super) fn apply(&mut self, step: usize, operation: &SharedOperation) {
         self.ticker.progressed();
+        if !matches!(
+            operation,
+            SharedOperation::Spawn { .. }
+                | SharedOperation::HoldHandshakes
+                | SharedOperation::Settle
+                | SharedOperation::Tick
+                | SharedOperation::CancelShutdown { .. }
+                | SharedOperation::GiveUp { .. }
+        ) {
+            self.release_handshakes();
+        }
+        // A local owner still serves requests after shutdown. A retirement of
+        // persisted data invalidates its sealed log, even for a client request.
+        if matches!(
+            operation,
+            SharedOperation::Read { .. }
+                | SharedOperation::ReadAtOnce { .. }
+                | SharedOperation::Spawn { .. }
+                | SharedOperation::List { .. }
+                | SharedOperation::ConditionalRead { .. }
+                | SharedOperation::ReadListed { .. }
+                | SharedOperation::Forget { .. }
+                | SharedOperation::ForgetUnsynced { .. }
+                | SharedOperation::GiveUp { .. }
+                | SharedOperation::DropMidRead { .. }
+                | SharedOperation::Write { .. }
+                | SharedOperation::KnownSize { .. }
+        ) {
+            for proc in self.slots.iter_mut().filter_map(|s| s.process.as_mut()) {
+                proc.retirement_after_shutdown |= proc.shutdown_started;
+            }
+        }
         self.carry_out(step, operation);
-        if self.spawned.is_empty() {
+        if !self.held && self.spawned.is_empty() {
             self.check_quiet(step, operation);
         }
     }
 
     pub(super) fn finish(mut self, step: usize) {
+        self.release_handshakes();
         self.join_spawned();
+        for slot in 0..self.slots.len() {
+            self.sync(slot);
+        }
         self.check_quiet(step, &SharedOperation::Join);
         // Shuttle fails the schedule if a thread is left blocked once these drop.
         for slot in &mut self.slots {
@@ -131,6 +217,27 @@ impl<'s> ScenarioRun<'s> {
     }
 
     fn build(&mut self, slot: usize, step: usize) {
+        let cache = match self.try_build(slot) {
+            Err(crate::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                self.try_build(slot)
+            }
+            other => other,
+        }
+        .unwrap_or_else(|error| panic!("process {slot} built at step {step}: {error}"));
+        self.slots[slot].process = Some(Process {
+            cache,
+            built: step,
+            witnessed: [0; Model::FILES],
+            pending: [0; Model::FILES],
+            unsynced: false,
+            shutdown: false,
+            expected_owner: self.local_owner(),
+            shutdown_started: false,
+            retirement_after_shutdown: false,
+        });
+    }
+
+    fn try_build(&self, slot: usize) -> crate::Result<T4Caching> {
         let settings = self.settings;
         let store = Arc::clone(&self.slots[slot].store) as Arc<dyn ObjectStore>;
         let builder = (self.files.iter()).fold(T4Caching::builder(store), |builder, &file| {
@@ -157,14 +264,20 @@ impl<'s> ScenarioRun<'s> {
             }
             false => builder,
         };
-        let cache = builder
-            .build()
-            .unwrap_or_else(|error| panic!("process {slot} built at step {step}: {error}"));
-        self.slots[slot].process = Some(Process {
-            cache,
-            built: step,
-            witnessed: [0; Model::FILES],
+        let mut builder = builder.with_read_policy(ScriptedReads {
+            custom: settings.uses_custom_reads(),
+            next: Default::default(),
         });
+        if settings.is_write_through() {
+            builder = builder.with_write_through();
+        }
+        if let Some(timeout) = settings.in_flight_wait_timeout() {
+            let clock = self.transport.clock().clone();
+            builder = builder
+                .with_sleep(move |delay| Box::pin(Remote::sleep(clock.clone(), delay)))
+                .with_in_flight_wait_timeout(timeout);
+        }
+        builder.build()
     }
 
     fn slot(&self, process: usize) -> usize {
@@ -184,9 +297,20 @@ impl<'s> ScenarioRun<'s> {
                     return;
                 };
                 let (built, witnessed) = (proc.built, proc.witnessed[read.file()]);
-                let answer = block_on(read.answer(&proc.cache));
+                let observations = self.slots[slot].store.observations();
+                let answer = self.drive(slot, read.answer(&proc.cache));
                 self.check_answer(read, built, witnessed, step, &answer);
                 self.record_witnessed(slot, built, read, step, &answer);
+                // A GET or HEAD can publish another retirement after StartRead.
+                if !self.spawned.is_empty()
+                    || !matches!(answer, Answer::Bytes {ref bytes, ..} if !bytes.is_empty())
+                {
+                    self.slots[slot].process.as_mut().unwrap().unsynced = true;
+                } else if self.slots[slot].store.observations() != observations {
+                    self.sync(slot);
+                } else {
+                    self.confirm(slot);
+                }
             }
             SharedOperation::ReadAtOnce { process, ref reads } => {
                 self.release_gets();
@@ -195,35 +319,104 @@ impl<'s> ScenarioRun<'s> {
                     return;
                 };
                 let (built, before_witnessed) = (proc.built, proc.witnessed);
-                let answers = block_on(join_all(reads.iter().map(|read| read.answer(&proc.cache))));
+                let answers = self.drive(
+                    slot,
+                    join_all(reads.iter().map(|read| read.answer(&proc.cache))),
+                );
                 for (read, answer) in reads.iter().zip(&answers) {
                     self.check_answer(read, built, before_witnessed[read.file()], step, answer);
                 }
                 for (read, answer) in reads.iter().zip(&answers) {
                     self.record_witnessed(slot, built, read, step, answer);
                 }
+                // A concurrent attributes refresh can follow the last StartRead.
+                if self.spawned.is_empty() {
+                    self.sync(slot);
+                } else {
+                    self.slots[slot].process.as_mut().unwrap().unsynced = true;
+                }
             }
-            SharedOperation::Spawn { process, ref read } => {
+            SharedOperation::Spawn {
+                process,
+                ref action,
+            } => self.action(step, process, action.clone(), true),
+            SharedOperation::KnownSize { process, file } => {
+                self.action(step, process, SpawnAction::KnownSize { file }, false)
+            }
+            SharedOperation::List { process, delimiter } => {
+                self.action(step, process, SpawnAction::List { delimiter }, false)
+            }
+            SharedOperation::ReadListed {
+                process,
+                file,
+                stale,
+                ref range,
+            } => self.action(
+                step,
+                process,
+                SpawnAction::ReadListed {
+                    file,
+                    stale,
+                    range: range.clone(),
+                },
+                false,
+            ),
+            SharedOperation::ForgetUnsynced { process, file, all } => self.action(
+                step,
+                process,
+                SpawnAction::ForgetUnsynced { file, all },
+                false,
+            ),
+            SharedOperation::Shutdown { process } => {
+                self.action(step, process, SpawnAction::Shutdown, false)
+            }
+            SharedOperation::ConditionalRead {
+                process,
+                file,
+                kind,
+                head,
+            } => {
+                self.release_gets();
                 let slot = self.slot(process);
-                let Some(proc) = self.slots[slot].process.as_ref() else {
-                    return;
-                };
-                let file = read.file();
-                let (cache, built, witnessed, asked) = (
-                    proc.cache.clone(),
-                    proc.built,
-                    proc.witnessed[file],
-                    read.clone(),
-                );
-                let thread = thread::spawn(move || block_on(asked.answer(&cache)));
-                self.spawned.push(SpawnedRead {
-                    slot,
-                    read: read.clone(),
-                    built,
-                    witnessed,
-                    started: step,
-                    thread,
-                });
+                if let Some(proc) = &mut self.slots[slot].process {
+                    block_on(
+                        self.remote
+                            .conditional(&proc.cache, file % Model::FILES, kind, head),
+                    );
+                    proc.unsynced = true;
+                    self.disruptions.push(step);
+                }
+            }
+            SharedOperation::CancelShutdown { process, polls } => {
+                let slot = self.slot(process);
+                if let Some(proc) = &mut self.slots[slot].process {
+                    let was_local = proc.cache.cache_store().local_cache().is_some();
+                    let was_connected = proc.connected();
+                    let mut shutdown = pin!(proc.cache.shutdown());
+                    let mut cx = Context::from_waker(Waker::noop());
+                    for _ in 0..polls {
+                        if let Poll::Ready(result) = shutdown.as_mut().poll(&mut cx) {
+                            proc.check_shutdown(result);
+                            proc.shutdown = true;
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                    let local_shutdown_polled = polls > 0
+                        && (was_local || proc.cache.cache_store().local_cache().is_some());
+                    proc.shutdown_started |= local_shutdown_polled;
+                    proc.retirement_after_shutdown |=
+                        local_shutdown_polled && !self.spawned.is_empty();
+                    proc.shutdown |= was_connected
+                        && !proc.connected()
+                        && proc.cache.cache_store().owner_connection().is_none();
+                    self.disruptions.push(step);
+                }
+            }
+            SharedOperation::FailNextListen => self.transport.fail_next_listen(),
+            SharedOperation::HoldHandshakes => {
+                self.transport.hold_handshakes();
+                self.held = true;
             }
             SharedOperation::Join => self.join_spawned(),
             SharedOperation::GiveUp {
@@ -239,44 +432,32 @@ impl<'s> ScenarioRun<'s> {
                 else {
                     return;
                 };
-                if let Some(answer) = self.give_up(&cache, read, polls, built, witnessed, step) {
+                if let Some(answer) = self.cancel(slot, read.answer(&cache), polls) {
+                    self.check_answer(read, built, witnessed, step, &answer);
                     self.record_witnessed(slot, built, read, step, &answer);
                 }
+                self.slots[slot].process.as_mut().unwrap().unsynced = true;
                 self.note_given_up(read, step);
             }
             SharedOperation::WriteBehind { file, size } => {
                 let file = file % Model::FILES;
                 let size = size.map(|size| size.min(Self::MOST_FILE_BYTES));
                 let version = self.model.write(file, step, size);
-                block_on(self.remote.write(None, file, version));
+                block_on(self.remote.write(file, version));
             }
             SharedOperation::Write {
                 process,
                 file,
                 size,
-            } => {
-                let slot = self.slot(process);
-                let Some(proc) = self.slots[slot].process.as_mut() else {
-                    return;
-                };
-                let file = file % Model::FILES;
-                let size = size.map(|size| size.min(Self::MOST_FILE_BYTES));
-                let version = self.model.write(file, step, size);
-                block_on(self.remote.write(Some(&proc.cache), file, version));
-                proc.witnessed[file] = step;
-            }
+            } => self.action(step, process, SpawnAction::Write { file, size }, false),
             SharedOperation::Forget { process, file } => {
-                let Some(proc) = self.process(process) else {
-                    return;
-                };
-                let path = Remote::path(file % Model::FILES);
-                let store = proc.cache.cache_store();
-                store.forget_path(
-                    path.as_ref().as_bytes(),
-                    crate::cache::storage::PathRetirement::All,
+                self.action(
+                    step,
+                    process,
+                    SpawnAction::ForgetUnsynced { file, all: false },
+                    false,
                 );
-                block_on(store.sync_forgets());
-                self.disruptions.push(step);
+                self.sync(process);
             }
             SharedOperation::Drop { process } => self.drop_process(process, step),
             SharedOperation::Kill { process } => {
@@ -284,6 +465,8 @@ impl<'s> ScenarioRun<'s> {
                     && let Some(owner) = process.cache.cache_store().local_cache()
                 {
                     owner.abandon_persistence();
+                    self.model.abandon();
+                    self.last_kill = step;
                 }
                 self.drop_process(process, step);
             }
@@ -296,15 +479,25 @@ impl<'s> ScenarioRun<'s> {
                 let Some(process) = self.slots[slot].process.take() else {
                     return;
                 };
-                let _ = self.give_up(
-                    &process.cache,
-                    read,
-                    polls,
-                    process.built,
-                    process.witnessed[read.file()],
-                    step,
-                );
-                drop(process);
+                let built = process.built;
+                let witnessed = process.witnessed[read.file()];
+                let cache = process.cache.clone();
+                let mut process = Some(process);
+                let mut answer = Box::pin(async move { read.answer(&cache).await });
+                let mut remaining = polls;
+                let poll = std::future::poll_fn(move |cx| {
+                    let result = answer.as_mut().poll(cx);
+                    remaining -= 1;
+                    if remaining == 0 || result.is_ready() {
+                        // Drop the process before the executor drops the registered future.
+                        drop(process.take());
+                    }
+                    result
+                });
+                let result = self.cancel(slot, poll, polls);
+                if let Some(answer) = result {
+                    self.check_answer(read, built, witnessed, step, &answer);
+                }
                 self.note_given_up(read, step);
             }
             SharedOperation::Restart { process } => {
@@ -318,6 +511,7 @@ impl<'s> ScenarioRun<'s> {
                 for slot in 0..self.slots.len() {
                     self.drop_process(slot, step);
                 }
+                self.model.abandon();
                 self.files = Self::cache_files(files);
                 for slot in 0..self.slots.len() {
                     self.build(slot, step);
@@ -337,21 +531,15 @@ impl<'s> ScenarioRun<'s> {
         }
     }
 
-    fn give_up(
-        &self,
-        cache: &T4Caching,
-        read: &ScenarioRead,
-        polls: u8,
-        built: usize,
-        witnessed: usize,
-        step: usize,
-    ) -> Option<Answer> {
-        let mut answer = pin!(read.answer(cache));
+    fn cancel<F: Future>(&self, slot: usize, future: F, polls: u8) -> Option<F::Output> {
+        if self.settings.uses_poll_lock_executor() && slot == 1 {
+            return HostileExecutor::new().cancel_after_polls(future, polls.into());
+        }
+        let mut future = pin!(future);
         let mut context = Context::from_waker(Waker::noop());
         for _ in 0..polls {
-            if let Poll::Ready(answer) = answer.as_mut().poll(&mut context) {
-                self.check_answer(read, built, witnessed, step, &answer);
-                return Some(answer);
+            if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
+                return Some(result);
             }
         }
         None
@@ -373,21 +561,8 @@ impl<'s> ScenarioRun<'s> {
     fn join_spawned(&mut self) {
         self.release_gets();
         for spawned in std::mem::take(&mut self.spawned) {
-            let answer = spawned.thread.join().expect("a spawned read panicked");
-            self.check_answer(
-                &spawned.read,
-                spawned.built,
-                spawned.witnessed,
-                spawned.started,
-                &answer,
-            );
-            self.record_witnessed(
-                spawned.slot,
-                spawned.built,
-                &spawned.read,
-                spawned.started,
-                &answer,
-            );
+            let outcome = spawned.thread.join().expect("a spawned action panicked");
+            self.complete(spawned.start, outcome);
         }
     }
 
@@ -457,7 +632,7 @@ impl<'s> ScenarioRun<'s> {
     /// Once no read is in flight: every claim and call ended, every span of a live connection
     /// free, a session for each client, and each block fetched no more often than the script
     /// explains.
-    fn check_quiet(&self, step: usize, after: &SharedOperation) {
+    fn check_quiet(&mut self, step: usize, after: &SharedOperation) {
         self.check_model();
         let mut unsettled = None;
         self.ticker.progressed();
@@ -470,6 +645,14 @@ impl<'s> ScenarioRun<'s> {
         }
         if let Some(unsettled) = unsettled {
             panic!("after step {step}, {after:?}, the processes never settle: {unsettled}");
+        }
+        let owner = self.local_owner();
+        for process in self
+            .slots
+            .iter_mut()
+            .filter_map(|slot| slot.process.as_mut())
+        {
+            process.expected_owner = owner.filter(|_| process.connected());
         }
         self.check_fetches(step, after);
         self.check_what_a_kill_keeps(step, after);
@@ -489,6 +672,11 @@ impl<'s> ScenarioRun<'s> {
                 continue;
             };
             if let Err(error) = block_on(owner.check_what_a_kill_keeps(&expected)) {
+                if process.retirement_after_shutdown
+                    && error == "the log no longer replays: a build after a kill would start cold"
+                {
+                    continue;
+                }
                 panic!("after step {step}, {after:?}, a build after a kill: {error}");
             }
         }
@@ -522,6 +710,7 @@ impl<'s> ScenarioRun<'s> {
             (self.slots.iter().enumerate())
                 .filter_map(|(slot, held)| Some((slot, held.process.as_ref()?)))
         };
+        let local = live().find(|(_, process)| process.cache.cache_store().local_cache().is_some());
         let mut clients = 0;
         for (slot, process) in live() {
             let store = process.cache.cache_store();
@@ -546,26 +735,32 @@ impl<'s> ScenarioRun<'s> {
             if !calls.is_empty() {
                 return Some(format!("process {slot}'s calls {calls:?} wait"));
             }
-            // Spans lent to an owner gone stay taken.
+            if owner.open_read_count() != 0 {
+                return Some(format!("process {slot} still has open reads"));
+            }
             if owner.owner_gone() {
+                if !process.shutdown
+                    && let Some((owner_slot, owner)) = local
+                    && process.expected_owner == Some((owner_slot, owner.built))
+                {
+                    return Some(format!("process {slot} lost its live owner"));
+                }
                 continue;
             }
-            #[cfg(test)]
-            let region_free = match self.settings.region_bytes() {
-                Some(bytes) => owner
-                    .region_free_pages()
-                    .is_none_or(|free| free == bytes / crate::PAGE_SIZE_U64),
-                None => owner.region_all_free(),
-            };
-            #[cfg(not(test))]
+            assert!(
+                !process.shutdown,
+                "process {slot} reconnected after shutdown"
+            );
+            if !process.unsynced && process.unconfirmed() != 0 {
+                return Some(format!("process {slot} still has unconfirmed retirements"));
+            }
             let region_free = owner.region_all_free();
             if !region_free {
                 return Some(format!("process {slot} has spans lent or held"));
             }
             clients += 1;
         }
-        let owner = live().find(|(_, process)| process.cache.cache_store().local_cache().is_some());
-        let serving = owner.map(|(_, process)| process.cache.cache_store().live_sessions());
+        let serving = local.map(|(_, process)| process.cache.cache_store().live_sessions());
         match serving {
             Some(serving) if serving != clients => Some(format!(
                 "the owner serves {serving} sessions, for {clients} clients"
@@ -586,7 +781,11 @@ impl<'s> ScenarioRun<'s> {
             .settings
             .max_tracked_paths
             .is_some_and(|limit| paths > limit);
-        if evicted || paths_full {
+        if evicted
+            || paths_full
+            || self.settings.uses_custom_reads()
+            || self.settings.in_flight_wait_timeout().is_some()
+        {
             return;
         }
         for (&(content, block), &count) in &fetched {
@@ -613,6 +812,212 @@ impl fmt::Display for FetchedBlocks<'_> {
     }
 }
 
+impl ScenarioRun<'_> {
+    fn release_handshakes(&mut self) {
+        if self.held {
+            self.transport.release_handshakes();
+            self.held = false;
+        }
+    }
+
+    // A client can take ownership during a read, even as another process exits.
+    // The slot and build step identify one incarnation across restarts.
+    fn local_owner(&self) -> Option<(usize, usize)> {
+        self.slots.iter().enumerate().find_map(|(slot, held)| {
+            let process = held.process.as_ref()?;
+            process.cache.cache_store().local_cache()?;
+            Some((slot, process.built))
+        })
+    }
+
+    fn drive<F: Future>(&self, slot: usize, future: F) -> F::Output {
+        if self.settings.uses_poll_lock_executor() && slot == 1 {
+            HostileExecutor::new().drive(future)
+        } else {
+            block_on(future)
+        }
+    }
+
+    fn confirm(&mut self, slot: usize) {
+        if let Some(proc) = &mut self.slots[slot].process
+            && !proc.shutdown
+        {
+            if !self.spawned.is_empty() || !proc.connected() {
+                proc.unsynced = true;
+                return;
+            }
+            proc.unsynced = false;
+            self.model.retire(std::mem::take(&mut proc.pending));
+            assert_eq!(proc.unconfirmed(), 0, "slot {slot}");
+        }
+    }
+
+    fn sync(&mut self, process: usize) {
+        let slot = self.slot(process);
+        if let Some(proc) = &mut self.slots[slot].process
+            && !proc.shutdown
+        {
+            block_on(proc.cache.cache_store().sync_forgets());
+            self.confirm(slot);
+        }
+    }
+
+    fn action(&mut self, step: usize, process: usize, action: SpawnAction, spawn: bool) {
+        if !spawn
+            && matches!(
+                action,
+                SpawnAction::ReadListed { .. } | SpawnAction::Shutdown
+            )
+        {
+            self.release_gets();
+        }
+        let slot = self.slot(process);
+        let held = &mut self.slots[slot];
+        let Some(proc) = held.process.as_mut() else {
+            return;
+        };
+        if matches!(action, SpawnAction::Shutdown) {
+            proc.shutdown_started = true;
+            proc.retirement_after_shutdown |= !self.spawned.is_empty();
+        }
+        let cache = proc.cache.clone();
+        let current = self.model.current_steps();
+        let mut version = None;
+        let mut listed = None;
+        let mut applied = None;
+        let mut floor = 0;
+        let mut witnessed = 0;
+        match &action {
+            SpawnAction::Write { file, size } => {
+                let file = file % Model::FILES;
+                version = self
+                    .model
+                    .write(file, step, size.map(|n| n.min(Self::MOST_FILE_BYTES)));
+                if spawn {
+                    applied = Some((file, held.store.next_mutation()));
+                }
+            }
+            SpawnAction::Read(read) => witnessed = proc.witnessed[read.file()],
+            SpawnAction::ReadListed { file, stale, .. } => {
+                let file = file % Model::FILES;
+                floor = self.model.floor(file);
+                listed = self.remote.listed(file, current[file], floor, *stale);
+            }
+            SpawnAction::KnownSize { file } => floor = self.model.floor(file % Model::FILES),
+            _ => {}
+        }
+        let start = ActionStart {
+            concurrent: spawn || !self.spawned.is_empty(),
+            slot,
+            built: proc.built,
+            started: step,
+            witnessed,
+            current,
+            floor,
+            connected: proc.connected(),
+        };
+        let written = version.clone();
+        let future = async move { action.execute(&cache, listed, version, floor).await };
+        if spawn {
+            self.slots[slot].process.as_mut().unwrap().unsynced = true;
+            let thread = thread::spawn(move || block_on(future));
+            self.spawned.push(Spawned { start, thread });
+            if let Some((file, applied)) = applied {
+                applied.recv().unwrap();
+                block_on(self.remote.record(file, written));
+            }
+        } else {
+            let outcome = self.drive(slot, future);
+            if let Outcome::Write(file) = outcome {
+                block_on(self.remote.record(file, written));
+            }
+            self.complete(start, outcome);
+        }
+    }
+
+    fn complete(&mut self, start: ActionStart, outcome: Outcome) {
+        let ActionStart {
+            concurrent,
+            slot,
+            built,
+            started,
+            witnessed,
+            current,
+            floor,
+            connected,
+        } = start;
+        if let Outcome::Read(read, answer) = outcome {
+            self.check_answer(&read, built, witnessed, started, &answer);
+            self.record_witnessed(slot, built, &read, started, &answer);
+            return;
+        }
+        if let Outcome::Size(file, Some(size)) = outcome {
+            self.model.check_size(file, floor, size);
+        }
+        let Some(proc) = self.slots[slot]
+            .process
+            .as_mut()
+            .filter(|p| p.built == built)
+        else {
+            return;
+        };
+        let mut retired = [0; Model::FILES];
+        match outcome {
+            Outcome::Read(..) => unreachable!(),
+            Outcome::Listed(rejected) => {
+                if let Some((file, step)) = rejected {
+                    assert!(
+                        step < self.model.current_steps()[file],
+                        "rejected the current listed version of file {file}"
+                    );
+                }
+                proc.unsynced = true;
+                return;
+            }
+            Outcome::Size(_, size) => {
+                if !concurrent && proc.shutdown && proc.cache.cache_store().local_cache().is_none()
+                {
+                    assert_eq!(size, None);
+                }
+            }
+            Outcome::Forget(file, all) => {
+                self.disruptions.push(started);
+                proc.unsynced = true;
+                for (index, step) in current.into_iter().enumerate() {
+                    if all || file == index {
+                        proc.pending[index] = proc.pending[index].max(step);
+                    }
+                }
+                return;
+            }
+            Outcome::List(objects) => {
+                for meta in objects {
+                    let (file, step) = self.remote.listed_step(&meta);
+                    assert!(step >= current[file]);
+                    retired[file] = step;
+                    proc.witnessed[file] = proc.witnessed[file].max(step);
+                }
+            }
+            Outcome::Write(file) => {
+                proc.witnessed[file] = proc.witnessed[file].max(started);
+                retired[file] = started;
+            }
+            Outcome::Shutdown(result) => {
+                proc.check_shutdown(result);
+                proc.shutdown = true;
+                self.disruptions.push(started);
+            }
+        }
+        if started > self.last_kill && (proc.connected() || (proc.shutdown && connected)) {
+            self.model.retire(retired);
+            if !concurrent {
+                self.model.retire(std::mem::take(&mut proc.pending));
+                proc.unsynced = false;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn completed_read_advances_the_floor_before_join() {
@@ -632,7 +1037,7 @@ fn completed_read_advances_the_floor_before_join() {
             2,
             &SharedOperation::Spawn {
                 process: 0,
-                read: read.clone(),
+                action: SpawnAction::Read(read.clone()),
             },
         );
         run.carry_out(3, &write(128));
@@ -645,7 +1050,7 @@ fn completed_read_advances_the_floor_before_join() {
             run.check_answer(&read, 0, floor, 5, &old);
         }));
         assert!(regression.is_err());
-        let earlier = &run.spawned[0];
+        let earlier = &run.spawned[0].start;
         let (earlier_built, earlier_started) = (earlier.built, earlier.started);
         run.check_answer(
             &read,

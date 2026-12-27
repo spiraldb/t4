@@ -206,6 +206,48 @@ mod tests {
     use crate::cache::cache_stores::shared::protocol::frames::{ClientFrame, PROTOCOL_VERSION};
 
     #[test]
+    fn second_hello_fragment_rejects_and_closes_extra_descriptors() {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        use std::io::{self, IoSlice};
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        let frame = ClientFrame::Hello {
+            version: PROTOCOL_VERSION,
+            region: false,
+        }
+        .encode();
+        assert_eq!(frame.len(), Hello::FRAME_BYTES);
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let owner = FrameSocket::new(receiver).unwrap();
+        let (mut reader, writer) = io::pipe().unwrap();
+        rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).unwrap();
+        for fragment in frame.chunks(9) {
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            let descriptors = [writer.as_fd()];
+            assert!(control.push(SendAncillaryMessage::ScmRights(&descriptors)));
+            assert_eq!(
+                sendmsg(
+                    &sender,
+                    &[IoSlice::new(fragment)],
+                    &mut control,
+                    SendFlags::empty()
+                )
+                .unwrap(),
+                fragment.len()
+            );
+        }
+        drop(writer);
+        assert!(matches!(
+            Hello::receive(&owner),
+            Err(crate::io::error::Error::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
     fn receive_closes_all_received_descriptors_on_ctrunc() {
         let frame = ClientFrame::Hello {
             version: PROTOCOL_VERSION,

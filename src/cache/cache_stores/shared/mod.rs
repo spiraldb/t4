@@ -121,7 +121,8 @@ pub(in crate::cache) struct CacheRole {
     client: RwLock<Option<std::sync::Arc<OwnerConnection>>>,
     hand_off: Mutex<HandOff>,
     state: Mutex<HandoffState>,
-    /// Lock order: `state -> client`, `hand_off -> retirements -> client -> FrameSender`.
+    /// Lock order: `state -> client`, `hand_off -> retirements -> state`,
+    /// `retirements -> client -> FrameSender`.
     /// `try_open_local` holds `retirements` across `owned.set` so `record_retirement`'s re-check
     /// of `local_store()` under `retirements` never misses a concurrent takeover.
     #[cfg(feature = "object-store")]
@@ -176,7 +177,28 @@ impl SharedCacheStore {
     }
 }
 
+impl Drop for SharedCacheStore {
+    fn drop(&mut self) {
+        self.role.close();
+    }
+}
+
 impl CacheRole {
+    fn close(&self) {
+        // A handoff worker can outlive the last handle to the store.
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed = true;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
+    }
+
     const RETRY: Duration = Duration::from_millis(10);
 
     fn connect_until(&self, wait: Duration) -> Result<()> {
@@ -315,6 +337,9 @@ impl CacheRole {
                 // A user placement policy can panic. Its waiters still need a completion.
                 finish.outcome = crate::io::sync::catch_foreign_unwind(|| {
                     let mut hand_off = role.hand_off();
+                    if role.is_closed() {
+                        return Ok(false);
+                    }
                     if role.try_open_local(&mut hand_off.tiers)? {
                         return Ok(true);
                     }
@@ -388,6 +413,12 @@ impl CacheRole {
                 .unwrap_or_else(PoisonError::into_inner);
             #[cfg(feature = "object-store")]
             ret.flush_to_local(store);
+            // Replay can outlast the store. Hold `state` through `owned.set` so `Drop`
+            // cannot close the role after the listener binds.
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.closed {
+                return Err(Error::Busy);
+            }
             let listener = match first_file {
                 Some(first_file) => OwnerListener::listen(
                     store.cache_arc(),
@@ -400,13 +431,12 @@ impl CacheRole {
             #[cfg(feature = "object-store")]
             ret.confirm_local();
             #[cfg(feature = "object-store")]
-            let guard = ret;
+            let guards = (state, ret);
             #[cfg(not(feature = "object-store"))]
-            let guard = ();
-            Ok((listener, guard))
+            let guards = state;
+            Ok((listener, guards))
         }) {
-            Ok((store, (listener, _ret))) => {
-                crate::io::sync::cooperative_yield();
+            Ok((store, (listener, guards))) => {
                 let owned = OwnedCache {
                     _listener: listener,
                     store,
@@ -414,6 +444,8 @@ impl CacheRole {
                 if self.owned.set(owned).is_err() {
                     unreachable!("a process takes the lock once, and owns the cache for good");
                 }
+                drop(guards);
+                crate::io::sync::cooperative_yield();
                 Ok(true)
             }
             Err(Error::Busy) => Ok(false),
@@ -422,6 +454,9 @@ impl CacheRole {
     }
 
     fn try_connect_owner(&self, hand_off: &mut HandOff) -> Result<bool> {
+        if self.is_closed() {
+            return Ok(false);
+        }
         hand_off.connections += 1;
         let (file_system, first_file) = hand_off.tiers.owner_socket_target();
         let Some(owner) = OwnerConnection::connect(
@@ -523,6 +558,11 @@ struct ClientRetirements {
 
 #[cfg(feature = "object-store")]
 impl ClientRetirements {
+    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    fn unconfirmed(&self) -> usize {
+        self.paths.len() + usize::from(self.overflowed_at_gen.is_some())
+    }
+
     /// Coalesced byte budget for one reconnect/outbox flush (`1` slot in `FrameSender`, 1/4 of
     /// `FrameSender::MAX_QUEUED_BYTES = 32 MiB`).
     const MAX_COALESCED_REPLAY_BYTES: usize = 8 << 20;
@@ -783,13 +823,13 @@ impl CacheStore for SharedCacheStore {
 }
 
 impl CacheRole {
-    #[cfg(all(test, feature = "shuttle", feature = "object-store"))]
-    pub(super) fn unconfirmed_retirements(&self) -> usize {
+    #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
+    pub(in crate::cache) fn unconfirmed_retirements(&self) -> usize {
         let ret = self
             .retirements
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        ret.paths.len() + usize::from(ret.overflowed_at_gen.is_some())
+        ret.unconfirmed()
     }
 
     #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
