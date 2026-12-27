@@ -32,6 +32,10 @@ use futures_util::future::join_all;
 
 #[derive(Clone)]
 struct Cache {
+    /// Inline handle for in-process caches (`None` in shared mode), declared before `cache_store`
+    /// so any direct reference drops first and avoids chasing `Arc<CacheStore>` across cache lines
+    /// on memory hits.
+    direct_local_cache: Option<Arc<ObjectCache>>,
     cache_store: Arc<CacheStore>,
     network: Network,
     reads: Arc<dyn ReadPolicy>,
@@ -430,8 +434,10 @@ impl<T> CacheBuilder<T> {
             self.in_flight_wait_timeout,
             clock,
         );
+        let direct_local_cache = cache_store.direct_local_cache();
         Ok((self.finish)(CacheResources {
             cache: Cache {
+                direct_local_cache,
                 cache_store: Arc::new(cache_store),
                 network,
                 reads,
@@ -491,9 +497,18 @@ impl Cache {
         self.cache_store.shutdown().await
     }
 
+    #[cfg(feature = "object-store")]
+    #[inline]
+    fn direct_local_cache(&self) -> Option<Arc<ObjectCache>> {
+        self.direct_local_cache.clone()
+    }
+
     #[inline]
     fn local_cache(&self) -> Option<&ObjectCache> {
-        self.cache_store.local_cache()
+        match &self.direct_local_cache {
+            Some(cache) => Some(cache),
+            None => self.cache_store.local_cache(),
+        }
     }
 
     /// Boxes the cold direct-GET fallback so warm-cache futures (`ObjectStore::get_ranges`

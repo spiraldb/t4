@@ -827,6 +827,11 @@ impl MultipartUpload for ForgettingUpload {
 
 impl ObjectBackend {
     #[inline]
+    pub(super) fn direct_local_cache(&self) -> Option<Arc<crate::cache::storage::ObjectCache>> {
+        self.cache.direct_local_cache()
+    }
+
+    #[inline]
     pub(super) fn local_cache(&self) -> Option<&crate::cache::storage::ObjectCache> {
         self.cache.local_cache()
     }
