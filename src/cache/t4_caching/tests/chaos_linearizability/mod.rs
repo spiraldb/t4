@@ -103,8 +103,12 @@ impl VersionCatalog {
         let paths = (0..Self::NUM_PATHS)
             .map(|idx| Path::from(format!("chaos/file-{idx}.bin")))
             .collect();
-        let mut versions = Vec::with_capacity(Self::NUM_PATHS);
-        for path_idx in 0..Self::NUM_PATHS {
+        Self::build_with_paths(paths)
+    }
+
+    fn build_with_paths(paths: Vec<Path>) -> Arc<Self> {
+        let mut versions = Vec::with_capacity(paths.len());
+        for path_idx in 0..paths.len() {
             let mut per_path = Vec::with_capacity(Self::MAX_VERSIONS + 1);
             per_path.push(Bytes::new());
             for version_index in 1..=Self::MAX_VERSIONS {
@@ -166,7 +170,7 @@ impl VersionCatalog {
         let decoded_path = usize::from(word[0]);
         let decoded_version = usize::from(u16::from_le_bytes([word[1], word[2]]));
         assert!(
-            decoded_path < Self::NUM_PATHS,
+            decoded_path < self.paths.len(),
             "invalid source path for {path_idx}"
         );
         assert!(
@@ -274,7 +278,7 @@ impl LinearizabilityOracle {
     const MAX_ACTORS: usize = 2;
 
     fn new(catalog: Arc<VersionCatalog>) -> Arc<Self> {
-        let paths = (0..VersionCatalog::NUM_PATHS)
+        let paths = (0..catalog.paths.len())
             .map(|_| Mutex::new(PathHistory::default()))
             .collect();
         Arc::new(Self { catalog, paths })

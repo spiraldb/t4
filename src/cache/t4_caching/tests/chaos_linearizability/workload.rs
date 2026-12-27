@@ -1,4 +1,119 @@
 use super::*;
+use crate::cache::t4_caching::known_files::KnownFiles;
+
+impl VersionCatalog {
+    const WORKLOAD_PATHS: usize = Self::NUM_PATHS + 1;
+
+    fn with_stripe_collision() -> Arc<Self> {
+        let mut paths: Vec<Path> = (0..Self::NUM_PATHS)
+            .map(|idx| Path::from(format!("chaos/file-{idx}.bin")))
+            .collect();
+        let stripe = KnownFiles::stripe_of(&paths[0]);
+        let collision = (0..)
+            .map(|n| Path::from(format!("chaos/collision-{n}")))
+            .find(|path| KnownFiles::stripe_of(path) == stripe)
+            .unwrap();
+        paths.push(collision);
+        debug_assert_eq!(paths.len(), Self::WORKLOAD_PATHS);
+        Self::build_with_paths(paths)
+    }
+}
+
+#[derive(Debug)]
+struct WorkloadStore(Arc<ChaosObjectStore>);
+
+impl fmt::Display for WorkloadStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+// The proxy's native multipart path bypasses its history. Commit through its PUT path
+// so the backing lock covers both the write and its oracle record.
+#[derive(Debug)]
+struct WorkloadUpload {
+    store: Arc<ChaosObjectStore>,
+    path: Path,
+    options: PutOptions,
+    parts: Vec<Bytes>,
+}
+
+#[async_trait]
+impl MultipartUpload for WorkloadUpload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        self.parts.extend(data);
+        Box::pin(async {
+            ChaosYield::polls(1).await;
+            Ok(())
+        })
+    }
+
+    async fn complete(&mut self) -> object_store::Result<PutResult> {
+        ChaosYield::polls(1).await;
+        let data = PutPayload::from_iter(std::mem::take(&mut self.parts));
+        self.store
+            .put_opts(&self.path, data, self.options.clone())
+            .await
+    }
+
+    async fn abort(&mut self) -> object_store::Result<()> {
+        self.parts.clear();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ObjectStore for WorkloadStore {
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        Ok(Box::new(WorkloadUpload {
+            store: self.0.clone(),
+            path: path.clone(),
+            options: opts.attributes.into(),
+            parts: Vec::new(),
+        }))
+    }
+
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.0.put_opts(path, payload, opts).await
+    }
+
+    async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+        self.0.get_opts(path, opts).await
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.0.delete_stream(paths)
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        opts: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.copy_opts(from, to, opts).await
+    }
+}
 
 /// Resolves chaos workload seeds from `T4_CHAOS_WORKLOAD_SEEDS` (comma-separated decimal/`0x` hex
 /// seeds or `<start>+<count>` range), deriving deterministic per-iteration seeds under Shuttle so
@@ -99,7 +214,7 @@ impl ChaosWorkload {
     }
 
     fn seed_initial_files(&self) {
-        for path_idx in 0..VersionCatalog::NUM_PATHS {
+        for path_idx in 0..VersionCatalog::WORKLOAD_PATHS {
             let (_, payload) = self.oracle.allocate_next_payload(path_idx);
             let path = self.oracle.catalog().path(path_idx);
             self.chaos.write_behind(path, payload);
@@ -108,7 +223,7 @@ impl ChaosWorkload {
 
     fn base_builder(&self, dir: &CacheDirectory) -> T4CachingBuilder {
         dir.holding(
-            T4Caching::builder(Arc::clone(&self.chaos) as Arc<dyn ObjectStore>)
+            T4Caching::builder(Arc::new(WorkloadStore(self.chaos.clone())))
                 .with_memory_capacity(2 * MIB)
                 .with_disk_file(dir.path().join("chaos.cache"), 4 * MIB)
                 .with_log_file(dir.path().join("chaos.log"))
@@ -255,6 +370,7 @@ impl ChaosWorkload {
         self.chaos.set_chaos(false);
         self.chaos.clear_faults();
 
+        assert_eq!((store.staged_bytes(), store.staged_pieces()), (0, 0));
         AtRestCheck::verify(store);
 
         let verifier = HostileExecutor::new();
@@ -268,7 +384,7 @@ impl ChaosWorkload {
         };
 
         // Local writes, copies and deletes must agree with the store before revalidation.
-        for path_idx in 0..VersionCatalog::NUM_PATHS {
+        for path_idx in 0..VersionCatalog::WORKLOAD_PATHS {
             let path = self.oracle.catalog().path(path_idx);
             let (expected, latest_was_local) = self.oracle.current_expected(path_idx);
             if !latest_was_local {
@@ -306,7 +422,7 @@ impl ChaosWorkload {
             }
         }
 
-        for path_idx in 0..VersionCatalog::NUM_PATHS {
+        for path_idx in 0..VersionCatalog::WORKLOAD_PATHS {
             let path = self.oracle.catalog().path(path_idx);
             let backing = self.chaos.read_backing_direct(path);
             if backing.is_none() {
@@ -380,13 +496,16 @@ enum ChaosOp {
     Retain,
     TimestampRead,
     ChangeEncoding,
+    ReadListedWrongSize,
+    ReadListedUntagged,
+    PutMultipart,
+    DeleteStream,
     RaceCallerHints,
     ResumeRetained,
 }
 
 impl ChaosOp {
-    // Preserve the operation order for replay of workload seeds.
-    const RANDOM: [Self; 17] = [
+    const RANDOM: [Self; 21] = [
         Self::Get,
         Self::ConditionalRead,
         Self::GetRange,
@@ -404,6 +523,10 @@ impl ChaosOp {
         Self::Retain,
         Self::TimestampRead,
         Self::ChangeEncoding,
+        Self::ReadListedWrongSize,
+        Self::ReadListedUntagged,
+        Self::PutMultipart,
+        Self::DeleteStream,
     ];
 
     fn from_random_index(index: usize) -> Self {
@@ -411,7 +534,10 @@ impl ChaosOp {
     }
 
     fn touches_other_paths(self) -> bool {
-        matches!(self, Self::List | Self::CancelMidPoll | Self::Copy)
+        matches!(
+            self,
+            Self::List | Self::CancelMidPoll | Self::Copy | Self::DeleteStream
+        )
     }
 }
 
@@ -619,8 +745,8 @@ impl ChaosWorker {
         let warm_handle = store.open_listed(warm_meta);
         self.read_handle(&warm_handle, idx, self.oracle.floors(actor, idx).0);
         // Other paths can evict metadata while the payload stays warm.
-        for offset in 1..VersionCatalog::NUM_PATHS {
-            let other = (idx + offset) % VersionCatalog::NUM_PATHS;
+        for offset in 1..VersionCatalog::WORKLOAD_PATHS {
+            let other = (idx + offset) % VersionCatalog::WORKLOAD_PATHS;
             store.open_listed(self.oracle.pick_known_meta(other, true));
         }
         let handle = store.open_listed(hint.clone());
@@ -647,6 +773,78 @@ impl ChaosWorker {
         self.conditional_read(store, actor, idx, hint, false, Condition::Match);
     }
 
+    fn multipart(&self, store: &T4Caching, actor: usize, idx: usize) {
+        let path = self.oracle.catalog().path(idx);
+        let (_, payload) = self.oracle.allocate_next_payload(idx);
+        let mut upload = self.exec.drive(store.put_multipart(path)).unwrap();
+        let first = upload.put_part(payload.slice(..512).into());
+        if self.rng.chance(1, 3) {
+            assert!(self.exec.cancel_after_polls(first, 1).is_none());
+            self.exec.drive(upload.abort()).unwrap();
+            return;
+        }
+        self.exec.drive(first).unwrap();
+        self.exec
+            .drive(upload.put_part(payload.slice(512..).into()))
+            .unwrap();
+        let before = self.oracle.highest_seq(idx);
+        if self.rng.chance(1, 2) {
+            let (_, other) = self.oracle.allocate_next_payload(idx);
+            let (multipart, put) = self.exec.drive(futures_util::future::join(
+                upload.complete(),
+                store.put(path, other.into()),
+            ));
+            multipart.unwrap();
+            put.unwrap();
+        } else {
+            self.exec.drive(upload.complete()).unwrap();
+        }
+        self.oracle
+            .note_completed_local_mutation(actor, idx, before);
+    }
+
+    fn delete_stream(&self, store: &T4Caching, actor: usize, idx: usize) {
+        // Pair path 0 with its stripe-colliding partner so every run exercises same-stripe deletes.
+        let other = if idx == 0 {
+            VersionCatalog::NUM_PATHS
+        } else {
+            (idx + 1) % VersionCatalog::WORKLOAD_PATHS
+        };
+        let catalog = self.oracle.catalog();
+        let items = [
+            Ok(catalog.path(idx).clone()),
+            Err(object_store::Error::Generic {
+                store: "input",
+                source: "delete input".into(),
+            }),
+            Ok(catalog.path(other).clone()),
+        ];
+        let mut results = store.delete_stream(stream::iter(items).boxed());
+        for target in [idx, other] {
+            let before = self.oracle.highest_seq(target);
+            let deleted = self.exec.drive(results.next()).unwrap().unwrap();
+            assert_eq!(&deleted, catalog.path(target));
+            self.oracle
+                .note_completed_local_mutation(actor, target, before);
+            if target == idx {
+                assert!(matches!(
+                    self.exec.drive(results.next()),
+                    Some(Err(object_store::Error::Generic { store: "input", .. }))
+                ));
+                if self.rng.chance(1, 2) {
+                    let before = self.oracle.highest_seq(other);
+                    if let Some(result) = self.exec.cancel_after_polls(results.next(), 1) {
+                        assert_eq!(&result.unwrap().unwrap(), catalog.path(other));
+                        self.oracle
+                            .note_completed_local_mutation(actor, other, before);
+                    }
+                    return;
+                }
+            }
+        }
+        assert!(self.exec.drive(results.next()).is_none());
+    }
+
     fn execute_step(&mut self, store: &T4Caching, actor_id: usize, step: usize) {
         // Start on one path so even short schedules race a cold HEAD and LIST
         // against caller hints and conditional responses. Other workers then mix in writes.
@@ -654,11 +852,16 @@ impl ChaosWorker {
             (0, 0) => (0, ChaosOp::List),
             (0, 1) => (0, ChaosOp::Head),
             (0, 2) => (0, ChaosOp::RaceCallerHints),
+            (1, 0) => (VersionCatalog::NUM_PATHS, ChaosOp::PutMultipart),
+            (1, 1) => (0, ChaosOp::ReadListedWrongSize),
+            (1, 2) => (0, ChaosOp::ReadListedUntagged),
+            (2, 1) => (0, ChaosOp::DeleteStream),
             _ if self.retained.is_some() && self.rng.chance(3, 4) => {
                 (self.retained.as_ref().unwrap().idx, ChaosOp::ResumeRetained)
             }
             _ => (
-                (self.rng.below(VersionCatalog::NUM_PATHS) + step) % VersionCatalog::NUM_PATHS,
+                (self.rng.below(VersionCatalog::WORKLOAD_PATHS) + step)
+                    % VersionCatalog::WORKLOAD_PATHS,
                 ChaosOp::from_random_index(self.rng.below(ChaosOp::RANDOM.len())),
             ),
         };
@@ -667,7 +870,7 @@ impl ChaosWorker {
         // A racing observation can fence a GET or keep a verified ETag on a 304.
         // Track overlap without serialization. Lists and copies can affect other paths.
         let touched = || {
-            (0..VersionCatalog::NUM_PATHS)
+            (0..VersionCatalog::WORKLOAD_PATHS)
                 .filter(|&idx| idx == path_idx || op.touches_other_paths())
         };
         for idx in touched() {
@@ -766,7 +969,7 @@ impl ChaosWorker {
             ChaosOp::Head => self.head(store, actor_id, path_idx),
             // `list` (and occasionally `list_with_delimiter`)
             ChaosOp::List => {
-                let floors: [u64; VersionCatalog::NUM_PATHS] =
+                let floors: [u64; VersionCatalog::WORKLOAD_PATHS] =
                     std::array::from_fn(|idx| self.oracle.floors(actor_id, idx).1);
                 if self.rng.chance(1, 3) {
                     let listed = self
@@ -825,6 +1028,26 @@ impl ChaosWorker {
                     }
                     Err(err) => Self::assert_allowed_transient_error(err),
                 }
+            }
+            ChaosOp::PutMultipart => self.multipart(store, actor_id, path_idx),
+            ChaosOp::DeleteStream => self.delete_stream(store, actor_id, path_idx),
+            ChaosOp::ReadListedWrongSize => {
+                let mut hint = self.oracle.pick_known_meta(path_idx, true);
+                hint.size += 1;
+                let handle = store.open_listed(hint);
+                assert!(handle.try_read_memory(0..512).is_none());
+                let error = self.exec.drive(handle.read(0..512, None)).unwrap_err();
+                Self::assert_allowed_transient_error(error);
+            }
+            ChaosOp::ReadListedUntagged => {
+                let mut hint = self.oracle.pick_known_meta(path_idx, true);
+                hint.e_tag = None;
+                hint.version = None;
+                let handle = store.open_listed(hint);
+                assert!(handle.meta().e_tag.is_none());
+                assert!(handle.try_read_memory(0..512).is_none());
+                let (floor, _) = self.oracle.floors(actor_id, path_idx);
+                self.read_handle(&handle, path_idx, floor);
             }
             ChaosOp::ReadListed => {
                 let (floor, _) = self.oracle.floors(actor_id, path_idx);
@@ -895,8 +1118,8 @@ impl ChaosWorker {
                 }
             }
             ChaosOp::Copy => {
-                let to = (path_idx + 1 + self.rng.below(VersionCatalog::NUM_PATHS - 1))
-                    % VersionCatalog::NUM_PATHS;
+                let to = (path_idx + 1 + self.rng.below(VersionCatalog::WORKLOAD_PATHS - 1))
+                    % VersionCatalog::WORKLOAD_PATHS;
                 self.copy(store, actor_id, path_idx, to);
             }
             ChaosOp::Retain => self.retain(store, actor_id, path_idx),
@@ -956,7 +1179,7 @@ impl ChaosWorker {
 
 impl ChaosWorkload {
     pub(super) fn run_scenarios(run: fn(&Self, usize)) {
-        let catalog = VersionCatalog::build();
+        let catalog = VersionCatalog::with_stripe_collision();
         let scenario = move |seed, steps| {
             eprintln!("chaos workload: T4_CHAOS_WORKLOAD_SEEDS={seed:#x}");
             run(&Self::new(seed, Arc::clone(&catalog)), steps);

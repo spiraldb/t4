@@ -11,14 +11,17 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::join_all;
-use futures_util::stream::TryStreamExt;
+use futures_util::future::{BoxFuture, join, join_all};
+use futures_util::stream::{BoxStream, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{GetOptions, GetRange, GetResult, ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use t4::policy::{
-    Admit, BlockKey, BlockRead, BlockWrite, ChunkId, DiskHit, IoEvent, LocatedRead, MemoryVictim,
-    PlacementPolicy, PlannedGet, ReadPlan, ReadPolicy, Tier, TierSizes, VictimAction,
+    Admit, BlockKey, BlockRead, BlockSource, BlockWrite, ChunkId, DiskHit, IoEvent, LocatedRead,
+    MemoryVictim, PlacementPolicy, PlannedGet, ReadPlan, ReadPolicy, Tier, TierSizes, VictimAction,
 };
 use t4::{FileHandle, T4Caching, T4CachingBuilder};
 use t4_models::{
@@ -72,6 +75,98 @@ struct PathReadResult {
     observed_etag: Option<String>,
     observed_size: Option<u64>,
     not_found: bool,
+}
+
+/// Only a marked PUT suspends. The cache holds its write reservation across this yield.
+/// The fuzz crate lacks async-trait, so these methods use the trait's boxed signatures.
+#[derive(Debug, Default)]
+struct RaceStore(InMemory);
+
+#[derive(Clone)]
+struct YieldAfterCommit(bool);
+
+impl std::fmt::Display for RaceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl ObjectStore for RaceStore {
+    fn put_opts<'s: 'f, 'p: 'f, 'f>(
+        &'s self,
+        path: &'p Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> BoxFuture<'f, object_store::Result<PutResult>> {
+        Box::pin(async move {
+            let after = opts.extensions.get::<YieldAfterCommit>().map(|flag| flag.0);
+            let mut pending = true;
+            let pause = std::future::poll_fn(move |cx| {
+                if std::mem::take(&mut pending) {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            });
+            let put = self.0.put_opts(path, payload, opts);
+            match after {
+                Some(false) => {
+                    pause.await;
+                    put.await
+                }
+                Some(true) => {
+                    let result = put.await;
+                    pause.await;
+                    result
+                }
+                None => put.await,
+            }
+        })
+    }
+
+    fn put_multipart_opts<'s: 'f, 'p: 'f, 'f>(
+        &'s self,
+        path: &'p Path,
+        opts: PutMultipartOptions,
+    ) -> BoxFuture<'f, object_store::Result<Box<dyn MultipartUpload>>> {
+        self.0.put_multipart_opts(path, opts)
+    }
+
+    fn get_opts<'s: 'f, 'p: 'f, 'f>(
+        &'s self,
+        path: &'p Path,
+        opts: GetOptions,
+    ) -> BoxFuture<'f, object_store::Result<GetResult>> {
+        self.0.get_opts(path, opts)
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.0.delete_stream(paths)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+
+    fn list_with_delimiter<'s: 'f, 'p: 'f, 'f>(
+        &'s self,
+        prefix: Option<&'p Path>,
+    ) -> BoxFuture<'f, object_store::Result<ListResult>> {
+        self.0.list_with_delimiter(prefix)
+    }
+
+    fn copy_opts<'s: 'f, 'a: 'f, 'b: 'f, 'f>(
+        &'s self,
+        from: &'a Path,
+        to: &'b Path,
+        opts: CopyOptions,
+    ) -> BoxFuture<'f, object_store::Result<()>> {
+        self.0.copy_opts(from, to, opts)
+    }
 }
 
 struct StoreAdapter;
@@ -200,7 +295,7 @@ pub struct EquivalenceHarness<I: CacheInspector> {
     #[cfg(unix)]
     dir: Option<tempfile::TempDir>,
     config: TierConfig,
-    store: Arc<InMemory>,
+    store: Arc<RaceStore>,
     cache: Option<T4Caching>,
     model: ReferenceStore,
     pickable: Option<Arc<PickableChunks>>,
@@ -218,7 +313,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             dir: (!scenario.config().is_memory_only())
                 .then(|| tempfile::tempdir().expect("tempdir")),
             config: scenario.config().clone(),
-            store: Arc::new(InMemory::new()),
+            store: Arc::new(RaceStore::default()),
             cache: None,
             model: ReferenceStore::with_log_slot(scenario.config().disk_files().primary()),
             pickable: None,
@@ -290,10 +385,12 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 let path = dir.path().join(format!("cache{file}"));
                 builder = builder.with_disk_file(path, (config.disk_blocks() + file) * BLOCK_SIZE);
             }
-            builder = builder.with_log_file(
-                dir.path()
-                    .join(format!("cache{}.log", config.disk_files().primary())),
-            );
+            if config.with_log() {
+                builder = builder.with_log_file(
+                    dir.path()
+                        .join(format!("cache{}.log", config.disk_files().primary())),
+                );
+            }
         }
 
         if let ReadsChoice::Scripted(script) = config.reads() {
@@ -331,6 +428,14 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             if let Some(in_use) = self.at_rest(operation) {
                 self.check_policy_can_pick(&in_use, operation);
             }
+        }
+        #[cfg(unix)]
+        if let Some(last_restart) = operations
+            .iter()
+            .rfind(|op| matches!(op, Op::Restart { .. }))
+        {
+            self.verify_rotated_log_rejected_at_teardown(last_restart)
+                .await;
         }
     }
 
@@ -380,6 +485,348 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 pickable.of(tier).contains(&chunk.index()),
                 "after {after:?}, {chunk:?} in {tier:?} holds a block the policy can't pick"
             );
+        }
+    }
+
+    async fn check_ranges(&mut self, file: FileName, spans: &[Range<u64>]) {
+        let answer = self
+            .cache()
+            .get_ranges(&StoreAdapter::path(file), spans)
+            .await;
+        let matches = |candidate: Option<ObjectContent>| {
+            let Some(version) = candidate else {
+                return matches!(answer, Err(object_store::Error::NotFound { .. }));
+            };
+            let ranges: Option<Vec<_>> = spans
+                .iter()
+                .map(|span| ByteRange::Bounded(span.clone()).resolve(version.size()))
+                .collect();
+            match (&answer, ranges) {
+                (Ok(parts), Some(ranges)) => {
+                    parts.len() == ranges.len()
+                        && parts
+                            .iter()
+                            .zip(ranges)
+                            .all(|(part, range)| *part == version.bytes(range))
+                }
+                (Err(err), None) => {
+                    matches!(StoreAdapter::classify_error(err), ReadOutcome::InvalidRange)
+                }
+                _ => false,
+            }
+        };
+        let state = self.model.file(file);
+        let mut allowed = state
+            .readable_for_spans(spans)
+            .filter(|candidate| matches(*candidate));
+        let first = allowed
+            .next()
+            .expect("one readable version must explain all ranges");
+        let unique = allowed.next().is_none();
+        drop(allowed);
+        if first.is_none() {
+            self.model.observe_not_found(file);
+        } else if first == state.current() {
+            if unique {
+                let tag = state.current_etag().unwrap().to_owned();
+                self.model.observe_refresh(file, &tag);
+            } else {
+                self.model.mark_observed(file);
+            }
+        }
+    }
+
+    async fn conditional(
+        &mut self,
+        file: FileName,
+        range: &ByteRange,
+        head: bool,
+        if_match: bool,
+        stale: bool,
+    ) {
+        let path = StoreAdapter::path(file);
+        let state = self.model.file(file);
+        let tag = if stale {
+            state.stale_hint().map(|(tag, _)| tag)
+        } else {
+            state.current_etag()
+        }
+        .unwrap_or("never-written")
+        .to_owned();
+        let opts = GetOptions {
+            head,
+            range: StoreAdapter::get_range(range),
+            if_match: if_match.then(|| tag.clone()),
+            if_none_match: (!if_match).then(|| tag.clone()),
+            ..Default::default()
+        };
+        let expected = self.store.get_opts(&path, opts.clone()).await;
+        let answer = self.cache().get_opts(&path, opts.clone()).await;
+        // A verified If-Match body can still use a cached version after an external write.
+        let pinned = !head && if_match && state.stale_etags().any(|old| old == tag);
+        match answer {
+            Ok(got) => {
+                opts.check_preconditions(&got.meta).unwrap();
+                let observed = got.meta.e_tag.clone().unwrap();
+                if !pinned {
+                    assert_eq!(got.meta, expected.unwrap().meta);
+                }
+                let version = self.model.version(path.as_ref(), &observed).unwrap();
+                assert_eq!(got.meta.size, version.size());
+                assert_eq!(got.range, range.resolve(version.size()).unwrap());
+                if !head {
+                    assert_eq!(
+                        got.bytes().await.unwrap(),
+                        version.bytes(range.resolve(version.size()).unwrap())
+                    );
+                }
+                self.model.observe_refresh(file, &observed);
+            }
+            Err(error) => {
+                let invalid = matches!(
+                    StoreAdapter::classify_error(&error),
+                    ReadOutcome::InvalidRange
+                );
+                if pinned
+                    && invalid
+                    && range
+                        .resolve(self.model.version(path.as_ref(), &tag).unwrap().size())
+                        .is_none()
+                {
+                    return;
+                }
+                let expected = expected.unwrap_err();
+                assert_eq!(
+                    std::mem::discriminant(&error),
+                    std::mem::discriminant(&expected),
+                    "{error:?} vs {expected:?}"
+                );
+                if matches!(error, object_store::Error::Generic { .. }) {
+                    assert!(invalid);
+                }
+                if matches!(error, object_store::Error::NotFound { .. }) {
+                    self.model.observe_not_found(file);
+                } else if matches!(error, object_store::Error::NotModified { .. }) {
+                    self.model.observe_refresh(file, &tag);
+                }
+            }
+        }
+    }
+
+    async fn race(
+        &mut self,
+        file: FileName,
+        content: ObjectContent,
+        observe: Op,
+        after_commit: bool,
+    ) {
+        // Establish a single pre-write version even after an external mutation.
+        if !self.model.file(file).stale().is_empty() {
+            self.conditional(file, &ByteRange::Full, true, false, true)
+                .await;
+        }
+        let path = StoreAdapter::path(file);
+        let cache = self.cache();
+        let mut opts = PutOptions::default();
+        opts.extensions.insert(YieldAfterCommit(after_commit));
+        let write = cache.put_opts(&path, StoreAdapter::payload(content), opts);
+        let mut siblings = Vec::new();
+        let observation = async {
+            match observe {
+                Op::Get(_) => {
+                    let result = cache.get(&path).await?;
+                    let meta = result.meta.clone();
+                    Ok((meta, Some(result.bytes().await?)))
+                }
+                Op::Head { .. } => cache.head(&path).await.map(|meta| (meta, None)),
+                Op::List { .. } => {
+                    let listed: Vec<ObjectMeta> = cache.list(None).try_collect().await?;
+                    let mut target = None;
+                    for meta in listed {
+                        if meta.location == path {
+                            assert!(target.replace(meta).is_none());
+                        } else {
+                            siblings.push(meta);
+                        }
+                    }
+                    let meta = target.ok_or_else(|| object_store::Error::NotFound {
+                        path: path.to_string(),
+                        source: "absent from LIST".into(),
+                    })?;
+                    Ok((meta, None))
+                }
+                Op::OpenListedHint { .. } => {
+                    let hint = self.store.head(&path).await?;
+                    let handle = cache.open_listed(hint.clone());
+                    assert_eq!(handle.meta(), &hint);
+                    let size = hint.size;
+                    let bytes = if size == 0 {
+                        Bytes::new()
+                    } else {
+                        handle.read(0..size, None).await?
+                    };
+                    Ok((hint, Some(bytes)))
+                }
+                _ => unreachable!(),
+            }
+        };
+        let (result, observed) = join(write, observation).await;
+        let new_tag = result.unwrap().e_tag.unwrap();
+        if matches!(observe, Op::List { .. }) {
+            // The mutation races only its target. LIST also refreshes the other paths.
+            let mut expected: Vec<_> = self.store.list(None).try_collect().await.unwrap();
+            expected.retain(|meta| meta.location != path);
+            assert_eq!(siblings, expected);
+            for meta in siblings {
+                let sibling = FileName::from_path_str(meta.location.as_ref()).unwrap();
+                self.model
+                    .observe_refresh(sibling, meta.e_tag.as_deref().unwrap());
+            }
+        }
+        match observed {
+            Ok((meta, bytes)) => {
+                let tag = meta.e_tag.unwrap();
+                let version = if tag == new_tag {
+                    content
+                } else {
+                    assert_eq!(Some(tag.as_str()), self.model.file(file).current_etag());
+                    self.model.version(path.as_ref(), &tag).unwrap()
+                };
+                assert_eq!(meta.size, version.size());
+                if let Some(bytes) = bytes {
+                    assert_eq!(bytes, version.whole_bytes());
+                }
+            }
+            Err(object_store::Error::NotFound { .. }) => {
+                assert!(self.model.file(file).current().is_none())
+            }
+            Err(error) => panic!("unexpected race error: {error:?}"),
+        }
+        self.model.write_through(file, Some(content));
+        self.model.bind_current_etag(file, &new_tag);
+        let head = self.cache().head(&path).await.unwrap();
+        assert_eq!(head.e_tag.as_ref(), Some(&new_tag));
+        assert_eq!(head.size, content.size());
+        let read = ReadRequest::new(file, ByteRange::Full);
+        let answer = StoreAdapter::read(&read, self.cache()).await;
+        assert_eq!(answer.observed_etag.as_ref(), Some(&new_tag));
+        self.check_answer(&read, &answer);
+        self.retire_after_read(&read, &answer);
+    }
+
+    /// Take caller pins immediately before teardown. Other steps check quiescence with no pins.
+    async fn retain_slices(&self) -> Vec<(Bytes, Vec<u8>, u64)> {
+        let mut pins = Vec::new();
+        for (file, state) in self.model.files() {
+            let Some(version) = state.current() else {
+                continue;
+            };
+            if version.size() == 0 || !state.stale().is_empty() {
+                continue;
+            }
+            let handle = self.cache().open(&StoreAdapter::path(file)).await.unwrap();
+            assert_eq!(handle.meta().e_tag.as_deref(), state.current_etag());
+            let start = (version.size() - 1).min(37);
+            let range = start..version.size().min(start + PAGE_SIZE);
+            let bytes = handle.read(range.clone(), None).await.unwrap();
+            pins.push((bytes, version.bytes(range), start));
+            if pins.len() == 4 {
+                break;
+            }
+        }
+        pins
+    }
+
+    #[cfg(unix)]
+    fn snapshot_log(&self) -> Option<std::path::PathBuf> {
+        let dir = self.dir.as_ref()?.path();
+        let log = dir.join(format!("cache{}.log", self.config.disk_files().primary()));
+        if !self.config.with_log() || !log.try_exists().unwrap() {
+            return None;
+        }
+        let stale = dir.join("stale.log");
+        if stale.try_exists().unwrap() {
+            std::fs::remove_file(&stale).unwrap();
+        }
+        std::fs::hard_link(log, &stale).unwrap();
+        Some(stale)
+    }
+
+    /// Verifies at scenario teardown (so mid-run `Op::Restart` steps stay warm) that a clean
+    /// reopen restores warm disk blocks while rotating `CacheFileOwner`, causing a subsequent
+    /// reopen against the pre-rotation hard-linked `stale.log` to start completely cold.
+    #[cfg(unix)]
+    async fn verify_rotated_log_rejected_at_teardown(&mut self, operation: &Op) {
+        if !self.config.with_log() || self.dir.is_none() {
+            return;
+        }
+        self.pinned.clear();
+        self.cache().shutdown().await.unwrap();
+        self.cache = None;
+        let Some(stale) = self.snapshot_log() else {
+            self.build().unwrap();
+            return;
+        };
+        self.build().unwrap();
+        self.model.restart_on(self.config.disk_files().primary());
+        // Check the warm replay before the probe. A copy of a disk file changes its inode
+        // and masks an owner mismatch, so release the locks at teardown and reuse the files.
+        self.check_what_a_kill_keeps(operation).await;
+        for (bytes, expected, start) in self.retain_slices().await {
+            PageAlignment::assert_offset(&bytes, start, "warm replay");
+            assert_eq!(bytes, expected);
+        }
+        self.cache = None;
+        let dir = self.dir.as_ref().unwrap().path();
+        let mut builder = T4Caching::builder(self.store.clone())
+            .with_memory_capacity(BLOCK_SIZE)
+            .with_direct_io(false)
+            .with_log_file(stale);
+        for &file in self.config.disk_files().indices() {
+            builder = builder.with_disk_file(
+                dir.join(format!("cache{file}")),
+                (self.config.disk_blocks() + file) * BLOCK_SIZE,
+            );
+        }
+        let probe = builder.build().unwrap();
+        for (file, _) in self.model.files() {
+            assert_eq!(
+                probe.known_size(&StoreAdapter::path(file)).await,
+                None,
+                "stale log restored {file:?}"
+            );
+        }
+        I::check_what_a_kill_keeps(&probe, &|_, _, _, _| None)
+            .await
+            .unwrap();
+    }
+
+    async fn restart(&mut self, operation: &Op, on: &Option<t4_models::CacheFileNames>) {
+        let kill = matches!(operation, Op::Kill { .. });
+        let pins = self.retain_slices().await;
+        if kill {
+            I::abandon_persistence(self.cache());
+        } else {
+            self.cache().shutdown().await.unwrap();
+            // A forwarded conditional read retires a superseded path even after the disk closes.
+            let file = self
+                .model
+                .files()
+                .find(|(_, state)| !state.stale().is_empty())
+                .map_or(FileName::new(0), |(file, _)| file);
+            self.conditional(file, &ByteRange::Full, false, false, true)
+                .await;
+        }
+        self.pinned.clear();
+        self.cache = None;
+        if let Some(on) = on {
+            self.config.set_disk_files(on.clone());
+        }
+        self.build().unwrap();
+        self.model.restart_on(self.config.disk_files().primary());
+        for (bytes, expected, start) in pins {
+            PageAlignment::assert_offset(&bytes, start, "retained across cache teardown");
+            assert_eq!(bytes, expected);
         }
     }
 
@@ -446,6 +893,122 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                     "{renamed:?}"
                 );
             }
+            Op::GetRanges { file, ref spans } => self.check_ranges(file, spans).await,
+            Op::ConditionalGet {
+                file,
+                ref range,
+                head,
+                cond,
+            } => {
+                self.conditional(file, range, head, cond.if_match(), cond.stale())
+                    .await
+            }
+            Op::RaceWriteAndObserve {
+                file,
+                size,
+                observe,
+                after_commit,
+            } => {
+                let content = self.model.next_content(size);
+                self.race(file, content, observe.operation(file), after_commit)
+                    .await;
+            }
+            Op::List { delimited, prefix } => {
+                let prefix = prefix.then(|| StoreAdapter::path(FileName::new(0)));
+                let objects = if delimited {
+                    let listed = self
+                        .cache()
+                        .list_with_delimiter(prefix.as_ref())
+                        .await
+                        .unwrap();
+                    assert!(listed.common_prefixes.is_empty());
+                    listed.objects
+                } else {
+                    self.cache()
+                        .list(prefix.as_ref())
+                        .try_collect()
+                        .await
+                        .unwrap()
+                };
+                let expected: Vec<_> = self
+                    .store
+                    .list(prefix.as_ref())
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert_eq!(objects, expected);
+                for meta in objects {
+                    let file = FileName::from_path_str(meta.location.as_ref()).unwrap();
+                    self.model
+                        .observe_refresh(file, meta.e_tag.as_deref().unwrap());
+                }
+            }
+            Op::OpenListedHint { file, kind } => {
+                let path = StoreAdapter::path(file);
+                let Ok(mut meta) = self.store.head(&path).await else {
+                    return;
+                };
+                let state = self.model.file(file);
+                if kind.stale() {
+                    if let Some((tag, size)) = state.stale_hint() {
+                        meta.e_tag = Some(tag.to_owned());
+                        meta.size = size;
+                    } else {
+                        meta.e_tag = Some("never-written".into());
+                        meta.size = meta.size.max(1);
+                    }
+                } else if kind.wrong_size() {
+                    if meta.size == 0 {
+                        return;
+                    }
+                    // Keep every planned block inside the real file. Otherwise a widened
+                    // GET can start past EOF and fail before the store returns metadata.
+                    meta.size = if meta.size == 1 { 2 } else { meta.size - 1 };
+                } else if kind.untagged() {
+                    meta.e_tag = None;
+                }
+                let handle = self.cache().open_listed(meta.clone());
+                assert_eq!(handle.meta().e_tag, meta.e_tag);
+                assert_eq!(handle.meta().size, meta.size);
+                let span = 0..PAGE_SIZE;
+                let hit = handle.try_read_memory(span.clone());
+                let outcome = match handle.read(span.clone(), None).await {
+                    Ok(bytes) => {
+                        PageAlignment::assert_offset(&bytes, span.start, "listed handle");
+                        ReadOutcome::Bytes {
+                            range: 0..bytes.len() as u64,
+                            bytes,
+                        }
+                    }
+                    Err(err) => StoreAdapter::classify_error(&err),
+                };
+                if kind.wrong_size() || meta.e_tag.as_deref() == Some("never-written") {
+                    assert!(hit.is_none());
+                    assert!(
+                        matches!(outcome, ReadOutcome::Precondition),
+                        "{kind:?}: {meta:?} {outcome:?}, state {state:?}"
+                    );
+                } else if let Some(tag) = meta.e_tag {
+                    assert!(self.model.allows_pinned_memory_hit(
+                        file,
+                        &tag,
+                        span.clone(),
+                        hit.as_deref()
+                    ));
+                    assert!(self.model.allows_pinned_read(
+                        file,
+                        &tag,
+                        &ByteRange::Bounded(span),
+                        &outcome
+                    ));
+                } else {
+                    assert!(hit.is_none());
+                    assert!(outcome.matches(state.current(), &ByteRange::Bounded(span)));
+                }
+                if !kind.stale() {
+                    self.model.mark_observed(file);
+                }
+            }
             Op::Head { file } => {
                 let head = self.cache().head(&StoreAdapter::path(file)).await;
                 match head {
@@ -510,17 +1073,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 }
             }
             Op::Restart { ref on } | Op::Kill { ref on } => {
-                if matches!(operation, Op::Kill { .. }) {
-                    I::abandon_persistence(self.cache());
-                }
-                // Drop handles and cache first so its files' lock is free for the rebuild.
-                self.pinned.clear();
-                self.cache = None;
-                if let Some(on) = on {
-                    self.config.set_disk_files(on.clone());
-                }
-                self.build().unwrap();
-                self.model.restart_on(self.config.disk_files().primary());
+                self.restart(operation, on).await;
             }
             Op::GetAtOnce(ref reads) => {
                 let results = join_all(
@@ -898,6 +1451,37 @@ impl ScriptedReads {
 impl ReadPolicy for ScriptedReads {
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
         let blocks = read.blocks();
+        let choice = self.script.next_byte();
+        if choice.is_multiple_of(2) {
+            let race = NonZeroU8::new(1 + self.script.next_byte() % 3).unwrap();
+            let mut runs: Vec<_> = read.remote_runs().collect();
+            if choice & 2 == 0 && !runs.is_empty() {
+                // Bridge hits and bypasses only when the race beats every in-flight request.
+                let wide = blocks.start.saturating_sub(1)..(blocks.end + 1).min(read.file_blocks());
+                if wide.clone().all(|block| {
+                    !matches!(read.source(block),
+                    Some(BlockSource::InFlight { requests }) if requests >= u32::from(race.get()))
+                }) {
+                    runs = vec![wide];
+                }
+            }
+            if choice & 8 != 0
+                && let Some(last) = runs.last_mut()
+                && last.len() > 1
+            {
+                let end = last.end;
+                last.end -= 1;
+                runs.push(end - 1..end);
+            }
+            if choice & 4 != 0 {
+                runs.reverse();
+            }
+            return ReadPlan::new(
+                runs.into_iter()
+                    .map(|run| PlannedGet::new(run, race))
+                    .collect(),
+            );
+        }
         let starts = blocks.len() as u32 + 2;
         let gets = (0..self.script.next_byte() % 4)
             .map(|_| {

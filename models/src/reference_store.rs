@@ -106,6 +106,38 @@ impl FileState {
         )
     }
 
+    /// Prefer an externally superseded version. Otherwise use a real retired tag when possible.
+    pub fn stale_hint(&self) -> Option<(&str, u64)> {
+        self.stale
+            .iter()
+            .rev()
+            .find_map(|old| Some((old.e_tag()?, old.content.size())))
+            .or_else(|| {
+                self.known_versions
+                    .iter()
+                    .filter(|(tag, _)| Some(tag.as_str()) != self.current_etag())
+                    .max()
+                    .map(|(tag, size)| (tag.as_str(), *size))
+            })
+    }
+
+    /// One version must explain every span. A crossing at any EOF forces a refresh.
+    pub fn readable_for_spans<'a>(
+        &'a self,
+        spans: &'a [Range<u64>],
+    ) -> impl Iterator<Item = Option<ObjectContent>> + 'a {
+        std::iter::once(self.current).chain(
+            self.stale
+                .iter()
+                .filter(move |v| {
+                    spans
+                        .iter()
+                        .all(|span| !ByteRange::Bounded(span.clone()).crosses_eof(v.content.size()))
+                })
+                .map(|v| Some(v.content)),
+        )
+    }
+
     /// All ETags that a newly opened handle on this file is permitted to carry.
     pub fn readable_etags(&self) -> impl Iterator<Item = &str> + '_ {
         self.current_etag
