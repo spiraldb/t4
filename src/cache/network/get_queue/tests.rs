@@ -107,6 +107,57 @@ fn gets_past_the_cap_wait_their_turn_first_come_first_served() {
     });
 }
 
+#[test]
+fn direct_gets_wait_with_cached_gets_but_never_merge() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let queue = queue(3, 3);
+        let busy = at_once(&queue, file(1), 0..3);
+        let mut first = queue.take_direct(0..1, None).boxed();
+        let mut second = queue.take_direct(1..2, None).boxed();
+        let mut cached = queue.turn(file(1), 2..3, ONE, true, None).boxed();
+        assert!(polled(&mut first).is_none());
+        assert!(polled(&mut second).is_none());
+        assert!(polled(&mut cached).is_none());
+        drop(busy);
+
+        let first = polled(&mut first).unwrap().unwrap();
+        let second = polled(&mut second).unwrap().unwrap();
+        let (cached, joined) = sent(polled(&mut cached).unwrap());
+        assert_eq!(joined.start(), None);
+        assert_eq!(queue.in_flight(), 3);
+        drop(first);
+        assert_eq!(queue.in_flight(), 2);
+        drop((second, cached));
+        assert_eq!(queue.in_flight(), 0);
+    });
+}
+
+#[test]
+fn a_stalled_oversized_direct_get_frees_the_cap_until_progress() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let queue = tracked_queue(2, 0);
+        let busy = at_once(&queue, file(1), 0..1);
+        let mut oversized = queue.take_direct(0..3, None).boxed();
+        assert!(polled(&mut oversized).is_none());
+        drop(busy);
+        let oversized = polled(&mut oversized).unwrap().unwrap();
+        assert_eq!(queue.in_flight(), 3);
+
+        let sleep: Sleep = Arc::new(|_| Box::pin(std::future::ready(())));
+        let wait = Some((Duration::from_secs(1), &sleep));
+        let next = queue
+            .take_direct(3..5, wait)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!((queue.in_flight(), queue.stalled_in_flight()), (2, 3));
+        oversized.note_progress();
+        assert_eq!((queue.in_flight(), queue.stalled_in_flight()), (5, 0));
+        drop((oversized, next));
+        assert_eq!(queue.in_flight(), 0);
+    });
+}
+
 /// Also: a GET bigger than the cap goes once nothing is in flight.
 #[test]
 fn a_gets_bytes_count_once_for_each_racer() {

@@ -511,6 +511,19 @@ impl<B> Cache<B> {
         }
     }
 
+    /// Boxes the cold direct-GET fallback so warm-cache futures (`ObjectStore::get_ranges`
+    /// spans, `FileHandle::read`, `RemoteFile::read`) do not carry `Network::fetch_direct`'s
+    /// queue, racer, and body-collector state on cache hits.
+    #[cold]
+    #[inline(never)]
+    fn fetch_direct<'a, R: RangeReader>(
+        &'a self,
+        reader: &'a R,
+        range: Range<u64>,
+    ) -> BoxFuture<'a, Result<Bytes, R::Error>> {
+        Box::pin(self.network.fetch_direct(reader, range))
+    }
+
     #[expect(
         clippy::manual_async_fn,
         reason = "explicit + Send bound avoids rustc higher-ranked Send inference failure across ObjectRead<'a>"
