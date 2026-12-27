@@ -31,7 +31,11 @@ fn config_paths_affinity_and_keep_files() {
 
     let full_cfg =
         WorkloadConfig::from_args(&Args::parse_from(["tier_workload", "--dir", "/tmp/u"]));
-    assert_eq!(full_cfg.bypass_fixtures, 16);
+    assert_eq!(full_cfg.bypass_fixtures, 32);
+    assert_eq!(
+        full_cfg.bypass_fixtures as u64 * full_cfg.bypass_reads_per_fixture,
+        81_920
+    );
     assert_eq!(
         full_cfg.bypass_warmup_reads % full_cfg.bypass_workers as u64,
         0

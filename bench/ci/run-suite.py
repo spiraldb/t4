@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -959,13 +960,20 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
     def row_details(row: dict[str, str]) -> dict[str, Any]:
         return {k: int(row[k]) for k in ("blocks", "file_blocks", "cache_files", "log_bytes")}
 
-    first, last = restart_rows[0], restart_rows[-1]
-    build_ms = _require_positive_float(float(last["build_ms"]), f"disk_restart {case_name} build_ms")
-    last_drop_ms = (
-        _require_finite_float(float(last["drop_ms"]), f"disk_restart {case_name} drop_ms")
-        if last["drop_ms"]
-        else 0.0
+    first, rebased_rows = restart_rows[0], restart_rows[1:]
+    build_ms = _require_positive_float(
+        statistics.median(
+            _require_positive_float(float(row["build_ms"]), f"disk_restart {case_name} build_ms")
+            for row in rebased_rows
+        ),
+        f"disk_restart {case_name} build_ms",
     )
+    drop_samples = [
+        _require_finite_float(float(row["drop_ms"]), f"disk_restart {case_name} drop_ms")
+        for row in rebased_rows
+        if row["drop_ms"]
+    ]
+    last_drop_ms = statistics.median(drop_samples) if drop_samples else 0.0
     first_build_ms = _require_positive_float(float(first["build_ms"]), f"disk_restart {case_name} log_replay_ms")
     first_details = row_details(first)
 
@@ -976,7 +984,7 @@ def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any
             f"disk_restart::{case_name} (rebuild)",
             "build_ms",
             build_ms,
-            {"drop_ms": round(last_drop_ms, 3), **row_details(last)},
+            {"drop_ms": round(last_drop_ms, 3), **row_details(rebased_rows[-1])},
         ),
         make_record(
             f"nvme/disk_restart/{case_name}/log_replay_ms",
@@ -1689,7 +1697,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             restart_cases = (
                 [("smoke-4m", 8, 4, 2, 4, 4, False), ("smoke-churn", 8, 4, 2, 4, 4, True)]
                 if args.smoke
-                else [("64m-files", 8192, 64, 2, 64, 64, False), ("1m-files", 2048, 1, 2, 64, 64, False), ("64m-churn", 4096, 64, 2, 64, 64, True)]
+                else [("64m-files", 8192, 64, 6, 64, 64, False), ("1m-files", 2048, 1, 6, 64, 64, False), ("64m-churn", 4096, 64, 6, 64, 64, True)]
             )
             for case_name, blocks, file_blocks, restarts, in_flight, mem_mib, churn in restart_cases:
                 if restart_help is not None and churn and "--churn" not in restart_help:
