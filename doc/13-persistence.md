@@ -279,12 +279,27 @@ If the process dies in this interval, the next build rejects the old owner ID an
       Any live disk read error (`EIO` or a short read returning
       `UnexpectedEof`) evicts only the failed chunk (`evict_disk_reader`), so
       the read falls back to the remote store while the disk tier stays open.
-    - **Free space:** Before writing a batch, `DriveHeadroom` checks that every
-      distinct filesystem has at least `64 MiB` plus two blocks (`66 MiB`)
-      free, using amortized `fstatvfs` probes and atomic per-block batch
-      reservations (`66 MiB` free admits one `1 MiB` block, leaving `65 MiB`,
-      and declines the next). The check is best effort: another writer on the
-      same filesystem can still fill it.
+    - **Free space.** For new allocations, `DriveHeadroom` requires at least
+      66 MiB free on each filesystem. Files on the same device share a budget within one cache.
+      At 66 MiB, one 1 MiB reservation leaves 65 MiB and blocks the next allocation.
+      Other writers can still consume that space.
+
+      On Linux ext4, XFS, tmpfs, and the simulated disk, an overwrite within
+      the allocated pages of a chunk needs no reservation (cache files must not
+      be reflink-cloned with `FICLONE`, since overwriting a shared XFS extent
+      still allocates blocks).
+      The cache tracks materialized chunks and their longest written prefix
+      after successful batches, and restores retained block lengths on replay.
+      Below the reserve, the writer allocates directly from free materialized
+      chunks whose extent covers the write without scanning sparse slots.
+      If no free chunk fits, the writer can evict a disk block whose extent covers the write.
+      It returns shorter blocks to the policy without eviction.
+
+      Below the reserve, any unplaced memory victim evicts directly in RAM so
+      fresh blocks keep caching; returning a victim to the memory policy on
+      transient disk-pin contention happens only when every drive retains its
+      reserve.
+      Larger writes and filesystems with unknown or copy-on-write behavior still require the full reservation.
 
 14. **Persistence is opt-in and accepts any log path.** Persistence runs only
     when the caller sets `CacheBuilder::with_log_file(path)`. Without it,

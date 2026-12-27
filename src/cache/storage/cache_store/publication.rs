@@ -1,6 +1,6 @@
 use super::{ChangesGuard, Tiers};
 use crate::cache::policy::{PlacementPolicy, Tier};
-use crate::cache::storage::disk::{CacheFiles, DiskChunkReader, DiskChunkWriter};
+use crate::cache::storage::disk::DiskChunkReader;
 use crate::cache::storage::index::{BlockTable, Location};
 use crate::cache::storage::memory::{MemoryChunkReader, MemoryPool};
 use crate::cache::{BlockKey, ChunkId};
@@ -13,29 +13,6 @@ impl Tiers {
 
     /// More than one: a victim's chunk goes free only once its readers have left.
     pub(super) const EVICTION_ROUNDS: usize = 4;
-
-    pub(super) fn allocate_disk_chunk<'a>(
-        &'a self,
-        files: &'a CacheFiles,
-    ) -> Option<DiskChunkWriter<'a>> {
-        for _ in 0..Self::EVICTION_ROUNDS {
-            if let Some(writer) = files.allocate_chunk() {
-                return Some(writer);
-            }
-            let batch = Self::eviction_batch(files.chunk_count());
-            let victims = self.placement.pick_disk_victims(batch);
-            if victims.is_empty() {
-                return None;
-            }
-            let mut changes = files.changes_guard();
-            for chunk in victims {
-                if let Some(victim) = files.pin_chunk_for_eviction(chunk) {
-                    self.evict_disk_reader_locked(victim, &mut changes);
-                }
-            }
-        }
-        files.allocate_chunk()
-    }
 
     /// At most a sixteenth of the tier, so a small one isn't emptied for one block.
     pub(super) fn eviction_batch(chunk_count: u32) -> usize {

@@ -279,7 +279,8 @@ impl ObjectScenario {
         scenario.expected.remove(&c);
         scenario.expected.insert(d.clone(), second.clone());
         scenario.check(&cache);
-        assert_eq!(sim.io_stats().chunk_writes(), before);
+        assert_eq!(sim.io_stats().chunk_writes(), before + 1);
+        assert_eq!(sim.device_free_space(1), Some(BLOCK));
         sim.set_device_free_space(1, None);
 
         let third = PatternBuilder::bytes(random[4], 24576);

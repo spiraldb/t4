@@ -12,7 +12,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use super::disk_chunks::{DiskChunkReader, DiskChunkWriter, DiskChunks};
+use super::disk_chunks::{DiskChunkReader, DiskChunkWriter, DiskChunks, DiskStriping};
 use super::headroom::{DriveHeadroom, HeadroomBatch};
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
 use crate::cache::storage::index::PathTable;
@@ -42,21 +42,44 @@ impl DiskFile {
     }
 }
 
-pub(in crate::cache::storage) struct DiskBatchHeadroom<'a>(Option<HeadroomBatch<'a>>);
+pub(in crate::cache::storage) struct DiskBatchHeadroom<'a> {
+    chunks: &'a DiskChunks,
+    batch: Option<HeadroomBatch<'a>>,
+}
 
-impl DiskBatchHeadroom<'_> {
-    pub(in crate::cache::storage) fn has_free_space(&mut self) -> bool {
-        self.0.as_mut().is_none_or(HeadroomBatch::has_free_space)
+impl<'a> DiskBatchHeadroom<'a> {
+    pub(in crate::cache::storage) fn can_allocate(&mut self) -> bool {
+        self.batch.as_mut().is_none_or(HeadroomBatch::can_allocate)
     }
 
-    pub(in crate::cache::storage) fn try_reserve(&mut self, file_idx: u32) -> bool {
-        self.0
+    pub(in crate::cache::storage) fn can_place(&mut self, len: u32) -> bool {
+        self.batch.as_mut().is_none_or(|batch| batch.can_place(len))
+    }
+
+    pub(in crate::cache::storage) fn can_write(&mut self, chunk: ChunkId, len: u32) -> bool {
+        self.batch
             .as_mut()
-            .is_none_or(|batch| batch.try_reserve(file_idx))
+            .is_none_or(|batch| batch.can_write(chunk, len))
+    }
+
+    pub(in crate::cache::storage) fn allocate_free(
+        &mut self,
+        len: u32,
+    ) -> Option<DiskChunkWriter<'a>> {
+        match &mut self.batch {
+            Some(batch) => batch.allocate_free(self.chunks, len),
+            None => self.chunks.allocate(),
+        }
+    }
+
+    pub(in crate::cache::storage) fn reserve_selected_chunk(&mut self, chunk: ChunkId, len: u32) {
+        if let Some(batch) = &mut self.batch {
+            batch.reserve_selected_chunk(chunk, len);
+        }
     }
 
     pub(in crate::cache::storage) fn mark_writes_submitted(&mut self) {
-        if let Some(batch) = &mut self.0 {
+        if let Some(batch) = &mut self.batch {
             batch.mark_writes_submitted();
         }
     }
@@ -159,7 +182,19 @@ impl CacheFiles {
             Some(id) => id,
             None => opened[0].identity()?,
         };
-        let headroom = DriveHeadroom::of(&opened)?;
+        let striping = DiskStriping::new(count, chunks_per_file).ok_or(Error::InvalidArgument(
+            "a disk tier holds 2^32 chunks or fewer",
+        ))?;
+        let headroom = DriveHeadroom::of(&opened, chunks_per_file, striping)?;
+        if let Some(base) = &kept {
+            for version in base.versions() {
+                for &(index, chunk) in version.blocks() {
+                    let range = version.version().block_range(index);
+                    let len = (range.end - range.start).next_multiple_of(crate::PAGE_SIZE_U64);
+                    headroom.record_write(chunk, len as u32);
+                }
+            }
+        }
         let mut files = Self::on(IoWorker::new(queue_depth, opened)?, count, chunks_per_file)?;
         #[cfg(unix)]
         {
@@ -235,6 +270,7 @@ impl CacheFiles {
         self.chunks.is_published(chunk)
     }
 
+    #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache::storage) fn allocate_chunk(&self) -> Option<DiskChunkWriter<'_>> {
         self.chunks.allocate()
     }
@@ -419,16 +455,25 @@ impl CacheFiles {
         self.first_file
     }
 
-    pub(in crate::cache::storage) fn takes_a_block(&self) -> bool {
+    pub(in crate::cache::storage) fn takes_a_block(&self, len: u32) -> bool {
         !self.chunks.is_closed()
             && self
                 .headroom
                 .as_ref()
-                .is_none_or(DriveHeadroom::has_free_space)
+                .is_none_or(|headroom| headroom.can_take(len))
     }
 
     pub(in crate::cache::storage) fn begin_disk_batch(&self) -> DiskBatchHeadroom<'_> {
-        DiskBatchHeadroom(self.headroom.as_ref().map(DriveHeadroom::begin_batch))
+        DiskBatchHeadroom {
+            chunks: &self.chunks,
+            batch: self.headroom.as_ref().map(DriveHeadroom::begin_batch),
+        }
+    }
+
+    pub(in crate::cache::storage) fn record_write(&self, chunk: ChunkId, len: u32) {
+        if let Some(headroom) = &self.headroom {
+            headroom.record_write(chunk, len);
+        }
     }
 
     pub(in crate::cache::storage) async fn write_batch(

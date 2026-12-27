@@ -352,3 +352,215 @@ fn nightly_seeds_select_distinct_operation_schedules() {
         .collect();
     assert_eq!(schedules.len(), 4096);
 }
+
+#[test]
+fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve() {
+    const LOG: &str = "churn.log";
+    const LOG_DEVICE: u64 = 1;
+    const SIZE: u64 = BLOCK + PAGE_SIZE as u64 - 7;
+    const CAP: u64 = 128;
+    let paths = ["a", "b", "c", "d"];
+    let tags = ["v1".to_owned(), "v2".to_owned(), "x".repeat(768)];
+    let store = ReferenceStore::new(paths.iter().enumerate().flat_map(|(i, &path)| {
+        tags.iter().enumerate().map(move |(v, tag)| {
+            (
+                path.to_owned(),
+                Some(tag.clone()),
+                PatternBuilder::bytes((3 * i + v) as u8, SIZE as usize),
+            )
+        })
+    }));
+
+    for seed in DstSeedRange::resolve(&[1, 7, 42, 60, 99, 2025, 0x5eed_cafe]) {
+        DstSeedRange::announce(seed);
+        let sim = Simulation::manual(seed);
+        sim.set_completion_order(IoCompletionOrder::SeededRandom);
+        // The log and its temporary file share a device separate from the data reserve.
+        sim.set_path_device(LOG, LOG_DEVICE);
+        let exec = LocalExecutor::new(sim.clone());
+        let build = || {
+            RemoteCache::builder(store.clone())
+                .with_memory_capacity(BLOCK)
+                .with_disk_file("churn.cache", 2 * BLOCK)
+                .with_log_file(LOG)
+                .with_max_log_bytes(CAP)
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .with_simulation(&sim)
+                .build()
+                .unwrap()
+        };
+        let read = |cache: &RemoteCache, index: usize, version: usize, range: Range<u64>| {
+            let path = paths[index];
+            let tag = &tags[version];
+            let handle = cache.open(path, Some(tag.clone()), SIZE);
+            let expected = store.expected(path, Some(tag), range.clone());
+            let got = exec.drive(handle.read(range, None)).unwrap();
+            assert_eq!(got, expected, "seed {seed}, path {path}, version {version}");
+            sim.run_until_idle();
+        };
+        let mut cache = build();
+        let mut versions = [0; 4];
+        let mut compacted = 0;
+        let mut overwrites = 0;
+        let ops = PatternBuilder::ops(seed, 48);
+        for (epoch, stream) in ops.as_chunks::<16>().0.iter().enumerate() {
+            let fault_at = 2 + usize::from(stream[0] % 4);
+            let mut base = sim.file_size(LOG).unwrap();
+            for (step, &op) in stream.iter().enumerate() {
+                let fault = step == fault_at;
+                let retry = step == fault_at + 1;
+                // After a restart, force a miss beside the two warm blocks of path zero.
+                let index = match step {
+                    0 => 1 + usize::from(op % 3),
+                    _ if retry => usize::from(stream[fault_at] % 4),
+                    _ => usize::from(op % 4),
+                };
+                let cold_write_fault = epoch == 0 && step == 0;
+                let post_fault_low = epoch == 0 && step == 1;
+                let tail = !cold_write_fault && !post_fault_low && (op & 4 != 0);
+                let low = !cold_write_fault
+                    && !fault
+                    && !retry
+                    && (op & 8 != 0 || post_fault_low || (epoch > 0 && step == 0));
+                let budget = u64::from(op % 66) * BLOCK;
+                sim.set_free_space(low.then_some(budget));
+                if cold_write_fault {
+                    sim.fail_next_chunk_write(io::ErrorKind::Other);
+                }
+                if fault {
+                    // A long Path crosses the trigger within the live log's first page.
+                    // The temporary base needs a new page and must fail with ENOSPC.
+                    sim.set_device_free_space(LOG_DEVICE, Some(0));
+                }
+                if retry || op & 16 != 0 {
+                    versions[index] ^= 1;
+                }
+                let version = if fault { 2 } else { versions[index] };
+                let before = sim.read_file(LOG).unwrap();
+                let writes = sim.io_stats().chunk_writes();
+                read(
+                    &cache,
+                    index,
+                    version,
+                    if tail { BLOCK..SIZE } else { 0..BLOCK },
+                );
+                let after = sim.read_file(LOG).unwrap();
+                assert!(!after.is_empty());
+                if low {
+                    assert_eq!(sim.free_space(), Some(budget), "seed {seed}, step {step}");
+                    overwrites += sim.io_stats().chunk_writes() - writes;
+                }
+                if retry {
+                    assert!(
+                        !after.starts_with(&before),
+                        "retirement must retry compaction"
+                    );
+                }
+                if fault {
+                    assert!(after.starts_with(&before));
+                    assert!(after.len() as u64 >= base + base.max(CAP));
+                    assert!(after.len() < PAGE_SIZE);
+                    sim.set_device_free_space(LOG_DEVICE, None);
+                } else if !after.starts_with(&before) {
+                    compacted += 1;
+                    base = after.len() as u64;
+                }
+            }
+            sim.set_free_space(None);
+            // Persist both lengths. The next epoch starts under pressure.
+            versions[0] ^= 1;
+            read(&cache, 0, versions[0], 0..SIZE);
+            match epoch {
+                0 => exec.drive(cache.shutdown()).unwrap(),
+                1 => sim.crash_process(),
+                _ => sim.reboot_host(),
+            }
+            drop(cache);
+            cache = build();
+            let gets = store.gets();
+            read(&cache, 0, versions[0], 0..SIZE);
+            if epoch == 0 {
+                assert_eq!(store.gets(), gets, "warm reopen lost a persisted extent");
+            }
+        }
+        assert!(compacted >= 2, "seed {seed} skipped online compaction");
+        assert!(overwrites > 0, "seed {seed} skipped low-space reuse");
+        exec.drive(cache.shutdown()).unwrap();
+    }
+}
+
+#[test]
+fn clock_rotates_two_warm_chunks_beside_sparse_slots_below_reserve() {
+    let sim = Simulation::new(91);
+    let data = PatternBuilder::bytes(17, (11 * BLOCK) as usize);
+    let store = ReferenceStore::new([("stream".into(), Some("v1".into()), data.clone())]);
+    let cache = RemoteCache::builder(store.clone())
+        .with_memory_capacity(BLOCK)
+        .with_disk_file("partial.cache", 4 * BLOCK)
+        .with_simulation(&sim)
+        .build()
+        .unwrap();
+    let file = cache.open("stream", Some("v1".into()), 11 * BLOCK);
+    let read = |index: u64| {
+        let start = index * BLOCK;
+        let bytes = pollster::block_on(file.read(start..start + BLOCK, None)).unwrap();
+        assert_eq!(bytes, data.slice(start as usize..(start + BLOCK) as usize));
+    };
+    for index in 0..3 {
+        read(index);
+    }
+    assert_eq!(sim.io_stats().chunk_writes(), 2);
+    sim.set_free_space(Some(65 * BLOCK));
+    for index in 3..11 {
+        read(index);
+        assert_eq!(sim.free_space(), Some(65 * BLOCK));
+    }
+    assert_eq!(sim.io_stats().chunk_writes(), 10);
+    let gets = store.gets();
+    let reads = sim.io_stats().chunk_reads();
+    read(10);
+    assert_eq!(sim.io_stats().chunk_reads(), reads);
+    read(9);
+    read(8);
+    assert_eq!(sim.io_stats().chunk_reads(), reads + 2);
+    assert_eq!(store.gets(), gets);
+    pollster::block_on(cache.shutdown()).unwrap();
+}
+
+#[test]
+fn clock_replaces_ram_blocks_when_only_a_disk_tail_fits_below_reserve() {
+    let sim = Simulation::new(92);
+    let data = PatternBuilder::bytes(23, (9 * BLOCK) as usize + PAGE_SIZE);
+    let store = ReferenceStore::new([("tails".into(), Some("v1".into()), data.clone())]);
+    let cache = RemoteCache::builder(store.clone())
+        .with_memory_capacity(BLOCK)
+        .with_disk_file("tail.cache", 4 * BLOCK)
+        .with_simulation(&sim)
+        .build()
+        .unwrap();
+    let file = cache.open("tails", Some("v1".into()), data.len() as u64);
+    let read = |index: u64| {
+        let start = index * BLOCK;
+        let end = (start + BLOCK).min(data.len() as u64);
+        let bytes = pollster::block_on(file.read(start..end, None)).unwrap();
+        assert_eq!(bytes, data.slice(start as usize..end as usize));
+    };
+    read(9);
+    read(0);
+    assert_eq!(sim.io_stats().chunk_writes(), 1);
+    sim.set_free_space(Some(65 * BLOCK));
+    for index in 1..9 {
+        read(index);
+        let gets = store.gets();
+        read(index);
+        assert_eq!(store.gets(), gets, "RAM miss for block {index}");
+    }
+    assert_eq!(sim.io_stats().chunk_reads(), 0);
+    let gets = store.gets();
+    read(9);
+    assert_eq!(store.gets(), gets);
+    assert_eq!(sim.io_stats().chunk_reads(), 1);
+    assert_eq!(sim.io_stats().chunk_writes(), 1);
+    assert_eq!(sim.free_space(), Some(65 * BLOCK));
+    pollster::block_on(cache.shutdown()).unwrap();
+}

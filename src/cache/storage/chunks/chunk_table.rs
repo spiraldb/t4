@@ -99,6 +99,30 @@ impl ChunkTable {
     pub(in crate::cache::storage) fn allocate(&self) -> Option<ChunkLease<'_>> {
         let mut free = self.free_chunks();
         let chunk = free.allocate()?;
+        Some(self.activate_lease(free, chunk))
+    }
+
+    /// Claims the first free chunk set in `mask` that `accept` approves, returning the current
+    /// free-chunk count on miss without scanning when `free_count == 0` or `<= skip_if_free_at_most`.
+    pub(in crate::cache::storage) fn allocate_masked(
+        &self,
+        skip_if_free_at_most: Option<u32>,
+        mask: &[std::sync::atomic::AtomicU64],
+        words: usize,
+        accept: impl FnMut(ChunkId) -> bool,
+    ) -> Result<ChunkLease<'_>, u32> {
+        let mut free = self.free_chunks();
+        let limit = words.min(mask.len());
+        let chunk = free.allocate_masked(
+            skip_if_free_at_most,
+            limit,
+            |w| mask[w].load(std::sync::atomic::Ordering::Relaxed),
+            accept,
+        )?;
+        Ok(self.activate_lease(free, chunk))
+    }
+
+    fn activate_lease(&self, free: MutexGuard<'_, FreeChunks>, chunk: ChunkId) -> ChunkLease<'_> {
         // Set `ACTIVE` while holding `free` so `blocks_at_rest` never observes `!is_free` with
         // `state == 0`, while preserving any transient speculative `pin` count unwinding on slot.
         let prev = self
@@ -111,7 +135,7 @@ impl ChunkTable {
             prev & Self::READERS < Self::READERS / 2,
             "{chunk:?} has too many holders"
         );
-        Some(ChunkLease { table: self, chunk })
+        ChunkLease { table: self, chunk }
     }
 
     #[inline]
