@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arbitrary::{Arbitrary, Unstructured};
 
-use crate::{BLOCK_SIZE, FileName, FileSize, PAGE_SIZE, ReadRequest};
+use crate::{BLOCK_SIZE, ByteRange, FileName, FileSize, PAGE_SIZE, ReadRequest};
 
 /// Policy configuration for placement decisions in generated scenarios.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +63,7 @@ pub struct TierConfig {
     disk_blocks: u64,
     disk_files: CacheFileNames,
     memory_only: bool,
+    with_log: bool,
     queue_depth: u32,
     policy: PolicyChoice,
     reads: ReadsChoice,
@@ -101,6 +102,10 @@ impl TierConfig {
 
     pub fn is_memory_only(&self) -> bool {
         self.memory_only
+    }
+
+    pub fn with_log(&self) -> bool {
+        self.with_log
     }
 
     pub fn queue_depth(&self) -> u32 {
@@ -151,7 +156,8 @@ impl TierConfig {
         } else {
             ReadsChoice::Scripted(u.arbitrary()?)
         };
-        let max_log_bytes = if u.arbitrary()? {
+        let with_log = !memory_only && u.int_in_range(0..=2)? != 2;
+        let max_log_bytes = if with_log && u.arbitrary()? {
             Some(*u.choose(&Self::SMALL_LOG_CAPS)?)
         } else {
             None
@@ -173,6 +179,7 @@ impl TierConfig {
             disk_blocks,
             disk_files,
             memory_only,
+            with_log,
             queue_depth,
             policy,
             reads,
@@ -190,22 +197,140 @@ impl<'a> Arbitrary<'a> for TierConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListedHintKind {
+    Current,
+    Stale,
+    WrongSize,
+    NoETag,
+}
+
+impl ListedHintKind {
+    pub fn stale(self) -> bool {
+        self == Self::Stale
+    }
+
+    pub fn wrong_size(self) -> bool {
+        self == Self::WrongSize
+    }
+
+    pub fn untagged(self) -> bool {
+        self == Self::NoETag
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(clippy::enum_variant_names, reason = "retain HTTP condition names")]
+pub enum CondKind {
+    IfMatchCurrent,
+    IfMatchStale,
+    IfNoneMatchCurrent,
+    IfNoneMatchStale,
+}
+
+impl CondKind {
+    pub fn stale(self) -> bool {
+        matches!(self, Self::IfMatchStale | Self::IfNoneMatchStale)
+    }
+
+    pub fn if_match(self) -> bool {
+        matches!(self, Self::IfMatchStale | Self::IfMatchCurrent)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaceObservation {
+    List,
+    Head,
+    Get,
+    OpenListed,
+}
+
+impl RaceObservation {
+    pub fn operation(self, file: FileName) -> Op {
+        match self {
+            Self::List => Op::List {
+                delimited: false,
+                prefix: false,
+            },
+            Self::Head => Op::Head { file },
+            Self::Get => Op::Get(ReadRequest::new(file, ByteRange::Full)),
+            Self::OpenListed => Op::OpenListedHint {
+                file,
+                kind: ListedHintKind::Current,
+            },
+        }
+    }
+}
+
 /// Operations executed against a `T4Caching` store and tracked by [`crate::ReferenceStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    Put { file: FileName, size: FileSize },
-    PutMultipart { file: FileName, size: FileSize },
-    PutBehind { file: FileName, size: FileSize },
-    Delete { file: FileName },
-    DeleteBehind { file: FileName },
-    Copy { from: FileName, to: FileName },
-    Rename { from: FileName, to: FileName },
-    Head { file: FileName },
+    Put {
+        file: FileName,
+        size: FileSize,
+    },
+    PutMultipart {
+        file: FileName,
+        size: FileSize,
+    },
+    PutBehind {
+        file: FileName,
+        size: FileSize,
+    },
+    Delete {
+        file: FileName,
+    },
+    DeleteBehind {
+        file: FileName,
+    },
+    Copy {
+        from: FileName,
+        to: FileName,
+    },
+    Rename {
+        from: FileName,
+        to: FileName,
+    },
+    Head {
+        file: FileName,
+    },
+    List {
+        delimited: bool,
+        prefix: bool,
+    },
+    OpenListedHint {
+        file: FileName,
+        kind: ListedHintKind,
+    },
+    GetRanges {
+        file: FileName,
+        spans: [std::ops::Range<u64>; 2],
+    },
+    ConditionalGet {
+        file: FileName,
+        range: ByteRange,
+        head: bool,
+        cond: CondKind,
+    },
+    RaceWriteAndObserve {
+        file: FileName,
+        size: FileSize,
+        observe: RaceObservation,
+        after_commit: bool,
+    },
     Get(ReadRequest),
     GetAtOnce([ReadRequest; 3]),
-    GiveUp { read: ReadRequest, polls: u8 },
-    Restart { on: Option<CacheFileNames> },
-    Kill { on: Option<CacheFileNames> },
+    GiveUp {
+        read: ReadRequest,
+        polls: u8,
+    },
+    Restart {
+        on: Option<CacheFileNames>,
+    },
+    Kill {
+        on: Option<CacheFileNames>,
+    },
 }
 
 impl Op {
@@ -231,36 +356,31 @@ impl Op {
         active_files: usize,
     ) -> arbitrary::Result<Self> {
         let offset_max = max_blocks + 1;
-        Ok(match u.choose_index(19)? {
+        let file = |u: &mut Unstructured<'_>| FileName::arbitrary_within(u, active_files);
+        Ok(match u.choose_index(25)? {
             0 | 1 => Self::Put {
-                file: FileName::arbitrary_within(u, active_files)?,
+                file: file(u)?,
                 size: FileSize::arbitrary_within(u, max_blocks)?,
             },
             2 => Self::PutMultipart {
-                file: FileName::arbitrary_within(u, active_files)?,
+                file: file(u)?,
                 size: FileSize::arbitrary_within(u, max_blocks)?,
             },
             3 | 4 => Self::PutBehind {
-                file: FileName::arbitrary_within(u, active_files)?,
+                file: file(u)?,
                 size: FileSize::arbitrary_within(u, max_blocks)?,
             },
-            5 => Self::Delete {
-                file: FileName::arbitrary_within(u, active_files)?,
-            },
-            6 => Self::DeleteBehind {
-                file: FileName::arbitrary_within(u, active_files)?,
-            },
+            5 => Self::Delete { file: file(u)? },
+            6 => Self::DeleteBehind { file: file(u)? },
             7 => Self::Copy {
-                from: FileName::arbitrary_within(u, active_files)?,
-                to: FileName::arbitrary_within(u, active_files)?,
+                from: file(u)?,
+                to: file(u)?,
             },
             8 => Self::Rename {
-                from: FileName::arbitrary_within(u, active_files)?,
-                to: FileName::arbitrary_within(u, active_files)?,
+                from: file(u)?,
+                to: file(u)?,
             },
-            9 => Self::Head {
-                file: FileName::arbitrary_within(u, active_files)?,
-            },
+            9 => Self::Head { file: file(u)? },
             10..=12 => Self::Get(ReadRequest::arbitrary_within_files(
                 u,
                 offset_max,
@@ -271,6 +391,53 @@ impl Op {
                 ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
                 ReadRequest::arbitrary_within_files(u, offset_max, active_files)?,
             ]),
+            19 => Self::List {
+                delimited: u.arbitrary()?,
+                prefix: u.arbitrary()?,
+            },
+            20 => Self::OpenListedHint {
+                file: file(u)?,
+                kind: *u.choose(&[
+                    ListedHintKind::Current,
+                    ListedHintKind::Stale,
+                    ListedHintKind::WrongSize,
+                    ListedHintKind::NoETag,
+                ])?,
+            },
+            21 => Self::GetRanges {
+                file: file(u)?,
+                spans: if u.arbitrary()? {
+                    [BLOCK_SIZE..BLOCK_SIZE + 31, 0..17]
+                } else {
+                    [0..1, ByteRange::arbitrary_bounded_within(u, offset_max)?]
+                },
+            },
+            22 => Self::ConditionalGet {
+                file: file(u)?,
+                range: ByteRange::arbitrary_within(u, offset_max)?,
+                head: u.arbitrary()?,
+                cond: *u.choose(&[
+                    CondKind::IfMatchCurrent,
+                    CondKind::IfMatchStale,
+                    CondKind::IfNoneMatchCurrent,
+                    CondKind::IfNoneMatchStale,
+                ])?,
+            },
+            23 | 24 => {
+                let file = file(u)?;
+                let observe = *u.choose(&[
+                    RaceObservation::List,
+                    RaceObservation::Head,
+                    RaceObservation::Get,
+                    RaceObservation::OpenListed,
+                ])?;
+                Self::RaceWriteAndObserve {
+                    file,
+                    size: FileSize::arbitrary_within(u, max_blocks)?,
+                    observe,
+                    after_commit: u.arbitrary()?,
+                }
+            }
             17 => Self::Restart {
                 on: Self::moved_to(u)?,
             },
@@ -286,7 +453,6 @@ impl Op {
 }
 
 impl<'a> Arbitrary<'a> for Op {
-    /// Reads two times in five, as they fill, evict and promote.
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         Self::arbitrary_within(u, 3)
     }

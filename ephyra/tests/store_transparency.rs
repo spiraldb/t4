@@ -2,7 +2,7 @@
 //! store under it does. Unix only, as the disk tier is.
 #![cfg(unix)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::ops::Range;
@@ -15,17 +15,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use ephyra::{Arbitrary, Gen, GenExt, Source, any, gens};
-use futures_util::TryStreamExt;
 use futures_util::stream::{self, BoxStream};
+use futures_util::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    Attribute, Attributes, CopyMode, CopyOptions, Error, GetOptions, GetRange, GetResult,
-    GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    RenameTargetMode, UpdateVersion, UploadPart,
+    Attribute, Attributes, CopyOptions, Error, GetOptions, GetRange, GetResult, GetResultPayload,
+    ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, UpdateVersion,
+    UploadPart,
 };
 use pollster::block_on;
+use t4::policy::{Admit, FixedPlacementPolicy};
 use t4::{FileHandle, T4Caching};
 use t4_models::{BLOCK_SIZE, ObjectContent, PAGE_SIZE, PageAlignment};
 
@@ -144,6 +145,14 @@ enum WriteMode {
 }
 
 #[derive(Arbitrary, Clone, Copy, Debug)]
+enum OpenListedHint {
+    Current,
+    Superseded,
+    WrongSizeSameETag,
+    MissingETag,
+}
+
+#[derive(Arbitrary, Clone, Copy, Debug)]
 enum Listing {
     Recursive,
     AfterFirst,
@@ -173,7 +182,7 @@ enum Read {
     /// one before, as a caller that kept a listing would.
     OpenListed {
         name: ObjectName,
-        superseded: bool,
+        hint: OpenListedHint,
     },
     /// Exercises a previously retained `FileHandle` (`try_read_memory` and `read`) against its
     /// pinned version's bytes.
@@ -186,6 +195,16 @@ enum Read {
 
 #[derive(Arbitrary, Clone, Debug)]
 enum Write {
+    PutOverPieceLimit {
+        name: ObjectName,
+    },
+    DeleteStream {
+        #[ephyra(gen = gens::vec(any::<ObjectName>()).len(2..=5))]
+        names: Vec<ObjectName>,
+        inject_input_error: bool,
+        #[ephyra(gen = gens::option(gens::int(0usize..=3)))]
+        drop_after: Option<usize>,
+    },
     Put {
         name: ObjectName,
         size: ByteCount,
@@ -244,7 +263,7 @@ enum CancelTarget {
 #[derive(Arbitrary, Clone, Debug)]
 struct CancelOp {
     target: CancelTarget,
-    #[ephyra(gen = gens::int(0u8..=3))]
+    #[ephyra(gen = gens::int(0u8..=5))]
     polls: u8,
 }
 
@@ -280,6 +299,7 @@ struct CacheShape {
     memory_blocks: u64,
     #[ephyra(gen = gens::option(gens::int(1u64..=4)))]
     disk_blocks: Option<u64>,
+    disk_write_through: bool,
     #[ephyra(gen = gens::option(gens::pick_from(vec![64 << 20, BLOCK_SIZE, PAGE_SIZE])))]
     write_through_limit: Option<u64>,
     #[ephyra(gen = gens::option(gens::int(1usize..=2)))]
@@ -287,6 +307,11 @@ struct CacheShape {
 }
 
 impl CacheShape {
+    fn staging_limit(&self) -> Option<u64> {
+        self.write_through_limit
+            .or((self.disk_blocks.is_some() && self.disk_write_through).then_some(64 << 20))
+    }
+
     fn build(&self, store: &Arc<RecordedStore>, dir: &std::path::Path) -> T4Caching {
         let mut builder = T4Caching::builder(Arc::clone(store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(self.memory_blocks * BLOCK_SIZE)
@@ -295,8 +320,13 @@ impl CacheShape {
             builder = builder
                 .with_disk_file(dir.join("t4.cache"), blocks * BLOCK_SIZE)
                 .with_log_file(dir.join("t4.log"));
+            if self.disk_write_through {
+                builder = builder
+                    .with_queue_depth(1)
+                    .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk));
+            }
         }
-        if let Some(limit) = self.write_through_limit {
+        if let Some(limit) = self.staging_limit() {
             builder = builder.with_write_through_limit(limit);
         }
         if let Some(paths) = self.max_tracked_paths {
@@ -327,11 +357,106 @@ struct CancelWriteProgress {
     committed: bool,
 }
 
+/// InMemory allocates a fresh numeric ETag for each commit, including copies and renames.
+/// Only GET and HEAD expose that sequence as a version. All LIST variants omit it.
+#[derive(Debug, Default)]
+struct VersionedMemory(InMemory);
+
+impl VersionedMemory {
+    fn version(tag: Option<&str>) -> String {
+        let seq = tag.expect("InMemory ETag").trim_matches('"');
+        format!("v{seq}")
+    }
+
+    fn committed(mut result: PutResult) -> PutResult {
+        result.version = Some(Self::version(result.e_tag.as_deref()));
+        result
+    }
+}
+
+impl fmt::Display for VersionedMemory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for VersionedMemory {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        data: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.0
+            .put_opts(path, data, options)
+            .await
+            .map(Self::committed)
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        Ok(Box::new(VersionedUpload {
+            inner: self.0.put_multipart_opts(path, options).await?,
+            cancel_write: None,
+        }))
+    }
+
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        let mut result = self.0.get_opts(path, options).await?;
+        result.meta.version = Some(Self::version(result.meta.e_tag.as_deref()));
+        Ok(result)
+    }
+
+    async fn get_ranges(
+        &self,
+        path: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.0.get_ranges(path, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.0.delete_stream(paths)
+    }
+
+    // InMemory never sets version. The default list_with_offset filters this stream.
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
+#[derive(Debug, Default)]
+struct Deletes {
+    started: Vec<Path>,
+    deleted: Vec<Path>,
+}
+
 /// Records each object that a get or a HEAD asks for, along with its observed ETag or
 /// invalidating error kind so the oracle mirrors `KnownFiles` provenance transitions exactly.
 #[derive(Debug, Default)]
 struct RecordedStore {
-    memory: InMemory,
+    memory: VersionedMemory,
+    deletes: Arc<Mutex<Deletes>>,
     gets: Mutex<Vec<RecordedGet>>,
     cancel_mode: AtomicBool,
     cancel_write: Arc<Mutex<CancelWriteProgress>>,
@@ -346,18 +471,6 @@ impl RecordedStore {
     fn end_cancel(&self) -> CancelWriteProgress {
         self.cancel_mode.store(false, Ordering::Release);
         std::mem::take(&mut *self.cancel_write.lock().unwrap())
-    }
-
-    fn is_cancel_mode(&self) -> bool {
-        self.cancel_mode.load(Ordering::Acquire)
-    }
-
-    fn mark_write_entered(&self) {
-        self.cancel_write.lock().unwrap().entered = true;
-    }
-
-    fn mark_write_committed(&self) {
-        self.cancel_write.lock().unwrap().committed = true;
     }
 
     async fn yield_once() {
@@ -376,15 +489,18 @@ impl RecordedStore {
 }
 
 #[derive(Debug)]
-struct CancellingMultipartUpload {
+struct VersionedUpload {
     inner: Box<dyn MultipartUpload>,
-    cancel_write: Arc<Mutex<CancelWriteProgress>>,
+    cancel_write: Option<Arc<Mutex<CancelWriteProgress>>>,
 }
 
 #[async_trait]
-impl MultipartUpload for CancellingMultipartUpload {
+impl MultipartUpload for VersionedUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         let part = self.inner.put_part(data);
+        if self.cancel_write.is_none() {
+            return part;
+        }
         Box::pin(async move {
             RecordedStore::yield_once().await;
             part.await
@@ -392,11 +508,15 @@ impl MultipartUpload for CancellingMultipartUpload {
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
-        self.cancel_write.lock().unwrap().entered = true;
-        RecordedStore::yield_once().await;
-        let result = self.inner.complete().await;
-        self.cancel_write.lock().unwrap().committed = true;
-        result
+        if let Some(progress) = &self.cancel_write {
+            progress.lock().unwrap().entered = true;
+            RecordedStore::yield_once().await;
+        }
+        let result = self.inner.complete().await?;
+        if let Some(progress) = &self.cancel_write {
+            progress.lock().unwrap().committed = true;
+        }
+        Ok(VersionedMemory::committed(result))
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
@@ -418,14 +538,14 @@ impl ObjectStore for RecordedStore {
         content: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let cancel_mode = self.is_cancel_mode();
+        let cancel_mode = self.cancel_mode.load(Ordering::Acquire);
         if cancel_mode {
-            self.mark_write_entered();
+            self.cancel_write.lock().unwrap().entered = true;
             Self::yield_once().await;
         }
         let result = self.memory.put_opts(path, content, options).await;
-        if cancel_mode {
-            self.mark_write_committed();
+        if cancel_mode && result.is_ok() {
+            self.cancel_write.lock().unwrap().committed = true;
         }
         result
     }
@@ -435,19 +555,17 @@ impl ObjectStore for RecordedStore {
         path: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        let inner = self.memory.put_multipart_opts(path, options).await?;
-        if self.is_cancel_mode() {
-            Ok(Box::new(CancellingMultipartUpload {
-                inner,
-                cancel_write: Arc::clone(&self.cancel_write),
-            }))
-        } else {
-            Ok(inner)
-        }
+        Ok(Box::new(VersionedUpload {
+            inner: self.memory.0.put_multipart_opts(path, options).await?,
+            cancel_write: self
+                .cancel_mode
+                .load(Ordering::Acquire)
+                .then(|| Arc::clone(&self.cancel_write)),
+        }))
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        let cancel_mode = self.is_cancel_mode();
+        let cancel_mode = self.cancel_mode.load(Ordering::Acquire);
         if cancel_mode {
             Self::yield_once().await;
         }
@@ -477,22 +595,11 @@ impl ObjectStore for RecordedStore {
             let extensions = res.extensions.clone();
             let bytes = res.bytes().await?;
             let mid = bytes.len() / 2;
-            let first = bytes.slice(..mid);
-            let second = bytes.slice(mid..);
-            let payload = stream::unfold(0u8, move |stage| {
-                let first = first.clone();
-                let second = second.clone();
-                async move {
-                    match stage {
-                        0 => Some((Ok(first), 1)),
-                        1 => {
-                            Self::yield_once().await;
-                            Some((Ok(second), 2))
-                        }
-                        _ => None,
-                    }
-                }
-            });
+            let first = stream::iter([Ok(bytes.slice(..mid))]);
+            let payload = first.chain(stream::once(async move {
+                Self::yield_once().await;
+                Ok(bytes.slice(mid..))
+            }));
             return Ok(GetResult {
                 payload: GetResultPayload::Stream(Box::pin(payload)),
                 meta,
@@ -508,7 +615,14 @@ impl ObjectStore for RecordedStore {
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.memory.delete_stream(paths)
+        let started = Arc::clone(&self.deletes);
+        let deleted = Arc::clone(&self.deletes);
+        let paths =
+            paths.inspect_ok(move |path| started.lock().unwrap().started.push(path.clone()));
+        self.memory
+            .delete_stream(paths.boxed())
+            .inspect_ok(move |path| deleted.lock().unwrap().deleted.push(path.clone()))
+            .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -542,7 +656,7 @@ impl ObjectStore for RecordedStore {
 enum ObjectProvenance {
     #[default]
     Absent,
-    Listed(String),
+    Listed(Option<String>),
     Verified(String),
 }
 
@@ -560,7 +674,6 @@ struct TrackedEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MetadataProvenance {
     entries: HashMap<Path, TrackedEntry>,
-    fifo: VecDeque<(u64, Path)>,
     current_generation: u64,
     max_evicted_generation: u64,
     max_tracked_paths: Option<usize>,
@@ -570,7 +683,6 @@ impl MetadataProvenance {
     fn new(max_tracked_paths: Option<usize>) -> Self {
         Self {
             entries: HashMap::new(),
-            fifo: VecDeque::new(),
             current_generation: 0,
             max_evicted_generation: 0,
             max_tracked_paths,
@@ -578,10 +690,7 @@ impl MetadataProvenance {
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
-        self.fifo.clear();
-        self.current_generation = 0;
-        self.max_evicted_generation = 0;
+        *self = Self::new(self.max_tracked_paths);
     }
 
     fn get_path(&self, path: &Path) -> ObjectProvenance {
@@ -595,22 +704,17 @@ impl MetadataProvenance {
     }
 
     fn e_tag(&self, name: ObjectName) -> Option<&str> {
-        match self
-            .entries
-            .get(&name.path())
-            .map(|entry| &entry.provenance)
-        {
-            Some(ObjectProvenance::Listed(e_tag) | ObjectProvenance::Verified(e_tag)) => {
-                Some(e_tag.as_str())
-            }
-            _ => None,
+        match &self.entries.get(&name.path())?.provenance {
+            ObjectProvenance::Listed(tag) => tag.as_deref(),
+            ObjectProvenance::Verified(tag) => Some(tag),
+            ObjectProvenance::Absent => None,
         }
     }
 
     fn is_listed_path(&self, path: &Path, e_tag: &str) -> bool {
         matches!(
             self.entries.get(path).map(|entry| &entry.provenance),
-            Some(ObjectProvenance::Listed(tag)) if tag == e_tag
+            Some(ObjectProvenance::Listed(Some(tag))) if tag == e_tag
         )
     }
 
@@ -618,10 +722,7 @@ impl MetadataProvenance {
         self.is_listed_path(&name.path(), e_tag)
     }
 
-    /// Mirrors `BoundedPathMap::insert`: updating an existing key preserves its FIFO slot while
-    /// advancing `observed_gen`; inserting an absent key evicts the oldest live entry when at
-    /// capacity (updating `max_evicted_generation` from `observed_gen`) and assigns the new
-    /// `current_generation` as both `fifo_gen` and `observed_gen`.
+    /// The first insertion fixes FIFO order. The last observation sets the eviction watermark.
     fn insert_with_attrs(
         &mut self,
         path: Path,
@@ -634,44 +735,32 @@ impl MetadataProvenance {
         {
             return;
         }
-        if let Some(existing) = self.entries.get_mut(&path) {
-            self.current_generation = self.current_generation.wrapping_add(1);
-            existing.observed_gen = self.current_generation;
-            existing.provenance = provenance;
-            existing.has_attributes = has_attributes;
-            return;
-        }
-        if let Some(cap) = self.max_tracked_paths {
-            while self.entries.len() >= cap {
-                let Some((evicted_fifo_gen, oldest)) = self.fifo.pop_front() else {
-                    break;
-                };
-                if let Some(entry) = self.entries.get(&oldest)
-                    && entry.fifo_gen == evicted_fifo_gen
-                {
-                    let observed = entry.observed_gen;
-                    self.entries.remove(&oldest);
-                    self.max_evicted_generation = self.max_evicted_generation.max(observed);
-                }
-            }
-        }
-        self.current_generation = self.current_generation.wrapping_add(1);
+        self.current_generation += 1;
         let observed_gen = self.current_generation;
+        let fifo_gen = if let Some(existing) = self.entries.get(&path) {
+            existing.fifo_gen
+        } else {
+            if self.max_tracked_paths == Some(self.entries.len()) {
+                let (oldest, entry) = self.entries.iter().min_by_key(|(_, e)| e.fifo_gen).unwrap();
+                self.max_evicted_generation = self.max_evicted_generation.max(entry.observed_gen);
+                self.entries.remove(&oldest.clone());
+            }
+            observed_gen
+        };
         self.entries.insert(
-            path.clone(),
+            path,
             TrackedEntry {
-                fifo_gen: observed_gen,
+                fifo_gen,
                 observed_gen,
                 provenance,
                 has_attributes,
             },
         );
-        self.fifo.push_back((observed_gen, path));
     }
 
     /// Mirrors `KnownFiles::remember_listed`: preserves any existing `Verified` entry and
     /// installs `Listed(e_tag)` only when the path is currently `Absent` or `Listed(_)`.
-    fn open_listed_path(&mut self, path: Path, e_tag: String) {
+    fn open_listed_path(&mut self, path: Path, e_tag: Option<String>) {
         if matches!(
             self.entries.get(&path).map(|entry| &entry.provenance),
             Some(ObjectProvenance::Verified(_))
@@ -682,47 +771,29 @@ impl MetadataProvenance {
     }
 
     fn open_listed(&mut self, name: ObjectName, e_tag: String) {
-        self.open_listed_path(name.path(), e_tag);
+        self.open_listed_path(name.path(), Some(e_tag));
     }
 
     fn observe_verified(&mut self, name: ObjectName, e_tag: String) {
         self.insert_with_attrs(name.path(), ObjectProvenance::Verified(e_tag), true);
     }
 
-    /// Replays `KnownFiles::remember` with `before_listing` across each listed object in stream
-    /// order: skips already-`Verified` paths of the same ETag, updates existing entries in place
-    /// when `observed_gen <= before_generation`, and inserts absent paths while
-    /// `max_evicted_generation <= before_generation`.
     fn observe_listing(&mut self, objects: &[ObjectMeta]) {
-        let before_generation = self.current_generation;
+        let before = self.current_generation;
         for meta in objects {
-            let Some(e_tag) = meta.e_tag.clone() else {
-                continue;
-            };
-            match self.entries.get(&meta.location) {
-                Some(entry) => {
-                    if matches!(
-                        &entry.provenance,
-                        ObjectProvenance::Verified(existing)
-                            if Some(existing.as_str()) == meta.e_tag.as_deref()
-                    ) {
-                        continue;
-                    }
-                    if entry.observed_gen > before_generation {
-                        continue;
-                    }
-                }
-                None => {
-                    if self.max_evicted_generation > before_generation {
-                        continue;
-                    }
-                }
+            let observed = self
+                .entries
+                .get(&meta.location)
+                .map_or(self.max_evicted_generation, |entry| entry.observed_gen);
+            if observed <= before
+                && let Some(tag) = &meta.e_tag
+            {
+                self.insert_with_attrs(
+                    meta.location.clone(),
+                    ObjectProvenance::Verified(tag.clone()),
+                    false,
+                );
             }
-            self.insert_with_attrs(
-                meta.location.clone(),
-                ObjectProvenance::Verified(e_tag),
-                false,
-            );
         }
     }
 
@@ -751,7 +822,7 @@ struct CachedStore {
     store: Arc<RecordedStore>,
     /// Independent shadow store executing every mutation identically so dropped writes or
     /// spurious write errors fail immediately rather than hiding behind shared backing state.
-    reference: InMemory,
+    reference: VersionedMemory,
     /// `None` only while it is built again: its files are locked until it drops.
     cache: Option<T4Caching>,
     /// The version each object had before its last write.
@@ -773,7 +844,7 @@ impl CachedStore {
     fn new(shape: CacheShape) -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let store = Arc::new(RecordedStore::default());
-        let reference = InMemory::new();
+        let reference = VersionedMemory::default();
         let mut versions = HashMap::new();
         for name in ObjectName::ALL {
             let content = Bytes::from_static(b"stored before");
@@ -852,14 +923,6 @@ impl CachedStore {
         }
     }
 
-    fn may_lack_attributes_for_if_match(
-        &self,
-        name: ObjectName,
-        current_etag: Option<&str>,
-    ) -> bool {
-        current_etag.is_some_and(|e_tag| self.provenance.is_listed(name, e_tag))
-    }
-
     async fn apply_recorded_gets(&mut self) {
         let events: Vec<RecordedGet> = std::mem::take(&mut *self.store.gets.lock().unwrap());
         for event in events {
@@ -869,26 +932,15 @@ impl CachedStore {
             if let Some(e_tag) = event.observed_etag {
                 self.provenance.observe_verified(name, e_tag);
             } else if let Some(kind) = event.error_kind {
-                match kind {
-                    RecordedErrorKind::NotFound => self.provenance.invalidate(name),
-                    RecordedErrorKind::Precondition | RecordedErrorKind::NotModified => {
-                        let kept_meta = match self.provenance.e_tag(name) {
-                            Some(tag) => {
-                                let stored = self.stored(name).await;
-                                if stored.as_ref().and_then(|m| m.e_tag.as_deref()) == Some(tag) {
-                                    stored
-                                } else {
-                                    self.superseded
-                                        .get(&name)
-                                        .filter(|m| m.e_tag.as_deref() == Some(tag))
-                                        .cloned()
-                                }
-                            }
-                            None => None,
-                        };
-                        let compatible = kept_meta.is_some_and(|meta| {
-                            matches!(
-                                (kind, event.options.check_preconditions(&meta)),
+                let tag = self.provenance.e_tag(name);
+                let current = self.stored(name).await;
+                let compatible = current
+                    .iter()
+                    .chain(self.superseded.get(&name))
+                    .any(|meta| {
+                        tag == meta.e_tag.as_deref()
+                            && matches!(
+                                (kind, event.options.check_preconditions(meta)),
                                 (
                                     RecordedErrorKind::Precondition,
                                     Err(Error::Precondition { .. })
@@ -897,13 +949,11 @@ impl CachedStore {
                                     Err(Error::NotModified { .. })
                                 )
                             )
-                        });
-                        if compatible {
-                            self.provenance.bump_observation(name);
-                        } else {
-                            self.provenance.invalidate(name);
-                        }
-                    }
+                    });
+                if compatible {
+                    self.provenance.bump_observation(name);
+                } else {
+                    self.provenance.invalidate(name);
                 }
             }
         }
@@ -924,33 +974,76 @@ impl CachedStore {
                 listing,
                 only_table,
             } => self.compare_listing(listing, only_table).await,
-            Read::OpenListed { name, superseded } => {
-                let listed = if superseded {
+            Read::OpenListed { name, hint } => {
+                let listed = if matches!(hint, OpenListedHint::Superseded) {
                     self.superseded.get(&name).cloned()
                 } else {
                     self.stored(name).await
                 };
-                if let Some(meta) = listed {
-                    let handle = self.cache().open_listed(meta.clone());
-                    assert_eq!(handle.meta().location, meta.location);
-                    assert_eq!(handle.meta().size, meta.size);
-                    assert_eq!(handle.meta().e_tag, meta.e_tag);
-                    let handle_etag = meta.e_tag.expect("InMemory assigns an e_tag");
-                    assert!(
-                        self.versions.contains_key(&(name, handle_etag.clone())),
-                        "open_listed returned unknown version ({name:?}, {handle_etag})"
-                    );
-                    self.provenance.open_listed(name, handle_etag.clone());
-                    self.check_handle_memory_probe(&handle, name, &handle_etag, 0..PAGE_SIZE);
-                    if self.retained_handles.len() >= 4 {
-                        self.retained_handles.remove(0);
+                let Some(mut meta) = listed else { return };
+                meta.version = None;
+                match hint {
+                    OpenListedHint::WrongSizeSameETag => {
+                        // A zero-length object has no valid range to pin.
+                        if meta.size == 0 {
+                            return;
+                        }
+                        self.compare_get(name, ReadRange::Whole, true, None, None)
+                            .await;
+                        meta.size += 1;
+                        let handle = self.cache().open_listed(meta.clone());
+                        assert!(handle.try_read_memory(0..1).is_none());
+                        assert!(matches!(
+                            handle.read(0..1, None).await,
+                            Err(Error::Precondition { .. })
+                        ));
+                        self.apply_recorded_gets().await;
+                        assert_eq!(
+                            self.provenance.get(name),
+                            ObjectProvenance::Verified(meta.e_tag.unwrap())
+                        );
+                        self.compare_get(name, ReadRange::Whole, true, None, None)
+                            .await;
+                        return;
                     }
-                    self.retained_handles.push(RetainedHandle {
-                        name,
-                        e_tag: handle_etag,
-                        handle,
-                    });
+                    OpenListedHint::MissingETag => {
+                        meta.e_tag = None;
+                        self.provenance.open_listed_path(name.path(), None);
+                        let handle = self.cache().open_listed(meta);
+                        assert!(handle.meta().e_tag.is_none());
+                        assert!(handle.try_read_memory(0..PAGE_SIZE).is_none());
+                        let expected = self.reference.get_range(&name.path(), 0..PAGE_SIZE).await;
+                        let actual = handle.read(0..PAGE_SIZE, None).await;
+                        if let Some((expected, actual)) = Self::both_succeed(expected, actual) {
+                            Self::assert_same_bytes(&actual, &expected);
+                            assert!(self.store.gets.lock().unwrap().iter().any(|event| {
+                                !event.options.head && event.options.if_match.is_none()
+                            }));
+                        }
+                        self.apply_recorded_gets().await;
+                        return;
+                    }
+                    _ => {}
                 }
+                let handle = self.cache().open_listed(meta.clone());
+                assert_eq!(handle.meta().location, meta.location);
+                assert_eq!(handle.meta().size, meta.size);
+                assert_eq!(handle.meta().e_tag, meta.e_tag);
+                let handle_etag = meta.e_tag.expect("InMemory assigns an e_tag");
+                assert!(
+                    self.versions.contains_key(&(name, handle_etag.clone())),
+                    "open_listed returned unknown version ({name:?}, {handle_etag})"
+                );
+                self.provenance.open_listed(name, handle_etag.clone());
+                self.check_handle_memory_probe(&handle, name, &handle_etag, 0..PAGE_SIZE);
+                if self.retained_handles.len() >= 4 {
+                    self.retained_handles.remove(0);
+                }
+                self.retained_handles.push(RetainedHandle {
+                    name,
+                    e_tag: handle_etag,
+                    handle,
+                });
             }
             Read::ExerciseHandle { slot, span } => {
                 if self.retained_handles.is_empty() {
@@ -970,111 +1063,125 @@ impl CachedStore {
             before.push((name, self.stored(name).await));
         }
         match *write {
-            Write::Put { name, size, mode } => {
-                let content = self.next_content(size);
-                let options = PutOptions {
-                    mode: self.put_mode(name, mode).await,
-                    attributes: Self::attributes(self.contents_written),
-                    ..PutOptions::default()
-                };
-                let answered = self
+            Write::PutOverPieceLimit { name } => {
+                let payload =
+                    PutPayload::from_iter(std::iter::repeat_n(Bytes::from_static(b"x"), 16_385));
+                let result = self
                     .cache()
-                    .put_opts(&name.path(), content.clone().into(), options.clone())
-                    .await;
-                let expected = self
-                    .reference
-                    .put_opts(&name.path(), content.into(), options)
-                    .await;
-                self.provenance.invalidate(name);
-                if let Some((expected, answered)) = Self::both_succeed(expected, answered) {
-                    assert_eq!(answered.e_tag, expected.e_tag, "put e_tag");
-                    assert_eq!(answered.version, expected.version, "put version");
+                    .put(&name.path(), payload.clone())
+                    .await
+                    .unwrap();
+                let expected = self.reference.put(&name.path(), payload).await.unwrap();
+                assert_eq!(result.version, expected.version);
+                assert_eq!(self.cache().known_size(&name.path()).await, None);
+                self.assert_staging_released();
+            }
+            Write::DeleteStream {
+                ref names,
+                inject_input_error,
+                drop_after,
+            } => {
+                *self.store.deletes.lock().unwrap() = Deletes::default();
+                let mut paths: Vec<_> = names.iter().map(|name| Ok(name.path())).collect();
+                if inject_input_error {
+                    paths.insert(
+                        1,
+                        Err(Error::Generic {
+                            store: "input",
+                            source: "delete input".into(),
+                        }),
+                    );
+                }
+                let count = drop_after.unwrap_or(paths.len()).min(paths.len());
+                let mut results = self.cache().delete_stream(stream::iter(paths).boxed());
+                for i in 0..count {
+                    let result = results.next().await.expect("one result per input");
+                    if inject_input_error && i == 1 {
+                        assert!(matches!(result, Err(Error::Generic { store: "input", .. })));
+                    } else {
+                        assert_eq!(
+                            result.unwrap(),
+                            names[i - usize::from(inject_input_error && i > 1)].path()
+                        );
+                    }
+                }
+                if drop_after.is_none() {
+                    assert!(results.next().await.is_none());
+                }
+                drop(results);
+                let deletes = std::mem::take(&mut *self.store.deletes.lock().unwrap());
+                for path in deletes.started {
+                    self.provenance
+                        .invalidate(ObjectName::from_path(&path).unwrap());
+                }
+                for path in deletes.deleted {
+                    self.reference.delete(&path).await.unwrap();
                 }
             }
-            Write::PutMultipart {
-                name,
-                ref parts,
-                complete,
-            } => {
-                let options = PutMultipartOptions {
-                    attributes: Self::attributes(self.contents_written + 1),
-                    ..PutMultipartOptions::default()
+            Write::Put { name, .. } | Write::PutMultipart { name, .. } => {
+                let path = name.path();
+                let attrs = Self::attributes(self.contents_written + 1);
+                let (mode, pieces) = match write {
+                    Write::Put { size, mode, .. } => (
+                        Some(self.put_mode(name, *mode).await),
+                        vec![self.next_content(*size)],
+                    ),
+                    Write::PutMultipart { parts, .. } => (
+                        None,
+                        parts.iter().map(|&part| self.next_content(part)).collect(),
+                    ),
+                    _ => unreachable!(),
                 };
-                let answered_upload = self
-                    .cache()
-                    .put_multipart_opts(&name.path(), options.clone())
-                    .await;
-                let expected_upload = self
-                    .reference
-                    .put_multipart_opts(&name.path(), options)
-                    .await;
-                let (mut expected_upload, mut answered_upload) =
-                    Self::both_succeed(expected_upload, answered_upload)
-                        .expect("multipart upload starts");
-                for &part in parts {
-                    let content = self.next_content(part);
-                    let answered = answered_upload.put_part(content.clone().into()).await;
-                    let expected = expected_upload.put_part(content.into()).await;
-                    Self::both_succeed(expected, answered);
-                }
-                if complete {
-                    let answered = answered_upload.complete().await;
-                    let expected = expected_upload.complete().await;
-                    self.provenance.invalidate(name);
-                    if let Some((expected, answered)) = Self::both_succeed(expected, answered) {
-                        assert_eq!(answered.e_tag, expected.e_tag, "multipart e_tag");
-                        assert_eq!(answered.version, expected.version, "multipart version");
+                if matches!(
+                    write,
+                    Write::PutMultipart {
+                        complete: false,
+                        ..
+                    }
+                ) {
+                    for store in [self.cache() as &dyn ObjectStore, &self.reference] {
+                        let mut upload = Self::upload(store, &path, &pieces, attrs.clone())
+                            .await
+                            .unwrap();
+                        upload.abort().await.unwrap();
                     }
                 } else {
-                    let answered = answered_upload.abort().await;
-                    let expected = expected_upload.abort().await;
-                    Self::both_succeed(expected, answered);
+                    let actual =
+                        Self::submit(self.cache(), &path, &pieces, mode.clone(), attrs.clone())
+                            .await;
+                    let expected = Self::submit(&self.reference, &path, &pieces, mode, attrs).await;
+                    self.provenance.invalidate(name);
+                    if let Some((expected, actual)) = Self::both_succeed(expected, actual) {
+                        assert_eq!(actual.e_tag, expected.e_tag);
+                        assert_eq!(actual.version, expected.version);
+                    }
                 }
             }
             Write::Copy {
                 from,
                 to,
                 create_only,
-            } => {
-                let mode = if create_only {
-                    CopyMode::Create
-                } else {
-                    CopyMode::Overwrite
-                };
-                let options = CopyOptions::new().with_mode(mode);
-                let answered = self
-                    .cache()
-                    .copy_opts(&from.path(), &to.path(), options.clone())
-                    .await;
-                let expected = self
-                    .reference
-                    .copy_opts(&from.path(), &to.path(), options)
-                    .await;
-                self.provenance.invalidate(to);
-                Self::both_succeed(expected, answered);
             }
-            Write::Rename {
+            | Write::Rename {
                 from,
                 to,
                 create_only,
             } => {
-                let mode = if create_only {
-                    RenameTargetMode::Create
-                } else {
-                    RenameTargetMode::Overwrite
+                let rename = matches!(write, Write::Rename { .. });
+                let (source, dest) = (from.path(), to.path());
+                let mutate = async |store: &dyn ObjectStore| match (rename, create_only) {
+                    (false, false) => store.copy(&source, &dest).await,
+                    (false, true) => store.copy_if_not_exists(&source, &dest).await,
+                    (true, false) => store.rename(&source, &dest).await,
+                    (true, true) => store.rename_if_not_exists(&source, &dest).await,
                 };
-                let options = RenameOptions::new().with_target_mode(mode);
-                let answered = self
-                    .cache()
-                    .rename_opts(&from.path(), &to.path(), options.clone())
-                    .await;
-                let expected = self
-                    .reference
-                    .rename_opts(&from.path(), &to.path(), options)
-                    .await;
-                self.provenance.invalidate(from);
+                let actual = mutate(self.cache()).await;
+                let expected = mutate(&self.reference).await;
+                if rename || matches!(actual, Err(Error::NotFound { .. })) {
+                    self.provenance.invalidate(from);
+                }
                 self.provenance.invalidate(to);
-                Self::both_succeed(expected, answered);
+                Self::both_succeed(expected, actual);
             }
             Write::Delete { name } => {
                 let answered = self.cache().delete(&name.path()).await;
@@ -1112,95 +1219,121 @@ impl CachedStore {
                 self.compare_get_ranges(name, spans, Some(cancel.polls))
                     .await;
             }
-            CancelTarget::Put { name, size, mode } => {
-                let mut before = Vec::new();
-                for obj in ObjectName::ALL {
-                    before.push((obj, self.stored(obj).await));
-                }
-                let content = self.next_content(size);
-                let options = PutOptions {
-                    mode: self.put_mode(name, mode).await,
-                    attributes: Self::attributes(self.contents_written),
-                    ..PutOptions::default()
+            CancelTarget::Put { name, .. } | CancelTarget::PutMultipart { name, .. } => {
+                let before = vec![(name, self.stored(name).await)];
+                let path = name.path();
+                let attributes = Self::attributes(self.contents_written + 1);
+                let (mode, pieces) = match &cancel.target {
+                    CancelTarget::Put { size, mode, .. } => (
+                        Some(self.put_mode(name, *mode).await),
+                        vec![self.next_content(*size)],
+                    ),
+                    CancelTarget::PutMultipart { parts, .. } => (
+                        None,
+                        parts.iter().map(|&part| self.next_content(part)).collect(),
+                    ),
+                    _ => unreachable!(),
                 };
                 self.store.begin_cancel();
-                {
-                    let cache = self.cache();
-                    let path = name.path();
-                    let payload: PutPayload = content.clone().into();
-                    let opts = options.clone();
-                    let _ = Self::poll_n_times(cache.put_opts(&path, payload, opts), cancel.polls);
-                }
+                let put = Self::submit(
+                    self.cache(),
+                    &path,
+                    &pieces,
+                    mode.clone(),
+                    attributes.clone(),
+                );
+                let pending = Self::poll_n_times(put, cancel.polls).is_none();
                 let progress = self.store.end_cancel();
+                if progress.entered {
+                    self.provenance.invalidate(name);
+                }
                 if progress.committed {
-                    let _ = self
-                        .reference
-                        .put_opts(&name.path(), content.into(), options)
+                    ephyra::classify(pending && mode.is_some(), "cancel after PUT commit");
+                    ephyra::classify(pending && mode.is_none(), "cancel after multipart commit");
+                    Self::submit(&self.reference, &path, &pieces, mode, attributes)
+                        .await
+                        .unwrap();
+                    self.finish_write_accounting(before).await;
+                    self.compare_get(name, ReadRange::Whole, false, None, None)
                         .await;
-                    self.provenance.invalidate(name);
-                    self.finish_write_accounting(before).await;
                 } else {
-                    if progress.entered {
-                        self.provenance.invalidate(name);
-                    }
                     self.assert_backing_matches_reference().await;
                 }
-            }
-            CancelTarget::PutMultipart { name, ref parts } => {
-                let mut before = Vec::new();
-                for obj in ObjectName::ALL {
-                    before.push((obj, self.stored(obj).await));
-                }
-                let options = PutMultipartOptions {
-                    attributes: Self::attributes(self.contents_written + 1),
-                    ..PutMultipartOptions::default()
-                };
-                let part_contents: Vec<Bytes> =
-                    parts.iter().map(|&part| self.next_content(part)).collect();
-                self.store.begin_cancel();
-                {
-                    let cache = self.cache();
-                    let path = name.path();
-                    let opts = options.clone();
-                    let pieces = part_contents.clone();
-                    let _ = Self::poll_n_times(
-                        async move {
-                            let mut upload = cache.put_multipart_opts(&path, opts).await?;
-                            for piece in pieces {
-                                upload.put_part(piece.into()).await?;
-                            }
-                            upload.complete().await
-                        },
-                        cancel.polls,
-                    );
-                }
-                let progress = self.store.end_cancel();
-                if progress.committed {
-                    let mut expected_upload = self
-                        .reference
-                        .put_multipart_opts(&name.path(), options)
-                        .await
-                        .expect("reference multipart upload starts");
-                    for piece in part_contents {
-                        expected_upload
-                            .put_part(piece.into())
-                            .await
-                            .expect("reference multipart part succeeds");
-                    }
-                    expected_upload
-                        .complete()
-                        .await
-                        .expect("reference multipart completes");
-                    self.provenance.invalidate(name);
-                    self.finish_write_accounting(before).await;
-                } else {
-                    if progress.entered {
-                        self.provenance.invalidate(name);
-                    }
-                    self.assert_backing_matches_reference().await;
-                }
+                self.assert_staging_released();
+                self.assert_at_rest();
             }
         }
+    }
+
+    // The counters are private. Only an empty budget can stage both limits at once.
+    // PutPayload clones share the slice array. Staging alone clones its individual Bytes.
+    fn assert_staging_released(&self) {
+        let Some(limit) = self.shape.staging_limit() else {
+            return;
+        };
+        let page = Bytes::from_static(&[0; PAGE_SIZE as usize]);
+        let mut pieces = vec![Bytes::new(); 16_384];
+        for piece in pieces.iter_mut().take((limit / PAGE_SIZE) as usize) {
+            *piece = page.clone();
+        }
+        pieces[0] = Bytes::from(vec![0; PAGE_SIZE as usize]);
+        let payload = PutPayload::from_iter(pieces);
+        let first = &payload.as_ref()[0];
+        assert!(first.is_unique());
+        self.store.begin_cancel();
+        {
+            let path = Path::from("budget-probe");
+            let mut put = pin!(self.cache().put(&path, payload.clone()));
+            assert!(
+                put.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(
+                !first.is_unique(),
+                "full staging budget unavailable after cancellation"
+            );
+        }
+        assert!(!self.store.end_cancel().committed);
+        assert!(first.is_unique());
+    }
+
+    async fn submit(
+        store: &dyn ObjectStore,
+        path: &Path,
+        pieces: &[Bytes],
+        mode: Option<PutMode>,
+        attributes: Attributes,
+    ) -> object_store::Result<PutResult> {
+        if let Some(mode) = mode {
+            let opts = PutOptions {
+                mode,
+                attributes,
+                ..Default::default()
+            };
+            return store.put_opts(path, pieces[0].clone().into(), opts).await;
+        }
+        Self::upload(store, path, pieces, attributes)
+            .await?
+            .complete()
+            .await
+    }
+
+    async fn upload(
+        store: &dyn ObjectStore,
+        path: &Path,
+        pieces: &[Bytes],
+        attributes: Attributes,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        let opts = PutMultipartOptions {
+            attributes,
+            ..Default::default()
+        };
+        let mut upload = store.put_multipart_opts(path, opts).await?;
+        for piece in pieces {
+            upload.put_part(piece.clone().into()).await?;
+        }
+        Ok(upload)
     }
 
     async fn finish_write_accounting(&mut self, before: Vec<(ObjectName, Option<ObjectMeta>)>) {
@@ -1260,88 +1393,45 @@ impl CachedStore {
         e_tag: &str,
         range: Range<u64>,
     ) {
-        let expected_all = self
-            .versions
-            .get(&(name, e_tag.to_owned()))
-            .expect("handle version recorded");
-        let resolved = GetRange::Bounded(range.clone()).as_range(expected_all.len() as u64);
-        let retired = self.retired_versions.contains(&(name, e_tag.to_owned()));
-        let hit = handle.try_read_memory(range);
-        match (resolved, hit) {
-            (Err(_), None) | (Ok(_), None) => {}
-            (Err(_), Some(got)) => {
-                panic!(
-                    "try_read_memory returned {} bytes for invalid range on ({name:?}, {e_tag})",
-                    got.len()
-                );
-            }
-            (Ok(_), Some(got)) if retired => {
-                panic!(
-                    "try_read_memory returned {} bytes for locally retired version ({name:?}, {e_tag})",
-                    got.len()
-                );
-            }
-            (Ok(resolved), Some(got)) => {
-                let expected = expected_all.slice(resolved.start as usize..resolved.end as usize);
-                Self::assert_same_bytes(&got, &expected);
-                PageAlignment::assert_offset(&got, resolved.start, "FileHandle::try_read_memory");
-            }
+        if let Some(bytes) = handle.try_read_memory(range.clone()) {
+            self.check_slice(name, e_tag, range, bytes);
         }
     }
 
-    async fn exercise_handle(&mut self, index: usize, range: Range<u64>) {
-        let name = self.retained_handles[index].name;
-        let e_tag = self.retained_handles[index].e_tag.clone();
-        self.check_handle_memory_probe(
-            &self.retained_handles[index].handle,
-            name,
-            &e_tag,
-            range.clone(),
+    fn check_slice(&self, name: ObjectName, tag: &str, range: Range<u64>, bytes: Bytes) {
+        let key = (name, tag.to_owned());
+        assert!(!self.retired_versions.contains(&key), "retired {key:?}");
+        let expected = &self.versions[&key];
+        let span = GetRange::Bounded(range)
+            .as_range(expected.len() as u64)
+            .unwrap();
+        PageAlignment::assert_offset(&bytes, span.start, "pinned read");
+        Self::assert_same_bytes(
+            &bytes,
+            &expected.slice(span.start as usize..span.end as usize),
         );
-        let expected_all = self
-            .versions
-            .get(&(name, e_tag.clone()))
-            .expect("retained handle version recorded")
-            .clone();
-        let resolved = GetRange::Bounded(range.clone()).as_range(expected_all.len() as u64);
-        let retired = self.retired_versions.contains(&(name, e_tag.clone()));
-        self.store.gets.lock().unwrap().clear();
-        let result = self.retained_handles[index].handle.read(range, None).await;
-        self.apply_recorded_gets().await;
-        let still_current = self
-            .stored(name)
-            .await
-            .and_then(|meta| meta.e_tag)
-            .as_deref()
-            == Some(e_tag.as_str());
+    }
 
-        match (resolved, result) {
-            (Err(_), Err(_)) => {}
-            (Err(_), Ok(got)) => {
-                panic!(
-                    "FileHandle::read returned {} bytes for invalid range on ({name:?}, {e_tag})",
-                    got.len(),
+    async fn exercise_handle(&mut self, index: usize, range: Range<u64>) {
+        let pinned = &self.retained_handles[index];
+        let (name, tag) = (pinned.name, pinned.e_tag.clone());
+        self.check_handle_memory_probe(&pinned.handle, name, &tag, range.clone());
+        self.store.gets.lock().unwrap().clear();
+        let result = pinned.handle.read(range.clone(), None).await;
+        self.apply_recorded_gets().await;
+        let size = self.versions[&(name, tag.clone())].len() as u64;
+        match result {
+            Ok(bytes) => self.check_slice(name, &tag, range, bytes),
+            Err(_) if GetRange::Bounded(range).as_range(size).is_err() => {}
+            Err(error) => {
+                assert_ne!(
+                    self.stored(name).await.and_then(|meta| meta.e_tag),
+                    Some(tag)
                 );
-            }
-            (Ok(_), Ok(got)) if retired => {
-                panic!(
-                    "FileHandle::read returned {} bytes for locally retired version ({name:?}, {e_tag})",
-                    got.len(),
-                );
-            }
-            (Ok(resolved), Ok(got)) => {
-                let expected = expected_all.slice(resolved.start as usize..resolved.end as usize);
-                Self::assert_same_bytes(&got, &expected);
-                PageAlignment::assert_offset(&got, resolved.start, "FileHandle::read");
-            }
-            (Ok(_), Err(error)) if retired || !still_current => {
-                assert!(
-                    matches!(error, Error::Precondition { .. } | Error::NotFound { .. }),
-                    "stale FileHandle::read failed with unexpected error: {error:?}"
-                );
-            }
-            (Ok(_), Err(error)) => {
-                panic!("current FileHandle::read failed for ({name:?}, {e_tag}): {error:?}");
+                assert!(matches!(
+                    error,
+                    Error::Precondition { .. } | Error::NotFound { .. }
+                ));
             }
         }
     }
@@ -1426,10 +1516,34 @@ impl CachedStore {
             ..self.conditional(name, condition).await
         };
         // Only a zero-request hit from Listed(current_etag) can lack attributes (decision 11).
-        let current_etag = self.stored(name).await.and_then(|meta| meta.e_tag);
+        let current = self.stored(name).await;
+        let current_etag = current.as_ref().and_then(|meta| meta.e_tag.as_ref());
+        let verified = self.provenance.entries.get(&path).is_some_and(|entry| {
+            let ObjectProvenance::Verified(tag) = &entry.provenance else {
+                return false;
+            };
+            entry.has_attributes && Some(tag) == current_etag
+        });
+        // Conditional or ranged HEAD passes through. An unconditional read across EOF
+        // must refresh the size. Probe the metadata separately in these cases.
+        let requires_head = (head && (condition.is_some() || options.range.is_some()))
+            || (condition.is_none()
+                && current.as_ref().is_some_and(|meta| match &options.range {
+                    Some(GetRange::Bounded(r)) => r.start < r.end && r.end > meta.size,
+                    Some(GetRange::Offset(start)) => *start >= meta.size,
+                    _ => false,
+                }));
+        if verified && requires_head {
+            self.store.gets.lock().unwrap().clear();
+            assert_eq!(
+                self.cache().head(&path).await.unwrap(),
+                *current.as_ref().unwrap()
+            );
+            self.assert_no_head();
+        }
         let may_lack_attributes = !head
             && matches!(condition, Some(ReadCondition::Match(ETags::Current)))
-            && self.may_lack_attributes_for_if_match(name, current_etag.as_deref());
+            && current_etag.is_some_and(|tag| self.provenance.is_listed(name, tag));
         let expected = self.store.memory.get_opts(&path, options.clone()).await;
         self.poll_read(polls, async {
             let answered = self.cache().get_opts(&path, options).await;
@@ -1443,7 +1557,12 @@ impl CachedStore {
                 .unwrap()
                 .iter()
                 .any(|event| event.path == path);
-            assert_eq!(answered.meta, expected.meta, "metadata");
+            let mut expected_meta = expected.meta.clone();
+            if may_lack_attributes && !asked && answered.meta.version.is_none() {
+                // A caller hint from LIST lacks both the version and the attributes.
+                expected_meta.version = None;
+            }
+            assert_eq!(answered.meta, expected_meta, "metadata");
             assert_eq!(answered.range, expected.range, "range");
             if !(may_lack_attributes && !asked && answered.attributes.is_empty()) {
                 assert_eq!(answered.attributes, expected.attributes, "attributes");
@@ -1454,7 +1573,23 @@ impl CachedStore {
             }
         })
         .await;
+        if verified && !requires_head {
+            self.assert_no_head();
+        }
         self.apply_recorded_gets().await;
+    }
+
+    fn assert_no_head(&self) {
+        assert!(
+            !self
+                .store
+                .gets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.options.head),
+            "verified metadata must survive LIST and caller hints"
+        );
     }
 
     async fn compare_get_ranges(
@@ -1486,6 +1621,7 @@ impl CachedStore {
         let (raw_objects, answered) = Self::list(self.cache(), listing, prefix).await;
         let (_, expected) = Self::list(&self.store.memory, listing, prefix).await;
         assert_eq!(answered, expected);
+        assert!(raw_objects.iter().all(|meta| meta.version.is_none()));
         self.provenance.observe_listing(&raw_objects);
     }
 
@@ -1557,6 +1693,30 @@ impl CachedStore {
 fn the_cache_answers_as_the_store(shape: CacheShape, steps: Vec<Step>) {
     let mut cached = CachedStore::new(shape);
     block_on(async {
+        let shape = &cached.shape;
+        if shape.memory_blocks == 1
+            && shape.disk_write_through
+            && shape.disk_blocks.is_some()
+            && shape.staging_limit() == Some(64 << 20)
+        {
+            // Three blocks can occupy the writer, fill its queue, and suspend the caller.
+            let name = ObjectName::First;
+            let size = ByteCount {
+                blocks: 2,
+                extra: PAGE_SIZE,
+            };
+            let target = CancelTarget::Put {
+                name,
+                size,
+                mode: WriteMode::Overwrite,
+            };
+            cached.cancel(&CancelOp { target, polls: 2 }).await;
+            let target = CancelTarget::PutMultipart {
+                name,
+                parts: vec![size],
+            };
+            cached.cancel(&CancelOp { target, polls: 3 }).await;
+        }
         for step in &steps {
             cached.apply(step).await;
         }
@@ -1581,16 +1741,13 @@ fn metadata_provenance_distinguishes_verified_and_write_through_listed_sequences
         ObjectProvenance::Verified("v1".into())
     );
     assert!(!tracker.is_listed(ObjectName::First, "v1"));
-    tracker.open_listed(ObjectName::First, "v1".into());
-    assert_eq!(
-        tracker.get(ObjectName::First),
-        ObjectProvenance::Verified("v1".into())
-    );
-    tracker.open_listed(ObjectName::First, "v0".into());
-    assert_eq!(
-        tracker.get(ObjectName::First),
-        ObjectProvenance::Verified("v1".into())
-    );
+    for tag in ["v1", "v0"] {
+        tracker.open_listed(ObjectName::First, tag.into());
+        assert_eq!(
+            tracker.get(ObjectName::First),
+            ObjectProvenance::Verified("v1".into())
+        );
+    }
 
     // Local mutation resets provenance to Absent so a subsequent open_listed installs Listed.
     tracker.invalidate(ObjectName::First);
@@ -1607,119 +1764,60 @@ fn metadata_provenance_distinguishes_verified_and_write_through_listed_sequences
     assert!(cap1.is_listed(ObjectName::First, "v1"));
     assert_eq!(cap1.get(ObjectName::Second), ObjectProvenance::Absent);
 
-    // 2. End-to-end CachedStore sequences with write-through enabled.
-    let shape = CacheShape {
+    let mut cached = CachedStore::new(CacheShape {
         memory_blocks: 2,
         disk_blocks: Some(2),
+        disk_write_through: false,
         write_through_limit: Some(64 << 20),
         max_tracked_paths: None,
-    };
-    let mut cached = CachedStore::new(shape);
-    let small = ByteCount {
-        blocks: 0,
-        extra: 100,
-    };
-
+    });
     block_on(async {
-        // Sequence A: PUT(V2) -> GET(V2) -> open_listed(V2) -> If-Match(V2) requires verified
-        // attributes (open_listed must not downgrade Verified(V2) to Listed(V2)).
-        cached
-            .apply(&Step::Write(Write::Put {
-                name: ObjectName::First,
-                size: small,
-                mode: WriteMode::Overwrite,
-            }))
-            .await;
-        let v2_etag = cached
-            .stored(ObjectName::First)
-            .await
-            .and_then(|meta| meta.e_tag)
-            .expect("PUT assigns ETag");
-        assert_eq!(
-            cached.provenance.get(ObjectName::First),
-            ObjectProvenance::Absent
-        );
-
-        cached
-            .apply(&Step::Read(Read::Get {
-                name: ObjectName::First,
-                range: ReadRange::Whole,
-                head: false,
-                condition: None,
-            }))
-            .await;
-        assert_eq!(
-            cached.provenance.get(ObjectName::First),
-            ObjectProvenance::Verified(v2_etag.clone())
-        );
-
-        cached
-            .apply(&Step::Read(Read::OpenListed {
-                name: ObjectName::First,
-                superseded: false,
-            }))
-            .await;
-        assert_eq!(
-            cached.provenance.get(ObjectName::First),
-            ObjectProvenance::Verified(v2_etag.clone())
-        );
-        assert!(
-            !cached.may_lack_attributes_for_if_match(ObjectName::First, Some(&v2_etag)),
-            "GET(V2) -> open_listed(V2) must stay Verified and require attributes on If-Match(V2)"
-        );
-
-        cached
-            .apply(&Step::Read(Read::Get {
-                name: ObjectName::First,
-                range: ReadRange::Whole,
-                head: false,
-                condition: Some(ReadCondition::Match(ETags::Current)),
-            }))
-            .await;
-
-        // Sequence B: write-through PUT(V3) -> open_listed(V3) -> If-Match(V3) permits empty
-        // attributes on a zero-request cache hit because provenance is Listed(V3).
-        cached
-            .apply(&Step::Write(Write::Put {
-                name: ObjectName::First,
-                size: small,
-                mode: WriteMode::Overwrite,
-            }))
-            .await;
-        let v3_etag = cached
-            .stored(ObjectName::First)
-            .await
-            .and_then(|meta| meta.e_tag)
-            .expect("PUT assigns ETag");
-        assert_ne!(v3_etag, v2_etag);
-        assert_eq!(
-            cached.provenance.get(ObjectName::First),
-            ObjectProvenance::Absent
-        );
-
-        cached
-            .apply(&Step::Read(Read::OpenListed {
-                name: ObjectName::First,
-                superseded: false,
-            }))
-            .await;
-        assert_eq!(
-            cached.provenance.get(ObjectName::First),
-            ObjectProvenance::Listed(v3_etag.clone())
-        );
-        assert!(
-            cached.may_lack_attributes_for_if_match(ObjectName::First, Some(&v3_etag)),
-            "write-through PUT(V3) -> open_listed(V3) must permit empty attributes on zero-request If-Match(V3)"
-        );
-
-        cached
-            .apply(&Step::Read(Read::Get {
-                name: ObjectName::First,
-                range: ReadRange::Whole,
-                head: false,
-                condition: Some(ReadCondition::Match(ETags::Current)),
-            }))
-            .await;
+        let name = ObjectName::First;
+        let mut previous = None;
+        for verified in [true, false] {
+            let size = ByteCount {
+                blocks: 0,
+                extra: 100,
+            };
+            cached
+                .write(&Write::Put {
+                    name,
+                    size,
+                    mode: WriteMode::Overwrite,
+                })
+                .await;
+            let tag = cached.stored(name).await.unwrap().e_tag.unwrap();
+            assert_ne!(previous.as_ref(), Some(&tag));
+            assert_eq!(cached.provenance.get(name), ObjectProvenance::Absent);
+            if verified {
+                cached
+                    .compare_get(name, ReadRange::Whole, false, None, None)
+                    .await;
+                assert_eq!(
+                    cached.provenance.get(name),
+                    ObjectProvenance::Verified(tag.clone())
+                );
+                cached.compare_listing(Listing::Recursive, false).await;
+            }
+            cached
+                .compare(&Read::OpenListed {
+                    name,
+                    hint: OpenListedHint::Current,
+                })
+                .await;
+            let expected = if verified {
+                ObjectProvenance::Verified(tag.clone())
+            } else {
+                ObjectProvenance::Listed(Some(tag.clone()))
+            };
+            assert_eq!(cached.provenance.get(name), expected);
+            assert_eq!(cached.provenance.is_listed(name, &tag), !verified);
+            let condition = Some(ReadCondition::Match(ETags::Current));
+            cached
+                .compare_get(name, ReadRange::Whole, false, condition, None)
+                .await;
+            previous = Some(tag);
+        }
     });
 }
 
@@ -1732,6 +1830,7 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
     ];
     let shape = CacheShape {
         memory_blocks: 2,
+        disk_write_through: false,
         disk_blocks: None,
         write_through_limit: Some(64 << 20),
         max_tracked_paths: Some(1),
@@ -1739,13 +1838,7 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
 
     for preseed_listed_first in [false, true] {
         for item_count in [2usize, 3] {
-            // Test both:
-            // - `probe_idx == 1` (item 2): left `Verified` by `LIST`, so `open_listed` preserves
-            //   `Verified` and `If-Match` queries the store for full attributes even while item 2
-            //   is warm in capacity-1 `PathTable`.
-            // - `probe_idx == 0` (2-item) / `2` (3-item): evicted/skipped by `LIST`, so `open_listed`
-            //   installs `Listed` and `If-Match` serves from warm write-through memory with 0 store
-            //   requests and empty attributes.
+            // The second entry survives. The first is evicted and the watermark skips the third.
             let non_verified_idx = if item_count == 3 { 2 } else { 0 };
             for probe_idx in [1usize, non_verified_idx] {
                 let dir = tempfile::tempdir().expect("tempdir");
@@ -1754,8 +1847,7 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
                 let mut provenance = MetadataProvenance::new(Some(1));
 
                 block_on(async {
-                    // Write `probe_idx` last so its block stays warm in capacity-1 `PathTable`, while
-                    // `KnownFiles` remains empty (`gen = 0`, `max_evicted = 0`) after all PUTs.
+                    // Write the probe last to keep its block warm.
                     let mut put_order: Vec<usize> =
                         (0..item_count).filter(|&idx| idx != probe_idx).collect();
                     put_order.push(probe_idx);
@@ -1776,38 +1868,26 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
                         let first_meta = store.memory.head(&paths[0]).await.unwrap();
                         let first_etag = first_meta.e_tag.clone().unwrap();
                         let _ = cache.open_listed(first_meta);
-                        provenance.open_listed_path(paths[0].clone(), first_etag);
+                        provenance.open_listed_path(paths[0].clone(), Some(first_etag));
                     }
 
                     let listed: Vec<ObjectMeta> = cache.list(None).try_collect().await.unwrap();
                     assert_eq!(listed.len(), item_count);
                     provenance.observe_listing(&listed);
 
-                    // Whether starting empty or with `paths[0]` pre-seeded as `Listed` (whose
-                    // in-place `Listed -> Verified` replacement advances `observed_gen` past
-                    // `before_generation`), evicting `listed[0]` when `listed[1]` inserts raises
-                    // `max_evicted > before_generation`, skipping `listed[2]` and leaving
-                    // `listed[1]` `Verified` and all other items `Absent`.
-                    let etag1 = listed[1].e_tag.clone().unwrap();
-                    assert_eq!(
-                        provenance.get_path(&listed[0].location),
-                        ObjectProvenance::Absent
-                    );
-                    assert_eq!(
-                        provenance.get_path(&listed[1].location),
-                        ObjectProvenance::Verified(etag1)
-                    );
-                    if item_count == 3 {
-                        assert_eq!(
-                            provenance.get_path(&listed[2].location),
+                    for (index, meta) in listed.iter().enumerate() {
+                        let expected = if index == 1 {
+                            ObjectProvenance::Verified(meta.e_tag.clone().unwrap())
+                        } else {
                             ObjectProvenance::Absent
-                        );
+                        };
+                        assert_eq!(provenance.get_path(&meta.location), expected);
                     }
-
                     let probe_meta = &listed[probe_idx];
                     let probe_etag = probe_meta.e_tag.clone().unwrap();
                     let _handle = cache.open_listed(probe_meta.clone());
-                    provenance.open_listed_path(probe_meta.location.clone(), probe_etag.clone());
+                    provenance
+                        .open_listed_path(probe_meta.location.clone(), probe_meta.e_tag.clone());
 
                     store.gets.lock().unwrap().clear();
                     let got = cache
@@ -1821,34 +1901,20 @@ fn listing_replays_fifo_watermarks_at_capacity_one_followed_by_open_listed() {
                         .await
                         .unwrap();
 
-                    if probe_idx == 1 {
-                        assert_eq!(
-                            provenance.get_path(&probe_meta.location),
-                            ObjectProvenance::Verified(probe_etag.clone())
-                        );
-                        assert!(!provenance.is_listed_path(&probe_meta.location, &probe_etag));
-                        assert_eq!(got.attributes, expected_attrs[1]);
-                        assert!(
-                            store
-                                .gets
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .any(|event| event.path == probe_meta.location),
-                            "Verified entry from {item_count}-item LIST (preseed={preseed_listed_first}) must query store for missing attributes even when warm"
-                        );
+                    let asked = store.gets.lock().unwrap();
+                    let path = &probe_meta.location;
+                    let listed_hint = probe_idx != 1;
+                    assert_eq!(provenance.is_listed_path(path, &probe_etag), listed_hint);
+                    let expected = if listed_hint {
+                        Attributes::new()
                     } else {
-                        assert!(provenance.is_listed_path(&probe_meta.location, &probe_etag));
-                        assert_eq!(
-                            provenance.get_path(&listed[1].location),
-                            ObjectProvenance::Absent
-                        );
-                        assert!(
-                            store.gets.lock().unwrap().is_empty(),
-                            "Listed entry on item {} after {item_count}-item LIST (preseed={preseed_listed_first}) must serve from write-through cache without querying store",
-                            probe_idx + 1
-                        );
-                        assert!(got.attributes.is_empty());
+                        expected_attrs[1].clone()
+                    };
+                    assert_eq!(got.attributes, expected);
+                    if listed_hint {
+                        assert!(asked.is_empty());
+                    } else {
+                        assert!(asked.iter().any(|event| event.path == *path));
                     }
                 });
             }
@@ -1861,6 +1927,7 @@ fn retired_versions_stay_retired_across_graceful_and_drop_restarts_and_cancellat
     for graceful_shutdown in [true, false] {
         let shape = CacheShape {
             memory_blocks: 2,
+            disk_write_through: true,
             disk_blocks: Some(4),
             write_through_limit: Some(64 << 20),
             max_tracked_paths: Some(2),
@@ -1872,92 +1939,47 @@ fn retired_versions_stay_retired_across_graceful_and_drop_restarts_and_cancellat
         };
 
         block_on(async {
-            // Warm V0 into memory and disk, then overwrite with V1 and delete Second.
-            cached
-                .apply(&Step::Read(Read::Get {
-                    name: ObjectName::First,
-                    range: ReadRange::Whole,
-                    head: false,
-                    condition: None,
-                }))
-                .await;
-            cached
-                .apply(&Step::Read(Read::Get {
-                    name: ObjectName::Second,
-                    range: ReadRange::Whole,
-                    head: false,
-                    condition: None,
-                }))
-                .await;
-            cached
-                .apply(&Step::Write(Write::Put {
-                    name: ObjectName::First,
-                    size,
-                    mode: WriteMode::Overwrite,
-                }))
-                .await;
-            cached
-                .apply(&Step::Write(Write::Delete {
-                    name: ObjectName::Second,
-                }))
-                .await;
-
-            // Exercise mid-poll cancellations on reads and writes before restart.
-            for polls in 0..=3 {
+            let name = ObjectName::First;
+            for key in [name, ObjectName::Second] {
                 cached
-                    .apply(&Step::Cancel(CancelOp {
-                        target: CancelTarget::Get {
-                            name: ObjectName::First,
-                            range: ReadRange::Whole,
-                            head: false,
-                            condition: None,
-                        },
-                        polls,
-                    }))
-                    .await;
-                cached
-                    .apply(&Step::Cancel(CancelOp {
-                        target: CancelTarget::PutMultipart {
-                            name: ObjectName::First,
-                            parts: vec![ByteCount {
-                                blocks: 0,
-                                extra: PAGE_SIZE,
-                            }],
-                        },
-                        polls,
-                    }))
+                    .compare_get(key, ReadRange::Whole, false, None, None)
                     .await;
             }
-
-            // Restart (both `shutdown().await` and `Drop`) and verify superseded pre-restart
-            // versions (First V0, Second V0, and First V1 retired when polls=3 committed) remain
-            // in `retired_versions` and never resurrect from persistence replay.
+            cached
+                .write(&Write::Put {
+                    name,
+                    size,
+                    mode: WriteMode::Overwrite,
+                })
+                .await;
+            cached
+                .write(&Write::Delete {
+                    name: ObjectName::Second,
+                })
+                .await;
+            for polls in 0..=3 {
+                cached
+                    .compare_get(name, ReadRange::Whole, false, None, Some(polls))
+                    .await;
+                let parts = vec![ByteCount {
+                    blocks: 0,
+                    extra: PAGE_SIZE,
+                }];
+                let target = CancelTarget::PutMultipart { name, parts };
+                cached.cancel(&CancelOp { target, polls }).await;
+            }
             cached.apply(&Step::Restart { graceful_shutdown }).await;
             assert_eq!(cached.retired_versions.len(), 3);
             for name in ObjectName::ALL {
                 cached
-                    .apply(&Step::Read(Read::OpenListed {
+                    .compare(&Read::OpenListed {
                         name,
-                        superseded: true,
-                    }))
+                        hint: OpenListedHint::Superseded,
+                    })
                     .await;
             }
             for slot in 0..2 {
-                cached
-                    .apply(&Step::Read(Read::ExerciseHandle {
-                        slot,
-                        span: ByteSpan {
-                            start: ByteCount {
-                                blocks: 0,
-                                extra: 0,
-                            },
-                            len: ByteCount {
-                                blocks: 0,
-                                extra: 100,
-                            },
-                        },
-                    }))
-                    .await;
+                cached.exercise_handle(slot, 0..100).await;
             }
         });
         cached.assert_at_rest();
