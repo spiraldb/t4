@@ -1627,3 +1627,229 @@ fn arbtest_queue_admission_and_delivery() {
         Ok(())
     });
 }
+
+#[cfg(not(loom))]
+#[test]
+fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
+    const CAP: u64 = 384;
+    const LIMIT: u64 = 352;
+
+    struct Request {
+        file: u64,
+        bytes: Range<u64>,
+        requests: NonZeroU8,
+        late: Option<Duration>,
+    }
+
+    arbtest::arbtest(|u| {
+        let files = u.int_in_range(2..=3)?;
+        let base = if u.arbitrary()? { u64::MAX - CAP } else { 0 };
+        let fragmented_delivery = u.arbitrary::<bool>()?;
+        let pieces = u.int_in_range(260usize..=300)?;
+        let abandon = u.choose_index(5)? == 0;
+        let timed = u.arbitrary::<bool>()?;
+        let racing = u.arbitrary::<bool>()?;
+        let mut requests = Vec::new();
+        // Start in the middle so the queue must use both indexes.
+        for range in [304..313, 0..304, 313..325] {
+            requests.push(Request {
+                file: 1,
+                bytes: base + range.start..base + range.end,
+                requests: ONE,
+                late: racing.then_some(Duration::from_millis(*u.choose(&[0, 1, 5, 25])?)),
+            });
+        }
+        // Keep the next sender queued across the first recovery window.
+        requests.push(Request {
+            file: 2,
+            bytes: 0..CAP,
+            requests: ONE,
+            late: None,
+        });
+        for _ in 0..u.int_in_range(3..=12)? {
+            let offset = *u.choose(&[10, 15, 20, 32, 44, 74])?;
+            let len = *u.choose(&[0, 5, 9, 12, 30, 49])?;
+            requests.push(Request {
+                file: u.int_in_range(1..=files)?,
+                bytes: base + offset..base + offset + len,
+                requests: NonZeroU8::new(u.int_in_range(1..=4)?).unwrap(),
+                late: u
+                    .choose(&[None, Some(0), Some(1), Some(5), Some(25)])?
+                    .map(Duration::from_millis),
+            });
+        }
+        let cancel = u.int_in_range(4..=requests.len() - 1)?;
+        let cancel_admitted = u.arbitrary::<bool>()?;
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let queue = Arc::new(GetQueue::new(
+                NonZeroU64::new(CAP).unwrap(),
+                LIMIT,
+                true,
+                true,
+            ));
+            let blocker = at_once(&queue, file(1), 0..CAP);
+            let gate = Arc::new(Mutex::new(false));
+            let alarm = gate.clone();
+            let sleep: Sleep = Arc::new(move |_| {
+                let alarm = alarm.clone();
+                Box::pin(poll_fn(move |_| {
+                    if *alarm.lock().unwrap() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }))
+            });
+            let wait = timed.then_some((Duration::from_millis(5), &sleep));
+            let mut pending: Vec<_> = requests
+                .iter()
+                .map(|r| {
+                    let mut turn = queue
+                        .try_turn(
+                            file(r.file),
+                            r.bytes.clone(),
+                            r.requests,
+                            r.late,
+                            true,
+                            wait,
+                        )
+                        .boxed();
+                    assert!(polled(&mut turn).is_none());
+                    (r, turn)
+                })
+                .collect();
+            drop(pending.remove(cancel));
+            if timed {
+                *gate.lock().unwrap() = true;
+                assert!(polled(&mut pending[3].1).is_none());
+                // The old timer must not freeze the group that just took the permit.
+                assert!(polled(&mut pending[4].1).is_none());
+                assert_eq!((queue.in_flight(), queue.stalled_in_flight()), (325, CAP));
+                *gate.lock().unwrap() = false;
+            }
+            drop(blocker);
+            let mut first = true;
+            while !pending.is_empty() {
+                let mut senders = Vec::new();
+                let mut members = Vec::new();
+                pending.retain_mut(|(req, turn)| {
+                    match polled(turn) {
+                        None => return true,
+                        Some(Ok(GetTurn::Joined(get))) => members.push((*req, get)),
+                        Some(Ok(GetTurn::Send {
+                            place,
+                            joined,
+                            late_race,
+                        })) => senders.push((*req, place, joined, late_race)),
+                        Some(Err(error)) => panic!("{error}"),
+                    }
+                    false
+                });
+                assert!(!senders.is_empty());
+                for (sender, place, mut parts, delay) in senders {
+                    let start = parts.start().unwrap_or(sender.bytes.start);
+                    let len = sender.bytes.end - start;
+                    if first {
+                        assert_eq!((start, len), (base, 325));
+                        // A ready sleep must yield after a single recovery attempt.
+                        let calls = Arc::new(Mutex::new(0));
+                        let arms = calls.clone();
+                        let immediate: Sleep = Arc::new(move |_| {
+                            let mut count = arms.lock().unwrap();
+                            *count += 1;
+                            assert!(*count <= 2);
+                            Box::pin(std::future::ready(()))
+                        });
+                        let mut extra = queue
+                            .turn(
+                                file(2),
+                                0..CAP,
+                                ONE,
+                                true,
+                                Some((Duration::ZERO, &immediate)),
+                            )
+                            .boxed();
+                        assert!(polled(&mut extra).is_none());
+                        assert_eq!(*calls.lock().unwrap(), 2);
+                    }
+                    let mut cursor = start;
+                    let mut earliest = sender.late;
+                    let mut joined = Vec::new();
+                    for part in &parts.parts {
+                        let index = members
+                            .iter()
+                            .position(|(_, get)| Arc::ptr_eq(&get.handoff, &part.handoff))
+                            .unwrap();
+                        let (req, get) = members.swap_remove(index);
+                        assert_eq!(
+                            (req.file, req.late.is_some()),
+                            (sender.file, sender.late.is_some())
+                        );
+                        assert_eq!((req.requests, sender.requests), (ONE, ONE));
+                        assert_eq!(req.bytes, part.bytes);
+                        assert_eq!(req.bytes.start, cursor);
+                        cursor = req.bytes.end;
+                        assert!(len <= LIMIT.min(CAP));
+                        earliest = earliest.min(req.late);
+                        joined.push((req, get));
+                    }
+                    assert_eq!((cursor, earliest), (sender.bytes.start, delay));
+                    let payload = body(len);
+                    let mut sent = 0;
+                    let mut remainder = Vec::new();
+                    let chunks = if first && fragmented_delivery {
+                        pieces
+                    } else {
+                        1
+                    };
+                    for n in 1..=chunks {
+                        let end = if n == chunks { payload.len() } else { n };
+                        let mut piece = payload.slice(sent..end);
+                        parts.take_front(&mut piece);
+                        remainder.extend_from_slice(&piece);
+                        sent = end;
+                        if first && abandon && n == chunks / 2 {
+                            break;
+                        }
+                    }
+                    drop((parts, place));
+                    if first && cancel_admitted {
+                        // The next sender owns a full permit before it polls its stored turn.
+                        assert_eq!(queue.in_flight(), CAP);
+                        drop(pending.remove(0));
+                    }
+                    let suffix = (sender.bytes.start - start) as usize;
+                    assert_eq!(remainder, payload[suffix.min(sent)..sent]);
+                    for (req, get) in joined {
+                        let range =
+                            (req.bytes.start - start) as usize..(req.bytes.end - start) as usize;
+                        let delivered = get.bytes().now_or_never().unwrap();
+                        if range.end > sent {
+                            assert!(delivered.is_none());
+                        } else {
+                            let bytes = delivered.unwrap();
+                            if first && fragmented_delivery && range.start == 0 {
+                                assert_eq!(bytes.len(), 1);
+                            }
+                            assert_eq!(concatenated(bytes), payload.slice(range));
+                        }
+                    }
+                    first = false;
+                }
+                assert!(members.is_empty());
+            }
+            assert_eq!(
+                (
+                    queue.in_flight(),
+                    queue.stalled_in_flight(),
+                    queue.waiting()
+                ),
+                (0, 0, 0)
+            );
+        });
+        Ok(())
+    })
+    .size_min(96)
+    .budget_ms(150)
+    .run();
+}
