@@ -20,7 +20,12 @@ struct ReplayTranscript {
 impl ReplayTranscript {
     const OPS_PER_SEED: usize = 48;
 
-    fn run(seed: u64, ops: &[u8], entries: &[(String, Option<String>, Bytes)]) -> Self {
+    fn run(
+        seed: u64,
+        observe_sim: bool,
+        ops: &[u8],
+        entries: &[(String, Option<String>, Bytes)],
+    ) -> Self {
         const VERSIONS: [&str; 2] = ["v1", "v2"];
         const PATH_COUNT: usize = 4;
         const BLOCKS_PER_FILE: u64 = 3;
@@ -32,27 +37,47 @@ impl ReplayTranscript {
         let paths: Vec<String> = (0..PATH_COUNT).map(|i| format!("obj_{i}")).collect();
         let store = ReferenceStore::new(entries.iter().cloned());
 
-        // 1 memory block + 4 disk chunks (2 drives x 2 chunks) < 12 blocks per version,
-        // so reads force disk eviction, chunk reuse, and persistence log churn/compaction.
+        let memory_blocks = 1 + seed % 2;
+        let bounded = seed % 4 == 1;
+        let handles_for = |cache: &RemoteCache| {
+            paths
+                .iter()
+                .map(|path| VERSIONS.map(|tag| cache.open(path, Some(tag.into()), file_len as u64)))
+                .collect::<Vec<_>>()
+        };
         let build = || {
-            RemoteCache::builder(store.clone())
-                .with_memory_capacity(BLOCK)
+            let builder = RemoteCache::builder(store.clone())
+                .with_memory_capacity(memory_blocks * BLOCK)
                 .with_disk_file("nvme0.cache", 2 * BLOCK)
                 .with_disk_file("nvme1.cache", 2 * BLOCK)
                 .with_log_file("t4.log")
-                .with_simulation(&sim)
-                .build()
-                .unwrap()
+                .with_simulation(&sim);
+            let builder = if bounded {
+                builder.with_max_tracked_paths(2)
+            } else {
+                builder
+            };
+            let cache = builder.build().unwrap();
+            assert!(matches!(
+                RemoteCache::builder(store.clone())
+                    .with_memory_capacity(BLOCK)
+                    .with_disk_file("nvme1.cache", 2 * BLOCK)
+                    .with_simulation(&sim)
+                    .build(),
+                Err(Error::Busy)
+            ));
+            cache
         };
 
         let exec = LocalExecutor::new(sim.clone());
         let mut cache = build();
+        let mut handles = handles_for(&cache);
         let mut active_version = [0usize; PATH_COUNT];
         let mut reads = Vec::new();
         let mut wake_orders = Vec::new();
         let mut v2_reads = 0usize;
 
-        let mut verify_read = |cache: &RemoteCache,
+        let mut verify_read = |handles: &[[t4::RemoteFile; 2]],
                                path_idx: usize,
                                ver_idx: usize,
                                block_idx: u64,
@@ -67,7 +92,10 @@ impl ReplayTranscript {
             let offset = block_idx * BLOCK + u64::from(op % 37) * 64;
             let len = 512 + u64::from(op % 13) * 512;
             let range = offset..(offset + len).min(file_len as u64);
-            let handle = cache.open(path, Some(version.to_owned()), file_len as u64);
+            let handle = &handles[path_idx][ver_idx];
+            if let Some(bytes) = handle.try_read_memory(range.clone()) {
+                assert_eq!(bytes, store.expected(path, Some(version), range.clone()));
+            }
             let expected = store.expected(path, Some(version), range.clone());
             let (mut batch_reads, wakes) = exec
                 .drive_all_recording(vec![Box::pin(async move {
@@ -79,13 +107,12 @@ impl ReplayTranscript {
             wake_orders.push(wakes);
         };
 
-        // Deterministic 6-block warm-up on the 1-RAM + 4-disk cache: flushing 5 evicted blocks
-        // onto 4 disk chunks within one uninterrupted cache lifetime requires live disk eviction.
-        for idx in 0..6usize {
+        // Force reuse of a disk chunk even with two memory slots.
+        for idx in 0..5 + memory_blocks as usize {
             let path_idx = idx / BLOCKS_PER_FILE as usize;
             let block_idx = (idx % BLOCKS_PER_FILE as usize) as u64;
             verify_read(
-                &cache,
+                &handles,
                 path_idx,
                 0,
                 block_idx,
@@ -97,14 +124,16 @@ impl ReplayTranscript {
         }
         let warmup_eviction_bytes = sim.io_stats().bytes_written();
 
-        // Block five left RAM for disk when block six arrived. Check it before any
+        // Block five resides on disk in both configurations. Check it before any
         // injected fault can invalidate the log or force a remote retry.
+        drop(handles);
         exec.drive(cache.shutdown()).expect("warm-up shutdown");
         drop(cache);
         let gets = store.gets();
         let disk_reads = sim.io_stats().chunk_reads();
         cache = build();
-        verify_read(&cache, 1, 0, 1, 4, &mut reads, &mut wake_orders);
+        handles = handles_for(&cache);
+        verify_read(&handles, 1, 0, 1, 4, &mut reads, &mut wake_orders);
         assert_eq!(
             store.gets(),
             gets,
@@ -112,6 +141,111 @@ impl ReplayTranscript {
         );
         assert!(sim.io_stats().chunk_reads() > disk_reads);
 
+        // Verify torn-tail replay preserves the committed prefix across both 12-byte record
+        // header cuts and record body cuts rather than falling back to a cold start.
+        let committed_base_len = sim.file_size("t4.log").unwrap();
+        for idx in 0..1 + memory_blocks as usize {
+            verify_read(
+                &handles,
+                2 + (idx / 2),
+                1,
+                (idx % 2) as u64,
+                7,
+                &mut reads,
+                &mut wake_orders,
+            );
+        }
+        // Step the writer once so `flush_batch_paths` appends the record while its chunk writes
+        // stay pending in flight (before overwriting any committed chunk on disk).
+        assert!(sim.step());
+        assert!(sim.pending_io_count() > 0);
+        let grown_len = sim.file_size("t4.log").unwrap();
+        assert!(grown_len > committed_base_len);
+        let tail_bytes = grown_len - committed_base_len;
+        let cut = if seed.is_multiple_of(2) {
+            // Cut inside the 12-byte record header (`len + body crc + header crc`).
+            tail_bytes.saturating_sub(5).max(1)
+        } else {
+            // Cut inside the record payload body.
+            1.min(tail_bytes)
+        };
+        drop(handles);
+        sim.truncate_file("t4.log", grown_len - cut).unwrap();
+        sim.crash_process();
+        drop(cache);
+        cache = build();
+        handles = handles_for(&cache);
+        let gets_before_prefix = store.gets();
+        let reads_before_prefix = sim.io_stats().chunk_reads();
+        verify_read(&handles, 1, 0, 1, 4, &mut reads, &mut wake_orders);
+        assert_eq!(
+            store.gets(),
+            gets_before_prefix,
+            "torn tail discarded committed prefix on disk"
+        );
+        assert_eq!(sim.io_stats().chunk_reads(), reads_before_prefix + 1);
+
+        if bounded {
+            let evict_live_paths = |cache: &RemoteCache| {
+                for probe in ["probe_a", "probe_b"] {
+                    exec.drive(cache.admit_committed(
+                        probe,
+                        Some("v1".into()),
+                        [Bytes::from_static(b"x")],
+                    ));
+                }
+                // Free one slot so the next miss cannot displace the disk block under test.
+                exec.drive(cache.admit_committed("probe_a", Some("empty".into()), []));
+            };
+            evict_live_paths(&cache);
+            // The ETag matches, but the size mismatch must prevent disk adoption.
+            let shorter = cache.open(&paths[0], Some("v1".into()), file_len as u64 - 1);
+            assert!(shorter.try_read_memory(BLOCK..BLOCK + 512).is_none());
+            let before_shorter = store.gets();
+            let disk_reads_before_shorter = sim.io_stats().chunk_reads();
+            assert_eq!(
+                exec.drive(shorter.read(BLOCK..BLOCK + 512, None)).unwrap(),
+                store.expected(&paths[0], Some("v1"), BLOCK..BLOCK + 512)
+            );
+            assert_eq!(store.gets(), before_shorter + 1);
+            assert_eq!(sim.io_stats().chunk_reads(), disk_reads_before_shorter);
+            sim.run_until_idle();
+            drop(shorter);
+            exec.drive(cache.shutdown()).unwrap();
+            drop(handles);
+            drop(cache);
+
+            // The shorter version must retire the original block across a restart.
+            cache = build();
+            handles = handles_for(&cache);
+            // Replay also restores live entries. Force both lookups through base_paths again.
+            evict_live_paths(&cache);
+            let before_retired = store.gets();
+            let disk_reads_retired = sim.io_stats().chunk_reads();
+            verify_read(&handles, 0, 0, 1, 4, &mut reads, &mut wake_orders);
+            assert_eq!(store.gets(), before_retired + 1);
+            assert_eq!(sim.io_stats().chunk_reads(), disk_reads_retired);
+
+            // The other path must still adopt its block from disk.
+            let before = store.gets();
+            let disk_reads = sim.io_stats().chunk_reads();
+            verify_read(&handles, 1, 0, 1, 4, &mut reads, &mut wake_orders);
+            assert_eq!(store.gets(), before);
+            assert_eq!(sim.io_stats().chunk_reads(), disk_reads + 1);
+        }
+
+        // Retire a persisted version, then reopen while the old cache still owns handles.
+        verify_read(&handles, 1, 1, 1, 4, &mut reads, &mut wake_orders);
+        assert!(handles[1][0].try_read_memory(BLOCK..BLOCK + 512).is_none());
+        sim.run_until_idle();
+        sim.crash_process();
+        let mut dead_caches = vec![(1, cache)];
+        cache = build();
+        handles = handles_for(&cache);
+        let gets = store.gets();
+        verify_read(&handles, 1, 0, 1, 4, &mut reads, &mut wake_orders);
+        assert_eq!(store.gets(), gets + 1);
+        let mut base_size = sim.file_size("t4.log").unwrap();
         // Each queued fault affects one append. Unused faults survive a crash
         // or reboot, so use the absolute append index across cache lifetimes.
         let mut faults = Vec::<u64>::new();
@@ -124,13 +258,21 @@ impl ReplayTranscript {
                 result.expect("clean shutdown");
             }
         };
-        for &op in ops {
+        for (step, &op) in ops.iter().enumerate() {
+            dead_caches.retain(|(until, _)| *until > step);
+            if observe_sim {
+                let _ = (
+                    sim.pending_io_count(),
+                    sim.has_pending_work(),
+                    format!("{sim:?}"),
+                );
+            }
             match op % 14 {
                 0..=3 => {
                     let path_idx = (op as usize) % PATH_COUNT;
                     let block_idx = u64::from((op >> 2) % BLOCKS_PER_FILE as u8);
                     verify_read(
-                        &cache,
+                        &handles,
                         path_idx,
                         active_version[path_idx],
                         block_idx,
@@ -154,7 +296,7 @@ impl ReplayTranscript {
                         let path = &paths[path_idx];
                         let range = offset..(offset + len).min(file_len as u64);
                         expected_slices.push(store.expected(path, Some(version), range.clone()));
-                        let handle = cache.open(path, Some(version.to_owned()), file_len as u64);
+                        let handle = handles[path_idx][active_version[path_idx]].clone();
                         futs.push(Box::pin(
                             async move { handle.read(range, None).await.unwrap() },
                         ));
@@ -168,10 +310,13 @@ impl ReplayTranscript {
                     // Flip a path to its other ETag version and read it to exercise stale-version
                     // retirement and compaction/replay interactions.
                     let path_idx = (op as usize / 14) % PATH_COUNT;
+                    let old = &handles[path_idx][active_version[path_idx]];
+                    let _ = old.try_read_memory(0..512);
+                    let clone = old.clone();
                     active_version[path_idx] ^= 1;
                     let block_idx = u64::from((op >> 3) % BLOCKS_PER_FILE as u8);
                     verify_read(
-                        &cache,
+                        &handles,
                         path_idx,
                         active_version[path_idx],
                         block_idx,
@@ -179,6 +324,14 @@ impl ReplayTranscript {
                         &mut reads,
                         &mut wake_orders,
                     );
+                    for old in [old, &clone] {
+                        for block in 0..BLOCKS_PER_FILE {
+                            assert!(
+                                old.try_read_memory(block * BLOCK..block * BLOCK + 512)
+                                    .is_none()
+                            );
+                        }
+                    }
                 }
                 7 => {
                     // Inject a one-shot chunk read fault (EIO or short read).
@@ -209,25 +362,37 @@ impl ReplayTranscript {
                 restart => {
                     // Clean shutdown, process crash and host reboot each exercise
                     // a different block after the cache returns.
-                    match restart {
-                        11 => shutdown(&cache, faults.first().copied()),
-                        12 => {
-                            let _ = sim.step();
+                    drop(handles);
+                    if restart == 11 {
+                        dead_caches.clear();
+                        shutdown(&cache, faults.first().copied());
+                        drop(cache);
+                    } else {
+                        let before_step = sim.file_size("t4.log").unwrap();
+                        let _ = sim.step();
+                        let size = sim.file_size("t4.log").unwrap();
+                        if (op / 14).is_multiple_of(3) && size > before_step.max(base_size) {
+                            // Tear only the record appended by `sim.step()`, before its pending
+                            // chunk writes complete on disk.
+                            let cut = (1 + u64::from(op % 16)).min(size - before_step);
+                            sim.truncate_file("t4.log", size - cut).unwrap();
                             sim.crash_process();
+                        } else if restart == 12 {
+                            sim.crash_process();
+                        } else {
+                            sim.reboot_host();
                         }
-                        _ => sim.reboot_host(),
+                        dead_caches.push((step + 2 + usize::from(op % 3), cache));
                     }
                     faults.retain(|&at| at >= sim.io_stats().log_appends());
-                    if restart == 11 {
-                        drop(cache);
-                        cache = build();
-                    } else {
-                        // Reopen before the dead process drops its handles.
-                        cache = build();
-                    }
+                    cache = build();
+                    base_size = sim.file_size("t4.log").unwrap();
+                    #[cfg(feature = "__fuzz")]
+                    cache.check_at_rest().unwrap();
+                    handles = handles_for(&cache);
                     let path_idx = (op as usize / 14) % PATH_COUNT;
                     verify_read(
-                        &cache,
+                        &handles,
                         path_idx,
                         active_version[path_idx],
                         u64::from(restart - 11),
@@ -239,15 +404,17 @@ impl ReplayTranscript {
             }
         }
 
+        drop((handles, dead_caches));
         // Final shutdown + restart pass verifying every active path/version remains readable.
         shutdown(&cache, faults.first().copied());
         drop(cache);
         faults.retain(|&at| at >= sim.io_stats().log_appends());
         let verified = build();
+        let handles = handles_for(&verified);
         for (path_idx, &ver_idx) in active_version.iter().enumerate() {
             for block_idx in 0..BLOCKS_PER_FILE {
                 verify_read(
-                    &verified,
+                    &handles,
                     path_idx,
                     ver_idx,
                     block_idx,
@@ -258,7 +425,7 @@ impl ReplayTranscript {
             }
         }
         shutdown(&verified, faults.first().copied());
-        drop(verified);
+        drop((handles, verified));
         let _ = sim.run_until_idle();
 
         let stats = sim.io_stats();
@@ -312,15 +479,15 @@ fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
     for (idx, &seed) in seeds.iter().enumerate() {
         DstSeedRange::announce(seed);
         let ops = PatternBuilder::ops(seed, ReplayTranscript::OPS_PER_SEED);
-        let first = ReplayTranscript::run(seed, &ops, &entries);
+        let first = ReplayTranscript::run(seed, false, &ops, &entries);
         if idx < SEEDS.len() {
-            let second = ReplayTranscript::run(seed, &ops, &entries);
+            let second = ReplayTranscript::run(seed, true, &ops, &entries);
             assert_eq!(first, second, "seed {seed} produced divergent replay");
         }
         // More than four blocks of writes prove that the warm-up reused disk space.
         assert!(
             first.sweep_bytes_written > 4 * BLOCK,
-            "seed {seed} uninterrupted 6-block sweep must evict and reuse 4-chunk disk (wrote {} bytes)",
+            "seed {seed} uninterrupted sweep must evict and reuse 4-chunk disk (wrote {} bytes)",
             first.sweep_bytes_written
         );
         total_chunk_writes += first.chunk_writes;

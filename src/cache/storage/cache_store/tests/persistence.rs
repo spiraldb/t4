@@ -1,4 +1,5 @@
 use super::*;
+use shuttle::rand::Rng;
 
 #[cfg(all(unix, feature = "object-store"))]
 #[test]
@@ -771,6 +772,287 @@ fn foreground_promotion_and_retirement_survive_online_compaction() {
         let (bytes, fetches) = read_through(&warm, &live, &[3; 64], 0..64);
         assert!(fetches.is_empty());
         assert_eq!(bytes, [3; 64]);
+        warm.check_at_rest().unwrap();
+    });
+}
+
+impl TruncationFixture {
+    fn open_with_optional_log(&self, logged: bool) -> (Arc<ObjectCache>, Arc<TestPolicy>) {
+        if logged {
+            let (cache, policy) = self.open_with_max_log_bytes(2, 512, Admit::Disk);
+            return (Arc::new(cache), policy);
+        }
+        let queue_depth = NonZeroU32::new(8).unwrap();
+        let disk = CacheFiles::in_memory(queue_depth, NonZeroU32::MIN, self.disk_chunks).unwrap();
+        let policy = Arc::new(TestPolicy::new());
+        policy.set_admit(Admit::Disk);
+        let cache = ObjectCache::open(
+            NonZeroU32::new(2).unwrap(),
+            Some(disk),
+            Arc::clone(&policy) as Arc<dyn PlacementPolicy>,
+            self.max_paths,
+            crate::io::time::Clock::default(),
+            #[cfg(feature = "simulation")]
+            None,
+        )
+        .unwrap();
+        (Arc::new(cache), policy)
+    }
+}
+
+type Racer = Box<dyn FnOnce(&ObjectCache) + Send>;
+
+struct CacheRace;
+
+impl CacheRace {
+    fn run<const N: usize>(cache: &Arc<ObjectCache>, racers: [Racer; N]) {
+        let start = Arc::new(crate::io::sync::Barrier::new(N));
+        let threads = racers.map(|racer| {
+            let (cache, start) = (Arc::clone(cache), Arc::clone(&start));
+            crate::io::sync::thread::spawn(move || {
+                start.wait();
+                racer(&cache);
+            })
+        });
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
+    fn hinted(logged: bool, forget: bool) {
+        const SIZE: u64 = MIB + 64;
+        let data = Arc::new(file_bytes(SIZE));
+        crate::io::test_schedule::TestSchedule::iterations(200, move || {
+            let mut fixture = TruncationFixture::new(4);
+            fixture.max_paths = Some(NonZeroUsize::MIN);
+            let (cache, policy) = fixture.open_with_optional_log(logged);
+            // The disk block keeps the version in the log. The memory block serves hinted reads.
+            let hot = cache.resolve(b"hot", Some("v1"), SIZE).unwrap();
+            read_through(&cache, &hot, &data, MIB..SIZE);
+            policy.set_admit(Admit::Memory);
+            read_through(&cache, &hot, &data, 0..MIB);
+            policy.set_admit(Admit::Disk);
+            let original = hot.version();
+            let hint = Arc::new(index::VersionHint::new());
+            let read_hot = |cache: &ObjectCache, hint: &index::VersionHint, data: &[u8]| {
+                let bytes = cache.try_read_memory(b"hot", "v1", SIZE, 5..40, Some(hint));
+                if let Some(bytes) = &bytes {
+                    assert_eq!(bytes, &data[5..40]);
+                }
+                bytes.is_some()
+            };
+            assert!(read_hot(&cache, &hint, &data));
+
+            let (racer_hint, racer_data) = (Arc::clone(&hint), Arc::clone(&data));
+            let log = Path::new("cache.log");
+            let before = logged.then(|| fixture.file_system.file_identity(log).unwrap());
+            let racers: [Racer; 2] = [
+                Box::new(move |cache| {
+                    let mut lost = false;
+                    for _ in 0..2 {
+                        read_hot(cache, &racer_hint, &racer_data);
+                        let found = cache.resolve(b"hot", Some("v1"), SIZE).unwrap();
+                        let is_original = found.version() == original;
+                        assert!(!(lost && is_original), "a lost version came back");
+                        lost |= !is_original;
+                    }
+                    assert!(!lost || forget || !logged, "the log lost a version");
+                    read_hot(cache, &racer_hint, &racer_data);
+                }),
+                Box::new(|cache| {
+                    // One record with this tag takes the log past its limit.
+                    let tag = "x".repeat(512);
+                    // Each of the two concurrent resolutions can evict this path once.
+                    for _ in 0..3 {
+                        let large = cache.resolve(b"large", Some(&tag), 64).unwrap();
+                        read_through(cache, &large, &[3; 64], 0..64);
+                        if location(cache, &large, 0).is_some() {
+                            break;
+                        }
+                    }
+                    cache.resolve(b"other", Some("v1"), 64).unwrap();
+                }),
+            ];
+            if forget {
+                let [reader, churn] = racers;
+                Self::run(
+                    &cache,
+                    [
+                        reader,
+                        churn,
+                        Box::new(|cache| cache.forget_path(b"hot", PathRetirement::All)),
+                    ],
+                );
+                assert!(!read_hot(&cache, &hint, &data));
+                policy.set_admit(Admit::Memory);
+                for path in [b"x", b"y"] {
+                    let file = cache.resolve(path, Some("v1"), 64).unwrap();
+                    read_through(&cache, &file, &[0xff; 64], 0..64);
+                    memory_chunk(&cache, &file, 0);
+                }
+                assert!(!read_hot(&cache, &hint, &data));
+            } else {
+                Self::run(&cache, racers);
+            }
+            if let Some(before) = before {
+                cache.wait_for_disk_writes();
+                assert_ne!(before, fixture.file_system.file_identity(log).unwrap());
+            }
+            let current = cache.resolve(b"hot", Some("v1"), SIZE).unwrap();
+            if forget {
+                assert_ne!(current.version(), original);
+                assert!(!read_hot(&cache, &hint, &data));
+            }
+            if logged {
+                let kept = [0, 1].map(|index| location(&cache, &hot, index).is_some());
+                assert_eq!(kept, [!forget; 2]);
+                if !forget {
+                    assert_eq!(current.version(), original);
+                    assert!(read_hot(&cache, &hint, &data));
+                    let (bytes, fetches) = read_through(&cache, &current, &data, MIB..SIZE);
+                    assert!(fetches.is_empty() && bytes == data[MIB as usize..]);
+                }
+            }
+            cache.check_at_rest().unwrap();
+        });
+    }
+
+    fn batch(logged: bool) {
+        const SIZE: u64 = 2 * MIB;
+        let data = Arc::new(file_bytes(SIZE));
+        crate::io::test_schedule::TestSchedule::iterations(200, move || {
+            let (cache, policy) = TruncationFixture::new(4).open_with_optional_log(logged);
+            let gone = cache.resolve(b"gone", Some("v1"), SIZE).unwrap();
+            let kept = cache.resolve(b"kept", Some("v1"), SIZE).unwrap();
+            policy.set_admit(Admit::Memory);
+            for file in [&gone, &kept] {
+                read_through(&cache, file, &data, 0..MIB);
+            }
+            let victims = policy.pick_memory_victims(2);
+            assert_eq!(victims.len(), 2);
+            let landed = [gone, kept].map(|file| {
+                let index = 1;
+                let mut pages =
+                    crate::cache::read_output::ReadOutput::new_zeroed_padding(0..MIB).unwrap();
+                let start = index as usize * MIB as usize;
+                pages.copy_in(0, &data[start..start + MIB as usize]);
+                let landed = disk_writer::LandedBlock::new(key(&file, index), pages, None).unwrap();
+                disk_writer::PendingWrite::Landed(landed)
+            });
+
+            Self::run(
+                &cache,
+                [
+                    Box::new(move |cache| {
+                        let batch = victims
+                            .into_iter()
+                            .zip([gone, kept])
+                            .map(|(victim, file)| {
+                                disk_writer::PendingWrite::Victim(
+                                    cache
+                                        .tiers
+                                        .memory_placement()
+                                        .victim(victim.chunk(), key(&file, 0)),
+                                )
+                            })
+                            .chain(landed)
+                            .collect();
+                        block_on(cache.tiers.write_disk_batch(batch));
+                    }),
+                    Box::new(|cache| cache.forget_path(b"gone", PathRetirement::All)),
+                ],
+            );
+
+            let files = &cache.tiers.disk().files;
+            assert_eq!(files.free_chunk_count(), 2);
+            for index in 0..2 {
+                assert_eq!(location(&cache, &gone, index), None);
+                disk_chunk(&cache, &kept, index);
+            }
+            if logged {
+                files.flush_log();
+                let base = files.replay_log().unwrap();
+                let versions: Vec<_> = base.versions().iter().map(|v| v.version()).collect();
+                assert_eq!(versions, [kept.version()]);
+            }
+            policy.set_disk_hit(DiskHit::Stay);
+            let (bytes, fetches) = read_through(&cache, &kept, &data, 0..SIZE);
+            assert!(fetches.is_empty() && bytes == **data);
+            cache.check_at_rest().unwrap();
+        });
+    }
+}
+
+#[test]
+fn hinted_reads_race_fifo_eviction_and_compaction() {
+    CacheRace::hinted(true, false);
+}
+
+#[test]
+fn hinted_reads_race_retirement_and_compaction() {
+    CacheRace::hinted(true, true);
+}
+
+#[test]
+fn hinted_reads_race_unlogged_retirement() {
+    CacheRace::hinted(false, true);
+}
+
+#[test]
+fn mixed_batch_races_logged_retirement() {
+    CacheRace::batch(true);
+}
+
+#[test]
+fn mixed_batch_races_unlogged_retirement() {
+    CacheRace::batch(false);
+}
+
+#[test]
+fn promotion_races_fifo_eviction_without_leaving_a_logged_copy() {
+    crate::io::test_schedule::TestSchedule::iterations(200, || {
+        let mut fixture = TruncationFixture::new(3);
+        fixture.max_paths = Some(NonZeroUsize::MIN);
+        let (cache, policy) = fixture.open_with_optional_log(true);
+        let promoted = cache.resolve(b"promoted", Some("v1"), 64).unwrap();
+        read_through(&cache, &promoted, &[1; 64], 0..64);
+        disk_chunk(&cache, &promoted, 0);
+        policy.set_disk_hit(DiskHit::Promote);
+        policy.set_admit(Admit::Memory);
+
+        CacheRace::run(
+            &cache,
+            [
+                Box::new(move |cache| {
+                    let hit = read_through(cache, &promoted, &[1; 64], 0..64);
+                    assert_eq!(hit, (vec![1; 64], vec![]));
+                }),
+                Box::new(|cache| {
+                    // One block leaves room for the promoted block in memory. Two evict it.
+                    let blocks = shuttle::rand::thread_rng().gen_range(1..=2);
+                    for path in [b"b", b"c"].into_iter().take(blocks) {
+                        let file = cache.resolve(path, Some("v1"), 64).unwrap();
+                        let data = [path[0]; 64];
+                        assert_eq!(read_through(cache, &file, &data, 0..64).0, data);
+                    }
+                }),
+            ],
+        );
+        cache.check_at_rest().unwrap();
+
+        let id = promoted.version().id();
+        let on_disk = matches!(location(&cache, &promoted, 0), Some(Location::Disk(_)));
+        let files = &cache.tiers.disk().files;
+        files.flush_log();
+        let base = files.replay_log().unwrap();
+        let logged = base.versions().iter().any(|v| v.version().id() == id);
+        assert_eq!(logged, on_disk, "the log names exactly the blocks on disk");
+        drop(cache);
+
+        let (warm, _) = fixture.open_with_optional_log(true);
+        let promoted = warm.resolve(b"promoted", Some("v1"), 64).unwrap();
+        let (bytes, fetches) = read_through(&warm, &promoted, &[1; 64], 0..64);
+        assert_eq!((bytes, fetches.is_empty()), (vec![1; 64], on_disk));
         warm.check_at_rest().unwrap();
     });
 }

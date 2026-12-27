@@ -107,9 +107,21 @@ impl FuzzedLogBase {
         }
         assert!(owners.iter().all(Option::is_none));
         assert_eq!(blocks.entries().len(), count);
+
+        for cap in 1..base.versions().len().min(3) {
+            let bounded = PathTable::with_capacity(NonZeroUsize::new(cap).unwrap());
+            base.restore_paths(&bounded);
+            bounded.check_at_rest().unwrap();
+            let overflow = base.versions().len() - cap;
+            for (idx, entry) in base.versions().iter().enumerate() {
+                let expected = (idx >= overflow).then_some(entry.version().size());
+                assert_eq!(bounded.known_size(entry.path()), expected);
+            }
+        }
     }
 }
 
+#[derive(Debug)]
 pub enum FuzzedLogEntry {
     Path {
         id: u64,
@@ -132,6 +144,16 @@ pub struct FuzzedLogRecords {
     mutations: Vec<LogMutation>,
 }
 
+impl std::fmt::Debug for FuzzedLogRecords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FuzzedLogRecords")
+            .field("source", &self.source)
+            .field("mutation_count", &self.mutations.len())
+            .finish()
+    }
+}
+
+#[derive(Debug)]
 enum LogRecordSource {
     Raw(Vec<u8>),
     AfterHeader(Vec<u8>),
@@ -217,8 +239,7 @@ impl FuzzedLogRecords {
         self.check_with(dir, false);
     }
 
-    #[cfg(all(test, not(feature = "shuttle")))]
-    fn check_valid_multi_record(&self, dir: &Path) {
+    pub fn check_valid_multi_record(&self, dir: &Path) {
         self.check_with(dir, true);
     }
 
@@ -288,6 +309,7 @@ impl FuzzedLogRecords {
             return;
         };
 
+        let log = log.with_max_log_bytes(std::num::NonZeroU64::MIN);
         let (mut bytes, oracle) = match &self.source {
             LogRecordSource::Raw(raw) => (raw.clone(), None),
             LogRecordSource::AfterHeader(tail) => {
@@ -318,13 +340,17 @@ impl FuzzedLogRecords {
         };
 
         if require_valid_multi_record {
-            let count = oracle
-                .as_ref()
-                .and_then(|recorded| recorded.prefixes.valid_appended_records());
+            let recorded = oracle.as_ref().expect("structured multi-record oracle");
+            let count = recorded.prefixes.valid_appended_records();
             assert!(
                 count.is_some_and(|records| records >= 2),
                 "expected valid multi-record log before mutation, got {count:?}"
             );
+            let mut state = recorded
+                .final_state
+                .clone()
+                .expect("valid multi-record final state");
+            state.check_compaction(&log);
         }
 
         for mutation in &self.mutations {
@@ -364,11 +390,24 @@ impl FuzzedLogRecords {
             Some(&base),
             "{base:?} did not round-trip through rebase and replay"
         );
+        if !base.versions().is_empty() {
+            let state = LogOracle::from_base(Some(&base), Self::DISK_CHUNKS.get()).unwrap();
+            for capacity in 1..=base.versions().len().min(2) {
+                let paths = PathTable::with_capacity(NonZeroUsize::new(capacity).unwrap());
+                base.restore_paths(&paths);
+                let overflow = base.versions().len() - capacity;
+                for (idx, entry) in base.versions().iter().enumerate() {
+                    assert_eq!(paths.contains_id(entry.version().id()), idx >= overflow);
+                }
+                state.check_paths(&log, &paths);
+            }
+        }
         drop((log, file));
         Self::verify_cache_restore(dir, &base);
     }
 }
 
+#[derive(Clone)]
 struct LogOracle {
     next_id: u64,
     chunk_count: u32,
@@ -477,6 +516,143 @@ impl LogOracle {
         }
     }
 
+    fn check_paths(&self, log: &PersistenceLog, paths: &PathTable) {
+        use crate::cache::storage::PathRetirement;
+        let changes = log.changes();
+        for (path, id) in &self.paths {
+            let (tag, version) = &self.versions[id];
+            let size = version.size();
+            let wrong_tag = format!("{tag}#");
+            assert_eq!(changes.adopt_matching(paths, path, tag, size ^ 1), None);
+            assert_eq!(changes.adopt_matching(paths, path, &wrong_tag, size), None);
+            assert_eq!(
+                changes.adopt_matching(paths, path, tag, size),
+                Some(*version)
+            );
+            assert!(paths.contains_id(version.id()));
+            assert_eq!(paths.find(path, tag, size), Some(*version));
+
+            let collect = |scope: PathRetirement<'_>| {
+                let mut retired = Vec::new();
+                changes.collect_path_with(path, scope, |id| retired.push(id));
+                retired
+            };
+            assert_eq!(collect(PathRetirement::OnlyETag(tag)), [version.id()]);
+            assert!(collect(PathRetirement::OnlyETag(&wrong_tag)).is_empty());
+            assert!(collect(PathRetirement::ExceptETag(tag)).is_empty());
+            assert_eq!(
+                collect(PathRetirement::ExceptETag(&wrong_tag)),
+                [version.id()]
+            );
+            assert!(collect(PathRetirement::ExceptVersion { e_tag: tag, size }).is_empty());
+            assert_eq!(
+                collect(PathRetirement::ExceptVersion {
+                    e_tag: tag,
+                    size: size ^ 1,
+                }),
+                [version.id()]
+            );
+            assert_eq!(
+                collect(PathRetirement::ExceptVersion {
+                    e_tag: &wrong_tag,
+                    size,
+                }),
+                [version.id()]
+            );
+            assert_eq!(collect(PathRetirement::All), [version.id()]);
+        }
+        paths.check_at_rest().unwrap();
+    }
+
+    fn check_compaction(&mut self, log: &PersistenceLog) {
+        let paths = PathTable::with_capacity(NonZeroUsize::MIN);
+        let before = self.snapshot();
+        assert_eq!(log.replay().as_ref(), Some(&before));
+        before.restore_paths(&paths);
+        let bumped_next = (before.next_id() + 5).min(FileVersionId::LIMIT);
+        paths.resume_ids_at(bumped_next);
+        self.next_id = self.next_id.max(bumped_next);
+
+        // The base size sets a lower bound on the trigger, even with a one-byte cap.
+        if !log.compact_if_needed(&paths).unwrap() {
+            self.append_path_only(log, b"pad", "x".repeat(1024));
+            assert!(log.compact_if_needed(&paths).unwrap());
+        }
+        let compacted = self.snapshot();
+        assert_eq!(log.replay().as_ref(), Some(&compacted));
+        assert!(compacted.next_id() >= bumped_next);
+
+        // Verify live `base_paths` published by compaction BEFORE any rebase or new append.
+        *self = Self::from_base(Some(&compacted), self.chunk_count).unwrap();
+        let probe_paths = PathTable::with_capacity(NonZeroUsize::MIN);
+        self.check_paths(log, &probe_paths);
+
+        // Free an occupied chunk (or pick chunk 0 if empty), then overwrite an existing path
+        // (or `"extra"`) and attach the freed chunk so `logged_paths` shadows `base_paths` and
+        // `LogReplay::into_base` retains the post-compaction version.
+        let target_path = self
+            .paths
+            .keys()
+            .next()
+            .map_or_else(|| b"extra".to_vec(), |p| p.to_vec());
+        let reusable_chunk = if let Some((&chunk, &(id, _))) = self.chunks.first_key_value() {
+            let mut changes = log.changes();
+            changes.free(FileVersionId::new(id), ChunkId::new(chunk));
+            changes.flush().unwrap();
+            assert!(self.apply(&FuzzedLogEntry::Free { chunk }));
+            chunk
+        } else {
+            0
+        };
+        self.append_version_with_block(log, &target_path, "after".into(), reusable_chunk);
+        assert_eq!(log.replay(), Some(self.snapshot()));
+
+        // Verify live `logged_paths` shadowing `base_paths` without rebasing.
+        let live_paths = PathTable::with_capacity(NonZeroUsize::MIN);
+        self.check_paths(log, &live_paths);
+    }
+
+    fn append_path_only(&mut self, log: &PersistenceLog, path: &[u8], e_tag: String) {
+        let id = self.next_id;
+        let version = FileVersion::named(FileVersionId::new(id), BLOCK_SIZE_U64).unwrap();
+        let mut changes = log.changes();
+        changes.path(path, &e_tag, version);
+        changes.flush().unwrap();
+        assert!(self.apply(&FuzzedLogEntry::Path {
+            id,
+            size: BLOCK_SIZE_U64,
+            path: path.to_vec(),
+            e_tag,
+        }));
+    }
+
+    fn append_version_with_block(
+        &mut self,
+        log: &PersistenceLog,
+        path: &[u8],
+        e_tag: String,
+        chunk: u32,
+    ) {
+        let id = self.next_id;
+        let size = BLOCK_SIZE_U64 + 17;
+        let version = FileVersion::named(FileVersionId::new(id), size).unwrap();
+        let mut changes = log.changes();
+        changes.path(path, &e_tag, version);
+        changes.add(BlockKey::new(version.id(), 0), ChunkId::new(chunk));
+        changes.flush().unwrap();
+        assert!(self.apply(&FuzzedLogEntry::Path {
+            id,
+            size,
+            path: path.to_vec(),
+            e_tag,
+        }));
+        assert!(self.apply(&FuzzedLogEntry::Add {
+            version: id,
+            index: 0,
+            chunk,
+        }));
+    }
+
     fn snapshot(&self) -> LogBase {
         let versions = self
             .paths
@@ -509,6 +685,7 @@ impl LogOracle {
 struct StructuredOracle {
     original_bytes: Vec<u8>,
     prefixes: CommittedLogPrefixes,
+    final_state: Option<LogOracle>,
 }
 
 impl StructuredOracle {
@@ -590,6 +767,7 @@ impl StructuredOracle {
         Self {
             original_bytes,
             prefixes,
+            final_state: state,
         }
     }
 }
@@ -663,10 +841,9 @@ impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogEntry {
 }
 
 impl FuzzedLogRecords {
-    #[cfg(all(test, not(feature = "shuttle")))]
-    fn arbitrary_valid_multi_record(
-        u: &mut arbtest::arbitrary::Unstructured<'_>,
-    ) -> arbtest::arbitrary::Result<Self> {
+    pub fn arbitrary_valid_multi_record(
+        u: &mut arbitrary::Unstructured<'_>,
+    ) -> arbitrary::Result<Self> {
         const CHUNKS: u32 = 8;
         let mib = BLOCK_SIZE_U64;
         let mut next_id = u.int_in_range(0..=3)?;
@@ -678,19 +855,30 @@ impl FuzzedLogRecords {
                 if !u.arbitrary()? {
                     continue;
                 }
-                let free_chunk = occupied.iter().position(Option::is_none);
-                let Some(chunk) = free_chunk else { break };
                 let id = next_id;
+                let blocks_in_file = u.int_in_range(1..=5)?;
+                let mut blocks = Vec::new();
+                for index in 0..blocks_in_file {
+                    if !u.arbitrary()? && (index + 1 < blocks_in_file || !blocks.is_empty()) {
+                        continue;
+                    }
+                    let Some(chunk) = occupied.iter().position(Option::is_none) else {
+                        break;
+                    };
+                    occupied[chunk] = Some((id, index));
+                    blocks.push((index, chunk as u32));
+                }
+                if blocks.is_empty() {
+                    break;
+                }
                 next_id += 1;
-                occupied[chunk] = Some((id, 0));
-                let blocks_in_file = u.int_in_range(1..=3)?;
                 versions.push((id, blocks_in_file));
                 base_versions.push(FuzzedVersion::new(
                     id,
                     u64::from(blocks_in_file) * mib,
                     vec![path_byte],
                     format!("v{id}"),
-                    vec![(0, chunk as u32)],
+                    blocks,
                 ));
             }
         }

@@ -1,3 +1,10 @@
+use std::sync::atomic::AtomicBool;
+
+use t4::policy::{
+    BlockKey, BlockRead, BlockWrite, ChunkId, ClockPolicy, DiskHit, MemoryVictim, PlacementPolicy,
+    Tier,
+};
+
 use super::*;
 
 #[test]
@@ -207,4 +214,346 @@ fn simulated_replay_panic_releases_locks_and_panicking_timer_wakes_siblings() {
             .poll(&mut Context::from_waker(&later_waker))
             .is_ready()
     );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hook {
+    MemoryHit,
+    DiskHit,
+    RemoteRead,
+    Write,
+    Admit(Tier),
+    MemoryPick,
+    DiskPick,
+}
+
+struct PanicPlan {
+    hook: Hook,
+    skip: usize,
+    panic_span: usize,
+    calls: AtomicUsize,
+    spill: AtomicBool,
+}
+
+impl PanicPlan {
+    fn before(&self, hook: Hook) {
+        if hook == self.hook {
+            let index = self.calls.fetch_add(1, Ordering::Relaxed);
+            if (self.skip..self.skip + self.panic_span).contains(&index) {
+                std::panic::resume_unwind(Box::new(hook));
+            }
+        }
+    }
+}
+
+struct PanickingClockPolicy {
+    clock: ClockPolicy,
+    plan: Arc<PanicPlan>,
+}
+
+impl PlacementPolicy for PanickingClockPolicy {
+    fn on_memory_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) {
+        self.plan.before(Hook::MemoryHit);
+        self.clock.on_memory_hit(chunk, read);
+    }
+
+    fn on_disk_hit(&self, chunk: ChunkId, read: &BlockRead<'_>) -> DiskHit {
+        self.plan.before(Hook::DiskHit);
+        self.clock.on_disk_hit(chunk, read)
+    }
+
+    fn on_remote_read(&self, read: &BlockRead<'_>) -> Admit {
+        self.plan.before(Hook::RemoteRead);
+        self.clock.on_remote_read(read)
+    }
+
+    fn on_write(&self, write: &BlockWrite<'_>) -> Admit {
+        self.plan.before(Hook::Write);
+        self.clock.on_write(write)
+    }
+
+    fn on_admit(&self, tier: Tier, chunk: ChunkId, block: BlockKey) {
+        self.plan.before(Hook::Admit(tier));
+        self.clock.on_admit(tier, chunk, block);
+    }
+
+    fn pick_memory_victims(&self, count: usize) -> Vec<MemoryVictim> {
+        self.plan.before(Hook::MemoryPick);
+        self.clock.pick_memory_victims(count)
+    }
+
+    fn pick_disk_victims(&self, count: usize) -> Vec<ChunkId> {
+        self.plan.before(Hook::DiskPick);
+        self.clock.pick_disk_victims(count)
+    }
+
+    fn spill_to_disk_when_memory_full(&self) -> bool {
+        self.plan.spill.load(Ordering::Relaxed) && self.clock.spill_to_disk_when_memory_full()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    fn occupied_chunks_at_rest(&self, tier: Tier) -> Option<Vec<ChunkId>> {
+        self.clock.occupied_chunks_at_rest(tier)
+    }
+}
+
+struct PanicDstWorkload {
+    sim: Simulation,
+    exec: LocalExecutor,
+    store: Arc<ReferenceStore>,
+}
+
+impl PanicDstWorkload {
+    fn new(seed: u64) -> Self {
+        let sim = Simulation::manual(seed);
+        sim.set_completion_order(IoCompletionOrder::SeededRandom);
+        Self {
+            exec: LocalExecutor::new(sim.clone()),
+            sim,
+            store: ReferenceStore::new((0..42).map(|i| {
+                (
+                    i.to_string(),
+                    Some("v".into()),
+                    PatternBuilder::bytes(i, 4096),
+                )
+            })),
+        }
+    }
+
+    fn open(&self, hook: Hook, skip: usize, panic_span: usize) -> (RemoteCache, Arc<PanicPlan>) {
+        let plan = Arc::new(PanicPlan {
+            hook,
+            skip,
+            panic_span,
+            calls: AtomicUsize::new(0),
+            spill: AtomicBool::new(false),
+        });
+        let policy_plan = plan.clone();
+        let cache = RemoteCache::builder(self.store.clone())
+            .with_memory_capacity(32 * BLOCK)
+            .with_disk_file("batch.cache", 4 * BLOCK)
+            .with_log_file("batch.log")
+            .with_queue_depth(4)
+            .with_placement_policy(move |sizes| PanickingClockPolicy {
+                clock: ClockPolicy::new(sizes.memory_chunks(), sizes.disk_chunks()),
+                plan: policy_plan.clone(),
+            })
+            .with_simulation(&self.sim)
+            .build()
+            .unwrap();
+        (cache, plan)
+    }
+
+    fn expect_panic(hook: Hook, run: impl FnOnce()) {
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .expect_err("policy hook did not fire");
+        if payload.downcast_ref::<Hook>() != Some(&hook) {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn read(&self, cache: &RemoteCache, indices: Range<usize>) {
+        for i in indices {
+            let path = i.to_string();
+            let file = cache.open(&path, Some("v".into()), 4096);
+            assert_eq!(
+                self.exec.drive(file.read(0..4096, None)).unwrap(),
+                self.store.expected(&path, Some("v"), 0..4096)
+            );
+        }
+    }
+
+    fn drain(&self, cache: &RemoteCache) {
+        self.sim.run_until_idle();
+        #[cfg(feature = "__fuzz")]
+        cache.check_at_rest().unwrap();
+        #[cfg(not(feature = "__fuzz"))]
+        let _ = cache;
+    }
+
+    fn verify_front_end_hook_panics(seed: u64) {
+        let workload = Self::new(seed ^ 0x517c_c1b7);
+        let (cache, _) = workload.open(Hook::RemoteRead, 0, 1);
+        Self::expect_panic(Hook::RemoteRead, || workload.read(&cache, 0..1));
+        workload.read(&cache, 0..1);
+        workload.drain(&cache);
+        workload.exec.drive(cache.shutdown()).unwrap();
+        drop(cache);
+
+        let (cache, _) = workload.open(Hook::MemoryHit, 0, 1);
+        workload.read(&cache, 0..1);
+        Self::expect_panic(Hook::MemoryHit, || workload.read(&cache, 0..1));
+        workload.read(&cache, 0..1);
+        workload.drain(&cache);
+        workload.exec.drive(cache.shutdown()).unwrap();
+        drop(cache);
+
+        let (cache, _) = workload.open(Hook::Write, 0, 1);
+        Self::expect_panic(Hook::Write, || {
+            let _ = workload.exec.drive(cache.admit_committed(
+                "wt",
+                Some("v".into()),
+                [Bytes::from_static(b"abc")],
+            ));
+        });
+        let file = workload.exec.drive(cache.admit_committed(
+            "wt",
+            Some("v".into()),
+            [Bytes::from_static(b"abc")],
+        ));
+        assert_eq!(file.try_read_memory(0..3).as_deref(), Some(&b"abc"[..]));
+        workload.drain(&cache);
+        workload.exec.drive(cache.shutdown()).unwrap();
+    }
+
+    fn run(seed: u64) {
+        let k = (seed % 4) as usize;
+        let non_zero_k = 1 + (seed % 3) as usize;
+        let memory = Hook::Admit(Tier::Memory);
+        let disk = Hook::Admit(Tier::Disk);
+        if seed.is_multiple_of(4) {
+            Self::verify_front_end_hook_panics(seed);
+        }
+        if seed.is_multiple_of(2) {
+            let workload = Self::new(seed);
+            // Each miss after the first 32 selects two victims. The third miss must restore both.
+            let (cache, plan) = workload.open(memory, 32, 1 + usize::from(seed.is_multiple_of(4)));
+            workload.read(&cache, 0..34);
+            Self::expect_panic(memory, || workload.read(&cache, 34..35));
+            assert_eq!(plan.calls.load(Ordering::Relaxed), 34);
+            workload.drain(&cache);
+            assert_eq!(workload.sim.io_stats().chunk_writes(), 4);
+            workload.exec.drive(cache.shutdown()).unwrap();
+            drop(cache);
+
+            Self::expect_panic(disk, || {
+                workload.open(disk, k, 1);
+            });
+            let (cache, _) = workload.open(Hook::DiskHit, 4, 1);
+            workload.store.reset_gets();
+            workload.read(&cache, 0..4);
+            assert_eq!(workload.store.gets(), 0);
+            Self::expect_panic(Hook::DiskHit, || {
+                workload.read(&cache, non_zero_k..non_zero_k + 1)
+            });
+            workload.drain(&cache);
+            workload.exec.drive(cache.shutdown()).unwrap();
+            drop(cache);
+
+            let (cache, _) = workload.open(memory, 0, 1);
+            workload.read(&cache, non_zero_k..non_zero_k + 1);
+            Self::expect_panic(memory, || workload.read(&cache, non_zero_k..non_zero_k + 1));
+            workload.drain(&cache);
+            workload.exec.drive(cache.shutdown()).unwrap();
+            return;
+        }
+        let writer_fault = if seed % 4 == 1 {
+            (disk, k, 36)
+        } else {
+            (Hook::DiskPick, 0, 41)
+        };
+        for (hook, skip, count) in [
+            (memory, non_zero_k, non_zero_k),
+            (Hook::MemoryPick, 0, 32),
+            writer_fault,
+        ] {
+            let writer = matches!(hook, Hook::DiskPick | Hook::Admit(Tier::Disk));
+            let workload = Self::new(seed);
+            let (cache, plan) = workload.open(hook, skip, 1);
+            if hook == Hook::DiskPick {
+                workload.read(&cache, 0..34);
+                workload.drain(&cache);
+                workload.read(&cache, 34..count);
+            } else if hook == disk {
+                // Step the first 4-victim batch into flight, then enable spill so both `Victim`
+                // and `Landed` items sit queued in `DiskQueue.blocks` when `on_admit(Disk)` panics.
+                workload.read(&cache, 0..34);
+                assert!(workload.sim.step());
+                assert_eq!(workload.sim.pending_io_count(), 4);
+                plan.spill.store(true, Ordering::Relaxed);
+                workload.read(&cache, 34..35);
+            } else {
+                workload.read(&cache, 0..count);
+            }
+            Self::expect_panic(hook, || {
+                if writer {
+                    while workload.sim.step() {}
+                } else {
+                    workload.read(&cache, count..count + 1);
+                }
+            });
+            workload.drain(&cache);
+            assert_eq!(workload.exec.drive(cache.shutdown()).is_err(), writer);
+            if writer {
+                assert_eq!(
+                    workload.sim.file_size("batch.log").unwrap(),
+                    0,
+                    "writer panic must invalidate the persistence log"
+                );
+                workload.store.reset_gets();
+                workload.read(&cache, 31..32);
+                assert_eq!(workload.store.gets(), 0);
+            }
+            if hook == disk {
+                workload.store.reset_gets();
+                workload.read(&cache, 0..k);
+                assert_eq!(workload.store.gets(), 0);
+                workload.read(&cache, k..4);
+                assert_eq!(
+                    workload.store.gets(),
+                    4 - k,
+                    "only the admitted prefix survives in the live table"
+                );
+                workload.drain(&cache);
+            }
+            if writer {
+                // Retire the other versions so CLOCK cannot evict a probe in a two-victim batch.
+                // Leave queued victims 4 and 5 alone. Only release_unwritten can free their slots.
+                for idx in 0..count {
+                    if hook == disk && (4..6).contains(&idx) {
+                        continue;
+                    }
+                    workload.exec.drive(cache.admit_committed(
+                        idx.to_string(),
+                        Some("empty".into()),
+                        [],
+                    ));
+                }
+                let files: Vec<_> = (0..32)
+                    .map(|idx| {
+                        workload.exec.drive(cache.admit_committed(
+                            format!("reclaim_{idx}"),
+                            Some("v".into()),
+                            [Bytes::from_static(b"ok")],
+                        ))
+                    })
+                    .collect();
+                for (idx, file) in files.iter().enumerate() {
+                    assert_eq!(
+                        file.try_read_memory(0..2).as_deref(),
+                        Some(&b"ok"[..]),
+                        "seed {seed}, {hook:?}, reclaim_{idx}"
+                    );
+                }
+            }
+            if hook == disk {
+                drop(cache);
+
+                // Reopening after an invalidated log starts completely cold.
+                let (reopened, _) = workload.open(memory, 99, 1);
+                workload.store.reset_gets();
+                workload.read(&reopened, 0..4);
+                assert_eq!(workload.store.gets(), 4);
+                workload.drain(&reopened);
+            }
+        }
+    }
+}
+
+#[test]
+fn seeded_policy_unwind_preserves_clock_and_log() {
+    for seed in DstSeedRange::resolve(&[1, 2, 3, 4]) {
+        DstSeedRange::announce(seed);
+        PanicDstWorkload::run(seed);
+    }
 }
