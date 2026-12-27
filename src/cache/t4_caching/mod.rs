@@ -511,24 +511,6 @@ impl<B> Cache<B> {
         }
     }
 
-    #[cold]
-    fn read_uncached<'a, R: RangeReader>(
-        &'a self,
-        reader: &'a R,
-        range: Range<u64>,
-    ) -> BoxFuture<'a, Result<Bytes, R::Error>> {
-        Box::pin(self.network.fetch_uncached(
-            reader.path(),
-            range.clone(),
-            async move {
-                let body = reader.get(range.clone()).await?;
-                Ok((range, body))
-            },
-            R::cache_error,
-            R::wrong_length,
-        ))
-    }
-
     #[expect(
         clippy::manual_async_fn,
         reason = "explicit + Send bound avoids rustc higher-ranked Send inference failure across ObjectRead<'a>"

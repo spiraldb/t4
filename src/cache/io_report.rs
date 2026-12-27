@@ -43,15 +43,6 @@ impl<'r> IoReport<'r> {
         });
     }
 
-    /// A forwarded GET can end at EOF before the requested end.
-    /// Use the returned span for transfer samples once the headers arrive.
-    pub(super) fn answered_range(&mut self, range: std::ops::Range<u64>) {
-        if let Io::Get { bytes, .. } = &mut self.io {
-            *bytes = range;
-        }
-        self.answered();
-    }
-
     fn finished_at(&mut self, at: Duration) -> Duration {
         let bytes = self.io.bytes();
         self.ended = true;

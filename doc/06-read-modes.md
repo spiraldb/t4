@@ -285,12 +285,6 @@ PVLDB 16(11), 2023) establish five constraints:
     once no other GET is in flight. Late racers bypass the cap so queuing
     does not delay straggler recovery.
 
-    Direct fallback reads that return `Bytes` use the same queue and report
-    the same GET phases. They never merge or race. They release their place
-    after the body arrives. For a GET that ends at EOF, `Started` reports
-    the requested range. Later phases report the range that the store
-    returned. A forwarded `get_opts` stream remains under caller control.
-
     `CacheBuilder::with_waiting_gets_merged(up_to)` defaults to 4 MiB
     (`CacheBuilder::DEFAULT_MERGED_UP_TO`). This limit equals
     `FetchRuns::NORMAL_GET_MOST`. The queue can merge adjacent single-request

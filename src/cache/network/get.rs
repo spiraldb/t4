@@ -6,17 +6,16 @@ use std::pin::{Pin, pin};
 use std::time::Duration;
 
 use super::Network;
+use super::RangeCollector;
 use super::RangeReader;
 use super::get_queue::{GetPlace, GetTurn, JoinedOutcome, JoinedParts};
-use crate::cache::FileVersionId;
-use crate::cache::cache_stores::{CacheStoreFetch, FileVersionKey, VersionIdSource};
+use crate::cache::cache_stores::CacheStoreFetch;
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::Io;
-use crate::cache::read_output::ReadOutput;
 use crate::io::time::Clock;
 use bytes::Bytes;
 use futures_util::future::{Either, FutureExt, pending, select, select_ok};
-use futures_util::stream::{Stream, TryStreamExt};
+use futures_util::stream::TryStreamExt;
 
 struct BodyLanding<'c, 'f> {
     place: &'f GetPlace,
@@ -120,95 +119,6 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
 }
 
 impl Network {
-    /// Direct reads share the byte cap but have no cache version or merge partners.
-    pub(in crate::cache) async fn fetch_uncached<E, S: Stream<Item = Result<Bytes, E>> + Unpin>(
-        &self,
-        path: &str,
-        bytes: Range<u64>,
-        get: impl Future<Output = Result<(Range<u64>, S), E>>,
-        cache_error: fn(crate::Error) -> E,
-        wrong_length: impl Fn(String) -> E,
-    ) -> Result<Bytes, E> {
-        let waiting = self.clock.now();
-        // try_turn ignores the file key when merges are disabled.
-        let file = FileVersionKey::new(VersionIdSource::OwnCache, FileVersionId::new(0));
-        let GetTurn::Send { place, .. } = self
-            .gets
-            .try_turn(
-                file,
-                bytes.clone(),
-                NonZeroU8::MIN,
-                None,
-                false,
-                self.wait_timeout.zip(self.sleep.as_ref()),
-            )
-            .await
-            .map_err(cache_error)?
-        else {
-            unreachable!("an unmergeable GET always sends its own request");
-        };
-        let sent = self.clock.now();
-        let io = Io::Get {
-            path: path.as_bytes(),
-            bytes,
-            racer: 0,
-        };
-        let mut report = IoReport::start_at(&*self.reads, io, sent, &self.clock);
-        let result = async {
-            let (range, body) = get.await?;
-            report.answered_range(range.clone());
-            Self::collect_range(body, range, cache_error, wrong_length, || {
-                place.note_progress()
-            })
-            .await
-        }
-        .await;
-        let received = self.clock.now();
-        drop(place);
-        match result {
-            Ok(bytes) => {
-                report.landed(received, Duration::ZERO, sent - waiting);
-                Ok(bytes)
-            }
-            Err(error) => {
-                report.failed();
-                Err(error)
-            }
-        }
-    }
-
-    async fn collect_range<E>(
-        mut body: impl Stream<Item = Result<Bytes, E>> + Unpin,
-        range: Range<u64>,
-        cache_error: fn(crate::Error) -> E,
-        wrong_length: impl Fn(String) -> E,
-        progress: impl Fn(),
-    ) -> Result<Bytes, E> {
-        let mut output = ReadOutput::new(range.clone()).map_err(cache_error)?;
-        let mut at = range.start;
-        let wrong_length = || {
-            wrong_length(format!(
-                "the inner store's body for {range:?} held other bytes"
-            ))
-        };
-        while let Some(piece) = body.try_next().await? {
-            if piece.len() as u64 > range.end - at {
-                return Err(wrong_length());
-            }
-            if !piece.is_empty() {
-                progress();
-            }
-            output.copy_in(at, &piece);
-            at += piece.len() as u64;
-        }
-        if at != range.end {
-            return Err(wrong_length());
-        }
-        Ok(output
-            .into_bytes()
-            .expect("an output that lent no buffer is its caller's once filled"))
-    }
-
     pub(in crate::cache) async fn fetch<'c, R: RangeReader>(
         &self,
         reader: &R,
@@ -387,17 +297,7 @@ impl Network {
             }
         };
         report.answered();
-        match Self::collect_range(
-            answer,
-            rest.clone(),
-            R::cache_error,
-            R::wrong_length,
-            || {
-                place.note_progress();
-            },
-        )
-        .await
-        {
+        match RangeCollector::collect::<R>(answer, rest.clone(), || place.note_progress()).await {
             Ok(body) => Some((rest.start, body, report)),
             Err(_) => {
                 report.failed();

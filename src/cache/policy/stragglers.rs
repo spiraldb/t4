@@ -61,6 +61,7 @@ impl ReadPolicy for RaceStragglers {
         if read.is_bulk() {
             return plan;
         }
+        let heard = self.heard.lock().unwrap();
         ReadPlan::new(
             plan.gets()
                 .iter()
@@ -68,7 +69,7 @@ impl ReadPolicy for RaceStragglers {
                     let blocks = get.blocks();
                     let start = read.block_bytes(blocks.start).start;
                     let end = read.block_bytes(blocks.end - 1).end;
-                    get.clone().with_late_race(self.trigger_for(end - start))
+                    get.clone().with_late_race(heard.trigger_for(end - start))
                 })
                 .collect(),
         )

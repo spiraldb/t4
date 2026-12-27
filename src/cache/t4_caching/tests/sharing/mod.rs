@@ -415,13 +415,11 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         let (owner, _, _) = process(&b, &b_data, shared);
         let (client, clients, b_meta) = process(&b, &b_data, shared);
         put(clients.as_ref(), &c, &c_data);
-        // Too long to cache: a streaming `get` probes takeover without minting a version or
-        // queuing behind the gated byte cap.
+        // Too long to cache: a read of it hands the cache over and names no version.
         let long = Path::from("l".repeat(1025));
         let long_data = file_bytes(10, 15);
         put(clients.as_ref(), &long, &long_data);
-        let c_meta = listed(&clients, &c);
-        let _ = listed(&clients, &long);
+        let (c_meta, long_meta) = (listed(&clients, &c), listed(&clients, &long));
 
         let open = clients.gate_next_get();
         let first = read_on_thread(client.clone(), b_meta.clone(), 0..2 * MIB);
@@ -443,8 +441,7 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         dir.file_system.remove(&dir.log()).unwrap();
         wait_until(
             || {
-                let got = block_on(block_on(client.get(&long)).unwrap().bytes()).unwrap();
-                assert_eq!(got, long_data);
+                assert_eq!(read_listed(&client, &long_meta, 0..10), long_data);
                 owns(&client)
             },
             "a read makes the client the owner",
@@ -454,13 +451,12 @@ fn a_get_waiting_as_its_owner_goes_merges_with_none_of_the_next_cache() {
         wait_until(|| client.gets_waiting() == 2, "c's second block waits");
 
         drop(open);
-        // Drain `second` before polling `third` so a forbidden merge with unpolled `third` hangs.
+        assert_eq!(first.recv().unwrap(), b_data.slice(..2 * MIB as usize));
         assert_eq!(
             second.recv().unwrap(),
             c_data.slice(MIB as usize..2 * MIB as usize)
         );
         assert_eq!(block_on(third).unwrap(), b_data.slice(2 * MIB as usize..));
-        assert_eq!(first.recv().unwrap(), b_data.slice(..2 * MIB as usize));
     });
 }
 
