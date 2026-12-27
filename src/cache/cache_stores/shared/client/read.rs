@@ -7,7 +7,6 @@ use futures_util::future::BoxFuture;
 use super::connection::{OwnerConnection, WaitingCall};
 use super::fetch::ClientFetch;
 use super::read_number::ReadNumber;
-use crate::PAGE_SIZE_U64;
 use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, FetchSpec, MOST_READ_BYTES, NextStep, OwnerFrame,
 };
@@ -178,12 +177,10 @@ impl ServedOutput for ClientOutput<'_> {
                 output.into_bytes()
             }
             Served::InSpan(asked) => {
-                let at = usize::try_from(asked.start % PAGE_SIZE_U64).ok()?;
-                let len = usize::try_from(asked.end - asked.start).ok()?;
-                let span = read.number.clone_output()?;
-                let within = read.asked.start <= asked.start && asked.end <= read.asked.end;
-                let fits = (at + len) as u64 <= span.name().len();
-                (within && fits).then(|| span.into_shared_bytes(at..at + len))
+                if asked.start < read.asked.start || asked.end > read.asked.end {
+                    return None;
+                }
+                read.number.clone_output()?.into_output_bytes(asked)
             }
         }
     }
