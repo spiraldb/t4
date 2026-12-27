@@ -48,6 +48,18 @@ pub(super) enum CacheStore {
 }
 
 impl CacheStore {
+    /// Clone of the local `Arc<ObjectCache>` when owned unconditionally from open (`Some`
+    /// in-process; `None` in shared mode where ownership can hand off and listener drop order
+    /// precedes the store).
+    #[inline]
+    pub(super) fn direct_local_cache(&self) -> Option<crate::io::sync::Arc<ObjectCache>> {
+        match self {
+            Self::InProcess(store) => Some(store.cache_arc()),
+            #[cfg(unix)]
+            Self::Shared(_) => None,
+        }
+    }
+
     /// A shared client has no local cache until it takes ownership.
     #[inline]
     pub(super) fn local_cache(&self) -> Option<&ObjectCache> {

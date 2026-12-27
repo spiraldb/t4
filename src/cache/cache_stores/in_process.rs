@@ -267,7 +267,6 @@ impl InProcessCacheStore {
         tiers.open_cache_with(prepare)
     }
 
-    #[cfg(unix)]
     pub(super) fn cache_arc(&self) -> Arc<ObjectCache> {
         Arc::clone(&self.cache)
     }
