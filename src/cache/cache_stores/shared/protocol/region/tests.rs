@@ -12,6 +12,7 @@ fn spans_are_taken_first_fit_and_merged_when_given_back() {
     assert_eq!(free.take(2), Some(3));
     assert_eq!(free.take(4), Some(5));
     assert_eq!(free.take(2), None, "one page is left");
+    assert_eq!(free.free_pages, 1);
 
     free.give_back(3, 2);
     assert_eq!(free.take(1), Some(3), "the first run that fits");
@@ -19,8 +20,103 @@ fn spans_are_taken_first_fit_and_merged_when_given_back() {
     free.give_back(5, 4);
     free.give_back(3, 1);
     assert_eq!(free.runs, BTreeMap::from([(0, 10)]), "merged into one");
+    assert_eq!(free.free_pages, 10);
     assert_eq!(free.take(10), Some(0));
     assert_eq!(free.take(1), None);
+}
+
+#[test]
+fn served_bytes_keep_the_mapping_through_the_reserve_boundary() {
+    let (region, _owner) = ClientRegion::heap_pair(16).unwrap();
+    let mut span = region.span(14 * PAGE).unwrap();
+    span.copy_in(19, b"shared");
+    let start = region.mapping.at(span.name()).unwrap();
+    // A concurrent transport loan ends before the client decides whether to copy.
+    drop(region.span(PAGE).unwrap());
+    let bytes = Arc::new(span)
+        .into_output_bytes(PAGE + 19..PAGE + 25)
+        .unwrap();
+    assert_eq!(bytes, b"shared"[..]);
+    assert_eq!(bytes.as_ptr(), start.as_ptr().wrapping_add(19));
+    assert_eq!(region.free_pages(), 2);
+    drop(bytes);
+    assert_eq!(region.free_pages(), 16);
+}
+
+#[test]
+fn miri_retained_outputs_below_the_reserve_release_pages_and_preserve_file_offsets() {
+    const READS: usize = if cfg!(miri) { 32 } else { 300 };
+    let (region, _owner) = ClientRegion::heap_pair(16).unwrap();
+    let mut held = Vec::new();
+    for i in 0..READS {
+        let mut span = region.span(PAGE).unwrap();
+        let at = i % 31;
+        span.copy_in(at, &[i as u8; 73]);
+        let start = (i as u64 + 1) * PAGE + at as u64;
+        let bytes = Arc::new(span).into_output_bytes(start..start + 73).unwrap();
+        assert_eq!(bytes.as_ptr() as u64 % PAGE, start % PAGE);
+        held.push(bytes);
+        assert_eq!(region.free_pages(), 16 - (i as u64 + 1).min(14));
+    }
+    // The protocol handle still protects the span until Ended.
+    let mut span = region.span(2 * PAGE).unwrap();
+    span.copy_in(PAGE as usize - 1, b"across");
+    let span = Arc::new(span);
+    let bytes = Arc::clone(&span)
+        .into_output_bytes(PAGE - 1..PAGE + 5)
+        .unwrap();
+    assert_eq!(region.free_pages(), 0);
+    drop(span);
+    assert_eq!(region.free_pages(), 2);
+    assert_eq!(bytes.as_ptr() as u64 % PAGE, PAGE - 1);
+    assert_eq!(bytes, b"across"[..]);
+    for (i, bytes) in held.iter().enumerate() {
+        assert_eq!(bytes.as_ref(), &[i as u8; 73]);
+    }
+    drop(held);
+    assert_eq!(region.free_pages(), 16);
+}
+
+#[test]
+fn output_rejects_invalid_ranges_below_the_reserve() {
+    let (region, _owner) = ClientRegion::heap_pair(16).unwrap();
+    let span = Arc::new(region.span(PAGE).unwrap());
+    let _other = region.span(15 * PAGE).unwrap();
+    assert_eq!(region.free_pages(), 0);
+
+    // The length fits one page, but the offset puts the last byte in the next span.
+    assert!(Arc::clone(&span).into_output_bytes(1..PAGE + 1).is_none());
+    let start = PAGE + 19;
+    assert!(span.into_output_bytes(start..start - 1).is_none());
+}
+
+#[test]
+fn a_four_page_region_detaches_its_last_page() {
+    let (region, _owner) = ClientRegion::heap_pair(4).unwrap();
+    let _held = region.span(3 * PAGE).unwrap();
+    let mut last = region.span(PAGE).unwrap();
+    last.copy_in(7, b"last");
+    assert_eq!(region.free_pages(), 0);
+
+    let bytes = Arc::new(last).into_output_bytes(7..11).unwrap();
+    assert_eq!(region.free_pages(), 1);
+    let mut reused = region.span(PAGE).unwrap();
+    reused.copy_in(7, b"next");
+    assert_eq!(bytes, b"last"[..]);
+}
+
+#[test]
+fn a_failed_heap_layout_keeps_the_shared_output() {
+    let (region, _owner) = ClientRegion::heap_pair(1).unwrap();
+    let mut span = region.span(PAGE).unwrap();
+    let asked = u64::MAX - 1..u64::MAX;
+    span.copy_in((asked.start % PAGE) as usize, b"x");
+    assert!(ReadOutput::new(asked.clone()).is_err());
+    let bytes = Arc::new(span).into_output_bytes(asked).unwrap();
+    assert_eq!(bytes, b"x"[..]);
+    assert_eq!(region.free_pages(), 0);
+    drop(bytes);
+    assert_eq!(region.free_pages(), 1);
 }
 
 #[test]
@@ -253,7 +349,7 @@ fn shared_region_span_waits_for_both_bytes_and_lent_handle_or_leaves_to_owner() 
     let mut span = region.span(2 * PAGE).unwrap();
     span.copy_in(7, b"joint-lifetime");
     let shared = Arc::new(span);
-    let bytes = shared.into_shared_bytes(7..7 + 14);
+    let bytes = Arc::clone(&shared).into_shared_bytes(7..7 + 14);
     assert_eq!(&bytes[..], b"joint-lifetime");
     assert_eq!(region.free_pages(), total - 2);
 
@@ -268,7 +364,7 @@ fn shared_region_span_waits_for_both_bytes_and_lent_handle_or_leaves_to_owner() 
 
     // 2. Marking `leave_to_owner` before `Bytes` drops permanently retires the pages on final drop.
     let leaked = Arc::new(region.span(2 * PAGE).unwrap());
-    let held_bytes = leaked.into_shared_bytes(0..16);
+    let held_bytes = Arc::clone(&leaked).into_shared_bytes(0..16);
     leaked.leave_to_owner();
     drop(leaked);
     assert_eq!(region.free_pages(), total - 2);
@@ -378,7 +474,7 @@ fn miri_client_and_owner_region_zero_copy_output_and_joint_span_retention() {
 
     // Client serves zero-copy `Bytes` from `output_span`; pages stay reserved in `ClientRegion`
     // until BOTH `served_bytes` and `output_span` drop.
-    let served_bytes = output_span.into_shared_bytes(within);
+    let served_bytes = Arc::clone(&output_span).into_shared_bytes(within);
     assert_eq!(served_bytes.len(), (asked.end - asked.start) as usize);
     assert_eq!(&served_bytes[..head_bytes.len()], &head_bytes[..]);
     assert_eq!(

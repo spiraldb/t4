@@ -215,14 +215,19 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      outputs, `BorrowedOwnerSpan` for staging copies). It rejects any
      overlapping span via `ensure_unclaimed` or `enter_span`.
    - **Read outputs in spans:** `StartRead` names a page-aligned output span.
-     The owner wraps it in `ReadOutput` (`OwnerRegion::output`), populates
-     drive and memory hits into the span, and replies `ServedInSpan`. The
-     client coordinates the output span via a shared `Arc<RegionSpan>` held by
-     both the returned `Bytes` and `LentSpans` (registered on `ReadNumber`
-     drop). Dropping `Bytes` early therefore never returns or hole-punches the
-     span before `OwnerFrame::Ended` arrives, and the span returns to
-     `FreeSpans` only once *both* the caller drops those `Bytes` and the owner
-     confirms `Ended`.
+     The owner fills the span via `OwnerRegion::output` and replies
+     `ServedInSpan`. The client normally returns zero-copy `Bytes` that hold
+     an `Arc<RegionSpan>`.
+
+     The threshold for the transport reserve is `max(1, total_pages / 8)` pages.
+     If the free page count falls below this threshold, the client copies
+     the result into a heap `ReadOutput` with volatile reads. The copy
+     preserves the file offset modulo `4 KiB` and releases the caller's
+     span reference. If allocation fails, the client returns the shared bytes.
+
+     On drop, `ReadNumber` transfers its reference to `LentSpans`.
+     `LentSpans` holds that reference until `OwnerFrame::Ended`.
+     The last reference returns the span to `FreeSpans` on drop.
    - **Staged fetches in spans:** The client copies incoming GET chunks into
      a staging span and sends `LandStaged`. The owner validates the span and
      remaining byte length. It copies out of the peer-writable `MAP_SHARED`

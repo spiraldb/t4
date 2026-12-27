@@ -445,6 +445,76 @@ fn overlapping_active_spans_across_reads_close_the_connection() {
     });
 }
 
+#[cfg(feature = "shuttle")]
+#[test]
+fn retained_warm_hits_reuse_the_transport_reserve_after_ended() {
+    use crate::PAGE_SIZE_U64 as PAGE;
+    use crate::cache::cache_stores::RoundEnd;
+
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let mut dir = TestDirectory::new();
+        dir.transport = dir.transport.with_region_bytes(16 * PAGE);
+        let inner = Arc::new(InMemory::new());
+        let (data, meta) = put_file(&inner, &Path::from("warm"), MIB);
+        let owner = shared(&inner, &dir).build().unwrap();
+        assert_eq!(read_listed(&owner, &meta, 0..MIB).unwrap(), data);
+        let client = shared(&inner, &dir).build().unwrap();
+        let store = client.cache_store();
+        let connection = store.owner_connection().unwrap();
+        let region = connection.region().unwrap();
+        let policy = FetchRuns::default();
+        let mut held = Vec::new();
+
+        // Fourteen one-page hits leave exactly two pages for transport.
+        for i in 0..34 {
+            let range = i * PAGE + 19..(i + 1) * PAGE;
+            let before = connection.socket_bytes().1;
+            // Inspect the round before the object store can retry a failed read.
+            let round = block_on(store.start_read(
+                b"warm",
+                meta.e_tag.as_deref().unwrap(),
+                meta.size,
+                range.clone(),
+                None,
+                &policy,
+            ))
+            .unwrap()
+            .unwrap();
+            let work = block_on(round.plan_gets()).unwrap();
+            assert!(work.fetches.is_empty(), "a warm hit needs no GET");
+            let RoundEnd::Served(output) = block_on(work.ended).unwrap() else {
+                panic!("the owner retried a warm hit");
+            };
+            let free_before = 16 - i.min(14);
+            assert_eq!(region.free_pages(), free_before - 1);
+            let bytes = output.into_bytes().unwrap();
+            assert!(
+                connection.socket_bytes().1 - before < bytes.len() as u64,
+                "inline reply"
+            );
+            assert_eq!(region.holds(&bytes), i < 14, "hit {i}");
+            assert_eq!(bytes.as_ptr() as u64 % PAGE, range.start % PAGE);
+            let expected = data.slice(range.start as usize..range.end as usize);
+            assert_eq!(bytes, expected);
+            held.push((bytes, expected));
+
+            // The reply follows Ended on the same connection.
+            assert_eq!(block_on(connection.known_size(b"warm")).unwrap(), Some(MIB));
+            assert_eq!(region.free_pages(), (free_before - 1).max(2));
+        }
+        assert!(
+            held.iter()
+                .map(|(bytes, _)| bytes.len() as u64)
+                .sum::<u64>()
+                > 2 * region.total_pages() * PAGE
+        );
+        for (bytes, expected) in held {
+            assert_eq!(bytes, expected);
+        }
+        assert!(connection.region_all_free());
+    });
+}
+
 #[test]
 fn served_in_span_retains_output_span_until_both_bytes_drop_and_owner_sends_ended() {
     crate::io::test_schedule::TestSchedule::once(|| {
