@@ -31,7 +31,7 @@ use crate::cache::policy::{
 };
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::{FileVersion, LocatedRun, PathTable};
-use crate::cache::{FileVersionId, T4Caching, T4CachingBuilder};
+use crate::cache::{CacheBuilder, FileVersionId, T4Caching, T4CachingBuilder};
 use crate::io::file_system::{FileIdentity, FileSystem, OpenFile};
 use crate::io::sync::Arc;
 
@@ -46,15 +46,7 @@ mod retirements;
 const MIB: u64 = 1 << 20;
 
 fn shared(inner: &Arc<InMemory>, dir: &TestDirectory) -> T4CachingBuilder {
-    let builder = T4Caching::builder(Arc::clone(inner) as Arc<dyn ObjectStore>)
-        .with_memory_capacity(4 * MIB)
-        .with_disk_file(dir.path().join("cache"), 8 * MIB)
-        .with_log_file(dir.path().join("cache.log"))
-        .with_multiprocess_sharing();
-    #[cfg(feature = "shuttle")]
-    let builder = (builder.with_test_transport(dir.transport.clone()))
-        .with_test_file_system(dir.file_system.clone());
-    builder
+    dir.configure(T4Caching::builder(Arc::clone(inner) as Arc<dyn ObjectStore>))
 }
 
 /// No deadline: shuttle fails a schedule that stalls here.
@@ -259,6 +251,18 @@ struct TestDirectory {
     transport: super::protocol::Transport,
 }
 impl TestDirectory {
+    fn configure<T>(&self, builder: CacheBuilder<T>) -> CacheBuilder<T> {
+        let builder = builder
+            .with_memory_capacity(4 * MIB)
+            .with_disk_file(self.path().join("cache"), 8 * MIB)
+            .with_log_file(self.path().join("cache.log"))
+            .with_multiprocess_sharing();
+        #[cfg(feature = "shuttle")]
+        let builder = (builder.with_test_transport(self.transport.clone()))
+            .with_test_file_system(self.file_system.clone());
+        builder
+    }
+
     fn new() -> Self {
         Self {
             #[cfg(not(feature = "shuttle"))]

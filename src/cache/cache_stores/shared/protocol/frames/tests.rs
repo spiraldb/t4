@@ -219,6 +219,39 @@ fn body(frame: &[u8]) -> Bytes {
 }
 
 #[test]
+fn arbtest_take_gets_wire_size_and_round_trip() {
+    arbtest::arbtest(|u| {
+        let len = u.int_in_range(0usize..=64)?;
+        let mut gets = Vec::with_capacity(len);
+        let mut lates = 0usize;
+        for _ in 0..len {
+            let start = u.arbitrary::<u32>()?;
+            let end = u.arbitrary::<u32>()?;
+            let race = NonZeroU8::new(u.int_in_range(1u8..=255)?).unwrap();
+            let mut get = PlannedGet::new(start..end, race);
+            if u.arbitrary::<bool>()? {
+                get = get.with_late_race(Duration::from_nanos(u.arbitrary::<u64>()?));
+                lates += 1;
+            }
+            gets.push(get);
+        }
+        let plan = ReadPlan::new(gets);
+        assert!(ClientFrame::plan_fits(&plan));
+        let frame = ClientFrame::TakeGets {
+            call: u.arbitrary()?,
+            read: u.arbitrary()?,
+            plan,
+        };
+        let wire_body = body(&frame.encode());
+        assert_eq!(wire_body.len(), 21 + 10 * len + 8 * lates);
+        assert_eq!(ClientFrame::decode(wire_body).unwrap(), frame);
+        Ok(())
+    })
+    .budget_ms(50)
+    .run();
+}
+
+#[test]
 fn every_frame_decodes_as_it_was_encoded() {
     for frame in client_frames() {
         assert_eq!(ClientFrame::decode(body(&frame.encode())).unwrap(), frame);

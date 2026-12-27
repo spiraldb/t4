@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::net::sockopt;
 use rustix::net::{
     AncillaryDrain, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendFlags,
 };
@@ -235,7 +236,7 @@ impl FrameSocket {
     /// More than a read or a piece of a GET's body holds.
     pub(in crate::cache::cache_stores::shared) const MOST_BYTES: u64 = 1 << 31;
 
-    /// macOS ignores `MSG_DONTWAIT` on a Unix socket: there the write timeout bounds a send.
+    /// Apple clients use `O_NONBLOCK` after the handshake. Other Apple sends use the write timeout.
     #[cfg(not(target_vendor = "apple"))]
     const SEND_SOME_FLAGS: SendFlags = ShutdownWake::SEND_FLAGS.union(SendFlags::DONTWAIT);
     #[cfg(target_vendor = "apple")]
@@ -257,6 +258,14 @@ impl FrameSocket {
             rustix::io::Errno::INVAL => io::Error::from(io::ErrorKind::BrokenPipe),
             other => other.into(),
         })?;
+        // Darwin defaults to 8 KiB. Keep larger system buffers and tolerate kernel limits.
+        const BUFFER_BYTES: usize = 256 << 10;
+        if sockopt::socket_send_buffer_size(&stream).is_ok_and(|size| size < BUFFER_BYTES) {
+            let _ = sockopt::set_socket_send_buffer_size(&stream, BUFFER_BYTES);
+        }
+        if sockopt::socket_recv_buffer_size(&stream).is_ok_and(|size| size < BUFFER_BYTES) {
+            let _ = sockopt::set_socket_recv_buffer_size(&stream, BUFFER_BYTES);
+        }
         let socket = Self {
             stream,
             io_timeout: Self::IO_TIMEOUT,
@@ -336,7 +345,14 @@ impl FrameSocket {
         Ok(())
     }
 
-    /// Not by `O_NONBLOCK`: a descriptor's flag would be every clone's, the reader's too.
+    /// XNU ignores `MSG_DONTWAIT` on send. Even a writable socket can stall mid-frame.
+    /// Set the shared flag only after Welcome. The client reader polls with the shutdown
+    /// bell, and the writer already polls for space after a short send.
+    #[cfg(target_vendor = "apple")]
+    pub(super) fn start_client_io(&self) -> io::Result<()> {
+        self.stream.set_nonblocking(true)
+    }
+
     pub(super) fn send_some(&self, frames: &[impl AsRef<[u8]>]) -> io::Result<usize> {
         self.send_slices(&Self::slices(frames), Self::SEND_SOME_FLAGS)
     }

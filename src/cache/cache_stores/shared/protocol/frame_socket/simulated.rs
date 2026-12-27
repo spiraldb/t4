@@ -293,10 +293,6 @@ impl FrameSocket {
         self.outgoing.notify(&mut state);
         Ok(before - room)
     }
-    #[cfg(target_vendor = "apple")]
-    pub(super) fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-        Ok(())
-    }
     pub(in crate::cache::cache_stores::shared) fn set_read_timeout(
         &self,
         timeout: Option<Duration>,

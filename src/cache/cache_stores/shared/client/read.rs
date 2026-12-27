@@ -12,7 +12,7 @@ use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, FetchSpec, MOST_READ_BYTES, NextStep, OwnerFrame,
 };
 use crate::cache::cache_stores::{ReadRound, RoundEnd, RoundFetches, ServedOutput};
-use crate::cache::policy::{ReadIntent, ReadPolicy};
+use crate::cache::policy::{FetchRuns, IoEvent, LocatedRead, ReadIntent, ReadPlan, ReadPolicy};
 use crate::cache::read_output::ReadOutput;
 use crate::cache::storage::{CacheableFile, FileVersion, LocatedRun, PathTable};
 use crate::io::error::{Error, Result};
@@ -95,8 +95,9 @@ impl<'c> ClientRead<'c> {
 
     async fn take_gets(&self, mut run: LocatedRun) -> Result<Vec<FetchSpec>> {
         let file = CacheableFile::named(self.path, self.version);
+        let policy = ClientPolicy(self.reads);
         loop {
-            let plan = run.planned_by(self.reads, &file, self.intent);
+            let plan = run.planned_by(&policy, &file, self.intent);
             match self.number.take_gets(plan, self.reads).await? {
                 OwnerFrame::Next {
                     next: NextStep::Plan(next),
@@ -133,6 +134,24 @@ impl<'c> ClientRead<'c> {
 
     fn served(self, served: Served) -> RoundEnd<ClientRound<'c>, ClientOutput<'c>> {
         RoundEnd::Served(ClientOutput { read: self, served })
+    }
+}
+
+/// The owner validates incoming plans too, but cannot recover from an oversized frame.
+struct ClientPolicy<'a>(&'a dyn ReadPolicy);
+
+impl ReadPolicy for ClientPolicy<'_> {
+    fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+        let plan = self.0.plan(read);
+        if ClientFrame::plan_fits(&plan) && read.accepts(&plan) {
+            plan
+        } else {
+            FetchRuns::default().plan(read)
+        }
+    }
+
+    fn on_io(&self, event: &IoEvent<'_>) {
+        self.0.on_io(event);
     }
 }
 
