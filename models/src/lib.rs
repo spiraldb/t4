@@ -5,6 +5,7 @@
 //! set of scenario generators.
 
 mod content;
+mod oracle;
 mod read_plan;
 mod reference_store;
 mod scenarios;
@@ -13,6 +14,7 @@ pub use content::{
     BLOCK_SIZE, ByteRange, FileName, FileSize, ObjectContent, Offset, PAGE_SIZE, PageAlignment,
     ReadOutcome, ReadRequest,
 };
+pub use oracle::{StoreErrorKind, TestGate, assert_same_bytes};
 pub use read_plan::{ModelBlockSource, ModelPlannedGet, ReadPlanOracle};
 pub use reference_store::{FileState, ReferenceStore, StaleVersion};
 pub use scenarios::{

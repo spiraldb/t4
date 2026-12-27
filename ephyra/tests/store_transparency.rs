@@ -28,7 +28,10 @@ use object_store::{
 use pollster::block_on;
 use t4::policy::{Admit, FixedPlacementPolicy};
 use t4::{FileHandle, T4Caching};
-use t4_models::{BLOCK_SIZE, ObjectContent, PAGE_SIZE, PageAlignment};
+use t4_models::{
+    BLOCK_SIZE, ByteRange, ObjectContent, PAGE_SIZE, PageAlignment, ReadOutcome, StoreErrorKind,
+    assert_same_bytes, store_error_kind,
+};
 
 /// Two siblings and a similar directory name exercise prefix and capacity limits.
 #[derive(Arbitrary, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -336,19 +339,12 @@ impl CacheShape {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RecordedErrorKind {
-    NotFound,
-    Precondition,
-    NotModified,
-}
-
 #[derive(Clone, Debug)]
 struct RecordedGet {
     path: Path,
     options: GetOptions,
     observed_etag: Option<String>,
-    error_kind: Option<RecordedErrorKind>,
+    error_kind: Option<StoreErrorKind>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -573,12 +569,18 @@ impl ObjectStore for RecordedStore {
         let head = options.head;
         let result = self.memory.get_opts(path, options).await;
         let observed_etag = result.as_ref().ok().and_then(|res| res.meta.e_tag.clone());
-        let error_kind = match &result {
-            Err(Error::NotFound { .. }) => Some(RecordedErrorKind::NotFound),
-            Err(Error::Precondition { .. }) => Some(RecordedErrorKind::Precondition),
-            Err(Error::NotModified { .. }) => Some(RecordedErrorKind::NotModified),
-            _ => None,
-        };
+        let error_kind = result
+            .as_ref()
+            .err()
+            .map(|err| store_error_kind!(err))
+            .filter(|kind| {
+                matches!(
+                    kind,
+                    StoreErrorKind::NotFound
+                        | StoreErrorKind::Precondition
+                        | StoreErrorKind::NotModified
+                )
+            });
         self.gets.lock().unwrap().push(RecordedGet {
             path: path.clone(),
             options: recorded_options,
@@ -939,16 +941,10 @@ impl CachedStore {
                     .chain(self.superseded.get(&name))
                     .any(|meta| {
                         tag == meta.e_tag.as_deref()
-                            && matches!(
-                                (kind, event.options.check_preconditions(meta)),
-                                (
-                                    RecordedErrorKind::Precondition,
-                                    Err(Error::Precondition { .. })
-                                ) | (
-                                    RecordedErrorKind::NotModified,
-                                    Err(Error::NotModified { .. })
-                                )
-                            )
+                            && event
+                                .options
+                                .check_preconditions(meta)
+                                .is_err_and(|err| store_error_kind!(&err) == kind)
                     });
                 if compatible {
                     self.provenance.bump_observation(name);
@@ -1015,7 +1011,7 @@ impl CachedStore {
                         let expected = self.reference.get_range(&name.path(), 0..PAGE_SIZE).await;
                         let actual = handle.read(0..PAGE_SIZE, None).await;
                         if let Some((expected, actual)) = Self::both_succeed(expected, actual) {
-                            Self::assert_same_bytes(&actual, &expected);
+                            assert_same_bytes(&actual, &expected);
                             assert!(self.store.gets.lock().unwrap().iter().any(|event| {
                                 !event.options.head && event.options.if_match.is_none()
                             }));
@@ -1382,7 +1378,7 @@ impl CachedStore {
             assert_eq!(actual.meta.e_tag, expected.meta.e_tag, "e_tag");
             assert_eq!(actual.meta.version, expected.meta.version, "version");
             assert_eq!(actual.attributes, expected.attributes, "attributes");
-            Self::assert_same_bytes(&Self::body(actual).await, &Self::body(expected).await);
+            assert_same_bytes(&Self::body(actual).await, &Self::body(expected).await);
         }
     }
 
@@ -1402,14 +1398,11 @@ impl CachedStore {
         let key = (name, tag.to_owned());
         assert!(!self.retired_versions.contains(&key), "retired {key:?}");
         let expected = &self.versions[&key];
-        let span = GetRange::Bounded(range)
-            .as_range(expected.len() as u64)
+        let span = ByteRange::Bounded(range)
+            .resolve(expected.len() as u64)
             .unwrap();
         PageAlignment::assert_offset(&bytes, span.start, "pinned read");
-        Self::assert_same_bytes(
-            &bytes,
-            &expected.slice(span.start as usize..span.end as usize),
-        );
+        assert_same_bytes(&bytes, &expected[span.start as usize..span.end as usize]);
     }
 
     async fn exercise_handle(&mut self, index: usize, range: Range<u64>) {
@@ -1422,16 +1415,13 @@ impl CachedStore {
         let size = self.versions[&(name, tag.clone())].len() as u64;
         match result {
             Ok(bytes) => self.check_slice(name, &tag, range, bytes),
-            Err(_) if GetRange::Bounded(range).as_range(size).is_err() => {}
             Err(error) => {
-                assert_ne!(
-                    self.stored(name).await.and_then(|meta| meta.e_tag),
-                    Some(tag)
+                let current = self.stored(name).await.and_then(|meta| meta.e_tag) == Some(tag);
+                let outcome = ReadOutcome::<Bytes>::from(store_error_kind!(&error));
+                assert!(
+                    outcome.allows_pinned_error(&ByteRange::Bounded(range), size, current),
+                    "{error:?}"
                 );
-                assert!(matches!(
-                    error,
-                    Error::Precondition { .. } | Error::NotFound { .. }
-                ));
             }
         }
     }
@@ -1529,8 +1519,12 @@ impl CachedStore {
         let requires_head = (head && (condition.is_some() || options.range.is_some()))
             || (condition.is_none()
                 && current.as_ref().is_some_and(|meta| match &options.range {
-                    Some(GetRange::Bounded(r)) => r.start < r.end && r.end > meta.size,
-                    Some(GetRange::Offset(start)) => *start >= meta.size,
+                    Some(GetRange::Bounded(r)) => {
+                        ByteRange::Bounded(r.clone()).crosses_eof(meta.size)
+                    }
+                    Some(GetRange::Offset(start)) => {
+                        ByteRange::Offset(*start).crosses_eof(meta.size)
+                    }
                     _ => false,
                 }));
         if verified && requires_head {
@@ -1569,7 +1563,7 @@ impl CachedStore {
             }
             // InMemory also sends a body for HEAD.
             if !head {
-                Self::assert_same_bytes(&Self::body(answered).await, &Self::body(expected).await);
+                assert_same_bytes(&Self::body(answered).await, &Self::body(expected).await);
             }
         })
         .await;
@@ -1608,7 +1602,7 @@ impl CachedStore {
             };
             assert_eq!(answered.len(), expected.len(), "ranges answered");
             for (answered, expected) in answered.iter().zip(&expected) {
-                Self::assert_same_bytes(answered, expected);
+                assert_same_bytes(answered, expected);
             }
         })
         .await;
@@ -1658,7 +1652,7 @@ impl CachedStore {
         match (expected, answered) {
             (Ok(expected), Ok(answered)) => Some((expected, answered)),
             (Err(expected), Err(answered)) => {
-                Self::assert_same_kind(&expected, &answered);
+                StoreErrorKind::assert_same(&expected, &answered);
                 None
             }
             (Ok(_), Err(answered)) => panic!("the store answers, the cache fails: {answered}"),
@@ -1666,26 +1660,8 @@ impl CachedStore {
         }
     }
 
-    fn assert_same_kind(expected: &Error, answered: &Error) {
-        assert_eq!(
-            std::mem::discriminant(answered),
-            std::mem::discriminant(expected),
-            "the cache fails with {answered:?}, the store with {expected:?}"
-        );
-    }
-
     async fn body(result: GetResult) -> Bytes {
         result.bytes().await.expect("the body reads")
-    }
-
-    /// Without `assert_eq!`, which would print megabytes.
-    fn assert_same_bytes(answered: &Bytes, expected: &Bytes) {
-        if answered == expected {
-            return;
-        }
-        assert_eq!(answered.len(), expected.len(), "bytes answered");
-        let differs = answered.iter().zip(expected).position(|(a, b)| a != b);
-        panic!("the bytes differ from {differs:?} on");
     }
 }
 

@@ -106,6 +106,10 @@ impl FileSystem {
                 "simulated write failure",
             ));
         }
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            disk.faults.append_failed = false;
+        }
         if let Some(replaced) = disk.names.remove(path) {
             disk.unname(replaced);
         }
@@ -256,7 +260,66 @@ impl FileSystem {
     }
 }
 
+#[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+#[derive(Default)]
+struct DiskFaults {
+    read: bool,
+    write: bool,
+    log: bool,
+    failed_chunks: usize,
+    append_failed: bool,
+}
+
+#[cfg(all(
+    unix,
+    feature = "object-store",
+    feature = "shuttle",
+    any(test, t4_simulated)
+))]
+impl FileSystem {
+    /// A replay probe must not consume the next application read fault.
+    pub(crate) fn set_read_fault(&self, armed: bool) -> bool {
+        std::mem::replace(&mut self.disk().faults.read, armed)
+    }
+
+    pub(crate) fn fail_next_chunk_write(&self) {
+        self.disk().faults.write = true;
+    }
+
+    pub(crate) fn fail_next_log_append(&self) {
+        self.disk().faults.log = true;
+    }
+
+    pub(crate) fn failed_chunks(&self) -> usize {
+        self.disk().faults.failed_chunks
+    }
+
+    pub(crate) fn append_failed(&self) -> bool {
+        self.disk().faults.append_failed
+    }
+
+    pub(crate) fn space_constrained(&self) -> bool {
+        !self.disk().free_space_overrides.is_empty()
+    }
+
+    pub(crate) fn set_free_bytes(&self, bytes: Option<u64>) {
+        self.disk().set_free_space_override(bytes);
+    }
+
+    pub(crate) fn has_open_files(&self) -> bool {
+        self.disk().inodes.values().any(|inode| inode.opens > 0)
+    }
+
+    pub(crate) fn rotate_boot_id(&self) {
+        let mut disk = self.disk();
+        let id = format!("00000000-0000-0000-0000-{:012x}", disk.process_epoch);
+        disk.crash_process(Some(id));
+    }
+}
+
 pub(crate) struct InMemoryDisk {
+    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    faults: DiskFaults,
     names: BTreeMap<PathBuf, u64>,
     inodes: BTreeMap<u64, Inode>,
     inodes_made: u64,
@@ -269,7 +332,6 @@ pub(crate) struct InMemoryDisk {
     path_devices: BTreeMap<PathBuf, u64>,
     #[cfg(feature = "simulation")]
     prefix_devices: BTreeMap<String, u64>,
-    #[cfg(feature = "simulation")]
     free_space_overrides: BTreeMap<u64, u64>,
     #[cfg(all(test, feature = "shuttle"))]
     paused_paths: BTreeMap<PathBuf, PausedWrite>,
@@ -301,11 +363,12 @@ impl InMemoryDisk {
             seed,
             boot_id,
             process_epoch: 1,
+            #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+            faults: DiskFaults::default(),
             #[cfg(feature = "simulation")]
             path_devices: BTreeMap::new(),
             #[cfg(feature = "simulation")]
             prefix_devices: BTreeMap::new(),
-            #[cfg(feature = "simulation")]
             free_space_overrides: BTreeMap::new(),
             #[cfg(all(test, feature = "shuttle"))]
             paused_paths: BTreeMap::new(),
@@ -387,7 +450,7 @@ impl InMemoryDisk {
         self.device_free_space_override(Self::DEFAULT_DEVICE)
     }
 
-    #[cfg(feature = "simulation")]
+    #[cfg(any(feature = "simulation", all(unix, feature = "object-store")))]
     pub(crate) fn set_free_space_override(&mut self, bytes: Option<u64>) {
         self.set_device_free_space_override(Self::DEFAULT_DEVICE, bytes);
     }
@@ -397,7 +460,7 @@ impl InMemoryDisk {
         self.free_space_overrides.get(&device).copied()
     }
 
-    #[cfg(feature = "simulation")]
+    #[cfg(any(feature = "simulation", all(unix, feature = "object-store")))]
     pub(crate) fn set_device_free_space_override(&mut self, device: u64, bytes: Option<u64>) {
         match bytes {
             Some(bytes) => {
@@ -456,7 +519,7 @@ impl InMemoryDisk {
 
     /// Releases all `flock` locks and open counts held by the current epoch and advances to the
     /// next epoch, reclaiming any unlinked inodes immediately.
-    #[cfg(feature = "simulation")]
+    #[cfg(any(feature = "simulation", all(unix, feature = "object-store")))]
     pub(crate) fn crash_process(&mut self, next_boot_id: Option<String>) -> u64 {
         let crashed_epoch = self.process_epoch;
         self.process_epoch = self.process_epoch.wrapping_add(1);
@@ -542,10 +605,9 @@ impl InMemoryDisk {
         let gone = self.inode(inode);
         if gone.names == 0
             && gone.opens == 0
-            && let Some(_removed) = self.inodes.remove(&inode)
+            && let Some(removed) = self.inodes.remove(&inode)
         {
-            #[cfg(feature = "simulation")]
-            self.credit_freed_bytes(_removed.device, _removed.data.allocated());
+            self.credit_freed_bytes(removed.device, removed.data.allocated());
         }
     }
 
@@ -572,7 +634,6 @@ impl InMemoryDisk {
     }
 
     fn free_bytes_on(&self, device: u64) -> u64 {
-        #[cfg(feature = "simulation")]
         if let Some(&free) = self.free_space_overrides.get(&device) {
             return free;
         }
@@ -585,7 +646,6 @@ impl InMemoryDisk {
         Self::CAPACITY.saturating_sub(allocated)
     }
 
-    #[cfg(feature = "simulation")]
     fn credit_freed_bytes(&mut self, device: u64, freed: u64) {
         if let Some(free) = self.free_space_overrides.get_mut(&device) {
             *free = free.saturating_add(freed);
@@ -593,33 +653,26 @@ impl InMemoryDisk {
     }
 
     fn set_inode_size(&mut self, inode_id: u64, size: u64) {
-        #[cfg(feature = "simulation")]
         let (device, before) = {
             let inode = self.inode(inode_id);
             (inode.device, inode.data.allocated())
         };
         self.inode_mut(inode_id).data.set_size(size);
-        #[cfg(feature = "simulation")]
-        {
-            let after = self.inode(inode_id).data.allocated();
-            self.credit_freed_bytes(device, before.saturating_sub(after));
-        }
+        let after = self.inode(inode_id).data.allocated();
+        self.credit_freed_bytes(device, before.saturating_sub(after));
     }
 
     fn write_inode_at(&mut self, inode_id: u64, bytes: &[u8], offset: u64) -> io::Result<()> {
-        #[cfg(feature = "simulation")]
-        {
-            let inode = self.inode(inode_id);
-            let device = inode.device;
-            if let Some(&free) = self.free_space_overrides.get(&device) {
-                let needed = inode.data.new_allocation_bytes(bytes.len(), offset);
-                if needed > free {
-                    return Err(io::Error::from_raw_os_error(Error::raw_os_error(
-                        io::ErrorKind::StorageFull,
-                    )));
-                }
-                self.free_space_overrides.insert(device, free - needed);
+        let inode = self.inode(inode_id);
+        let device = inode.device;
+        if let Some(&free) = self.free_space_overrides.get(&device) {
+            let needed = inode.data.new_allocation_bytes(bytes.len(), offset);
+            if needed > free {
+                return Err(io::Error::from_raw_os_error(Error::raw_os_error(
+                    io::ErrorKind::StorageFull,
+                )));
             }
+            self.free_space_overrides.insert(device, free - needed);
         }
         self.inode_mut(inode_id).data.write_at(bytes, offset);
         Ok(())
@@ -783,6 +836,13 @@ impl OpenFile {
         let disk = self.0.file_system.disk();
         self.0.check_epoch(&disk)?;
         let cap = max_bytes.min(buf_len);
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        let mut disk = disk;
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        if cap > 0 && offset >= PAGE_SIZE_U64 && std::mem::take(&mut disk.faults.read) {
+            disk.faults.failed_chunks += 1;
+            return Err(io::Error::other("simulated chunk read failure"));
+        }
         // SAFETY: caller guarantees `buf_ptr` is valid for `buf_len >= cap` writable bytes.
         Ok(unsafe {
             disk.inode(self.0.inode)
@@ -823,6 +883,11 @@ impl OpenFile {
         if offset >= PAGE_SIZE_U64 && disk.fail_data_inodes.contains(&self.0.inode) {
             return Err(io::Error::other("simulated chunk data write failure"));
         }
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        if offset >= PAGE_SIZE_U64 && std::mem::take(&mut disk.faults.write) {
+            disk.faults.failed_chunks += 1;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         // SAFETY: caller guarantees `buf_ptr` is valid for `buf_len >= cap` readable bytes.
         let bytes = unsafe { std::slice::from_raw_parts(buf_ptr, cap) };
         disk.write_inode_at(self.0.inode, bytes, offset)?;
@@ -861,6 +926,11 @@ impl OpenFile {
         }
         let mut disk = self.0.file_system.disk();
         self.0.check_epoch(&disk)?;
+        #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+        if std::mem::take(&mut disk.faults.log) {
+            disk.faults.append_failed = true;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         let end = disk.inode(self.0.inode).data.size();
         disk.write_inode_at(self.0.inode, bytes, end)
     }
@@ -1037,7 +1107,6 @@ impl SparsePages {
         self.pages.len() as u64 * PAGE_SIZE_U64
     }
 
-    #[cfg(feature = "simulation")]
     fn new_allocation_bytes(&self, len: usize, offset: u64) -> u64 {
         if len == 0 {
             return 0;

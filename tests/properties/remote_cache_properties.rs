@@ -19,7 +19,7 @@ use t4::policy::{
 };
 use t4::{RemoteByteStream, RemoteCache, RemoteFile, RemoteResult, RemoteStorage};
 use t4_models::{
-    BLOCK_SIZE, ByteRange, ByteScript, FileSize, ObjectContent, PAGE_SIZE, PageAlignment,
+    BLOCK_SIZE, ByteRange, ByteScript, FileSize, ObjectContent, PAGE_SIZE, PageAlignment, TestGate,
 };
 
 use super::PropertyBudget;
@@ -1078,42 +1078,6 @@ fn remote_cache_deterministic_seeds() {
     );
 }
 
-struct ManualSleepGate {
-    state: Mutex<(bool, Vec<Waker>)>,
-}
-
-impl ManualSleepGate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new((false, Vec::new())),
-        })
-    }
-
-    fn open(&self) {
-        let wakers = {
-            let mut state = self.state.lock().unwrap();
-            state.0 = true;
-            std::mem::take(&mut state.1)
-        };
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-
-    async fn wait(&self) {
-        std::future::poll_fn(|cx| {
-            let mut state = self.state.lock().unwrap();
-            if state.0 {
-                Poll::Ready(())
-            } else {
-                state.1.push(cx.waker().clone());
-                Poll::Pending
-            }
-        })
-        .await;
-    }
-}
-
 #[derive(Default)]
 struct PeerWakeSignal {
     woken: Mutex<bool>,
@@ -1149,14 +1113,14 @@ impl PeerWakeSignal {
 #[derive(Default)]
 struct VirtualClock {
     now: Duration,
-    alarms: std::collections::BTreeMap<Duration, Vec<std::sync::Weak<ManualSleepGate>>>,
+    alarms: std::collections::BTreeMap<Duration, Vec<std::sync::Weak<TestGate>>>,
 }
 
 impl VirtualClock {
     const MAX_TICKS: usize = 1024;
 
     fn sleep(&mut self, delay: Duration) -> futures_util::future::BoxFuture<'static, ()> {
-        let gate = ManualSleepGate::new();
+        let gate = Arc::new(TestGate::default());
         self.alarms
             .entry(self.now + delay)
             .or_default()
@@ -1260,12 +1224,12 @@ struct StalledSource {
     sim: t4::sim::Simulation,
     content: ObjectContent,
     target: StallTarget,
-    first_gate: Arc<ManualSleepGate>,
+    first_gate: Arc<TestGate>,
     partial: bool,
     clock: Arc<Mutex<VirtualClock>>,
     calls: Mutex<Vec<(Range<u64>, Duration)>>,
-    extra: Arc<ManualSleepGate>,
-    finish: Arc<ManualSleepGate>,
+    extra: Arc<TestGate>,
+    finish: Arc<TestGate>,
 }
 
 #[async_trait]
@@ -1472,7 +1436,7 @@ struct StalledPeerHarness;
 impl StalledPeerHarness {
     fn run(scenario: &StalledPeerScenario) {
         let content = ObjectContent::new(77, scenario.file_size);
-        let first_gate = ManualSleepGate::new();
+        let first_gate = Arc::new(TestGate::default());
         let clock = Arc::new(Mutex::new(VirtualClock::default()));
         let delays = Arc::new(Mutex::new(Vec::new()));
         let merged = scenario.stall_target != StallTarget::FirstGet;
@@ -1485,8 +1449,8 @@ impl StalledPeerHarness {
             partial: scenario.stall_after_partial,
             clock: clock.clone(),
             calls: Mutex::new(Vec::new()),
-            extra: ManualSleepGate::new(),
-            finish: ManualSleepGate::new(),
+            extra: Arc::new(TestGate::default()),
+            finish: Arc::new(TestGate::default()),
         });
 
         let configure = |mut builder: t4::RemoteCacheBuilder| {

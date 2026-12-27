@@ -10,6 +10,204 @@ fn whole(file: usize) -> ScenarioRead {
 }
 
 #[test]
+fn client_refetches_a_failed_owner_disk_read() {
+    crate::io::test_schedule::TestSchedule::check(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let read = Read {
+            process: 1,
+            read: whole(0),
+        };
+        let write = WriteBehind {
+            file: 0,
+            size: Some(4096),
+        };
+        run.apply(1, &write);
+        run.apply(2, &read);
+        // Only a GET can reveal the new bytes. The disk still holds the first version.
+        run.apply(3, &write);
+        run.apply(4, &read);
+        assert_eq!(run.witnessed(1, 0), 1);
+        run.apply(5, &DiskFault(SharedDiskFault::Read));
+        run.apply(6, &read);
+        assert_eq!(run.witnessed(1, 0), 3);
+        run.finish(7);
+    });
+}
+
+#[test]
+fn disk_admission_recovers_after_low_space_and_a_failed_write() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let read = Read {
+            process: 1,
+            read: whole(0),
+        };
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(4096),
+            },
+        );
+        run.apply(2, &DiskFault(SharedDiskFault::LowSpace));
+        run.apply(3, &read);
+        run.apply(4, &read);
+        assert_eq!(run.fetched_blocks(), 2);
+        run.apply(5, &DiskFault(SharedDiskFault::RestoreSpace));
+        run.apply(6, &DiskFault(SharedDiskFault::Write));
+        run.apply(7, &read);
+        run.apply(8, &read);
+        run.apply(9, &read);
+        assert_eq!(run.fetched_blocks(), 4);
+        run.apply(10, &Shutdown { process: 0 });
+        run.apply(11, &RebootHost);
+        run.apply(12, &read);
+        assert_eq!(run.fetched_blocks(), 5);
+        // A second file can reuse the first extent below the reserve.
+        run.apply(13, &DiskFault(SharedDiskFault::LowSpace));
+        run.apply(
+            14,
+            &WriteBehind {
+                file: 1,
+                size: Some(4096),
+            },
+        );
+        let other = Read {
+            process: 1,
+            read: whole(1),
+        };
+        run.apply(15, &other);
+        run.apply(16, &other);
+        assert_eq!(run.fetched_blocks(), 6);
+        run.finish(17);
+    });
+}
+
+#[test]
+fn reboot_discards_a_block_that_survives_a_same_boot_restart() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let read = Read {
+            process: 1,
+            read: whole(0),
+        };
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(4096),
+            },
+        );
+        run.apply(2, &read);
+        run.apply(3, &Shutdown { process: 0 });
+        run.apply(4, &MoveFiles { files: vec![0] });
+        run.apply(5, &read);
+        assert_eq!(run.fetched_blocks(), 1);
+        run.apply(6, &RebootHost);
+        run.apply(7, &read);
+        assert_eq!(run.fetched_blocks(), 2);
+        run.finish(8);
+    });
+}
+
+#[test]
+fn failed_log_rebase_starts_cold_on_the_same_boot() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        let write = WriteBehind {
+            file: 0,
+            size: Some(4096),
+        };
+        let read = Read {
+            process: 1,
+            read: whole(0),
+        };
+        let restart = MoveFiles { files: vec![0] };
+        run.apply(1, &write);
+        run.apply(2, &read);
+        run.apply(3, &restart);
+        run.apply(4, &read);
+        assert_eq!(run.fetched_blocks(), 1);
+        // The owner stamp changes before the temporary log write fails.
+        run.apply(5, &Drop { process: 1 });
+        run.apply(6, &Drop { process: 0 });
+        run.fail_rebase();
+        run.apply(7, &restart);
+        run.apply(8, &read);
+        assert_eq!(run.fetched_blocks(), 2);
+        run.finish(9);
+    });
+}
+
+#[test]
+fn failed_append_then_handoff_and_reboot() {
+    use crate::io::test_schedule::TestSchedule;
+
+    for count in 1..=101_u32 {
+        arbtest::arbtest(|u| {
+            let schedule = u.arbitrary()?;
+            let file = u.choose_index(Model::FILES)?;
+            let size = u.int_in_range(1..=8192)?;
+            let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+            let client_read = || Read {
+                process: 1,
+                read: whole(file),
+            };
+            let operations = [
+                WriteBehind {
+                    file,
+                    size: Some(size),
+                },
+                client_read(),
+                DiskFault(SharedDiskFault::Log),
+                Shutdown { process: 0 },
+                Drop { process: 0 },
+                Tick,
+                client_read(),
+                Write {
+                    process: 1,
+                    file,
+                    size: Some(size + 1),
+                },
+                client_read(),
+                RebootHost,
+                ReadListed {
+                    process: 1,
+                    file,
+                    stale: true,
+                    range: 0..size,
+                },
+                client_read(),
+            ];
+            let exercise = move || {
+                let mut run = ScenarioRun::start(&settings);
+                for (i, op) in operations.iter().enumerate() {
+                    run.apply(i + 1, op);
+                    if matches!(op, Shutdown { .. }) {
+                        assert!(run.append_failed());
+                        run.assert_log_closed(0);
+                    }
+                    if matches!(op, Write { .. }) {
+                        // The remaining client took ownership and installed a fresh log.
+                        assert!(!run.append_failed());
+                    }
+                }
+                run.finish(operations.len() + 1);
+            };
+            TestSchedule::check_with_default_seeds(&[schedule], 1, exercise.clone());
+            TestSchedule::iterations(1, exercise);
+            Ok(())
+        })
+        .seed(u64::from(count.wrapping_mul(0x517c_c1b7)) << 32 | 128)
+        .run();
+    }
+}
+
+#[test]
 fn on_disk_working_set_above_disk_tier_evicts_below_combined_capacity() {
     // Disk-only admission stores zero blocks in RAM, so 3 blocks on a (4 RAM, 2 disk) cache must
     // evict and refetch even though 3 <= 4 + 2.
@@ -699,6 +897,224 @@ fn arbtest_shared_schedules() {
 }
 
 #[test]
+fn client_forget_path_retires_the_size_before_another_client_queries_it() {
+    use crate::io::test_schedule::TestSchedule;
+
+    // The original decode of 0x298f_d519_0000_0080 before the disk fault operations.
+    let settings = SharedSettings::new(4)
+        .with_tiers(16, 64)
+        .with_network_blocks(4)
+        .with_region_bytes(2 * MIB)
+        .coalescing_frames()
+        .congested_ipc()
+        .with_custom_reads();
+    let suffix = |len| ScenarioRead::new(0, Some(GetRange::Suffix(len)));
+    let scenario = SharedScenario::new(
+        settings,
+        vec![
+            WriteBehind {
+                file: 0,
+                size: Some(3_831_000),
+            },
+            WriteBehind {
+                file: 1,
+                size: Some(1_914_952),
+            },
+            WriteBehind {
+                file: 2,
+                size: Some(866_507),
+            },
+            WriteBehind {
+                file: 3,
+                size: Some(2_093_174),
+            },
+            Write {
+                process: 3,
+                file: 0,
+                size: Some(4_964_809),
+            },
+            Write {
+                process: 3,
+                file: 2,
+                size: Some(8_380_981),
+            },
+            GiveUp {
+                process: 0,
+                read: suffix(8 * MIB),
+                polls: 2,
+            },
+            List {
+                process: 3,
+                delimiter: true,
+            },
+            Join,
+            Read {
+                process: 0,
+                read: suffix(218_686),
+            },
+            Read {
+                process: 1,
+                read: whole(1),
+            },
+            GiveUp {
+                process: 2,
+                read: bounded(1, 8_389_222..10_480_480),
+                polls: 3,
+            },
+            // This overwrite sends ForgetPath for the size that process 1 cached.
+            Write {
+                process: 3,
+                file: 1,
+                size: Some(3_140_019),
+            },
+            Restart { process: 2 },
+            Forget {
+                process: 3,
+                file: 2,
+            },
+            Join,
+            WriteBehind {
+                file: 0,
+                size: Some(7_341_911),
+            },
+            ForgetUnsynced {
+                process: 3,
+                file: 0,
+                all: false,
+            },
+            Spawn {
+                process: 2,
+                action: SpawnAction::KnownSize { file: 1 },
+            },
+            Read {
+                process: 2,
+                read: whole(0),
+            },
+        ],
+    );
+    let random = scenario.clone();
+    TestSchedule::fuzzed(0xb54a_1a26_b6bf_0d6f, move || random.play());
+    TestSchedule::once(move || scenario.play());
+}
+
+#[test]
+fn list_eviction_can_exclude_the_last_path_from_retirement() {
+    // Minimized from 0x6734_71c4_0000_0080. File 2 evicts a new LIST entry.
+    // The observation fence then rejects file 3 even without concurrent reads.
+    crate::io::test_schedule::TestSchedule::fuzzed(0xfec6_ff1a, || {
+        let settings = SharedSettings::new(2).with_max_tracked_paths(2);
+        let mut run = ScenarioRun::start(&settings);
+        let mut step = 1;
+        for file in 0..Model::FILES {
+            run.apply(
+                step,
+                &WriteBehind {
+                    file,
+                    size: Some(64),
+                },
+            );
+            step += 1;
+        }
+        run.apply(
+            step,
+            &Read {
+                process: 1,
+                read: whole(3),
+            },
+        );
+        step += 1;
+        run.apply(
+            step,
+            &WriteBehind {
+                file: 3,
+                size: Some(96),
+            },
+        );
+        step += 1;
+        run.apply(
+            step,
+            &List {
+                process: 1,
+                delimiter: false,
+            },
+        );
+        step += 1;
+        assert_eq!(run.known_size(0, 3), Some(64));
+        run.apply(
+            step,
+            &KnownSize {
+                process: 0,
+                file: 3,
+            },
+        );
+        step += 1;
+        run.apply(
+            step,
+            &Forget {
+                process: 1,
+                file: 3,
+            },
+        );
+        step += 1;
+        assert_eq!(run.known_size(0, 3), None);
+        run.apply(
+            step,
+            &KnownSize {
+                process: 0,
+                file: 3,
+            },
+        );
+        run.finish(step + 1);
+    });
+}
+
+#[test]
+fn list_retires_kept_entries_under_bounded_tracked_paths() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let settings = SharedSettings::new(2).with_max_tracked_paths(3);
+        let mut run = ScenarioRun::start(&settings);
+        let mut step = 1;
+        for file in 0..Model::FILES {
+            run.apply(
+                step,
+                &WriteBehind {
+                    file,
+                    size: Some(64),
+                },
+            );
+            step += 1;
+        }
+        run.apply(
+            step,
+            &Read {
+                process: 1,
+                read: whole(3),
+            },
+        );
+        step += 1;
+        assert_eq!(run.known_size(0, 3), Some(64));
+        run.apply(
+            step,
+            &WriteBehind {
+                file: 3,
+                size: Some(96),
+            },
+        );
+        step += 1;
+        run.apply(
+            step,
+            &List {
+                process: 1,
+                delimiter: false,
+            },
+        );
+        step += 1;
+        assert_eq!(run.known_size(0, 3), None);
+        run.finish(step);
+    });
+}
+
+#[test]
 fn arbtest_general_shared_scenarios() {
     let run_seed = |seed: u64, pct: bool| {
         arbtest::arbtest(|u| {
@@ -718,10 +1134,6 @@ fn arbtest_general_shared_scenarios() {
         .seed(seed)
         .run();
     };
-    // Exercises owner-side `ClientFrame::ForgetPath` floor enforcement via `KnownSize`.
-    run_seed(0x298f_d519_0000_0080, true);
-    run_seed(0x298f_d519_0000_0080, false);
-
     // Mix `T4_SHUTTLE_SEED` into the high 32 bits only: `arbtest` reads the low 32 bits as the
     // entropy buffer size.
     let env_mix = std::env::var("T4_SHUTTLE_SEED").ok().map_or(0_u32, |raw| {

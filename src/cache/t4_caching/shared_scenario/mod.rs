@@ -92,6 +92,10 @@ pub enum SharedOperation {
     Shutdown { process: usize },
     /// Polls `shutdown()` `polls` times and then drops the shutdown future.
     CancelShutdown { process: usize, polls: u8 },
+    /// Arms a single I/O failure or changes the free space on the drive.
+    DiskFault(SharedDiskFault),
+    /// All processes lose volatile state and reopen the same files on a new boot.
+    RebootHost,
     /// Injects one listener-bind error on the next local takeover attempt.
     FailNextListen,
     /// Holds incoming client socket handshakes until released or synced.
@@ -138,6 +142,15 @@ pub enum SharedOperation {
     Tick,
     /// The script's thread steps aside, so the others run till they wait.
     Settle,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SharedDiskFault {
+    Read,
+    Write,
+    Log,
+    LowSpace,
+    RestoreSpace,
 }
 
 #[derive(Clone, Debug)]

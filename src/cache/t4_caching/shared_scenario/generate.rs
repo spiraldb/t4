@@ -89,7 +89,7 @@ impl SharedScenario {
     /// Reads two times in five, many on threads of their own.
     fn operation(u: &mut Unstructured<'_>) -> arbitrary::Result<SharedOperation> {
         let process = u.choose_index(Self::PROCESSES)?;
-        Ok(match u.choose_index(39)? {
+        Ok(match u.choose_index(42)? {
             0..=3 => SharedOperation::Read {
                 process,
                 read: Self::read(u)?,
@@ -181,6 +181,14 @@ impl SharedScenario {
             },
             32 => FailNextListen,
             33 => HoldHandshakes,
+            39 | 40 => DiskFault(*u.choose(&[
+                SharedDiskFault::Read,
+                SharedDiskFault::Write,
+                SharedDiskFault::Log,
+                SharedDiskFault::LowSpace,
+                SharedDiskFault::RestoreSpace,
+            ])?),
+            41 => RebootHost,
             _ => SharedOperation::Settle,
         })
     }
