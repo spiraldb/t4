@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 
 use super::ObjectCache;
 use crate::cache::policy::{ClockPolicy, PlacementPolicy, Tier};
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
-use crate::cache::storage::index::PathTable;
+use crate::cache::storage::chunks::ChunkTable;
+use crate::cache::storage::index::{BlockTable, Location, PathTable};
 use crate::cache::storage::persistence::{
     CommittedLogPrefixes, LogBase, LogMutation, PersistenceLog, VersionOnDisk,
 };
@@ -68,60 +69,44 @@ impl FuzzedLogBase {
         }
     }
 
-    /// Parses and round-trips `self` first, allocating a scratch directory via `make_dir` only
-    /// when `LogBase::fuzzed` accepts the input.
-    pub fn check_in<D: AsRef<Path>>(&self, make_dir: impl FnOnce() -> D) {
-        let Some(base) = LogBase::fuzzed(&self.body, Self::DISK_CHUNKS.get()) else {
-            return;
-        };
-        let dir = make_dir();
-        Self::verify_restored(dir.as_ref(), &base);
-    }
-
-    fn verify_restored(dir: &Path, base: &LogBase) {
-        let cache = Self::cache(dir);
-        let in_use = cache
-            .restore_and_check(base)
-            .unwrap_or_else(|error| panic!("{base:?} taken back: {error}"));
-        let blocks: usize = base
-            .versions()
-            .iter()
-            .map(|version| version.blocks().len())
-            .sum();
-        assert_eq!(in_use.len(), blocks, "{base:?} taken back: {in_use:?}");
-        assert!(in_use.iter().all(|&(tier, _)| tier == Tier::Disk));
-        for version in base.versions() {
-            let size = version.version().size();
-            assert_eq!(cache.known_size(version.path()), Some(size));
+    /// The directory callback remains part of the fuzz target API. A base needs no files.
+    pub fn check_in<D: AsRef<Path>>(&self, _make_dir: impl FnOnce() -> D) {
+        if let Some(base) = LogBase::fuzzed(&self.body, Self::DISK_CHUNKS.get()) {
+            Self::verify_restored(&base);
         }
     }
 
-    fn cache(dir: &Path) -> ObjectCache {
-        let mut wait = std::time::Duration::from_millis(1);
-        loop {
-            match Self::try_cache(dir) {
-                Ok(cache) => return cache,
-                Err(crate::Error::Io(err))
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(libc::EAGAIN | libc::ENOMEM | libc::EMFILE | libc::ENFILE)
-                    ) && wait <= std::time::Duration::from_millis(512) =>
-                {
-                    std::thread::sleep(wait);
-                    wait *= 2;
-                }
-                Err(err) => panic!("building restore verification cache failed: {err}"),
+    /// Exercise the tables behind the disk tier without an I/O worker or a disk writer.
+    /// The log_records target also checks the full ObjectCache restore path.
+    fn verify_restored(base: &LogBase) {
+        let capacity = NonZeroUsize::new(Self::DISK_CHUNKS.get() as usize).unwrap();
+        let paths = PathTable::with_capacity(capacity);
+        let blocks = BlockTable::new();
+        let chunks = ChunkTable::new(Self::DISK_CHUNKS.get());
+        let policy = ClockPolicy::new(NonZeroU32::MIN, Self::DISK_CHUNKS);
+        base.restore_paths(&paths);
+        paths.check_at_rest().unwrap();
+        let mut count = 0;
+        for entry in base.versions() {
+            let version = entry.version();
+            assert_eq!(paths.known_size(entry.path()), Some(version.size()));
+            for &(index, chunk) in entry.blocks() {
+                let key = BlockKey::new(version.id(), index);
+                chunks.restore(chunk, key);
+                assert!(blocks.install(key, None, Location::Disk(chunk)));
+                policy.on_admit(Tier::Disk, chunk, key);
+                count += 1;
             }
         }
-    }
-
-    fn try_cache(dir: &Path) -> crate::Result<ObjectCache> {
-        let file = (FileSystem::default()).open_cache_file(&dir.join("cache"), false)?;
-        let io = IoWorker::new(NonZeroU32::MIN, vec![file])?;
-        let disk = CacheFiles::on(io, NonZeroU32::MIN, Self::DISK_CHUNKS.get())?;
-        let placement: Arc<dyn PlacementPolicy> =
-            Arc::new(ClockPolicy::new(NonZeroU32::MIN, Self::DISK_CHUNKS));
-        ObjectCache::new(NonZeroU32::MIN, disk, placement)
+        let mut owners = chunks.blocks_at_rest().unwrap();
+        let occupied = policy.occupied_chunks_at_rest(Tier::Disk).unwrap();
+        assert_eq!(occupied.len(), count);
+        for chunk in occupied {
+            let key = owners[chunk.index() as usize].take().unwrap();
+            assert_eq!(blocks.get(key), Some(Location::Disk(chunk)));
+        }
+        assert!(owners.iter().all(Option::is_none));
+        assert_eq!(blocks.entries().len(), count);
     }
 }
 
@@ -237,6 +222,52 @@ impl FuzzedLogRecords {
         self.check_with(dir, true);
     }
 
+    fn verify_cache_restore(dir: &Path, base: &LogBase) {
+        let cache = Self::cache(dir);
+        let in_use = cache
+            .restore_and_check(base)
+            .unwrap_or_else(|error| panic!("{base:?} taken back: {error}"));
+        let blocks: usize = base
+            .versions()
+            .iter()
+            .map(|version| version.blocks().len())
+            .sum();
+        assert_eq!(in_use.len(), blocks, "{base:?} taken back: {in_use:?}");
+        assert!(in_use.iter().all(|&(tier, _)| tier == Tier::Disk));
+        for version in base.versions() {
+            let size = version.version().size();
+            assert_eq!(cache.known_size(version.path()), Some(size));
+        }
+    }
+
+    fn cache(dir: &Path) -> ObjectCache {
+        let mut wait = std::time::Duration::from_millis(1);
+        loop {
+            match Self::try_cache(dir) {
+                Ok(cache) => return cache,
+                Err(crate::Error::Io(err))
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EAGAIN | libc::ENOMEM | libc::EMFILE | libc::ENFILE)
+                    ) && wait <= std::time::Duration::from_millis(512) =>
+                {
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                Err(err) => panic!("building restore verification cache failed: {err}"),
+            }
+        }
+    }
+
+    fn try_cache(dir: &Path) -> crate::Result<ObjectCache> {
+        let file = (FileSystem::default()).open_cache_file(&dir.join("cache"), false)?;
+        let io = IoWorker::new(NonZeroU32::MIN, vec![file])?;
+        let disk = CacheFiles::on(io, NonZeroU32::MIN, Self::DISK_CHUNKS.get())?;
+        let placement: Arc<dyn PlacementPolicy> =
+            Arc::new(ClockPolicy::new(NonZeroU32::MIN, Self::DISK_CHUNKS));
+        ObjectCache::new(NonZeroU32::MIN, disk, placement)
+    }
+
     fn check_with(&self, dir: &Path, require_valid_multi_record: bool) {
         let file_system = FileSystem::default();
         let cache_path = dir.join("cache");
@@ -334,7 +365,7 @@ impl FuzzedLogRecords {
             "{base:?} did not round-trip through rebase and replay"
         );
         drop((log, file));
-        FuzzedLogBase::verify_restored(dir, &base);
+        Self::verify_cache_restore(dir, &base);
     }
 }
 
@@ -966,8 +997,8 @@ mod tests {
     }
 
     #[test]
-    fn fuzzed_log_base_lazy_tempdir_and_replay() {
-        // Rejected raw and out-of-range inputs must skip allocating a scratch directory.
+    fn fuzzed_log_base_restores_without_a_directory() {
+        let no_dir = || -> &Path { panic!("a log base needs no directory") };
         for rejected in [
             FuzzedLogBase::new(&[0xFF; 13]),
             FuzzedLogBase::of_versions(
@@ -981,12 +1012,8 @@ mod tests {
                 )],
             ),
         ] {
-            let mut allocated_dir = false;
-            rejected.check_in(|| {
-                allocated_dir = true;
-                tempfile::tempdir().unwrap()
-            });
-            assert!(!allocated_dir, "rejected LogBase must not allocate tempdir");
+            assert!(LogBase::fuzzed(&rejected.body, FuzzedLogBase::DISK_CHUNKS.get()).is_none());
+            rejected.check_in(no_dir);
         }
 
         // Valid empty and multi-version bases restore and pass the checks at rest.
@@ -1012,17 +1039,13 @@ mod tests {
                 ],
             ),
         ] {
-            let mut allocated_dir = false;
-            valid.check_in(|| {
-                allocated_dir = true;
-                tempfile::tempdir().unwrap()
-            });
-            assert!(allocated_dir, "valid LogBase must verify restored cache");
+            assert!(LogBase::fuzzed(&valid.body, FuzzedLogBase::DISK_CHUNKS.get()).is_some());
+            valid.check_in(no_dir);
         }
 
         arbtest::arbtest(|u| {
             let base: FuzzedLogBase = u.arbitrary()?;
-            base.check_in(|| tempfile::tempdir().unwrap());
+            base.check_in(no_dir);
             Ok(())
         })
         .budget_ms(200);

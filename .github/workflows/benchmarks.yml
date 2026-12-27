@@ -7,6 +7,9 @@ run-name: >-
     (github.event_name == 'workflow_dispatch' && inputs.anchor_ref != '' && ' [anchor]' || '')
   }}${{
     github.event_name == 'workflow_dispatch' && inputs.fail_on_regression == false && ' [advisory]' || ''
+  }}${{
+    github.event_name == 'workflow_dispatch' &&
+    (inputs.scheduled && github.actor == 'github-actions[bot]' && ' [scheduled]' || ' [manual]') || ''
   }}
 
 # Main-branch runs are scheduled by `.github/workflows/benchmarks-trigger.yml` (at most once per
@@ -22,6 +25,10 @@ on:
     types: [checks_requested]
   workflow_dispatch:
     inputs:
+      scheduled:
+        description: For the scheduled benchmark trigger only
+        type: boolean
+        default: false
       suite:
         description: Benchmark suite to run
         type: choice

@@ -1098,6 +1098,18 @@ def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
             )
         else:
             gb_val = _require_positive_float(item.get("gb_per_s"), f"tier_workload {case} gb_per_s")
+            if case == "compaction_lazy_path_churn":
+                if not resident_paths or not p99_checked or not shutdown_val:
+                    raise ValueError(f"{case} requires disk replay, p99 latency and shutdown time")
+                if durable_gb_val is None or durable_gb_val > gb_val:
+                    raise ValueError(f"{case} requires durable throughput at or below batch throughput")
+                if (
+                    counters["asked_bytes"] != counters["source_gets"] * (1 << 20)
+                    or counters["fetched_bytes"] != counters["asked_bytes"]
+                ):
+                    raise ValueError(f"{case} requires one full fetch per measured file")
+                if counters["source_gets"] != item.get("ops") or resident_paths > counters["source_gets"]:
+                    raise ValueError(f"{case} has inconsistent GET and replay counts")
             opt_float(item, "p50_ns", case)
             details = {"elapsed_ms": item.get("elapsed_ms"), "p50_ns": item.get("p50_ns"), "p99_ns": item.get("p99_ns"), **counters}
             if cpu_val is not None:
@@ -1567,7 +1579,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                             bench_cpus=bench_cpus,
                             timeout_s=120,
                             log_path=log_path,
-                            extra_env={**BENCH_EXTRA_ENV, "T4_BENCH_DISK_DIR": str(s_dirs[0])},
+                            extra_env={
+                                **BENCH_EXTRA_ENV,
+                                "T4_BENCH_DISK_DIR": str(s_dirs[0]),
+                                "T4_BENCH_ALLOW_BUFFERED_IO": "0",
+                            },
                         )
                 else:
                     stdout, _ = run_cmd(
