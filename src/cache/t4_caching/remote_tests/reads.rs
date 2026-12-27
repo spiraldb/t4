@@ -463,3 +463,477 @@ fn shared_client_shutdown_disconnects_cleanly_while_owner_flushes_log() {
         "owner shutdown must flush pending persistence log entries ({len_before} -> {len_after})"
     );
 }
+
+#[test]
+fn only_a_timer_enables_the_default_late_race() {
+    use crate::cache::policy::{BlockSource, RaceStragglers};
+
+    let source = TestStorage::bytes(Bytes::new());
+    let read = LocatedRead::new(b"f", 4, 0..4, None, 0, &[BlockSource::Remote]);
+    let plan = |builder: RemoteCacheBuilder| builder.build().unwrap().inner.reads.plan(&read);
+    assert_eq!(plan(source.builder()), FetchRuns::default().plan(&read));
+    let timed = source
+        .builder()
+        .with_sleep(|_| Box::pin(std::future::pending()));
+    assert_eq!(
+        plan(timed).gets()[0].late_race(),
+        Some(RaceStragglers::START)
+    );
+}
+
+#[derive(Clone, Default)]
+struct GetEvents(Arc<Mutex<Vec<(u8, crate::cache::policy::IoPhase)>>>);
+
+impl ReadPolicy for GetEvents {
+    fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+        FetchRuns::default().plan(read)
+    }
+
+    fn on_io(&self, event: &IoEvent<'_>) {
+        if let Io::Get { racer, .. } = event.io() {
+            self.0.lock().unwrap().push((*racer, event.phase()));
+        }
+    }
+}
+
+#[test]
+fn uncached_reads_hold_the_cap_until_body_completion_or_drop() {
+    use crate::cache::policy::IoPhase::*;
+    let events = GetEvents::default();
+    let source = TestStorage::stall_first(Bytes::from_static(b"abcdefgh"), Arc::default());
+    let cache = source
+        .builder()
+        .with_network_rate(4, std::time::Duration::from_secs(1))
+        .with_read_policy(events.clone())
+        .build()
+        .unwrap();
+    let file = cache.open("x".repeat(1024), None, 8);
+    let mut first = Box::pin(file.read(0..4, None));
+    let mut second = Box::pin(file.read(4..6, None));
+    let mut third = Box::pin(file.read(6..8, None));
+    let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    assert!(third.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(cache.inner.network.bytes_in_flight(), 4);
+    assert_eq!(source.get_count(), 1);
+    drop(first);
+    let bytes = block_on(second).unwrap();
+    assert_eq!(bytes, "ef");
+    assert_eq!(bytes.as_ptr() as usize % crate::PAGE_SIZE, 4);
+    let tail = block_on(third).unwrap();
+    assert_eq!(tail, "gh");
+    assert_eq!(tail.as_ptr() as usize % crate::PAGE_SIZE, 6);
+    assert_eq!(source.get_count(), 3, "uncached waiters must not merge");
+    assert_eq!(cache.inner.network.bytes_in_flight(), 0);
+    assert!(matches!(
+        events.0.lock().unwrap().as_slice(),
+        [
+            (0, Started),
+            (0, Answered { .. }),
+            (0, Cancelled { .. }),
+            (0, Started),
+            (0, Answered { .. }),
+            (0, Finished { bytes: 2, .. }),
+            (0, Landed { .. }),
+            (0, Started),
+            (0, Answered { .. }),
+            (0, Finished { bytes: 2, .. }),
+            (0, Landed { .. })
+        ]
+    ));
+}
+
+#[test]
+fn arbtest_mixed_cached_and_uncached_reads_respect_cap_and_release_on_drop() {
+    use crate::cache::policy::IoPhase::*;
+    use futures_util::StreamExt;
+    use std::sync::atomic::AtomicBool;
+
+    arbtest::arbtest(|u| {
+        let cap = u.int_in_range(6u64..=18)?;
+        let oversized_len = cap + 4;
+        let file_len = 32usize;
+        let data = Bytes::from(
+            (0..file_len)
+                .map(|i| b'A' + (i as u8 % 26))
+                .collect::<Vec<_>>(),
+        );
+        let gates: Arc<Mutex<Vec<Arc<AtomicBool>>>> = Arc::default();
+        let queue = Arc::clone(&gates);
+        let body = data.clone();
+        let source = TestStorage::new(move |_, _, range| {
+            let slice = body.slice(range.start as usize..range.end as usize);
+            let mid = slice.len() / 2;
+            let (head, tail) = (slice.slice(..mid), slice.slice(mid..));
+            let released = Arc::new(AtomicBool::new(false));
+            queue.lock().unwrap().push(Arc::clone(&released));
+            let tail_stream = stream::once(std::future::poll_fn(move |_| {
+                if released.load(Ordering::Relaxed) {
+                    std::task::Poll::Ready(Ok(tail.clone()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }));
+            Ok(Box::pin(stream::iter([Ok(head)]).chain(tail_stream)))
+        });
+        let events = GetEvents::default();
+        let cache = source
+            .builder()
+            .with_network_rate(cap, std::time::Duration::from_secs(1))
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+            .with_read_policy(events.clone())
+            .build()
+            .unwrap();
+        let cached = [
+            cache.open("c0", None, 6),
+            cache.open("c1", None, 6),
+            cache.open("c2", None, 6),
+            cache.open("c3", None, 6),
+        ];
+        let oversized = cache.open("big", None, oversized_len);
+        let uncached = cache.open("u".repeat(1025), None, file_len as u64);
+
+        let count = u.int_in_range(1usize..=8)?;
+        let mut active: Vec<(BoxFuture<'_, Bytes>, Bytes, bool)> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let cancel = u.ratio(1, 3)?;
+            let kind = u.int_in_range(0u8..=5)?;
+            let (file, limit) = match kind {
+                0..=3 => (&cached[kind as usize], 6),
+                4 => (&oversized, oversized_len),
+                _ => (&uncached, file_len as u64),
+            };
+            let start = u.int_in_range(0u64..=(limit - 1))?;
+            let max_len = if kind == 5 {
+                cap.min(limit - start)
+            } else {
+                limit - start
+            };
+            let len = u.int_in_range(1u64..=max_len)?;
+            let range = start..(start + len);
+            let expected = data.slice(range.start as usize..range.end as usize);
+            let fut: BoxFuture<'_, Bytes> =
+                Box::pin(async move { file.read(range, None).await.unwrap() });
+            active.push((fut, expected, cancel));
+        }
+
+        let check_cap = || {
+            let in_flight = cache.inner.network.bytes_in_flight();
+            assert!(
+                in_flight <= cap || in_flight == oversized_len,
+                "in_flight {in_flight} violated cap {cap} (oversized={oversized_len})",
+            );
+        };
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        while !active.is_empty() {
+            let mut idx = 0;
+            while idx < active.len() {
+                match active[idx].0.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(got) => {
+                        let (_, expected, _) = active.remove(idx);
+                        assert_eq!(got, expected);
+                    }
+                    std::task::Poll::Pending => {
+                        check_cap();
+                        if active[idx].2 {
+                            let _ = active.remove(idx);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+                check_cap();
+            }
+            let pending_gates: Vec<_> = gates.lock().unwrap().drain(..).collect();
+            for gate in pending_gates {
+                gate.store(true, Ordering::Relaxed);
+            }
+        }
+
+        assert_eq!(cache.inner.network.bytes_in_flight(), 0);
+        let recorded = events.0.lock().unwrap();
+        let starts = recorded
+            .iter()
+            .filter(|(_, p)| matches!(p, Started))
+            .count();
+        let terminals = recorded
+            .iter()
+            .filter(|(_, p)| matches!(p, Landed { .. } | Failed { .. } | Cancelled { .. }))
+            .count();
+        assert_eq!(
+            starts, terminals,
+            "every Started GET must emit one terminal phase"
+        );
+        Ok(())
+    })
+    .budget_ms(200)
+    .run();
+}
+
+#[test]
+fn a_late_winner_reports_the_outcome_of_its_block_writes() {
+    use crate::cache::FileVersionId;
+    use crate::cache::cache_stores::{CacheStoreFetch, FileVersionKey, VersionIdSource};
+    use crate::cache::policy::IoPhase::*;
+    use std::num::NonZeroU8;
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    enum Stop {
+        RejectPiece,
+        RejectFinish,
+        StallPiece,
+        StallFinish,
+    }
+
+    impl CacheStoreFetch<'static> for Stop {
+        fn range(&self) -> Range<u64> {
+            0..4
+        }
+        fn file(&self) -> FileVersionKey {
+            FileVersionKey::new(VersionIdSource::OwnCache, FileVersionId::new(1))
+        }
+        fn race(&self) -> NonZeroU8 {
+            NonZeroU8::MIN
+        }
+        fn late_race(&self) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+        fn land(&mut self, piece: Bytes) -> BoxFuture<'_, crate::Result<()>> {
+            assert_eq!(piece, "abcd");
+            Box::pin(async move {
+                match self {
+                    Self::RejectPiece => Err(crate::Error::RangeOutOfBounds),
+                    Self::StallPiece => std::future::pending().await,
+                    _ => Ok(()),
+                }
+            })
+        }
+        fn finish(self: Box<Self>) -> BoxFuture<'static, crate::Result<()>> {
+            Box::pin(async move {
+                match *self {
+                    Self::RejectFinish => Err(crate::Error::RangeOutOfBounds),
+                    Self::StallFinish => std::future::pending().await,
+                    _ => unreachable!(),
+                }
+            })
+        }
+    }
+
+    for stop in [
+        Stop::RejectPiece,
+        Stop::RejectFinish,
+        Stop::StallPiece,
+        Stop::StallFinish,
+    ] {
+        let source = TestStorage::stall_first(Bytes::from_static(b"abcd"), Arc::default());
+        let events = GetEvents::default();
+        let cache = source
+            .builder()
+            .with_read_policy(events.clone())
+            .with_sleep(|_| panic!("the deadline already passed"))
+            .build()
+            .unwrap();
+        let file = cache.open("f", None, 4);
+        let mut fetch = Box::pin(cache.inner.network.fetch(&file, Box::new(stop)));
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        let result = fetch.as_mut().poll(&mut cx);
+        let stalls = matches!(stop, Stop::StallPiece | Stop::StallFinish);
+        assert_eq!(result.is_pending(), stalls);
+        assert!(!matches!(result, std::task::Poll::Ready(Ok(()))));
+        drop(fetch);
+        let phases: Vec<_> = events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|&(racer, phase)| (racer == 1).then_some(phase))
+            .collect();
+        assert!(
+            matches!(phases.as_slice(), [Started, Answered { .. }, Cancelled { .. }] if stalls)
+                || matches!(phases.as_slice(), [Started, Answered { .. }, Failed { .. }] if !stalls),
+            "{phases:?}"
+        );
+        assert_eq!(cache.inner.network.bytes_in_flight(), 0);
+    }
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn healthy_large_gets_survive_a_footer_burst_and_both_sizes_race_on_stalls() {
+    use crate::cache::policy::RaceStragglers;
+    use std::time::Duration;
+
+    let sim = crate::sim::Simulation::new(9);
+    let large = 4 << 20;
+    let small = 4096;
+    let data = Bytes::from(vec![7; large]);
+    let clock = sim.clone();
+    let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stall_next = Arc::clone(&stall);
+    let source = TestStorage::new(move |_, _, range| {
+        clock.advance_time(Duration::from_millis(30));
+        if stall_next.swap(false, Ordering::Relaxed) {
+            return Ok(Box::pin(stream::pending()));
+        }
+        let bytes = data.slice(range.start as usize..range.end as usize);
+        let clock = clock.clone();
+        Ok(Box::pin(stream::once(async move {
+            if bytes.len() == large {
+                clock.sleep(Duration::from_millis(80)).await;
+            }
+            Ok(bytes)
+        })))
+    });
+    let cache = source
+        .builder()
+        .with_simulation(&sim)
+        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
+        .build()
+        .unwrap();
+    let footer = cache.open("footer", None, small);
+    let body = cache.open("body", None, large as u64);
+    let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+    let healthy = |cx: &mut std::task::Context<'_>| {
+        let mut read = Box::pin(body.read(0..body.size(), None));
+        assert!(read.as_mut().poll(cx).is_pending());
+        sim.advance_time(Duration::from_millis(80));
+        assert!(matches!(
+            read.as_mut().poll(cx),
+            std::task::Poll::Ready(Ok(_))
+        ));
+    };
+    for _ in 0..RaceStragglers::HEARD {
+        healthy(&mut cx);
+    }
+    for _ in 0..RaceStragglers::HEARD {
+        block_on(footer.read(0..small, None)).unwrap();
+    }
+    healthy(&mut cx);
+    assert_eq!(source.get_count(), 2 * RaceStragglers::HEARD + 1);
+
+    for (file, delay_us) in [(&footer, 30_078), (&body, 110_000)] {
+        stall.store(true, Ordering::Relaxed);
+        let before = source.get_count();
+        let deadline = sim.now() + Duration::from_micros(delay_us);
+        let mut read = Box::pin(file.read(0..file.size(), None));
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(sim.next_timer_deadline(), Some(deadline));
+        assert_eq!(source.get_count(), before + 1);
+        sim.advance_time(deadline - sim.now());
+        let mut result = read.as_mut().poll(&mut cx);
+        assert_eq!(source.get_count(), before + 2);
+        if result.is_pending() {
+            sim.advance_time(Duration::from_millis(80));
+            result = read.as_mut().poll(&mut cx);
+        }
+        assert!(matches!(result, std::task::Poll::Ready(Ok(_))));
+    }
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn streaming_late_racer_keeps_hung_primary_place_unfrozen() {
+    use crate::cache::policy::{IoEvent, LocatedRead, PlannedGet, ReadPlan, ReadPolicy};
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    struct QuickLateRace;
+    impl ReadPolicy for QuickLateRace {
+        fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+            ReadPlan::new(vec![
+                PlannedGet::once(read.blocks()).with_late_race(Duration::from_millis(10)),
+            ])
+        }
+        fn on_io(&self, _: &IoEvent<'_>) {}
+    }
+
+    let sim = crate::sim::Simulation::new(11);
+    let mib = crate::cache::BLOCK_SIZE_U64;
+    let half = (mib / 2) as usize;
+    let data = Bytes::from(vec![9; mib as usize]);
+    let clock = sim.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_count = Arc::clone(&calls);
+    let source_data = data.clone();
+    let source = TestStorage::new(move |path, _, range| {
+        let n = call_count.fetch_add(1, Ordering::Relaxed);
+        if path == "a" && n == 0 {
+            // Primary racer 0 hangs indefinitely without delivering body bytes.
+            return Ok(Box::pin(stream::pending()));
+        }
+        let bytes = source_data.slice(range.start as usize..range.end as usize);
+        if path == "a" {
+            // Late racer 1 streams two 512 KiB chunks at +15 ms and +45 ms.
+            let first = bytes.slice(..half);
+            let second = bytes.slice(half..);
+            let c1 = clock.clone();
+            let c2 = clock.clone();
+            return Ok(Box::pin(
+                stream::once(async move {
+                    c1.sleep(Duration::from_millis(15)).await;
+                    Ok(first)
+                })
+                .chain(stream::once(async move {
+                    c2.sleep(Duration::from_millis(30)).await;
+                    Ok(second)
+                })),
+            ));
+        }
+        Ok(Box::pin(stream::once(async move { Ok(bytes) })))
+    });
+
+    let cache = source
+        .builder()
+        .with_simulation(&sim)
+        .with_network_rate(mib, Duration::from_secs(1))
+        .with_in_flight_wait_timeout(Duration::from_millis(40))
+        .with_read_policy(QuickLateRace)
+        .build()
+        .unwrap();
+
+    let file_a = cache.open("a", Some("v1".into()), mib);
+    let file_b = cache.open("b", Some("v1".into()), mib);
+    let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+
+    // t = 0 ms: `a` starts racer 0 (1 MiB in flight) and schedules its 10 ms late-race timer.
+    let mut read_a = Box::pin(file_a.read(0..mib, None));
+    assert!(read_a.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(source.get_count(), 1);
+
+    // t = 5 ms: `b` queues behind `a` and starts its 40 ms stall window [5 ms, 45 ms].
+    sim.advance_time(Duration::from_millis(5));
+    let mut read_b = Box::pin(file_b.read(0..mib, None));
+    assert!(read_b.as_mut().poll(&mut cx).is_pending());
+
+    // t = 10 ms: `a`'s late racer fires (GET #2).
+    sim.advance_time(Duration::from_millis(5));
+    assert!(read_a.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(source.get_count(), 2);
+
+    // t = 25 ms: late racer streams its first 512 KiB chunk, recording progress on `a`'s place.
+    sim.advance_time(Duration::from_millis(15));
+    assert!(read_a.as_mut().poll(&mut cx).is_pending());
+
+    // t = 45 ms: `b`'s 40 ms stall timer fires; because `a`'s late racer streamed at 25 ms,
+    // `a` must NOT be frozen as stalled and `b` must remain queued under the 1 MiB cap.
+    sim.advance_time(Duration::from_millis(20));
+    assert!(read_b.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
+    assert_eq!(cache.inner.network.bytes_in_flight(), mib);
+    assert_eq!(source.get_count(), 2);
+
+    // t = 55 ms: late racer finishes `a`, releasing the 1 MiB permit and admitting `b`.
+    sim.advance_time(Duration::from_millis(10));
+    assert!(matches!(
+        read_a.as_mut().poll(&mut cx),
+        std::task::Poll::Ready(Ok(ref got)) if got == &data
+    ));
+    assert!(matches!(
+        read_b.as_mut().poll(&mut cx),
+        std::task::Poll::Ready(Ok(ref got)) if got == &data
+    ));
+    assert_eq!(cache.inner.network.bytes_in_flight(), 0);
+    assert_eq!(cache.inner.network.stalled_bytes_in_flight(), 0);
+}

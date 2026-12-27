@@ -323,8 +323,15 @@ impl T4Caching {
                 Err(error) => return Err(error),
             }
         }
-        let options = GetOptions::new().with_range(Some(range));
-        self.forward(location, options).await?.bytes().await
+        let options = GetOptions::new().with_range(Some(range.clone()));
+        self.inner
+            .collect_forwarded(
+                location,
+                range,
+                self.forward(location, options),
+                ObjectRead::wrong_length,
+            )
+            .await
     }
 
     /// Reads `range` strictly pinned to `file`'s `(e_tag, size)`: returns `Err(Precondition)` if
@@ -340,8 +347,7 @@ impl T4Caching {
         if let Some(bytes) = reader.read_cached(known.clone()).await? {
             return Ok(bytes);
         }
-        let body = reader.get(known.clone()).await?;
-        reader.collect_range(body, known).await
+        self.inner.read_uncached(&reader, known).await
     }
 
     /// Fetches one coalesced span for an untagged object, validating the returned range,
@@ -354,48 +360,46 @@ impl T4Caching {
         pinned_version: Option<&str>,
         check_meta: impl FnOnce(&ObjectMeta) -> Result<(), String>,
     ) -> object_store::Result<Bytes> {
-        let answer = if let Some(version) = pinned_version {
-            let options = GetOptions {
-                version: Some(version.to_owned()),
-                range: Some(GetRange::Bounded(merged.clone())),
-                ..Default::default()
+        let get = async {
+            let answer = if let Some(version) = pinned_version {
+                let options = GetOptions {
+                    version: Some(version.to_owned()),
+                    range: Some(GetRange::Bounded(merged.clone())),
+                    ..Default::default()
+                };
+                // Call the inner store directly so named-version reads never overwrite
+                // current `KnownFiles` metadata or trigger `forget_not_found`.
+                self.inner.backend.inner.get_opts(location, options).await?
+            } else {
+                let options = GetOptions::new().with_range(Some(merged.clone()));
+                self.forward(location, options).await?
             };
-            // Call the inner store directly so named-version reads never overwrite
-            // current `KnownFiles` metadata or trigger `forget_not_found`.
-            self.inner.backend.inner.get_opts(location, options).await?
-        } else {
-            let options = GetOptions::new().with_range(Some(merged.clone()));
-            self.forward(location, options).await?
+            if answer.range != merged {
+                return Err(object_store::Error::Precondition {
+                    path: location.to_string(),
+                    source: format!(
+                        "inner store returned range {:?} for {location} (expected {merged:?})",
+                        answer.range
+                    )
+                    .into(),
+                });
+            }
+            if let Err(reason) = check_meta(&answer.meta) {
+                return Err(object_store::Error::Precondition {
+                    path: location.to_string(),
+                    source: reason.into(),
+                });
+            }
+            Ok(answer)
         };
-        if answer.range != merged {
-            return Err(object_store::Error::Precondition {
-                path: location.to_string(),
-                source: format!(
-                    "inner store returned range {:?} for {location} (expected {merged:?})",
-                    answer.range
-                )
-                .into(),
-            });
-        }
-        if let Err(reason) = check_meta(&answer.meta) {
-            return Err(object_store::Error::Precondition {
-                path: location.to_string(),
-                source: reason.into(),
-            });
-        }
-        let bytes = answer.bytes().await?;
-        let expected_len = merged.end - merged.start;
-        if bytes.len() as u64 != expected_len {
-            return Err(object_store::Error::Precondition {
-                path: location.to_string(),
-                source: format!(
-                    "inner store returned {} bytes for range {merged:?} of {location} (expected {expected_len})",
-                    bytes.len()
-                )
-                .into(),
-            });
-        }
-        Ok(bytes)
+        self.inner
+            .collect_forwarded(location, merged.clone(), get, |message| {
+                object_store::Error::Precondition {
+                    path: location.to_string(),
+                    source: message.into(),
+                }
+            })
+            .await
     }
 
     /// `If-Match` on a non-HEAD read is missing on purpose: `get_opts` checks it.
@@ -844,6 +848,36 @@ impl MultipartUpload for ForgettingUpload {
 }
 
 impl Cache<ObjectBackend> {
+    fn cache_error(error: crate::io::error::Error) -> object_store::Error {
+        object_store::Error::Generic {
+            store: "t4",
+            source: Box::new(error),
+        }
+    }
+
+    async fn collect_forwarded(
+        &self,
+        location: &Path,
+        requested: Range<u64>,
+        get: impl Future<Output = object_store::Result<GetResult>>,
+        wrong_length: impl Fn(String) -> object_store::Error,
+    ) -> object_store::Result<Bytes> {
+        self.network
+            .fetch_uncached(
+                location.as_ref(),
+                // The store handles invalid ranges. They reserve zero bytes.
+                requested.start..requested.end.max(requested.start),
+                async {
+                    // An unconditional GET can return a shorter range at a new EOF.
+                    let answer = get.await?;
+                    Ok((answer.range.clone(), answer.into_stream()))
+                },
+                Self::cache_error,
+                wrong_length,
+            )
+            .await
+    }
+
     pub(super) fn can_read_cache(&self, meta: &ObjectMeta) -> bool {
         self.backend.known.can_read_cache(meta)
     }
@@ -1037,10 +1071,7 @@ impl RangeReader for ObjectRead<'_> {
     }
 
     fn cache_error(error: crate::io::error::Error) -> object_store::Error {
-        object_store::Error::Generic {
-            store: "t4",
-            source: Box::new(error),
-        }
+        Cache::cache_error(error)
     }
 
     fn wrong_length(message: String) -> object_store::Error {

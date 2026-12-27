@@ -6,11 +6,11 @@ use std::ops::Range;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::{Stream, TryStreamExt};
+use futures_util::Stream;
 
 use super::Sleep;
 use super::policy::ReadPolicy;
-use super::read_output::ReadOutput;
+
 use crate::io::sync::Arc;
 
 mod get;
@@ -84,33 +84,4 @@ pub(super) trait RangeReader: Sync {
     ) -> impl Future<Output = Result<Self::Body<'_>, Self::Error>> + Send;
     fn cache_error(error: crate::io::error::Error) -> Self::Error;
     fn wrong_length(message: String) -> Self::Error;
-
-    fn collect_range<'a>(
-        &'a self,
-        mut body: Self::Body<'a>,
-        range: Range<u64>,
-    ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send + 'a {
-        async move {
-            let mut output = ReadOutput::new(range.clone()).map_err(Self::cache_error)?;
-            let mut at = range.start;
-            let wrong_length = || {
-                Self::wrong_length(format!(
-                    "the inner store's body for {range:?} held other bytes"
-                ))
-            };
-            while let Some(piece) = body.try_next().await? {
-                if piece.len() as u64 > range.end - at {
-                    return Err(wrong_length());
-                }
-                output.copy_in(at, &piece);
-                at += piece.len() as u64;
-            }
-            if at != range.end {
-                return Err(wrong_length());
-            }
-            Ok(output
-                .into_bytes()
-                .expect("an output that lent no buffer is its caller's once filled"))
-        }
-    }
 }

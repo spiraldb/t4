@@ -353,10 +353,7 @@ impl RemoteFile {
             .await?
         {
             Some(bytes) => Ok(bytes),
-            None => {
-                self.collect_range(self.get(range.clone()).await?, range)
-                    .await
-            }
+            None => self.cache.inner.read_uncached(self, range).await,
         }
     }
 }

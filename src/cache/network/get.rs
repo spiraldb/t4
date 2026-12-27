@@ -8,13 +8,15 @@ use std::time::Duration;
 use super::Network;
 use super::RangeReader;
 use super::get_queue::{GetPlace, GetTurn, JoinedOutcome, JoinedParts};
-use crate::cache::cache_stores::CacheStoreFetch;
+use crate::cache::FileVersionId;
+use crate::cache::cache_stores::{CacheStoreFetch, FileVersionKey, VersionIdSource};
 use crate::cache::io_report::IoReport;
 use crate::cache::policy::Io;
+use crate::cache::read_output::ReadOutput;
 use crate::io::time::Clock;
 use bytes::Bytes;
 use futures_util::future::{Either, FutureExt, pending, select, select_ok};
-use futures_util::stream::TryStreamExt;
+use futures_util::stream::{Stream, TryStreamExt};
 
 struct BodyLanding<'c, 'f> {
     place: &'f GetPlace,
@@ -80,6 +82,27 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
         }
     }
 
+    async fn land_rest<R: RangeReader>(
+        &mut self,
+        bytes: &Range<u64>,
+        from: u64,
+        rest: Bytes,
+    ) -> Result<(), R::Error> {
+        let skip = bytes
+            .start
+            .checked_add(self.landed.load(Ordering::Relaxed))
+            .and_then(|landed| landed.checked_sub(from))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|&skip| skip <= rest.len())
+            .ok_or_else(|| {
+                R::wrong_length(format!(
+                    "the inner store's body for {bytes:?} landed past late range {from}..{}",
+                    bytes.end
+                ))
+            })?;
+        self.land::<R>(rest.slice(skip..)).await
+    }
+
     async fn land<R: RangeReader>(&mut self, mut piece: Bytes) -> Result<(), R::Error> {
         let started = self.clock.now();
         let len = piece.len() as u64;
@@ -97,6 +120,95 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
 }
 
 impl Network {
+    /// Direct reads share the byte cap but have no cache version or merge partners.
+    pub(in crate::cache) async fn fetch_uncached<E, S: Stream<Item = Result<Bytes, E>> + Unpin>(
+        &self,
+        path: &str,
+        bytes: Range<u64>,
+        get: impl Future<Output = Result<(Range<u64>, S), E>>,
+        cache_error: fn(crate::Error) -> E,
+        wrong_length: impl Fn(String) -> E,
+    ) -> Result<Bytes, E> {
+        let waiting = self.clock.now();
+        // try_turn ignores the file key when merges are disabled.
+        let file = FileVersionKey::new(VersionIdSource::OwnCache, FileVersionId::new(0));
+        let GetTurn::Send { place, .. } = self
+            .gets
+            .try_turn(
+                file,
+                bytes.clone(),
+                NonZeroU8::MIN,
+                None,
+                false,
+                self.wait_timeout.zip(self.sleep.as_ref()),
+            )
+            .await
+            .map_err(cache_error)?
+        else {
+            unreachable!("an unmergeable GET always sends its own request");
+        };
+        let sent = self.clock.now();
+        let io = Io::Get {
+            path: path.as_bytes(),
+            bytes,
+            racer: 0,
+        };
+        let mut report = IoReport::start_at(&*self.reads, io, sent, &self.clock);
+        let result = async {
+            let (range, body) = get.await?;
+            report.answered_range(range.clone());
+            Self::collect_range(body, range, cache_error, wrong_length, || {
+                place.note_progress()
+            })
+            .await
+        }
+        .await;
+        let received = self.clock.now();
+        drop(place);
+        match result {
+            Ok(bytes) => {
+                report.landed(received, Duration::ZERO, sent - waiting);
+                Ok(bytes)
+            }
+            Err(error) => {
+                report.failed();
+                Err(error)
+            }
+        }
+    }
+
+    async fn collect_range<E>(
+        mut body: impl Stream<Item = Result<Bytes, E>> + Unpin,
+        range: Range<u64>,
+        cache_error: fn(crate::Error) -> E,
+        wrong_length: impl Fn(String) -> E,
+        progress: impl Fn(),
+    ) -> Result<Bytes, E> {
+        let mut output = ReadOutput::new(range.clone()).map_err(cache_error)?;
+        let mut at = range.start;
+        let wrong_length = || {
+            wrong_length(format!(
+                "the inner store's body for {range:?} held other bytes"
+            ))
+        };
+        while let Some(piece) = body.try_next().await? {
+            if piece.len() as u64 > range.end - at {
+                return Err(wrong_length());
+            }
+            if !piece.is_empty() {
+                progress();
+            }
+            output.copy_in(at, &piece);
+            at += piece.len() as u64;
+        }
+        if at != range.end {
+            return Err(wrong_length());
+        }
+        Ok(output
+            .into_bytes()
+            .expect("an output that lent no buffer is its caller's once filled"))
+    }
+
     pub(in crate::cache) async fn fetch<'c, R: RangeReader>(
         &self,
         reader: &R,
@@ -120,35 +232,31 @@ impl Network {
             let Some((after, sleep)) = late_race.zip(self.sleep.as_ref()) else {
                 return pending().await;
             };
-            sleep(after).await;
+            let elapsed = self.clock.now().saturating_sub(sent);
+            if elapsed < after {
+                sleep(after - elapsed).await;
+            }
             let from = bytes.start.saturating_add(landed.load(Ordering::Relaxed));
             let racer = racers.get();
             let rest = from..bytes.end;
-            match self.late_answer(reader, path, rest, racer, sent).await {
+            match self
+                .late_answer(reader, path, rest, racer, sent, &place)
+                .await
+            {
                 Some(answer) => answer,
                 None => pending().await,
             }
         };
         let first = self.first_answer(reader, path, &bytes, racers);
-        let expected_len = bytes.end - bytes.start;
-        let (mut report, finish_first) = match body.land_first::<R, _>(first, pin!(late)).await? {
-            Either::Left(report) => (report, true),
+        let report = match body.land_first::<R, _>(first, pin!(late)).await? {
+            Either::Left(report) => report,
             // The first request may have landed more since the late one asked.
             Either::Right((from, rest, report)) => {
-                let skip = bytes
-                    .start
-                    .checked_add(landed.load(Ordering::Relaxed))
-                    .and_then(|landed| landed.checked_sub(from))
-                    .and_then(|offset| usize::try_from(offset).ok())
-                    .filter(|&skip| skip <= rest.len())
-                    .ok_or_else(|| {
-                        R::wrong_length(format!(
-                            "the inner store's body for {bytes:?} landed past late range {from}..{}",
-                            bytes.end
-                        ))
-                    })?;
-                body.land::<R>(rest.slice(skip..)).await?;
-                (report, false)
+                if let Err(error) = body.land_rest::<R>(&bytes, from, rest).await {
+                    report.failed();
+                    return Err(error);
+                }
+                report
             }
         };
         let (blocks, mut landing) = body.into_parts();
@@ -157,16 +265,11 @@ impl Network {
         drop(place);
         let finish_started = self.clock.now();
         if let Err(error) = blocks.finish().await.map_err(R::cache_error) {
-            if finish_first {
-                report.failed();
-            }
+            report.failed();
             return Err(error);
         }
         landing += self.clock.now().saturating_sub(finish_started);
-        if finish_first {
-            report.finished_at(expected_len, received_at);
-        }
-        report.landed(landing, waited);
+        report.landed(received_at, landing, waited);
         Ok(())
     }
 
@@ -265,6 +368,7 @@ impl Network {
         rest: Range<u64>,
         racer: u8,
         sent: Duration,
+        place: &GetPlace,
     ) -> Option<(u64, Bytes, IoReport<'a>)> {
         if rest.is_empty() {
             return None;
@@ -283,12 +387,18 @@ impl Network {
             }
         };
         report.answered();
-        let expected = rest.end - rest.start;
-        match reader.collect_range(answer, rest.clone()).await {
-            Ok(body) => {
-                report.finished(expected);
-                Some((rest.start, body, report))
-            }
+        match Self::collect_range(
+            answer,
+            rest.clone(),
+            R::cache_error,
+            R::wrong_length,
+            || {
+                place.note_progress();
+            },
+        )
+        .await
+        {
+            Ok(body) => Some((rest.start, body, report)),
             Err(_) => {
                 report.failed();
                 None

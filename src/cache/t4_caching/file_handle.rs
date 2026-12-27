@@ -8,7 +8,6 @@ use object_store::{Extensions, ObjectMeta};
 use super::known_files::KnownFile;
 use super::object_store_integration::{ObjectBackend, ObjectRead};
 use super::{Cache, T4Caching};
-use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 use crate::io::sync::Arc;
 
@@ -101,10 +100,17 @@ impl FileHandle {
         intent: Option<ReadIntent>,
     ) -> BoxFuture<'_, object_store::Result<Bytes>> {
         Box::pin(async move {
-            if !self.can_read_cache_on_miss() {
-                return self.read_from_inner(range, intent).await;
+            let mut extensions = Extensions::new();
+            if let Some(intent) = intent {
+                extensions.insert(intent);
             }
-            self.read_slow(range, intent).await
+            let reader = ObjectRead::new(&self.store, &self.file, &extensions);
+            if self.can_read_cache_on_miss()
+                && let Some(bytes) = reader.read_through_checked(range.clone(), intent).await?
+            {
+                return Ok(bytes);
+            }
+            self.store.read_uncached(&reader, range).await
         })
     }
 
@@ -135,35 +141,5 @@ impl FileHandle {
             intent,
             Some(self.file.version_hint()),
         )
-    }
-
-    async fn read_slow(
-        &self,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-    ) -> object_store::Result<Bytes> {
-        let mut extensions = Extensions::new();
-        if let Some(intent) = intent {
-            extensions.insert(intent);
-        }
-        let reader = ObjectRead::new(&self.store, &self.file, &extensions);
-        match reader.read_through_checked(range.clone(), intent).await? {
-            Some(bytes) => Ok(bytes),
-            None => self.read_from_inner(range, intent).await,
-        }
-    }
-
-    async fn read_from_inner(
-        &self,
-        range: Range<u64>,
-        intent: Option<ReadIntent>,
-    ) -> object_store::Result<Bytes> {
-        let mut extensions = Extensions::new();
-        if let Some(intent) = intent {
-            extensions.insert(intent);
-        }
-        let reader = ObjectRead::new(&self.store, &self.file, &extensions);
-        let body = reader.get(range.clone()).await?;
-        reader.collect_range(body, range).await
     }
 }
