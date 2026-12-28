@@ -128,6 +128,7 @@ impl WarmFixture {
         (0..len).map(|byte| (byte % 251) as u8).collect()
     }
 
+    #[inline]
     fn offset_for(len: u64) -> u64 {
         if len == BLOCK_BYTES {
             0
@@ -136,6 +137,7 @@ impl WarmFixture {
         }
     }
 
+    #[inline]
     fn assert_aligned(bytes: &Bytes, offset: u64, len: u64) {
         assert_eq!(bytes.len() as u64, len);
         assert_eq!(
@@ -144,6 +146,7 @@ impl WarmFixture {
         );
     }
 
+    #[inline]
     fn read_hot(&self, len: u64) {
         let offset = Self::offset_for(len);
         let bytes = block_on(self.hot.read(offset..offset + len, None)).unwrap();
@@ -151,6 +154,7 @@ impl WarmFixture {
         divan::black_box(bytes);
     }
 
+    #[inline]
     fn try_read_hot(&self, len: u64) {
         let offset = Self::offset_for(len);
         let bytes = self.hot.try_read_memory(offset..offset + len).unwrap();
@@ -158,6 +162,7 @@ impl WarmFixture {
         divan::black_box(bytes);
     }
 
+    #[inline]
     fn try_read_cold(&self) {
         let hit = self
             .cold
@@ -166,6 +171,7 @@ impl WarmFixture {
         divan::black_box(hit);
     }
 
+    #[inline]
     fn get_range_hot(&self, len: u64) {
         let offset = Self::offset_for(len);
         let bytes = block_on(self.cache.get_range(&self.hot_path, offset..offset + len)).unwrap();
@@ -173,6 +179,7 @@ impl WarmFixture {
         divan::black_box(bytes);
     }
 
+    #[inline]
     fn get_ranges_hot(&self) {
         let ranges = [
             UNALIGNED_OFFSET..UNALIGNED_OFFSET + (4 << 10),
