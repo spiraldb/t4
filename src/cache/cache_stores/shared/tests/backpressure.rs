@@ -50,7 +50,8 @@ fn slow_shared_fetch_survives_recheck_without_disconnecting() {
         let client = shared(&inner, &dir).build().unwrap();
         let store = client.cache_store();
         let policy = FetchRuns::default();
-        let round = block_on(store.start_read(b"a", "v1", MIB, 0..MIB, None, &policy))
+        let size = 2 * MIB;
+        let round = block_on(store.start_read(b"a", "v1", size, 0..size, None, &policy))
             .unwrap()
             .unwrap();
         let mut planned = block_on(round.plan_gets()).unwrap();
@@ -62,18 +63,19 @@ fn slow_shared_fetch_survives_recheck_without_disconnecting() {
         assert!(!owned.in_flight_is_empty());
 
         // Cross `FrameSocket::RECHECK` (1 s) while holding an open fetch quietly or streaming.
+        // Landing 4 * 384 KiB = 1.5 MiB crosses block 0 (sending `LandStaged`) while leaving
+        // block 1 open until the final 512 KiB lands below.
         for _ in 0..4 {
             std::thread::sleep(Duration::from_millis(300));
             if streaming {
-                block_on(get.land(Bytes::from(vec![1; 262_144]))).unwrap();
+                block_on(get.land(Bytes::from(vec![1; 384 << 10]))).unwrap();
             }
         }
         assert!(!connection.owner_gone());
         assert!(!owned.in_flight_is_empty());
 
-        if !streaming {
-            block_on(get.land(Bytes::from(vec![1; MIB as usize]))).unwrap();
-        }
+        let remaining = if streaming { 512 << 10 } else { size as usize };
+        block_on(get.land(Bytes::from(vec![1; remaining]))).unwrap();
         block_on(get.finish_owned()).unwrap();
         assert!(block_on(planned.ended).is_ok());
     }
