@@ -1,0 +1,202 @@
+"""Build, stage and identify current and historical benchmark binaries."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import functools
+import glob
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from inventory import SCHEMA_V1_RETIRED_IDS, SCHEMA_V2_RETIRED_IDS, WORKLOAD_SCHEMA_VERSION
+
+
+def find_executable(target_dir: Path, name: str, is_bench: bool = False) -> Path:
+    """Locate a prebuilt binary or divan bench executable inside a staged dir or target/release."""
+    if not is_bench:
+        candidate = target_dir / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+        raise FileNotFoundError(f"prebuilt binary not found: {candidate}")
+
+    staged = target_dir / f"bench-{name}"
+    if staged.is_file() and os.access(staged, os.X_OK):
+        return staged
+
+    pattern = str(target_dir / "deps" / f"{name}-*")
+    candidates = [
+        Path(p)
+        for p in glob.glob(pattern)
+        if not p.endswith((".d", ".rlib", ".rmeta", ".so", ".dylib", ".pdb"))
+        and Path(p).is_file()
+        and os.access(p, os.X_OK)
+    ]
+    if not candidates:
+        raise FileNotFoundError(f"prebuilt bench executable matching {pattern} not found")
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
+@functools.lru_cache(maxsize=16)
+def binary_help_text(exe: Path) -> str | None:
+    """Return `--help` output for a clap binary (or None if `--help` is unsupported)."""
+    try:
+        proc = subprocess.run(
+            [str(exe), "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return proc.stdout if (proc.returncode == 0 and proc.stdout and "Usage:" in proc.stdout) else None
+    except OSError:
+        return None
+
+
+@functools.lru_cache(maxsize=16)
+def binary_list_text(exe: Path) -> str | None:
+    """Return `--list` output for a divan/libtest bench binary (or None if unsupported)."""
+    try:
+        proc = subprocess.run(
+            [str(exe), "--list", "--color", "never"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        out = proc.stdout or ""
+        return out if (proc.returncode == 0 and (": benchmark" in out or ": test" in out or "├─ " in out)) else None
+    except OSError:
+        return None
+
+
+def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]) -> int:
+    """Detect the workload schema version of prebuilt historical binaries in `target_dir`."""
+    if any(rec["id"] in SCHEMA_V1_RETIRED_IDS for rec in records):
+        return 1
+    with contextlib.suppress(FileNotFoundError):
+        cold_help = binary_help_text(find_executable(target_dir, "cold_reads"))
+        if cold_help is not None and "--read-bytes" not in cold_help:
+            return 1
+    version = WORKLOAD_SCHEMA_VERSION
+    with contextlib.suppress(FileNotFoundError):
+        tier_help = binary_help_text(find_executable(target_dir, "tier_workload"))
+        if tier_help is not None and "clock-hot-scan" not in tier_help:
+            version = 4
+    for bench_name, v2_marker, v5_marker in (
+        ("cache_paths", "known_files_lookup_64k", "known_files_open_64k"),
+        ("shared_reads", "client_reads_warm_disk", "client_reads_cold_staged"),
+    ):
+        with contextlib.suppress(FileNotFoundError):
+            listing = binary_list_text(find_executable(target_dir, bench_name, is_bench=True))
+            if listing is None:
+                continue
+            if v2_marker not in listing:
+                return 1
+            if v5_marker not in listing:
+                version = min(version, 4)
+            if bench_name == "cache_paths" and "full_pool_try_read_memory_hit" not in listing:
+                version = 3
+    if any(rec["id"] in SCHEMA_V2_RETIRED_IDS for rec in records):
+        return 2
+    return version
+
+
+BENCH_ALIGN_RUSTFLAGS = (
+    "-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=6"
+)
+
+
+def _run_cargo_build_json(repo_root: Path, extra_args: list[str]) -> list[dict[str, Any]]:
+    use_bench_profile = "--benches" in extra_args
+    profile_args = (
+        ["--profile", "bench", "--config", "profile.bench.codegen-units=1"]
+        if use_bench_profile
+        else ["--release"]
+    )
+    env: dict[str, str] | None = None
+    if use_bench_profile and "CARGO_ENCODED_RUSTFLAGS" not in os.environ:
+        env = dict(os.environ)
+        existing = env.get("RUSTFLAGS", "").strip()
+        if "-align-all-functions=" not in existing:
+            env["RUSTFLAGS"] = f"{existing} {BENCH_ALIGN_RUSTFLAGS}".strip()
+    cmd = ["cargo", "build", *profile_args, "--locked", "-p", "t4-bench", "--message-format=json-render-diagnostics", *extra_args]
+    print(f"+ {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, cwd=repo_root, env=env, stdout=subprocess.PIPE, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"cargo build failed with exit code {proc.returncode}")
+    artifacts: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        if line.startswith("{"):
+            with contextlib.suppress(json.JSONDecodeError):
+                msg = json.loads(line)
+                if msg.get("reason") == "compiler-artifact" and msg.get("executable"):
+                    artifacts.append(msg)
+    return artifacts
+
+
+def bench_has_feature(repo_root: Path, feature: str) -> bool:
+    """Return True when bench/Cargo.toml defines `feature` under [features]."""
+    manifest = repo_root / "bench/Cargo.toml"
+    if not manifest.is_file():
+        return False
+    in_features = False
+    for raw_line in manifest.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_features = line == "[features]"
+        elif in_features:
+            key, sep, _ = line.partition("=")
+            if sep and key.strip() == feature:
+                return True
+    return False
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    """Build release t4-bench binaries and divan benches and stage executables into --out-dir."""
+    repo_root, out_dir = Path(args.repo_root).resolve(), Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    wanted_bins = ["cold_reads", "disk_restart"]
+    if (repo_root / "bench/src/bin/tier_workload.rs").is_file():
+        wanted_bins.append("tier_workload")
+
+    bin_args: list[str] = []
+    if getattr(args, "include_competitors", False) and bench_has_feature(repo_root, "query-bench"):
+        bin_args += ["--features", "query-bench"]
+    for bin_name in wanted_bins:
+        bin_args += ["--bin", bin_name]
+
+    staged: dict[str, str] = {}
+    for msg in _run_cargo_build_json(repo_root, bin_args):
+        if msg.get("profile", {}).get("test", False):
+            continue
+        target = msg.get("target", {})
+        name = target.get("name")
+        if "bin" in target.get("kind", []) and name in wanted_bins:
+            dest = out_dir / name
+            shutil.copy2(msg["executable"], dest)
+            staged[name] = str(dest)
+
+    for msg in _run_cargo_build_json(repo_root, ["--benches"]):
+        target = msg.get("target", {})
+        name = target.get("name")
+        if "bench" in target.get("kind", []) and name:
+            dest = out_dir / f"bench-{name}"
+            shutil.copy2(msg["executable"], dest)
+            staged[f"bench-{name}"] = str(dest)
+
+    missing = [b for b in wanted_bins if b not in staged]
+    if missing:
+        raise RuntimeError(f"expected binaries were not staged: {missing}")
+    print(f"Staged {len(staged)} executables into {out_dir}: {', '.join(sorted(staged))}", flush=True)
+    return 0
