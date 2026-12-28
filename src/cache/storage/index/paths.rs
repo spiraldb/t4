@@ -136,7 +136,7 @@ impl Default for RetiredVersions {
 }
 
 impl RetiredVersions {
-    fn record_eviction(&mut self, entry: Option<FileEntry>) {
+    fn record_eviction(&mut self, entry: Option<Arc<FileEntry>>) {
         if let Some(entry) = entry {
             debug_assert!(self.evicted.is_none());
             self.evicted = Some(entry.id);
@@ -193,9 +193,9 @@ impl Clone for VersionHint {
 impl VersionHint {
     const PASS_SHIFT: u32 = 41;
     const ID_MASK: u64 = (1u64 << Self::PASS_SHIFT) - 1;
-    const UNTOUCHED_BITS: u64 = (BoundedPathMap::<FileEntry, (), LiveVersionIds>::UNTOUCHED_PASS_TAG
-        as u64)
-        << Self::PASS_SHIFT;
+    const UNTOUCHED_BITS: u64 =
+        (BoundedPathMap::<Arc<FileEntry>, (), LiveVersionIds>::UNTOUCHED_PASS_TAG as u64)
+            << Self::PASS_SHIFT;
 
     pub(in crate::cache) fn new() -> Self {
         Self(AtomicU64::new(0))
@@ -251,71 +251,52 @@ impl VersionHint {
 /// The map retires the old ID before it replaces a path. A reader that misses
 /// the ID checks the path under its latch. No hint can name a new ID before
 /// the path map publishes it.
-type LiveVersionIds = BBTreeMap<u64, FileEntry>;
+type LiveVersionIds = BBTreeMap<u64, Arc<FileEntry>>;
 
-impl SlotIndex<FileEntry> for LiveVersionIds {
-    fn on_insert(&self, entry: &FileEntry) {
-        self.insert(entry.id.get(), entry.clone()).or_abort();
+const _: () = assert!(std::mem::size_of::<Arc<FileEntry>>() == 8);
+
+impl SlotIndex<Arc<FileEntry>> for LiveVersionIds {
+    fn on_insert(&self, entry: &Arc<FileEntry>) {
+        self.insert(entry.id.get(), Arc::clone(entry)).or_abort();
     }
 
-    fn on_remove(&self, entry: &FileEntry) {
+    fn on_remove(&self, entry: &Arc<FileEntry>) {
         self.remove(&entry.id.get());
     }
 
-    fn on_read(&self, entry: &FileEntry) {
+    fn on_read(&self, entry: &Arc<FileEntry>) {
         entry.touch();
     }
 
-    fn take_reference(&self, entry: &FileEntry) -> bool {
-        // Each index records hits in its own leaf. Consume both bits per pass.
-        let hinted = self.read(&entry.id.get(), |_, by_id| by_id.take_reference());
-        entry.take_reference() | hinted.unwrap_or(false)
+    fn take_reference(&self, entry: &Arc<FileEntry>) -> bool {
+        entry.take_reference()
     }
 }
 
-/// Both leaves hold the ID and size inline. Only the path and tag share an allocation.
+/// Both indexes share one allocation so B-tree leaves stay pointer-sized.
 #[derive(Debug)]
 pub(in crate::cache::storage) struct FileEntry {
     id: FileVersionId,
     size: u64,
-    bytes: Arc<[u8]>,
+    bytes: Box<[u8]>,
     path_len: u16,
     // Shuttle atomics can yield under the tree latch. This bit only guides eviction.
     referenced: AtomicBool,
 }
 
-impl Clone for FileEntry {
-    fn clone(&self) -> Self {
-        Self {
-            id: self.id,
-            size: self.size,
-            bytes: Arc::clone(&self.bytes),
-            path_len: self.path_len,
-            referenced: AtomicBool::new(false),
-        }
-    }
-}
-
 impl FileEntry {
-    fn new(id: FileVersionId, path: &[u8], e_tag: &str, size: u64) -> Self {
+    fn new(id: FileVersionId, path: &[u8], e_tag: &str, size: u64) -> Arc<Self> {
         let tag = e_tag.as_bytes();
-        let mut buf = Arc::<[u8]>::new_uninit_slice(path.len() + tag.len());
-        let slots = Arc::get_mut(&mut buf).expect("unique allocation");
-        for (dst, &src) in slots[..path.len()].iter_mut().zip(path) {
-            dst.write(src);
-        }
-        for (dst, &src) in slots[path.len()..].iter_mut().zip(tag) {
-            dst.write(src);
-        }
-        // SAFETY: Every element in `0..(path.len() + tag.len())` was initialized above.
-        let bytes = unsafe { buf.assume_init() };
-        Self {
+        let mut bytes = Vec::with_capacity(path.len() + tag.len());
+        bytes.extend_from_slice(path);
+        bytes.extend_from_slice(tag);
+        Arc::new(Self {
             id,
             size,
-            bytes,
+            bytes: bytes.into_boxed_slice(),
             path_len: u16::try_from(path.len()).expect("cacheable path"),
             referenced: AtomicBool::new(false),
-        }
+        })
     }
 
     #[inline]
@@ -352,7 +333,7 @@ impl FileEntry {
 }
 
 struct ProvisionalEntry {
-    entry: FileEntry,
+    entry: Arc<FileEntry>,
     refs: usize,
 }
 
@@ -466,7 +447,11 @@ impl ProvisionalVersions {
         Ok(id)
     }
 
-    fn take(&mut self, path: &[u8], matches: impl Fn(&FileEntry) -> bool) -> Option<FileEntry> {
+    fn take(
+        &mut self,
+        path: &[u8],
+        matches: impl Fn(&FileEntry) -> bool,
+    ) -> Option<Arc<FileEntry>> {
         self.update_path(path, |entries| {
             let idx = entries.iter().position(|e| matches(&e.entry))?;
             Some(entries.swap_remove(idx).entry)
@@ -536,7 +521,7 @@ impl ProvisionalVersions {
 ///
 /// Lock order: `PersistenceLog::changes` -> `provisional` -> `BoundedPathMap::eviction`.
 pub(in crate::cache) struct PathTable {
-    paths: BoundedPathMap<FileEntry, (), LiveVersionIds>,
+    paths: BoundedPathMap<Arc<FileEntry>, (), LiveVersionIds>,
     provisional: Mutex<ProvisionalVersions>,
     next_id: AtomicU64,
 }
@@ -576,7 +561,10 @@ impl PathTable {
         self.paths.contains_id(id.get())
     }
 
-    pub(in crate::cache::storage) fn version_meta(&self, id: FileVersionId) -> Option<FileEntry> {
+    pub(in crate::cache::storage) fn version_meta(
+        &self,
+        id: FileVersionId,
+    ) -> Option<Arc<FileEntry>> {
         self.paths.get_by_id(id.get())
     }
 
@@ -641,17 +629,15 @@ impl PathTable {
     pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<(), String> {
         let mut expected = Vec::new();
         self.paths
-            .for_each_value(|entry| expected.push((entry.id.get(), entry.clone())));
+            .for_each_value(|entry| expected.push((entry.id.get(), Arc::clone(entry))));
         expected.sort_unstable_by_key(|(id, _)| *id);
         let actual = self.paths.id_entries();
-        fn metadata((key, entry): &(u64, FileEntry)) -> (u64, (&[u8], &str, FileVersion)) {
-            (*key, entry.metadata())
-        }
-        if !expected
-            .iter()
-            .map(metadata)
-            .eq(actual.iter().map(metadata))
-        {
+        let same = expected.len() == actual.len()
+            && expected
+                .iter()
+                .zip(&actual)
+                .all(|((k1, a), (k2, b))| k1 == k2 && Arc::ptr_eq(a, b));
+        if !same {
             return Err(format!(
                 "path IDs {expected:?} differ from live IDs {actual:?}"
             ));

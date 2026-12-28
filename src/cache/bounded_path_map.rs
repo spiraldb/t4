@@ -101,7 +101,7 @@ struct Slot<V, G = ()> {
     value: V,
 }
 
-const _: () = assert!(std::mem::size_of::<Slot<[u64; 4], ()>>() == 40);
+const _: () = assert!(std::mem::size_of::<Slot<std::sync::Arc<()>, ()>>() == 16);
 
 /// Compact FIFO queue storing `(fifo_gen, start, len)` slices into a contiguous byte buffer.
 ///
