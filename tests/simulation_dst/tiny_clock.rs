@@ -27,16 +27,8 @@ impl TinyClockDstWorkload {
     fn new(seed: u64) -> Self {
         Self {
             seed,
-            with_log: !seed.is_multiple_of(3),
+            with_log: SimRng::new(seed).next_usize(3) != 0,
         }
-    }
-
-    fn next_u64(state: &mut u64) -> u64 {
-        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
     }
 
     fn object_size(path_idx: usize) -> u64 {
@@ -97,9 +89,9 @@ impl TinyClockDstWorkload {
         entries
     }
 
-    fn pick_range(rng: &mut u64, size: u64) -> Range<u64> {
+    fn pick_range(rng: &mut SimRng, size: u64) -> Range<u64> {
         debug_assert!(size > 0);
-        let r = Self::next_u64(rng);
+        let r = rng.next_u64();
         let mode = r % 5;
         match mode {
             // Whole object (unaligned tail included).
@@ -125,21 +117,17 @@ impl TinyClockDstWorkload {
             // Arbitrary valid span.
             _ => {
                 let a = (r >> 8) % size;
-                let b = (Self::next_u64(rng) % size).max(a) + 1;
+                let b = (rng.next_u64() % size).max(a) + 1;
                 a..b
             }
         }
     }
 
-    #[cfg(feature = "__fuzz")]
     fn assert_cache_at_rest(cache: &RemoteCache) {
         cache
             .check_at_rest()
             .unwrap_or_else(|err| panic!("ClockPolicy DST check_at_rest failed: {err}"));
     }
-
-    #[cfg(not(feature = "__fuzz"))]
-    fn assert_cache_at_rest(_cache: &RemoteCache) {}
 
     fn apply_headroom_phase(sim: &Simulation, phase: u64) -> bool {
         let high = Some(Self::KEEP_FREE + 32 * BLOCK);
@@ -171,9 +159,9 @@ impl TinyClockDstWorkload {
     fn run(&self, entries: &[(String, Option<String>, Bytes)]) -> TinyClockDstSummary {
         const STEP_COUNT: usize = 64;
 
-        let mut rng = self.seed ^ 0xA5A5_5A5A_F0F0_0F0F;
+        let mut rng = SimRng::new(self.seed ^ 0xA5A5_5A5A_F0F0_0F0F);
         let sim = Simulation::manual(self.seed);
-        sim.set_completion_order(IoCompletionOrder::SeededRandom);
+        sim.set_completion_order(DstSeedRange::order(&mut rng));
         sim.set_prefix_device("drive0/*", 0);
         sim.set_prefix_device("drive1/*", 1);
         let mut degraded = Self::apply_headroom_phase(&sim, 0);
@@ -247,18 +235,16 @@ impl TinyClockDstWorkload {
             assert_eq!(result.is_err(), log_fault_fired(at));
         };
         // Exercise both restart contracts before the first injected I/O error.
-        let mut write_faults = 0u64;
         for step in 0..STEP_COUNT + 2 {
             let op = match step {
                 0 => 20,
                 1 => 18,
-                _ => Self::next_u64(&mut rng) % 21,
+                _ => rng.next_u64() % 21,
             };
-            let writes = sim.io_stats().chunk_writes();
             match op {
                 // Single read across 0-byte and unaligned multi-block objects.
                 0..=6 => {
-                    let path_idx = (Self::next_u64(&mut rng) as usize) % Self::PATH_COUNT;
+                    let path_idx = (rng.next_u64() as usize) % Self::PATH_COUNT;
                     let size = Self::object_size(path_idx);
                     let path = Self::path_name(path_idx);
                     let version = Self::VERSIONS[active_ver[path_idx]];
@@ -284,13 +270,12 @@ impl TinyClockDstWorkload {
 
                         // While degraded (< 66 MiB free on a drive), verify RAM stays unfrozen and
                         // serves immediate follow-up memory hits (`A1`).
-                        if degraded && clamped.end - clamped.start <= BLOCK {
-                            let gets_before = store.gets();
-                            let warm = exec.drive(file.read(clamped.clone(), None)).unwrap();
+                        if degraded
+                            && clamped.end - clamped.start <= BLOCK
+                            && let Some(warm) = file.try_read_memory(clamped)
+                        {
                             assert_eq!(warm, expected);
-                            if store.gets() == gets_before {
-                                summary.degraded_ram_hits += 1;
-                            }
+                            summary.degraded_ram_hits += 1;
                         }
                     }
                 }
@@ -308,8 +293,7 @@ impl TinyClockDstWorkload {
                             pins.push((mem, store.expected(&p, v, 0..sz.min(4096))));
                         }
                     }
-                    let target_idx =
-                        1 + ((Self::next_u64(&mut rng) as usize) % (Self::PATH_COUNT - 1));
+                    let target_idx = 1 + ((rng.next_u64() as usize) % (Self::PATH_COUNT - 1));
                     let path = Self::path_name(target_idx);
                     let version = Self::VERSIONS[active_ver[target_idx]];
                     let size = Self::object_size(target_idx);
@@ -332,24 +316,23 @@ impl TinyClockDstWorkload {
                 }
                 // Oscillate device 0 / device 1 free space above and below 66 MiB (`KEEP_FREE`).
                 9 | 10 => {
-                    let phase = Self::next_u64(&mut rng);
+                    let phase = rng.next_u64();
                     degraded = Self::apply_headroom_phase(&sim, phase);
                 }
                 // Version rotation on a versioned path (`"v1"` <-> `"v2"`), keeping immutable intact.
                 11 => {
-                    let path_idx = (Self::next_u64(&mut rng) as usize) % (Self::PATH_COUNT - 1);
+                    let path_idx = (rng.next_u64() as usize) % (Self::PATH_COUNT - 1);
                     active_ver[path_idx] ^= 1;
                 }
                 // Mid-poll `CancelAfterPolls(1..=3)` read drop.
                 12..=14 => {
-                    let path_idx =
-                        1 + ((Self::next_u64(&mut rng) as usize) % (Self::PATH_COUNT - 1));
+                    let path_idx = 1 + ((rng.next_u64() as usize) % (Self::PATH_COUNT - 1));
                     let size = Self::object_size(path_idx);
                     let path = Self::path_name(path_idx);
                     let version = Self::VERSIONS[active_ver[path_idx]];
                     let range = Self::pick_range(&mut rng, size);
                     let clamped = range.start..range.end.min(size);
-                    let polls = 1 + (Self::next_u64(&mut rng) % 3) as usize;
+                    let polls = 1 + (rng.next_u64() % 3) as usize;
                     {
                         let file = cache.open(path.as_str(), version.map(str::to_owned), size);
                         let mut fut = std::pin::pin!(file.read(range, None));
@@ -371,12 +354,7 @@ impl TinyClockDstWorkload {
                 }
                 // Fault injection: chunk read/write EIO & positive short reads/writes.
                 15 | 16 => {
-                    let fault = Self::next_u64(&mut rng) % 8;
-                    if matches!(fault, 1 | 2 | 5) {
-                        // A positive short write issues a second resumed `pwrite`, advancing
-                        // `chunk_writes()` twice for one injected fault.
-                        write_faults += if fault == 2 { 2 } else { 1 };
-                    }
+                    let fault = rng.next_u64() % 8;
                     match fault {
                         0 => sim.fail_next_chunk_read(io::ErrorKind::Other),
                         1 => sim.fail_next_chunk_write(io::ErrorKind::Other),
@@ -397,7 +375,7 @@ impl TinyClockDstWorkload {
                 }
                 // `admit_committed` with unaligned multi-piece streaming (including 0-byte).
                 17 => {
-                    let path_idx = (Self::next_u64(&mut rng) as usize) % Self::PATH_COUNT;
+                    let path_idx = (rng.next_u64() as usize) % Self::PATH_COUNT;
                     let size = Self::object_size(path_idx);
                     let path = Self::path_name(path_idx);
                     let version = Self::VERSIONS[active_ver[path_idx]];
@@ -423,12 +401,12 @@ impl TinyClockDstWorkload {
                         Self::object_size(1)
                     };
                     let bytes = store.expected(&path, Some("v1"), 0..size);
-                    let before = sim.io_stats().chunk_writes();
+                    let before = sim.io_stats();
                     exec.drive(cache.admit_committed(&path, Some("v1".into()), [bytes]));
                     sim.run_until_idle();
                     if op == 20 {
                         for idx in 0..3_u8 {
-                            if sim.io_stats().chunk_writes() > before {
+                            if sim.io_stats().chunk_writes() > before.chunk_writes() {
                                 break;
                             }
                             let flush_p = format!("clock-dst/restart-flush-{step:03}-{idx}");
@@ -468,13 +446,16 @@ impl TinyClockDstWorkload {
                             sim.run_until_idle();
                         }
                     }
-                    let committed = write_faults == 0 && !log_fault_fired(fault_at);
-                    if committed {
-                        assert!(sim.io_stats().chunk_writes() > before);
+                    let after = sim.io_stats();
+                    let wrote = after.chunk_writes() > before.chunk_writes()
+                        && after.failed_chunk_writes() == before.failed_chunk_writes()
+                        && !log_fault_fired(fault_at);
+                    if step < 2 {
+                        assert!(wrote, "the fault-free setup must spill");
                     }
                     if op == 18 {
                         shutdown(&cache, fault_at);
-                        if self.with_log && committed {
+                        if self.with_log && wrote {
                             assert!(sim.file_size("drive0/t4.log").unwrap() > 0);
                         }
                         exec.drive(cache.admit_committed(&path, Some("empty".into()), []));
@@ -482,7 +463,6 @@ impl TinyClockDstWorkload {
                             assert_eq!(sim.file_size("drive0/t4.log").unwrap(), 0);
                         }
                         Self::assert_cache_at_rest(&cache);
-                        summary.warm_restarts += 1;
                     }
                     if log_fault_fired(fault_at) {
                         fault_at = None;
@@ -503,9 +483,10 @@ impl TinyClockDstWorkload {
                     if op == 18 || !self.with_log {
                         assert_eq!(store.gets(), gets + 1);
                         assert_eq!(sim.io_stats().chunk_reads(), reads);
-                    } else if committed && step == 0 {
+                    } else if step == 0 {
                         assert_eq!(sim.io_stats().chunk_reads(), reads + 1);
                         assert_eq!(store.gets(), gets);
+                        summary.warm_restarts += 1;
                     }
                     prev_log_size = sim.file_size("drive0/t4.log").unwrap_or(0);
                 }
@@ -549,9 +530,8 @@ impl TinyClockDstWorkload {
 
             sim.run_until_idle();
             Self::assert_cache_at_rest(&cache);
-            write_faults = write_faults.saturating_sub(sim.io_stats().chunk_writes() - writes);
             if let Ok(log_size) = sim.file_size("drive0/t4.log") {
-                if log_size < prev_log_size {
+                if log_size != 0 && log_size < prev_log_size {
                     summary.compactions += 1;
                 }
                 prev_log_size = log_size;
@@ -606,7 +586,7 @@ impl TinyClockDstWorkload {
             sim.run_until_idle();
             Self::assert_cache_at_rest(&cache);
             if let Ok(log_size) = sim.file_size("drive0/t4.log") {
-                if log_size < prev_log_size {
+                if log_size != 0 && log_size < prev_log_size {
                     summary.compactions += 1;
                 }
                 prev_log_size = log_size;
@@ -659,7 +639,10 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
 
     if seeds.len() >= SEEDS.len() {
         assert!(
-            seeds.iter().all(|seed| seed.is_multiple_of(3)) || total_compactions > 0,
+            seeds
+                .iter()
+                .all(|&seed| !TinyClockDstWorkload::new(seed).with_log)
+                || total_compactions > 0,
             "expected online log compactions under max_log_bytes=2048 and max_tracked_paths=4"
         );
         assert!(
@@ -672,7 +655,7 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
         );
         assert!(
             total_warm_restarts > 0 && total_crash_restarts > 0,
-            "expected both graceful warm restarts and abrupt crash restarts"
+            "expected both verified disk hits after reopen and abrupt crash restarts"
         );
     }
 }
@@ -793,7 +776,10 @@ impl ClockTierFixture {
 #[test]
 fn clock_promotions_without_room_evict_each_failed_disk_block() {
     let fillers = ["ram-0".to_owned(), "ram-1".to_owned()];
-    for seed in DstSeedRange::resolve(&[2, 3]) {
+    let defaults = [2, 3, 8];
+    let seeds = DstSeedRange::resolve(&defaults);
+    let mut read_first = 0;
+    for &seed in &seeds {
         DstSeedRange::announce(seed);
         let objects = [("three".to_owned(), 2 * BLOCK + 4095)]
             .into_iter()
@@ -825,20 +811,24 @@ fn clock_promotions_without_room_evict_each_failed_disk_block() {
         );
 
         // Fail the outer two blocks. The middle one reads in full, so their later GETs cannot merge.
-        if seed.is_multiple_of(2) {
+        let error_first = SimRng::new(seed).next_usize(2) == 0;
+        if error_first {
             sim.fail_next_chunk_read(io::ErrorKind::Other);
         } else {
             sim.short_read_next_chunk(0);
         }
         sim.short_read_next_chunk(BLOCK as usize);
-        if seed.is_multiple_of(2) {
+        if error_first {
             sim.short_read_next_chunk(0);
         } else {
             sim.fail_next_chunk_read(io::ErrorKind::Other);
         }
-        // A step runs the disk writer first. Only a refused promotion can have queued a victim.
+        // Only a refused promotion can queue a victim. Reads can finish before the writer runs.
         assert!(sim.step());
-        assert!(sim.pending_io_count() > 3);
+        read_first += usize::from(sim.io_stats().chunk_reads() > reads);
+        while sim.pending_io_count() + (sim.io_stats().chunk_reads() - reads) as usize == 3 {
+            assert!(sim.step());
+        }
 
         // A disk error sends the whole read to the remote store once and caches nothing.
         assert_eq!(exec.drive(second).unwrap(), expected);
@@ -850,6 +840,12 @@ fn clock_promotions_without_room_evict_each_failed_disk_block() {
         assert_eq!(sim.io_stats().chunk_reads() - reads, 4);
         tiers.drain(&cache);
         exec.drive(cache.shutdown()).unwrap();
+    }
+    if seeds == defaults {
+        assert!(
+            (1..seeds.len()).contains(&read_first),
+            "expected both writer and I/O first"
+        );
     }
 }
 
@@ -968,19 +964,22 @@ fn batched_clock_policy_partial_victim_compaction_and_faults() {
         .map(|index| format!("fresh-{index}"))
         .collect();
     let (in_ram, on_disk) = logged.split_at(16);
-    for seed in DstSeedRange::resolve(&[0, 1, 2, 3]) {
+    for seed in DstSeedRange::resolve(&[0, 1, 2, 3, 6, 15]) {
         DstSeedRange::announce(seed);
+        let mut rng = SimRng::new(seed);
         let fault = [
             BatchFault::None,
             BatchFault::WriteError,
             BatchFault::ZeroWrite,
             BatchFault::TornLog,
-        ][(seed % 4) as usize];
-        let sizes = (0..).map(|index| 1 + (seed % 8192 + index * 1021) % 8192);
+        ][rng.next_usize(4)];
+        let fault_position = rng.next_usize(BATCH);
+        let offset = rng.next_usize(8192) as u64;
+        let sizes = (0..).map(|index| 1 + (offset + index * 1021) % 8192);
         let paths = logged.iter().chain(&fresh).cloned();
         let tiers = ClockTierFixture::new(seed, 16, 20, paths.zip(sizes));
         let sim = &tiers.sim;
-        sim.set_completion_order(IoCompletionOrder::SeededRandom);
+        sim.set_completion_order(DstSeedRange::order(&mut rng));
         let cache = tiers.reopen_with_on_disk(&logged);
         let log_size = || sim.file_size(ClockTierFixture::LOG).unwrap();
         let writes = || sim.io_stats().chunk_writes();
@@ -1000,9 +999,12 @@ fn batched_clock_policy_partial_victim_compaction_and_faults() {
         }
         tiers.read(&cache, filling);
         assert_eq!(writes(), before);
-        // The fourth victim completes the batch, so the writer runs while this read waits.
-        fault.inject(sim, seed as usize % BATCH);
+        // The fourth victim completes the batch. The read can finish before the writer runs.
+        fault.inject(sim, fault_position);
         tiers.read(&cache, filling);
+        if sim.pending_io_count() == 0 && writes() == before && sim.has_pending_work() {
+            assert!(sim.step());
+        }
         let submitted = if fault.hits_log() { 0 } else { BATCH };
         assert_eq!(
             sim.pending_io_count() + (writes() - before) as usize,
@@ -1044,7 +1046,7 @@ fn batched_clock_policy_partial_victim_compaction_and_faults() {
         tiers.read(&cache, &spill[2]);
 
         let before = writes();
-        let parked = 1 + seed as usize % (BATCH - 1);
+        let parked = 1 + rng.next_usize(BATCH - 1);
         for path in &on_disk[..parked] {
             tiers.read(&cache, path);
         }

@@ -5,7 +5,11 @@ use std::num::NonZeroU32;
 use vstd::prelude::*;
 
 use crate::cache::storage::cache_file_owner::CacheFileOwner;
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
 use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier};
 use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId};
@@ -43,7 +47,11 @@ impl DiskChunks {
         self.table.free_count()
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
     pub(super) fn blocks_at_rest(
         &self,
     ) -> std::result::Result<Vec<Option<BlockKey>>, ChunkAtRestError> {

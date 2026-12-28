@@ -393,7 +393,11 @@ impl CacheFiles {
         self.chunks.free_count()
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
     pub(in crate::cache::storage) fn check_chunks_at_rest(
         &self,
     ) -> std::result::Result<Vec<Option<BlockKey>>, crate::cache::storage::chunks::ChunkAtRestError>

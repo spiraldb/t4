@@ -32,7 +32,8 @@ use driver::{SimDriver, SimIoState};
 pub use faults::{IoCompletionOrder, SimIoStats};
 
 use faults::{ChunkReadFault, ChunkWriteFault, FaultQueue};
-use rng::SimRng;
+#[doc(hidden)]
+pub use rng::SimRng;
 
 use crate::io::backend_loop::{BackendLoop, DeferredCompletion};
 use crate::io::error::Error;
@@ -365,14 +366,17 @@ impl<S> SlotRegistry<S> {
 
 struct SimScheduler {
     rng: SimRng,
+    arbitration: SimRng,
     completion_order: IoCompletionOrder,
     workers: SlotRegistry<SimIoWorkerSlot>,
     writers: SlotRegistry<SimWriterSlot>,
 }
 
 impl SimScheduler {
-    fn new(rng: SimRng) -> Self {
+    fn new(mut rng: SimRng) -> Self {
         Self {
+            // Completion order and reboots must not change the stream of writer choices.
+            arbitration: SimRng::new(rng.next_u64()),
             rng,
             completion_order: IoCompletionOrder::Fifo,
             workers: SlotRegistry::new(),
@@ -728,9 +732,14 @@ impl SimCore {
     pub(crate) fn step(&self) -> bool {
         let intaked_completions = self.intake_all_workers();
 
-        // Advance a cooperative DiskWriter first when it has a ready batch or a woken batch future,
-        // so its write submissions enter SimDriver before I/O completion ordering runs.
         let writers = self.snapshot_writers();
+        if writers.iter().any(|slot| slot.has_runnable_work())
+            && self.pending_io_count() != 0
+            && self.scheduler().arbitration.next_usize(2) == 1
+            && self.step_one_io()
+        {
+            return true;
+        }
         for slot in writers {
             if slot.step() {
                 self.intake_all_workers();

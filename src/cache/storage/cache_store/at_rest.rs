@@ -183,7 +183,7 @@ impl ObjectCache {
                 )));
             }
         }
-        #[cfg(any(test, feature = "__fuzz"))]
+        #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
         self.check_policy_occupied_at_rest(&in_use)
             .map_err(AtRestError::Invariant)?;
         Ok(in_use)
@@ -194,7 +194,7 @@ impl ObjectCache {
     /// below `chunk_count` (where any extra bit not in `in_use` was already verified free in
     /// `FreeChunks` by `blocks_at_rest` above, from non-eviction unpublishes such as version
     /// retirement, disk-to-memory promotion, or disk-read error eviction).
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     fn check_policy_occupied_at_rest(&self, in_use: &[(Tier, ChunkId)]) -> Result<(), String> {
         let mut tiers_to_check = vec![(Tier::Memory, self.tiers.memory.chunk_count())];
         if let Some(disk) = &self.tiers.disk {

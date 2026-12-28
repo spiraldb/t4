@@ -484,7 +484,11 @@ impl FreeChunks {
         Err(self.free_count)
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
     pub(super) fn is_free(&self, chunk: ChunkId) -> bool {
         let (word_index, mask) = self.bit_of(chunk);
         self.taken[word_index] & mask == 0
