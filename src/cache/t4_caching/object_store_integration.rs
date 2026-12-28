@@ -912,11 +912,6 @@ impl<'a> ObjectRead<'a> {
         if let Some(bytes) = self.read_cached(range.clone()).await? {
             return Ok(bytes);
         }
-        if !self.store.cache.is_local_owner()
-            && let Some(bytes) = self.read_cached(range.clone()).await?
-        {
-            return Ok(bytes);
-        }
         self.fetch_direct(range).await
     }
 
