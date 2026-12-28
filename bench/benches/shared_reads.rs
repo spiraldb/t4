@@ -163,15 +163,14 @@ struct WarmDiskFile {
     next_block: Cell<u64>,
 }
 
+impl RoundLifecycle for WarmDiskFile {}
+
 impl WarmDiskFile {
-    fn new() -> Self {
+    fn new(data: &Bytes, len: u64) -> Self {
         let dir = BenchCache::create();
         let store = Arc::new(InMemory::new());
         let path = Path::from("warm-disk");
-        let data: Bytes = (0..WARM_DISK_BYTES)
-            .map(|byte| (byte % 251) as u8)
-            .collect();
-        block_on(store.put(&path, data.into())).unwrap();
+        block_on(store.put(&path, data.clone().into())).unwrap();
         let meta = block_on(store.head(&path)).unwrap();
 
         let shared_file = dir.path().join("t4-disk.cache");
@@ -200,7 +199,7 @@ impl WarmDiskFile {
         };
         // Verify every disk block hits cleanly with the backing store deleted before timing begins.
         for _ in 0..WARM_DISK_BLOCKS {
-            disk.read(4 << 10);
+            disk.read(len);
         }
         disk
     }
@@ -292,6 +291,9 @@ fn client_reads_hot_contended(bencher: Bencher, len: u64) {
 
 #[divan::bench(args = READ_BYTES, sample_size = WARM_DISK_SAMPLE_SIZE)]
 fn client_reads_warm_disk(bencher: Bencher, len: u64) {
-    let disk = WarmDiskFile::new();
-    bencher.bench_local(|| disk.read(len));
+    let payload = HotFile::pattern_bytes(WARM_DISK_BYTES);
+    let pool = FixturePool::pooled(4, || WarmDiskFile::new(&payload, len));
+    bencher
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| lease.fixture().read(len));
 }

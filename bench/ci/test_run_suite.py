@@ -124,7 +124,7 @@ def rec(
         if resolved_suite == "micro":
             resolved_metric = (
                 "mean_ns"
-                if suffix == "t=16" and ("/contended_" in rec_id or "/distinct_" in rec_id)
+                if suffix == "t=16" or "/client_reads_hot_contended/" in rec_id
                 else "median_ns"
             )
         elif suffix == "throughput":
@@ -333,8 +333,27 @@ def run_cli_compare(
 
 
 class TestExpectedIdContracts(unittest.TestCase):
-    def test_independent_expected_sets_match_schema_v2_delta(self) -> None:
-        self.assertEqual(run_suite.WORKLOAD_SCHEMA_VERSION, 3)
+    def test_pre_full_pool_divan_listing_only_exempts_the_base(self) -> None:
+        current = make_full_v2_records(suite="micro")
+        previous = [r for r in current if "/full_pool_" not in r["id"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            write_executable(target / "bench-cache_paths", f"""#!{sys.executable}
+print("cache_paths")
+print("├─ distinct_try_read_memory_hit")
+print("╰─ known_files_lookup_64k")
+""")
+            version = run_suite.detect_target_schema_version(target, previous)
+        self.assertEqual(version, 3)
+        base = make_results_payload("old", previous, suite="micro", workload_schema_version=version)
+        head = make_results_payload("new", current, suite="micro")
+        summary, _ = run_suite.compare_payloads(base, head)
+        self.assertEqual(summary["new"], 2)
+        with self.assertRaisesRegex(ValueError, "full_pool_try_read_memory_hit"):
+            run_suite.compare_payloads(head, base)
+
+    def test_independent_expected_sets_match_current_schema(self) -> None:
+        self.assertEqual(run_suite.WORKLOAD_SCHEMA_VERSION, 4)
         self.assertEqual(
             run_suite.EXPECTED_MICRO_IDS_BY_BENCH["cache_paths"],
             FE898A0_CACHE_PATHS_IDS
@@ -343,6 +362,8 @@ class TestExpectedIdContracts(unittest.TestCase):
                 "micro/cache_paths/distinct_try_read_memory_hit/4096/t=16",
                 "micro/cache_paths/distinct_try_read_memory_hit/1048576/t=1",
                 "micro/cache_paths/distinct_try_read_memory_hit/1048576/t=16",
+                "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=1",
+                "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=16",
                 "micro/cache_paths/known_files_lookup_64k",
                 "micro/cache_paths/object_store_get_ranges_warm",
             },
@@ -410,6 +431,22 @@ cache_paths                       fastest       │ slowest       │ median    
             1250.0,
         )
 
+    def test_full_pool_and_fixed_thread_client_metrics(self) -> None:
+        full = run_suite.parse_divan_output("cache_paths", """╰─ full_pool_try_read_memory_hit │ │ │ │ │
+   ╰─ 4096 │ │ │ │ │
+      ├─ t=1  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
+      ╰─ t=16  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
+""")
+        shared = run_suite.parse_divan_output("shared_reads", """├─ client_reads_hot_contended │ │ │ │ │
+│  ╰─ 4096  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
+╰─ client_reads_hot │ │ │ │ │
+   ╰─ 4096  10 ns │ 60 ns │ 20 ns │ 30 ns │ 2 │ 4
+""")
+        self.assertEqual(
+            [(r["metric"], r["value"]) for r in full + shared],
+            [("median_ns", 20), ("mean_ns", 30), ("mean_ns", 30), ("median_ns", 20)],
+        )
+
     def test_malformed_or_zero_sample_divan_rows_fail_closed(self) -> None:
         header = "cache_paths   fastest │ slowest │ median │ mean │ samples │ iters\n"
         for bad_row in (
@@ -441,7 +478,8 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 "64m-files,2,8192,64,3,262144,3.100,12.750,0\n",
                 encoding="utf-8",
             )
-            by_id = {r["id"]: r for r in run_suite.parse_disk_restart_csv(p, "64m-files")}
+            records = run_suite.parse_disk_restart_csv(p, "64m-files", blocks=8192, file_blocks=64, restarts=2)
+            by_id = {r["id"]: r for r in records}
             self.assertEqual(by_id["nvme/disk_restart/64m-files/build_ms"]["value"], 12.75)
             self.assertEqual(by_id["nvme/disk_restart/64m-files/log_replay_ms"]["value"], 85.25)
             self.assertEqual(by_id["nvme/disk_restart/64m-files/drop_ms"]["value"], 42.5)
@@ -453,19 +491,56 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(RuntimeError, "unexpected refetches"):
-                run_suite.parse_disk_restart_csv(p, "64m-files")
-            p.write_text(p.read_text().splitlines()[0] + "\n64m-files,1,8,4,1,4096,1.0,2.0,0\n")
-            with self.assertRaisesRegex(RuntimeError, "at least two"):
-                run_suite.parse_disk_restart_csv(p, "64m-files")
+                run_suite.parse_disk_restart_csv(p, "64m-files", blocks=8192, file_blocks=64, restarts=2)
+            p.write_text(p.read_text().splitlines()[0] + "\n64m-files,1,8192,64,1,4096,1.0,2.0,0\n")
+            with self.assertRaisesRegex(RuntimeError, "expected 2 restarts"):
+                run_suite.parse_disk_restart_csv(p, "64m-files", blocks=8192, file_blocks=64, restarts=2)
+
+    def test_cold_reads_checks_every_pass_against_the_request(self) -> None:
+        case = run_suite.ColdReadCase("t4", "t4-striped", 8, 4, 2)
+        header = "cache,pass,blocks,in_flight,read_bytes,seconds,gb_per_s,source_gets,misses,wrong,p50_us,p99_us,max_us\n"
+        first = "t4,0,8,4,1048576,1,3,0,0,0,1,2,3\n"
+        last = "T4,1,8,4,1048576,1,4,0,0,0,1,2,3\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cold.csv"
+            path.write_text(header + first + last)
+            self.assertEqual(run_suite.parse_cold_reads_csv(path, case)[0]["value"], 4)
+            for rows, error in (
+                (first, "passes"), (first + last + last, "passes"),
+                (last + first, "pass="), (first + first, "pass="),
+                (first.replace(",8,", ",9,") + last, "blocks"),
+                (first.replace(",4,", ",5,") + last, "in_flight"),
+                (first.replace("1048576", "4096") + last, "read_bytes"),
+                (first.replace("t4", "Kismet") + last, "cache"),
+                (first.replace(",3,0,", ",3,1,") + last, "unexpected T4"),
+            ):
+                with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, error):
+                    path.write_text(header + rows)
+                    run_suite.parse_cold_reads_csv(path, case)
+
+    def test_disk_restart_checks_geometry_and_numbered_rows(self) -> None:
+        header = "restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\n"
+        first = "1,8,4,1,4096,1,2,0\n"
+        last = "2,8,4,1,4096,1,2,0\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "restart.csv"
+            for rows, error in (
+                (first + last + last, "restarts"), (last + first, "restart="),
+                (first + first, "restart="), (first.replace(",8,", ",9,") + last, "blocks"),
+                (first + last.replace(",4,", ",5,"), "file_blocks"),
+            ):
+                with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, error):
+                    path.write_text(header + rows)
+                    run_suite.parse_disk_restart_csv(path, "case", blocks=8, file_blocks=4, restarts=2)
 
     def test_csv_headers_require_integrity_columns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bad.csv"
             path.write_text("pass,blocks\n1,8\n")
             with self.assertRaisesRegex(RuntimeError, "source_gets"):
-                run_suite.parse_cold_reads_csv(path, "t4")
+                run_suite.parse_cold_reads_csv(path, run_suite.ColdReadCase("t4", "t4", 8, 4, 1))
             with self.assertRaisesRegex(RuntimeError, "gets_after_build"):
-                run_suite.parse_disk_restart_csv(path, "64m-files")
+                run_suite.parse_disk_restart_csv(path, "64m-files", blocks=8192, file_blocks=64, restarts=2)
 
     def test_cold_reads_csv_parses_cpu_s_per_gb_legacy_proc_fallback_and_qd1_latency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -475,10 +550,11 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             modern.write_text(
                 "variant,cache,pass,blocks,in_flight,seconds,gb_per_s,source_gets,misses,wrong,"
                 "p50_us,p99_us,max_us,read_bytes,p50_ns,mean_ns,cpu_seconds\n"
-                "t4,T4,1,16384,128,1.0,17.18,0,0,0,8000.0,15000.0,22000.0,1048576,8000000,8200000,0.429497\n",
+                "t4,T4,0,16384,128,1.0,17.18,0,0,0,8000.0,15000.0,22000.0,1048576,8000000,8200000,0.429497\n",
                 encoding="utf-8",
             )
-            tp_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(modern, "t4")}
+            case = run_suite.ColdReadCase("t4", "t4", 16384, 128, 1)
+            tp_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(modern, case)}
             self.assertEqual(
                 set(tp_by_id),
                 {
@@ -501,10 +577,11 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             legacy.write_text(
                 "variant,cache,pass,blocks,in_flight,seconds,gb_per_s,source_gets,misses,wrong,"
                 "p50_us,p99_us,max_us,user_cpu_ms,system_cpu_ms\n"
-                "t4-striped,T4,1,16384,128,0.358,47.96,0,0,0,2100.0,3787.0,5100.0,120,224\n",
+                "t4-striped,T4,0,16384,128,0.358,47.96,0,0,0,2100.0,3787.0,5100.0,120,224\n",
                 encoding="utf-8",
             )
-            leg_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(legacy, "t4-striped")}
+            case = run_suite.ColdReadCase("t4", "t4-striped", 16384, 128, 1)
+            leg_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(legacy, case)}
             self.assertNotIn("nvme/cold_reads/t4-striped/cpu_s_per_gb", leg_by_id)
 
             # 3. QD=1 warm-disk latency CSV (`t4-qd1-4k`).
@@ -512,10 +589,11 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             qd1.write_text(
                 "variant,cache,pass,blocks,in_flight,seconds,gb_per_s,source_gets,misses,wrong,"
                 "p50_us,p99_us,max_us,read_bytes,p50_ns,mean_ns,cpu_seconds\n"
-                "t4-qd1-4k,T4,1,512,1,0.033,0.063,0,0,0,62.4,115.0,210.0,4096,62400,64800,0.0041\n",
+                "t4-qd1-4k,T4,0,512,1,0.033,0.063,0,0,0,62.4,115.0,210.0,4096,62400,64800,0.0041\n",
                 encoding="utf-8",
             )
-            qd1_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(qd1, "t4-qd1-4k")}
+            case = run_suite.ColdReadCase("t4", "t4-qd1-4k", 512, 1, 1, read_bytes=4096, latency_primary=True)
+            qd1_by_id = {r["id"]: r for r in run_suite.parse_cold_reads_csv(qd1, case)}
             self.assertEqual(
                 set(qd1_by_id),
                 {"nvme/cold_reads/t4-qd1-4k/p50_ns", "nvme/cold_reads/t4-qd1-4k/p99_us",
@@ -537,11 +615,11 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 bad = tmp_path / "bad.csv"
                 bad.write_text(
                     "variant,cache,pass,blocks,in_flight,seconds,gb_per_s,source_gets,misses,wrong,p50_us,p99_us,max_us\n"
-                    f"t4,T4,1,8,4,0.1,4.0,{gets},{misses},{wrong},50.0,90.0,120.0\n",
+                    f"t4,T4,0,8,4,0.1,4.0,{gets},{misses},{wrong},50.0,90.0,120.0\n",
                     encoding="utf-8",
                 )
                 with self.assertRaises(RuntimeError):
-                    run_suite.parse_cold_reads_csv(bad, "t4")
+                    run_suite.parse_cold_reads_csv(bad, run_suite.ColdReadCase("t4", "t4", 8, 4, 1))
 
     def test_compaction_requires_measured_disk_replay(self) -> None:
         row = wl_row("compaction_lazy_path_churn", durable_gb_per_s=1.5, shutdown_ms=1.0, resident_paths=16)
@@ -621,7 +699,7 @@ class TestCsvAndJsonParsers(unittest.TestCase):
 class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
     def test_read_gates_against_current_suite(self) -> None:
         warm = {f"micro/cache_paths/warm_ram_read/{size}" for size in (4096, 65536, 1048576)}
-        hits = set()
+        hits = {"micro/cache_paths/full_pool_try_read_memory_hit/4096/t=1"}
         for size in (4096, 1048576):
             warm.update({
                 f"micro/cache_paths/remote_warm_ram_read/{size}",
@@ -640,9 +718,9 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertTrue(run_suite.SINGLE_BLOCK_WARM_RAM_6PCT_IDS.isdisjoint(run_suite.SINGLE_BLOCK_TRY_READ_8PCT_IDS))
         records = make_full_v2_records()
         _, summary, _ = run_cli_compare(records, records)
-        self.assertEqual((summary["gated_compared"], summary["informational"]), (77, 15))
+        self.assertEqual((summary["gated_compared"], summary["informational"]), (79, 15))
         gates = {row["id"]: row["threshold_pct"] for row in summary["comparisons"]}
-        self.assertEqual(Counter(gates.values()), {6: 15, 8: 13, 10: 49, None: 15})
+        self.assertEqual(Counter(gates.values()), {6: 15, 8: 14, 10: 50, None: 15})
         self.assertEqual({key for key, gate in gates.items() if gate == 6}, warm)
         self.assertEqual({key for key, gate in gates.items() if gate == 8}, hits)
 
@@ -664,6 +742,24 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("10% uniform", md)
         self.assertEqual([row["threshold_pct"] for row in summary["comparisons"]], [10, 10, 10])
+
+    def test_inclusive_decimal_gates_and_near_misses(self) -> None:
+        throughput = "nvme/cold_reads/t4/throughput"
+        cpu = "nvme/cold_reads/t4/cpu_s_per_gb"
+        for key, before, after, status in (
+            (throughput, 1.000, 0.900, "regression"),
+            (throughput, 1.000, 1.100, "improvement"),
+            (throughput, 1.000, 0.901, "neutral"),
+            (cpu, 0.025, 0.028, "regression"),
+            (cpu, 0.028, 0.025, "improvement"),
+            (cpu, 0.025, 0.027999, "neutral"),
+            ("micro/cache_paths/full_pool_try_read_memory_hit/4096/t=1", 100, 108, "regression"),
+            ("micro/cache_paths/full_pool_try_read_memory_hit/4096/t=16", 100, 110, "regression"),
+        ):
+            with self.subTest(key=key, before=before, after=after):
+                rc, summary, _ = run_cli_compare([rec(key, before)], [rec(key, after)], fail_on_regression=True)
+                self.assertEqual(rc, int(status == "regression"))
+                self.assertEqual(summary["comparisons"][0]["status"], status)
 
     def test_thresholds_noise_floors_and_cpu_s_per_gb_gating(self) -> None:
         self.assertEqual(run_suite.DEFAULT_MIN_ABS_DELTA_NS, 5.0)
@@ -751,19 +847,19 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(summary["regressions"], 0)
         self.assertEqual(summary["missing"], 0)
         self.assertEqual(summary["retired"], 16)
-        # 6 new cache_paths + 2 new shared_reads + 2 new cpu_s_per_gb + 4 new QD=1 nvme + 4 lazy churn records.
-        self.assertEqual(summary["new"], 18)
+        # 8 new cache_paths + 2 new shared_reads + 2 new cpu_s_per_gb + 4 new QD=1 nvme + 4 lazy churn records.
+        self.assertEqual(summary["new"], 20)
         self.assertGreater(summary["gated_compared"], 50)
         self.assertIn("16 retired", md)
         self.assertIn("➖", md)
 
         # v0.4.0 (schema v2) release-anchor payload with pre-#276 `compaction_path_churn` compares
-        # cleanly against v3 head without comparing 67%-written against 83%-written runs, while
+        # cleanly against the current head without comparing 67%-written against 83%-written runs, while
         # still failing closed if any schema-v2 benchmark is missing from the v0.4.0 anchor.
         v040_records = [
             r
             for r in v2_head["results"]
-            if not r["id"].startswith("workloads/compaction_lazy_path_churn/")
+            if not r["id"].startswith(("workloads/compaction_lazy_path_churn/", "micro/cache_paths/full_pool_"))
         ] + [
             rec("workloads/compaction_path_churn/gb_per_s", 13.84),
             rec("workloads/compaction_path_churn/durable_gb_per_s", 13.72),
@@ -785,7 +881,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(v040_summary["regressions"], 0)
         self.assertEqual(v040_summary["missing"], 0)
         self.assertEqual(v040_summary["retired"], 4)
-        self.assertEqual(v040_summary["new"], 4)
+        self.assertEqual(v040_summary["new"], 6)
 
         broken_v040_anchor = make_results_payload(
             "74187614bf",
@@ -825,6 +921,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         # Dropping ANY non-retired benchmark from head (either old or newly added v2) MUST fail!
         for must_have_id in (
             "micro/cache_paths/try_read_memory_miss",
+            "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=1",
+            "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=16",
             "micro/cache_paths/distinct_try_read_memory_hit/4096/t=16",
             "micro/shared_reads/client_reads_warm_disk/4096",
             "nvme/cold_reads/t4/cpu_s_per_gb",
@@ -973,7 +1071,8 @@ if os.environ.get("RECORD_COLD_DIRS"):
 gb_s = 12.6 if len(dirs) > 1 else 4.2
 out.write_text(
     "cache,label,pass,blocks,in_flight,seconds,gb_per_s,p50_us,p99_us,max_us,misses,wrong,source_gets,read_bytes,p50_ns,mean_ns,cpu_seconds\\n"
-    f"T4,{{label}},1,{{blocks}},{{in_flight}},0.500,{{gb_s:.3f}},65.0,250.0,400.0,0,0,0,{{read_bytes}},65000,68000,0.050\\n",
+    + "".join(f"T4,{{label}},{{index}},{{blocks}},{{in_flight}},0.500,{{gb_s:.3f}},65.0,250.0,400.0,0,0,0,{{read_bytes}},65000,68000,0.050\\n"
+              for index in range(int(args[args.index("--passes") + 1]))),
     encoding="utf-8",
 )
 """
@@ -994,11 +1093,13 @@ if "--keep-files" not in args:
     cache.unlink()
 out = Path(args[args.index("--out") + 1])
 label = args[args.index("--label") + 1]
+blocks = args[args.index("--blocks") + 1]
+file_blocks = args[args.index("--file-blocks") + 1]
 log_bytes = 8192 if "--churn" in args else 4096
 out.write_text(
     "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\\n"
-    f"{{label}},1,8,4,2,{{log_bytes}},1.500,3.250,0\\n"
-    f"{{label}},2,8,4,2,4096,0.500,2.250,0\\n",
+    f"{{label}},1,{{blocks}},{{file_blocks}},2,{{log_bytes}},1.500,3.250,0\\n"
+    f"{{label}},2,{{blocks}},{{file_blocks}},2,4096,0.500,2.250,0\\n",
     encoding="utf-8",
 )
 """

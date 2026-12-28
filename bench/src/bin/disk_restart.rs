@@ -439,7 +439,7 @@ impl RestartBench {
         if self.churn_blocks == 0 {
             for first in (0..self.blocks).step_by(self.file_blocks as usize) {
                 let last = (first + self.file_blocks).min(self.blocks) - 1;
-                for block in [first, last] {
+                for block in std::iter::once(first).chain((last != first).then_some(last)) {
                     let (path, range) = self.block_range(block);
                     let read = cache.get_range(&path, range.clone()).await?;
                     if read != self.objects.bytes(&path, range) {
