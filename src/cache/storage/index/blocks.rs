@@ -13,6 +13,9 @@ pub(in crate::cache::storage) enum Location {
     Disk(ChunkId),
 }
 
+const _: () = assert!(size_of::<Location>() == 8);
+const _: () = assert!(size_of::<Option<Location>>() == 8);
+
 /// Packed `u64` keys, not an `InlineKey` impl: `get_copied` reads them without a latch,
 /// which it does for no key under `WithInlineKey`.
 pub(in crate::cache::storage) struct BlockTable {

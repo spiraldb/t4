@@ -137,6 +137,12 @@ enum KnownEntry {
     Listed(Arc<KnownFile>),
 }
 
+#[cfg(all(
+    target_pointer_width = "64",
+    not(all(feature = "shuttle", any(test, t4_simulated)))
+))]
+const _: () = assert!(size_of::<KnownEntry>() == 16);
+
 impl KnownEntry {
     fn lease(&self) -> Option<Arc<SlotLease>> {
         match self {

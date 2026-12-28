@@ -366,6 +366,9 @@ struct ClockWord {
     occupied: AtomicU64,
 }
 
+#[cfg(not(any(all(loom, test), all(feature = "shuttle", any(test, t4_simulated)))))]
+const _: () = assert!(size_of::<ClockWord>() == 16 && align_of::<ClockWord>() == 16);
+
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 

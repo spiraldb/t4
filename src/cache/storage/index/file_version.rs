@@ -12,6 +12,8 @@ pub(in crate::cache) struct FileVersion {
     size: u64,
 }
 
+const _: () = assert!(size_of::<FileVersion>() == 16);
+
 #[cfg_attr(verus_only, verus_verify)]
 impl FileVersion {
     /// Less a block, so the number one past an object's last block is a block number too.

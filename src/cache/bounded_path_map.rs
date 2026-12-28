@@ -101,7 +101,11 @@ struct Slot<V, G = ()> {
     value: V,
 }
 
-const _: () = assert!(std::mem::size_of::<Slot<std::sync::Arc<()>, ()>>() == 16);
+// Leaf widths for PathTable and ObservedPathMap determine B-tree fanout.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Slot<std::sync::Arc<()>, ()>>() == 16);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Slot<std::sync::Arc<()>, u64>>() == 24);
 
 /// Compact FIFO queue storing `(fifo_gen, start, len)` slices into a contiguous byte buffer.
 ///
