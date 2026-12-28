@@ -32,7 +32,7 @@ except ImportError:
     resource = None  # type: ignore[assignment]
 
 
-WORKLOAD_SCHEMA_VERSION = 4
+WORKLOAD_SCHEMA_VERSION = 5
 TIME_UNIT_TO_NS = {"ns": 1.0, "µs": 1_000.0, "us": 1_000.0, "ms": 1_000_000.0, "s": 1_000_000_000.0}
 
 
@@ -75,6 +75,8 @@ SINGLE_BLOCK_WARM_RAM_6PCT_IDS = frozenset({
     "micro/cache_paths/contended_warm_ram_read/1048576/t=1",
     "micro/cache_paths/object_store_get_range_warm/4096",
     "micro/cache_paths/object_store_get_range_warm/1048576",
+    "micro/cache_paths/object_store_trait_get_range_warm/4096",
+    "micro/cache_paths/object_store_trait_get_range_warm/1048576",
     "micro/shared_reads/owner_reads_hot/4096",
     "micro/shared_reads/owner_reads_hot/1048576",
     "micro/shared_reads/unshared_reads_hot/4096",
@@ -177,8 +179,21 @@ SCHEMA_V4_ADDED_IDS = frozenset(
     f"micro/cache_paths/full_pool_try_read_memory_hit/4096/t={threads}" for threads in (1, 16)
 )
 
+SCHEMA_V5_CACHE_PATHS = frozenset({
+    "micro/cache_paths/known_files_open_64k",
+    "micro/cache_paths/object_store_trait_get_range_warm/4096",
+    "micro/cache_paths/object_store_trait_get_range_warm/1048576",
+})
+SCHEMA_V5_SHARED_READS = frozenset({
+    "micro/shared_reads/client_reads_cold_staged",
+    "micro/shared_reads/client_reads_hot/2097152",
+    "micro/shared_reads/client_reads_hot_retained",
+})
+SCHEMA_V5_WORKLOADS = frozenset({"workloads/clock_hot_scan/gb_per_s"})
+SCHEMA_V5_ADDED_IDS = SCHEMA_V5_CACHE_PATHS | SCHEMA_V5_SHARED_READS | SCHEMA_V5_WORKLOADS
+
 EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
-    "cache_paths": SCHEMA_V4_ADDED_IDS | frozenset(
+    "cache_paths": SCHEMA_V4_ADDED_IDS | SCHEMA_V5_CACHE_PATHS | frozenset(
         f"micro/cache_paths/{suffix}"
         for suffix in (
             "cold_point_read_bypass/4096",
@@ -228,7 +243,7 @@ EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
             "warm_ram_read/2097152",
         )
     ),
-    "shared_reads": frozenset(
+    "shared_reads": SCHEMA_V5_SHARED_READS | frozenset(
         f"micro/shared_reads/{name}/{size}"
         for name in (
             "client_reads_hot",
@@ -241,7 +256,7 @@ EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
     ),
 }
 
-EXPECTED_WORKLOAD_IDS: frozenset[str] = frozenset(
+EXPECTED_WORKLOAD_IDS: frozenset[str] = SCHEMA_V5_WORKLOADS | frozenset(
     {
         "workloads/spillover_scan_pass1_cold/gb_per_s",
         "workloads/spillover_scan_pass2_warm/gb_per_s",
@@ -337,6 +352,8 @@ def validate_suite_completeness(
             exempt_ids.update(SCHEMA_V3_ADDED_IDS)
         if schema_version < 4:
             exempt_ids.update(SCHEMA_V4_ADDED_IDS)
+        if schema_version < 5:
+            exempt_ids.update(SCHEMA_V5_ADDED_IDS)
 
     expected_suites = set(VALID_SUITES) if suite == "all" else {suite}
     if "micro/cache_paths" in skipped_targets and "micro/shared_reads" in skipped_targets:
@@ -621,20 +638,28 @@ def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]
         cold_help = binary_help_text(find_executable(target_dir, "cold_reads"))
         if cold_help is not None and "--read-bytes" not in cold_help:
             return 1
-    has_full_pool = True
-    for bench_name, v2_marker in (
-        ("cache_paths", "known_files_lookup_64k"),
-        ("shared_reads", "client_reads_warm_disk"),
+    version = WORKLOAD_SCHEMA_VERSION
+    with contextlib.suppress(FileNotFoundError):
+        tier_help = binary_help_text(find_executable(target_dir, "tier_workload"))
+        if tier_help is not None and "clock-hot-scan" not in tier_help:
+            version = 4
+    for bench_name, v2_marker, v5_marker in (
+        ("cache_paths", "known_files_lookup_64k", "known_files_open_64k"),
+        ("shared_reads", "client_reads_warm_disk", "client_reads_cold_staged"),
     ):
         with contextlib.suppress(FileNotFoundError):
             listing = binary_list_text(find_executable(target_dir, bench_name, is_bench=True))
-            if listing is not None and v2_marker not in listing:
+            if listing is None:
+                continue
+            if v2_marker not in listing:
                 return 1
-            if listing is not None and bench_name == "cache_paths":
-                has_full_pool = "full_pool_try_read_memory_hit" in listing
+            if v5_marker not in listing:
+                version = min(version, 4)
+            if bench_name == "cache_paths" and "full_pool_try_read_memory_hit" not in listing:
+                version = 3
     if any(rec["id"] in SCHEMA_V2_RETIRED_IDS for rec in records):
         return 2
-    return WORKLOAD_SCHEMA_VERSION if has_full_pool else 3
+    return version
 
 
 BENCH_NOFILE_LIMIT = 65536
@@ -1135,6 +1160,8 @@ def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
             )
         else:
             gb_val = _require_positive_float(item.get("gb_per_s"), f"tier_workload {case} gb_per_s")
+            if case == "clock_hot_scan" and (counters["source_gets"] or counters["fetched_bytes"]):
+                raise ValueError("clock_hot_scan requires zero source GETs and bytes")
             if case == "compaction_lazy_path_churn":
                 if not resident_paths or not p99_checked or not shutdown_val:
                     raise ValueError(f"{case} requires disk replay, p99 latency and shutdown time")
@@ -1270,10 +1297,27 @@ def render_summary_markdown(
     return "\n".join(lines)
 
 
+BENCH_ALIGN_RUSTFLAGS = (
+    "-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=6"
+)
+
+
 def _run_cargo_build_json(repo_root: Path, extra_args: list[str]) -> list[dict[str, Any]]:
-    cmd = ["cargo", "build", "--release", "--locked", "-p", "t4-bench", "--message-format=json-render-diagnostics", *extra_args]
+    use_bench_profile = "--benches" in extra_args
+    profile_args = (
+        ["--profile", "bench", "--config", "profile.bench.codegen-units=1"]
+        if use_bench_profile
+        else ["--release"]
+    )
+    env: dict[str, str] | None = None
+    if use_bench_profile and "CARGO_ENCODED_RUSTFLAGS" not in os.environ:
+        env = dict(os.environ)
+        existing = env.get("RUSTFLAGS", "").strip()
+        if "-align-all-functions=" not in existing:
+            env["RUSTFLAGS"] = f"{existing} {BENCH_ALIGN_RUSTFLAGS}".strip()
+    cmd = ["cargo", "build", *profile_args, "--locked", "-p", "t4-bench", "--message-format=json-render-diagnostics", *extra_args]
     print(f"+ {' '.join(cmd)}", flush=True)
-    proc = subprocess.run(cmd, cwd=repo_root, stdout=subprocess.PIPE, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=repo_root, env=env, stdout=subprocess.PIPE, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"cargo build failed with exit code {proc.returncode}")
     artifacts: list[dict[str, Any]] = []
@@ -1347,8 +1391,8 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 
 MIN_KEEP_TEMP_FREE_GIB = 100
-MIN_PAIRED_KEEP_TEMP_FREE_GIB = 250
-EXTRA_RUN_KEEP_TEMP_GIB = 75
+MIN_PAIRED_KEEP_TEMP_FREE_GIB = 550
+EXTRA_RUN_KEEP_TEMP_GIB = 215
 PRECONDITION_TOTAL_MIB = 64 * 1024
 PRECONDITION_CHUNK_BYTES = 16 << 20
 
@@ -1622,6 +1666,28 @@ def cmd_run(args: argparse.Namespace) -> int:
                                 "T4_BENCH_ALLOW_BUFFERED_IO": "0",
                             },
                         )
+                    parsed = parse_divan_output(bench_name, stdout)
+                elif bench_name == "cache_paths" and "known_files_" in binary_list_text(exe):
+                    # Isolate 64K-path scale benchmarks into a second process so dropping 65,536
+                    # small `KnownFile`/`ObjectMeta` allocations does not fragment mimalloc's
+                    # small-object free lists across >48 4 KiB L1-DTLB pages before `object_store_*`.
+                    hot_stdout, _ = run_cmd(
+                        [str(exe), *divan_args, "--skip", "known_files_"],
+                        bench_cpus=bench_cpus,
+                        timeout_s=120,
+                        log_path=log_path,
+                        extra_env=BENCH_EXTRA_ENV,
+                    )
+                    scale_stdout, _ = run_cmd(
+                        [str(exe), *divan_args, "known_files_"],
+                        bench_cpus=bench_cpus,
+                        timeout_s=120,
+                        log_path=out_dir / f"divan-{bench_name}-known_files.log",
+                        extra_env=BENCH_EXTRA_ENV,
+                    )
+                    parsed = parse_divan_output(bench_name, hot_stdout) + parse_divan_output(
+                        bench_name, scale_stdout
+                    )
                 else:
                     stdout, _ = run_cmd(
                         [str(exe), *divan_args],
@@ -1630,7 +1696,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         log_path=log_path,
                         extra_env=BENCH_EXTRA_ENV,
                     )
-                parsed = parse_divan_output(bench_name, stdout)
+                    parsed = parse_divan_output(bench_name, stdout)
                 if not parsed:
                     raise RuntimeError(f"failed to parse any divan results from {bench_name}")
                 records.extend(parsed)
@@ -1726,7 +1792,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             restart_cases = (
                 [("smoke-4m", 8, 4, 2, 4, 4, False), ("smoke-churn", 8, 4, 2, 4, 4, True)]
                 if args.smoke
-                else [("64m-files", 8192, 64, 2, 64, 64, False), ("1m-files", 2048, 1, 2, 64, 64, False), ("64m-churn", 4096, 64, 2, 64, 64, True)]
+                else [
+                    ("64m-files", 65536, 64, 2, 64, 64, False),
+                    ("1m-files", 16384, 1, 2, 64, 64, False),
+                    ("64m-churn", 65536, 64, 2, 64, 64, True),
+                ]
             )
             for case_name, blocks, file_blocks, restarts, in_flight, mem_mib, churn in restart_cases:
                 if restart_help is not None and churn and "--churn" not in restart_help:
@@ -1834,6 +1904,28 @@ def resolve_comparable_values(base_rec: dict[str, Any], head_rec: dict[str, Any]
     raise ValueError(f"cannot compare incompatible metrics for {rec_id}: base={base_metric}, head={head_metric}")
 
 
+def incompatible_workload_geometry(
+    rec_id: str, base_rec: dict[str, Any], head_rec: dict[str, Any]
+) -> str | None:
+    """Return a display note when raw-duration `disk_restart` records ran with different geometry."""
+    if not rec_id.startswith("nvme/disk_restart/"):
+        return None
+    base_details, head_details = base_rec.get("details"), head_rec.get("details")
+    if not isinstance(base_details, dict) or not isinstance(head_details, dict):
+        return None
+
+    def detail_int(details: dict[str, Any], key: str) -> int | None:
+        val = details.get(key)
+        return val if not isinstance(val, bool) and isinstance(val, int) else None
+
+    diffs: list[str] = []
+    for key in ("blocks", "file_blocks"):
+        b_int, h_int = detail_int(base_details, key), detail_int(head_details, key)
+        if b_int is not None and h_int is not None and b_int != h_int:
+            diffs.append(f"{b_int}->{h_int} {key}")
+    return f"rescaled ({', '.join(diffs)})" if diffs else None
+
+
 def _validate_results_payload(payload: Any, label: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if not isinstance(payload, dict):
         raise ValueError(f"{label} payload must be a JSON object")
@@ -1921,7 +2013,7 @@ def compare_payloads(
     base_map = {rec["id"]: rec for rec in base_results}
     comparisons: list[dict[str, Any]] = []
     seen_head_ids: set[str] = set()
-    regressions = improvements = new_benches = missing_benches = retired_benches = 0
+    regressions = improvements = new_benches = missing_benches = retired_benches = rescaled_benches = 0
     gated_compared = informational_compared = 0
 
     for head_rec in head_results:
@@ -1956,6 +2048,25 @@ def compare_payloads(
 
         informational = informational or is_informational_record(base_rec)
         base_val, head_val = resolve_comparable_values(base_rec, head_rec)
+        if (geometry_note := incompatible_workload_geometry(rec_id, base_rec, head_rec)) is not None:
+            rescaled_benches += 1
+            comparisons.append(
+                {
+                    "id": rec_id,
+                    "suite": head_rec["suite"],
+                    "name": head_rec["name"],
+                    "unit": head_rec["unit"],
+                    "higher_is_better": bool(head_rec["higher_is_better"]),
+                    "gated": False,
+                    "threshold_pct": None,
+                    "base": base_val,
+                    "head": head_val,
+                    "delta_pct": None,
+                    "status": "rescaled",
+                    "geometry_note": geometry_note,
+                }
+            )
+            continue
         # Compare the decimal values in the reports before any display rounding.
         base = Decimal(str(base_val))
         delta = Decimal(str(head_val)) - base
@@ -2044,7 +2155,8 @@ def compare_payloads(
     elif missing_benches > 0:
         status_badge = f"⚠️ {missing_benches} missing benchmark(s)"
     elif compared == 0:
-        status_badge = f"⚠️ Insufficient baseline coverage (0 comparable, {new_benches} new)"
+        rescaled_cov = f", {rescaled_benches} rescaled" if rescaled_benches > 0 else ""
+        status_badge = f"⚠️ Insufficient baseline coverage (0 comparable, {new_benches} new{rescaled_cov})"
     elif gated_compared == 0:
         status_badge = f"⚠️ No gated benchmarks compared (0 gated, {informational_compared} informational)"
     elif informational_compared > 0:
@@ -2053,10 +2165,11 @@ def compare_payloads(
         status_badge = f"✅ No regressions ({compared} compared)"
 
     retired_note = f" · {retired_benches} retired" if retired_benches > 0 else ""
+    rescaled_note = f" · {rescaled_benches} rescaled" if rescaled_benches > 0 else ""
     lines = [
         f"## t4 Benchmark Comparison: `{resolved_base_sha}` → `{resolved_head_sha}`",
         "",
-        f"**{status_badge}** · {policy} · {improvements} improvement(s) · {new_benches} new · {missing_benches} missing{retired_note}",
+        f"**{status_badge}** · {policy} · {improvements} improvement(s) · {new_benches} new · {missing_benches} missing{retired_note}{rescaled_note}",
         "",
         f"- **Host:** `{head_system.get('arch', 'unknown')}` · `{head_system.get('cpu_count', 'unknown')}` CPUs (`{head_system.get('cpu_model', 'unknown')}`) · `nvme_backed={head_system['nvme_backed']}`",
     ]
@@ -2088,6 +2201,9 @@ def compare_payloads(
             head_str = format_value(c["head"], c["unit"])
             if c["status"] == "skipped":
                 lines.append(f"| `{c['name']}` | — | **{head_str}** | skipped | — | — |")
+            elif c["status"] == "rescaled":
+                base_str = format_value(c["base"], c["unit"])
+                lines.append(f"| `{c['name']}` | {base_str} | **{head_str}** | {c['geometry_note']} | — | ℹ️ |")
             elif c["base"] is None:
                 lines.append(f"| `{c['name']}` | — | **{head_str}** | new | {gate_str} | 🆕 |")
             else:
@@ -2115,6 +2231,7 @@ def compare_payloads(
         "skipped_flags": skipped_flags,
         "missing": missing_benches,
         "retired": retired_benches,
+        "rescaled": rescaled_benches,
         "comparisons": comparisons,
     }
     return summary_json, "\n".join(lines) + "\n"

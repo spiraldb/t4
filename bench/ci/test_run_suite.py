@@ -216,6 +216,7 @@ def make_full_v2_records(
         for wl_case in (
             "spillover_scan_pass1_cold",
             "spillover_scan_pass2_warm",
+            "clock_hot_scan",
             "cold_point_4k_bypass",
             "cold_point_4k_widen",
             "cold_tail_default_4k",
@@ -225,14 +226,29 @@ def make_full_v2_records(
             records.append(rec(f"workloads/{wl_case}/p99_ns", 5_000_000.0))
         records.append(rec("workloads/compaction_lazy_path_churn/shutdown_ms", 0.05))
     if "nvme" in selected:
+        restart_geometry = (
+            {"smoke-4m": (8, 4), "smoke-churn": (8, 4)}
+            if smoke
+            else {"64m-files": (65536, 64), "1m-files": (16384, 1), "64m-churn": (65536, 64)}
+        )
         for rec_id in sorted(
             run_suite.expected_nvme_ids(smoke=smoke, include_competitors=include_competitors)
         ):
             val = 0.025 if rec_id.endswith("cpu_s_per_gb") else (65_000.0 if rec_id.endswith("p50_ns") else 10.0)
-            records.append(rec(rec_id, val))
-        restart_cases = ("smoke-4m", "smoke-churn") if smoke else ("64m-files", "1m-files", "64m-churn")
-        for case_name in restart_cases:
-            records.append(rec(f"nvme/disk_restart/{case_name}/drop_ms", 1.2))
+            details: dict[str, Any] | None = None
+            if rec_id.startswith("nvme/disk_restart/"):
+                case_name = rec_id.split("/")[2]
+                blocks, file_blocks = restart_geometry[case_name]
+                details = {"blocks": blocks, "file_blocks": file_blocks}
+            records.append(rec(rec_id, val, details=details))
+        for case_name, (blocks, file_blocks) in restart_geometry.items():
+            records.append(
+                rec(
+                    f"nvme/disk_restart/{case_name}/drop_ms",
+                    1.2,
+                    details={"blocks": blocks, "file_blocks": file_blocks},
+                )
+            )
     return records
 
 
@@ -352,8 +368,45 @@ print("╰─ known_files_lookup_64k")
         with self.assertRaisesRegex(ValueError, "full_pool_try_read_memory_hit"):
             run_suite.compare_payloads(head, base)
 
+    def test_schema_four_baseline_and_current_gates(self) -> None:
+        current = make_full_v2_records()
+        added = run_suite.SCHEMA_V5_ADDED_IDS
+        previous = [r for r in current if r["id"] not in added | {"workloads/clock_hot_scan/p99_ns"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            write_executable(target / "bench-cache_paths", f"""#!{sys.executable}
+print("├─ full_pool_try_read_memory_hit")
+print("╰─ known_files_lookup_64k")
+""")
+            self.assertEqual(run_suite.detect_target_schema_version(target, previous), 4)
+        base = make_results_payload("old", previous, suite="all", workload_schema_version=4)
+        head = make_results_payload("new", current, suite="all")
+        summary, _ = run_suite.compare_payloads(base, head)
+        self.assertEqual(summary["new"], 8)
+        self.assertEqual(summary["missing"], 0)
+        with self.assertRaisesRegex(ValueError, "clock_hot_scan"):
+            run_suite.compare_payloads(head, base)
+        slower = [
+            dict(r, value=r["value"] * (0.5 if r["higher_is_better"] else 2))
+            if r["id"] in added else r for r in current
+        ]
+        summary, _ = run_suite.compare_payloads(head, make_results_payload("slow", slower, suite="all"))
+        self.assertEqual(summary["regressions"], 7)
+
+    def test_clock_scan_rejects_source_fetches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tier.json"
+            row = wl_row("clock_hot_scan", source_gets=0, fetched_bytes=0)
+            path.write_text(json.dumps([row]))
+            records = run_suite.parse_tier_workload_json(path)
+            self.assertEqual(records[0]["id"], "workloads/clock_hot_scan/gb_per_s")
+            for key in ("source_gets", "fetched_bytes"):
+                path.write_text(json.dumps([{**row, key: 1}]))
+                with self.assertRaisesRegex(ValueError, "zero source"):
+                    run_suite.parse_tier_workload_json(path)
+
     def test_independent_expected_sets_match_current_schema(self) -> None:
-        self.assertEqual(run_suite.WORKLOAD_SCHEMA_VERSION, 4)
+        self.assertEqual(run_suite.WORKLOAD_SCHEMA_VERSION, 5)
         self.assertEqual(
             run_suite.EXPECTED_MICRO_IDS_BY_BENCH["cache_paths"],
             FE898A0_CACHE_PATHS_IDS
@@ -365,6 +418,9 @@ print("╰─ known_files_lookup_64k")
                 "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=1",
                 "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=16",
                 "micro/cache_paths/known_files_lookup_64k",
+                "micro/cache_paths/known_files_open_64k",
+                "micro/cache_paths/object_store_trait_get_range_warm/4096",
+                "micro/cache_paths/object_store_trait_get_range_warm/1048576",
                 "micro/cache_paths/object_store_get_ranges_warm",
             },
         )
@@ -374,6 +430,9 @@ print("╰─ known_files_lookup_64k")
             | {
                 "micro/shared_reads/client_reads_warm_disk/4096",
                 "micro/shared_reads/client_reads_warm_disk/1048576",
+                "micro/shared_reads/client_reads_cold_staged",
+                "micro/shared_reads/client_reads_hot/2097152",
+                "micro/shared_reads/client_reads_hot_retained",
             },
         )
         expected_retired = {
@@ -706,6 +765,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                 f"micro/cache_paths/remote_immutable_warm_ram_read/{size}",
                 f"micro/cache_paths/contended_warm_ram_read/{size}/t=1",
                 f"micro/cache_paths/object_store_get_range_warm/{size}",
+                f"micro/cache_paths/object_store_trait_get_range_warm/{size}",
                 f"micro/shared_reads/owner_reads_hot/{size}",
                 f"micro/shared_reads/unshared_reads_hot/{size}",
             })
@@ -718,9 +778,9 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertTrue(run_suite.SINGLE_BLOCK_WARM_RAM_6PCT_IDS.isdisjoint(run_suite.SINGLE_BLOCK_TRY_READ_8PCT_IDS))
         records = make_full_v2_records()
         _, summary, _ = run_cli_compare(records, records)
-        self.assertEqual((summary["gated_compared"], summary["informational"]), (79, 15))
+        self.assertEqual((summary["gated_compared"], summary["informational"]), (86, 16))
         gates = {row["id"]: row["threshold_pct"] for row in summary["comparisons"]}
-        self.assertEqual(Counter(gates.values()), {6: 15, 8: 14, 10: 50, None: 15})
+        self.assertEqual(Counter(gates.values()), {6: 17, 8: 14, 10: 55, None: 16})
         self.assertEqual({key for key, gate in gates.items() if gate == 6}, warm)
         self.assertEqual({key for key, gate in gates.items() if gate == 8}, hits)
 
@@ -847,8 +907,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(summary["regressions"], 0)
         self.assertEqual(summary["missing"], 0)
         self.assertEqual(summary["retired"], 16)
-        # 8 new cache_paths + 2 new shared_reads + 2 new cpu_s_per_gb + 4 new QD=1 nvme + 4 lazy churn records.
-        self.assertEqual(summary["new"], 20)
+        # 11 cache paths, 5 shared reads, 6 NVMe metrics, 4 lazy churn metrics and 2 CLOCK metrics.
+        self.assertEqual(summary["new"], 28)
         self.assertGreater(summary["gated_compared"], 50)
         self.assertIn("16 retired", md)
         self.assertIn("➖", md)
@@ -987,9 +1047,9 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             allow_missing=False,
             temp_dirs_retained=True,
         )
-        for name, expected_retired in (
-            ("c781563-v0.3.2.json", 0),
-            ("ababf10-v0.4.0-rc-i7i.json", 16),
+        for name, expected_retired, expected_rescaled in (
+            ("c781563-v0.3.2.json", 0, 2),
+            ("ababf10-v0.4.0-rc-i7i.json", 16, 9),
         ):
             baseline_path = CI_DIR.parent / "baselines" / name
             self.assertTrue(baseline_path.is_file(), f"missing baseline {baseline_path}")
@@ -997,6 +1057,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             summary, _ = run_suite.compare_payloads(base_payload, v2_comp_head)
             self.assertEqual(summary["missing"], 0, msg=name)
             self.assertEqual(summary["retired"], expected_retired, msg=name)
+            self.assertEqual(summary["rescaled"], expected_rescaled, msg=name)
             self.assertGreater(summary["gated_compared"], 0, msg=name)
 
     def test_median_mean_alignment_informational_metrics_and_payload_validation(self) -> None:
@@ -1241,13 +1302,13 @@ out.write_text(
             write_executable(bins / "cold_reads", self.FAKE_COLD)
             write_executable(bins / "disk_restart", self.FAKE_RESTART)
 
-            # 2-way paired run needs 250 GiB; 3-way (base + head + separate anchor) needs 325 GiB.
-            usage_280 = mock.Mock(total=500 << 30, used=220 << 30, free=280 << 30)
-            usage_350 = mock.Mock(total=500 << 30, used=150 << 30, free=350 << 30)
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_280):
+            # 2-way paired run needs 550 GiB; 3-way (base + head + separate anchor) needs 765 GiB.
+            usage_600 = mock.Mock(total=1000 << 30, used=400 << 30, free=600 << 30)
+            usage_800 = mock.Mock(total=1000 << 30, used=200 << 30, free=800 << 30)
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_600):
                 self.assertTrue(run_suite.can_retain_paired_runs([nvme0], runs=2))
                 self.assertFalse(run_suite.can_retain_paired_runs([nvme0], runs=3))
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_350):
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_800):
                 self.assertTrue(run_suite.can_retain_paired_runs([nvme0], runs=3))
 
             args = run_suite.build_parser().parse_args(
@@ -1266,7 +1327,7 @@ out.write_text(
                     "--keep-page-cache",
                 ]
             )
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_350):
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_800):
                 self.assertEqual(run_suite.cmd_run(args), 0)
             self.assertEqual(
                 {p.name for p in nvme0.rglob("*.cache")}, {"t4.cache", "t4-restart.cache"}
@@ -1277,7 +1338,7 @@ out.write_text(
             # Mid-run headroom drop aborts and cleans up all retained directories.
             low = mock.Mock(total=200 << 30, used=160 << 30, free=40 << 30)
             with mock.patch.object(
-                run_suite.shutil, "disk_usage", side_effect=[usage_350, usage_350, low]
+                run_suite.shutil, "disk_usage", side_effect=[usage_800, usage_800, low]
             ):
                 with self.assertRaisesRegex(RuntimeError, "100 GiB"):
                     run_suite.cmd_run(args)
@@ -1356,6 +1417,128 @@ out.write_text(
                 {p.name for p in out_bins.iterdir()},
                 {"cold_reads", "disk_restart", "tier_workload", "bench-cache_paths"},
             )
+
+            seen_cmds: list[list[str]] = []
+            seen_envs: list[dict[str, str] | None] = []
+
+            def fake_subproc_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(list(cmd))
+                seen_envs.append(kwargs.get("env"))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {"RUSTFLAGS": "-C target-cpu=native"}, clear=False):
+                os.environ.pop("CARGO_ENCODED_RUSTFLAGS", None)
+                with mock.patch.object(run_suite.subprocess, "run", side_effect=fake_subproc_run):
+                    run_suite._run_cargo_build_json(repo, ["--bins"])
+                    run_suite._run_cargo_build_json(repo, ["--benches"])
+            self.assertIn("--release", seen_cmds[0])
+            self.assertNotIn("--config", seen_cmds[0])
+            self.assertIsNone(seen_envs[0])
+            self.assertEqual(
+                seen_cmds[1][2:6],
+                ["--profile", "bench", "--config", "profile.bench.codegen-units=1"],
+            )
+            assert seen_envs[1] is not None
+            self.assertIn("-C target-cpu=native", seen_envs[1]["RUSTFLAGS"])
+            self.assertIn("-align-all-functions=6", seen_envs[1]["RUSTFLAGS"])
+            self.assertIn("-align-all-nofallthru-blocks=6", seen_envs[1]["RUSTFLAGS"])
+
+            # `cache_paths` runs single-file hot microbenchmarks in one process (`--skip known_files_`)
+            # and 64K-path `known_files_*` scale benchmarks in a separate fresh process.
+            micro_bins, micro_nvme, micro_out = tmp_path / "micro-bins", tmp_path / "micro-nvme", tmp_path / "micro-out"
+            micro_bins.mkdir()
+            micro_nvme.mkdir()
+            micro_v2_ids = [r["id"] for r in make_full_v2_records(suite="micro")]
+            all_cache_ids = sorted(
+                i.removeprefix("micro/cache_paths/")
+                for i in micro_v2_ids
+                if i.startswith("micro/cache_paths/")
+            )
+            all_shared_ids = sorted(
+                i.removeprefix("micro/shared_reads/")
+                for i in micro_v2_ids
+                if i.startswith("micro/shared_reads/")
+            )
+            fake_split_cache = f"""\
+#!{sys.executable}
+import sys
+ids = {all_cache_ids!r}
+args = sys.argv[1:]
+if "--list" in args:
+    for item in ids:
+        print(f"cache_paths::{{item}}: benchmark")
+    sys.exit(0)
+if "--skip" in args:
+    pat = args[args.index("--skip") + 1]
+    selected = [i for i in ids if pat not in i]
+else:
+    pos = [a for a in args if not a.startswith("-") and a not in ("never", "2")]
+    selected = [i for i in ids if any(p in i for p in pos)] if pos else ids
+print("cache_paths")
+for idx, item in enumerate(selected):
+    parts = item.split("/")
+    prefix = "╰─" if idx == len(selected) - 1 else "├─"
+    if len(parts) == 1:
+        print(f"{{prefix}} {{parts[0]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+    elif len(parts) == 2:
+        print(f"{{prefix}} {{parts[0]}} │ │ │ │ │")
+        print(f"│  ╰─ {{parts[1]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+    else:
+        print(f"{{prefix}} {{parts[0]}} │ │ │ │ │")
+        print(f"│  ╰─ {{parts[1]}} │ │ │ │ │")
+        print(f"│     ╰─ {{parts[2]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+"""
+            fake_split_shared = f"""\
+#!{sys.executable}
+import sys
+ids = {all_shared_ids!r}
+if "--list" in sys.argv:
+    for item in ids:
+        print(f"shared_reads::{{item}}: benchmark")
+    sys.exit(0)
+print("shared_reads")
+for idx, item in enumerate(ids):
+    parts = item.split("/")
+    prefix = "╰─" if idx == len(ids) - 1 else "├─"
+    if len(parts) == 1:
+        print(f"{{prefix}} {{parts[0]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+    else:
+        print(f"{{prefix}} {{parts[0]}} │ │ │ │ │")
+        print(f"│  ╰─ {{parts[1]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+"""
+            write_executable(micro_bins / "bench-cache_paths", fake_split_cache)
+            write_executable(micro_bins / "bench-shared_reads", fake_split_shared)
+            run_suite.binary_list_text.cache_clear()
+            seen_cache_invocations: list[list[str]] = []
+
+            def spy_wrap(c: list[str], _cpus: str | None) -> list[str]:
+                if Path(c[0]).name == "bench-cache_paths":
+                    seen_cache_invocations.append(c[1:])
+                return list(c)
+
+            micro_args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(micro_bins),
+                    "--nvme-dirs",
+                    str(micro_nvme),
+                    "--out-dir",
+                    str(micro_out),
+                    "--suite",
+                    "micro",
+                    "--smoke",
+                    "--keep-page-cache",
+                    "--commit",
+                    "0500000000",
+                ]
+            )
+            with mock.patch.object(run_suite, "wrap_command", side_effect=spy_wrap):
+                self.assertEqual(run_suite.cmd_run(micro_args), 0)
+            self.assertEqual(len(seen_cache_invocations), 2)
+            self.assertEqual(seen_cache_invocations[0][-2:], ["--skip", "known_files_"])
+            self.assertEqual(seen_cache_invocations[1][-1:], ["known_files_"])
+            run_suite.binary_list_text.cache_clear()
 
 
 class TestSetupMetalAndWorkflows(unittest.TestCase):
