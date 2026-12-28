@@ -1390,7 +1390,11 @@ def render_summary_markdown(
 
 
 def _run_cargo_build_json(repo_root: Path, extra_args: list[str]) -> list[dict[str, Any]]:
-    profile_args = ["--profile", "bench"] if "--benches" in extra_args else ["--release"]
+    profile_args = (
+        ["--profile", "bench", "--config", "profile.bench.codegen-units=1"]
+        if "--benches" in extra_args
+        else ["--release"]
+    )
     cmd = ["cargo", "build", *profile_args, "--locked", "-p", "t4-bench", "--message-format=json-render-diagnostics", *extra_args]
     print(f"+ {' '.join(cmd)}", flush=True)
     proc = subprocess.run(cmd, cwd=repo_root, stdout=subprocess.PIPE, text=True, check=False)
