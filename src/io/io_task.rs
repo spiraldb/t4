@@ -205,6 +205,11 @@ impl<T> TaskCompletion<T> {
                     };
                     return Poll::Ready(result);
                 }
+                TaskCompletionState::Pending(Some(existing)) if cx.waker().will_wake(existing) => {
+                    drop(inner);
+                    cooperative_yield();
+                    return Poll::Pending;
+                }
                 TaskCompletionState::Pending(_) => {}
                 TaskCompletionState::Consumed => {
                     drop(inner);
@@ -289,6 +294,15 @@ impl WorkerRequest {
             } => {
                 drop(writes);
                 completion.complete(Err(err));
+            }
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(super) fn submission_seq(&self) -> u64 {
+        match self {
+            Self::Read { submission_seq, .. } | Self::Write { submission_seq, .. } => {
+                *submission_seq
             }
         }
     }

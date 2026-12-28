@@ -264,14 +264,14 @@ impl Clock {
     ) -> usize {
         let word = &self.words[word_index];
         let attempt_mask = Self::range_mask(start_bit, attempt_end);
-        let occupied = word.occupied.load(Ordering::Acquire) & attempt_mask;
+        let mut occupied = word.occupied.load(Ordering::Acquire) & attempt_mask;
         let first_chunk = word_index as u32 * Self::WORD_BITS;
 
-        for offset in start_bit..attempt_end {
+        while occupied != 0 {
+            let offset = occupied.trailing_zeros();
+            occupied &= occupied - 1;
+            // A victim can end the sweep early. Preserve every later second chance.
             let bit = 1u64 << offset;
-            if occupied & bit == 0 {
-                continue;
-            }
             if word.referenced.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
                 continue;
             }

@@ -1,5 +1,6 @@
 //! Late racers bypass the cap: waiting would make a slow GET slower.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::num::{NonZeroU8, NonZeroU64};
@@ -157,7 +158,7 @@ impl GetQueue {
                 "GET waker relay closed",
             )));
         }
-        let waiting = {
+        let mut waiting = {
             let mut state = self.state();
             if state.waiting.is_empty() && state.has_room(cost, self.most) {
                 return Ok(GetTurn::Send {
@@ -185,12 +186,15 @@ impl GetQueue {
                 turn: Arc::clone(&slot),
             });
             WaitingTurn {
+                armed: true,
                 queue: Arc::clone(self),
                 number,
                 slot,
             }
         };
-        waiting.wait_for_turn(wait).await
+        let turn = waiting.wait_for_turn(wait).await;
+        waiting.armed = false;
+        turn
     }
 
     fn start_place(self: &Arc<Self>, state: &mut QueueState, cost: u64) -> GetPlace {
@@ -281,16 +285,14 @@ impl GetQueue {
             if let Some(below) = state
                 .by_end
                 .get(&(*key, span.start))
-                .copied()
-                .filter(|&member| fits(member))
+                .and_then(|ids| ids.iter().copied().find(|&member| fits(member)))
             {
                 span.start = bytes_of(below).start;
                 group.push_front(below);
             } else if let Some(above) = state
                 .by_start
                 .get(&(*key, span.end))
-                .copied()
-                .filter(|&member| fits(member))
+                .and_then(|ids| ids.iter().copied().find(|&member| fits(member)))
             {
                 span.end = bytes_of(above).end;
                 group.push_back(above);
@@ -323,7 +325,13 @@ impl GetQueue {
             ));
             let bytes = member.merged_bytes().expect("merged").clone();
             parts.push_back(JoinedPart::new(bytes, Arc::clone(&handoff)));
-            turns.push((member.turn, GetTurn::Joined(JoinedGet { handoff })));
+            turns.push((
+                member.turn,
+                GetTurn::Joined(JoinedGet {
+                    handoff,
+                    armed: true,
+                }),
+            ));
         }
         let joined = JoinedParts { parts };
         turns.push((
@@ -503,8 +511,8 @@ struct QueueState {
     /// A GET that left stays here until it reaches the front.
     order: VecDeque<u64>,
     waiting: HashMap<u64, WaitingGet>,
-    by_start: HashMap<(MergeKey, u64), u64>,
-    by_end: HashMap<(MergeKey, u64), u64>,
+    by_start: HashMap<(MergeKey, u64), Vec<u64>>,
+    by_end: HashMap<(MergeKey, u64), Vec<u64>>,
 }
 
 impl QueueState {
@@ -553,8 +561,14 @@ impl QueueState {
         let number = self.next;
         self.next += 1;
         if let Some((key, bytes)) = &waiting.merges {
-            self.by_start.insert((*key, bytes.start), number);
-            self.by_end.insert((*key, bytes.end), number);
+            self.by_start
+                .entry((*key, bytes.start))
+                .or_default()
+                .push(number);
+            self.by_end
+                .entry((*key, bytes.end))
+                .or_default()
+                .push(number);
         }
         self.order.push_back(number);
         self.waiting.insert(number, waiting);
@@ -568,8 +582,11 @@ impl QueueState {
                 (&mut self.by_start, bytes.start),
                 (&mut self.by_end, bytes.end),
             ] {
-                if index.get(&(*key, at)) == Some(&number) {
-                    index.remove(&(*key, at));
+                if let Entry::Occupied(mut entry) = index.entry((*key, at)) {
+                    entry.get_mut().retain(|&id| id != number);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
                 }
             }
         }
@@ -638,13 +655,14 @@ impl<'a> ProgressTimer<'a> {
 }
 
 struct WaitingTurn {
+    armed: bool,
     queue: Arc<GetQueue>,
     number: u64,
     slot: Arc<TaskCompletion<GetTurn>>,
 }
 
 impl WaitingTurn {
-    async fn wait_for_turn(self, wait: Option<(Duration, &Sleep)>) -> crate::Result<GetTurn> {
+    async fn wait_for_turn(&self, wait: Option<(Duration, &Sleep)>) -> crate::Result<GetTurn> {
         let Some((timeout, sleep)) = wait else {
             return poll_fn(|cx| self.slot.poll_result(cx)).await;
         };
@@ -681,6 +699,9 @@ impl WaitingTurn {
 
 impl Drop for WaitingTurn {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         self.queue.leave(self.number);
         // Admission can still hold the slot until hand_all stores the turn.
         self.slot.cancel();
@@ -739,6 +760,7 @@ impl JoinedParts {
 }
 
 struct JoinedPart {
+    armed: bool,
     bytes: Range<u64>,
     received: u64,
     pieces: Vec<Bytes>,
@@ -751,6 +773,7 @@ impl JoinedPart {
         Self {
             bytes,
             received: 0,
+            armed: true,
             pieces: Vec::new(),
             coalesced: None,
             handoff,
@@ -782,17 +805,20 @@ impl JoinedPart {
             self.pieces.push(buffer.into());
         }
         self.handoff.end(Some(std::mem::take(&mut self.pieces)));
+        self.armed = false;
     }
 }
 
 impl Drop for JoinedPart {
     fn drop(&mut self) {
-        // A no-op once handed; else the merged GET failed and the joined GET waits again.
-        self.handoff.end(None);
+        if self.armed {
+            self.handoff.end(None);
+        }
     }
 }
 
 pub(super) struct JoinedGet {
+    armed: bool,
     handoff: Arc<Handoff>,
 }
 
@@ -805,9 +831,9 @@ impl JoinedGet {
         }
     }
 
-    pub(super) async fn wait_bytes(self, wait: Option<(Duration, &Sleep)>) -> JoinedOutcome {
+    pub(super) async fn wait_bytes(mut self, wait: Option<(Duration, &Sleep)>) -> JoinedOutcome {
         let mut timer = ProgressTimer::new(wait);
-        poll_fn(|cx| {
+        let outcome = poll_fn(|cx| {
             if let Some(done) = self.handoff.poll_ready(Some(cx.waker())) {
                 return Poll::Ready(done);
             }
@@ -823,12 +849,18 @@ impl JoinedGet {
                     .unwrap_or(JoinedOutcome::TimedOut),
             )
         })
-        .await
+        .await;
+        // The final poll also removes the waker on timeout.
+        self.armed = false;
+        outcome
     }
 }
 
 impl Drop for JoinedGet {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         // A canceled wait must release its task before the sender finishes.
         let waker = match &mut *self.handoff.state() {
             Handed::Not(slot) => slot.take(),
