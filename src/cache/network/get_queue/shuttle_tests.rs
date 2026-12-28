@@ -90,7 +90,8 @@ fn shuttle_gets_take_turns_merge_and_hand_their_bytes_over() {
         let quitter = {
             let queue = Arc::clone(&queue);
             thread::spawn(move || {
-                let own = 9 * BLOCK..10 * BLOCK;
+                // Race cancellation against admission of a duplicate of block 1.
+                let own = BLOCK..2 * BLOCK;
                 let turn = queue.turn(file(), own, NonZeroU8::MIN, true, None).boxed();
                 if let Either::Left((turn, _)) = block_on(select(turn, ready(()))) {
                     drop(turn);

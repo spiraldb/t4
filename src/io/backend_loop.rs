@@ -1,3 +1,4 @@
+use std::collections::hash_map::{Entry, OccupiedEntry};
 use std::collections::{HashMap, VecDeque};
 use std::task::Waker;
 
@@ -56,6 +57,14 @@ enum DeferredCompletionKind {
 
 impl DeferredCompletion {
     #[cfg(feature = "simulation")]
+    fn submission_seq(&self) -> u64 {
+        match &self.0 {
+            DeferredCompletionKind::Inflight(inflight) => inflight.submission_seq,
+            DeferredCompletionKind::RequestError(request, _) => request.submission_seq(),
+        }
+    }
+
+    #[cfg(feature = "simulation")]
     pub(crate) fn complete_all(deferred: Vec<Self>) {
         for completion in deferred {
             completion.complete(None);
@@ -73,6 +82,8 @@ impl DeferredCompletion {
 type RequestId = u32;
 
 struct InflightRequest {
+    #[cfg(feature = "simulation")]
+    submission_seq: u64,
     remaining: usize,
     error: Option<Error>,
     kind: InflightRequestKind,
@@ -92,6 +103,15 @@ enum InflightRequestKind {
 }
 
 impl InflightRequest {
+    fn finish_op(mut slot: OccupiedEntry<'_, RequestId, Self>, err: Option<Error>) -> Option<Self> {
+        let request = slot.get_mut();
+        if request.error.is_none() {
+            request.error = err;
+        }
+        request.remaining -= 1;
+        (request.remaining == 0).then(|| slot.remove())
+    }
+
     fn submission_entry(&mut self, op_index: usize, user_data: u64) -> Option<SubmissionEntry> {
         match &mut self.kind {
             InflightRequestKind::Read { buf, at, done, .. } => {
@@ -519,13 +539,16 @@ impl<D: IoDriver> BackendLoop<D> {
     fn push_pending_resubmits(&mut self) -> bool {
         let mut submitted_any = false;
         while let Some(&(request_id, op_index)) = self.pending_resubmits.front() {
-            let Some(request) = self.inflight_requests.get_mut(&request_id) else {
+            let Entry::Occupied(mut slot) = self.inflight_requests.entry(request_id) else {
                 self.pending_resubmits.pop_front();
                 continue;
             };
+            let request = slot.get_mut();
             if request.error.is_some() {
                 self.pending_resubmits.pop_front();
-                self.finish_op(request_id, None);
+                if let Some(done) = InflightRequest::finish_op(slot, None) {
+                    self.defer_inflight(done);
+                }
                 continue;
             }
             if self.driver.available_submission_slots() == 0 {
@@ -538,7 +561,11 @@ impl<D: IoDriver> BackendLoop<D> {
                 .expect("resubmit op missing from inflight request");
             match self.driver.push(entry) {
                 Ok(()) => submitted_any = true,
-                Err(err) => self.finish_op(request_id, Some(err)),
+                Err(err) => {
+                    if let Some(done) = InflightRequest::finish_op(slot, Some(err)) {
+                        self.defer_inflight(done);
+                    }
+                }
             }
         }
         submitted_any
@@ -583,7 +610,7 @@ impl<D: IoDriver> BackendLoop<D> {
                 self.pending_request = Some(request);
                 break;
             }
-            if self.submit_request(request)? {
+            if self.submit_request(request) {
                 submitted_any = true;
             }
         }
@@ -595,116 +622,86 @@ impl<D: IoDriver> BackendLoop<D> {
         Ok(popped_ops)
     }
 
-    fn submit_request(&mut self, request: WorkerRequest) -> Result<bool> {
-        let request_id = self.allocate_request_id();
-        match request {
+    fn submit_request(&mut self, request: WorkerRequest) -> bool {
+        let slot = loop {
+            self.next_request_id = self.next_request_id.wrapping_add(1);
+            if let Entry::Vacant(slot) = self.inflight_requests.entry(self.next_request_id) {
+                break slot;
+            }
+        };
+        let request_id = *slot.key();
+        let remaining = request.op_count();
+        #[cfg(feature = "simulation")]
+        let submission_seq = request.submission_seq();
+        let kind = match request {
             WorkerRequest::Read {
                 buf,
                 at,
                 completion,
-                #[cfg(feature = "simulation")]
-                submission_seq,
-            } => {
-                self.inflight_requests.insert(
-                    request_id,
-                    InflightRequest {
-                        remaining: 1,
-                        error: None,
-                        kind: InflightRequestKind::Read {
-                            buf,
-                            at,
-                            done: 0,
-                            completion,
-                        },
-                    },
-                );
-
-                let push_result = {
-                    let user_data = Self::encode_user_data(request_id, 0);
-                    let request = self
-                        .inflight_requests
-                        .get_mut(&request_id)
-                        .expect("read request missing after insert");
-                    let entry = request
-                        .submission_entry(0, user_data)
-                        .expect("read entry missing while submitting");
-                    #[cfg(feature = "simulation")]
-                    {
-                        self.driver.push_with_seq(entry, submission_seq)
-                    }
-                    #[cfg(not(feature = "simulation"))]
-                    {
-                        self.driver.push(entry)
-                    }
-                };
-                self.finish_single_submit(request_id, push_result)
-            }
-            WorkerRequest::Write {
-                writes,
+                ..
+            } => InflightRequestKind::Read {
+                buf,
+                at,
+                done: 0,
                 completion,
-                #[cfg(feature = "simulation")]
-                submission_seq,
-            } => {
-                let page_count = writes.len();
-                let pages = writes.into_iter().map(|page| (page, 0)).collect();
-                self.inflight_requests.insert(
-                    request_id,
-                    InflightRequest {
-                        remaining: page_count,
-                        error: None,
-                        kind: InflightRequestKind::Write { pages, completion },
-                    },
-                );
-
-                let mut submitted_pages = 0;
-                for index in 0..page_count {
-                    let push_result = {
-                        let user_data = Self::encode_user_data(request_id, index);
-                        let request = self
-                            .inflight_requests
-                            .get_mut(&request_id)
-                            .expect("write request missing after insert");
-                        let entry = request
-                            .submission_entry(index, user_data)
-                            .expect("write page missing while submitting");
-                        #[cfg(feature = "simulation")]
-                        {
-                            let seq = if submission_seq != 0 {
-                                submission_seq.wrapping_add(index as u64)
-                            } else {
-                                0
-                            };
-                            self.driver.push_with_seq(entry, seq)
-                        }
-                        #[cfg(not(feature = "simulation"))]
-                        {
-                            self.driver.push(entry)
-                        }
-                    };
-
-                    match push_result {
-                        Ok(()) => submitted_pages += 1,
-                        Err(err) => {
-                            self.handle_write_submit_error(request_id, submitted_pages, err);
-                            return Ok(submitted_pages > 0);
-                        }
-                    }
+            },
+            WorkerRequest::Write {
+                writes, completion, ..
+            } => InflightRequestKind::Write {
+                pages: writes.into_iter().map(|page| (page, 0)).collect(),
+                completion,
+            },
+        };
+        let mut slot = slot.insert_entry(InflightRequest {
+            #[cfg(feature = "simulation")]
+            submission_seq,
+            remaining,
+            error: None,
+            kind,
+        });
+        for index in 0..remaining {
+            let user_data = Self::encode_user_data(request_id, index);
+            let entry = slot
+                .get_mut()
+                .submission_entry(index, user_data)
+                .expect("request operation");
+            #[cfg(feature = "simulation")]
+            let pushed = {
+                let seq = if submission_seq == 0 {
+                    0
+                } else {
+                    submission_seq.wrapping_add(index as u64)
+                };
+                self.driver.push_with_seq(entry, seq)
+            };
+            #[cfg(not(feature = "simulation"))]
+            let pushed = self.driver.push(entry);
+            if let Err(err) = pushed {
+                if index == 0 {
+                    let failed = slot.remove();
+                    self.defer_inflight_error(failed, err);
+                    return false;
                 }
-
-                Ok(true)
+                // Only the prefix that reached the driver can produce completions.
+                let request = slot.get_mut();
+                request.remaining = index;
+                request.error = Some(err);
+                break;
             }
         }
+        true
     }
 
     fn poll_completions(&mut self, allow_resubmit: bool) {
         while let Some(cqe) = self.driver.pop_completion() {
             let (request_id, op_index) = Self::decode_user_data(cqe.user_data);
 
-            let Some(request) = self.inflight_requests.get_mut(&request_id) else {
+            let Entry::Occupied(mut slot) = self.inflight_requests.entry(request_id) else {
                 debug_assert!(false, "missing inflight request for cqe {}", cqe.user_data);
                 continue;
             };
 
+            let request = slot.get_mut();
             let (done_ref, expected, at, is_write) = match &mut request.kind {
                 InflightRequestKind::Read { buf, at, done, .. } => {
                     debug_assert_eq!(op_index, 0, "read request should only have op 0");
@@ -767,34 +764,15 @@ impl<D: IoDriver> BackendLoop<D> {
                 }
                 Err(err) => Some(err),
             };
-            self.finish_op(request_id, op_error);
-        }
-    }
-
-    fn finish_op(&mut self, request_id: RequestId, err: Option<Error>) {
-        let Some(request) = self.inflight_requests.get_mut(&request_id) else {
-            return;
-        };
-        if let Some(err) = err
-            && request.error.is_none()
-        {
-            request.error = Some(err);
-        }
-        if request.remaining > 0 {
-            request.remaining -= 1;
-        }
-        if request.remaining == 0 {
-            let request = self
-                .inflight_requests
-                .remove(&request_id)
-                .expect("inflight request missing at op completion");
-            #[cfg(all(unix, test))]
-            if matches!(request.kind, InflightRequestKind::Read { .. })
-                && let Some(gate) = &self.read_gate
-            {
-                gate.wait_if_paused();
+            if let Some(request) = InflightRequest::finish_op(slot, op_error) {
+                #[cfg(all(unix, test))]
+                if matches!(request.kind, InflightRequestKind::Read { .. })
+                    && let Some(gate) = &self.read_gate
+                {
+                    gate.wait_if_paused();
+                }
+                self.defer_inflight(request);
             }
-            self.defer_inflight(request);
         }
     }
 
@@ -812,17 +790,17 @@ impl<D: IoDriver> BackendLoop<D> {
 
     fn fail_remaining_with(&mut self, make_err: impl Fn() -> Error) {
         self.pending_resubmits.clear();
-        let inflight: Vec<_> = self
-            .inflight_requests
-            .drain()
-            .map(|(_, request)| request)
-            .collect();
+        let mut inflight: Vec<_> = self.inflight_requests.drain().collect();
+        // Oldest first, even when request IDs wrap or a short transfer awaits resubmission.
+        inflight.sort_unstable_by_key(|(id, _)| {
+            std::cmp::Reverse(self.next_request_id.wrapping_sub(*id))
+        });
         let pending = self.pending_request.take();
         let mut queued = Vec::new();
         while let Ok(request) = self.receiver.try_recv() {
             queued.push(request);
         }
-        for request in inflight {
+        for (_, request) in inflight {
             self.defer_inflight_error(request, make_err());
         }
         if let Some(request) = pending {
@@ -866,58 +844,6 @@ impl<D: IoDriver> BackendLoop<D> {
             .map(|request| request.remaining)
             .sum()
     }
-
-    fn finish_single_submit(
-        &mut self,
-        request_id: RequestId,
-        push_result: Result<()>,
-    ) -> Result<bool> {
-        match push_result {
-            Ok(()) => Ok(true),
-            Err(err) => {
-                let request = self
-                    .inflight_requests
-                    .remove(&request_id)
-                    .expect("request missing after failed submit");
-                self.defer_inflight_error(request, err);
-                Ok(false)
-            }
-        }
-    }
-
-    fn handle_write_submit_error(
-        &mut self,
-        request_id: RequestId,
-        submitted_pages: usize,
-        err: Error,
-    ) {
-        if submitted_pages == 0 {
-            let request = self
-                .inflight_requests
-                .remove(&request_id)
-                .expect("write request missing after failed first submit");
-            self.defer_inflight_error(request, err);
-            return;
-        }
-
-        let request = self
-            .inflight_requests
-            .get_mut(&request_id)
-            .expect("write request missing after partial submit");
-        request.remaining = submitted_pages;
-        if request.error.is_none() {
-            request.error = Some(err);
-        }
-    }
-
-    fn allocate_request_id(&mut self) -> RequestId {
-        loop {
-            self.next_request_id = self.next_request_id.wrapping_add(1);
-            if !self.inflight_requests.contains_key(&self.next_request_id) {
-                return self.next_request_id;
-            }
-        }
-    }
 }
 
 #[cfg(feature = "simulation")]
@@ -933,14 +859,11 @@ impl<D: AbortableDriver> BackendLoop<D> {
     /// invoking wakers or dropping buffers yet.
     pub(crate) fn abort_all(&mut self, err: Error, deferred: &mut Vec<DeferredCompletion>) {
         let msg = format!("io worker aborted: {err}");
-        self.pending_resubmits.clear();
-        for user_data in self.driver.discard_all() {
-            let (request_id, _) = Self::decode_user_data(user_data);
-            if let Some(request) = self.inflight_requests.remove(&request_id) {
-                self.defer_inflight_error(request, Error::worker_failed(&msg));
-            }
-        }
+        // A resubmitted tail has a new driver sequence. Use the original request sequence.
+        self.driver.discard_all();
         self.fail_remaining(&msg);
+        self.deferred
+            .sort_by_key(DeferredCompletion::submission_seq);
         deferred.append(&mut self.deferred);
     }
 }
@@ -1057,6 +980,64 @@ mod tests {
                 .with(|kernel| kernel.waited_after_failure |= kernel.failed);
             crate::io::sync::thread::yield_now();
         }
+    }
+
+    #[cfg(feature = "simulation")]
+    impl AbortableDriver for ScriptedDriver {
+        fn discard_all(&mut self) -> Vec<u64> {
+            self.0
+                .with(|kernel| kernel.taken.drain(..).map(|(tag, _)| tag).collect())
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    #[test]
+    fn abort_orders_short_reads_by_original_request_even_after_resubmission() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            for resubmit in [false, true] {
+                let script = Script::default();
+                let (tx, rx) = mpsc::channel();
+                let mut backend = BackendLoop::new(8, rx, ScriptedDriver(script.clone()));
+                backend.next_request_id = u32::MAX - 1;
+                let mut reads = Vec::new();
+                for seq in [2, 1, 3] {
+                    let page = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+                    reads.push(
+                        FileReadTask::new(tx.clone(), page, FilePosition::new(0, 0)).unwrap(),
+                    );
+                    let mut request = backend.receiver.try_recv().unwrap();
+                    let WorkerRequest::Read { submission_seq, .. } = &mut request else {
+                        unreachable!()
+                    };
+                    *submission_seq = seq;
+                    assert!(backend.submit_request(request));
+                }
+                backend.driver.submit().unwrap();
+                script.with(|kernel| {
+                    let (user_data, _) = kernel.taken.remove(1);
+                    kernel.completed.push_back(CompletionEvent {
+                        user_data,
+                        result: 1,
+                    });
+                });
+                backend.poll_completions(true);
+                assert_eq!(backend.pending_resubmits.len(), 1);
+                if resubmit {
+                    backend.submit_resubmits().unwrap();
+                }
+                let mut done = Vec::new();
+                backend.abort_all(Error::worker_disconnected(), &mut done);
+                let order: Vec<_> = done
+                    .iter()
+                    .map(DeferredCompletion::submission_seq)
+                    .collect();
+                assert_eq!(order, [1, 2, 3]);
+                DeferredCompletion::complete_all(done);
+                for read in reads {
+                    assert!(block_on(read).is_err());
+                }
+            }
+        });
     }
 
     #[test]

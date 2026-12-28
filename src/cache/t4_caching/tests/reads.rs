@@ -590,3 +590,60 @@ fn stale_head_and_delimiter_list_do_not_resurrect_after_put() {
         }
     });
 }
+
+#[test]
+fn large_get_streams_pinned_windows_and_stops_on_overwrite() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (_dir, store, inner) = t4_caching();
+        let path = Path::from("windows");
+        let window = 32 * MIB;
+        let size = 2 * window + 17;
+        let data = file_bytes(size, 7);
+        let attributes = object_store::Attributes::from_iter([(
+            object_store::Attribute::ContentType,
+            "text/plain",
+        )]);
+        for overwrite in [false, true] {
+            let options = PutOptions {
+                attributes: attributes.clone(),
+                ..Default::default()
+            };
+            block_on(store.put_opts(&path, data.clone().into(), options)).unwrap();
+            let meta = block_on(store.list(None).try_next()).unwrap().unwrap();
+            inner.take_asked();
+            let result = if overwrite {
+                let request = GetOptions::new().with_if_match(meta.e_tag.clone());
+                block_on(store.get_opts(&path, request)).unwrap()
+            } else {
+                block_on(store.get(&path)).unwrap()
+            };
+            assert_eq!(inner.take_asked(), [Asked::Head]);
+            assert_eq!(result.range, 0..size);
+            assert_eq!(result.attributes, attributes);
+            assert_eq!(result.meta, meta);
+            let mut body = result.into_stream();
+            assert_eq!(
+                block_on(body.try_next()).unwrap().unwrap(),
+                data.slice(..window as usize)
+            );
+            if overwrite {
+                put(inner.as_ref(), &path, &file_bytes(size, 9));
+                assert!(matches!(
+                    block_on(body.try_next()),
+                    Err(object_store::Error::Precondition { .. })
+                ));
+                assert!(block_on(body.next()).is_none());
+            } else {
+                assert_eq!(
+                    block_on(body.try_next()).unwrap().unwrap(),
+                    data.slice(window as usize..2 * window as usize)
+                );
+                assert_eq!(
+                    block_on(body.try_next()).unwrap().unwrap(),
+                    data.slice(2 * window as usize..)
+                );
+                assert!(block_on(body.next()).is_none());
+            }
+        }
+    });
+}

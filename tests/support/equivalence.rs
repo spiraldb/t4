@@ -347,7 +347,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         if let Some(dir) = &self.dir {
             for &file in config.disk_files().indices() {
                 let path = dir.path().join(format!("cache{file}"));
-                builder = builder.with_disk_file(path, (config.disk_blocks() + file) * BLOCK_SIZE);
+                builder = builder.with_disk_file(path, config.disk_blocks() * BLOCK_SIZE);
             }
             if config.with_log() {
                 builder = builder.with_log_file(
@@ -739,7 +739,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         for &file in self.config.disk_files().indices() {
             builder = builder.with_disk_file(
                 dir.join(format!("cache{file}")),
-                (self.config.disk_blocks() + file) * BLOCK_SIZE,
+                self.config.disk_blocks() * BLOCK_SIZE,
             );
         }
         let probe = builder.build().unwrap();

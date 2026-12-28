@@ -8,7 +8,7 @@ use crate::io::waker_relay::WakerRelay;
 use bytes::{Buf, Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::future::poll_fn;
-use std::io;
+use std::io::{self, IoSlice};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -22,6 +22,78 @@ pub(in crate::cache::cache_stores::shared) use simulated::FrameSocket;
 pub(crate) use simulated::Transport;
 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
 pub(in crate::cache::cache_stores::shared) use unix::FrameSocket;
+
+impl FrameSocket {
+    fn with_slices<'a, T>(
+        parts: impl IntoIterator<Item = &'a [u8]>,
+        mut skip: usize,
+        send: impl FnOnce(&mut [IoSlice<'a>]) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut parts = parts.into_iter().filter_map(|part| {
+            let start = skip.min(part.len());
+            skip -= start;
+            (start < part.len()).then(|| IoSlice::new(&part[start..]))
+        });
+        let mut stack = [IoSlice::new(&[]); 16];
+        for (i, slot) in stack.iter_mut().enumerate() {
+            let Some(part) = parts.next() else {
+                return send(&mut stack[..i]);
+            };
+            *slot = part;
+        }
+        let Some(extra) = parts.next() else {
+            return send(&mut stack);
+        };
+        let mut slices: Vec<_> = stack.into_iter().chain([extra]).chain(parts).collect();
+        send(&mut slices)
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn send_all(
+        &self,
+        frames: &[impl AsRef<[u8]>],
+    ) -> io::Result<()> {
+        Self::with_slices(frames.iter().map(AsRef::as_ref), 0, |slices| {
+            self.send_all_slices(slices)
+        })
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn send_parts(
+        &self,
+        frames: &[Outbound],
+        head_offset: usize,
+    ) -> io::Result<()> {
+        Self::with_slices(
+            frames.iter().flat_map(Outbound::parts),
+            head_offset,
+            |slices| self.send_all_slices(slices),
+        )
+    }
+}
+
+/// A complete wire frame. The header length includes the separate payload.
+pub(in crate::cache::cache_stores::shared) struct Outbound {
+    pub(super) header: Vec<u8>,
+    pub(super) payload: Bytes,
+}
+
+impl From<Vec<u8>> for Outbound {
+    fn from(header: Vec<u8>) -> Self {
+        Self {
+            header,
+            payload: Bytes::new(),
+        }
+    }
+}
+
+impl Outbound {
+    pub(in crate::cache::cache_stores::shared) fn len(&self) -> usize {
+        self.header.len() + self.payload.len()
+    }
+
+    fn parts(&self) -> [&[u8]; 2] {
+        [&self.header, &self.payload]
+    }
+}
 
 pub(in crate::cache::cache_stores::shared) struct FrameReceiver {
     socket: FrameSocket,
@@ -290,9 +362,13 @@ impl FrameSender {
         self.queue.state().has_pending_frames()
     }
 
-    pub(in crate::cache::cache_stores::shared) fn send(&self, frames: Vec<Vec<u8>>) {
-        let bytes = frames.iter().map(Vec::len).sum();
-        self.submit(self.queue.state(), frames.into(), bytes);
+    pub(in crate::cache::cache_stores::shared) fn send(
+        &self,
+        frames: impl IntoIterator<Item = Vec<u8>>,
+    ) {
+        let frames: VecDeque<_> = frames.into_iter().map(Outbound::from).collect();
+        let bytes = frames.iter().map(Outbound::len).sum();
+        self.submit(self.queue.state(), frames, bytes);
     }
 
     /// Sends `frame` immediately only when the sender queue is below its bulk congestion
@@ -308,12 +384,16 @@ impl FrameSender {
         if !state.has_bulk_room(&self.queue, bytes) {
             return false;
         }
-        self.submit(state, VecDeque::from([frame]), bytes);
+        self.submit(state, VecDeque::from([frame.into()]), bytes);
         true
     }
 
     /// Bulk sends leave half of the queue free for control frames.
-    pub(in crate::cache::cache_stores::shared) async fn send_backpressured(&self, frame: Vec<u8>) {
+    pub(in crate::cache::cache_stores::shared) async fn send_backpressured(
+        &self,
+        frame: impl Into<Outbound>,
+    ) {
+        let frame = frame.into();
         let bytes = frame.len();
         loop {
             let waiter = {
@@ -337,17 +417,19 @@ impl FrameSender {
     fn submit(
         &self,
         mut state: MutexGuard<'_, SenderState>,
-        frames: VecDeque<Vec<u8>>,
+        frames: VecDeque<Outbound>,
         bytes: usize,
     ) {
         let Some(mut frames) = state.start_send(&self.queue, frames, bytes) else {
             return;
         };
         drop(state);
-        let sent = self.queue.socket.send_some(frames.make_contiguous());
+        let sent = FrameSocket::with_slices(frames.iter().flat_map(Outbound::parts), 0, |slices| {
+            self.queue.socket.send_some(slices)
+        });
         self.queue
             .state()
-            .finish_direct_send(&self.queue, frames, bytes, sent);
+            .finish_direct_send(&self.queue, &mut frames, bytes, sent);
     }
 }
 
@@ -394,8 +476,10 @@ struct SenderQueue {
 struct SenderState {
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     wake: super::ShutdownWake,
-    frames: VecDeque<Vec<u8>>,
+    frames: VecDeque<Outbound>,
+    head_offset: usize,
     queued_bytes: usize,
+    discarded: VecDeque<Outbound>,
     writing: bool,
     closed: bool,
     room_waiters: Vec<SyncArc<TaskCompletion<()>>>,
@@ -410,9 +494,9 @@ impl SenderState {
     fn start_send(
         &mut self,
         queue: &SenderQueue,
-        frames: VecDeque<Vec<u8>>,
+        frames: VecDeque<Outbound>,
         bytes: usize,
-    ) -> Option<VecDeque<Vec<u8>>> {
+    ) -> Option<VecDeque<Outbound>> {
         if self.closed {
             return None;
         }
@@ -433,41 +517,42 @@ impl SenderState {
     fn finish_direct_send(
         &mut self,
         queue: &SenderQueue,
-        mut frames: VecDeque<Vec<u8>>,
-        mut bytes: usize,
+        frames: &mut VecDeque<Outbound>,
+        bytes: usize,
         sent: io::Result<usize>,
     ) {
         self.writing = false;
         if self.closed {
             return;
         }
-        match sent {
-            Ok(mut sent) => {
-                bytes -= sent;
-                while let Some(first) = frames.front_mut() {
-                    if sent < first.len() {
-                        first.drain(..sent);
-                        break;
-                    }
-                    sent -= first.len();
-                    frames.pop_front();
-                }
-                debug_assert_eq!(bytes, frames.iter().map(Vec::len).sum::<usize>());
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        let sent = match sent {
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
             Err(_) => {
-                // The peer has gone: the reader sees it too.
                 self.close(queue);
                 return;
             }
-        }
-        if !frames.is_empty() {
-            if !self.can_queue(frames.len(), bytes, queue) {
+        };
+        if sent < bytes {
+            let mut offset = sent;
+            let mut count = frames.len();
+            for frame in frames.iter() {
+                if offset < frame.len() {
+                    break;
+                }
+                offset -= frame.len();
+                count -= 1;
+            }
+            if !self.can_queue(count, bytes - sent, queue) {
                 self.close(queue);
                 return;
             }
-            // What didn't fit goes first, before what others queued meanwhile.
-            self.push_front_all(frames, bytes);
+            // Keep complete frames with the caller for drop after unlock.
+            self.head_offset = offset;
+            self.queued_bytes += bytes - sent;
+            for frame in frames.drain(frames.len() - count..).rev() {
+                self.frames.push_front(frame);
+            }
         }
         if !self.frames.is_empty() {
             queue.waiting.notify_one();
@@ -517,24 +602,20 @@ impl SenderState {
                 .is_some_and(|total| total <= (queue.max_bytes / 2).max(1))
     }
 
-    fn push_front_all(&mut self, frames: VecDeque<Vec<u8>>, bytes: usize) {
-        for frame in frames.into_iter().rev() {
-            self.frames.push_front(frame);
-        }
-        self.queued_bytes += bytes;
-    }
-
     fn writer_must_wait(&self) -> bool {
         !self.closed && (self.frames.is_empty() || self.writing)
     }
 
-    fn take_batch(&mut self) -> Option<Vec<Vec<u8>>> {
+    fn take_batch(&mut self) -> Option<(VecDeque<Outbound>, usize)> {
         if self.closed {
             return None;
         }
         self.writing = true;
         self.queued_bytes = 0;
-        Some(self.frames.drain(..).collect())
+        Some((
+            std::mem::take(&mut self.frames),
+            std::mem::take(&mut self.head_offset),
+        ))
     }
 
     fn take_room_waiters(&mut self) -> Vec<SyncArc<TaskCompletion<()>>> {
@@ -555,7 +636,7 @@ impl SenderState {
         self.closed = true;
         #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
         self.wake.wake();
-        self.frames.clear();
+        self.discarded = std::mem::take(&mut self.frames);
         self.queued_bytes = 0;
         queue.waiting.notify_one();
         queue.socket.shut_down();
@@ -581,14 +662,19 @@ impl SenderQueue {
                     .unwrap_or_else(PoisonError::into_inner);
             }
             let batch = state.take_batch();
+            let discarded = std::mem::take(&mut state.discarded);
             let waiters = state.take_room_waiters();
             drop(state);
+            drop(discarded);
             // The writer releases room waiters even if the sender closed.
             self.wake_room_waiters(waiters);
-            let Some(frames) = batch else {
+            let Some((mut frames, head_offset)) = batch else {
                 return;
             };
-            let sent = self.socket.send_all(&frames);
+            let sent = self
+                .socket
+                .send_parts(frames.make_contiguous(), head_offset);
+            drop(frames);
             state = self.state();
             state.finish_batch(self, sent);
         }
@@ -716,10 +802,19 @@ mod tests {
 
         let payload = vec![1; 2 << 20];
         let start = Instant::now();
-        let sent = sender.queue.socket.send_some(&[&payload]).unwrap();
+        let sent = sender
+            .queue
+            .socket
+            .send_some(&[std::io::IoSlice::new(&payload)])
+            .unwrap();
         assert!(sent > 0 && sent < payload.len());
         assert_eq!(
-            sender.queue.socket.send_some(&[b"x"]).unwrap_err().kind(),
+            sender
+                .queue
+                .socket
+                .send_some(&[std::io::IoSlice::new(b"x")])
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::WouldBlock
         );
         sender.send(vec![vec![2; 8192]]);
@@ -932,17 +1027,17 @@ mod tests {
                 let writer = sender.writer.take().unwrap();
                 let queue = &sender.queue;
                 // Hold the socket and fill the queue behind the active write.
-                let direct = {
+                let mut direct = {
                     let mut state = queue.state();
-                    let frames = state.start_send(queue, [vec![1]].into(), 1).unwrap();
+                    let mut frames = state.start_send(queue, [vec![1].into()].into(), 1).unwrap();
                     if matches!(failure, Failure::Batch) {
                         state.finish_direct_send(
                             queue,
-                            frames,
+                            &mut frames,
                             1,
                             Err(ErrorKind::WouldBlock.into()),
                         );
-                        state.take_batch().unwrap().into()
+                        state.take_batch().unwrap().0
                     } else {
                         frames
                     }
@@ -958,13 +1053,13 @@ mod tests {
                 match failure {
                     Failure::BrokenPipe => state.finish_direct_send(
                         queue,
-                        direct,
+                        &mut direct,
                         1,
                         Err(ErrorKind::BrokenPipe.into()),
                     ),
                     Failure::RemainderOverflow => state.finish_direct_send(
                         queue,
-                        direct,
+                        &mut direct,
                         1,
                         Err(ErrorKind::WouldBlock.into()),
                     ),
@@ -998,9 +1093,9 @@ mod tests {
 
             // Hold a direct write across concurrent submissions. Only its first byte fits.
             let queue = &sender.queue;
-            let direct = queue
+            let mut direct = queue
                 .state()
-                .start_send(queue, [vec![1, 2]].into(), 2)
+                .start_send(queue, [vec![1, 2].into()].into(), 2)
                 .unwrap();
             sender.send(vec![vec![3, 4]]);
             assert!(sender.try_send_uncongested(vec![5]));
@@ -1010,7 +1105,9 @@ mod tests {
             assert!(bulk.as_mut().poll(&mut cx).is_pending());
             assert!(bulk.as_mut().poll(&mut cx).is_pending());
             assert_eq!(queue.state().room_waiters.len(), 1);
-            queue.state().finish_direct_send(queue, direct, 2, Ok(1));
+            queue
+                .state()
+                .finish_direct_send(queue, &mut direct, 2, Ok(1));
 
             #[cfg(not(feature = "shuttle"))]
             pollster::block_on(bulk);

@@ -9,7 +9,7 @@ use super::{Cache, CacheBuilder};
 use crate::cache::CachePath;
 use crate::cache::network::{RangeReader, RemoteByteStream, RemoteError, RemoteResult};
 use crate::cache::policy::ReadIntent;
-use crate::cache::storage::{FileVersion, PathTable, VersionHint};
+use crate::cache::storage::{FileVersion, ObjectCache, PathTable, VersionHint};
 use crate::io::sync::Arc;
 
 /// A source of byte ranges. The caller supplies all metadata at open time.
@@ -33,8 +33,20 @@ pub trait RemoteStorage: Send + Sync {
 /// A cache over a read-only source. A clone shares the cache.
 #[derive(Clone)]
 pub struct RemoteCache {
-    backend: Arc<dyn RemoteStorage>,
-    inner: Cache,
+    inner: Arc<RemoteBackend>,
+}
+
+struct RemoteBackend {
+    storage: Arc<dyn RemoteStorage>,
+    cache: Cache,
+}
+
+impl std::ops::Deref for RemoteBackend {
+    type Target = Cache;
+
+    fn deref(&self) -> &Cache {
+        &self.cache
+    }
 }
 
 impl fmt::Debug for RemoteCache {
@@ -49,8 +61,10 @@ pub type RemoteCacheBuilder = CacheBuilder<RemoteCache>;
 impl RemoteCache {
     pub fn builder(storage: Arc<dyn RemoteStorage>) -> RemoteCacheBuilder {
         CacheBuilder::new("RemoteCacheBuilder", |resources| Self {
-            backend: storage,
-            inner: resources.cache,
+            inner: Arc::new(RemoteBackend {
+                storage,
+                cache: resources.cache,
+            }),
         })
     }
 
@@ -68,6 +82,7 @@ impl RemoteCache {
             .is_none()
             .then(|| CachePath::encode_immutable(&path));
         RemoteFile {
+            direct_local_cache: self.inner.direct_local_cache(),
             cache: self.clone(),
             path,
             version,
@@ -174,14 +189,14 @@ enum AdmittedPieces {
     Payload(PayloadPieces),
 }
 
-enum PayloadPieces {
+#[derive(Debug)]
+pub(super) enum PayloadPieces {
     Empty,
     Single(Bytes),
     Many(Vec<Bytes>),
 }
 
 impl AdmittedPieces {
-    const MAX_PREALLOC: usize = 64;
     /// Matches `WriteStagingBudget::MAX_STAGED_PIECES` so pathological one-byte piece streams
     /// cannot retain unbounded `Vec<Bytes>` buffers before admission.
     const MAX_ADMITTED_PIECES: usize = 16_384;
@@ -212,28 +227,15 @@ impl AdmittedPieces {
                 return (Self::sum_remaining(start, iter), None);
             };
             total_bytes = next_total;
-            collected = match collected {
-                PayloadPieces::Empty => PayloadPieces::Single(piece),
-                PayloadPieces::Single(first) => {
-                    let mut many =
-                        Vec::with_capacity(iter.size_hint().0.min(Self::MAX_PREALLOC) + 2);
-                    many.push(first);
-                    many.push(piece);
-                    PayloadPieces::Many(many)
-                }
-                PayloadPieces::Many(mut many) => {
-                    if many.len() >= Self::MAX_ADMITTED_PIECES {
-                        drop(piece);
-                        drop(many);
-                        let final_bytes = Self::sum_remaining(total_bytes, iter);
-                        let displace_only =
-                            (final_bytes <= FileVersion::MAX_SIZE).then_some(Self::MetadataOnly);
-                        return (final_bytes, displace_only);
-                    }
-                    many.push(piece);
-                    PayloadPieces::Many(many)
-                }
-            };
+            if collected.as_slice().len() >= Self::MAX_ADMITTED_PIECES {
+                drop(piece);
+                drop(collected);
+                let final_bytes = Self::sum_remaining(total_bytes, iter);
+                let displace_only =
+                    (final_bytes <= FileVersion::MAX_SIZE).then_some(Self::MetadataOnly);
+                return (final_bytes, displace_only);
+            }
+            collected.push(piece, iter.size_hint().0);
         }
         (total_bytes, Some(Self::Payload(collected)))
     }
@@ -244,7 +246,20 @@ impl AdmittedPieces {
 }
 
 impl PayloadPieces {
-    fn as_slice(&self) -> &[Bytes] {
+    pub(super) fn push(&mut self, piece: Bytes, remaining: usize) {
+        match self {
+            Self::Empty => *self = Self::Single(piece),
+            Self::Single(first) => {
+                let mut many = Vec::with_capacity(remaining.min(64) + 2);
+                many.push(std::mem::take(first));
+                many.push(piece);
+                *self = Self::Many(many);
+            }
+            Self::Many(many) => many.push(piece),
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[Bytes] {
         match self {
             Self::Empty => &[],
             Self::Single(piece) => std::slice::from_ref(piece),
@@ -256,6 +271,7 @@ impl PayloadPieces {
 /// A file with caller-supplied metadata.
 #[derive(Clone)]
 pub struct RemoteFile {
+    direct_local_cache: Option<Arc<ObjectCache>>,
     cache: RemoteCache,
     path: String,
     version: Option<String>,
@@ -275,6 +291,13 @@ impl fmt::Debug for RemoteFile {
 }
 
 impl RemoteFile {
+    #[inline]
+    fn local_cache(&self) -> Option<&ObjectCache> {
+        self.direct_local_cache
+            .as_deref()
+            .or_else(|| self.cache.inner.local_cache())
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -310,7 +333,7 @@ impl RemoteFile {
     /// When `Some(bytes)` is returned, the bytes' address agrees with their file offset mod 4 KiB.
     pub fn try_read_memory(&self, range: Range<u64>) -> Option<Bytes> {
         let range = self.bounded(range).ok()?;
-        let cache = self.cache.inner.local_cache()?;
+        let cache = self.local_cache()?;
         let (path, tag) = self.key();
         cache.try_read_memory(path, tag, self.size, range, Some(&self.version_hint))
     }
@@ -319,7 +342,7 @@ impl RemoteFile {
     /// offset mod 4 KiB.
     pub async fn read(&self, range: Range<u64>, intent: Option<ReadIntent>) -> RemoteResult<Bytes> {
         let range = self.bounded(range)?;
-        if let Some(cache) = self.cache.inner.local_cache() {
+        if let Some(cache) = self.local_cache() {
             let (path, tag) = self.key();
             if let Some(bytes) = cache.try_read_resident_block(
                 path,
@@ -372,7 +395,8 @@ impl RangeReader for RemoteFile {
 
     async fn get(&self, range: Range<u64>) -> RemoteResult<RemoteByteStream> {
         self.cache
-            .backend
+            .inner
+            .storage
             .get(&self.path, self.version.as_deref(), range)
             .await
     }

@@ -68,10 +68,14 @@ Array of Independent Disks).
    therefore spreads across drives, and subsequent multi-block reads issue I/O
    to all drives in parallel.
 
-3. **Every file holds as many chunks as the smallest file allows.** Total disk
-   capacity is `n * chunks_per_file` chunks. The design assumes homogeneous
-   drives and balances load by spreading chunks evenly. Excess capacity on
-   larger files remains unallocated.
+3. **Each file must hold the same number of whole 1 MiB blocks.** The
+   configured capacity excludes the owner page. The builder rejects unequal
+   block counts before it opens any file. Total capacity is
+   `n * chunks_per_file` chunks.
+
+   Files on the same device share one reserve. A low free space estimate or a
+   failed probe restricts only that device to writes that fit existing extents.
+   Other devices can still allocate space.
 
 4. **One `IoWorker` drives all cache files.** A single thread (`t4-io-worker`,
    `src/io/io_worker.rs`) owns the I/O driver. On Linux with the `io-uring` feature,

@@ -213,7 +213,7 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      `fallocate(PUNCH_HOLE)`. On the owner side, `OwnerRegion` tracks every
      in-use span in a `BTreeMap<u64, u64>` (`ActiveOwnerSpan` for read
      outputs, `BorrowedOwnerSpan` for staging copies). It rejects any
-     overlapping span via `ensure_unclaimed` or `enter_span`.
+     overlapping span via `enter_span`.
    - **Read outputs in spans:** `StartRead` names a page-aligned output span.
      The owner fills the span via `OwnerRegion::output` and replies
      `ServedInSpan`. The client normally returns zero-copy `Bytes` that hold
@@ -230,12 +230,15 @@ Spiral's `ManagedStore`), and an idle-exiting daemon drops warm cache state
      The last reference returns the span to `FreeSpans` on drop.
    - **Staged fetches in spans:** The client copies incoming GET chunks into
      a staging span and sends `LandStaged`. The owner validates the span and
-     remaining byte length. It copies out of the peer-writable `MAP_SHARED`
-     mapping in bounded chunks of at most 1 MiB using volatile reads
-     (`OwnerRegion::copy_staged`). Avoiding `&[u8]` over shared memory
-     prevents aliasing undefined behavior. Each snapshot chunk then lands in
-     `FetchedBlocks`. Staging into a read's own output span or any other
-     active span is a protocol error and closes the connection.
+     remaining byte length. `BorrowedOwnerSpan::copy_staged_into` uses volatile
+     reads to copy up to 16 KiB at a time into one reusable buffer.
+     Only this private buffer supplies a slice to `FetchedBlocks`. Both
+     the output and the cache tier receive the same bytes. An overlap
+     with an active span closes the connection.
+   - **Inline data:** The sender passes the header and the original
+     `Bytes` to the socket as separate slices. A partial write leaves
+     an offset in the first frame. The queue counts both parts as one
+     frame and charges only the bytes that remain.
    - **Unended spans on disconnect:** A client releases lent spans only upon
      receiving `Ended`. If the connection closes before `Ended`, the owner
      may still read or write those spans. `LentSpans` therefore marks them
