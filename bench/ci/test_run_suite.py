@@ -123,11 +123,6 @@ def load_run_suite():
 
 
 run_suite = load_run_suite()
-SCHEMA_V6_IDS = frozenset({
-    "micro/cache_paths/clock_evict/sparse",
-    "micro/cache_paths/clock_evict/dense",
-    "micro/cache_paths/object_store_get_stream_warm_33m",
-})
 
 
 def rec(
@@ -427,7 +422,7 @@ print("╰─ known_files_lookup_64k")
 
     def test_schema_five_listing_exempts_only_new_microbenchmarks(self) -> None:
         current = make_full_v2_records(suite="micro")
-        previous = [r for r in current if r["id"] not in SCHEMA_V6_IDS]
+        previous = [r for r in current if r["id"] not in inventory.SCHEMA_V6_ADDED_IDS]
         for marker in ("", "clock_evict", "object_store_get_stream_warm_33m"):
             with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
                 target = Path(tmp)
@@ -475,7 +470,7 @@ print("╰─ {marker}")
         self.assertEqual(
             inventory.EXPECTED_MICRO_IDS_BY_BENCH["cache_paths"],
             FE898A0_CACHE_PATHS_IDS
-            | SCHEMA_V6_IDS
+            | inventory.SCHEMA_V6_ADDED_IDS
             | {
                 "micro/cache_paths/distinct_try_read_memory_hit/4096/t=1",
                 "micro/cache_paths/distinct_try_read_memory_hit/4096/t=16",
@@ -1001,7 +996,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         v040_records = [
             r
             for r in v2_head["results"]
-            if r["id"] not in SCHEMA_V6_IDS
+            if r["id"] not in inventory.SCHEMA_V6_ADDED_IDS
             and not r["id"].startswith(("workloads/compaction_lazy_path_churn/", "micro/cache_paths/full_pool_"))
         ] + [
             rec("workloads/compaction_path_churn/gb_per_s", 13.84),

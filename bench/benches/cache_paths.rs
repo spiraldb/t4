@@ -1164,6 +1164,8 @@ struct FastIndexedStore {
 }
 
 impl FastIndexedStore {
+    const ETAG: &'static str = "etag-64k";
+
     fn new(len: u64) -> Self {
         Self {
             payload: WarmFixture::pattern_bytes(len),
@@ -1180,14 +1182,14 @@ impl FastIndexedStore {
             location: location.clone(),
             last_modified: DateTime::<Utc>::default(),
             size: self.payload.len() as u64,
-            e_tag: Some("etag-64k".to_owned()),
+            e_tag: Some(Self::ETAG.to_owned()),
             version: None,
         }
     }
 
     fn unsupported<T>() -> object_store::Result<T> {
         Err(object_store::Error::NotSupported {
-            source: "FastIndexedStore is read-only".into(),
+            source: "FastIndexedStore does not support this operation".into(),
         })
     }
 }
@@ -1248,7 +1250,11 @@ impl ObjectStore for FastIndexedStore {
         _: PutPayload,
         _: PutOptions,
     ) -> object_store::Result<PutResult> {
-        Self::unsupported()
+        Ok(PutResult {
+            e_tag: Some(Self::ETAG.to_owned()),
+            version: None,
+            extensions: Default::default(),
+        })
     }
 
     async fn put_multipart_opts(
@@ -1390,7 +1396,7 @@ impl KnownFilesScaleFixture {
     }
 
     fn new(paths: &[Path]) -> Self {
-        let store = Arc::new(InMemory::new());
+        let store = Arc::new(FastIndexedStore::new(KNOWN_FILES_OBJECT_BYTES));
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(BLOCK_BYTES)
             .with_max_tracked_paths(KNOWN_FILES_TRACKED_CAP)
@@ -1398,15 +1404,13 @@ impl KnownFilesScaleFixture {
             .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
             .build()
             .unwrap();
-        // Write-through registers the path and size. The policy discards the blocks.
-        // Direct source deletion leaves the two path indexes intact.
-        let payload = WarmFixture::pattern_bytes(KNOWN_FILES_OBJECT_BYTES);
+        // Write-through registers the path and size. All paths share one source payload.
         block_on(async {
             for path in paths {
-                cache.put(path, payload.clone().into()).await.unwrap();
-                store.delete(path).await.unwrap();
+                cache.put(path, store.payload.clone().into()).await.unwrap();
             }
         });
+        store.seal();
         assert_eq!(
             block_on(cache.known_size(&paths[0])),
             Some(KNOWN_FILES_OBJECT_BYTES),
