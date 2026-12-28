@@ -1090,25 +1090,32 @@ fn distinct_try_read_memory_hit(bencher: Bencher, len: u64) {
 /// A sweep of all 64 resident chunks forces cold promotions and donor reclaims.
 struct FullPoolFixture {
     resident: DistinctBlocksFixture,
-    cursor: AtomicUsize,
+    cursors: [AtomicUsize; CONTENDED_MAX_THREADS],
 }
 
-impl RoundLifecycle for FullPoolFixture {}
+impl RoundLifecycle for FullPoolFixture {
+    fn enter_round(&self) {
+        let phase_step = Self::BLOCKS / CONTENDED_MAX_THREADS;
+        for (slot, cursor) in self.cursors.iter().enumerate() {
+            cursor.store(slot * phase_step, Ordering::Relaxed);
+        }
+    }
+}
 
 impl FullPoolFixture {
     const BLOCKS: usize = 64;
+    const FIXTURES: usize = 4;
     const TOTAL_BYTES: u64 = Self::BLOCKS as u64 * BLOCK_BYTES;
 
     fn with_payload(payload: &Bytes) -> Self {
         let resident = DistinctBlocksFixture::with_payload(payload, Self::TOTAL_BYTES);
-        Self {
-            resident,
-            cursor: AtomicUsize::new(0),
-        }
+        let phase_step = Self::BLOCKS / CONTENDED_MAX_THREADS;
+        let cursors = std::array::from_fn(|slot| AtomicUsize::new(slot * phase_step));
+        Self { resident, cursors }
     }
 
-    fn next_block(&self) -> u64 {
-        let index = self.cursor.fetch_add(1, Ordering::Relaxed) % Self::BLOCKS;
+    fn next_block(&self, slot: usize) -> u64 {
+        let index = self.cursors[slot].fetch_add(1, Ordering::Relaxed) % Self::BLOCKS;
         index as u64 * BLOCK_BYTES
     }
 }
@@ -1121,12 +1128,16 @@ impl FullPoolFixture {
 )]
 fn full_pool_try_read_memory_hit(bencher: Bencher, len: u64) {
     let payload = WarmFixture::pattern_bytes(FullPoolFixture::TOTAL_BYTES);
-    let pool = FixturePool::pooled(4, || FullPoolFixture::with_payload(&payload));
+    let pool = FixturePool::pooled(FullPoolFixture::FIXTURES, || {
+        FullPoolFixture::with_payload(&payload)
+    });
+    let thread_slots = ThreadSlotMap::new();
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| {
+            let slot = thread_slots.slot_for_current_thread();
             let lease = pool.acquire();
-            let block = lease.fixture().next_block();
+            let block = lease.fixture().next_block(slot);
             (lease, block)
         })
         .bench_refs(|(lease, start)| {

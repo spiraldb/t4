@@ -226,14 +226,29 @@ def make_full_v2_records(
             records.append(rec(f"workloads/{wl_case}/p99_ns", 5_000_000.0))
         records.append(rec("workloads/compaction_lazy_path_churn/shutdown_ms", 0.05))
     if "nvme" in selected:
+        restart_geometry = (
+            {"smoke-4m": (8, 4), "smoke-churn": (8, 4)}
+            if smoke
+            else {"64m-files": (32768, 64), "1m-files": (16384, 1), "64m-churn": (16384, 64)}
+        )
         for rec_id in sorted(
             run_suite.expected_nvme_ids(smoke=smoke, include_competitors=include_competitors)
         ):
             val = 0.025 if rec_id.endswith("cpu_s_per_gb") else (65_000.0 if rec_id.endswith("p50_ns") else 10.0)
-            records.append(rec(rec_id, val))
-        restart_cases = ("smoke-4m", "smoke-churn") if smoke else ("64m-files", "1m-files", "64m-churn")
-        for case_name in restart_cases:
-            records.append(rec(f"nvme/disk_restart/{case_name}/drop_ms", 1.2))
+            details: dict[str, Any] | None = None
+            if rec_id.startswith("nvme/disk_restart/"):
+                case_name = rec_id.split("/")[2]
+                blocks, file_blocks = restart_geometry[case_name]
+                details = {"blocks": blocks, "file_blocks": file_blocks}
+            records.append(rec(rec_id, val, details=details))
+        for case_name, (blocks, file_blocks) in restart_geometry.items():
+            records.append(
+                rec(
+                    f"nvme/disk_restart/{case_name}/drop_ms",
+                    1.2,
+                    details={"blocks": blocks, "file_blocks": file_blocks},
+                )
+            )
     return records
 
 
@@ -1032,9 +1047,9 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             allow_missing=False,
             temp_dirs_retained=True,
         )
-        for name, expected_retired in (
-            ("c781563-v0.3.2.json", 0),
-            ("ababf10-v0.4.0-rc-i7i.json", 16),
+        for name, expected_retired, expected_rescaled in (
+            ("c781563-v0.3.2.json", 0, 2),
+            ("ababf10-v0.4.0-rc-i7i.json", 16, 9),
         ):
             baseline_path = CI_DIR.parent / "baselines" / name
             self.assertTrue(baseline_path.is_file(), f"missing baseline {baseline_path}")
@@ -1042,6 +1057,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             summary, _ = run_suite.compare_payloads(base_payload, v2_comp_head)
             self.assertEqual(summary["missing"], 0, msg=name)
             self.assertEqual(summary["retired"], expected_retired, msg=name)
+            self.assertEqual(summary["rescaled"], expected_rescaled, msg=name)
             self.assertGreater(summary["gated_compared"], 0, msg=name)
 
     def test_median_mean_alignment_informational_metrics_and_payload_validation(self) -> None:
@@ -1286,13 +1302,13 @@ out.write_text(
             write_executable(bins / "cold_reads", self.FAKE_COLD)
             write_executable(bins / "disk_restart", self.FAKE_RESTART)
 
-            # 2-way paired run needs 250 GiB; 3-way (base + head + separate anchor) needs 325 GiB.
-            usage_280 = mock.Mock(total=500 << 30, used=220 << 30, free=280 << 30)
-            usage_350 = mock.Mock(total=500 << 30, used=150 << 30, free=350 << 30)
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_280):
+            # 2-way paired run needs 400 GiB; 3-way (base + head + separate anchor) needs 530 GiB.
+            usage_450 = mock.Mock(total=800 << 30, used=350 << 30, free=450 << 30)
+            usage_550 = mock.Mock(total=800 << 30, used=250 << 30, free=550 << 30)
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_450):
                 self.assertTrue(run_suite.can_retain_paired_runs([nvme0], runs=2))
                 self.assertFalse(run_suite.can_retain_paired_runs([nvme0], runs=3))
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_350):
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_550):
                 self.assertTrue(run_suite.can_retain_paired_runs([nvme0], runs=3))
 
             args = run_suite.build_parser().parse_args(
@@ -1311,7 +1327,7 @@ out.write_text(
                     "--keep-page-cache",
                 ]
             )
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_350):
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_550):
                 self.assertEqual(run_suite.cmd_run(args), 0)
             self.assertEqual(
                 {p.name for p in nvme0.rglob("*.cache")}, {"t4.cache", "t4-restart.cache"}
@@ -1322,7 +1338,7 @@ out.write_text(
             # Mid-run headroom drop aborts and cleans up all retained directories.
             low = mock.Mock(total=200 << 30, used=160 << 30, free=40 << 30)
             with mock.patch.object(
-                run_suite.shutil, "disk_usage", side_effect=[usage_350, usage_350, low]
+                run_suite.shutil, "disk_usage", side_effect=[usage_550, usage_550, low]
             ):
                 with self.assertRaisesRegex(RuntimeError, "100 GiB"):
                     run_suite.cmd_run(args)
@@ -1403,20 +1419,29 @@ out.write_text(
             )
 
             seen_cmds: list[list[str]] = []
+            seen_envs: list[dict[str, str] | None] = []
 
-            def fake_subproc_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            def fake_subproc_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
                 seen_cmds.append(list(cmd))
+                seen_envs.append(kwargs.get("env"))
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            with mock.patch.object(run_suite.subprocess, "run", side_effect=fake_subproc_run):
-                run_suite._run_cargo_build_json(repo, ["--bins"])
-                run_suite._run_cargo_build_json(repo, ["--benches"])
+            with mock.patch.dict(os.environ, {"RUSTFLAGS": "-C target-cpu=native"}, clear=False):
+                os.environ.pop("CARGO_ENCODED_RUSTFLAGS", None)
+                with mock.patch.object(run_suite.subprocess, "run", side_effect=fake_subproc_run):
+                    run_suite._run_cargo_build_json(repo, ["--bins"])
+                    run_suite._run_cargo_build_json(repo, ["--benches"])
             self.assertIn("--release", seen_cmds[0])
             self.assertNotIn("--config", seen_cmds[0])
+            self.assertIsNone(seen_envs[0])
             self.assertEqual(
                 seen_cmds[1][2:6],
                 ["--profile", "bench", "--config", "profile.bench.codegen-units=1"],
             )
+            assert seen_envs[1] is not None
+            self.assertIn("-C target-cpu=native", seen_envs[1]["RUSTFLAGS"])
+            self.assertIn("-align-all-functions=6", seen_envs[1]["RUSTFLAGS"])
+            self.assertIn("-align-all-nofallthru-blocks=6", seen_envs[1]["RUSTFLAGS"])
 
 
 class TestSetupMetalAndWorkflows(unittest.TestCase):

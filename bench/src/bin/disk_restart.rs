@@ -283,7 +283,8 @@ impl RestartBench {
         Ok(())
     }
 
-    /// Drain fill writeback outside both timers while keeping clean pages warm for replay.
+    /// Drain fill writeback and let the NVMe controller settle outside both timers while keeping
+    /// clean pages warm for replay.
     fn quiesce_fill_writes(&self) -> Result<(), Error> {
         let log = self.log_path();
         for path in self.cache_files.iter().chain([&log]) {
@@ -293,16 +294,28 @@ impl RestartBench {
                 Err(error) => return Err(error.into()),
             };
             file.sync_all()?;
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::fd::AsRawFd;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
 
-                // Drain filesystem journal work before the first timed log rename.
-                // SAFETY: `file` owns a valid open descriptor for the duration of the call.
-                if unsafe { libc::syncfs(file.as_raw_fd()) } == -1 {
+            // Sync each cache directory's mounted filesystem (including before `r=first` when the
+            // cache files do not exist yet) so prior `cold_reads` or journal writeback drains first.
+            for dir in self.cache_files.iter().filter_map(|path| path.parent()) {
+                let dir_file = match File::open(dir) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                dir_file.sync_all()?;
+                // SAFETY: `dir_file` owns a valid open descriptor for the duration of the call.
+                if unsafe { libc::syncfs(dir_file.as_raw_fd()) } == -1 {
                     return Err(std::io::Error::last_os_error().into());
                 }
             }
+            // Let the NVMe controller's volatile write buffer and FTL housekeeping settle outside
+            // all timers before `timed_build` issues synchronous `O_DIRECT` owner-page I/O.
+            std::thread::sleep(Duration::from_millis(50));
         }
         Ok(())
     }
@@ -404,8 +417,12 @@ impl RestartBench {
         F: Fn(Arc<Self>, u64) -> Fut + Clone + Send + 'static,
         Fut: std::future::Future<Output = Result<(), Error>> + Send,
     {
+        if count == 0 {
+            return Ok(());
+        }
+        let worker_count = in_flight.max(1).min(count);
         let next = Arc::new(AtomicU64::new(0));
-        let workers: Vec<_> = (0..in_flight.max(1))
+        let workers: Vec<_> = (0..worker_count)
             .map(|_| {
                 let (bench, next, visit) = (Arc::clone(self), Arc::clone(&next), visit.clone());
                 tokio::spawn(async move {
@@ -425,40 +442,57 @@ impl RestartBench {
         Ok(())
     }
 
+    fn non_churn_sample_blocks(&self) -> Vec<u64> {
+        (0..self.blocks)
+            .step_by(self.file_blocks as usize)
+            .flat_map(|first| {
+                let last = (first + self.file_blocks).min(self.blocks) - 1;
+                std::iter::once(first).chain((last != first).then_some(last))
+            })
+            .collect()
+    }
+
+    async fn verify_block(&self, cache: &T4Caching, block: u64) -> Result<(), Error> {
+        let (path, range) = self.block_range(block);
+        let read = cache.get_range(&path, range.clone()).await?;
+        if read != self.objects.bytes(&path, range) {
+            return Err(format!("block {block} came back wrong").into());
+        }
+        Ok(())
+    }
+
     /// Verify resident blocks after restart and return the number of remote refetches.
     ///
-    /// Without churn, checks every file's first and last block (matching historical baselines).
-    /// With churn, checks every benchmark block `0..self.blocks` concurrently to prove that
-    /// scratch evictions never displaced any interior benchmark block.
+    /// Without churn, checks every file's unique `[first, last]` blocks concurrently bounded by
+    /// `in_flight`. With churn, checks every benchmark block `0..self.blocks` concurrently to
+    /// prove that scratch evictions never displaced any interior benchmark block.
     async fn check_taken_back(
         self: &Arc<Self>,
         cache: &T4Caching,
         in_flight: u64,
     ) -> Result<u64, Error> {
         let gets_before = self.gets.counts().gets();
-        if self.churn_blocks == 0 {
-            for first in (0..self.blocks).step_by(self.file_blocks as usize) {
-                let last = (first + self.file_blocks).min(self.blocks) - 1;
-                for block in std::iter::once(first).chain((last != first).then_some(last)) {
-                    let (path, range) = self.block_range(block);
-                    let read = cache.get_range(&path, range.clone()).await?;
-                    if read != self.objects.bytes(&path, range) {
-                        return Err(format!("block {block} came back wrong").into());
+        let cache = cache.clone();
+        if self.churn_blocks == 0 && self.file_blocks > 1 {
+            let sample_blocks = Arc::new(self.non_churn_sample_blocks());
+            self.for_each_block(
+                sample_blocks.len() as u64,
+                in_flight,
+                move |bench, index| {
+                    let cache = cache.clone();
+                    let sample_blocks = Arc::clone(&sample_blocks);
+                    async move {
+                        bench
+                            .verify_block(&cache, sample_blocks[index as usize])
+                            .await
                     }
-                }
-            }
+                },
+            )
+            .await?;
         } else {
-            let cache = cache.clone();
             self.for_each_block(self.blocks, in_flight, move |bench, block| {
                 let cache = cache.clone();
-                async move {
-                    let (path, range) = bench.block_range(block);
-                    let read = cache.get_range(&path, range.clone()).await?;
-                    if read != bench.objects.bytes(&path, range) {
-                        return Err(format!("block {block} came back wrong").into());
-                    }
-                    Ok(())
-                }
+                async move { bench.verify_block(&cache, block).await }
             })
             .await?;
         }
@@ -522,6 +556,7 @@ impl RestartBench {
         mut on_row: impl FnMut(RestartRow) -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.remove_files()?;
+        self.quiesce_fill_writes()?;
         let (mut cache, cold_build) = self.timed_build_for_fill()?;
         if self.churn_fill_blocks > 0 {
             let churn_fill = self.fill_churn(&cache, in_flight).await?;
@@ -843,5 +878,18 @@ mod tests {
         let cache_file = dir.join("t4-restart.cache");
         let meta = std::fs::metadata(&cache_file).expect("cache file should be retained");
         assert!(meta.len() > 0, "retained cache file should be non-empty");
+    }
+
+    #[test]
+    fn non_churn_sample_blocks_deduplicates_single_block_and_tail_files() {
+        let dir = PathBuf::from("/tmp/t4-sample-blocks");
+        let partial_tail = RestartBench::new(&test_args(vec![dir.clone()], 9, 4));
+        assert_eq!(partial_tail.non_churn_sample_blocks(), vec![0, 3, 4, 7, 8]);
+
+        let single_block_files = RestartBench::new(&test_args(vec![dir], 5, 1));
+        assert_eq!(
+            single_block_files.non_churn_sample_blocks(),
+            vec![0, 1, 2, 3, 4]
+        );
     }
 }
