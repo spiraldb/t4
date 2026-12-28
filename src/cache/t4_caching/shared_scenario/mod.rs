@@ -57,6 +57,12 @@ pub struct SharedSettings {
 pub enum SharedOperation {
     /// Reads one file or range to completion on the script's thread.
     Read { process: usize, read: ScenarioRead },
+    /// Retains a slice of a client read until the next `CheckHeld`.
+    Hold { process: usize, read: ScenarioRead },
+    /// Checks and releases the retained slices.
+    CheckHeld,
+    /// Cancels a metadata probe at its barrier and issues a warm HEAD.
+    CancelMetadata { process: usize, file: usize },
     /// Joined on the script's thread, so they interleave at each await.
     ReadAtOnce {
         process: usize,

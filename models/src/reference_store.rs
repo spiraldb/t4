@@ -244,6 +244,13 @@ impl ReferenceStore {
         }
     }
 
+    /// A failed single-tag If-Match rules out only the requested tag.
+    pub fn observe_precondition(&mut self, file: FileName, tag: &str) {
+        self.files[file.index()]
+            .stale
+            .retain(|old| old.e_tag() != Some(tag));
+    }
+
     /// Records that a path-based operation witnessed `NotFound` when `file` is absent from the
     /// backing store, retiring superseded stale versions for subsequent path-based reads while
     /// keeping previously opened pinned handles checkable.

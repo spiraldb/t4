@@ -141,7 +141,8 @@ impl TierConfig {
         u: &mut Unstructured<'_>,
         allow_memory_only: bool,
     ) -> arbitrary::Result<Self> {
-        let memory_blocks = u.int_in_range(1..=4)?;
+        // Exercise small pin pools and both sides of the 16-chunk disk batch threshold.
+        let memory_blocks = *u.choose(&[1, 2, 15, 16, 17])?;
         let disk_blocks = u.int_in_range(1..=6)?;
         let disk_files = u.arbitrary()?;
         let memory_only = allow_memory_only && u.arbitrary()?;

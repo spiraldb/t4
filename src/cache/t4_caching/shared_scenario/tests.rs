@@ -10,6 +10,171 @@ fn whole(file: usize) -> ScenarioRead {
 }
 
 #[test]
+fn only_a_store_observation_can_retire_a_sealed_version_on_read() {
+    for process in [0, 1] {
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let settings = SharedSettings::new(2).on_disk();
+            let mut run = ScenarioRun::start(&settings);
+            let write = |size| WriteBehind {
+                file: 0,
+                size: Some(size),
+            };
+            let read = |process| Read {
+                process,
+                read: whole(0),
+            };
+            run.apply(1, &write(64));
+            run.apply(2, &read(0));
+            run.apply(3, &Shutdown { process: 0 });
+            run.apply(4, &write(128));
+            // The owner can still serve its warm copy. The client must consult the store.
+            run.apply(5, &read(process));
+            assert_eq!(run.retirement_after_shutdown(0), process == 1);
+            assert_eq!(run.witnessed(process, 0), if process == 1 { 4 } else { 1 });
+            run.finish(6);
+        });
+    }
+}
+
+#[test]
+fn spawned_read_can_retire_a_version_across_owner_shutdown() {
+    for shutdown in [
+        Shutdown { process: 0 },
+        CancelShutdown {
+            process: 0,
+            polls: 1,
+        },
+        Spawn {
+            process: 0,
+            action: SpawnAction::Shutdown,
+        },
+    ] {
+        crate::io::test_schedule::TestSchedule::once(move || {
+            let settings = SharedSettings::new(2).on_disk();
+            let mut run = ScenarioRun::start(&settings);
+            let write = |size| WriteBehind {
+                file: 0,
+                size: Some(size),
+            };
+            run.apply(1, &write(64));
+            run.apply(
+                2,
+                &Read {
+                    process: 0,
+                    read: whole(0),
+                },
+            );
+            run.apply(3, &write(128));
+            run.apply(
+                4,
+                &Spawn {
+                    process: 1,
+                    action: SpawnAction::Read(whole(0)),
+                },
+            );
+            run.apply(5, &shutdown);
+            run.apply(6, &Join);
+            assert!(run.retirement_after_shutdown(0));
+            assert_eq!(run.witnessed(1, 0), 3);
+            run.finish(7);
+        });
+    }
+}
+
+#[test]
+fn reconnect_flush_and_dropped_spawn_retire_sealed_versions_after_owner_shutdown() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        // Reconnecting `Spawn` whose client drops before `Join`.
+        let settings = SharedSettings::new(2).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &Drop { process: 0 });
+        run.apply(2, &Restart { process: 0 });
+        run.apply(
+            3,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            4,
+            &Read {
+                process: 0,
+                read: whole(0),
+            },
+        );
+        run.apply(5, &Shutdown { process: 0 });
+        run.apply(
+            6,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::Write {
+                    file: 0,
+                    size: Some(128),
+                },
+            },
+        );
+        run.apply(7, &Drop { process: 1 });
+        run.apply(8, &Join);
+        assert!(run.retirement_after_shutdown(0));
+        run.finish(9);
+
+        // Warm `GiveUp` replaying a pre-existing client outbox retirement on reconnect.
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            2,
+            &WriteBehind {
+                file: 1,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            3,
+            &Read {
+                process: 1,
+                read: whole(0),
+            },
+        );
+        run.apply(4, &Drop { process: 0 });
+        run.apply(5, &Restart { process: 0 });
+        run.apply(
+            6,
+            &Read {
+                process: 0,
+                read: whole(1),
+            },
+        );
+        run.apply(
+            7,
+            &ForgetUnsynced {
+                process: 1,
+                file: 1,
+                all: false,
+            },
+        );
+        run.apply(8, &Shutdown { process: 0 });
+        run.apply(
+            9,
+            &GiveUp {
+                process: 1,
+                read: whole(0),
+                polls: 1,
+            },
+        );
+        assert!(run.retirement_after_shutdown(0));
+        run.finish(10);
+    });
+}
+
+#[test]
 fn client_refetches_a_failed_owner_disk_read() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
@@ -1141,7 +1306,13 @@ fn arbtest_general_shared_scenarios() {
             .expect("T4_SHUTTLE_SEED must be hexadecimal");
         (parsed as u32) ^ ((parsed >> 32) as u32)
     });
-    for count in 1..=32_u32 {
+    // A spawned shutdown can close the client before a second shutdown and Join.
+    run_seed(0xbf36_17b6_0000_0080, false);
+    run_seed(0xc610_0c70_0000_0080, false);
+    // A read can publish a new retirement after the shutdown barrier on the same client.
+    run_seed(0x9e79_5942_0000_0080, false);
+    let count = std::env::var("T4_SHARED_SCENARIOS").map_or(32, |s| s.parse::<u32>().unwrap());
+    for count in 1..=count {
         let seed = u64::from(count.wrapping_mul(0x85eb_ca6b) ^ env_mix) << 32 | 128;
         run_seed(seed, count <= 16);
     }
@@ -1225,6 +1396,18 @@ fn retirement_barriers_exclude_old_listed_bytes_on_other_processes() {
             file: 0,
         },
         Shutdown { process: 1 },
+        CancelMetadata {
+            process: 1,
+            file: 0,
+        },
+        Spawn {
+            process: 1,
+            action: SpawnAction::Shutdown,
+        },
+        CancelShutdown {
+            process: 1,
+            polls: 255,
+        },
         KnownSize {
             process: 1,
             file: 0,
@@ -1257,7 +1440,10 @@ fn retirement_barriers_exclude_old_listed_bytes_on_other_processes() {
                 size: Some(95),
             },
         ];
-        if matches!(barrier, Shutdown { .. } | KnownSize { .. }) {
+        if matches!(
+            barrier,
+            Shutdown { .. } | KnownSize { .. } | Spawn { .. } | CancelShutdown { .. }
+        ) {
             operations.push(ForgetUnsynced {
                 process: 1,
                 file: 0,
@@ -1266,6 +1452,7 @@ fn retirement_barriers_exclude_old_listed_bytes_on_other_processes() {
         }
         operations.extend([
             barrier,
+            Join,
             KnownSize {
                 process: 2,
                 file: 0,

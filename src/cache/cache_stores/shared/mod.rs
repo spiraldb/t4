@@ -580,6 +580,19 @@ impl ClientRetirements {
         self.paths.len() + usize::from(self.overflowed_at_gen.is_some())
     }
 
+    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    fn unconfirmed_generation(&self) -> Option<u64> {
+        (!self.is_empty()).then_some(self.generation)
+    }
+
+    #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
+    fn confirmed_through(&self, generation: u64) -> bool {
+        self.is_empty()
+            || self
+                .confirmed
+                .is_some_and(|receipt| receipt.generation >= generation)
+    }
+
     /// Coalesced byte budget for one reconnect/outbox flush (`1` slot in `FrameSender`, 1/4 of
     /// `FrameSender::MAX_QUEUED_BYTES = 32 MiB`).
     const MAX_COALESCED_REPLAY_BYTES: usize = 8 << 20;
@@ -843,6 +856,29 @@ impl CacheRole {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         ret.unconfirmed()
+    }
+
+    #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
+    pub(in crate::cache) fn client_closed(&self) -> bool {
+        self.is_closed() && self.local_store().is_none()
+    }
+
+    #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
+    pub(in crate::cache) fn unconfirmed_generation(&self) -> Option<u64> {
+        let ret = self
+            .retirements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ret.unconfirmed_generation()
+    }
+
+    #[cfg(all(any(test, t4_simulated), feature = "shuttle", feature = "object-store"))]
+    pub(in crate::cache) fn confirmed_through(&self, generation: u64) -> bool {
+        let ret = self
+            .retirements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ret.confirmed_through(generation)
     }
 
     #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]

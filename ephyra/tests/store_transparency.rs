@@ -298,7 +298,7 @@ impl Step {
 
 #[derive(Arbitrary, Clone, Debug)]
 struct CacheShape {
-    #[ephyra(gen = gens::int(1u64..=3))]
+    #[ephyra(gen = gens::pick_from(vec![1u64, 2, 15, 16, 17]))]
     memory_blocks: u64,
     #[ephyra(gen = gens::option(gens::int(1u64..=4)))]
     disk_blocks: Option<u64>,
@@ -1091,6 +1091,11 @@ impl CachedStore {
                     );
                 }
                 let count = drop_after.unwrap_or(paths.len()).min(paths.len());
+                let expected: Vec<_> = paths
+                    .iter()
+                    .take(count)
+                    .filter_map(|path| path.as_ref().ok().cloned())
+                    .collect();
                 let mut results = self.cache().delete_stream(stream::iter(paths).boxed());
                 for i in 0..count {
                     let result = results.next().await.expect("one result per input");
@@ -1108,11 +1113,11 @@ impl CachedStore {
                 }
                 drop(results);
                 let deletes = std::mem::take(&mut *self.store.deletes.lock().unwrap());
-                for path in deletes.started {
+                assert_eq!(deletes.started, expected);
+                assert_eq!(deletes.deleted, expected);
+                for path in expected {
                     self.provenance
                         .invalidate(ObjectName::from_path(&path).unwrap());
-                }
-                for path in deletes.deleted {
                     self.reference.delete(&path).await.unwrap();
                 }
             }
@@ -1240,17 +1245,29 @@ impl CachedStore {
                     mode.clone(),
                     attributes.clone(),
                 );
-                let pending = Self::poll_n_times(put, cancel.polls).is_none();
+                let completed = Self::poll_n_times(put, cancel.polls);
+                let pending = completed.is_none();
                 let progress = self.store.end_cancel();
                 if progress.entered {
                     self.provenance.invalidate(name);
                 }
+                if completed.is_some() || progress.committed {
+                    let expected =
+                        Self::submit(&self.reference, &path, &pieces, mode.clone(), attributes)
+                            .await;
+                    if let Some(actual) = completed {
+                        assert_eq!(actual.is_ok(), progress.committed);
+                        if let Some((expected, actual)) = Self::both_succeed(expected, actual) {
+                            assert_eq!(actual.e_tag, expected.e_tag);
+                            assert_eq!(actual.version, expected.version);
+                        }
+                    } else {
+                        expected.unwrap();
+                    }
+                }
                 if progress.committed {
                     ephyra::classify(pending && mode.is_some(), "cancel after PUT commit");
                     ephyra::classify(pending && mode.is_none(), "cancel after multipart commit");
-                    Self::submit(&self.reference, &path, &pieces, mode, attributes)
-                        .await
-                        .unwrap();
                     self.finish_write_accounting(before).await;
                     self.compare_get(name, ReadRange::Whole, false, None, None)
                         .await;

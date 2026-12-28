@@ -15,7 +15,10 @@ use crate::cache::{BLOCK_SIZE_U64, BlockKey, ChunkId, FileVersionId};
 use crate::io::file_system::FileSystem;
 use crate::io::io_worker::IoWorker;
 use crate::io::sync::Arc;
+use crate::sim::Simulation;
+use arbitrary::{Arbitrary, Unstructured};
 
+#[derive(Debug)]
 pub struct FuzzedLogBase {
     body: Vec<u8>,
 }
@@ -69,8 +72,7 @@ impl FuzzedLogBase {
         }
     }
 
-    /// The directory callback remains part of the fuzz target API. A base needs no files.
-    pub fn check_in<D: AsRef<Path>>(&self, _make_dir: impl FnOnce() -> D) {
+    pub fn check(&self) {
         if let Some(base) = LogBase::fuzzed(&self.body, Self::DISK_CHUNKS.get()) {
             Self::verify_restored(&base);
         }
@@ -140,6 +142,7 @@ pub enum FuzzedLogEntry {
 }
 
 pub struct FuzzedLogRecords {
+    chunks: NonZeroU32,
     source: LogRecordSource,
     mutations: Vec<LogMutation>,
 }
@@ -147,6 +150,7 @@ pub struct FuzzedLogRecords {
 impl std::fmt::Debug for FuzzedLogRecords {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FuzzedLogRecords")
+            .field("chunks", &self.chunks)
             .field("source", &self.source)
             .field("mutation_count", &self.mutations.len())
             .finish()
@@ -165,12 +169,13 @@ enum LogRecordSource {
 }
 
 impl FuzzedLogRecords {
-    const DISK_CHUNKS: NonZeroU32 = FuzzedLogBase::DISK_CHUNKS;
+    const CHUNK_COUNTS: [u32; 4] = [8, 64, 65, 130];
     /// `MAGIC` (8) + `FORMAT` (4) + `BootId` (16).
     const LOG_HEADER_LEN: usize = 28;
 
     pub fn raw(bytes: Vec<u8>) -> Self {
         Self {
+            chunks: FuzzedLogBase::DISK_CHUNKS,
             source: LogRecordSource::Raw(bytes),
             mutations: Vec::new(),
         }
@@ -178,6 +183,7 @@ impl FuzzedLogRecords {
 
     pub fn after_header(tail: Vec<u8>) -> Self {
         Self {
+            chunks: FuzzedLogBase::DISK_CHUNKS,
             source: LogRecordSource::AfterHeader(tail),
             mutations: Vec::new(),
         }
@@ -185,6 +191,7 @@ impl FuzzedLogRecords {
 
     pub fn after_base(tail: Vec<u8>) -> Self {
         Self {
+            chunks: FuzzedLogBase::DISK_CHUNKS,
             source: LogRecordSource::AfterBase(tail),
             mutations: Vec::new(),
         }
@@ -192,6 +199,7 @@ impl FuzzedLogRecords {
 
     pub fn of_batches(batches: Vec<Vec<FuzzedLogEntry>>) -> Self {
         Self {
+            chunks: FuzzedLogBase::DISK_CHUNKS,
             source: LogRecordSource::Batches {
                 base: None,
                 batches,
@@ -207,6 +215,7 @@ impl FuzzedLogRecords {
     ) -> Self {
         let versions = versions.into_iter().map(FuzzedVersion::on_disk).collect();
         Self {
+            chunks: FuzzedLogBase::DISK_CHUNKS,
             source: LogRecordSource::Batches {
                 base: Some(LogBase::new(next_id, versions)),
                 batches,
@@ -235,16 +244,31 @@ impl FuzzedLogRecords {
         self
     }
 
-    pub fn check(&self, dir: &Path) {
-        self.check_with(dir, false);
+    pub fn check(&self) {
+        self.check_with(false);
     }
 
-    pub fn check_valid_multi_record(&self, dir: &Path) {
-        self.check_with(dir, true);
+    pub fn check_valid_multi_record(&self) {
+        self.check_with(true);
     }
 
-    fn verify_cache_restore(dir: &Path, base: &LogBase) {
-        let cache = Self::cache(dir);
+    fn verify_cache_restore(&self, sim: Simulation, base: &LogBase) {
+        let file = sim
+            .file_system()
+            .open_cache_file(Path::new("cache"), false)
+            .unwrap();
+        let io = IoWorker::new(NonZeroU32::MIN, vec![file]).unwrap();
+        let disk = CacheFiles::on(io, NonZeroU32::MIN, self.chunks.get()).unwrap();
+        let epoch = sim.core().process_epoch();
+        let cache = ObjectCache::open(
+            NonZeroU32::MIN,
+            Some(disk),
+            Arc::new(ClockPolicy::new(NonZeroU32::MIN, self.chunks)),
+            None,
+            sim.clock(),
+            Some((sim, epoch)),
+        )
+        .unwrap();
         let in_use = cache
             .restore_and_check(base)
             .unwrap_or_else(|error| panic!("{base:?} taken back: {error}"));
@@ -261,78 +285,50 @@ impl FuzzedLogRecords {
         }
     }
 
-    fn cache(dir: &Path) -> ObjectCache {
-        let mut wait = std::time::Duration::from_millis(1);
-        loop {
-            match Self::try_cache(dir) {
-                Ok(cache) => return cache,
-                Err(crate::Error::Io(err))
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(libc::EAGAIN | libc::ENOMEM | libc::EMFILE | libc::ENFILE)
-                    ) && wait <= std::time::Duration::from_millis(512) =>
-                {
-                    std::thread::sleep(wait);
-                    wait *= 2;
-                }
-                Err(err) => panic!("building restore verification cache failed: {err}"),
-            }
-        }
-    }
-
-    fn try_cache(dir: &Path) -> crate::Result<ObjectCache> {
-        let file = (FileSystem::default()).open_cache_file(&dir.join("cache"), false)?;
-        let io = IoWorker::new(NonZeroU32::MIN, vec![file])?;
-        let disk = CacheFiles::on(io, NonZeroU32::MIN, Self::DISK_CHUNKS.get())?;
-        let placement: Arc<dyn PlacementPolicy> =
-            Arc::new(ClockPolicy::new(NonZeroU32::MIN, Self::DISK_CHUNKS));
-        ObjectCache::new(NonZeroU32::MIN, disk, placement)
-    }
-
-    fn check_with(&self, dir: &Path, require_valid_multi_record: bool) {
-        let file_system = FileSystem::default();
-        let cache_path = dir.join("cache");
-        let log_path = dir.join("cache.log");
+    fn check_with(&self, require_valid_multi_record: bool) {
+        let sim = Simulation::new(0);
+        let file_system = sim.file_system();
+        let cache_path = Path::new("cache");
+        let log_path = Path::new("cache.log");
         let file = file_system
-            .open_cache_file(&cache_path, false)
+            .open_cache_file(cache_path, false)
             .expect("a cache file");
         CacheFileOwner::new([1; 16])
             .claim(std::slice::from_ref(&file))
             .expect("claim cache file");
-        let Some(log) = PersistenceLog::at(
+        let log = PersistenceLog::at(
             &file_system,
-            &log_path,
+            log_path,
             std::slice::from_ref(&file),
-            Self::DISK_CHUNKS.get(),
+            self.chunks.get(),
         )
-        .expect("open persistence log") else {
-            return;
-        };
+        .expect("open persistence log")
+        .expect("stable simulated file identities");
 
         let log = log.with_max_log_bytes(std::num::NonZeroU64::MIN);
         let (mut bytes, oracle) = match &self.source {
             LogRecordSource::Raw(raw) => (raw.clone(), None),
             LogRecordSource::AfterHeader(tail) => {
                 log.rebase(None).expect("rebase empty log");
-                let mut header = file_system.read(&log_path).expect("read log header");
+                let mut header = file_system.read(log_path).expect("read log header");
                 header.truncate(Self::LOG_HEADER_LEN);
                 header.extend_from_slice(tail);
                 (header, None)
             }
             LogRecordSource::AfterBase(tail) => {
                 log.rebase(None).expect("rebase empty log");
-                let mut raw = file_system.read(&log_path).expect("read log base");
+                let mut raw = file_system.read(log_path).expect("read log base");
                 raw.extend_from_slice(tail);
                 (raw, None)
             }
             LogRecordSource::Batches { base, batches } => {
                 let oracle = StructuredOracle::record(
                     &file_system,
-                    &log_path,
+                    log_path,
                     &log,
                     base.as_ref(),
                     batches,
-                    Self::DISK_CHUNKS.get(),
+                    self.chunks.get(),
                 );
                 let bytes = oracle.original_bytes.clone();
                 (bytes, Some(oracle))
@@ -351,12 +347,13 @@ impl FuzzedLogRecords {
                 .clone()
                 .expect("valid multi-record final state");
             state.check_compaction(&log);
+            state.check_torn_tail(&log, &file_system, log_path);
         }
 
         for mutation in &self.mutations {
             mutation.apply(&mut bytes);
         }
-        file_system.write(&log_path, &bytes).expect("write log");
+        file_system.write(log_path, &bytes).expect("write log");
 
         let replayed = log.replay();
         if let Some(oracle) = &oracle {
@@ -391,7 +388,7 @@ impl FuzzedLogRecords {
             "{base:?} did not round-trip through rebase and replay"
         );
         if !base.versions().is_empty() {
-            let state = LogOracle::from_base(Some(&base), Self::DISK_CHUNKS.get()).unwrap();
+            let state = LogOracle::from_base(Some(&base), self.chunks.get()).unwrap();
             for capacity in 1..=base.versions().len().min(2) {
                 let paths = PathTable::with_capacity(NonZeroUsize::new(capacity).unwrap());
                 base.restore_paths(&paths);
@@ -403,7 +400,7 @@ impl FuzzedLogRecords {
             }
         }
         drop((log, file));
-        Self::verify_cache_restore(dir, &base);
+        self.verify_cache_restore(sim, &base);
     }
 }
 
@@ -612,6 +609,25 @@ impl LogOracle {
         self.check_paths(log, &live_paths);
     }
 
+    fn check_torn_tail(&mut self, log: &PersistenceLog, fs: &FileSystem, path: &Path) {
+        // Keep the file length intact so compaction reaches strict replay. Replace the
+        // last record with an incomplete copy of a longer record with a valid header.
+        let start = fs.read(path).unwrap().len();
+        self.append_path_only(log, b"padding", "p".repeat(PathTable::MAX_ETAG_LEN));
+        let prefix = self.snapshot();
+        let end = fs.read(path).unwrap().len();
+        self.append_path_only(log, b"tail", "t".into());
+        let mut bytes = fs.read(path).unwrap();
+        let tail = bytes.len() - end;
+        assert!(tail < end - start);
+        bytes.copy_within(start..start + tail, end);
+        fs.write(path, &bytes).unwrap();
+        assert_eq!(log.replay(), Some(prefix));
+        let paths = PathTable::with_capacity(NonZeroUsize::MIN);
+        let error = log.compact_if_needed(&paths).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
     fn append_path_only(&mut self, log: &PersistenceLog, path: &[u8], e_tag: String) {
         let id = self.next_id;
         let version = FileVersion::named(FileVersionId::new(id), BLOCK_SIZE_U64).unwrap();
@@ -772,16 +788,15 @@ impl StructuredOracle {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
-impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogBase {
-    fn arbitrary(u: &mut arbtest::arbitrary::Unstructured<'a>) -> arbtest::arbitrary::Result<Self> {
+impl<'a> Arbitrary<'a> for FuzzedLogBase {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         if u.arbitrary()? {
             return Ok(Self::new(u.arbitrary()?));
         }
         let next_id = u.int_in_range(0..=6)?;
         let mut versions = (0..u.int_in_range(0..=4)?)
             .map(|_| FuzzedVersion::arbitrary(u))
-            .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+            .collect::<arbitrary::Result<Vec<_>>>()?;
         if u.arbitrary()? {
             versions.sort_by(|a, b| a.path.cmp(&b.path));
         }
@@ -789,19 +804,18 @@ impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogBase {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
-impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedVersion {
-    fn arbitrary(u: &mut arbtest::arbitrary::Unstructured<'a>) -> arbtest::arbitrary::Result<Self> {
+impl<'a> Arbitrary<'a> for FuzzedVersion {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let mib = BLOCK_SIZE_U64 as u32;
         let id = u.int_in_range(0..=6)?;
         let size = u64::from(u.int_in_range(0..=4 * mib + 1)?);
         let path = (0..u.int_in_range(0..=2)?)
             .map(|_| u.int_in_range(b'a'..=b'c'))
-            .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+            .collect::<arbitrary::Result<Vec<_>>>()?;
         let e_tag: String = u.arbitrary()?;
         let mut blocks = (0..u.int_in_range(0..=4)?)
             .map(|_| Ok((u.int_in_range(0..=5)?, u.int_in_range(0..=8)?)))
-            .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+            .collect::<arbitrary::Result<Vec<_>>>()?;
         if u.arbitrary()? {
             blocks.sort_unstable();
         }
@@ -809,9 +823,8 @@ impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedVersion {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
-impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogEntry {
-    fn arbitrary(u: &mut arbtest::arbitrary::Unstructured<'a>) -> arbtest::arbitrary::Result<Self> {
+impl<'a> Arbitrary<'a> for FuzzedLogEntry {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let mib = BLOCK_SIZE_U64 as u32;
         match u.int_in_range(0..=2)? {
             0 => {
@@ -819,7 +832,7 @@ impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogEntry {
                 let size = u64::from(u.int_in_range(0..=4 * mib + 1)?);
                 let path = (0..u.int_in_range(0..=2)?)
                     .map(|_| u.int_in_range(b'a'..=b'c'))
-                    .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+                    .collect::<arbitrary::Result<Vec<_>>>()?;
                 let e_tag: String = u.arbitrary()?;
                 Ok(Self::Path {
                     id,
@@ -841,13 +854,26 @@ impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogEntry {
 }
 
 impl FuzzedLogRecords {
-    pub fn arbitrary_valid_multi_record(
-        u: &mut arbitrary::Unstructured<'_>,
-    ) -> arbitrary::Result<Self> {
-        const CHUNKS: u32 = 8;
+    pub fn arbitrary_valid_multi_record(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+        let chunks = *u.choose(&Self::CHUNK_COUNTS)?;
+        let immutable = u.arbitrary::<bool>()?;
+        let key = |byte| {
+            if immutable {
+                vec![0xff, byte]
+            } else {
+                vec![byte]
+            }
+        };
+        let tag = |id| {
+            if immutable {
+                String::new()
+            } else {
+                format!("v{id}")
+            }
+        };
         let mib = BLOCK_SIZE_U64;
         let mut next_id = u.int_in_range(0..=3)?;
-        let mut occupied = [None::<(u64, u32)>; CHUNKS as usize];
+        let mut occupied = vec![None::<(u64, u32)>; chunks as usize];
         let mut versions: Vec<(u64, u32)> = Vec::new();
         let mut base_versions = Vec::new();
         if u.arbitrary()? {
@@ -875,9 +901,9 @@ impl FuzzedLogRecords {
                 versions.push((id, blocks_in_file));
                 base_versions.push(FuzzedVersion::new(
                     id,
-                    u64::from(blocks_in_file) * mib,
-                    vec![path_byte],
-                    format!("v{id}"),
+                    u64::from(blocks_in_file) * mib - u.int_in_range(0..=mib - 1)?,
+                    key(path_byte),
+                    tag(id),
                     blocks,
                 ));
             }
@@ -893,7 +919,7 @@ impl FuzzedLogRecords {
                 let choice = u.int_in_range(0..=2)?;
                 let mut pushed = false;
                 if choice == 1 && !versions.is_empty() {
-                    let free_chunks: Vec<u32> = (0..CHUNKS)
+                    let free_chunks: Vec<u32> = (0..chunks)
                         .filter(|&c| occupied[c as usize].is_none())
                         .collect();
                     let available_blocks: Vec<(u64, u32)> = versions
@@ -913,7 +939,7 @@ impl FuzzedLogRecords {
                         pushed = true;
                     }
                 } else if choice == 2 {
-                    let used_chunks: Vec<u32> = (0..CHUNKS)
+                    let used_chunks: Vec<u32> = (0..chunks)
                         .filter(|&c| occupied[c as usize].is_some())
                         .collect();
                     if !used_chunks.is_empty() {
@@ -927,13 +953,13 @@ impl FuzzedLogRecords {
                     let id = next_id;
                     next_id += 1;
                     let blocks_in_file = u.int_in_range(1..=4)?;
-                    let path = vec![u.int_in_range(b'a'..=b'e')?];
+                    let path = key(u.int_in_range(b'a'..=b'e')?);
                     versions.push((id, blocks_in_file));
                     batch.push(FuzzedLogEntry::Path {
                         id,
-                        size: u64::from(blocks_in_file) * mib,
+                        size: u64::from(blocks_in_file) * mib - u.int_in_range(0..=mib - 1)?,
                         path,
-                        e_tag: format!("v{id}"),
+                        e_tag: tag(id),
                     });
                 }
             }
@@ -944,7 +970,7 @@ impl FuzzedLogRecords {
         } else {
             Self::of_base_and_batches(base_next_id, base_versions, batches)
         };
-        let records = match u.int_in_range(0..=3)? {
+        let mut records = match u.int_in_range(0..=3)? {
             0 => records,
             1 => records.with_bit_flip(usize::from(u.arbitrary::<u16>()?), u.int_in_range(0..=7)?),
             2 => records.with_zero_run(
@@ -953,13 +979,13 @@ impl FuzzedLogRecords {
             ),
             _ => records.with_truncate(usize::from(u.arbitrary::<u16>()?)),
         };
+        records.chunks = NonZeroU32::new(chunks).unwrap();
         Ok(records)
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
-impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogRecords {
-    fn arbitrary(u: &mut arbtest::arbitrary::Unstructured<'a>) -> arbtest::arbitrary::Result<Self> {
+impl<'a> Arbitrary<'a> for FuzzedLogRecords {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let mut records = match u.int_in_range(0..=5)? {
             0 => Self::raw(u.arbitrary()?),
             1 => Self::after_header(u.arbitrary()?),
@@ -969,7 +995,7 @@ impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogRecords {
                     let next_id = u.int_in_range(0..=6)?;
                     let mut versions = (0..u.int_in_range(0..=3)?)
                         .map(|_| FuzzedVersion::arbitrary(u))
-                        .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+                        .collect::<arbitrary::Result<Vec<_>>>()?;
                     if u.arbitrary()? {
                         versions.sort_by(|a, b| a.path.cmp(&b.path));
                     }
@@ -986,9 +1012,9 @@ impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogRecords {
                         };
                         (0..batch_len)
                             .map(|_| FuzzedLogEntry::arbitrary(u))
-                            .collect::<arbtest::arbitrary::Result<Vec<_>>>()
+                            .collect::<arbitrary::Result<Vec<_>>>()
                     })
-                    .collect::<arbtest::arbitrary::Result<Vec<_>>>()?;
+                    .collect::<arbitrary::Result<Vec<_>>>()?;
                 match base {
                     Some((next_id, versions)) => {
                         Self::of_base_and_batches(next_id, versions, batches)
@@ -1009,6 +1035,7 @@ impl<'a> arbtest::arbitrary::Arbitrary<'a> for FuzzedLogRecords {
                 _ => records.with_trailing_bytes(u.arbitrary()?),
             };
         }
+        records.chunks = NonZeroU32::new(*u.choose(&Self::CHUNK_COUNTS)?).unwrap();
         Ok(records)
     }
 }
@@ -1019,7 +1046,6 @@ mod tests {
 
     #[test]
     fn structured_oracle_verifies_full_log_truncations_and_torn_tails() {
-        let dir = tempfile::tempdir().unwrap();
         let make_batches = || {
             vec![
                 vec![
@@ -1045,25 +1071,25 @@ mod tests {
         };
 
         // Unmutated structured log including a trailing Free.
-        FuzzedLogRecords::of_batches(make_batches()).check(dir.path());
+        FuzzedLogRecords::of_batches(make_batches()).check();
 
         // Truncations at every byte boundary, trailing short bytes, and 1-bit flips.
         for cut in 0..=256 {
             FuzzedLogRecords::of_batches(make_batches())
                 .with_truncate(cut)
-                .check(dir.path());
+                .check();
         }
         FuzzedLogRecords::of_batches(make_batches())
             .with_trailing_bytes(vec![0xFF; 5])
-            .check(dir.path());
+            .check();
         FuzzedLogRecords::of_batches(make_batches())
             .with_bit_flip(10, 3)
-            .check(dir.path());
+            .check();
 
         // Structured log with a later invalid batch still replays valid prefixes when truncated.
         let mut with_invalid = make_batches();
         with_invalid.push(vec![FuzzedLogEntry::Free { chunk: 0 }]);
-        FuzzedLogRecords::of_batches(with_invalid).check(dir.path());
+        FuzzedLogRecords::of_batches(with_invalid).check();
 
         // Boundary and oversized ETags in both base versions and appended Path records.
         let max_e_tag = "e".repeat(PathTable::MAX_ETAG_LEN);
@@ -1084,7 +1110,7 @@ mod tests {
                 e_tag: too_long_e_tag.clone(),
             }]],
         )
-        .check(dir.path());
+        .check();
         FuzzedLogRecords::of_base_and_batches(
             1,
             vec![FuzzedVersion::new(
@@ -1101,12 +1127,11 @@ mod tests {
                 e_tag: max_e_tag,
             }]],
         )
-        .check(dir.path());
+        .check();
     }
 
     #[test]
     fn structured_oracle_accepts_late_paths_below_base_next_id() {
-        let dir = tempfile::tempdir().unwrap();
         let base_versions = vec![FuzzedVersion::new(
             0,
             BLOCK_SIZE_U64,
@@ -1148,15 +1173,14 @@ mod tests {
                 e_tag: format!("e{id}"),
             });
         }
-        FuzzedLogRecords::of_base_and_batches(81, base_versions, vec![big_batch]).check(dir.path());
+        FuzzedLogRecords::of_base_and_batches(81, base_versions, vec![big_batch]).check();
     }
 
     #[test]
     fn duplicate_queued_path_replay_matches_oracle() {
-        let dir = tempfile::tempdir().unwrap();
         arbtest::arbtest(|u| {
             let records: FuzzedLogRecords = u.arbitrary()?;
-            records.check(dir.path());
+            records.check();
             Ok(())
         })
         .seed(0xf459_092d_0000_0028);
@@ -1164,10 +1188,9 @@ mod tests {
 
     #[test]
     fn arbtest_fuzzed_log_records_driver_replay() {
-        let dir = tempfile::tempdir().unwrap();
         arbtest::arbtest(|u| {
             let records: FuzzedLogRecords = u.arbitrary()?;
-            records.check(dir.path());
+            records.check();
             Ok(())
         })
         .budget_ms(250);
@@ -1175,10 +1198,9 @@ mod tests {
 
     #[test]
     fn arbtest_valid_multi_record_log_mutations_replay_committed_prefix() {
-        let dir = tempfile::tempdir().unwrap();
         arbtest::arbtest(|u| {
             let records = FuzzedLogRecords::arbitrary_valid_multi_record(u)?;
-            records.check_valid_multi_record(dir.path());
+            records.check_valid_multi_record();
             Ok(())
         })
         .budget_ms(250);
@@ -1186,7 +1208,6 @@ mod tests {
 
     #[test]
     fn fuzzed_log_base_restores_without_a_directory() {
-        let no_dir = || -> &Path { panic!("a log base needs no directory") };
         for rejected in [
             FuzzedLogBase::new(&[0xFF; 13]),
             FuzzedLogBase::of_versions(
@@ -1201,7 +1222,7 @@ mod tests {
             ),
         ] {
             assert!(LogBase::fuzzed(&rejected.body, FuzzedLogBase::DISK_CHUNKS.get()).is_none());
-            rejected.check_in(no_dir);
+            rejected.check();
         }
 
         // Valid empty and multi-version bases restore and pass the checks at rest.
@@ -1228,12 +1249,12 @@ mod tests {
             ),
         ] {
             assert!(LogBase::fuzzed(&valid.body, FuzzedLogBase::DISK_CHUNKS.get()).is_some());
-            valid.check_in(no_dir);
+            valid.check();
         }
 
         arbtest::arbtest(|u| {
             let base: FuzzedLogBase = u.arbitrary()?;
-            base.check_in(no_dir);
+            base.check();
             Ok(())
         })
         .budget_ms(200);

@@ -38,6 +38,9 @@ pub type ExpectedVersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Opti
 /// The fuzz target and `--features __fuzz` test builds implement this with the real `T4Caching`
 /// hooks; non-`__fuzz` test builds pass [`NoopCacheInspector`].
 pub trait CacheInspector {
+    #[cfg(unix)]
+    fn pause_after_transient_build_error(_attempt: u32) {}
+
     fn abandon_persistence(cache: &T4Caching);
     fn wait_until_at_rest(
         cache: &T4Caching,
@@ -268,9 +271,6 @@ pub struct EquivalenceHarness<I: CacheInspector> {
 }
 
 impl<I: CacheInspector> EquivalenceHarness<I> {
-    #[cfg(unix)]
-    const MOST_WAIT: Duration = Duration::from_millis(512);
-
     pub fn new(scenario: &Scenario) -> Self {
         let mut harness = Self {
             #[cfg(unix)]
@@ -288,29 +288,17 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         harness
     }
 
-    /// A build refused for want of threads or io_uring rings, which the kernel retires a while
-    /// after the last cache drops, is tried again for about a second: a fork run's workers start
-    /// out building caches thousands of times a second.
     fn build(&mut self) -> t4::Result<()> {
         #[cfg(unix)]
-        {
-            let mut wait = Duration::from_millis(1);
-            loop {
-                match self.build_once() {
-                    Err(t4::Error::Io(error))
-                        if Self::short_of_resources(&error) && wait <= Self::MOST_WAIT =>
-                    {
-                        std::thread::sleep(wait);
-                        wait *= 2;
-                    }
-                    built => return built,
+        for attempt in 0..10 {
+            match self.build_once() {
+                Err(t4::Error::Io(error)) if Self::short_of_resources(&error) => {
+                    I::pause_after_transient_build_error(attempt);
                 }
+                built => return built,
             }
         }
-        #[cfg(not(unix))]
-        {
-            self.build_once()
-        }
+        self.build_once()
     }
 
     #[cfg(unix)]
@@ -384,9 +372,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
 
     pub async fn run(&mut self, operations: &[Op]) {
         for (step, operation) in operations.iter().enumerate() {
-            self.apply(operation).await;
+            self.apply(step, operation).await;
             self.check_model().await;
-            self.learn_versions().await;
             self.exercise_pinned_handles(step, operation).await;
             self.check_what_a_kill_keeps(operation).await;
             if let Some(in_use) = self.at_rest(operation) {
@@ -400,21 +387,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         {
             self.verify_rotated_log_rejected_at_teardown(last_restart)
                 .await;
-        }
-    }
-
-    /// A read after an operation sees the store as it is then, so this learns every version
-    /// the cache can name.
-    async fn learn_versions(&mut self) {
-        let current_files: Vec<FileName> = self
-            .model
-            .files()
-            .filter_map(|(file, state)| state.current().map(|_| file))
-            .collect();
-        for file in current_files {
-            let meta = self.store.head(&StoreAdapter::path(file)).await.unwrap();
-            let e_tag = meta.e_tag.expect("the store gives each version an e-tag");
-            self.model.bind_current_etag(file, e_tag);
         }
     }
 
@@ -560,6 +532,8 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 }
                 if kind == StoreErrorKind::NotFound {
                     self.model.observe_not_found(file);
+                } else if kind == StoreErrorKind::Precondition && if_match {
+                    self.model.observe_precondition(file, &tag);
                 } else if kind == StoreErrorKind::NotModified {
                     self.model.observe_refresh(file, &tag);
                 }
@@ -784,7 +758,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
-    async fn apply(&mut self, operation: &Op) {
+    async fn apply(&mut self, step: usize, operation: &Op) {
         match *operation {
             Op::Put { file, size } => {
                 let content = self.model.next_content(size);
@@ -827,25 +801,44 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
                 self.store.delete(&StoreAdapter::path(file)).await.unwrap();
                 self.model.write_behind(file, None);
             }
-            Op::Copy { from, to } => {
-                let copied = self
-                    .cache()
-                    .copy(&StoreAdapter::path(from), &StoreAdapter::path(to))
-                    .await;
-                assert!(
-                    self.model.apply_copy(from, to, copied.is_ok()),
-                    "{copied:?}"
-                );
-            }
-            Op::Rename { from, to } => {
-                let renamed = self
-                    .cache()
-                    .rename(&StoreAdapter::path(from), &StoreAdapter::path(to))
-                    .await;
-                assert!(
-                    self.model.apply_rename(from, to, renamed.is_ok()),
-                    "{renamed:?}"
-                );
+            Op::Copy { from, to } | Op::Rename { from, to } => {
+                let rename = matches!(operation, Op::Rename { .. });
+                let (source, dest) = (StoreAdapter::path(from), StoreAdapter::path(to));
+                // A fork preserves the pre-operation state even for a rename to the same path.
+                let reference = RaceStore(self.store.0.fork());
+                let mutate =
+                    async |store: &dyn ObjectStore, create_only| match (rename, create_only) {
+                        (false, false) => store.copy(&source, &dest).await,
+                        (false, true) => store.copy_if_not_exists(&source, &dest).await,
+                        (true, false) => store.rename(&source, &dest).await,
+                        (true, true) => store.rename_if_not_exists(&source, &dest).await,
+                    };
+                let mut create_only = step.is_multiple_of(2);
+                let succeeded = loop {
+                    let expected = mutate(&reference, create_only).await;
+                    let actual = mutate(self.cache(), create_only).await;
+                    match (expected, actual) {
+                        (Ok(()), Ok(())) => break true,
+                        (Err(expected), Err(actual)) => {
+                            StoreErrorKind::assert_same(&expected, &actual);
+                            if create_only
+                                && matches!(expected, object_store::Error::AlreadyExists { .. })
+                            {
+                                create_only = false;
+                                continue;
+                            }
+                            assert!(matches!(expected, object_store::Error::NotFound { .. }));
+                            self.model.observe_not_found(from);
+                            break false;
+                        }
+                        pair => panic!("store and cache disagree on {operation:?}: {pair:?}"),
+                    }
+                };
+                assert!(if rename {
+                    self.model.apply_rename(from, to, succeeded)
+                } else {
+                    self.model.apply_copy(from, to, succeeded)
+                });
             }
             Op::GetRanges { file, ref spans } => self.check_ranges(file, spans).await,
             Op::ConditionalGet {
@@ -1097,11 +1090,19 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
     }
 
     /// The harness's own check, so any other failure is the cache's.
-    async fn check_model(&self) {
-        for (file, state) in self.model.files() {
+    async fn check_model(&mut self) {
+        for index in 0..FileName::COUNT {
+            let file = FileName::new(index);
             let path = StoreAdapter::path(file);
-            let size = self.store.head(&path).await.ok().map(|meta| meta.size);
-            assert_eq!(size, state.current().map(ObjectContent::size), "{path}");
+            let expected = self.model.file(file).current().map(ObjectContent::size);
+            match self.store.head(&path).await {
+                Ok(meta) => {
+                    assert_eq!(Some(meta.size), expected, "{path}");
+                    self.model.bind_current_etag(file, meta.e_tag.unwrap());
+                }
+                Err(object_store::Error::NotFound { .. }) => assert_eq!(expected, None, "{path}"),
+                Err(error) => panic!("head of {path} failed: {error}"),
+            }
         }
     }
 
