@@ -355,7 +355,7 @@ impl OutputLayout {
                     &&& p_start % PAGE_SIZE_U64 == 0
                     &&& p_end % PAGE_SIZE_U64 == 0
                     &&& p_start == vstd::math::max(bytes_start as int, self.start as int)
-                    &&& p_end >= vstd::math::min(bytes_end as int, self.end as int)
+                    &&& 0 <= p_end - vstd::math::min(bytes_end as int, self.end as int) < PAGE_SIZE_U64
                 }
                 None => {
                     ||| bytes_start >= self.end

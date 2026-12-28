@@ -33,18 +33,26 @@ impl PageWindow {
     }
 
     #[cfg_attr(verus_only, verus_spec(window =>
-        requires
-            bytes.start <= bytes.end,
         ensures
-            bytes.end + PAGE_SIZE_U32 <= u32::MAX + 1 ==> window is Some,
-            window is Some ==> window->0.len() == bytes.end - bytes.start,
+            window is None <==> {
+                let first_page = bytes.start / PAGE_SIZE_U32;
+                let end_page = (bytes.end + PAGE_SIZE_U32 - 1) / (PAGE_SIZE_U32 as int);
+                bytes.start < bytes.end && (end_page - first_page) * PAGE_SIZE_U32 > u32::MAX
+            },
+            window is Some && bytes.start >= bytes.end ==> {
+                let pages = window->0;
+                &&& pages.first_byte() == 0
+                &&& pages.buffer_len() == 0
+                &&& pages.len() == 0
+            },
             window is Some && bytes.start < bytes.end ==> {
                 let pages = window->0;
+                &&& pages.len() == bytes.end - bytes.start
                 &&& pages.first_byte() % PAGE_SIZE_U32 == 0
                 &&& pages.buffer_len() % PAGE_SIZE_U32 == 0
                 &&& pages.first_byte() <= bytes.start
                 &&& bytes.start - pages.first_byte() < PAGE_SIZE_U32
-                &&& bytes.end <= pages.first_byte() + pages.buffer_len() < bytes.end + PAGE_SIZE_U32
+                &&& 0 <= pages.first_byte() + pages.buffer_len() - bytes.end < PAGE_SIZE_U32
             },
     ))]
     pub(super) fn of(bytes: Range<u32>) -> Option<Self> {

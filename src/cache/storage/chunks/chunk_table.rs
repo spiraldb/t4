@@ -798,6 +798,54 @@ mod loom_tests {
     }
 
     #[test]
+    fn loom_has_published_block_rejects_recycled_chunk_aba() {
+        loom::model(|| {
+            let table = Arc::new(ChunkTable::new(1));
+            let (a, b) = (block(1), block(2));
+            let old = table.allocate().unwrap().publish(a);
+            let chunk = old.chunk();
+            assert!(table.has_published_block(chunk, a));
+
+            // The payload identifies the generation independently of the atomic owner field.
+            let payload = Arc::new(loom::cell::Cell::new(a));
+            let reader_payload = payload.clone();
+            let reader_table = table.clone();
+            let reader = thread::spawn(move || {
+                // The index lookup for A can precede reuse. Only a pin protects the owner check.
+                if let Some(pin) = reader_table.pin(chunk) {
+                    let owner = reader_payload.get();
+                    assert_eq!(pin.block(), owner);
+                    // A can lose publication under the pin. B stays published until join.
+                    if reader_table.has_published_block(chunk, a) {
+                        assert_eq!(owner, a);
+                    }
+                    assert_eq!(reader_table.has_published_block(chunk, b), owner == b);
+                }
+            });
+
+            assert!(old.unpublish());
+            assert!(!table.has_published_block(chunk, a));
+            drop(old);
+            let recycle = || {
+                let lease = table.allocate()?;
+                assert_eq!(lease.chunk(), chunk);
+                assert!(!table.has_published_block(chunk, a));
+                assert!(!table.has_published_block(chunk, b));
+                payload.set(b);
+                Some(lease.publish(b))
+            };
+            let new = recycle();
+            reader.join().unwrap();
+            // A reader of A can delay reuse until it releases its pin.
+            let new = new.or_else(recycle).unwrap();
+            assert!(!table.has_published_block(chunk, a));
+            assert!(table.has_published_block(chunk, b));
+            assert!(new.unpublish());
+            assert!(!table.has_published_block(chunk, b));
+        });
+    }
+
+    #[test]
     fn loom_publish_pin_unpublish_and_reallocate_preserves_ownership() {
         loom::model(|| {
             let table = Arc::new(ChunkTable::new(1));

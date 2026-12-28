@@ -64,7 +64,8 @@ impl FreeChunks {
     #[cfg_attr(verus_only, verus_spec(free =>
         ensures
             free.wf(),
-            free@ == Set::range(0, chunk_count as int),
+            free.chunks() == Set::range(0, chunk_count as int),
+            free@ == free.chunks(),
             !free.is_closed(),
     ))]
     pub(super) fn new(chunk_count: u32) -> Self {
@@ -94,6 +95,7 @@ impl FreeChunks {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).chunks() == old(self).chunks(),
             match chunk {
                 Some(chunk) => !old(self).is_closed()
                     && old(self)@.contains(chunk@ as int)
@@ -158,6 +160,7 @@ impl FreeChunks {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).chunks() == old(self).chunks(),
             final(self)@ == old(self)@,
             final(self).is_closed(),
     ))]
@@ -180,6 +183,7 @@ impl FreeChunks {
             old(self)@.contains(chunk@ as int),
         ensures
             final(self).wf(),
+            final(self).chunks() == old(self).chunks(),
             final(self)@ == old(self)@.remove(chunk@ as int),
             final(self).is_closed() == old(self).is_closed(),
     ))]
@@ -202,6 +206,7 @@ impl FreeChunks {
             !old(self)@.contains(chunk@ as int),
         ensures
             final(self).wf(),
+            final(self).chunks() == old(self).chunks(),
             final(self)@ == old(self)@.insert(chunk@ as int),
             final(self).is_closed() == old(self).is_closed(),
     ))]
@@ -225,6 +230,7 @@ impl FreeChunks {
             mask == 1u64 << (chunk@ % 64) as u64,
         ensures
             final(self).wf(),
+            final(self).chunks() == old(self).chunks(),
             final(self)@ == old(self)@.remove(chunk@),
             final(self).cursor == old(self).cursor,
             final(self).taken@.len() == old(self).taken@.len(),
@@ -499,11 +505,7 @@ impl FreeChunks {
         None
     }
 
-    #[cfg(any(
-        all(test, feature = "shuttle"),
-        feature = "__fuzz",
-        feature = "simulation"
-    ))]
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     pub(super) fn is_free(&self, chunk: ChunkId) -> bool {
         let (word_index, mask) = self.bit_of(chunk);
         self.taken[word_index] & mask == 0
@@ -512,10 +514,149 @@ impl FreeChunks {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     /// Allocations cross words, and the last word has padding.
     const CHUNKS: u32 = 2 * 64 + 5;
+
+    struct FreeSet {
+        chunks: BTreeSet<u32>,
+        words: usize,
+        cursor: usize,
+        closed: bool,
+    }
+
+    impl FreeSet {
+        // Walk chunk IDs in circular order, independent of the allocator's bitmap scan.
+        fn candidates(&self, mask: &[u64]) -> impl Iterator<Item = u32> {
+            let words = mask.len().min(self.words);
+            let first = (self.cursor % words.max(1) * 64) as u32;
+            self.chunks
+                .range(first..)
+                .chain(self.chunks.range(..first))
+                .copied()
+                .filter(move |&id| {
+                    mask.get(id as usize / 64)
+                        .is_some_and(|word| word & (1 << (id % 64)) != 0)
+                })
+        }
+
+        fn check_masked(
+            &mut self,
+            free: &mut FreeChunks,
+            skip: Option<u32>,
+            preferred: &[u64],
+            fallback: &[u64],
+            accept: impl Fn(u32) -> bool,
+        ) {
+            let count = self.chunks.len() as u32;
+            let mut probes = Vec::new();
+            let expected = if self.closed || skip.is_some_and(|limit| count <= limit) {
+                None
+            } else {
+                self.candidates(preferred).next().or_else(|| {
+                    self.candidates(fallback).find(|&id| {
+                        probes.push(id);
+                        accept(id)
+                    })
+                })
+            };
+            let mut actual_probes = Vec::new();
+            let result = free.allocate_masked(
+                skip,
+                (preferred.len(), |i| preferred[i]),
+                (fallback.len(), |i| fallback[i]),
+                |chunk| {
+                    actual_probes.push(chunk.index());
+                    accept(chunk.index())
+                },
+            );
+            assert_eq!(actual_probes, probes);
+            assert_eq!(result.map(ChunkId::index), expected.ok_or(count));
+            if let Some(id) = expected {
+                self.chunks.remove(&id);
+            }
+        }
+    }
+
+    #[test]
+    fn allocate_masked_matches_free_set_across_word_boundaries() {
+        arbtest::arbtest(|u| {
+            for capacity in [0u32, 1, 63, 64, 65, 127, 128, 129] {
+                let mut free = FreeChunks::new(capacity);
+                let mut model = FreeSet {
+                    chunks: (0..capacity).collect(),
+                    words: capacity.div_ceil(64) as usize,
+                    cursor: 0,
+                    closed: false,
+                };
+                let all = [u64::MAX; 3];
+                if capacity > 1 {
+                    // Start in the last word. Wrap to bit zero despite an overlapping fallback.
+                    let last = ChunkId::new(capacity - 1);
+                    free.take(last);
+                    free.free(last);
+                    model.cursor = model.words - 1;
+                    model.check_masked(&mut free, None, &[1, 0, 0], &all, |_| false);
+                    model.check_masked(&mut free, None, &[], &all[..1], |id| id == 3);
+                }
+                for step in 0..128 {
+                    if step == 120 {
+                        free.close();
+                        model.closed = true;
+                    }
+                    let count = model.chunks.len() as u32;
+                    match u.choose_index(4)? {
+                        0 => {
+                            let next = model.candidates(&all).next().filter(|_| !model.closed);
+                            assert_eq!(free.allocate().map(ChunkId::index), next);
+                            if let Some(id) = next {
+                                model.chunks.remove(&id);
+                                model.cursor = id as usize / 64;
+                            }
+                        }
+                        1 if capacity > 0 => {
+                            let id = u.int_in_range(0..=capacity - 1)?;
+                            if model.chunks.remove(&id) {
+                                free.take(ChunkId::new(id));
+                            } else {
+                                free.free(ChunkId::new(id));
+                                model.chunks.insert(id);
+                                model.cursor = id as usize / 64;
+                            }
+                        }
+                        _ => {
+                            let skip = *u.choose(&[
+                                None,
+                                Some(count),
+                                count.checked_sub(1),
+                                Some(count + 1),
+                            ])?;
+                            let preferred = u.arbitrary::<[u64; 3]>()?;
+                            let fallback = u.arbitrary::<[u64; 3]>()?;
+                            let accepted = u.arbitrary::<u8>()?;
+                            model.check_masked(
+                                &mut free,
+                                skip,
+                                &preferred[..u.choose_index(4)?],
+                                &fallback[..u.choose_index(4)?],
+                                |id| accepted & (1 << (id % 8)) != 0,
+                            );
+                        }
+                    }
+                    assert_eq!(free.free_count(), model.chunks.len() as u32);
+                    assert_eq!(free.is_closed(), model.closed);
+                    assert_eq!(free.cursor, model.cursor);
+                    let observed = (0..capacity).filter(|&id| free.is_free(ChunkId::new(id)));
+                    assert!(observed.eq(model.chunks.iter().copied()));
+                }
+            }
+            Ok(())
+        })
+        .size_min(1 << 16);
+    }
 
     #[test]
     #[should_panic(expected = "freed twice")]
