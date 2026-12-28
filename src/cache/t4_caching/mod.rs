@@ -6,7 +6,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use super::BLOCK_SIZE_U64;
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
 use super::ChunkId;
 use super::Sleep;
 #[cfg(unix)]
@@ -15,7 +19,11 @@ use super::cache_stores::{
     CacheStore, InProcessCacheStore, PlacementMaker, RoundEnd, RoundFetches, TierSettings,
 };
 use super::network::{Network, RangeReader};
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
 use super::policy::Tier;
 use super::policy::{
     FetchRuns, PlacementPolicy, RaceStragglers, ReadIntent, ReadPolicy, TierSizes,
@@ -626,12 +634,20 @@ impl Cache {
         .await
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
     fn check_at_rest(&self) -> Result<Vec<(Tier, ChunkId)>, String> {
         self.wait_until_at_rest(Duration::ZERO)
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
     fn wait_until_at_rest(&self, timeout: Duration) -> Result<Vec<(Tier, ChunkId)>, String> {
         match self.cache_store.local_cache() {
             Some(cache) => cache

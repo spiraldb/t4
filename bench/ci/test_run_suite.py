@@ -235,7 +235,7 @@ def make_full_v2_records(
             run_suite.expected_nvme_ids(smoke=smoke, include_competitors=include_competitors)
         ):
             val = 0.025 if rec_id.endswith("cpu_s_per_gb") else (65_000.0 if rec_id.endswith("p50_ns") else 10.0)
-            details = None
+            details: dict[str, Any] | None = None
             if rec_id.startswith("nvme/disk_restart/"):
                 case_name = rec_id.split("/")[2]
                 blocks, file_blocks = restart_geometry[case_name]
@@ -1644,20 +1644,29 @@ out.write_text(
             )
 
             seen_cmds: list[list[str]] = []
+            seen_envs: list[dict[str, str] | None] = []
 
-            def fake_subproc_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            def fake_subproc_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
                 seen_cmds.append(list(cmd))
+                seen_envs.append(kwargs.get("env"))
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-            with mock.patch.object(run_suite.subprocess, "run", side_effect=fake_subproc_run):
-                run_suite._run_cargo_build_json(repo, ["--bins"])
-                run_suite._run_cargo_build_json(repo, ["--benches"])
+            with mock.patch.dict(os.environ, {"RUSTFLAGS": "-C target-cpu=native"}, clear=False):
+                os.environ.pop("CARGO_ENCODED_RUSTFLAGS", None)
+                with mock.patch.object(run_suite.subprocess, "run", side_effect=fake_subproc_run):
+                    run_suite._run_cargo_build_json(repo, ["--bins"])
+                    run_suite._run_cargo_build_json(repo, ["--benches"])
             self.assertIn("--release", seen_cmds[0])
             self.assertNotIn("--config", seen_cmds[0])
+            self.assertIsNone(seen_envs[0])
             self.assertEqual(
                 seen_cmds[1][2:6],
                 ["--profile", "bench", "--config", "profile.bench.codegen-units=1"],
             )
+            assert seen_envs[1] is not None
+            self.assertIn("-C target-cpu=native", seen_envs[1]["RUSTFLAGS"])
+            self.assertIn("-align-all-functions=6", seen_envs[1]["RUSTFLAGS"])
+            self.assertIn("-align-all-nofallthru-blocks=6", seen_envs[1]["RUSTFLAGS"])
 
 
 class TestSetupMetalAndWorkflows(unittest.TestCase):

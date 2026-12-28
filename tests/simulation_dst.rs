@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream;
 use t4::policy::{Admit, FixedPlacementPolicy, RaceStragglers, ReadIntent};
-use t4::sim::{IoCompletionOrder, Simulation};
+use t4::sim::{IoCompletionOrder, SimRng, Simulation};
 use t4::{Error, PAGE_SIZE, RemoteByteStream, RemoteCache, RemoteResult, RemoteStorage};
 
 #[path = "simulation_dst/crash_recovery.rs"]
@@ -136,15 +136,16 @@ impl DstSeedRange {
     fn resolve_with_orders(default_seeds: &[u64]) -> Vec<(u64, IoCompletionOrder)> {
         Self::resolve(default_seeds)
             .into_iter()
-            .map(|seed| {
-                let order = if seed.is_multiple_of(4) {
-                    IoCompletionOrder::Lifo
-                } else {
-                    IoCompletionOrder::SeededRandom
-                };
-                (seed, order)
-            })
+            .map(|seed| (seed, Self::order(&mut SimRng::new(seed))))
             .collect()
+    }
+
+    fn order(rng: &mut SimRng) -> IoCompletionOrder {
+        [
+            IoCompletionOrder::Fifo,
+            IoCompletionOrder::Lifo,
+            IoCompletionOrder::SeededRandom,
+        ][rng.next_usize(3)]
     }
 
     fn announce(seed: u64) {
@@ -175,16 +176,8 @@ impl DstSeedRange {
 
 impl PatternBuilder {
     fn ops(seed: u64, count: usize) -> Vec<u8> {
-        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        (0..count)
-            .map(|_| {
-                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                let mut z = state;
-                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                ((z ^ (z >> 31)) & 0xFF) as u8
-            })
-            .collect()
+        let mut rng = SimRng::new(seed ^ 0x9e37_79b9_7f4a_7c15);
+        (0..count).map(|_| rng.next_u64() as u8).collect()
     }
 
     fn bytes(tag: u8, len: usize) -> Bytes {

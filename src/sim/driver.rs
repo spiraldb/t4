@@ -125,9 +125,9 @@ impl SimDriver {
                         unsafe { entry.execute_in_memory(file, None) }
                     }
                 };
-                if let Ok(n) = done {
-                    self.io.faults().record_chunk_write(n);
-                }
+                self.io
+                    .faults()
+                    .record_chunk_write(done.as_ref().copied().unwrap_or(0));
                 CompletionEvent::encode_io_result(done)
             }
         }

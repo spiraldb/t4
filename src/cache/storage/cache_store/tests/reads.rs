@@ -485,3 +485,43 @@ fn try_read_memory_single_block_is_zero_copy_and_releases_pin_on_drop() {
         cache.check_at_rest().unwrap();
     });
 }
+
+#[test]
+fn small_landed_slices_release_the_block_and_warm_hits_share_the_pool() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, _) = cache(2, 1);
+        let data = file_bytes(MIB);
+        let file = cache.resolve(b"slice", Some("v1"), MIB).unwrap();
+        let claim = cache.in_flight.claim(key(&file, 0), Admit::Disk).unwrap();
+        let landed = crate::cache::read_output::ReadOutput::copy_slice(0..MIB, &data).unwrap();
+        claim.landed(landed.clone());
+
+        let offset = 4095;
+        for len in [64, 65536, 65537] {
+            let range = offset..offset + len;
+            let read =
+                block_on(cache.read(&file, range.clone(), None, &FetchRuns::default())).unwrap();
+            let bytes = read.into_bytes().unwrap();
+            assert_eq!(bytes, data[range.start as usize..range.end as usize]);
+            assert_eq!(bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64, offset);
+            assert_eq!(
+                bytes.as_ptr() == landed[offset as usize..].as_ptr(),
+                len > 65536
+            );
+        }
+        drop(claim);
+
+        read_through(&cache, &file, &data, 0..MIB);
+        let chunk = memory_chunk(&cache, &file, 0);
+        let warm = cache
+            .try_read_memory(b"slice", "v1", MIB, offset..offset + 65536, None)
+            .unwrap();
+        assert_eq!(
+            warm.as_ptr() as usize,
+            cache.tiers.memory.chunk_addr(chunk) + offset as usize
+        );
+        assert_eq!(warm, data[offset as usize..offset as usize + 65536]);
+        drop(warm);
+        cache.check_at_rest().unwrap();
+    });
+}

@@ -6,7 +6,11 @@ use crate::cache::{BLOCK_SIZE, BlockKey, ChunkId};
 use crate::io::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
 #[derive(Debug)]
 pub(in crate::cache::storage) enum ChunkAtRestError {
     Held(ChunkId),
@@ -43,7 +47,11 @@ impl ChunkTable {
         self.free_chunks().free_count()
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
     pub(in crate::cache::storage) fn blocks_at_rest(
         &self,
     ) -> Result<Vec<Option<BlockKey>>, ChunkAtRestError> {
@@ -176,6 +184,17 @@ impl ChunkTable {
         self.slots
             .get(chunk.index() as usize)
             .is_some_and(|slot| slot.state.load(Ordering::Acquire) & Self::PUBLISHED != 0)
+    }
+
+    /// The caller holds a direct or shared pin, so the owner cannot change.
+    #[inline]
+    pub(in crate::cache::storage) fn has_published_block(
+        &self,
+        chunk: ChunkId,
+        block: BlockKey,
+    ) -> bool {
+        let slot = self.slot(chunk);
+        slot.state.load(Ordering::Acquire) & Self::PUBLISHED != 0 && slot.owner() == block
     }
 
     /// Initialized byte length of a currently pinned chunk.

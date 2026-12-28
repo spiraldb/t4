@@ -1389,15 +1389,27 @@ def render_summary_markdown(
     return "\n".join(lines)
 
 
+BENCH_ALIGN_RUSTFLAGS = (
+    "-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=6"
+)
+
+
 def _run_cargo_build_json(repo_root: Path, extra_args: list[str]) -> list[dict[str, Any]]:
+    use_bench_profile = "--benches" in extra_args
     profile_args = (
         ["--profile", "bench", "--config", "profile.bench.codegen-units=1"]
-        if "--benches" in extra_args
+        if use_bench_profile
         else ["--release"]
     )
+    env: dict[str, str] | None = None
+    if use_bench_profile and "CARGO_ENCODED_RUSTFLAGS" not in os.environ:
+        env = dict(os.environ)
+        existing = env.get("RUSTFLAGS", "").strip()
+        if "-align-all-functions=" not in existing:
+            env["RUSTFLAGS"] = f"{existing} {BENCH_ALIGN_RUSTFLAGS}".strip()
     cmd = ["cargo", "build", *profile_args, "--locked", "-p", "t4-bench", "--message-format=json-render-diagnostics", *extra_args]
     print(f"+ {' '.join(cmd)}", flush=True)
-    proc = subprocess.run(cmd, cwd=repo_root, stdout=subprocess.PIPE, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=repo_root, env=env, stdout=subprocess.PIPE, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"cargo build failed with exit code {proc.returncode}")
     artifacts: list[dict[str, Any]] = []

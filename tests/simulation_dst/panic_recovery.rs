@@ -291,7 +291,6 @@ impl PlacementPolicy for PanickingClockPolicy {
         self.plan.spill.load(Ordering::Relaxed) && self.clock.spill_to_disk_when_memory_full()
     }
 
-    #[cfg(feature = "__fuzz")]
     fn occupied_chunks_at_rest(&self, tier: Tier) -> Option<Vec<ChunkId>> {
         self.clock.occupied_chunks_at_rest(tier)
     }
@@ -306,7 +305,7 @@ struct PanicDstWorkload {
 impl PanicDstWorkload {
     fn new(seed: u64) -> Self {
         let sim = Simulation::manual(seed);
-        sim.set_completion_order(IoCompletionOrder::SeededRandom);
+        sim.set_completion_order(DstSeedRange::order(&mut SimRng::new(seed ^ 0x5ace)));
         Self {
             exec: LocalExecutor::new(sim.clone()),
             sim,
@@ -365,10 +364,7 @@ impl PanicDstWorkload {
 
     fn drain(&self, cache: &RemoteCache) {
         self.sim.run_until_idle();
-        #[cfg(feature = "__fuzz")]
         cache.check_at_rest().unwrap();
-        #[cfg(not(feature = "__fuzz"))]
-        let _ = cache;
     }
 
     fn verify_front_end_hook_panics(seed: u64) {
@@ -406,18 +402,20 @@ impl PanicDstWorkload {
         workload.exec.drive(cache.shutdown()).unwrap();
     }
 
-    fn run(seed: u64) {
-        let k = (seed % 4) as usize;
-        let non_zero_k = 1 + (seed % 3) as usize;
+    fn run(seed: u64) -> Option<usize> {
+        let mut rng = SimRng::new(seed);
+        let scenario = rng.next_usize(3);
+        let k = rng.next_usize(4);
+        let non_zero_k = 1 + rng.next_usize(3);
         let memory = Hook::Admit(Tier::Memory);
         let disk = Hook::Admit(Tier::Disk);
-        if seed.is_multiple_of(4) {
+        if rng.next_usize(4) == 0 {
             Self::verify_front_end_hook_panics(seed);
         }
-        if seed.is_multiple_of(2) {
+        if scenario == 0 {
             let workload = Self::new(seed);
             // Each miss after the first 32 selects two victims. The third miss must restore both.
-            let (cache, plan) = workload.open(memory, 32, 1 + usize::from(seed.is_multiple_of(4)));
+            let (cache, plan) = workload.open(memory, 32, 1 + rng.next_usize(2));
             workload.read(&cache, 0..34);
             Self::expect_panic(memory, || workload.read(&cache, 34..35));
             assert_eq!(plan.calls.load(Ordering::Relaxed), 34);
@@ -445,9 +443,9 @@ impl PanicDstWorkload {
             Self::expect_panic(memory, || workload.read(&cache, non_zero_k..non_zero_k + 1));
             workload.drain(&cache);
             workload.exec.drive(cache.shutdown()).unwrap();
-            return;
+            return None;
         }
-        let writer_fault = if seed % 4 == 1 {
+        let writer_fault = if scenario == 1 {
             (disk, k, 36)
         } else {
             (Hook::DiskPick, 0, 41)
@@ -545,15 +543,25 @@ impl PanicDstWorkload {
                 workload.read(&reopened, 0..4);
                 assert_eq!(workload.store.gets(), 4);
                 workload.drain(&reopened);
+                return Some(k);
             }
         }
+        None
     }
 }
 
 #[test]
 fn seeded_policy_unwind_preserves_clock_and_log() {
-    for seed in DstSeedRange::resolve(&[1, 2, 3, 4]) {
+    let defaults = [1, 2, 3, 4, 8, 33, 42];
+    let seeds = DstSeedRange::resolve(&defaults);
+    let mut live_skips = [false; 4];
+    for &seed in &seeds {
         DstSeedRange::announce(seed);
-        PanicDstWorkload::run(seed);
+        if let Some(skip) = PanicDstWorkload::run(seed) {
+            live_skips[skip] = true;
+        }
+    }
+    if seeds == defaults {
+        assert_eq!(live_skips, [true; 4]);
     }
 }

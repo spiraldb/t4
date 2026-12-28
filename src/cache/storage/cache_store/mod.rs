@@ -25,7 +25,11 @@ use crate::io::sync::atomic::{AtomicBool, Ordering};
 use crate::io::sync::{Arc, Mutex};
 use disk_writer::{DiskTier, DiskWriter};
 
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
 mod at_rest;
 #[cfg(all(test, feature = "shuttle"))]
 pub(in crate::cache) use at_rest::AtRestError;
@@ -71,7 +75,12 @@ struct Tiers {
 }
 
 impl ObjectCache {
-    #[cfg(any(all(unix, test), all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(unix, test),
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
     pub(in crate::cache) fn wait_for_disk_writes(&self) {
         if let Some(disk) = &self.tiers.disk {
             disk.wait_for_idle();

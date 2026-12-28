@@ -553,7 +553,7 @@ impl PathTable {
         found
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<(), String> {
         let mut expected = Vec::new();
         self.paths

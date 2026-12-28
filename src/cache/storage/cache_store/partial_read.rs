@@ -81,6 +81,8 @@ pub(in crate::cache) struct PartialRead {
 }
 
 impl PartialRead {
+    const SMALL_COLD_COPY_MAX: usize = 64 * 1024;
+
     pub(super) fn deferred(version: FileVersion, asked: Range<u64>) -> Self {
         let destination = if asked.is_empty() {
             ReadDestination::Ready {
@@ -334,14 +336,15 @@ impl PartialRead {
         Ok(())
     }
 
-    /// A landed block's `Bytes` starts at a page boundary, so slicing it preserves 4 KiB
-    /// offset alignment without copying.
+    /// Copy small slices so callers cannot retain a large block outside the pin budget.
     pub(super) fn place_landed(&mut self, block: &PlannedBlock, chunk: Bytes) -> Result<()> {
         let wanted = block.window().bytes();
         let at = block.object_range().start + u64::from(wanted.start);
         let end = block.object_range().start + u64::from(wanted.end);
         let slice = wanted.start as usize..wanted.end as usize;
-        if self.covers_deferred(at..end) {
+        let small_slice =
+            slice.len() <= Self::SMALL_COLD_COPY_MAX && chunk.len() > Self::SMALL_COLD_COPY_MAX;
+        if !small_slice && self.covers_deferred(at..end) {
             debug_assert!((chunk.as_ptr() as usize).is_multiple_of(crate::PAGE_SIZE));
             self.destination = ReadDestination::Ready {
                 asked: at..end,
