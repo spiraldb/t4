@@ -2,7 +2,7 @@
 use vstd::prelude::*;
 
 use crate::cache::{BlockKey, ChunkId};
-use crate::io::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::io::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[cfg_attr(verus_only, verus_verify)]
 const STRIPE_ENABLED: u32 = 1 << 31;
@@ -206,7 +206,7 @@ impl ReaderStripe {
 struct ChunkCtrl {
     phase: AtomicU32,
     pending_drains: AtomicU32,
-    enabled_mask: AtomicU32,
+    enabled_mask: AtomicU64,
     token_owners: AtomicU32,
     warmed: AtomicBool,
 }
@@ -221,7 +221,7 @@ impl ChunkCtrl {
         Self {
             phase: AtomicU32::new(Self::UNSTRIPED),
             pending_drains: AtomicU32::new(0),
-            enabled_mask: AtomicU32::new(0),
+            enabled_mask: AtomicU64::new(0),
             token_owners: AtomicU32::new(0),
             warmed: AtomicBool::new(false),
         }
@@ -269,9 +269,10 @@ impl Drop for CallerPins {
 impl CallerPins {
     #[cfg(all(loom, test))]
     pub(super) const STRIPE_COUNT: usize = 2;
-    // Prime Mersenne count <= 32 so every power-of-two stack stride >= 512 KiB is coprime.
+    // Largest prime <= 64 so 2^k stack strides >= 1 MiB are coprime and an 8 MiB main stack
+    // plus fifteen 2 MiB worker stacks (~39 MiB span) never wraps onto the main thread's stripe.
     #[cfg(not(all(loom, test)))]
-    pub(super) const STRIPE_COUNT: usize = 31;
+    pub(super) const STRIPE_COUNT: usize = 61;
     pub(super) const UNSTRIPED_SLICE: u8 = u8::MAX;
 
     pub(super) fn new(chunk_count: u32) -> Self {
@@ -325,8 +326,8 @@ impl CallerPins {
     #[cfg(not(all(loom, test)))]
     #[inline]
     fn stripe_for_stack(sp: usize) -> usize {
-        // 512 KiB regions keep small frames on one stripe; mod 31 avoids 2^k stride collisions.
-        (sp >> 19) % Self::STRIPE_COUNT
+        // 1 MiB regions keep deep frames on one stripe; mod 61 avoids 2^k and main+15x2MiB wraps.
+        (sp >> 20) % Self::STRIPE_COUNT
     }
 
     #[cfg(test)]
@@ -558,7 +559,7 @@ impl CallerPins {
         if self.limit == 0 {
             return PromoteOutcome::Exhausted;
         }
-        let bit = 1u32 << stripe_idx;
+        let bit = 1u64 << stripe_idx;
         let ctrl = &self.ctrls[chunk.index() as usize];
         loop {
             match ctrl.phase.load(Ordering::Acquire) {
@@ -893,7 +894,7 @@ impl CallerPins {
     }
 }
 
-const _: () = assert!(CallerPins::STRIPE_COUNT <= u32::BITS as usize);
+const _: () = assert!(CallerPins::STRIPE_COUNT <= u64::BITS as usize);
 const _: () = assert!(CallerPins::STRIPE_COUNT < CallerPins::UNSTRIPED_SLICE as usize);
 
 #[cfg(all(loom, test, not(feature = "shuttle")))]
