@@ -2,6 +2,7 @@
 //!
 //! - `spillover-scan`: scans larger than RAM with default `ClockPolicy`, verifying 0 refetches on
 //!   pass 2 (issue #79) while exercising real multi-drive NVMe `io_uring` + `O_DIRECT`.
+//! - `clock-hot-scan`: second disk hits promote a hot set while a scan touches each cold block once.
 //! - `cold-bypass`: sparse 4 KiB cold point reads with `ClockPolicy::with_bypass_below` vs default
 //!   1 MiB widening, verifying exact byte transfer and zero cache pollution (issue #78).
 //! - `cold-tail`: cold footer reads on `.parquet` and `.vortex` files with default `FetchRuns`,
@@ -21,16 +22,19 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use t4::policy::{FetchRuns, RaceStragglers};
+use t4::policy::{Admit, FetchRuns, FixedPlacementPolicy, RaceStragglers};
 use t4::{FileHandle, T4Caching};
 use t4_bench::Error;
-use t4_bench::host_counters::{HostCounters, HostProbe, PageCache};
+#[cfg(test)]
+use t4_bench::host_counters::HostProbe;
+use t4_bench::host_counters::{PageCache, ProcessCpuClock};
 use t4_bench::request_cost::{CountedStore, RequestCounter, RequestCounts};
 use t4_bench::synthetic_objects::SyntheticObjects;
 
@@ -61,6 +65,7 @@ const POINT_BYTES: u64 = 4 << 10;
 enum ScenarioFilter {
     All,
     SpilloverScan,
+    ClockHotScan,
     ColdBypass,
     ColdTail,
     SimulatedNetwork,
@@ -441,36 +446,64 @@ impl CaseResult {
 
 struct MeasurementWindow<'a> {
     counter: &'a RequestCounter,
-    probe: HostProbe,
     counts_before: RequestCounts,
-    counters_before: Option<HostCounters>,
+    cpu_before: Duration,
     started: Instant,
 }
 
 impl<'a> MeasurementWindow<'a> {
-    fn start(counter: &'a RequestCounter, dirs: &[PathBuf]) -> Result<Self, Error> {
-        let probe = HostProbe::new(dirs)?;
-        let counts_before = counter.counts();
-        let counters_before = probe.sample();
+    fn start(counter: &'a RequestCounter, _dirs: &[PathBuf]) -> Result<Self, Error> {
         Ok(Self {
             counter,
-            probe,
-            counts_before,
-            counters_before,
+            counts_before: counter.counts(),
+            cpu_before: ProcessCpuClock::sample(),
             started: Instant::now(),
         })
     }
 
-    fn finish(self) -> (Duration, RequestCounts, Option<f64>) {
+    fn elapsed(&self) -> (Duration, Duration) {
         let elapsed = self.started.elapsed();
+        let cpu = ProcessCpuClock::sample().saturating_sub(self.cpu_before);
+        (elapsed, cpu)
+    }
+
+    fn finish(self) -> (Duration, RequestCounts, Option<f64>) {
+        let (elapsed, cpu) = self.elapsed();
         let counts = self.counter.counts().since(&self.counts_before);
-        let cpu = self
-            .probe
-            .sample()
-            .zip(self.counters_before)
-            .map(|(a, b)| a.since(&b))
-            .map(|c| (c.user_cpu_ms() + c.system_cpu_ms()) as f64 / 1e3);
-        (elapsed, counts, cpu)
+        (elapsed, counts, Some(cpu.as_secs_f64()))
+    }
+}
+
+struct PassRead {
+    handle: FileHandle,
+    range: Range<u64>,
+    output: OnceLock<Bytes>,
+}
+
+impl PassRead {
+    fn new(handle: &FileHandle, range: Range<u64>) -> Self {
+        Self {
+            handle: handle.clone(),
+            range,
+            output: OnceLock::new(),
+        }
+    }
+
+    async fn read(&self) -> Result<u64, Error> {
+        let start = Instant::now();
+        let bytes = self.handle.read(self.range.clone(), None).await?;
+        let elapsed = start.elapsed();
+        self.output.set(bytes).expect("one worker per read");
+        Ok(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX).max(1))
+    }
+
+    fn verify(&self, objects: &SyntheticObjects) -> Result<(), Error> {
+        ReadBatch::verify_block(
+            objects,
+            &self.handle.meta().location,
+            self.range.clone(),
+            self.output.get().expect("all workers finished"),
+        )
     }
 }
 
@@ -526,6 +559,12 @@ impl<'a> WorkloadRunner<'a> {
         if scenario.includes(ScenarioFilter::SpilloverScan) {
             entries.extend(Self::spillover_paths(config));
         }
+        if scenario.includes(ScenarioFilter::ClockHotScan) {
+            entries.push((
+                Path::from("clock.vortex"),
+                2 * config.spillover_ram_mib * BLOCK_BYTES,
+            ));
+        }
         if scenario.includes(ScenarioFilter::ColdBypass) {
             let max_blocks = (config.bypass_warmup_reads + config.bypass_reads_per_fixture)
                 .max(config.widen_warmup_reads + config.widen_reads);
@@ -567,12 +606,123 @@ impl<'a> WorkloadRunner<'a> {
         &self,
         cache: &T4Caching,
         paths: &[Path],
-    ) -> Result<Arc<Vec<FileHandle>>, Error> {
+    ) -> Result<Vec<FileHandle>, Error> {
         let mut handles = Vec::with_capacity(paths.len());
         for path in paths {
             handles.push(cache.open_listed(self.objects.head(path).await?));
         }
-        Ok(Arc::new(handles))
+        Ok(handles)
+    }
+
+    /// Keep at most 1 GiB of actual outputs per batch, as in `cold_reads`.
+    /// Both clocks stop before byte checks and buffer release.
+    async fn measure_pass(
+        &self,
+        name: &'static str,
+        counter: &RequestCounter,
+        in_flight: usize,
+        reads: impl Iterator<Item = PassRead>,
+    ) -> Result<CaseResult, Error> {
+        let mut reads = reads.peekable();
+        let before = counter.counts();
+        let mut elapsed = Duration::ZERO;
+        let mut cpu = Duration::ZERO;
+        let mut latencies = Vec::new();
+        let mut asked = 0;
+        while reads.peek().is_some() {
+            let batch = Arc::new(reads.by_ref().take(1024).collect::<Vec<_>>());
+            let work = Arc::clone(&batch);
+            let window = MeasurementWindow::start(counter, &[])?;
+            let times = ReadBatch::run_indexed(0..batch.len(), in_flight, move |index| {
+                let work = Arc::clone(&work);
+                async move { work[index].read().await }
+            })
+            .await?;
+            let (wall_time, cpu_time) = window.elapsed();
+            elapsed += wall_time;
+            cpu += cpu_time;
+            latencies.extend(times);
+            for read in batch.iter() {
+                read.verify(&self.objects)?;
+                asked += read.range.end - read.range.start;
+            }
+        }
+        let counts = counter.counts().since(&before);
+        Ok(CaseResult::from_latencies(
+            name,
+            latencies.len() as u64,
+            asked,
+            counts.get_bytes(),
+            counts.gets(),
+            elapsed,
+            latencies,
+            Some(cpu.as_secs_f64()),
+        ))
+    }
+
+    async fn run_clock_hot_scan(&self) -> Result<CaseResult, Error> {
+        let ram = self.config.spillover_ram_mib;
+        let blocks = 2 * ram;
+        let hot = ram / 4;
+        let dir = &self.config.dirs[0];
+        let disk = dir.join("t4-clock.cache");
+        let log = dir.join("t4-clock.log");
+        let scoped = ScopedCacheFiles::prepare(
+            self.config,
+            vec![disk.clone(), log.clone(), dir.join("t4-clock.log.tmp")],
+        )?;
+        let counter = Arc::new(RequestCounter::default());
+        let store = Arc::new(CountedStore::new(self.objects.clone(), counter.clone()));
+        let builder = || {
+            T4Caching::builder(store.clone())
+                .with_memory_capacity(ram * BLOCK_BYTES)
+                .with_disk_file(&disk, (blocks + 8) * BLOCK_BYTES)
+                .with_direct_io(self.config.direct_io)
+                .with_log_file(&log)
+        };
+        let meta = self.objects.head(&Path::from("clock.vortex")).await?;
+        let range = |block| block * BLOCK_BYTES..(block + 1) * BLOCK_BYTES;
+
+        // Reopen with default CLOCK so no pending writes or memory hits can prime the scan.
+        {
+            let seed = builder()
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .build()?;
+            let file = seed.open_listed(meta.clone());
+            for block in 0..blocks {
+                file.read(range(block), None).await?;
+            }
+            seed.shutdown().await?;
+        }
+        let cache = builder().build()?;
+        let file = cache.open_listed(meta);
+        // Prime the hot set and one extra block. The scan visits that extra block
+        // exactly once, so its final residency proves promotion on hit two.
+        for block in 0..=hot {
+            let bytes = file.read(range(block), None).await?;
+            ReadBatch::verify_block(&self.objects, &file.meta().location, range(block), &bytes)?;
+            if file.try_read_memory(range(block)).is_some() {
+                return Err("CLOCK promoted a block on its first hit".into());
+            }
+        }
+        // One worker fixes the order. The first hot cycle measures second-hit promotions.
+        let reads = (hot..blocks)
+            .flat_map(|cold| [cold % hot, cold])
+            .map(|block| PassRead::new(&file, range(block)));
+        let result = self
+            .measure_pass("clock_hot_scan", &counter, 1, reads)
+            .await?;
+        if result.source_gets != 0 {
+            return Err("CLOCK scan refetched a disk block".into());
+        }
+        for block in 0..blocks {
+            if file.try_read_memory(range(block)).is_some() != (block <= hot) {
+                return Err(format!("unexpected CLOCK residency for block {block}").into());
+            }
+        }
+        drop(file);
+        drop(cache);
+        scoped.finish(Ok(result))
     }
 
     async fn run_spillover_scan(&self) -> Result<Vec<CaseResult>, Error> {
@@ -610,44 +760,21 @@ impl<'a> WorkloadRunner<'a> {
                 if pass_idx == 1 && !self.config.keep_page_cache {
                     PageCache::drop_all()?;
                 }
-                let window = MeasurementWindow::start(&counter, &self.config.dirs)?;
-                let (h, obj) = (Arc::clone(&handles), Arc::clone(&self.objects));
-                let latencies = ReadBatch::run_indexed(
-                    0..total,
-                    self.config.spillover_in_flight,
-                    move |block| {
-                        let (h, obj) = (Arc::clone(&h), Arc::clone(&obj));
-                        async move {
-                            let handle = &h[block / file_blocks];
-                            let start = (block % file_blocks) as u64 * BLOCK_BYTES;
-                            let range = start..start + BLOCK_BYTES;
-                            ReadBatch::timed_read(
-                                &obj,
-                                &handle.meta().location,
-                                range.clone(),
-                                handle.read(range, None),
-                            )
-                            .await
-                        }
-                    },
-                )
-                .await?;
-                let (elapsed, counts, cpu) = window.finish();
-                if pass_idx == 1 && counts.gets() != 0 {
-                    return Err(
-                        format!("spillover_scan pass 2 issued {} GETs", counts.gets()).into(),
-                    );
+                let reads = (0..total).map(|block| {
+                    let start = (block % file_blocks) as u64 * BLOCK_BYTES;
+                    PassRead::new(&handles[block / file_blocks], start..start + BLOCK_BYTES)
+                });
+                let result = self
+                    .measure_pass(name, &counter, self.config.spillover_in_flight, reads)
+                    .await?;
+                if pass_idx == 1 && result.source_gets != 0 {
+                    return Err(format!(
+                        "spillover_scan pass 2 issued {} GETs",
+                        result.source_gets
+                    )
+                    .into());
                 }
-                results.push(CaseResult::from_latencies(
-                    name,
-                    self.config.spillover_blocks,
-                    self.config.spillover_blocks * BLOCK_BYTES,
-                    counts.get_bytes(),
-                    counts.gets(),
-                    elapsed,
-                    latencies,
-                    cpu,
-                ));
+                results.push(result);
             }
             Ok(results)
         }
@@ -677,60 +804,60 @@ impl<'a> WorkloadRunner<'a> {
         let tail_range = Self::TAIL_FILE_SIZE - POINT_BYTES..Self::TAIL_FILE_SIZE;
 
         let run_batch = |indices: Range<usize>| {
-            let (h, obj, r) = (
-                Arc::clone(&handles),
-                Arc::clone(&self.objects),
-                tail_range.clone(),
-            );
-            ReadBatch::run_indexed(indices, self.config.tail_in_flight, move |idx| {
-                let (h, obj, r) = (Arc::clone(&h), Arc::clone(&obj), r.clone());
-                async move {
-                    ReadBatch::timed_read(
-                        &obj,
-                        &h[idx].meta().location,
-                        r.clone(),
-                        h[idx].read(r, None),
-                    )
-                    .await
-                }
-            })
+            let reads = indices.map(|idx| PassRead::new(&handles[idx], tail_range.clone()));
+            self.measure_pass(
+                "cold_tail_default_4k",
+                &counter,
+                self.config.tail_in_flight,
+                reads,
+            )
         };
 
         let measured: Result<Vec<CaseResult>, Error> = async {
-            if warmup > 0 {
-                let wb = counter.counts();
-                run_batch(0..warmup).await?;
-                if counter.counts().since(&wb).gets() != self.config.tail_warmup_files {
-                    return Err("cold_tail_reads warmup expected 1 GET/file".into());
-                }
+            if warmup > 0
+                && run_batch(0..warmup).await?.source_gets != self.config.tail_warmup_files
+            {
+                return Err("cold_tail_reads warmup expected 1 GET/file".into());
             }
-            let window = MeasurementWindow::start(&counter, &[])?;
-            let latencies = run_batch(warmup..handles.len()).await?;
-            let (elapsed, counts, cpu) = window.finish();
-            if counts.gets() != self.config.tail_files {
+            let result = run_batch(warmup..handles.len()).await?;
+            if result.source_gets != self.config.tail_files {
                 return Err(format!(
                     "cold_tail_reads expected {} GETs, got {}",
-                    self.config.tail_files,
-                    counts.gets()
+                    self.config.tail_files, result.source_gets
                 )
                 .into());
             }
-            Ok(vec![CaseResult::from_latencies(
-                "cold_tail_default_4k",
-                self.config.tail_files,
-                self.config.tail_files * POINT_BYTES,
-                counts.get_bytes(),
-                counts.gets(),
-                elapsed,
-                latencies,
-                cpu,
-            )])
+            Ok(vec![result])
         }
         .await;
         drop(handles);
         drop(cache);
         scoped.finish(measured)
     }
+}
+
+#[tokio::test]
+async fn clock_scan_promotes_on_hit_two_without_refetches() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = Args::parse_from([
+        "tier_workload",
+        "--scenario",
+        "clock-hot-scan",
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "--smoke",
+        "--no-direct-io",
+    ]);
+    let config = WorkloadConfig::from_args(&args);
+    let result = WorkloadRunner::new(&config, args.scenario)
+        .run_clock_hot_scan()
+        .await
+        .unwrap();
+    assert_eq!(result.ops, 28);
+    assert_eq!(result.asked_bytes, result.ops * BLOCK_BYTES);
+    assert_eq!((result.source_gets, result.fetched_bytes), (0, 0));
+    assert!(result.cpu_seconds.unwrap() > 0.0);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
 
 struct ReportWriter;
@@ -772,6 +899,9 @@ async fn main() -> Result<(), Error> {
     let mut results = Vec::new();
     if args.scenario.includes(ScenarioFilter::SpilloverScan) {
         results.extend(runner.run_spillover_scan().await?);
+    }
+    if args.scenario.includes(ScenarioFilter::ClockHotScan) {
+        results.push(runner.run_clock_hot_scan().await?);
     }
     if args.scenario.includes(ScenarioFilter::ColdBypass) {
         results.extend(runner.run_cold_bypass().await?);

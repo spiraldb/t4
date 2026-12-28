@@ -1,6 +1,6 @@
 //! One file, hot in three caches in this process: an unshared one, and a shared one's owner and
 //! its client, built on the owner's file (plus a disk-resident shared owner served to its client).
-//! The file leaves the store, so a read the cache didn't serve fails rather than times the store.
+//! Warm fixtures remove the source file. The cold client reads each source block once.
 
 use std::cell::Cell;
 use std::io::Write;
@@ -16,6 +16,7 @@ use pollster::block_on;
 use t4::policy::{Admit, FixedPlacementPolicy};
 use t4::{FileHandle, T4Caching, T4CachingBuilder};
 use t4_bench::fixture_pool::{FixturePool, RoundLifecycle};
+use t4_bench::synthetic_objects::SyntheticObjects;
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
@@ -33,7 +34,8 @@ const FILE_BYTES: u64 = 4 << 20;
 const WARM_DISK_BLOCKS: u64 = 24;
 const WARM_DISK_BYTES: u64 = WARM_DISK_BLOCKS << 20;
 
-const READ_BYTES: [u64; 2] = [4 << 10, 1 << 20];
+const BLOCK_BYTES: u64 = 1 << 20;
+const READ_BYTES: [u64; 2] = [4 << 10, BLOCK_BYTES];
 /// Unshared and owner reads use 16 fixtures for eight rounds each to vary cache placement.
 const HOT_RAM_FIXTURES: usize = 16;
 const HOT_RAM_CAPACITY_BYTES: u64 = 16 << 20;
@@ -166,7 +168,7 @@ struct WarmDiskFile {
 impl RoundLifecycle for WarmDiskFile {}
 
 impl WarmDiskFile {
-    fn new(data: &Bytes, len: u64) -> Self {
+    fn new(data: &Bytes) -> Self {
         let dir = BenchCache::create();
         let store = Arc::new(InMemory::new());
         let path = Path::from("warm-disk");
@@ -199,7 +201,7 @@ impl WarmDiskFile {
         };
         // Verify every disk block hits cleanly with the backing store deleted before timing begins.
         for _ in 0..WARM_DISK_BLOCKS {
-            disk.read(len);
+            disk.read(BLOCK_BYTES);
         }
         disk
     }
@@ -261,7 +263,8 @@ fn owner_reads_hot(bencher: Bencher, len: u64) {
 }
 
 #[divan::bench(
-    args = READ_BYTES,
+    // Linux punches spans of at least 2 MiB when the client returns them.
+    args = [4 << 10, BLOCK_BYTES, 2 * BLOCK_BYTES],
     sample_count = CLIENT_HOT_SAMPLE_COUNT,
     sample_size = CLIENT_HOT_SAMPLE_SIZE,
 )]
@@ -292,8 +295,65 @@ fn client_reads_hot_contended(bencher: Bencher, len: u64) {
 #[divan::bench(args = READ_BYTES, sample_size = WARM_DISK_SAMPLE_SIZE)]
 fn client_reads_warm_disk(bencher: Bencher, len: u64) {
     let payload = HotFile::pattern_bytes(WARM_DISK_BYTES);
-    let pool = FixturePool::pooled(4, || WarmDiskFile::new(&payload, len));
+    let pool = FixturePool::pooled(4, || WarmDiskFile::new(&payload));
     bencher
         .with_inputs(|| pool.acquire())
         .bench_local_refs(|lease| lease.fixture().read(len));
+}
+
+/// A fresh block forces a client GET and `LandStaged` on the owner.
+#[divan::bench(sample_count = 64, sample_size = 1)]
+fn client_reads_cold_staged(bencher: Bencher) {
+    let dir = BenchCache::create();
+    let path = Path::from("cold");
+    let store = Arc::new(SyntheticObjects::new([(path.clone(), 16 << 30)]));
+    let meta = block_on(store.head(&path)).unwrap();
+    let file = dir.path().join("cold.cache");
+    // Only the client has the source. Keep the full sample in RAM to exclude disk spills.
+    let shared = |source: Arc<dyn ObjectStore>| {
+        BenchCache::build(
+            T4Caching::builder(source)
+                .with_memory_capacity(64 * BLOCK_BYTES)
+                .with_disk_file(&file, HOT_RAM_CAPACITY_BYTES)
+                .with_multiprocess_sharing(),
+        )
+    };
+    let owner = shared(Arc::new(InMemory::new()));
+    let client = shared(store.clone());
+    let handle = client.open_listed(meta.clone());
+    let next = Cell::new(0);
+    bencher
+        .with_inputs(|| {
+            let start = next.get();
+            next.set(start + BLOCK_BYTES);
+            start..start + BLOCK_BYTES
+        })
+        .bench_local_refs(|range| {
+            let bytes = block_on(handle.read(range.clone(), None)).unwrap();
+            assert_eq!(bytes.len() as u64, BLOCK_BYTES);
+            divan::black_box(bytes);
+        });
+    let last = next.get() - BLOCK_BYTES..next.get();
+    let landed = owner
+        .open_listed(meta)
+        .try_read_memory(last.clone())
+        .unwrap();
+    assert!(store.matches_range(&path, last, &landed, true));
+}
+
+/// Retain seven eighths of the 1 GiB client region. Each new output must detach
+/// so the next read can reuse the transport reserve.
+#[divan::bench(sample_count = 64, sample_size = 4)]
+fn client_reads_hot_retained(bencher: Bencher) {
+    let payload = HotFile::pattern_bytes(FILE_BYTES);
+    let hot = HotFile::with_payload(&payload);
+    let client = &hot.through_client;
+    const RETAINED_BYTES: u64 = (1 << 30) * 7 / 8;
+    let held: Vec<_> = (0..RETAINED_BYTES / FILE_BYTES)
+        .map(|_| block_on(client.read(0..FILE_BYTES, None)).unwrap())
+        .collect();
+    bencher.bench_local(|| HotFile::read(client, BLOCK_BYTES));
+    for bytes in held {
+        assert_eq!(bytes, payload);
+    }
 }

@@ -216,6 +216,7 @@ def make_full_v2_records(
         for wl_case in (
             "spillover_scan_pass1_cold",
             "spillover_scan_pass2_warm",
+            "clock_hot_scan",
             "cold_point_4k_bypass",
             "cold_point_4k_widen",
             "cold_tail_default_4k",
@@ -352,8 +353,45 @@ print("╰─ known_files_lookup_64k")
         with self.assertRaisesRegex(ValueError, "full_pool_try_read_memory_hit"):
             run_suite.compare_payloads(head, base)
 
+    def test_schema_four_baseline_and_current_gates(self) -> None:
+        current = make_full_v2_records()
+        added = run_suite.SCHEMA_V5_ADDED_IDS
+        previous = [r for r in current if r["id"] not in added | {"workloads/clock_hot_scan/p99_ns"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            write_executable(target / "bench-cache_paths", f"""#!{sys.executable}
+print("├─ full_pool_try_read_memory_hit")
+print("╰─ known_files_lookup_64k")
+""")
+            self.assertEqual(run_suite.detect_target_schema_version(target, previous), 4)
+        base = make_results_payload("old", previous, suite="all", workload_schema_version=4)
+        head = make_results_payload("new", current, suite="all")
+        summary, _ = run_suite.compare_payloads(base, head)
+        self.assertEqual(summary["new"], 8)
+        self.assertEqual(summary["missing"], 0)
+        with self.assertRaisesRegex(ValueError, "clock_hot_scan"):
+            run_suite.compare_payloads(head, base)
+        slower = [
+            dict(r, value=r["value"] * (0.5 if r["higher_is_better"] else 2))
+            if r["id"] in added else r for r in current
+        ]
+        summary, _ = run_suite.compare_payloads(head, make_results_payload("slow", slower, suite="all"))
+        self.assertEqual(summary["regressions"], 7)
+
+    def test_clock_scan_rejects_source_fetches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tier.json"
+            row = wl_row("clock_hot_scan", source_gets=0, fetched_bytes=0)
+            path.write_text(json.dumps([row]))
+            records = run_suite.parse_tier_workload_json(path)
+            self.assertEqual(records[0]["id"], "workloads/clock_hot_scan/gb_per_s")
+            for key in ("source_gets", "fetched_bytes"):
+                path.write_text(json.dumps([{**row, key: 1}]))
+                with self.assertRaisesRegex(ValueError, "zero source"):
+                    run_suite.parse_tier_workload_json(path)
+
     def test_independent_expected_sets_match_current_schema(self) -> None:
-        self.assertEqual(run_suite.WORKLOAD_SCHEMA_VERSION, 4)
+        self.assertEqual(run_suite.WORKLOAD_SCHEMA_VERSION, 5)
         self.assertEqual(
             run_suite.EXPECTED_MICRO_IDS_BY_BENCH["cache_paths"],
             FE898A0_CACHE_PATHS_IDS
@@ -365,6 +403,9 @@ print("╰─ known_files_lookup_64k")
                 "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=1",
                 "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=16",
                 "micro/cache_paths/known_files_lookup_64k",
+                "micro/cache_paths/known_files_open_64k",
+                "micro/cache_paths/object_store_trait_get_range_warm/4096",
+                "micro/cache_paths/object_store_trait_get_range_warm/1048576",
                 "micro/cache_paths/object_store_get_ranges_warm",
             },
         )
@@ -374,6 +415,9 @@ print("╰─ known_files_lookup_64k")
             | {
                 "micro/shared_reads/client_reads_warm_disk/4096",
                 "micro/shared_reads/client_reads_warm_disk/1048576",
+                "micro/shared_reads/client_reads_cold_staged",
+                "micro/shared_reads/client_reads_hot/2097152",
+                "micro/shared_reads/client_reads_hot_retained",
             },
         )
         expected_retired = {
@@ -706,6 +750,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                 f"micro/cache_paths/remote_immutable_warm_ram_read/{size}",
                 f"micro/cache_paths/contended_warm_ram_read/{size}/t=1",
                 f"micro/cache_paths/object_store_get_range_warm/{size}",
+                f"micro/cache_paths/object_store_trait_get_range_warm/{size}",
                 f"micro/shared_reads/owner_reads_hot/{size}",
                 f"micro/shared_reads/unshared_reads_hot/{size}",
             })
@@ -718,9 +763,9 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertTrue(run_suite.SINGLE_BLOCK_WARM_RAM_6PCT_IDS.isdisjoint(run_suite.SINGLE_BLOCK_TRY_READ_8PCT_IDS))
         records = make_full_v2_records()
         _, summary, _ = run_cli_compare(records, records)
-        self.assertEqual((summary["gated_compared"], summary["informational"]), (79, 15))
+        self.assertEqual((summary["gated_compared"], summary["informational"]), (86, 16))
         gates = {row["id"]: row["threshold_pct"] for row in summary["comparisons"]}
-        self.assertEqual(Counter(gates.values()), {6: 15, 8: 14, 10: 50, None: 15})
+        self.assertEqual(Counter(gates.values()), {6: 17, 8: 14, 10: 55, None: 16})
         self.assertEqual({key for key, gate in gates.items() if gate == 6}, warm)
         self.assertEqual({key for key, gate in gates.items() if gate == 8}, hits)
 
@@ -847,8 +892,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(summary["regressions"], 0)
         self.assertEqual(summary["missing"], 0)
         self.assertEqual(summary["retired"], 16)
-        # 8 new cache_paths + 2 new shared_reads + 2 new cpu_s_per_gb + 4 new QD=1 nvme + 4 lazy churn records.
-        self.assertEqual(summary["new"], 20)
+        # 11 cache paths, 5 shared reads, 6 NVMe metrics, 4 lazy churn metrics and 2 CLOCK metrics.
+        self.assertEqual(summary["new"], 28)
         self.assertGreater(summary["gated_compared"], 50)
         self.assertIn("16 retired", md)
         self.assertIn("➖", md)

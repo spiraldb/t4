@@ -32,7 +32,7 @@ except ImportError:
     resource = None  # type: ignore[assignment]
 
 
-WORKLOAD_SCHEMA_VERSION = 4
+WORKLOAD_SCHEMA_VERSION = 5
 TIME_UNIT_TO_NS = {"ns": 1.0, "µs": 1_000.0, "us": 1_000.0, "ms": 1_000_000.0, "s": 1_000_000_000.0}
 
 
@@ -75,6 +75,8 @@ SINGLE_BLOCK_WARM_RAM_6PCT_IDS = frozenset({
     "micro/cache_paths/contended_warm_ram_read/1048576/t=1",
     "micro/cache_paths/object_store_get_range_warm/4096",
     "micro/cache_paths/object_store_get_range_warm/1048576",
+    "micro/cache_paths/object_store_trait_get_range_warm/4096",
+    "micro/cache_paths/object_store_trait_get_range_warm/1048576",
     "micro/shared_reads/owner_reads_hot/4096",
     "micro/shared_reads/owner_reads_hot/1048576",
     "micro/shared_reads/unshared_reads_hot/4096",
@@ -177,8 +179,21 @@ SCHEMA_V4_ADDED_IDS = frozenset(
     f"micro/cache_paths/full_pool_try_read_memory_hit/4096/t={threads}" for threads in (1, 16)
 )
 
+SCHEMA_V5_CACHE_PATHS = frozenset({
+    "micro/cache_paths/known_files_open_64k",
+    "micro/cache_paths/object_store_trait_get_range_warm/4096",
+    "micro/cache_paths/object_store_trait_get_range_warm/1048576",
+})
+SCHEMA_V5_SHARED_READS = frozenset({
+    "micro/shared_reads/client_reads_cold_staged",
+    "micro/shared_reads/client_reads_hot/2097152",
+    "micro/shared_reads/client_reads_hot_retained",
+})
+SCHEMA_V5_WORKLOADS = frozenset({"workloads/clock_hot_scan/gb_per_s"})
+SCHEMA_V5_ADDED_IDS = SCHEMA_V5_CACHE_PATHS | SCHEMA_V5_SHARED_READS | SCHEMA_V5_WORKLOADS
+
 EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
-    "cache_paths": SCHEMA_V4_ADDED_IDS | frozenset(
+    "cache_paths": SCHEMA_V4_ADDED_IDS | SCHEMA_V5_CACHE_PATHS | frozenset(
         f"micro/cache_paths/{suffix}"
         for suffix in (
             "cold_point_read_bypass/4096",
@@ -228,7 +243,7 @@ EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
             "warm_ram_read/2097152",
         )
     ),
-    "shared_reads": frozenset(
+    "shared_reads": SCHEMA_V5_SHARED_READS | frozenset(
         f"micro/shared_reads/{name}/{size}"
         for name in (
             "client_reads_hot",
@@ -241,7 +256,7 @@ EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
     ),
 }
 
-EXPECTED_WORKLOAD_IDS: frozenset[str] = frozenset(
+EXPECTED_WORKLOAD_IDS: frozenset[str] = SCHEMA_V5_WORKLOADS | frozenset(
     {
         "workloads/spillover_scan_pass1_cold/gb_per_s",
         "workloads/spillover_scan_pass2_warm/gb_per_s",
@@ -337,6 +352,8 @@ def validate_suite_completeness(
             exempt_ids.update(SCHEMA_V3_ADDED_IDS)
         if schema_version < 4:
             exempt_ids.update(SCHEMA_V4_ADDED_IDS)
+        if schema_version < 5:
+            exempt_ids.update(SCHEMA_V5_ADDED_IDS)
 
     expected_suites = set(VALID_SUITES) if suite == "all" else {suite}
     if "micro/cache_paths" in skipped_targets and "micro/shared_reads" in skipped_targets:
@@ -621,20 +638,28 @@ def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]
         cold_help = binary_help_text(find_executable(target_dir, "cold_reads"))
         if cold_help is not None and "--read-bytes" not in cold_help:
             return 1
-    has_full_pool = True
-    for bench_name, v2_marker in (
-        ("cache_paths", "known_files_lookup_64k"),
-        ("shared_reads", "client_reads_warm_disk"),
+    version = WORKLOAD_SCHEMA_VERSION
+    with contextlib.suppress(FileNotFoundError):
+        tier_help = binary_help_text(find_executable(target_dir, "tier_workload"))
+        if tier_help is not None and "clock-hot-scan" not in tier_help:
+            version = 4
+    for bench_name, v2_marker, v5_marker in (
+        ("cache_paths", "known_files_lookup_64k", "known_files_open_64k"),
+        ("shared_reads", "client_reads_warm_disk", "client_reads_cold_staged"),
     ):
         with contextlib.suppress(FileNotFoundError):
             listing = binary_list_text(find_executable(target_dir, bench_name, is_bench=True))
-            if listing is not None and v2_marker not in listing:
+            if listing is None:
+                continue
+            if v2_marker not in listing:
                 return 1
-            if listing is not None and bench_name == "cache_paths":
-                has_full_pool = "full_pool_try_read_memory_hit" in listing
+            if v5_marker not in listing:
+                version = min(version, 4)
+            if bench_name == "cache_paths" and "full_pool_try_read_memory_hit" not in listing:
+                version = 3
     if any(rec["id"] in SCHEMA_V2_RETIRED_IDS for rec in records):
         return 2
-    return WORKLOAD_SCHEMA_VERSION if has_full_pool else 3
+    return version
 
 
 BENCH_NOFILE_LIMIT = 65536
@@ -1135,6 +1160,8 @@ def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
             )
         else:
             gb_val = _require_positive_float(item.get("gb_per_s"), f"tier_workload {case} gb_per_s")
+            if case == "clock_hot_scan" and (counters["source_gets"] or counters["fetched_bytes"]):
+                raise ValueError("clock_hot_scan requires zero source GETs and bytes")
             if case == "compaction_lazy_path_churn":
                 if not resident_paths or not p99_checked or not shutdown_val:
                     raise ValueError(f"{case} requires disk replay, p99 latency and shutdown time")

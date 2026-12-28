@@ -725,6 +725,34 @@ fn object_store_get_range_warm(bencher: Bencher, len: u64) {
 }
 
 #[divan::bench(
+    args = SINGLE_BLOCK_READ_SIZES,
+    sample_count = WARM_POOL_SAMPLE_COUNT,
+    sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
+)]
+fn object_store_trait_get_range_warm(bencher: Bencher, len: u64) {
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(WARM_POOL_FIXTURES, || {
+        WarmFixture::with_capacity_and_payload(WARM_FIXTURE_CAPACITY_BYTES, &payload)
+    });
+    let offset = WarmFixture::offset_for(len);
+    bencher
+        .counter(BytesCount::new(len))
+        .with_inputs(|| pool.acquire())
+        .bench_local_refs(|lease| {
+            let fixture = lease.fixture();
+            let store = divan::black_box(&fixture.cache as &dyn ObjectStore);
+            let bytes = block_on(ObjectStoreExt::get_range(
+                store,
+                &fixture.hot_path,
+                offset..offset + len,
+            ))
+            .unwrap();
+            WarmFixture::assert_aligned(&bytes, offset, len);
+            divan::black_box(bytes);
+        });
+}
+
+#[divan::bench(
     sample_count = WARM_POOL_SAMPLE_COUNT,
     sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
 )]
@@ -1236,6 +1264,12 @@ struct KnownFilesScaleFixture {
 }
 
 impl KnownFilesScaleFixture {
+    fn paths(count: usize) -> Vec<Path> {
+        (0..count)
+            .map(|idx| Path::from(format!("index-scale/part-{idx:05}.parquet")))
+            .collect()
+    }
+
     fn new(paths: &[Path]) -> Self {
         let store = Arc::new(FastIndexedStore::new(KNOWN_FILES_OBJECT_BYTES));
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
@@ -1278,9 +1312,7 @@ impl RoundLifecycle for KnownFilesScaleFixture {}
 
 #[divan::bench(sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn known_files_lookup_64k(bencher: Bencher) {
-    let paths: Vec<Path> = (0..KNOWN_FILES_POPULATION)
-        .map(|idx| Path::from(format!("index-scale/part-{idx:05}.parquet")))
-        .collect();
+    let paths = KnownFilesScaleFixture::paths(KNOWN_FILES_POPULATION);
     let pool = FixturePool::pooled(4, || KnownFilesScaleFixture::new(&paths));
     let cursor = AtomicUsize::new(0);
     bencher
@@ -1289,4 +1321,33 @@ fn known_files_lookup_64k(bencher: Bencher) {
             (pool.acquire(), &paths[index])
         })
         .bench_local_refs(|(lease, path)| lease.fixture().lookup(path));
+}
+
+/// `open` reuses verified metadata in `KnownFiles`. `known_size` queries the block cache's path table.
+#[divan::bench(sample_count = 1024, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+fn known_files_open_64k(bencher: Bencher) {
+    let paths = KnownFilesScaleFixture::paths(KNOWN_FILES_TRACKED_CAP);
+    let store = Arc::new(FastIndexedStore::new(KNOWN_FILES_OBJECT_BYTES));
+    let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+        .with_memory_capacity(WARM_FIXTURE_CAPACITY_BYTES)
+        .with_max_tracked_paths(paths.len())
+        .build()
+        .unwrap();
+    block_on(async {
+        for path in &paths {
+            cache.open(path).await.unwrap();
+        }
+    });
+    // A miss now fails the benchmark. The odd stride visits every path in one run.
+    store.seal();
+    let cursor = AtomicUsize::new(0);
+    bencher
+        .with_inputs(|| {
+            &paths[cursor.fetch_add(KNOWN_FILES_STRIDE, Ordering::Relaxed) % paths.len()]
+        })
+        .bench_local_refs(|path| {
+            let file = block_on(cache.open(path)).unwrap();
+            assert_eq!(file.meta().size, KNOWN_FILES_OBJECT_BYTES);
+            divan::black_box(file);
+        });
 }
