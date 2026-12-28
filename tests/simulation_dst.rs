@@ -201,7 +201,14 @@ impl ThreadInspector {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn assert_not_t4_thread(name: &str) {
         assert!(
-            !matches!(name, "t4-io-worker" | "t4-disk-writer" | "t4-disk-waker"),
+            !matches!(
+                name,
+                "t4-io-worker"
+                    | "t4-disk-writer"
+                    | "t4-disk-waker"
+                    | "t4-io-waker"
+                    | "t4-get-waker"
+            ),
             "found unexpected t4 background thread: {name}"
         );
     }

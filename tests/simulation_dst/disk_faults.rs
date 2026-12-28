@@ -14,76 +14,42 @@ fn fault_injection_chunk_read_eio_and_short_read_fall_back_to_remote() {
         .build()
         .unwrap();
 
-    pollster::block_on(async {
-        let file = cache.open("obj", Some("v1".into()), data.len() as u64);
-        let range = 4096..12288;
+    let file = cache.open("obj", Some("v1".into()), data.len() as u64);
+    let range = 4096..12288;
+    let expected = store.expected("obj", Some("v1"), range.clone());
+    let check_read = |attempts, disk_bytes, remote_gets| {
+        let before = sim.io_stats();
+        let gets = store.gets();
         assert_eq!(
-            file.read(range.clone(), None).await.unwrap(),
-            store.expected("obj", Some("v1"), range.clone())
+            pollster::block_on(file.read(range.clone(), None)).unwrap(),
+            expected
         );
-        assert_eq!(store.gets(), 1);
+        let after = sim.io_stats();
+        assert_eq!(after.chunk_reads() - before.chunk_reads(), attempts);
+        assert_eq!(after.bytes_read() - before.bytes_read(), disk_bytes);
+        assert_eq!(store.gets() - gets, remote_gets);
+    };
+    let page = PAGE_SIZE as u64;
+    let refill = || {
+        check_read(0, 0, 1);
+        check_read(1, 2 * page, 0);
+    };
 
-        // Clean disk hit first.
-        assert_eq!(
-            file.read(range.clone(), None).await.unwrap(),
-            store.expected("obj", Some("v1"), range.clone())
-        );
-        assert_eq!(store.gets(), 1);
+    refill();
+    sim.fail_next_chunk_read(io::ErrorKind::Other);
+    check_read(1, 0, 1);
+    refill();
 
-        // Inject EIO on next disk chunk read -> evicts the failed chunk, falls back to remote,
-        // and returns exact bytes without quarantining the disk tier.
-        sim.fail_next_chunk_read(io::ErrorKind::Other);
-        assert_eq!(
-            file.read(range.clone(), None).await.unwrap(),
-            store.expected("obj", Some("v1"), range.clone())
-        );
-        assert_eq!(store.gets(), 2);
+    // A positive short read resumes on disk. EOF on the retry forces one direct GET.
+    sim.short_read_next_chunk(PAGE_SIZE);
+    check_read(2, 2 * page, 0);
+    sim.short_read_next_chunk(PAGE_SIZE);
+    sim.short_read_next_chunk(0);
+    check_read(2, page, 1);
+    refill();
 
-        // Next read refills the evicted block to disk, and the following read hits disk cleanly.
-        assert_eq!(
-            file.read(range.clone(), None).await.unwrap(),
-            store.expected("obj", Some("v1"), range.clone())
-        );
-        assert_eq!(store.gets(), 3);
-        assert_eq!(
-            file.read(range.clone(), None).await.unwrap(),
-            store.expected("obj", Some("v1"), range.clone())
-        );
-        assert_eq!(store.gets(), 3);
-
-        // Inject a page-aligned partial positive read (`PAGE_SIZE` of `2 * PAGE_SIZE` bytes):
-        // BackendLoop resumes the remaining tail bytes from disk transparently with 0 extra GETs.
-        sim.short_read_next_chunk(PAGE_SIZE);
-        assert_eq!(
-            file.read(range.clone(), None).await.unwrap(),
-            store.expected("obj", Some("v1"), range.clone())
-        );
-        assert_eq!(store.gets(), 3);
-
-        // Inject partial read followed by 0-byte EOF (`UnexpectedEof`): must evict only the failed
-        // disk chunk and fall back to remote without quarantining the disk tier.
-        sim.short_read_next_chunk(PAGE_SIZE);
-        sim.short_read_next_chunk(0);
-        assert_eq!(
-            file.read(range.clone(), None).await.unwrap(),
-            store.expected("obj", Some("v1"), range.clone())
-        );
-        assert_eq!(store.gets(), 4);
-
-        // Subsequent read refills the evicted block to disk, and the following read hits disk.
-        assert_eq!(
-            file.read(range.clone(), None).await.unwrap(),
-            store.expected("obj", Some("v1"), range.clone())
-        );
-        assert_eq!(store.gets(), 5);
-        assert_eq!(
-            file.read(range.clone(), None).await.unwrap(),
-            store.expected("obj", Some("v1"), range)
-        );
-        assert_eq!(store.gets(), 5);
-
-        cache.shutdown().await.unwrap();
-    });
+    cache.check_at_rest().unwrap();
+    pollster::block_on(cache.shutdown()).unwrap();
 }
 
 #[test]
@@ -188,7 +154,6 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
             "v1's PageWrite must still be in flight after v2 retires v1"
         );
         sim_race.run_until_idle();
-        #[cfg(feature = "__fuzz")]
         cache.check_at_rest().unwrap();
         exec.drive(cache.shutdown()).unwrap();
         drop((fr_v1, fr_v2, cache));
@@ -217,7 +182,6 @@ fn fault_injection_chunk_write_eio_and_enospc_preserve_correctness() {
             "retired in-flight first disk write of v1 must not survive <log> replay"
         );
         sim_race.run_until_idle();
-        #[cfg(feature = "__fuzz")]
         reopened.check_at_rest().unwrap();
         exec_reopened.drive(reopened.shutdown()).unwrap();
     }

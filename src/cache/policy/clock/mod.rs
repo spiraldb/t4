@@ -601,6 +601,111 @@ mod tests {
         });
     }
 
+    #[cfg(not(any(feature = "shuttle", loom)))]
+    #[test]
+    fn arbtest_single_picker_matches_a_scalar_clock() {
+        #[derive(Clone, Copy)]
+        struct Slot {
+            occupied: bool,
+            referenced: bool,
+        }
+
+        struct ScalarClock {
+            slots: Vec<Slot>,
+            hand: usize,
+        }
+
+        impl ScalarClock {
+            fn pick(&mut self, count: usize) -> Vec<ChunkId> {
+                let mut victims = Vec::new();
+                for _ in 0..2 * self.slots.len() {
+                    if victims.len() == count {
+                        break;
+                    }
+                    let index = self.hand;
+                    self.hand = (index + 1) % self.slots.len();
+                    let slot = &mut self.slots[index];
+                    if slot.occupied && !std::mem::take(&mut slot.referenced) {
+                        slot.occupied = false;
+                        victims.push(ChunkId::new(index as u32));
+                    }
+                }
+                victims
+            }
+
+            fn check(&self, clock: &Clock) {
+                assert_eq!(clock.hand.load(Ordering::Relaxed), self.hand);
+                for (slots, word) in self.slots.chunks(64).zip(&clock.words) {
+                    let mut occupied = 0;
+                    let mut referenced = 0;
+                    for (bit, slot) in slots.iter().enumerate() {
+                        occupied |= u64::from(slot.occupied) << bit;
+                        referenced |= u64::from(slot.referenced) << bit;
+                    }
+                    assert_eq!(word.occupied.load(Ordering::Relaxed), occupied);
+                    assert_eq!(word.referenced.load(Ordering::Relaxed), referenced);
+                }
+            }
+        }
+
+        arbtest::arbtest(|u| {
+            let hits = u.arbitrary::<[bool; 129]>()?;
+            let steps = u.arbitrary::<[(u8, u8); 128]>()?;
+            let fresh = Slot {
+                occupied: true,
+                referenced: false,
+            };
+            for capacity in [1, 2, 63, 64, 65, 127, 128, 129] {
+                let policy = policy(capacity as u32);
+                let mut model = ScalarClock {
+                    slots: vec![fresh; capacity],
+                    hand: 0,
+                };
+                admit(&policy, Tier::Disk, 0..capacity as u32);
+                for (index, slot) in model.slots.iter_mut().enumerate() {
+                    if hits[index] {
+                        assert_eq!(disk_hit(&policy, index as u32), DiskHit::Stay);
+                        slot.referenced = true;
+                    }
+                }
+                model.check(policy.clock(Tier::Disk));
+                for (operation, argument) in steps {
+                    let argument = usize::from(argument);
+                    let index = argument % capacity;
+                    match operation % 8 {
+                        op @ 0..=2 => {
+                            let count = if op == 0 {
+                                argument % (capacity + 2)
+                            } else {
+                                1
+                            };
+                            assert_eq!(policy.pick_disk_victims(count), model.pick(count));
+                        }
+                        3 | 4 if model.slots[index].occupied => {
+                            let slot = &mut model.slots[index];
+                            let expected = if slot.referenced {
+                                DiskHit::Promote
+                            } else {
+                                DiskHit::Stay
+                            };
+                            assert_eq!(disk_hit(&policy, index as u32), expected);
+                            slot.referenced = true;
+                        }
+                        _ => {
+                            admit(&policy, Tier::Disk, [index as u32]);
+                            model.slots[index] = fresh;
+                        }
+                    }
+                    model.check(policy.clock(Tier::Disk));
+                }
+            }
+            Ok(())
+        })
+        .size_min(512)
+        .budget_ms(200)
+        .run();
+    }
+
     #[test]
     fn pick_one_preserves_second_chances_of_unvisited_chunks_in_same_word() {
         crate::io::test_schedule::TestSchedule::once(|| {

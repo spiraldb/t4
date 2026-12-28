@@ -1,6 +1,8 @@
 use std::sync::atomic::AtomicBool;
 use std::task::Wake;
 
+use t4::policy::{FetchRuns, Io, IoEvent, IoPhase, LocatedRead, ReadPlan, ReadPolicy};
+
 use super::*;
 
 #[test]
@@ -176,6 +178,133 @@ fn crash_process_wakes_pending_reads_in_deterministic_order() {
     for _ in 1..8 {
         assert_eq!(run_once(), expected);
     }
+}
+
+struct DiskFailures(Arc<AtomicUsize>);
+
+impl ReadPolicy for DiskFailures {
+    fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
+        FetchRuns::default().plan(read)
+    }
+
+    fn on_io(&self, event: &IoEvent<'_>) {
+        if let (Io::DiskRead { .. }, IoPhase::Failed { .. }) = (event.io(), event.phase()) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct CrashReads {
+    sim: Simulation,
+    wakes: Arc<std::sync::Mutex<Vec<usize>>>,
+    failures: Arc<AtomicUsize>,
+}
+
+impl CrashReads {
+    fn new() -> Self {
+        Self {
+            sim: Simulation::manual(778),
+            wakes: Arc::default(),
+            failures: Arc::default(),
+        }
+    }
+
+    fn warm_file(&self, path: &str) -> t4::RemoteFile {
+        let build = |store: Arc<ReferenceStore>| {
+            RemoteCache::builder(store)
+                .with_memory_capacity(BLOCK)
+                .with_disk_file(format!("{path}.cache"), BLOCK)
+                .with_log_file(format!("{path}.log"))
+                .with_queue_depth(2)
+                .with_read_policy(DiskFailures(self.failures.clone()))
+                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+                .with_simulation(&self.sim)
+                .build()
+                .unwrap()
+        };
+        let data = Bytes::from(vec![7; BLOCK as usize]);
+        let exec = LocalExecutor::new(self.sim.clone());
+        {
+            let cache = build(ReferenceStore::new([(path.into(), None, data.clone())]));
+            let file = cache.open(path, None, BLOCK);
+            assert_eq!(exec.drive(file.read(0..BLOCK, None)).unwrap(), data);
+            exec.drive(cache.shutdown()).unwrap();
+        }
+        // The public read retries a failed disk read against the remote store.
+        // With an empty store after restart, the fallback also fails.
+        let cache = build(ReferenceStore::new([]));
+        assert_eq!(cache.check_at_rest().unwrap().len(), 1);
+        cache.open(path, None, BLOCK)
+    }
+
+    fn submit<'a>(
+        &self,
+        file: &'a t4::RemoteFile,
+        id: usize,
+    ) -> BoxFuture<'a, RemoteResult<Bytes>> {
+        let (_, waker) = TestWaker::recording(id, self.wakes.clone());
+        let mut read = Box::pin(file.read(0..2 * PAGE_SIZE as u64, None));
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        read
+    }
+
+    fn crash<const N: usize>(
+        &self,
+        live: [BoxFuture<'_, RemoteResult<Bytes>>; N],
+        order: [usize; N],
+    ) {
+        let before = self.sim.io_stats();
+        assert!(self.wakes.lock().unwrap().is_empty());
+        self.sim.crash_process();
+        assert_eq!(*self.wakes.lock().unwrap(), order);
+        assert_eq!(self.sim.pending_io_count(), 0);
+        assert_eq!(self.failures.load(Ordering::Relaxed), 0);
+        for (index, mut read) in live.into_iter().enumerate() {
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(read.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+            assert_eq!(self.failures.load(Ordering::Relaxed), index + 1);
+        }
+        assert_eq!(self.sim.run_until_idle(), 0);
+        assert_eq!(self.sim.io_stats(), before);
+        assert_eq!(*self.wakes.lock().unwrap(), order);
+    }
+}
+
+#[test]
+fn crash_aborts_workers_in_registration_order_then_reads_in_submission_order() {
+    let test = CrashReads::new();
+    let a = test.warm_file("a");
+    let b = test.warm_file("b");
+    let reads = [
+        test.submit(&b, 0),
+        test.submit(&a, 1),
+        test.submit(&b, 2),
+        test.submit(&a, 3),
+    ];
+    assert_eq!(test.sim.pending_io_count(), 4);
+    test.crash(reads, [1, 3, 0, 2]);
+}
+
+#[test]
+fn crash_aborts_the_short_read_tail_before_later_queued_reads() {
+    let test = CrashReads::new();
+    let file = test.warm_file("retry");
+    let sim = &test.sim;
+    let [first, second, cancelled, queued] = [0, 1, 2, 3].map(|id| test.submit(&file, id));
+    sim.short_read_next_chunk(PAGE_SIZE);
+    assert!(sim.step());
+    assert_eq!(sim.io_stats().chunk_reads(), 1);
+    assert_eq!(sim.io_stats().bytes_read(), PAGE_SIZE as u64);
+    // The retry and second read fill both driver slots. The others still wait.
+    assert_eq!(sim.pending_io_count(), 4);
+    drop(cancelled);
+    let last = test.submit(&file, 4);
+    assert_eq!(sim.pending_io_count(), 5);
+    test.crash([first, second, queued, last], [0, 1, 3, 4]);
 }
 
 #[test]

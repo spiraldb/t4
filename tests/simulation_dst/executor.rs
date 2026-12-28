@@ -10,6 +10,7 @@ use t4::sim::{SimRng, Simulation};
 pub(super) struct LocalExecutor {
     sim: Simulation,
     rng: std::sync::Mutex<SimRng>,
+    interleave_steps: bool,
 }
 
 /// Reusable test waker tracking wake notifications and running an optional callback on wake.
@@ -68,7 +69,14 @@ impl LocalExecutor {
         Self {
             rng: std::sync::Mutex::new(SimRng::new(sim.seed() ^ 0xab12_57ad)),
             sim,
+            interleave_steps: false,
         }
+    }
+
+    /// Give the simulator one turn after each seeded batch, even if a task wakes itself.
+    fn with_interleaved_steps(mut self) -> Self {
+        self.interleave_steps = true;
+        self
     }
 
     #[cfg(feature = "object-store")]
@@ -85,8 +93,8 @@ impl LocalExecutor {
             .expect("single future returned one output")
     }
 
-    /// Polls each ready batch in seeded order until all return `Poll::Pending`, then advances `sim.step()`
-    /// one operation at a time so concurrent I/Os overlap in `SimDriver`.
+    /// Polls each ready batch in seeded order. By default, only an empty batch advances
+    /// the simulator so that concurrent I/Os overlap in `SimDriver`.
     pub(super) fn drive_all<'a, T>(&self, futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
         self.drive_all_recording(futures).0
     }
@@ -133,7 +141,7 @@ impl LocalExecutor {
                 let order = std::mem::take(&mut *wakes.lock().unwrap());
                 return (results.into_iter().map(Option::unwrap).collect(), order);
             }
-            if polled_any {
+            if polled_any && !self.interleave_steps {
                 continue;
             }
             if self.sim.step() {
@@ -144,6 +152,9 @@ impl LocalExecutor {
                     .advance_time(deadline.saturating_sub(self.sim.now()));
                 continue;
             }
+            if polled_any {
+                continue;
+            }
             panic!(
                 "LocalExecutor stalled with {remaining} tasks left (pending_io={}, next_timer={:?})",
                 self.sim.pending_io_count(),
@@ -152,6 +163,50 @@ impl LocalExecutor {
         }
         panic!("LocalExecutor exceeded step budget");
     }
+}
+
+#[test]
+fn a_self_wake_cannot_starve_a_disk_read_or_timer() {
+    use super::{Admit, BLOCK, Bytes, Duration, FixedPlacementPolicy, ReferenceStore, RemoteCache};
+
+    let sim = Simulation::manual(42);
+    let exec = LocalExecutor::new(sim.clone()).with_interleaved_steps();
+    let data = Bytes::from(vec![42; BLOCK as usize]);
+    let store = ReferenceStore::new([("key".into(), Some("v1".into()), data.clone())]);
+    let cache = RemoteCache::builder(store.clone())
+        .with_memory_capacity(BLOCK)
+        .with_disk_file("self-wake.cache", BLOCK)
+        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+        .with_simulation(&sim)
+        .build()
+        .unwrap();
+    let file = cache.open("key", Some("v1".into()), BLOCK);
+    assert_eq!(exec.drive(file.read(0..BLOCK, None)).unwrap(), data);
+    sim.run_until_idle();
+
+    let delay = Duration::from_millis(1);
+    let mut polls = 0;
+    let busy = std::future::poll_fn(|cx| {
+        polls += 1;
+        assert!(
+            polls <= 3,
+            "one batch per disk step, timer step, and final poll"
+        );
+        if sim.io_stats().chunk_reads() == 1 && sim.now() == delay {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    });
+    let read = async {
+        assert_eq!(file.read(0..BLOCK, None).await.unwrap(), data);
+    };
+    exec.drive_all(vec![Box::pin(busy), sim.sleep(delay), Box::pin(read)]);
+    assert_eq!(polls, 3);
+    assert_eq!(store.gets(), 1);
+    assert_eq!(sim.pending_io_count(), 0);
+    assert_eq!(sim.next_timer_deadline(), None);
+    exec.drive(cache.shutdown()).unwrap();
 }
 
 #[test]

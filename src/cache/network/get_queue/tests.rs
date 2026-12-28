@@ -34,6 +34,11 @@ fn file(number: u64) -> FileVersionKey {
     FileVersionKey::new(VersionIdSource::OwnCache, FileVersionId::new(number))
 }
 
+#[cfg(unix)]
+fn owner(connection: u64) -> FileVersionKey {
+    FileVersionKey::new(VersionIdSource::Owner { connection }, FileVersionId::new(1))
+}
+
 fn polled<T>(waiting: &mut BoxFuture<'_, T>) -> Option<T> {
     match waiting
         .as_mut()
@@ -447,16 +452,25 @@ mod late_race {
 fn canceling_a_duplicate_keeps_both_adjacent_merges() {
     crate::io::test_schedule::TestSchedule::once(|| {
         for cancel_first in [false, true] {
-            let queue = queue(3, 3);
+            let queue = queue(3, 4);
             let busy = at_once(&queue, file(2), 0..3);
-            let enqueue = |bytes| {
-                let mut turn = queue.turn(file(1), bytes, ONE, true, None).boxed();
+            let enqueue = |key, bytes| {
+                let mut turn = queue.turn(key, bytes, ONE, true, None).boxed();
                 assert!(polled(&mut turn).is_none());
                 turn
             };
-            let mut middle = enqueue(1..2);
-            let mut low = [enqueue(0..1), enqueue(0..1)];
-            let mut high = [enqueue(2..3), enqueue(2..3)];
+            #[cfg(unix)]
+            let (key, successor) = (owner(1), owner(2));
+            #[cfg(not(unix))]
+            let (key, successor) = (file(1), file(2));
+            let mut middle = enqueue(key, 3..4);
+            // The first neighbor exceeds the cap. The next belongs to a different owner.
+            let mut oversized = enqueue(key, 0..3);
+            let mut other = enqueue(successor, 2..3);
+            let mut low = [enqueue(key, 2..3), enqueue(key, 2..3)];
+            let mut high = [enqueue(key, 4..5), enqueue(key, 4..5)];
+            let mut later_low = enqueue(key, 2..3);
+            let mut later_high = enqueue(key, 4..5);
             if cancel_first {
                 low.swap(0, 1);
                 high.swap(0, 1);
@@ -464,9 +478,15 @@ fn canceling_a_duplicate_keeps_both_adjacent_merges() {
             let [mut low, cancel_low] = low;
             let [mut high, cancel_high] = high;
             drop((cancel_low, cancel_high, busy));
+            assert_eq!(queue.in_flight(), 3);
+            for waiting in [&mut oversized, &mut other, &mut later_low, &mut later_high] {
+                assert!(polled(waiting).is_none());
+            }
+            drop((oversized, other, later_low, later_high));
             let low = joined(polled(&mut low).unwrap());
             let middle = joined(polled(&mut middle).unwrap());
             let (place, mut parts) = sent(polled(&mut high).unwrap());
+            assert_eq!(parts.start(), Some(2));
             let mut data = Bytes::from_static(b"abc");
             parts.take_front(&mut data);
             assert_eq!(
@@ -1607,104 +1627,145 @@ impl<'a, T> Tracked<'a, T> {
     }
 }
 
-// Only small ranges can merge. Their offsets increase, so a FIFO scan finds
-// adjacent neighbors without the queue's two indexes.
 #[cfg(not(any(feature = "shuttle", loom)))]
 #[test]
 fn arbtest_queue_admission_and_delivery() {
     struct Request<'a> {
         bytes: Range<u64>,
         cost: u64,
-        merge: bool,
+        merge: Option<FileVersionKey>,
         late_race: Option<Duration>,
         turn: Tracked<'a, crate::Result<GetTurn>>,
     }
 
-    const CAP: u64 = 32;
+    impl Request<'_> {
+        // Scan the FIFO for each extension. Prefer the left side, then the oldest fit.
+        fn group(&self, pending: &[Self], limit: u64) -> Vec<usize> {
+            let mut members = vec![0];
+            let Some(file) = self.merge else {
+                return members;
+            };
+            let mut span = self.bytes.clone();
+            while let Some((index, next)) = pending
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.merge == Some(file)
+                        && r.late_race.is_some() == self.late_race.is_some()
+                        && (r.bytes.end == span.start || r.bytes.start == span.end)
+                        && u128::from(r.cost) + u128::from(span.end - span.start)
+                            <= u128::from(limit)
+                })
+                .min_by_key(|(_, r)| r.bytes.end != span.start)
+            {
+                span.start = span.start.min(next.bytes.start);
+                span.end = span.end.max(next.bytes.end);
+                members.push(index);
+            }
+            members
+        }
+    }
+
     const LIMIT: u64 = 24;
     arbtest::arbtest(|u| {
+        let crowded = u.arbitrary::<bool>()?;
+        let cap = if crowded { u.int_in_range(3..=8)? } else { 32 };
+        let keys = [
+            file(1),
+            file(2),
+            #[cfg(unix)]
+            owner(1),
+            #[cfg(unix)]
+            owner(2),
+        ];
         let queue = Arc::new(GetQueue::new(
-            NonZeroU64::new(CAP).unwrap(),
+            NonZeroU64::new(cap).unwrap(),
             LIMIT,
             u.arbitrary()?,
             true,
         ));
-        let mut pending = VecDeque::<Request>::new();
-        let mut active = vec![(at_once(&queue, file(2), 0..CAP).0, CAP)];
+        let mut pending = Vec::<Request>::new();
+        let mut active = vec![(at_once(&queue, file(2), 0..cap).0, cap)];
         let mut cursor = 0u64;
-        let operations = u.bytes(u.len().min(128))?;
+        let operations = u.bytes(u.len().min(256))?;
         for op in operations
+            .as_chunks::<2>()
+            .0
             .iter()
             .copied()
             .map(Some)
             .chain(std::iter::repeat(None))
         {
+            let mut admit = true;
             match op {
                 None if active.is_empty() => break,
                 None => drop(active.pop()),
-                Some(code) if code % 5 == 0 && !active.is_empty() => {
-                    drop(active.swap_remove(usize::from(code / 5) % active.len()));
+                Some([code, index]) if code % 5 == 0 && !active.is_empty() => {
+                    drop(active.swap_remove(usize::from(index) % active.len()));
                 }
-                Some(code) if code % 5 == 1 && !pending.is_empty() => {
-                    drop(pending.remove(usize::from(code / 5) % pending.len()));
+                Some([code, index]) if code % 5 == 1 && !pending.is_empty() => {
+                    drop(pending.remove(usize::from(index) % pending.len()));
                 }
-                Some(code) => {
-                    let len = match code & 15 {
-                        15 => u64::MAX,
-                        n => u64::from(n),
+                Some([code, position]) => {
+                    // A new neighbor can shorten the next group. Only a release or
+                    // cancellation reconsiders the head of a nonempty queue.
+                    admit = pending.is_empty();
+                    // Mix dense, out-of-order endpoints with the original sequential workload.
+                    let (key, bytes) = if crowded {
+                        let start = u64::from(position % 8);
+                        let key = keys[usize::from(position / 8) % keys.len()];
+                        (key, start..start + 1 + u64::from(code % 4))
+                    } else {
+                        let len = match code & 15 {
+                            15 => u64::MAX,
+                            n => u64::from(n),
+                        };
+                        let bytes = cursor..cursor.saturating_add(len);
+                        cursor += if len == u64::MAX { 1 } else { len.max(1) };
+                        (file(1), bytes)
                     };
-                    let requests = if code & 32 == 0 {
+                    let requests = if crowded || code & 32 == 0 {
                         ONE
                     } else {
                         NonZeroU8::new(2 + code / 64).unwrap()
                     };
-                    let allow = code & 16 == 0;
-                    let late_race = match code >> 6 {
-                        0 => None,
-                        n => Some(Duration::from_millis(u64::from(n))),
-                    };
-                    let bytes = cursor..cursor.saturating_add(len);
-                    cursor += if len == u64::MAX { 1 } else { len.max(1) };
+                    let allow = crowded || code & 16 == 0;
+                    let delay = code >> 6;
+                    let late_race =
+                        (!crowded && delay != 0).then_some(Duration::from_millis(u64::from(delay)));
                     let cost = u128::from(bytes.end - bytes.start) * u128::from(requests.get());
                     let turn = queue
-                        .try_turn(file(1), bytes.clone(), requests, late_race, allow, None)
+                        .try_turn(key, bytes.clone(), requests, late_race, allow, None)
                         .boxed();
-                    pending.push_back(Request {
+                    pending.push(Request {
+                        merge: (allow && requests == ONE && !bytes.is_empty()).then_some(key),
                         bytes,
                         cost: u64::try_from(cost).unwrap_or(u64::MAX),
                         late_race,
-                        merge: allow && requests == ONE && len != 0,
                         turn: Tracked::new(turn),
                     });
                 }
             }
 
             let mut used: u128 = active.iter().map(|(_, cost)| u128::from(*cost)).sum();
-            while let Some(head) = pending.front() {
-                let start = head.bytes.start;
-                let mut end = head.bytes.end;
-                let mut cost = head.cost;
-                let mut count = 1;
-                if head.merge {
-                    for next in pending.iter().skip(1) {
-                        if !next.merge
-                            || next.late_race.is_some() != head.late_race.is_some()
-                            || next.bytes.start != end
-                            || next.bytes.end - start > LIMIT
-                        {
-                            break;
-                        }
-                        end = next.bytes.end;
-                        cost = end - start;
-                        count += 1;
-                    }
-                }
-                if used != 0 && used + u128::from(cost) > u128::from(CAP) {
+            while admit && let Some(head) = pending.first() {
+                let mut indices = head.group(&pending, LIMIT.min(cap));
+                let cost = indices.iter().map(|&i| pending[i].cost).sum::<u64>();
+                if used != 0 && used + u128::from(cost) > u128::from(cap) {
                     break;
                 }
-                let expected_delay = pending.iter().take(count).filter_map(|r| r.late_race).min();
-                let mut group = pending.drain(..count);
-                let sender = group.next_back().unwrap();
+                // Remove from the back to preserve indices, then deliver in byte order.
+                indices.sort_unstable();
+                let mut group: Vec<_> = indices
+                    .into_iter()
+                    .rev()
+                    .map(|i| pending.remove(i))
+                    .collect();
+                group.sort_unstable_by_key(|r| r.bytes.start);
+                let expected_delay = group.iter().filter_map(|r| r.late_race).min();
+                let start = group[0].bytes.start;
+                let sender = group.pop().unwrap();
+                let end = sender.bytes.end;
                 let GetTurn::Send {
                     place,
                     joined: mut parts,
@@ -1714,10 +1775,11 @@ fn arbtest_queue_admission_and_delivery() {
                     panic!("highest range must send")
                 };
                 assert_eq!(late_race, expected_delay);
-                assert_eq!(parts.start(), (count > 1).then_some(start));
-                if count > 1 {
+                assert_eq!(parts.start(), (!group.is_empty()).then_some(start));
+                if !group.is_empty() {
                     assert!(end - start <= LIMIT);
                     let deliveries: Vec<_> = group
+                        .into_iter()
                         .map(|member| {
                             let get = joined(member.turn.finish().unwrap());
                             let mut delivery = Tracked::new(get.bytes().boxed());
@@ -1726,7 +1788,7 @@ fn arbtest_queue_admission_and_delivery() {
                         })
                         .collect();
                     let payload = body(end - start);
-                    let width = usize::from(op.unwrap_or(0) % 7 + 1);
+                    let width = usize::from(op.unwrap_or_default()[0] % 7 + 1);
                     let mut remainder = Vec::new();
                     for chunk in payload.chunks(width) {
                         let mut piece = Bytes::copy_from_slice(chunk);
@@ -1752,13 +1814,15 @@ fn arbtest_queue_admission_and_delivery() {
             assert_eq!(queue.waiting(), pending.len());
             assert_eq!(u128::from(queue.in_flight()), used);
             assert!(
-                used <= u128::from(CAP) || active.iter().filter(|(_, cost)| *cost > 0).count() == 1
+                used <= u128::from(cap) || active.iter().filter(|(_, cost)| *cost > 0).count() == 1
             );
         }
         assert!(pending.is_empty());
         assert_eq!((queue.waiting(), queue.in_flight()), (0, 0));
         Ok(())
-    });
+    })
+    .size_min(128)
+    .run();
 }
 
 #[cfg(not(loom))]
