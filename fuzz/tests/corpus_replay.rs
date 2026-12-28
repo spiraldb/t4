@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 
 use t4_fuzz::FuzzTargets;
 
-struct Target {
+struct CorpusReplayTarget {
     name: &'static str,
     replay: fn(&[u8]),
 }
 
-impl Target {
+impl CorpusReplayTarget {
     // Each corpus uses the same backend as its nightly fuzz job.
     #[cfg(not(t4_simulated))]
     const ACTIVE: &[Self] = &[
@@ -53,7 +53,7 @@ fn replay_restored_corpora() -> io::Result<()> {
     let root = std::env::var_os("T4_FUZZ_CORPUS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus"));
-    for target in Target::ACTIVE {
+    for target in CorpusReplayTarget::ACTIVE {
         let count = target.replay_corpus(&root)?;
         eprintln!("{} replayed {count} files", target.name);
     }
@@ -63,7 +63,7 @@ fn replay_restored_corpora() -> io::Result<()> {
 #[test]
 fn replay_synthetic_corpora() -> io::Result<()> {
     let root = tempfile::tempdir()?;
-    for target in Target::ACTIVE {
+    for target in CorpusReplayTarget::ACTIVE {
         assert_eq!(target.replay_corpus(root.path())?, 0);
         let dir = root.path().join(target.name);
         fs::create_dir(&dir)?;

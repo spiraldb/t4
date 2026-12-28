@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
   merge_group:
     types: [checks_requested]
 
@@ -40,9 +41,9 @@ jobs:
       - name: Install Nix
         uses: ./.github/actions/nix
 
-      - name: Run Linux checks and benchmark smoke tests in parallel
+      - name: Run Linux checks in parallel
         # Keep result-* links out of the package check.
-        run: nix build -L --max-jobs auto .#fmt .#clippy .#tests .#loom .#proofs .#deslop .#bench-smoke --no-link
+        run: nix build --max-jobs auto --keep-going -L .#fmt .#clippy .#tests .#loom .#proofs .#deslop --no-link
 
       - name: Install pinned stable Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -202,10 +203,46 @@ jobs:
           run_miri_profile default
           run_miri_profile simulation --features simulation
 
-  # The workspace job compiles bench, ephyra and fuzz. A new lockfile makes it build DataFusion and
-  # Vortex, so it checks only when the PR changes a manifest, the lockfile, a crate's source,
-  # the flake or the CI files.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      workspace: ${{ steps.paths.outputs.workspace }}
+      deep_verify: ${{ steps.paths.outputs.deep_verify }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # A PR's merge commit and its first parent, the base branch.
+          fetch-depth: 2
+
+      - name: Select checks by path
+        id: paths
+        env:
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          base=
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base=HEAD^
+            if ! git diff --quiet "$base" HEAD -- .github/workflows/rust-ci.yml fuzz; then
+              echo deep_verify=true >> "$GITHUB_OUTPUT"
+            fi
+          elif [ "$GITHUB_EVENT_NAME" = merge_group ] && [ -n "$MERGE_GROUP_BASE_SHA" ] &&
+            git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE_SHA"; then
+            # A merge group can include several PRs.
+            base=FETCH_HEAD
+          fi
+
+          # Always check pushes and manual runs. If the base or diff fails, run the checks.
+          paths=(Cargo.lock '*Cargo.toml' src models bench ephyra fuzz tests/support 'flake.*' .github)
+          if [ -z "$base" ] || ! git diff --quiet "$base" HEAD -- "${paths[@]}"; then
+            echo workspace=true >> "$GITHUB_OUTPUT"
+          fi
+
   workspace:
+    needs: changes
+    if: needs.changes.outputs.workspace == 'true'
     runs-on: >-
       ${{
         github.repository == 'spiraldb/t4' &&
@@ -217,42 +254,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          # A PR's merge commit and its first parent, the base branch.
-          fetch-depth: 2
-
-      - name: Find changes to what the check is built from
-        id: paths
-        env:
-          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
-        run: |
-          set -euo pipefail
-          paths=(Cargo.lock '*Cargo.toml' src models bench ephyra fuzz tests/support 'flake.*' .github)
-          # A push to main always checks.
-          if [ "${GITHUB_EVENT_NAME:-}" = push ]; then
-            echo changed=true >> "$GITHUB_OUTPUT"
-          elif [ "${GITHUB_EVENT_NAME:-}" = merge_group ]; then
-            # A merge group may batch multiple PRs, so diff against its base SHA.
-            # Fail open if the base SHA is missing, cannot be fetched, or diff errors.
-            if [ -z "${MERGE_GROUP_BASE_SHA:-}" ] || \
-              ! git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE_SHA" || \
-              ! git diff --quiet FETCH_HEAD..HEAD -- "${paths[@]}"; then
-              echo changed=true >> "$GITHUB_OUTPUT"
-            fi
-          elif ! git diff --quiet HEAD^ HEAD -- "${paths[@]}"; then
-            echo changed=true >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Install Nix
-        if: steps.paths.outputs.changed
         uses: ./.github/actions/nix
 
-      - name: Check every crate and target, and run query-bench, non-io_uring, and ephyra tests
-        if: steps.paths.outputs.changed
-        run: nix build -L .#workspace
+      - name: Run workspace checks and benchmark smoke tests in parallel
+        run: nix build --max-jobs auto --keep-going -L .#workspace .#bench-smoke
 
   mq-deep-verify:
-    if: github.event_name == 'merge_group'
+    needs: changes
+    if: >-
+      github.event_name == 'merge_group' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       needs.changes.outputs.deep_verify == 'true')
     runs-on: >-
       ${{
         github.repository == 'spiraldb/t4' &&
@@ -314,20 +330,10 @@ jobs:
           key: fuzz-corpus-Linux-shared_mode-${{ github.run_id }}
           restore-keys: fuzz-corpus-Linux-shared_mode-
 
-      - name: Install pinned stable Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: "1.100.1"
-
-      - name: Replay native and simulated corpora on stable Rust
+      - name: Replay native and simulated corpora
         run: |
-          # The default Nix shell puts nightly first on PATH.
-          stable_bin=$(dirname "$(rustup which cargo)")
-          STABLE_BIN="$stable_bin" nix develop -c bash -euc '
-            export PATH="$STABLE_BIN:$PATH"
-            cargo test --locked --release -p t4-fuzz --test corpus_replay
-            RUSTFLAGS="--cfg t4_simulated" cargo test --locked --release -p t4-fuzz --test corpus_replay
-          '
+          nix develop .#ci -c cargo test --locked --release -p t4-fuzz --test corpus_replay -- --nocapture
+          RUSTFLAGS="--cfg t4_simulated" nix develop .#ci -c cargo test --locked --release -p t4-fuzz --test corpus_replay -- --nocapture
 
       - name: Run simulation DST sweep
         env:
@@ -337,18 +343,13 @@ jobs:
 
       - name: Run property tests with fixed seeds
         env:
-          ARBTEST_BUDGET_MS: "5000"
+          ARBTEST_BUDGET_MS: "600"
         run: |
-          # An explicit arbtest seed selects one case. Apply the budget to a fixed sequence.
+          # An explicit seed selects one case. Its low 32 bits specify 1024 input bytes.
           nix develop .#ci -c bash -euc '
-            args=(--locked --release -p t4 --features simulation,__fuzz --test properties)
-            cargo test "${args[@]}" --no-run
-            end=$((SECONDS + ARBTEST_BUDGET_MS / 1000))
-            for ((i=0; SECONDS < end; i++)); do
-              # The low 32 bits specify 1024 input bytes.
-              printf -v seed "0x%08x00000400" "$((0x5eed0000 + i))"
+            for seed in 0x5eed130{1..8}00000400; do
               echo "ARBTEST_SEED=$seed"
-              ARBTEST_SEED=$seed cargo test "${args[@]}" --quiet
+              ARBTEST_SEED=$seed cargo test --locked --release -p t4 --features simulation,__fuzz --test properties
             done
           '
 
@@ -365,7 +366,7 @@ jobs:
         env:
           EPHYRA_SEED: "2"
           EPHYRA_TESTS: "100000"
-        run: nix develop -c cargo test --locked --release -p t4-ephyra
+        run: nix develop .#ci -c cargo test --locked --release -p t4-ephyra
 
       - name: Run concurrent Shuttle tests with an extra seed
         env:
@@ -424,7 +425,7 @@ jobs:
   # ruleset change.
   required:
     if: always()
-    needs: [ci, macos, windows, shuttle, miri, workspace, nix-store, mq-deep-verify]
+    needs: [ci, macos, windows, shuttle, miri, changes, workspace, nix-store, mq-deep-verify]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
