@@ -219,7 +219,7 @@ fn multi_device_asymmetric_headroom_isolates_drives_and_recovers_when_freed() {
     sim.set_device_free_space(1, Some(drive1_initial));
 
     let exec = LocalExecutor::new(sim.clone());
-    let entries: Vec<(String, Option<String>, Bytes)> = (0..5u64)
+    let entries: Vec<(String, Option<String>, Bytes)> = (0..7u64)
         .map(|i| {
             (
                 format!("stripe-{i}"),
@@ -266,33 +266,36 @@ fn multi_device_asymmetric_headroom_isolates_drives_and_recovers_when_freed() {
         Some(drive1_initial - PAGE_SIZE as u64 - BLOCK)
     );
 
-    // One low drive blocks new allocations across the stripe. Both warm extents remain usable.
-    let low = KEEP_FREE - PAGE_SIZE as u64;
-    let writes = sim.io_stats().chunk_writes();
-    for index in 0..2 {
-        sim.set_device_free_space(index as u64, Some(low));
-        let other_free = sim.device_free_space(1);
-        let (name, _, expected) = &entries[index + 2];
+    let read = |index: usize| {
+        let (name, _, expected) = &entries[index];
         let file = cache.open(name.as_str(), Some("v1".into()), BLOCK);
         assert_eq!(&exec.drive(file.read(0..BLOCK, None)).unwrap(), expected);
         sim.run_until_idle();
-        assert_eq!(sim.io_stats().chunk_writes(), writes + index as u64 + 1);
+        assert_eq!(sim.io_stats().chunk_writes(), index as u64 + 1);
+    };
+
+    // Drive 1 can fill all three remaining slots while drive 0 keeps its reserve.
+    let low = KEEP_FREE - PAGE_SIZE as u64;
+    sim.set_device_free_space(0, Some(low));
+    for index in 2..5 {
+        read(index);
         assert_eq!(sim.device_free_space(0), Some(low));
-        assert_eq!(sim.device_free_space(1), other_free);
+        assert_eq!(
+            sim.device_free_space(1),
+            Some(drive1_initial - PAGE_SIZE as u64 - index as u64 * BLOCK)
+        );
     }
 
-    // A new block can consume space again after both drives recover.
-    let restored = KEEP_FREE + 8 * BLOCK;
-    sim.set_device_free_space(0, Some(restored));
-    sim.set_device_free_space(1, Some(restored));
-    let (name, _, expected) = &entries[4];
-    let file = cache.open(name.as_str(), Some("v1".into()), BLOCK);
-    assert_eq!(&exec.drive(file.read(0..BLOCK, None)).unwrap(), expected);
-    sim.run_until_idle();
-    assert_eq!(sim.io_stats().chunk_writes(), writes + 3);
-    assert_eq!(
-        sim.device_free_space(0).unwrap() + sim.device_free_space(1).unwrap(),
-        2 * restored - BLOCK
-    );
+    // With both drives low, only an in-place overwrite fits.
+    sim.set_device_free_space(1, Some(low));
+    read(5);
+    assert_eq!(sim.device_free_space(0), Some(low));
+    assert_eq!(sim.device_free_space(1), Some(low));
+
+    // Drive 0 can resume sparse writes independently.
+    sim.set_device_free_space(0, Some(KEEP_FREE));
+    read(6);
+    assert_eq!(sim.device_free_space(0), Some(KEEP_FREE - BLOCK));
+    assert_eq!(sim.device_free_space(1), Some(low));
     exec.drive(cache.shutdown()).unwrap();
 }

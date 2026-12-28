@@ -173,16 +173,17 @@ impl<T> CacheBuilder<T> {
     }
 
     /// Adds a Unix cache file with a capacity of at least 1 MiB, one file per drive.
-    /// The cache stripes blocks equally across files. Each file stores as many whole
-    /// 1 MiB blocks as the smallest file permits. Extra capacity stays unused.
+    /// The cache stripes blocks equally across files. Every file must specify the same
+    /// number of whole 1 MiB blocks (`Error::InvalidArgument` otherwise); trailing
+    /// sub-block bytes stay unused.
     ///
     /// `build` locks each file and fails if the path is replaced while it opens. A file that was
     /// truncated or replaced since the last run starts the cache cold. While the cache is open, no
     /// other process may write, truncate, or replace its files: `t4` does not detect that.
     ///
-    /// Files take room as blocks are written. A block goes to disk only while each filesystem
-    /// keeps 64 MiB and two blocks free. The check is best effort: another writer on the same
-    /// filesystem can still fill it.
+    /// Files take room as blocks are written. A block allocates new space on a drive only while
+    /// that filesystem keeps 64 MiB and two blocks free; already-allocated extents remain reusable.
+    /// The check is best effort: another writer on the same filesystem can still fill it.
     pub fn with_disk_file(mut self, path: impl Into<PathBuf>, capacity: u64) -> Self {
         self.disk_files.push(DiskFile::new(path.into(), capacity));
         self

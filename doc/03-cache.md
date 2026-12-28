@@ -273,8 +273,8 @@ table.
 
     `CacheBuilder::with_memory_capacity` requires at least 1 MiB.
     Each optional Unix disk file also requires at least 1 MiB.
-    The cache stripes blocks equally across files. The smallest file sets
-    the number of whole blocks per file. The cache can use memory alone
+    The cache stripes blocks equally across files, and every file must
+    configure the same number of whole 1 MiB blocks. The cache can use memory alone
     on Linux, macOS, and Windows. Queue depth,
     direct I/O, log file, tracked-path limit, `PlacementPolicy`, and
     `ReadPolicy` are all optional.

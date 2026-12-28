@@ -455,18 +455,34 @@ impl FreeChunks {
     pub(super) fn allocate_masked(
         &mut self,
         skip_if_free_at_most: Option<u32>,
-        words: usize,
-        mask_word: impl Fn(usize) -> u64,
-        mut accept: impl FnMut(ChunkId) -> bool,
+        preferred: (usize, impl Fn(usize) -> u64),
+        fallback: (usize, impl Fn(usize) -> u64),
+        accept: impl FnMut(ChunkId) -> bool,
     ) -> Result<ChunkId, u32> {
         if self.free_count == 0
             || self.closed
-            || words == 0
             || skip_if_free_at_most.is_some_and(|known| self.free_count <= known)
         {
             return Err(self.free_count);
         }
+        // Both scans and the count on a miss share one snapshot of the free set.
+        let chunk = self
+            .find_masked(preferred, |_| true)
+            .or_else(|| self.find_masked(fallback, accept))
+            .ok_or(self.free_count)?;
+        self.take(chunk);
+        Ok(chunk)
+    }
+
+    fn find_masked(
+        &self,
+        (words, mask_word): (usize, impl Fn(usize) -> u64),
+        mut accept: impl FnMut(ChunkId) -> bool,
+    ) -> Option<ChunkId> {
         let limit = words.min(self.taken.len());
+        if limit == 0 {
+            return None;
+        }
         let start = self.cursor % limit;
         for offset in 0..limit {
             let word_index = (start + offset) % limit;
@@ -475,13 +491,12 @@ impl FreeChunks {
                 let bit = candidates.trailing_zeros();
                 let chunk = ChunkId::new((word_index * Self::WORD_BITS) as u32 + bit);
                 if accept(chunk) {
-                    self.take(chunk);
-                    return Ok(chunk);
+                    return Some(chunk);
                 }
                 candidates &= candidates - 1;
             }
         }
-        Err(self.free_count)
+        None
     }
 
     #[cfg(any(
@@ -522,14 +537,24 @@ mod tests {
     fn allocate_masked_gates_skip_mask_reads() {
         let mut free = FreeChunks::new(4);
         assert_eq!(
-            free.allocate_masked(Some(4), 1, |_| panic!("skip gate failed"), |_| true),
+            free.allocate_masked(
+                Some(4),
+                (1, |_| panic!("skip gate failed")),
+                (1, |_| panic!("fallback")),
+                |_| true
+            ),
             Err(4)
         );
         for _ in 0..4 {
             assert!(free.allocate().is_some());
         }
         assert_eq!(
-            free.allocate_masked(None, 1, |_| panic!("empty gate failed"), |_| true),
+            free.allocate_masked(
+                None,
+                (1, |_| panic!("empty gate failed")),
+                (1, |_| panic!("fallback")),
+                |_| true
+            ),
             Err(0)
         );
     }

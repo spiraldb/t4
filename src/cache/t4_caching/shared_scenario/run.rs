@@ -138,8 +138,7 @@ impl<'s> ScenarioRun<'s> {
     /// priority below theirs.
     const SETTLE_STEPS: usize = 32;
 
-    /// Cache file n is `cache<n>`, n blocks larger than file 0: room a tier on a smaller file
-    /// leaves unused.
+    /// Cache file n is `cache<n>`; all configured files share `settings.disk_blocks` capacity.
     const CACHE_FILES: usize = 3;
 
     pub(super) fn start(settings: &'s SharedSettings) -> Self {
@@ -320,7 +319,7 @@ impl<'s> ScenarioRun<'s> {
         let settings = self.settings;
         let store = Arc::clone(&self.slots[slot].store) as Arc<dyn ObjectStore>;
         let builder = (self.files.iter()).fold(T4Caching::builder(store), |builder, &file| {
-            let blocks = settings.disk_blocks + file as u64;
+            let blocks = settings.disk_blocks;
             builder.with_disk_file(format!("cache{file}"), blocks * BLOCK_SIZE_U64)
         });
         let builder = builder

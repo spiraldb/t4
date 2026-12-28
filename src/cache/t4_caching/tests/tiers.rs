@@ -156,7 +156,7 @@ fn a_cache_file_has_one_owner() {
     });
 }
 
-/// Files of unequal size each hold as many chunks as the smallest.
+/// Multi-file disk tiers reject unequal whole-block counts and stripe across matching files.
 #[cfg(feature = "shuttle")]
 #[test]
 fn the_disk_tier_stripes_over_its_files() {
@@ -165,14 +165,28 @@ fn the_disk_tier_stripes_over_its_files() {
         let inner = Arc::new(CountingStore::default());
         let sizes = Arc::new(Mutex::new(None));
         let seen = Arc::clone(&sizes);
-        let (small, large) = (dir.path().join("small"), dir.path().join("large"));
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        let unequal = dir
+            .holding(T4Caching::builder(
+                Arc::clone(&inner) as Arc<dyn ObjectStore>
+            ))
+            .with_memory_capacity(MIB)
+            .with_disk_file(&first, 3 * MIB)
+            .with_disk_file(&second, 5 * MIB)
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(unequal, crate::Error::InvalidArgument(_)),
+            "{unequal}"
+        );
+
         let store = dir
             .holding(T4Caching::builder(
                 Arc::clone(&inner) as Arc<dyn ObjectStore>
             ))
             .with_memory_capacity(MIB)
-            .with_disk_file(&small, 3 * MIB)
-            .with_disk_file(&large, 5 * MIB)
+            .with_disk_file(&first, 3 * MIB)
+            .with_disk_file(&second, 3 * MIB + 512 * 1024)
             .with_placement_policy(move |tiers: TierSizes| {
                 *seen.lock().unwrap() = Some(tiers);
                 ClockPolicy::new(tiers.memory_chunks(), tiers.disk_chunks())
@@ -181,7 +195,7 @@ fn the_disk_tier_stripes_over_its_files() {
             .unwrap();
         let tiers = sizes.lock().unwrap().expect("build made the policy");
         assert_eq!(tiers.disk_chunks().unwrap().get(), 6);
-        for file in [&small, &large] {
+        for file in [&first, &second] {
             let opened = dir.file_system.open_existing(file, false).unwrap();
             // Its owner's page and its chunks.
             assert_eq!(opened.size().unwrap(), crate::PAGE_SIZE_U64 + 3 * MIB);
