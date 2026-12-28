@@ -340,11 +340,10 @@ struct PinsExhaustedFixture {
 impl PinsExhaustedFixture {
     const UNPINNED_BLOCK_START: u64 = 3 * BLOCK_BYTES;
 
-    fn new(len: u64) -> Self {
+    fn new(len: u64, data: &Bytes) -> Self {
         let store = Arc::new(InMemory::new());
         let hot_path = Path::from("hot");
-        let data = WarmFixture::pattern_bytes(FILE_BYTES);
-        block_on(store.put(&hot_path, data.into())).unwrap();
+        block_on(store.put(&hot_path, data.clone().into())).unwrap();
         let hot_meta = block_on(store.head(&hot_path)).unwrap();
 
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
@@ -440,12 +439,15 @@ impl ColdFixture {
             .with_placement_policy(move |sizes| FixedPlacementPolicy::new(sizes, admit))
             .build()
             .unwrap();
-        let file = cache.open_listed(meta);
-        Self {
+        let fixture = Self {
             _dir: dir,
+            file: cache.open_listed(meta),
             _cache: cache,
-            file,
-        }
+        };
+        // Both policies leave the block cold. Pay for first use of the index and pages here.
+        fixture.read(64 << 10);
+        assert!(fixture.file.try_read_memory(0..4096).is_none());
+        fixture
     }
 
     fn read(&self, len: u64) {
@@ -768,7 +770,10 @@ impl RoundLifecycle for PinsExhaustedFixture {
     sample_size = SINGLE_BLOCK_SAMPLE_SIZE,
 )]
 fn warm_ram_read_pins_exhausted(bencher: Bencher, len: u64) {
-    let pool = FixturePool::pooled(PINS_EXHAUSTED_FIXTURES, || PinsExhaustedFixture::new(len));
+    let payload = WarmFixture::pattern_bytes(FILE_BYTES);
+    let pool = FixturePool::pooled(PINS_EXHAUSTED_FIXTURES, || {
+        PinsExhaustedFixture::new(len, &payload)
+    });
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| pool.acquire())
@@ -976,23 +981,26 @@ impl DistinctBlocksFixture {
     const TOTAL_BYTES: u64 = DISTINCT_BLOCKS * BLOCK_BYTES;
     const CAPACITY_BYTES: u64 = 2 * Self::TOTAL_BYTES;
 
-    fn with_payload(payload: &Bytes) -> Self {
+    fn with_payload(payload: &Bytes, capacity: u64) -> Self {
         let store = Arc::new(InMemory::new());
         let hot_path = Path::from("distinct-hot");
         block_on(store.put(&hot_path, payload.clone().into())).unwrap();
         let meta = block_on(store.head(&hot_path)).unwrap();
 
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(Self::CAPACITY_BYTES)
+            .with_memory_capacity(capacity)
             .build()
             .unwrap();
         let hot = cache.open_listed(meta);
-        block_on(hot.read(0..Self::TOTAL_BYTES, None)).unwrap();
+        block_on(hot.read(0..payload.len() as u64, None)).unwrap();
         block_on(store.delete(&hot_path)).unwrap();
 
-        for slot in 0..DISTINCT_BLOCKS {
+        for slot in 0..payload.len() as u64 / BLOCK_BYTES {
             let start = slot * BLOCK_BYTES;
-            assert!(hot.try_read_memory(start..start + 64).is_some());
+            // A resident copy also returns Some. Two live pins must share one address.
+            let range = start..start + 64;
+            let bytes = hot.try_read_memory(range.clone()).unwrap();
+            assert_eq!(bytes.as_ptr(), hot.try_read_memory(range).unwrap().as_ptr());
         }
         Self { _cache: cache, hot }
     }
@@ -1034,13 +1042,69 @@ impl ThreadSlotMap {
 fn distinct_try_read_memory_hit(bencher: Bencher, len: u64) {
     let payload = WarmFixture::pattern_bytes(DistinctBlocksFixture::TOTAL_BYTES);
     let pool = FixturePool::pooled(DISTINCT_FIXTURES, || {
-        DistinctBlocksFixture::with_payload(&payload)
+        DistinctBlocksFixture::with_payload(&payload, DistinctBlocksFixture::CAPACITY_BYTES)
     });
     let thread_slots = ThreadSlotMap::new();
     bencher
         .counter(BytesCount::new(len))
         .with_inputs(|| (pool.acquire(), thread_slots.slot_for_current_thread()))
         .bench_refs(|(lease, slot)| lease.fixture().try_read_slot(*slot, len));
+}
+
+/// The distinct case uses 16 of 32 chunks, below both the 7/8 pin cap and a 5/8 reserve.
+/// A sweep of all 64 resident chunks forces cold promotions and donor reclaims.
+struct FullPoolFixture {
+    resident: DistinctBlocksFixture,
+    cursor: AtomicUsize,
+}
+
+impl RoundLifecycle for FullPoolFixture {}
+
+impl FullPoolFixture {
+    const BLOCKS: usize = 64;
+    const TOTAL_BYTES: u64 = Self::BLOCKS as u64 * BLOCK_BYTES;
+
+    fn with_payload(payload: &Bytes) -> Self {
+        let resident = DistinctBlocksFixture::with_payload(payload, Self::TOTAL_BYTES);
+        Self {
+            resident,
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    fn next_block(&self) -> u64 {
+        let index = self.cursor.fetch_add(1, Ordering::Relaxed) % Self::BLOCKS;
+        index as u64 * BLOCK_BYTES
+    }
+}
+
+#[divan::bench(
+    threads = [1, CONTENDED_MAX_THREADS],
+    args = [4096],
+    sample_count = DISTINCT_SAMPLE_COUNT,
+    sample_size = CONTENDED_SAMPLE_SIZE,
+)]
+fn full_pool_try_read_memory_hit(bencher: Bencher, len: u64) {
+    let payload = WarmFixture::pattern_bytes(FullPoolFixture::TOTAL_BYTES);
+    let pool = FixturePool::pooled(4, || FullPoolFixture::with_payload(&payload));
+    bencher
+        .counter(BytesCount::new(len))
+        .with_inputs(|| {
+            let lease = pool.acquire();
+            let block = lease.fixture().next_block();
+            (lease, block)
+        })
+        .bench_refs(|(lease, start)| {
+            // Concurrent pin transitions can force a copy. Include its cost in the gate.
+            let bytes = lease
+                .fixture()
+                .resident
+                .hot
+                .try_read_memory(*start..*start + len)
+                .unwrap();
+            assert_eq!(bytes.len() as u64, len);
+            divan::black_box(bytes);
+        });
 }
 
 struct FastIndexedStore {
@@ -1169,21 +1233,16 @@ impl ObjectStore for FastIndexedStore {
 /// across all `64,536` entries.
 struct KnownFilesScaleFixture {
     cache: T4Caching,
-    paths: Vec<Path>,
-    cursor: AtomicUsize,
 }
 
 impl KnownFilesScaleFixture {
-    fn new() -> Self {
+    fn new(paths: &[Path]) -> Self {
         let store = Arc::new(FastIndexedStore::new(KNOWN_FILES_OBJECT_BYTES));
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
             .with_memory_capacity(64 << 20)
             .with_max_tracked_paths(KNOWN_FILES_TRACKED_CAP)
             .build()
             .unwrap();
-        let paths: Vec<Path> = (0..KNOWN_FILES_POPULATION)
-            .map(|idx| Path::from(format!("index-scale/part-{idx:05}.parquet")))
-            .collect();
         block_on(async {
             stream::iter(paths.iter())
                 .for_each_concurrent(64, |path| async {
@@ -1205,28 +1264,29 @@ impl KnownFilesScaleFixture {
             block_on(cache.known_size(&paths[KNOWN_FILES_POPULATION - 1])),
             Some(KNOWN_FILES_OBJECT_BYTES),
         );
-        Self {
-            cache,
-            paths,
-            cursor: AtomicUsize::new(0),
-        }
+        Self { cache }
     }
 
-    fn next_index(&self) -> usize {
-        self.cursor.fetch_add(KNOWN_FILES_STRIDE, Ordering::Relaxed) % self.paths.len()
-    }
-
-    fn lookup_at(&self, index: usize) {
-        let size = block_on(self.cache.known_size(&self.paths[index]));
+    fn lookup(&self, path: &Path) {
+        let size = block_on(self.cache.known_size(path));
         assert_eq!(size, Some(KNOWN_FILES_OBJECT_BYTES));
         divan::black_box(size);
     }
 }
 
+impl RoundLifecycle for KnownFilesScaleFixture {}
+
 #[divan::bench(sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn known_files_lookup_64k(bencher: Bencher) {
-    let fixture = KnownFilesScaleFixture::new();
+    let paths: Vec<Path> = (0..KNOWN_FILES_POPULATION)
+        .map(|idx| Path::from(format!("index-scale/part-{idx:05}.parquet")))
+        .collect();
+    let pool = FixturePool::pooled(4, || KnownFilesScaleFixture::new(&paths));
+    let cursor = AtomicUsize::new(0);
     bencher
-        .with_inputs(|| fixture.next_index())
-        .bench_local_refs(|index| fixture.lookup_at(*index));
+        .with_inputs(|| {
+            let index = cursor.fetch_add(KNOWN_FILES_STRIDE, Ordering::Relaxed) % paths.len();
+            (pool.acquire(), &paths[index])
+        })
+        .bench_local_refs(|(lease, path)| lease.fixture().lookup(path));
 }
