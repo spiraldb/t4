@@ -302,6 +302,7 @@ def run_cli_compare(
     base_records: list[dict[str, Any]],
     head_records: list[dict[str, Any]],
     *,
+    monotonic_base_records: list[dict[str, Any]] | None = None,
     fail_on_regression: bool = False,
     threshold: float | None = None,
     min_abs_delta_ns: float | None = None,
@@ -329,6 +330,13 @@ def run_cli_compare(
             "--out-json",
             str(out_json),
         ]
+        if monotonic_base_records is not None:
+            monotonic_path = tmp_path / "paired_base.json"
+            monotonic_path.write_text(
+                json.dumps(make_results_payload("bbbbbbbbbb", monotonic_base_records)),
+                encoding="utf-8",
+            )
+            argv += ["--monotonic-vs-base", str(monotonic_path)]
         if threshold is not None:
             argv += ["--regression-threshold", str(threshold)]
         if min_abs_delta_ns is not None:
@@ -1060,6 +1068,117 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             self.assertEqual(summary["rescaled"], expected_rescaled, msg=name)
             self.assertGreater(summary["gated_compared"], 0, msg=name)
 
+    def test_rescaled_disk_restart_geometry_against_saved_baselines_and_matching_gates(self) -> None:
+        # (a) Synthetic post-scaling full-suite payload built from the actual checked-in baselines
+        # with 4x-8x scaled `disk_restart` block counts and durations: `disk_restart` rows are
+        # marked `rescaled` (`regressions == 0`), while all compatible micro/workloads/cold_reads
+        # metrics remain strictly gated.
+        template_records = make_full_v2_records(suite="all", include_competitors=True)
+        for name, expected_rescaled in (
+            ("c781563-v0.3.2.json", 2),
+            ("ababf10-v0.4.0-rc-i7i.json", 9),
+        ):
+            base_payload = json.loads((CI_DIR.parent / "baselines" / name).read_text(encoding="utf-8"))
+            base_by_id = {r["id"]: r for r in base_payload["results"]}
+            head_records: list[dict[str, Any]] = []
+            for tmpl in template_records:
+                rid = tmpl["id"]
+                if rid.startswith("nvme/disk_restart/"):
+                    # 4x-8x larger duration reflecting 32768 / 16384 blocks vs 8192 / 2048 / 4096.
+                    name_val = base_by_id[rid]["name"] if rid in base_by_id else tmpl["name"]
+                    head_records.append(dict(tmpl, name=name_val, value=24.5))
+                elif rid in base_by_id:
+                    b_rec = base_by_id[rid]
+                    head_records.append(dict(b_rec))
+                else:
+                    head_records.append(dict(tmpl))
+            head_payload = make_results_payload(
+                "newhead000",
+                head_records,
+                suite="all",
+                smoke=False,
+                include_competitors=True,
+                allow_missing=False,
+            )
+            summary, md = run_suite.compare_payloads(base_payload, head_payload)
+            self.assertEqual(summary["regressions"], 0, msg=name)
+            self.assertEqual(summary["missing"], 0, msg=name)
+            self.assertEqual(summary["rescaled"], expected_rescaled, msg=name)
+            self.assertGreater(summary["gated_compared"], 0, msg=name)
+            self.assertIn(f"{expected_rescaled} rescaled", md)
+            rescaled_rows = [c for c in summary["comparisons"] if c["status"] == "rescaled"]
+            self.assertEqual(len(rescaled_rows), expected_rescaled, msg=name)
+            for row in rescaled_rows:
+                self.assertFalse(row["gated"])
+                self.assertIsNone(row["threshold_pct"])
+                self.assertIsNone(row["delta_pct"])
+                self.assertIn("rescaled (", row["geometry_note"])
+            self.assertIn("| `disk_restart::64m-files (rebuild)` |", md)
+            self.assertIn("| rescaled (8192->65536 blocks) | — | ℹ️ |", md)
+
+            # Introducing a regression on a compatible gated metric (`cold_reads` throughput) against
+            # the saved baseline still trips the gate!
+            regressed_records = [
+                dict(r, value=round(r["value"] * 0.75, 3))
+                if r["id"] == "nvme/cold_reads/t4/throughput"
+                else r
+                for r in head_records
+            ]
+            reg_head = make_results_payload(
+                "reghead000",
+                regressed_records,
+                suite="all",
+                smoke=False,
+                include_competitors=True,
+                allow_missing=False,
+            )
+            reg_summary, _ = run_suite.compare_payloads(base_payload, reg_head)
+            self.assertEqual(reg_summary["regressions"], 1, msg=name)
+
+        # (b) Matching `(blocks, file_blocks)` `disk_restart` rows remain strictly gated and fail
+        # on >= 10% (>= 0.25 ms floor) regression; differing `file_blocks` marks `rescaled`.
+        same_geom = {"blocks": 32768, "file_blocks": 64}
+        rc_same, sum_same, _ = run_cli_compare(
+            [rec("nvme/disk_restart/64m-files/build_ms", 12.0, details=same_geom)],
+            [rec("nvme/disk_restart/64m-files/build_ms", 14.0, details=same_geom)],
+            fail_on_regression=True,
+        )
+        self.assertEqual(rc_same, 1)
+        self.assertEqual(sum_same["regressions"], 1)
+        self.assertEqual(sum_same["rescaled"], 0)
+        self.assertEqual(sum_same["comparisons"][0]["status"], "regression")
+
+        # (c) A payload with ONLY rescaled `disk_restart` rows and 0 other gated comparisons
+        # fails `--fail-on-regression` closed because `gated_compared == 0`.
+        rc_only_rescaled, sum_only_rescaled, md_only_rescaled = run_cli_compare(
+            [rec("nvme/disk_restart/64m-files/build_ms", 4.47, details={"blocks": 8192, "file_blocks": 64})],
+            [rec("nvme/disk_restart/64m-files/build_ms", 16.2, details={"blocks": 32768, "file_blocks": 64})],
+            fail_on_regression=True,
+        )
+        self.assertEqual(rc_only_rescaled, 1)
+        self.assertEqual(sum_only_rescaled["regressions"], 0)
+        self.assertEqual(sum_only_rescaled["gated_compared"], 0)
+        self.assertEqual(sum_only_rescaled["rescaled"], 1)
+        self.assertEqual(sum_only_rescaled["comparisons"][0]["status"], "rescaled")
+        self.assertIn("1 rescaled", md_only_rescaled)
+
+        rc_fb_rescaled, sum_fb_rescaled, _ = run_cli_compare(
+            [
+                rec("nvme/disk_restart/64m-files/build_ms", 12.0, details={"blocks": 32768, "file_blocks": 64}),
+                rec("nvme/cold_reads/t4/throughput", 10.0),
+            ],
+            [
+                rec("nvme/disk_restart/64m-files/build_ms", 18.0, details={"blocks": 32768, "file_blocks": 32}),
+                rec("nvme/cold_reads/t4/throughput", 10.0),
+            ],
+            fail_on_regression=True,
+        )
+        self.assertEqual(rc_fb_rescaled, 0)
+        self.assertEqual(sum_fb_rescaled["rescaled"], 1)
+        self.assertEqual(
+            sum_fb_rescaled["comparisons"][0]["geometry_note"], "rescaled (64->32 file_blocks)"
+        )
+
     def test_median_mean_alignment_informational_metrics_and_payload_validation(self) -> None:
         legacy_median = [
             rec(
@@ -1104,6 +1223,103 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                 run_cli_compare([valid], [valid], threshold=bad_thresh)
             with self.assertRaises(ValueError):
                 run_cli_compare([valid], [valid], min_abs_delta_s_per_gb=bad_thresh)
+
+    def test_monotonic_release_anchor_gating_excuses_only_non_worsening_preexisting_drift(
+        self,
+    ) -> None:
+        warm_6pct = "micro/cache_paths/warm_ram_read/4096"
+        tp_10pct = "nvme/cold_reads/t4/throughput"
+
+        # 1. Gradual multi-PR drift: anchor=100, paired_base=105 (+5%, within 6% gate),
+        # head=106.5 (+1.43% vs paired_base, +6.5% vs anchor) -> worsened vs paired_base AND
+        # crossed 6% anchor gate -> MUST FAIL!
+        rc_grad, sum_grad, md_grad = run_cli_compare(
+            [rec(warm_6pct, 100.0)],
+            [rec(warm_6pct, 106.5)],
+            monotonic_base_records=[rec(warm_6pct, 105.0)],
+            fail_on_regression=True,
+        )
+        self.assertEqual(rc_grad, 1)
+        self.assertEqual(sum_grad["regressions"], 1)
+        self.assertEqual(sum_grad["preexisting_drift"], 0)
+        self.assertEqual(sum_grad["comparisons"][0]["status"], "regression")
+        self.assertIn("🔴", md_grad)
+
+        # 2. Pre-existing drift on main without worsening (improved 111.5 or exact tie 112.0 vs
+        # paired_base=112.0 against anchor=100.0): excused on merge_group, fails without flag!
+        for head_val in (111.5, 112.0):
+            rc_exc, sum_exc, md_exc = run_cli_compare(
+                [rec(warm_6pct, 100.0)],
+                [rec(warm_6pct, head_val)],
+                monotonic_base_records=[rec(warm_6pct, 112.0)],
+                fail_on_regression=True,
+            )
+            self.assertEqual(rc_exc, 0)
+            self.assertEqual(sum_exc["regressions"], 0)
+            self.assertEqual(sum_exc["preexisting_drift"], 1)
+            self.assertEqual(sum_exc["gated_compared"], 1)
+            self.assertEqual(sum_exc["monotonic_base_sha"], "bbbbbbbbbb")
+            self.assertEqual(sum_exc["comparisons"][0]["status"], "preexisting_drift")
+            self.assertEqual(sum_exc["comparisons"][0]["paired_base"], 112.0)
+            self.assertIn("⚠️", md_exc)
+            self.assertIn("pre-existing drift", md_exc)
+
+            # Without --monotonic-vs-base (scheduled/manual anchor check), unchanged -> FAILS!
+            rc_raw, sum_raw, _ = run_cli_compare(
+                [rec(warm_6pct, 100.0)],
+                [rec(warm_6pct, head_val)],
+                fail_on_regression=True,
+            )
+            self.assertEqual(rc_raw, 1)
+            self.assertEqual(sum_raw["regressions"], 1)
+            self.assertNotIn("preexisting_drift", sum_raw)
+
+        # 3. Worsening an already-drifted metric (even by +0.001 ns; tolerance 0) -> MUST FAIL!
+        for head_worse in (112.5, 112.001):
+            rc_worse, sum_worse, _ = run_cli_compare(
+                [rec(warm_6pct, 100.0)],
+                [rec(warm_6pct, head_worse)],
+                monotonic_base_records=[rec(warm_6pct, 112.0)],
+                fail_on_regression=True,
+            )
+            self.assertEqual(rc_worse, 1)
+            self.assertEqual(sum_worse["regressions"], 1)
+            self.assertEqual(sum_worse["preexisting_drift"], 0)
+            self.assertEqual(sum_worse["comparisons"][0]["status"], "regression")
+
+        # 4. Higher-is-better throughput metric (`nvme/cold_reads/t4/throughput`, 10% gate):
+        for paired_tp, head_tp, expect_rc, expect_status in (
+            (9.5, 8.9, 1, "regression"),
+            (8.5, 8.5, 0, "preexisting_drift"),
+            (8.5, 8.7, 0, "preexisting_drift"),
+            (8.5, 8.499, 1, "regression"),
+        ):
+            rc_tp, sum_tp, _ = run_cli_compare(
+                [rec(tp_10pct, 10.0)],
+                [rec(tp_10pct, head_tp)],
+                monotonic_base_records=[rec(tp_10pct, paired_tp)],
+                fail_on_regression=True,
+            )
+            self.assertEqual(rc_tp, expect_rc)
+            self.assertEqual(sum_tp["comparisons"][0]["status"], expect_status)
+
+        # 5. Metric absent from paired_base_payload cannot be excused.
+        rc_absent, sum_absent, _ = run_cli_compare(
+            [rec(warm_6pct, 100.0)],
+            [rec(warm_6pct, 112.0)],
+            monotonic_base_records=[rec(tp_10pct, 10.0)],
+            fail_on_regression=True,
+        )
+        self.assertEqual(rc_absent, 1)
+        self.assertEqual(sum_absent["regressions"], 1)
+        self.assertEqual(sum_absent["comparisons"][0]["status"], "regression")
+
+        # 6. Incompatible paired_base_payload topology fails closed.
+        anchor_p = make_results_payload("aaaaaaaaaa", [rec(warm_6pct, 100.0)], nvme_backed=True)
+        head_p = make_results_payload("hhhhhhhhhh", [rec(warm_6pct, 112.0)], nvme_backed=True)
+        bad_paired = make_results_payload("bbbbbbbbbb", [rec(warm_6pct, 112.0)], nvme_backed=False)
+        with self.assertRaisesRegex(ValueError, "nvme_backed"):
+            run_suite.compare_payloads(anchor_p, head_p, paired_base_payload=bad_paired)
 
 
 class TestSuiteRunnerAndHostPrep(unittest.TestCase):
@@ -1241,6 +1457,9 @@ out.write_text(
                 "nvme/disk_restart/64m-churn/log_replay_ms",
             ):
                 self.assertIn(expected, by_id)
+            self.assertEqual(by_id["nvme/disk_restart/64m-files/build_ms"]["details"]["blocks"], 65536)
+            self.assertEqual(by_id["nvme/disk_restart/1m-files/build_ms"]["details"]["blocks"], 16384)
+            self.assertEqual(by_id["nvme/disk_restart/64m-churn/build_ms"]["details"]["blocks"], 65536)
 
             # Simulate running `--allow-missing` against v0.3.2 anchor binaries (no tier_workload,
             # no cache_paths, single --dir cold_reads without --read-bytes, disk_restart without --churn).
@@ -1329,6 +1548,12 @@ out.write_text(
             )
             with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_800):
                 self.assertEqual(run_suite.cmd_run(args), 0)
+            smoke_by_id = {
+                r["id"]: r
+                for r in json.loads((out_dir / "results.json").read_text(encoding="utf-8"))["results"]
+            }
+            self.assertEqual(smoke_by_id["nvme/disk_restart/smoke-4m/build_ms"]["details"]["blocks"], 8)
+            self.assertEqual(smoke_by_id["nvme/disk_restart/smoke-churn/build_ms"]["details"]["blocks"], 8)
             self.assertEqual(
                 {p.name for p in nvme0.rglob("*.cache")}, {"t4.cache", "t4-restart.cache"}
             )
@@ -1777,6 +2002,152 @@ for idx, n in enumerate(names):
                 with self.assertRaisesRegex(ValueError, "missing expected benchmark record"):
                     run_suite.cmd_run(head_args)
             run_suite.binary_list_text.cache_clear()
+
+    def test_storage_profile_observability_and_workflows_jq_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sysfs, procfs = root / "sys", root / "proc"
+            sys_block = sysfs / "block"
+            procfs.mkdir(parents=True)
+
+            # EBS root volume nvme0n1 should be ignored when EC2 instance-store drives exist.
+            (sys_block / "nvme0n1/device").mkdir(parents=True)
+            (sys_block / "nvme0n1/queue").mkdir(parents=True)
+            (sys_block / "nvme0n1/device/model").write_text("Amazon Elastic Block Store\n", encoding="utf-8")
+            (sys_block / "nvme0n1/device/firmware_rev").write_text("EBS1.0\n", encoding="utf-8")
+            (sys_block / "nvme0n1/queue/write_cache").write_text("write through\n", encoding="utf-8")
+
+            for idx in (1, 2):
+                disk = sys_block / f"nvme{idx}n1"
+                (disk / "device").mkdir(parents=True)
+                (disk / "queue").mkdir(parents=True)
+                (disk / "holders/md0/md").mkdir(parents=True)
+                (disk / "device/model").write_text("Amazon EC2 NVMe Instance Storage\x00\n", encoding="utf-8")
+                (disk / "device/firmware_rev").write_text("80002111 \n", encoding="utf-8")
+                (disk / "queue/write_cache").write_text("write back\n", encoding="utf-8")
+                (disk / "holders/md0/md/chunk_size").write_text("524288\n", encoding="utf-8")
+
+            ephemeral_dir = root / "mnt/ephemeral/t4-bench"
+            ephemeral_dir.mkdir(parents=True)
+            real_ephemeral_root = os.path.realpath(root / "mnt/ephemeral")
+            (procfs / "mounts").write_text(
+                f"/dev/nvme0n1p1 / ext4 rw,relatime 0 0\n"
+                f"/dev/md0 {real_ephemeral_root} xfs rw,noatime 0 0\n",
+                encoding="utf-8",
+            )
+
+            probed = run_suite.probe_linux_storage_metadata(
+                [str(ephemeral_dir)], sys_block_dir=sys_block, proc_mounts_path=procfs / "mounts"
+            )
+            self.assertEqual(
+                probed,
+                {
+                    "nvme_firmware": "80002111",
+                    "nvme_write_cache": "write_back",
+                    "md_chunk_size": 524288,
+                    "ephemeral_fstype": "xfs",
+                },
+            )
+            self.assertEqual(
+                run_suite.probe_linux_storage_metadata(
+                    [str(ephemeral_dir)],
+                    sys_block_dir=root / "nonexistent-sys",
+                    proc_mounts_path=root / "nonexistent-mounts",
+                ),
+                {},
+            )
+
+            setup_meta = self._run_setup_helper(
+                sysfs,
+                procfs,
+                f'collect_storage_profile_metadata "{ephemeral_dir}" nvme1n1 nvme2n1 && '
+                'printf "%s|%s|%s|%s" "$T4_BENCH_NVME_FIRMWARE" "$T4_BENCH_NVME_WRITE_CACHE" '
+                '"$T4_BENCH_MD_CHUNK_SIZE" "$T4_BENCH_EPHEMERAL_FSTYPE"',
+            )
+            self.assertEqual(setup_meta.returncode, 0, msg=setup_meta.stderr)
+            self.assertEqual(setup_meta.stdout, "80002111|write_back|524288|xfs")
+
+            empty_meta = self._run_setup_helper(
+                root / "empty_sys",
+                root / "empty_proc",
+                'collect_storage_profile_metadata "/tmp/no-nvme" && '
+                'printf "%s|%s|%s|%s" "$T4_BENCH_NVME_FIRMWARE" "$T4_BENCH_NVME_WRITE_CACHE" '
+                '"$T4_BENCH_MD_CHUNK_SIZE" "$T4_BENCH_EPHEMERAL_FSTYPE"',
+            )
+            self.assertEqual(empty_meta.returncode, 0, msg=empty_meta.stderr)
+            self.assertEqual(empty_meta.stdout, "|||")
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "T4_BENCH_NVME_FIRMWARE": "FW42",
+                    "T4_BENCH_NVME_WRITE_CACHE": "write_through",
+                    "T4_BENCH_MD_CHUNK_SIZE": "65536",
+                    "T4_BENCH_EPHEMERAL_FSTYPE": "ext4",
+                },
+                clear=False,
+            ):
+                sys_info = run_suite.collect_system_info([str(ephemeral_dir)], True, "0-15", "deadbeef")
+            self.assertEqual(sys_info["nvme_firmware"], "FW42")
+            self.assertEqual(sys_info["nvme_write_cache"], "write_through")
+            self.assertEqual(sys_info["md_chunk_size"], 65536)
+            self.assertEqual(sys_info["ephemeral_fstype"], "ext4")
+
+        workflow_text = (CI_DIR.parent.parent / ".github/workflows/benchmarks.yml").read_text(encoding="utf-8")
+        self.assertIn("--monotonic-vs-base", workflow_text)
+        self.assertIn('anchor_ref="latest-release"', workflow_text)
+        if jq_bin := shutil.which("jq"):
+            jq_start = workflow_text.index("def is_bench_harness_path:")
+            jq_end = workflow_text.index("if (.files | type)", jq_start)
+            jq_defs = workflow_text[jq_start:jq_end]
+            for changed_files, expect_harness, expect_relevant in (
+                (["src/cache/t4_caching/file_handle.rs"], False, True),
+                (["Cargo.toml"], False, True),
+                (["Cargo.lock"], False, True),
+                (["bench/src/bin/disk_restart.rs"], True, True),
+                (["bench/ci/run-suite.py"], True, True),
+                ([".github/workflows/benchmarks.yml"], True, True),
+                (["bench/baselines/c781563-v0.3.2.json"], False, False),
+                (
+                    [
+                        "src/sim/driver.rs",
+                        "src/io/file_system/simulated.rs",
+                        "src/io/simulated.rs",
+                        "src/io/test_schedule/mod.rs",
+                        "src/cache/t4_caching/shared_scenario/run.rs",
+                        "src/cache/storage/persistence/tests.rs",
+                        "src/cache/foo/loom_tests.rs",
+                        "src/cache/storage/memory/shuttle_tests.rs",
+                        "src/cache/storage/cache_store/fuzzing.rs",
+                        "src/cache/storage/persistence/replay_oracle.rs",
+                        "src/cache/t4_caching/tests/reads.rs",
+                    ],
+                    False,
+                    False,
+                ),
+            ):
+                payload = json.dumps({"files": [{"filename": f} for f in changed_files]})
+                for pred, expected in (
+                    ("is_bench_harness_path", expect_harness),
+                    ("is_bench_relevant_path", expect_relevant),
+                ):
+                    proc = subprocess.run(
+                        [
+                            jq_bin,
+                            "-r",
+                            f"{jq_defs} [.files[] | (.filename, .previous_filename) | select(type == \"string\") | select({pred})] | length > 0",
+                        ],
+                        input=payload,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        check=True,
+                    )
+                    self.assertEqual(
+                        proc.stdout.strip(),
+                        "true" if expected else "false",
+                        msg=f"files={changed_files} pred={pred}",
+                    )
 
 
 if __name__ == "__main__":

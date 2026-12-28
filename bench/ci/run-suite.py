@@ -799,6 +799,88 @@ def detect_rustc_version() -> str:
     return "unknown"
 
 
+def _sanitize_sysfs_token(raw: str) -> str:
+    cleaned = raw.replace("\x00", "").strip()
+    return "_".join(cleaned.split())
+
+
+def probe_linux_storage_metadata(
+    nvme_dirs: list[str],
+    *,
+    sys_block_dir: Path = Path("/sys/block"),
+    proc_mounts_path: Path = Path("/proc/mounts"),
+) -> dict[str, Any]:
+    """Best-effort Linux block/filesystem metadata for NVMe storage profile identification."""
+    metadata: dict[str, Any] = {}
+    if sys_block_dir.is_dir():
+        nvme_candidates = sorted(p for p in sys_block_dir.glob("nvme*") if p.is_dir())
+        ec2_nvmes: list[Path] = []
+        for disk_dir in nvme_candidates:
+            with contextlib.suppress(OSError):
+                model = (disk_dir / "device/model").read_text(encoding="utf-8", errors="replace").replace("\x00", "").strip()
+                if model == "Amazon EC2 NVMe Instance Storage":
+                    ec2_nvmes.append(disk_dir)
+        selected_nvmes = ec2_nvmes or nvme_candidates
+
+        firmwares: set[str] = set()
+        write_caches: set[str] = set()
+        md_chunks: set[str] = set()
+        for disk_dir in selected_nvmes:
+            with contextlib.suppress(OSError):
+                if fw := _sanitize_sysfs_token((disk_dir / "device/firmware_rev").read_text(encoding="utf-8", errors="replace")):
+                    firmwares.add(fw)
+            with contextlib.suppress(OSError):
+                if wc := _sanitize_sysfs_token((disk_dir / "queue/write_cache").read_text(encoding="utf-8", errors="replace")):
+                    write_caches.add(wc)
+            with contextlib.suppress(OSError):
+                for holder_chunk in sorted(disk_dir.glob("holders/md*/md/chunk_size")):
+                    if chunk := _sanitize_sysfs_token(holder_chunk.read_text(encoding="utf-8", errors="replace")):
+                        md_chunks.add(chunk)
+
+        if not md_chunks:
+            with contextlib.suppress(OSError):
+                for md_chunk_path in sorted(sys_block_dir.glob("md*/md/chunk_size")):
+                    if chunk := _sanitize_sysfs_token(md_chunk_path.read_text(encoding="utf-8", errors="replace")):
+                        md_chunks.add(chunk)
+
+        if firmwares:
+            metadata["nvme_firmware"] = ",".join(sorted(firmwares))
+        if write_caches:
+            metadata["nvme_write_cache"] = ",".join(sorted(write_caches))
+        if md_chunks:
+            sorted_chunks = sorted(md_chunks)
+            if len(sorted_chunks) == 1 and sorted_chunks[0].isdigit():
+                metadata["md_chunk_size"] = int(sorted_chunks[0])
+            else:
+                metadata["md_chunk_size"] = ",".join(sorted_chunks)
+
+    if nvme_dirs and proc_mounts_path.is_file():
+        mounts: list[tuple[str, str]] = []
+        with contextlib.suppress(OSError):
+            for line in proc_mounts_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 3:
+                    mnt = parts[1].replace("\\040", " ").replace("\\011", "\t")
+                    fstype = _sanitize_sysfs_token(parts[2])
+                    if fstype:
+                        mounts.append((mnt, fstype))
+        if mounts:
+            fstypes: set[str] = set()
+            for raw_dir in nvme_dirs:
+                target = os.path.realpath(raw_dir) if os.path.exists(raw_dir) else os.path.normpath(raw_dir)
+                best_mnt, best_fs = "", ""
+                for mnt, fstype in mounts:
+                    if mnt == "/" or target == mnt or target.startswith(mnt.rstrip("/") + "/"):
+                        if len(mnt) >= len(best_mnt):
+                            best_mnt, best_fs = mnt, fstype
+                if best_fs:
+                    fstypes.add(best_fs)
+            if fstypes:
+                metadata["ephemeral_fstype"] = ",".join(sorted(fstypes))
+
+    return metadata
+
+
 def collect_system_info(
     nvme_dirs: list[str], nvme_backed: bool, bench_cpus: str | None, commit: str
 ) -> dict[str, Any]:
@@ -831,7 +913,13 @@ def collect_system_info(
         "nvme_dirs": nvme_dirs,
         "nvme_backed": nvme_backed,
     }
-    for env_key, sys_key in (("T4_BENCH_NVME_TOPOLOGY", "nvme_topology"), ("T4_BENCH_CPU_GOVERNOR", "cpu_governor")):
+    for env_key, sys_key in (
+        ("T4_BENCH_NVME_TOPOLOGY", "nvme_topology"),
+        ("T4_BENCH_CPU_GOVERNOR", "cpu_governor"),
+        ("T4_BENCH_NVME_FIRMWARE", "nvme_firmware"),
+        ("T4_BENCH_NVME_WRITE_CACHE", "nvme_write_cache"),
+        ("T4_BENCH_EPHEMERAL_FSTYPE", "ephemeral_fstype"),
+    ):
         if val := os.environ.get(env_key):
             info[sys_key] = val
     for env_key, sys_key in (
@@ -842,6 +930,10 @@ def collect_system_info(
         val = os.environ.get(env_key)
         if val is not None and val.isdigit():
             info[sys_key] = int(val)
+    if md_val := os.environ.get("T4_BENCH_MD_CHUNK_SIZE"):
+        info["md_chunk_size"] = int(md_val) if md_val.isdigit() else md_val
+    for sys_key, probed_val in probe_linux_storage_metadata(nvme_dirs).items():
+        info.setdefault(sys_key, probed_val)
     return info
 
 
@@ -1976,6 +2068,7 @@ def compare_payloads(
     head_sha: str | None = None,
     run_url: str | None = None,
     expected_suite: str | None = None,
+    paired_base_payload: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
     base_system, base_results = _validate_results_payload(base_data, "base")
     head_system, head_results = _validate_results_payload(head_data, "head")
@@ -1995,6 +2088,32 @@ def compare_payloads(
     base_ret, head_ret = base_system.get("temp_dirs_retained"), head_system.get("temp_dirs_retained")
     if base_ret is not None and head_ret is not None and bool(base_ret) != bool(head_ret):
         raise ValueError(f"cannot compare runs with unequal temp-dir retention (base={base_ret}, head={head_ret})")
+
+    paired_base_system: dict[str, Any] | None = None
+    paired_base_map: dict[str, dict[str, Any]] | None = None
+    if paired_base_payload is not None:
+        paired_base_system, paired_base_results = _validate_results_payload(paired_base_payload, "paired_base")
+        for key in ("suite", "smoke", "include_competitors"):
+            pb_val, h_val = paired_base_system.get(key), head_system.get(key)
+            if pb_val is not None and h_val is not None and pb_val != h_val:
+                raise ValueError(
+                    f"cannot compare runs with mismatched {key} (paired_base={pb_val!r}, head={h_val!r})"
+                )
+        validate_suite_completeness(
+            paired_base_system, paired_base_results, label="paired_base", suite_override=expected_suite, ignore_allow_missing=False
+        )
+        pb_nvme = paired_base_system.get("nvme_backed")
+        if not isinstance(pb_nvme, bool) or pb_nvme != head_nvme:
+            raise ValueError(
+                f"incompatible or non-boolean nvme_backed topology (paired_base={pb_nvme!r}, head={head_nvme!r})"
+            )
+        pb_ret = paired_base_system.get("temp_dirs_retained")
+        if pb_ret is not None and head_ret is not None and bool(pb_ret) != bool(head_ret):
+            raise ValueError(
+                f"cannot compare runs with unequal temp-dir retention (paired_base={pb_ret}, head={head_ret})"
+            )
+        paired_base_map = {rec["id"]: rec for rec in paired_base_results}
+
     for flag, val in (
         ("--regression-threshold", threshold if threshold is not None else 0.0),
         ("--min-abs-delta-ns", min_abs_delta_ns),
@@ -2013,7 +2132,7 @@ def compare_payloads(
     base_map = {rec["id"]: rec for rec in base_results}
     comparisons: list[dict[str, Any]] = []
     seen_head_ids: set[str] = set()
-    regressions = improvements = new_benches = missing_benches = retired_benches = rescaled_benches = 0
+    regressions = improvements = new_benches = missing_benches = retired_benches = rescaled_benches = preexisting_drift = 0
     gated_compared = informational_compared = 0
 
     for head_rec in head_results:
@@ -2029,43 +2148,47 @@ def compare_payloads(
                 informational = True
             else:
                 new_benches += 1
-            comparisons.append(
-                {
-                    "id": rec_id,
-                    "suite": head_rec["suite"],
-                    "name": head_rec["name"],
-                    "unit": head_rec["unit"],
-                    "higher_is_better": head_rec["higher_is_better"],
-                    "gated": not informational,
-                    "threshold_pct": None if informational else gate,
-                    "base": None,
-                    "head": head_val,
-                    "delta_pct": None,
-                    "status": "skipped" if skipped else "new",
-                }
-            )
+            entry: dict[str, Any] = {
+                "id": rec_id,
+                "suite": head_rec["suite"],
+                "name": head_rec["name"],
+                "unit": head_rec["unit"],
+                "higher_is_better": head_rec["higher_is_better"],
+                "gated": not informational,
+                "threshold_pct": None if informational else gate,
+                "base": None,
+                "head": head_val,
+                "delta_pct": None,
+                "status": "skipped" if skipped else "new",
+            }
+            if paired_base_map is not None:
+                entry["paired_base"] = None
+                entry["paired_delta_pct"] = None
+            comparisons.append(entry)
             continue
 
         informational = informational or is_informational_record(base_rec)
         base_val, head_val = resolve_comparable_values(base_rec, head_rec)
         if (geometry_note := incompatible_workload_geometry(rec_id, base_rec, head_rec)) is not None:
             rescaled_benches += 1
-            comparisons.append(
-                {
-                    "id": rec_id,
-                    "suite": head_rec["suite"],
-                    "name": head_rec["name"],
-                    "unit": head_rec["unit"],
-                    "higher_is_better": bool(head_rec["higher_is_better"]),
-                    "gated": False,
-                    "threshold_pct": None,
-                    "base": base_val,
-                    "head": head_val,
-                    "delta_pct": None,
-                    "status": "rescaled",
-                    "geometry_note": geometry_note,
-                }
-            )
+            entry = {
+                "id": rec_id,
+                "suite": head_rec["suite"],
+                "name": head_rec["name"],
+                "unit": head_rec["unit"],
+                "higher_is_better": bool(head_rec["higher_is_better"]),
+                "gated": False,
+                "threshold_pct": None,
+                "base": base_val,
+                "head": head_val,
+                "delta_pct": None,
+                "status": "rescaled",
+                "geometry_note": geometry_note,
+            }
+            if paired_base_map is not None:
+                entry["paired_base"] = None
+                entry["paired_delta_pct"] = None
+            comparisons.append(entry)
             continue
         # Compare the decimal values in the reports before any display rounding.
         base = Decimal(str(base_val))
@@ -2075,6 +2198,21 @@ def compare_payloads(
             raise ValueError(f"non-finite delta_pct for {rec_id}: base={base_val}, head={head_val}")
         abs_delta = abs(delta)
         higher = bool(head_rec["higher_is_better"])
+
+        paired_val: float | None = None
+        paired_delta_dec: Decimal | None = None
+        paired_delta_pct_rounded: float | None = None
+        if paired_base_map is not None and (paired_rec := paired_base_map.get(rec_id)) is not None:
+            paired_val, aligned_head_for_paired = resolve_comparable_values(paired_rec, head_rec)
+            paired_dec = Decimal(str(paired_val))
+            paired_delta_dec = Decimal(str(aligned_head_for_paired)) - paired_dec
+            paired_pct = paired_delta_dec * 100 / paired_dec
+            if not math.isfinite(paired_pct):
+                raise ValueError(
+                    f"non-finite paired_delta_pct for {rec_id}: paired_base={paired_val}, head={aligned_head_for_paired}"
+                )
+            paired_delta_pct_rounded = float(round(paired_pct, 2))
+
         if informational:
             informational_compared += 1
             status = "info"
@@ -2093,27 +2231,38 @@ def compare_payloads(
             if not delta or abs_delta < Decimal(str(floor)) or abs_delta * 100 < base * Decimal(str(gate)):
                 status = "neutral"
             elif (delta < 0) == higher:
-                status = "regression"
-                regressions += 1
+                worsened_vs_paired_base = (
+                    True
+                    if paired_delta_dec is None
+                    else ((paired_delta_dec < 0) if higher else (paired_delta_dec > 0))
+                )
+                if paired_base_map is not None and not worsened_vs_paired_base:
+                    status = "preexisting_drift"
+                    preexisting_drift += 1
+                else:
+                    status = "regression"
+                    regressions += 1
             else:
                 status = "improvement"
                 improvements += 1
 
-        comparisons.append(
-            {
-                "id": rec_id,
-                "suite": head_rec["suite"],
-                "name": head_rec["name"],
-                "unit": head_rec["unit"],
-                "higher_is_better": higher,
-                "gated": not informational,
-                "threshold_pct": None if informational else gate,
-                "base": base_val,
-                "head": head_val,
-                "delta_pct": float(round(delta_pct, 2)),
-                "status": status,
-            }
-        )
+        entry = {
+            "id": rec_id,
+            "suite": head_rec["suite"],
+            "name": head_rec["name"],
+            "unit": head_rec["unit"],
+            "higher_is_better": higher,
+            "gated": not informational,
+            "threshold_pct": None if informational else gate,
+            "base": base_val,
+            "head": head_val,
+            "delta_pct": float(round(delta_pct, 2)),
+            "status": status,
+        }
+        if paired_base_map is not None:
+            entry["paired_base"] = paired_val
+            entry["paired_delta_pct"] = paired_delta_pct_rounded
+        comparisons.append(entry)
 
     for base_rec in base_results:
         rec_id = base_rec["id"]
@@ -2127,24 +2276,29 @@ def compare_payloads(
         else:
             missing_benches += 1
             status = "missing"
-        comparisons.append(
-            {
-                "id": rec_id,
-                "suite": base_rec["suite"],
-                "name": base_rec["name"],
-                "unit": base_rec["unit"],
-                "higher_is_better": bool(base_rec["higher_is_better"]),
-                "gated": not informational,
-                "threshold_pct": None if informational else regression_threshold_pct(rec_id, threshold),
-                "base": base_val,
-                "head": None,
-                "delta_pct": None,
-                "status": status,
-            }
-        )
+        entry = {
+            "id": rec_id,
+            "suite": base_rec["suite"],
+            "name": base_rec["name"],
+            "unit": base_rec["unit"],
+            "higher_is_better": bool(base_rec["higher_is_better"]),
+            "gated": not informational,
+            "threshold_pct": None if informational else regression_threshold_pct(rec_id, threshold),
+            "base": base_val,
+            "head": None,
+            "delta_pct": None,
+            "status": status,
+        }
+        if paired_base_map is not None:
+            entry["paired_base"] = None
+            entry["paired_delta_pct"] = None
+        comparisons.append(entry)
 
     resolved_base_sha = (base_sha or str(base_system.get("commit", "base")))[:10]
     resolved_head_sha = (head_sha or str(head_system.get("commit", "head")))[:10]
+    resolved_paired_base_sha = (
+        str(paired_base_system.get("commit", "paired-base"))[:10] if paired_base_system is not None else None
+    )
     compared = gated_compared + informational_compared
     skipped_count = sum(c["status"] == "skipped" for c in comparisons)
     policy = "6% / 8% / 10% by metric" if threshold is None else f"{threshold:g}% uniform"
@@ -2166,13 +2320,18 @@ def compare_payloads(
 
     retired_note = f" · {retired_benches} retired" if retired_benches > 0 else ""
     rescaled_note = f" · {rescaled_benches} rescaled" if rescaled_benches > 0 else ""
+    drift_note = f" · {preexisting_drift} pre-existing drift" if preexisting_drift > 0 else ""
     lines = [
         f"## t4 Benchmark Comparison: `{resolved_base_sha}` → `{resolved_head_sha}`",
         "",
-        f"**{status_badge}** · {policy} · {improvements} improvement(s) · {new_benches} new · {missing_benches} missing{retired_note}{rescaled_note}",
+        f"**{status_badge}** · {policy} · {improvements} improvement(s) · {new_benches} new · {missing_benches} missing{retired_note}{rescaled_note}{drift_note}",
         "",
         f"- **Host:** `{head_system.get('arch', 'unknown')}` · `{head_system.get('cpu_count', 'unknown')}` CPUs (`{head_system.get('cpu_model', 'unknown')}`) · `nvme_backed={head_system['nvme_backed']}`",
     ]
+    if resolved_paired_base_sha is not None:
+        lines.append(
+            f"- **Monotonic release-anchor gate:** Metrics exceeding the anchor gate without worsening vs paired base `{resolved_paired_base_sha}` are marked `⚠️` (`preexisting_drift`) and do not block Merge Queue."
+        )
     for target, flag in sorted(skipped_flags.items()):
         lines.append(f"- Skipped `{target}` because the baseline CLI lacks `{flag}`.")
     if run_url:
@@ -2185,7 +2344,13 @@ def compare_payloads(
         )
     lines.append("")
 
-    badges = {"regression": "🔴", "improvement": "🟢", "neutral": "⚪", "info": "ℹ️"}
+    badges = {
+        "regression": "🔴",
+        "preexisting_drift": "⚠️",
+        "improvement": "🟢",
+        "neutral": "⚪",
+        "info": "ℹ️",
+    }
     for suite_key, title in SUITE_TITLES:
         group = [c for c in comparisons if c["suite"] == suite_key]
         if not group:
@@ -2209,7 +2374,13 @@ def compare_payloads(
             else:
                 base_str = format_value(c["base"], c["unit"])
                 sign = "+" if c["delta_pct"] >= 0 else ""
-                lines.append(f"| `{c['name']}` | {base_str} | **{head_str}** | {sign}{c['delta_pct']:.1f}% | {gate_str} | {badges[c['status']]} |")
+                status_cell = badges[c["status"]]
+                if c["status"] == "preexisting_drift" and c.get("paired_base") is not None:
+                    paired_str = format_value(c["paired_base"], c["unit"])
+                    p_pct = c["paired_delta_pct"]
+                    p_sign = "+" if p_pct >= 0 else ""
+                    status_cell = f"⚠️ pre-existing (base {paired_str}, {p_sign}{p_pct:.1f}%)"
+                lines.append(f"| `{c['name']}` | {base_str} | **{head_str}** | {sign}{c['delta_pct']:.1f}% | {gate_str} | {status_cell} |")
         lines.append("")
 
     summary_json: dict[str, Any] = {
@@ -2234,12 +2405,19 @@ def compare_payloads(
         "rescaled": rescaled_benches,
         "comparisons": comparisons,
     }
+    if resolved_paired_base_sha is not None:
+        summary_json["monotonic_base_sha"] = resolved_paired_base_sha
+        summary_json["preexisting_drift"] = preexisting_drift
     return summary_json, "\n".join(lines) + "\n"
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
     base_data = json.loads(Path(args.base).read_text(encoding="utf-8"))
     head_data = json.loads(Path(args.head).read_text(encoding="utf-8"))
+    monotonic_base_path = getattr(args, "monotonic_vs_base", None)
+    paired_base_data = (
+        json.loads(Path(monotonic_base_path).read_text(encoding="utf-8")) if monotonic_base_path else None
+    )
     summary_json, markdown = compare_payloads(
         base_data,
         head_data,
@@ -2251,6 +2429,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         head_sha=args.head_sha,
         run_url=args.run_url,
         expected_suite=getattr(args, "expected_suite", None),
+        paired_base_payload=paired_base_data,
     )
     _atomic_write_text(Path(args.out_md), markdown)
     _atomic_write_text(Path(args.out_json), json.dumps(summary_json, indent=2) + "\n")
@@ -2309,6 +2488,11 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--head-sha", default=None)
     cmp_p.add_argument("--run-url", default=None)
     cmp_p.add_argument("--expected-suite", choices=["all", *VALID_SUITES], default=None)
+    cmp_p.add_argument(
+        "--monotonic-vs-base",
+        default=None,
+        help="Optional paired base results.json; excuses anchor regressions that did not worsen vs paired base",
+    )
     cmp_p.set_defaults(func=cmd_compare)
 
     return parser
