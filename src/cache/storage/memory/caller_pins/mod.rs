@@ -249,12 +249,21 @@ pub(super) enum PromoteOutcome {
 pub(super) struct CallerPins {
     #[cfg(all(loom, test))]
     creator: loom::thread::ThreadId,
+    #[cfg(all(loom, test))]
+    pool_live: std::sync::Arc<loom::sync::atomic::AtomicBool>,
     stripes: Box<[ReaderStripe]>,
     ctrls: Box<[ChunkCtrl]>,
     free_tokens: AtomicU32,
     reclaim_cursor: AtomicU32,
     reclaim_stride: u32,
     limit: u32,
+}
+
+#[cfg(all(loom, test))]
+impl Drop for CallerPins {
+    fn drop(&mut self) {
+        self.pool_live.store(false, Ordering::Release);
+    }
 }
 
 impl CallerPins {
@@ -272,6 +281,8 @@ impl CallerPins {
         Self {
             #[cfg(all(loom, test))]
             creator: loom::thread::current().id(),
+            #[cfg(all(loom, test))]
+            pool_live: std::sync::Arc::new(loom::sync::atomic::AtomicBool::new(true)),
             stripes: (0..Self::STRIPE_COUNT)
                 .map(|_| ReaderStripe::new(chunk_count))
                 .collect(),
@@ -355,6 +366,8 @@ impl CallerPins {
     /// on `token_owners`.
     #[inline]
     pub(super) unsafe fn release_unstriped_raw(this: *const Self, chunk: ChunkId) {
+        #[cfg(all(loom, test))]
+        assert!(unsafe { &(*this).pool_live }.load(Ordering::Acquire));
         let ctrl: *const ChunkCtrl = unsafe { &raw const (*this).ctrls[chunk.index() as usize] };
         let prev = unsafe { &(*ctrl).token_owners }.fetch_and(!UNSTRIPED_OWNER, Ordering::AcqRel);
         debug_assert_ne!(prev & UNSTRIPED_OWNER, 0);
@@ -485,6 +498,9 @@ impl CallerPins {
         chunk: ChunkId,
         on_unpin: impl FnOnce(ChunkId) -> Keepalive,
     ) {
+        #[cfg(all(loom, test))]
+        assert!(unsafe { &(*this).pool_live }.load(Ordering::Acquire));
+
         // SAFETY: Our active stripe hold keeps `PoolInner` and `CallerPins` alive until the
         // `word.update` CAS below releases that hold.
         let word: *const AtomicU32 = unsafe { (*this).stripes[stripe as usize].word(chunk) };
@@ -513,7 +529,15 @@ impl CallerPins {
         let pending_drains: *const AtomicU32 = unsafe { &raw const (*ctrl).pending_drains };
         if unsafe { &*pending_drains }.fetch_sub(1, Ordering::AcqRel) == 1 {
             // SAFETY: The final drain token owns the pool share through the token updates.
+            // The sentinel survives even if the callback drops the last pool share.
+            #[cfg(all(loom, test))]
+            let live = unsafe { (*this).pool_live.clone() };
             let _keepalive = on_unpin(chunk);
+            #[cfg(all(loom, test))]
+            assert!(
+                live.load(Ordering::Acquire),
+                "pool dropped before final drain"
+            );
             if unsafe { Self::finish_striped_drain_raw(ctrl) } {
                 unsafe { &(*this).free_tokens }.fetch_add(1, Ordering::Release);
             }

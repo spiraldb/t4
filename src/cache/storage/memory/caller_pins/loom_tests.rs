@@ -544,7 +544,7 @@ fn loom_caller_pins_second_stripe_join_races_idle_reclaim() {
         let PromoteOutcome::AdoptedAndStriped { stripe: s0 } = pins.try_promote_or_join(
             ChunkId::new(0),
             block(1),
-            0,
+            pins.current_stripe(),
             |_, _| true,
             |_| {},
             |_| {
@@ -553,6 +553,7 @@ fn loom_caller_pins_second_stripe_join_races_idle_reclaim() {
         ) else {
             panic!("initial promotion must adopt");
         };
+        assert_eq!(s0, 0);
         pins.release_striped(s0, ChunkId::new(0), |_| {
             table_holds.fetch_sub(1, LoomOrdering::AcqRel);
         });
@@ -562,10 +563,11 @@ fn loom_caller_pins_second_stripe_join_races_idle_reclaim() {
         let p_join = Arc::clone(&pins);
         let h_join = Arc::clone(&table_holds);
         let joiner = thread::spawn(move || {
+            assert_eq!(p_join.current_stripe(), 1);
             match p_join.try_promote_or_join(
                 ChunkId::new(0),
                 block(1),
-                1,
+                p_join.current_stripe(),
                 |_, _| true,
                 |_| {},
                 |_| {
@@ -595,7 +597,7 @@ fn loom_caller_pins_second_stripe_join_races_idle_reclaim() {
         match pins.try_promote_or_join(
             ChunkId::new(1),
             block(2),
-            0,
+            pins.current_stripe(),
             |_, _| true,
             |_| {},
             |_| {

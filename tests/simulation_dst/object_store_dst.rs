@@ -195,6 +195,7 @@ impl ObjectScenario {
             assert!(actual.iter().map(|m| &m.location).eq(self.expected.keys()));
         });
         self.exec.simulation().run_until_idle();
+        cache.check_at_rest().unwrap();
     }
 
     fn run(seed: u64, order: IoCompletionOrder) {
@@ -270,8 +271,10 @@ impl ObjectScenario {
         *network.fault.lock().unwrap() = Some(ReadFault::AfterPrefix);
         assert!(exec.drive(cache.get_range(&c, 13..20000)).is_err());
         assert!(network.fault.lock().unwrap().is_none());
+        let failures = sim.io_stats().failed_chunk_writes();
         sim.fail_next_chunk_write(io::ErrorKind::Other);
         scenario.check(&cache);
+        assert_eq!(sim.io_stats().failed_chunk_writes(), failures + 1);
 
         sim.set_device_free_space(1, Some(BLOCK));
         let before = sim.io_stats().chunk_writes();
@@ -294,13 +297,26 @@ impl ObjectScenario {
             sim.run_until_idle();
         }
         let before = sim.io_stats().chunk_reads();
-        let (results, wakes) = exec.drive_all_recording(vec![
-            Box::pin(cache.get_range(&d, 37..8181)),
-            Box::pin(cache.get_range(&e, 37..8181)),
-        ]);
+        let submitted = std::sync::Mutex::new(Vec::new());
+        let reads = [&d, &e]
+            .into_iter()
+            .enumerate()
+            .map(|(id, path)| {
+                let submitted = &submitted;
+                let cache = &cache;
+                Box::pin(async move {
+                    submitted.lock().unwrap().push(id);
+                    cache.get_range(path, 37..8181).await
+                }) as BoxFuture<'_, object_store::Result<Bytes>>
+            })
+            .collect();
+        let (results, wakes) = exec.drive_all_recording(reads);
+        let submitted = submitted.into_inner().unwrap();
         assert_eq!(sim.io_stats().chunk_reads(), before + 2);
-        if order == IoCompletionOrder::Lifo {
-            assert_eq!(wakes.first(), Some(&1));
+        match order {
+            IoCompletionOrder::Lifo => assert_eq!(wakes.first(), submitted.last()),
+            IoCompletionOrder::Fifo => assert_eq!(wakes.first(), submitted.first()),
+            IoCompletionOrder::SeededRandom => {}
         }
         for (result, data) in results.into_iter().zip([second, third]) {
             let bytes = result.unwrap();
@@ -375,7 +391,6 @@ fn memory_only_mutations_leave_the_log_unchanged() {
     assert_eq!(sim.file_size("objects.log").unwrap(), base);
 }
 
-#[cfg(feature = "__fuzz")]
 #[test]
 fn busy_writer_defers_retirement_compaction_until_batch_end() {
     let sim = Simulation::manual(246);
@@ -443,7 +458,6 @@ fn busy_writer_defers_retirement_compaction_until_batch_end() {
     exec.drive(reopened.shutdown()).unwrap();
 }
 
-#[cfg(feature = "__fuzz")]
 #[test]
 fn parked_partial_victim_batch_flushes_and_compacts_on_retirement() {
     for manual in [true, false] {
@@ -532,7 +546,6 @@ fn parked_partial_victim_batch_flushes_and_compacts_on_retirement() {
     }
 }
 
-#[cfg(feature = "__fuzz")]
 #[test]
 fn idle_retirement_promotes_a_provisional_version_before_crash() {
     // Two Paths and the first Add fit below 880 bytes. The last Add and Free cross it.
@@ -609,7 +622,6 @@ fn idle_retirement_promotes_a_provisional_version_before_crash() {
     }
 }
 
-#[cfg(feature = "__fuzz")]
 #[test]
 fn idle_forget_wakes_writer_for_compaction_before_crash() {
     for tear in [false, true] {
@@ -867,7 +879,7 @@ fn post_shutdown_retirement_invalidates_sealed_log_and_simulated_drop_preserves_
 
 #[test]
 fn seeded_object_store_faults_and_restarts() {
-    const DEFAULTS: [u64; 2] = [100, 202];
+    const DEFAULTS: [u64; 3] = [100, 202, 3];
     for (seed, order) in DstSeedRange::resolve_with_orders(&DEFAULTS) {
         DstSeedRange::announce(seed);
         ObjectScenario::run(seed, order);

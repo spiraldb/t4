@@ -1,16 +1,16 @@
 //! Deterministic seeded PRNG (`SplitMix64`) with zero external dependencies.
 
 #[derive(Clone, Debug)]
-pub(crate) struct SimRng {
+pub struct SimRng {
     state: u64,
 }
 
 impl SimRng {
-    pub(crate) fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
-    pub(crate) fn next_u64(&mut self) -> u64 {
+    pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -19,7 +19,7 @@ impl SimRng {
     }
 
     /// Uniformly samples `0..upper` without modulo bias.
-    pub(crate) fn next_usize(&mut self, upper: usize) -> usize {
+    pub fn next_usize(&mut self, upper: usize) -> usize {
         debug_assert!(upper > 0);
         let bound = upper as u64;
         let threshold = bound.wrapping_neg() % bound;

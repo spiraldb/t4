@@ -9,6 +9,7 @@ struct ReplayTranscript {
     remote_gets: usize,
     chunk_reads: u64,
     chunk_writes: u64,
+    failed_chunk_writes: u64,
     log_appends: u64,
     bytes_read: u64,
     bytes_written: u64,
@@ -31,14 +32,15 @@ impl ReplayTranscript {
         const BLOCKS_PER_FILE: u64 = 3;
 
         let sim = Simulation::manual(seed);
-        sim.set_completion_order(IoCompletionOrder::SeededRandom);
+        let mut rng = SimRng::new(seed);
+        sim.set_completion_order(DstSeedRange::order(&mut rng));
 
         let file_len = (BLOCKS_PER_FILE * BLOCK) as usize;
         let paths: Vec<String> = (0..PATH_COUNT).map(|i| format!("obj_{i}")).collect();
         let store = ReferenceStore::new(entries.iter().cloned());
 
-        let memory_blocks = 1 + seed % 2;
-        let bounded = seed % 4 == 1;
+        let memory_blocks = 1 + rng.next_usize(2) as u64;
+        let bounded = rng.next_usize(2) == 1;
         let handles_for = |cache: &RemoteCache| {
             paths
                 .iter()
@@ -77,16 +79,13 @@ impl ReplayTranscript {
         let mut wake_orders = Vec::new();
         let mut v2_reads = 0usize;
 
-        let mut verify_read = |handles: &[[t4::RemoteFile; 2]],
-                               path_idx: usize,
-                               ver_idx: usize,
-                               block_idx: u64,
-                               op: u8,
-                               reads: &mut Vec<Bytes>,
-                               wake_orders: &mut Vec<Vec<usize>>| {
-            if ver_idx == 1 {
-                v2_reads += 1;
-            }
+        let verify_read = |handles: &[[t4::RemoteFile; 2]],
+                           path_idx: usize,
+                           ver_idx: usize,
+                           block_idx: u64,
+                           op: u8,
+                           reads: &mut Vec<Bytes>,
+                           wake_orders: &mut Vec<Vec<usize>>| {
             let path = &paths[path_idx];
             let version = VERSIONS[ver_idx];
             let offset = block_idx * BLOCK + u64::from(op % 37) * 64;
@@ -162,7 +161,7 @@ impl ReplayTranscript {
         let grown_len = sim.file_size("t4.log").unwrap();
         assert!(grown_len > committed_base_len);
         let tail_bytes = grown_len - committed_base_len;
-        let cut = if seed.is_multiple_of(2) {
+        let cut = if rng.next_usize(2) == 0 {
             // Cut inside the 12-byte record header (`len + body crc + header crc`).
             tail_bytes.saturating_sub(5).max(1)
         } else {
@@ -290,8 +289,12 @@ impl ReplayTranscript {
                         let version = VERSIONS[active_version[path_idx]];
                         let block_idx =
                             (((op >> 2) as usize + k) % BLOCKS_PER_FILE as usize) as u64;
-                        let offset =
-                            block_idx * BLOCK + u64::from((op.wrapping_add(k as u8)) % 37) * 64;
+                        // The first request always straddles a block boundary.
+                        let offset = if k == 0 {
+                            (1 + block_idx % 2) * BLOCK - 257
+                        } else {
+                            block_idx * BLOCK + u64::from(op.wrapping_add(k as u8) % 37) * 64
+                        };
                         let len = 512 + u64::from(op % 13) * 512;
                         let path = &paths[path_idx];
                         let range = offset..(offset + len).min(file_len as u64);
@@ -324,6 +327,7 @@ impl ReplayTranscript {
                         &mut reads,
                         &mut wake_orders,
                     );
+                    v2_reads += usize::from(active_version[path_idx] == 1);
                     for old in [old, &clone] {
                         for block in 0..BLOCKS_PER_FILE {
                             assert!(
@@ -387,7 +391,6 @@ impl ReplayTranscript {
                     faults.retain(|&at| at >= sim.io_stats().log_appends());
                     cache = build();
                     base_size = sim.file_size("t4.log").unwrap();
-                    #[cfg(feature = "__fuzz")]
                     cache.check_at_rest().unwrap();
                     handles = handles_for(&cache);
                     let path_idx = (op as usize / 14) % PATH_COUNT;
@@ -437,6 +440,7 @@ impl ReplayTranscript {
             remote_gets: store.gets(),
             chunk_reads: stats.chunk_reads(),
             chunk_writes: stats.chunk_writes(),
+            failed_chunk_writes: stats.failed_chunk_writes(),
             log_appends: stats.log_appends(),
             bytes_read: stats.bytes_read(),
             bytes_written: stats.bytes_written(),
@@ -449,7 +453,7 @@ impl ReplayTranscript {
 
 #[test]
 fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
-    const SEEDS: [u64; 6] = [1, 7, 42, 99, 2025, 0x5eed_cafe];
+    const SEEDS: [u64; 8] = [1, 2, 3, 7, 42, 99, 2025, 0x5eed_cafe];
 
     let file_len = (3 * BLOCK) as usize;
     let entries: Vec<(String, Option<String>, Bytes)> = (0..4usize)
@@ -491,7 +495,7 @@ fn seeded_replay_is_bit_for_bit_deterministic_across_seeded_workloads() {
             first.sweep_bytes_written
         );
         total_chunk_writes += first.chunk_writes;
-        total_failed_chunk_writes += first.chunk_writes - (first.bytes_written / BLOCK);
+        total_failed_chunk_writes += first.failed_chunk_writes;
         total_chunk_reads += first.chunk_reads;
         total_log_appends += first.log_appends;
         total_v2_reads += first.v2_reads;
@@ -524,6 +528,8 @@ fn nightly_seeds_select_distinct_operation_schedules() {
 fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve() {
     const LOG: &str = "churn.log";
     const LOG_DEVICE: u64 = 1;
+    const TEMP: &str = "churn.log.tmp";
+    const TEMP_DEVICE: u64 = 2;
     const SIZE: u64 = BLOCK + PAGE_SIZE as u64 - 7;
     const CAP: u64 = 128;
     let paths = ["a", "b", "c", "d"];
@@ -541,8 +547,9 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
     for seed in DstSeedRange::resolve(&[1, 7, 42, 60, 99, 2025, 0x5eed_cafe]) {
         DstSeedRange::announce(seed);
         let sim = Simulation::manual(seed);
-        sim.set_completion_order(IoCompletionOrder::SeededRandom);
-        // The log and its temporary file share a device separate from the data reserve.
+        let mut rng = SimRng::new(seed);
+        sim.set_completion_order(DstSeedRange::order(&mut rng));
+        // The data reserve and the log use separate devices.
         sim.set_path_device(LOG, LOG_DEVICE);
         let exec = LocalExecutor::new(sim.clone());
         let build = || {
@@ -571,7 +578,8 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
         let mut overwrites = 0;
         let ops = PatternBuilder::ops(seed, 48);
         for (epoch, stream) in ops.as_chunks::<16>().0.iter().enumerate() {
-            let fault_at = 2 + usize::from(stream[0] % 4);
+            let fault_at = 2 + rng.next_usize(4);
+            let fail_write = epoch == 0 || (epoch == 2 && rng.next_usize(2) == 0);
             let mut base = sim.file_size(LOG).unwrap();
             for (step, &op) in stream.iter().enumerate() {
                 let fault = step == fault_at;
@@ -596,15 +604,19 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
                 }
                 if fault {
                     // A long Path crosses the trigger within the live log's first page.
-                    // The temporary base needs a new page and must fail with ENOSPC.
-                    sim.set_device_free_space(LOG_DEVICE, Some(0));
+                    // ENOSPC stops preparation. With space, EXDEV stops publication.
+                    if fail_write {
+                        sim.set_device_free_space(LOG_DEVICE, Some(0));
+                    } else {
+                        sim.set_path_device(TEMP, TEMP_DEVICE);
+                    }
                 }
                 if retry || op & 16 != 0 {
                     versions[index] ^= 1;
                 }
                 let version = if fault { 2 } else { versions[index] };
                 let before = sim.read_file(LOG).unwrap();
-                let writes = sim.io_stats().chunk_writes();
+                let stats = sim.io_stats();
                 read(
                     &cache,
                     index,
@@ -613,9 +625,19 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
                 );
                 let after = sim.read_file(LOG).unwrap();
                 assert!(!after.is_empty());
+                if cold_write_fault {
+                    assert_eq!(
+                        sim.io_stats().failed_chunk_writes(),
+                        stats.failed_chunk_writes() + 1
+                    );
+                }
                 if low {
+                    assert_eq!(
+                        sim.io_stats().failed_chunk_writes(),
+                        stats.failed_chunk_writes()
+                    );
                     assert_eq!(sim.free_space(), Some(budget), "seed {seed}, step {step}");
-                    overwrites += sim.io_stats().chunk_writes() - writes;
+                    overwrites += sim.io_stats().chunk_writes() - stats.chunk_writes();
                 }
                 if retry {
                     assert!(
@@ -627,7 +649,12 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
                     assert!(after.starts_with(&before));
                     assert!(after.len() as u64 >= base + base.max(CAP));
                     assert!(after.len() < PAGE_SIZE);
+                    assert_eq!(
+                        sim.file_size(TEMP).unwrap_err().kind(),
+                        io::ErrorKind::NotFound
+                    );
                     sim.set_device_free_space(LOG_DEVICE, None);
+                    sim.set_path_device(TEMP, LOG_DEVICE);
                 } else if !after.starts_with(&before) {
                     compacted += 1;
                     base = after.len() as u64;
@@ -636,7 +663,18 @@ fn seeded_replay_compaction_and_headroom_faults_preserve_exact_bytes_and_reserve
             sim.set_free_space(None);
             // Persist both lengths. The next epoch starts under pressure.
             versions[0] ^= 1;
-            read(&cache, 0, versions[0], 0..SIZE);
+            let bytes = store.expected(paths[0], Some(&tags[versions[0]]), 0..SIZE);
+            let split = BLOCK as usize - 13;
+            exec.drive(cache.admit_committed(
+                paths[0],
+                Some(tags[versions[0]].clone()),
+                [bytes.slice(..split), bytes.slice(split..)],
+            ));
+            sim.run_until_idle();
+            let gets = store.gets();
+            read(&cache, 0, versions[0], BLOCK - 13..SIZE);
+            assert_eq!(store.gets(), gets, "cross-block admission missed");
+            cache.check_at_rest().unwrap();
             match epoch {
                 0 => exec.drive(cache.shutdown()).unwrap(),
                 1 => sim.crash_process(),

@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
 use futures_util::future::BoxFuture;
-use t4::sim::Simulation;
+use t4::sim::{SimRng, Simulation};
 
 /// Minimal deterministic single-threaded cooperative executor (zero OS threads).
 pub(super) struct LocalExecutor {
     sim: Simulation,
+    rng: std::sync::Mutex<SimRng>,
 }
 
 /// Reusable test waker tracking wake notifications and running an optional callback on wake.
@@ -64,7 +65,10 @@ impl Wake for TestWaker {
 
 impl LocalExecutor {
     pub(super) fn new(sim: Simulation) -> Self {
-        Self { sim }
+        Self {
+            rng: std::sync::Mutex::new(SimRng::new(sim.seed() ^ 0xab12_57ad)),
+            sim,
+        }
     }
 
     #[cfg(feature = "object-store")]
@@ -81,7 +85,7 @@ impl LocalExecutor {
             .expect("single future returned one output")
     }
 
-    /// Polls all futures round-robin until all return `Poll::Pending`, then advances `sim.step()`
+    /// Polls each ready batch in seeded order until all return `Poll::Pending`, then advances `sim.step()`
     /// one operation at a time so concurrent I/Os overlap in `SimDriver`.
     pub(super) fn drive_all<'a, T>(&self, futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
         self.drive_all_recording(futures).0
@@ -106,13 +110,18 @@ impl LocalExecutor {
             wakers.push(waker);
         }
 
+        let mut ready = Vec::with_capacity(count);
         for _ in 0..500_000 {
-            let mut polled_any = false;
-            for idx in 0..count {
-                if slots[idx].is_none() || !states[idx].take_woken() {
-                    continue;
-                }
-                polled_any = true;
+            ready.extend((0..count).filter(|&idx| slots[idx].is_some() && states[idx].is_woken()));
+            let polled_any = !ready.is_empty();
+            while !ready.is_empty() {
+                let next = if ready.len() == 1 {
+                    0
+                } else {
+                    self.rng.lock().unwrap().next_usize(ready.len())
+                };
+                let idx = ready.swap_remove(next);
+                assert!(states[idx].take_woken());
                 let mut cx = Context::from_waker(&wakers[idx]);
                 if let Poll::Ready(out) = slots[idx].as_mut().unwrap().as_mut().poll(&mut cx) {
                     slots[idx] = None;
@@ -143,4 +152,32 @@ impl LocalExecutor {
         }
         panic!("LocalExecutor exceeded step budget");
     }
+}
+
+#[test]
+fn seeded_polls_replay_across_ready_batches() {
+    let run = |seed| {
+        let exec = LocalExecutor::new(Simulation::manual(seed));
+        let polls = std::sync::Mutex::new(Vec::new());
+        let tasks = (0usize..4)
+            .map(|id| {
+                let polls = &polls;
+                let mut first = true;
+                Box::pin(std::future::poll_fn(move |cx| {
+                    polls.lock().unwrap().push(id);
+                    if std::mem::take(&mut first) {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(id)
+                    }
+                })) as BoxFuture<'_, usize>
+            })
+            .collect();
+        assert_eq!(exec.drive_all(tasks), [0, 1, 2, 3]);
+        polls.into_inner().unwrap()
+    };
+    let first = run(0);
+    assert_eq!(first, run(0));
+    assert_ne!(first[4..], run(1)[4..]);
 }
