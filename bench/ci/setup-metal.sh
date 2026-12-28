@@ -9,7 +9,8 @@
 # Writes /tmp/t4-benchmark.env with:
 #   HOUSEKEEPING_CPUS, BENCH_CPUS, IRQ_CPUS, T4_BENCH_NVME_DIRS, T4_BENCH_NVME_BACKED,
 #   T4_BENCH_NVME_TOPOLOGY, T4_BENCH_RAW_NVME_COUNT, T4_BENCH_CPU_GOVERNOR,
-#   T4_BENCH_VERIFIED_IRQS, T4_BENCH_MANAGED_IRQS
+#   T4_BENCH_VERIFIED_IRQS, T4_BENCH_MANAGED_IRQS, T4_BENCH_NVME_FIRMWARE,
+#   T4_BENCH_NVME_WRITE_CACHE, T4_BENCH_MD_CHUNK_SIZE, T4_BENCH_EPHEMERAL_FSTYPE
 set -Eeuo pipefail
 
 SYSFS_ROOT="${T4_SETUP_SYSFS_ROOT:-/sys}"
@@ -341,6 +342,110 @@ assign_and_verify_dedicated_irqs() {
     done
 }
 
+# Normalize a sysfs token for env/JSON observability (strip NUL/CR/LF, collapse spaces to '_').
+sanitize_sysfs_token() {
+    tr -d '\0\r' | tr '\n\t ' '   ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]][[:space:]]*/_/g'
+}
+
+# Best-effort collection of NVMe firmware, write-cache mode, MD RAID chunk size, and mount fstype
+# so storage-profile differences across bare-metal instances are recorded in benchmark artifacts.
+collect_storage_profile_metadata() {
+    local target_dir="${1:-}"
+    shift || true
+    local disks=("$@")
+    local sys_block="${SYSFS_ROOT}/block"
+    local mounts_file="${PROC_ROOT}/mounts"
+
+    T4_BENCH_NVME_FIRMWARE=""
+    T4_BENCH_NVME_WRITE_CACHE=""
+    T4_BENCH_MD_CHUNK_SIZE=""
+    T4_BENCH_EPHEMERAL_FSTYPE=""
+
+    if [[ ${#disks[@]} -eq 0 ]]; then
+        local bdir bname model ec2_disks=() any_disks=()
+        for bdir in "${sys_block}"/nvme*; do
+            [[ -d "$bdir" ]] || continue
+            bname="$(basename "$bdir")"
+            any_disks+=("$bname")
+            if [[ -r "${bdir}/device/model" ]]; then
+                model="$(tr -d '\0' < "${bdir}/device/model" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+                [[ "$model" == "Amazon EC2 NVMe Instance Storage" ]] && ec2_disks+=("$bname")
+            fi
+        done
+        if [[ ${#ec2_disks[@]} -gt 0 ]]; then
+            disks=("${ec2_disks[@]}")
+        elif [[ ${#any_disks[@]} -gt 0 ]]; then
+            disks=("${any_disks[@]}")
+        fi
+    fi
+
+    local disk val fw_list=() wc_list=() md_list=() chunk_file
+    for disk in "${disks[@]+"${disks[@]}"}"; do
+        [[ -n "$disk" ]] || continue
+        if [[ -r "${sys_block}/${disk}/device/firmware_rev" ]]; then
+            val="$(sanitize_sysfs_token < "${sys_block}/${disk}/device/firmware_rev" 2>/dev/null || true)"
+            [[ -n "$val" ]] && fw_list+=("$val")
+        fi
+        if [[ -r "${sys_block}/${disk}/queue/write_cache" ]]; then
+            val="$(sanitize_sysfs_token < "${sys_block}/${disk}/queue/write_cache" 2>/dev/null || true)"
+            [[ -n "$val" ]] && wc_list+=("$val")
+        fi
+        for chunk_file in "${sys_block}/${disk}"/holders/md*/md/chunk_size; do
+            [[ -r "$chunk_file" ]] || continue
+            val="$(sanitize_sysfs_token < "$chunk_file" 2>/dev/null || true)"
+            [[ -n "$val" ]] && md_list+=("$val")
+        done
+    done
+
+    if [[ ${#md_list[@]} -eq 0 ]]; then
+        for chunk_file in "${sys_block}"/md*/md/chunk_size; do
+            [[ -r "$chunk_file" ]] || continue
+            val="$(sanitize_sysfs_token < "$chunk_file" 2>/dev/null || true)"
+            [[ -n "$val" ]] && md_list+=("$val")
+        done
+    fi
+
+    if [[ ${#fw_list[@]} -gt 0 ]]; then
+        T4_BENCH_NVME_FIRMWARE="$(printf '%s\n' "${fw_list[@]}" | sort -u | paste -sd, -)"
+    fi
+    if [[ ${#wc_list[@]} -gt 0 ]]; then
+        T4_BENCH_NVME_WRITE_CACHE="$(printf '%s\n' "${wc_list[@]}" | sort -u | paste -sd, -)"
+    fi
+    if [[ ${#md_list[@]} -gt 0 ]]; then
+        T4_BENCH_MD_CHUNK_SIZE="$(printf '%s\n' "${md_list[@]}" | sort -u | paste -sd, -)"
+    fi
+
+    if [[ -n "$target_dir" ]]; then
+        if [[ -r "$mounts_file" ]] && command -v python3 >/dev/null 2>&1; then
+            T4_BENCH_EPHEMERAL_FSTYPE="$(python3 - "$mounts_file" "$target_dir" <<'PY' 2>/dev/null || true
+import os, sys
+
+mounts_path, raw_target = sys.argv[1], sys.argv[2]
+target = os.path.realpath(raw_target) if os.path.exists(raw_target) else os.path.normpath(raw_target)
+best_mnt, best_fs = "", ""
+with open(mounts_path, "r", encoding="utf-8", errors="replace") as f:
+    for line in f:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mnt = parts[1].replace("\\040", " ").replace("\\011", "\t")
+        if mnt == "/" or target == mnt or target.startswith(mnt.rstrip("/") + "/"):
+            if len(mnt) >= len(best_mnt):
+                best_mnt, best_fs = mnt, parts[2]
+if best_fs:
+    print(best_fs)
+PY
+)"
+            T4_BENCH_EPHEMERAL_FSTYPE="$(printf '%s' "$T4_BENCH_EPHEMERAL_FSTYPE" | sanitize_sysfs_token)"
+        fi
+        if [[ -z "$T4_BENCH_EPHEMERAL_FSTYPE" ]] && command -v findmnt >/dev/null 2>&1; then
+            val="$(findmnt --nofsroot -no FSTYPE --target "$target_dir" 2>/dev/null | head -n1 | sanitize_sysfs_token || true)"
+            [[ -n "$val" ]] && T4_BENCH_EPHEMERAL_FSTYPE="$val"
+        fi
+    fi
+    return 0
+}
+
 main() {
 ALLOW_TMP_FALLBACK="${T4_BENCH_ALLOW_TMP_FALLBACK:-false}"
 while [[ $# -gt 0 ]]; do
@@ -575,6 +680,8 @@ if [[ ${#nvme_dirs[@]} -eq 0 ]]; then
     fi
 fi
 
+collect_storage_profile_metadata "${nvme_dirs[0]:-}" "${raw_nvmes[@]+"${raw_nvmes[@]}"}"
+
 T4_BENCH_NVME_DIRS="$(IFS=:; echo "${nvme_dirs[*]}")"
 cat > /tmp/t4-benchmark.env <<EOF
 HOUSEKEEPING_CPUS=$HOUSEKEEPING_CPUS
@@ -587,6 +694,10 @@ T4_BENCH_RAW_NVME_COUNT=${#raw_nvmes[@]}
 T4_BENCH_CPU_GOVERNOR=$T4_BENCH_CPU_GOVERNOR
 T4_BENCH_VERIFIED_IRQS=$T4_BENCH_VERIFIED_IRQS
 T4_BENCH_MANAGED_IRQS=$T4_BENCH_MANAGED_IRQS
+T4_BENCH_NVME_FIRMWARE=$T4_BENCH_NVME_FIRMWARE
+T4_BENCH_NVME_WRITE_CACHE=$T4_BENCH_NVME_WRITE_CACHE
+T4_BENCH_MD_CHUNK_SIZE=$T4_BENCH_MD_CHUNK_SIZE
+T4_BENCH_EPHEMERAL_FSTYPE=$T4_BENCH_EPHEMERAL_FSTYPE
 EOF
 chmod 0644 /tmp/t4-benchmark.env
 

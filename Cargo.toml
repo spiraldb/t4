@@ -91,3 +91,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(t4_simu
 # A module with submodules is a `mod.rs` in its own directory, never a
 # `foo.rs` beside a `foo/`: one place to look for a module.
 self_named_module_files = "deny"
+
+[profile.bench]
+# Keep divan benchmarks in one codegen unit so adding or removing `#[divan::bench]`
+# functions never re-partitions helper inlining across 16 Cargo codegen units.
+codegen-units = 1
