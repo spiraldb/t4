@@ -1402,6 +1402,22 @@ out.write_text(
                 {"cold_reads", "disk_restart", "tier_workload", "bench-cache_paths"},
             )
 
+            seen_cmds: list[list[str]] = []
+
+            def fake_subproc_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(run_suite.subprocess, "run", side_effect=fake_subproc_run):
+                run_suite._run_cargo_build_json(repo, ["--bins"])
+                run_suite._run_cargo_build_json(repo, ["--benches"])
+            self.assertIn("--release", seen_cmds[0])
+            self.assertNotIn("--config", seen_cmds[0])
+            self.assertEqual(
+                seen_cmds[1][2:6],
+                ["--profile", "bench", "--config", "profile.bench.codegen-units=1"],
+            )
+
 
 class TestSetupMetalAndWorkflows(unittest.TestCase):
     def _run_setup_helper(
