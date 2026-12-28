@@ -20,7 +20,8 @@ from inventory import SINGLE_MOUNT_STRIPE_COUNT
 MIN_KEEP_TEMP_FREE_GIB = 100
 MIN_PAIRED_KEEP_TEMP_FREE_GIB = 550
 EXTRA_RUN_KEEP_TEMP_GIB = 215
-PRECONDITION_TOTAL_MIB = 64 * 1024
+PRECONDITION_TEMP_GIB = 64
+PRECONDITION_TOTAL_MIB = PRECONDITION_TEMP_GIB * 1024
 PRECONDITION_CHUNK_BYTES = 16 << 20
 
 
@@ -180,8 +181,15 @@ def resolve_striped_dirs(phase_dirs: list[Path], stripe_count: int = SINGLE_MOUN
     return subdirs
 
 
-def can_retain_paired_runs(nvme_dirs: list[Path], runs: int = 2) -> bool:
-    required_gib = MIN_PAIRED_KEEP_TEMP_FREE_GIB + max(0, runs - 2) * EXTRA_RUN_KEEP_TEMP_GIB
+def can_retain_paired_runs(
+    nvme_dirs: list[Path], runs: int = 2, *, include_preconditioning: bool = False
+) -> bool:
+    if runs < 2:
+        raise ValueError(f"--runs must be >= 2, got {runs}")
+    # Reserve the full allocation on each filesystem. Several paths can share one device.
+    required_gib = MIN_PAIRED_KEEP_TEMP_FREE_GIB + (runs - 2) * EXTRA_RUN_KEEP_TEMP_GIB
+    if include_preconditioning:
+        required_gib += PRECONDITION_TEMP_GIB
     return has_enough_free_space(nvme_dirs, required_gib)
 
 
@@ -189,8 +197,6 @@ def cmd_check_paired_retention(args: argparse.Namespace) -> int:
     nvme_dirs = [Path(d) for d in args.nvme_dirs.split(":") if d]
     if not nvme_dirs:
         raise ValueError("--nvme-dirs must list at least one directory")
-    runs = int(getattr(args, "runs", 2))
-    if runs < 2:
-        raise ValueError(f"--runs must be >= 2, got {runs}")
-    print("true" if can_retain_paired_runs(nvme_dirs, runs=runs) else "false")
+    retain = can_retain_paired_runs(nvme_dirs, args.runs, include_preconditioning=args.include_preconditioning)
+    print("true" if retain else "false")
     return 0

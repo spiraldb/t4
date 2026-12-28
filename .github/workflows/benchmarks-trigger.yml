@@ -126,10 +126,10 @@ jobs:
           }
 
           git fetch --tags --force origin main
-          release_tag="$(git describe --tags --abbrev=0 --match 'v*' "${head_sha}" 2>/dev/null || true)"
+          release_tag="$(python3 bench/ci/run-suite.py resolve-release-tag "${head_sha}")"
           release_sha=""
           if [[ -n "${release_tag}" ]]; then
-            release_sha="$(git rev-parse --verify --quiet "${release_tag}^{commit}" || true)"
+            release_sha="$(git rev-parse --verify "refs/tags/${release_tag}^{commit}")"
           fi
           if [[ "${release_sha}" == "${head_sha}" ]]; then
             echo "main HEAD ${head_sha} is already at latest release ${release_tag}; skipping self-comparison."
@@ -190,28 +190,11 @@ jobs:
             echo "main HEAD ${head_sha} already has a confirmed benchmark regression (reported via issue); keeping reference anchored until new commits land."
             exit 0
           fi
-          if [[ -n "${last_sha}" ]]; then
-            if compare_json="$(gh api "repos/${GH_REPO}/compare/${last_sha}...${head_sha}" 2>/dev/null)"; then
-              changed_relevant="$(jq -r '
-                if (.files | type) != "array" or (.files | length) >= 300 then
-                  true
-                else
-                  [.files[] | (.filename, .previous_filename) | select(type == "string") | select(
-                    . == "Cargo.toml" or
-                    . == "Cargo.lock" or
-                    startswith("src/") or
-                    (startswith("bench/") and (startswith("bench/baselines/") | not)) or
-                    . == ".github/workflows/benchmarks.yml"
-                  )] | length > 0
-                end
-              ' <<< "${compare_json}")"
-            else
-              changed_relevant="true"
-            fi
-            if [[ "${changed_relevant}" != "true" ]]; then
-              echo "No benchmark-relevant files changed between ${last_sha} and ${head_sha}; skipping."
-              exit 0
-            fi
+          if [[ -n "${last_sha}" ]] &&
+             changed_relevant="$(gh api "repos/${GH_REPO}/compare/${last_sha}...${head_sha}" | python3 bench/ci/run-suite.py check-paths)" &&
+             [[ "$changed_relevant" == "false" ]]; then
+            echo "No benchmark-relevant files changed between ${last_sha} and ${head_sha}; skipping."
+            exit 0
           fi
 
           if [[ -n "${last_sha}" ]]; then
