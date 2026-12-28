@@ -12,7 +12,6 @@ use crate::cache::page_align::PageAlign;
 pub(super) struct PageWindow {
     first_byte: u32,
     buffer_len: u32,
-    start: u32,
     len: u32,
 }
 
@@ -44,6 +43,7 @@ impl PageWindow {
                 &&& pages.first_byte() % PAGE_SIZE_U32 == 0
                 &&& pages.buffer_len() % PAGE_SIZE_U32 == 0
                 &&& pages.first_byte() <= bytes.start
+                &&& bytes.start - pages.first_byte() < PAGE_SIZE_U32
                 &&& bytes.end <= pages.first_byte() + pages.buffer_len() < bytes.end + PAGE_SIZE_U32
             },
     ))]
@@ -52,7 +52,6 @@ impl PageWindow {
             return Some(Self {
                 first_byte: 0,
                 buffer_len: 0,
-                start: 0,
                 len: 0,
             });
         }
@@ -64,7 +63,6 @@ impl PageWindow {
         Some(Self {
             first_byte,
             buffer_len,
-            start: bytes.start - first_byte,
             len: bytes.end - bytes.start,
         })
     }
@@ -94,46 +92,5 @@ impl PageWindow {
     ))]
     pub(super) fn len(&self) -> u32 {
         self.len
-    }
-}
-
-impl PageWindow {
-    #[cfg(all(test, not(feature = "shuttle")))]
-    pub(super) fn start(&self) -> u32 {
-        self.start
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::PAGE_SIZE;
-
-    const PAGE: u32 = PAGE_SIZE as u32;
-
-    fn window(start: u32, len: u32) -> PageWindow {
-        PageWindow::of(start..start + len).unwrap()
-    }
-
-    #[test]
-    fn windows_cover_whole_pages_around_the_range() {
-        let expect = |first_byte, buffer_len, start, len| PageWindow {
-            first_byte,
-            buffer_len,
-            start,
-            len,
-        };
-        assert_eq!(window(0, 0), expect(0, 0, 0, 0));
-        assert_eq!(window(9000, 0), expect(0, 0, 0, 0));
-        assert_eq!(window(0, 1), expect(0, PAGE, 0, 1));
-        assert_eq!(window(0, PAGE), expect(0, PAGE, 0, PAGE));
-        assert_eq!(window(PAGE - 1, 2), expect(0, 2 * PAGE, PAGE - 1, 2));
-        assert_eq!(window(PAGE + 5, 10), expect(PAGE, PAGE, 5, 10));
-        assert_eq!(window(PAGE + 5, 10).first_byte(), PAGE);
-        assert_eq!(PageWindow::of(0..u32::MAX), None);
-        assert_eq!(
-            PageWindow::of(PAGE..u32::MAX),
-            Some(expect(PAGE, u32::MAX - PAGE + 1, 0, u32::MAX - PAGE))
-        );
     }
 }

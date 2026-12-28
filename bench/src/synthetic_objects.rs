@@ -411,17 +411,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn objects_differ() {
-        let store = objects();
-        let a = store.get_range(&Path::from("a"), 0..100).await.unwrap();
-        let b = store.get_range(&Path::from("b"), 0..100).await.unwrap();
-        assert_ne!(a, b);
-    }
-
-    #[tokio::test]
     async fn answers_as_an_object_store() {
         let store = objects();
         let path = Path::from("b");
+        let a = store.get_range(&Path::from("a"), 0..100).await.unwrap();
+        let b = store.get_range(&path, 0..100).await.unwrap();
+        assert_ne!(a, b);
+
         let meta = store.head(&path).await.unwrap();
         assert_eq!(meta.size, 100);
         let options = GetOptions {

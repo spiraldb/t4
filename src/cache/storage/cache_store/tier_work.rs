@@ -788,6 +788,9 @@ mod tests {
 
     #[test]
     fn arbtest_sparse_located_runs_clamp_widening_and_preserve_order() {
+        if crate::io::test_schedule::TestSchedule::concurrent_only() {
+            return;
+        }
         struct Widen {
             extra: u32,
             race: NonZeroU8,

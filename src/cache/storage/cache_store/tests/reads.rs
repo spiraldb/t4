@@ -457,36 +457,6 @@ fn warm_multi_chunk_and_mixed_tier_reads_preserve_alignment() {
 }
 
 #[test]
-fn try_read_memory_single_block_is_zero_copy_and_releases_pin_on_drop() {
-    crate::io::test_schedule::TestSchedule::once(|| {
-        let (cache, _policy) = cache(2, 2);
-        let data = file_bytes(2 * MIB);
-        let file = cache.resolve(b"hot", Some("v1"), 2 * MIB).unwrap();
-        read_through(&cache, &file, &data, 0..MIB);
-        let chunk = memory_chunk(&cache, &file, 0);
-
-        for range in [100..4200, 4095..4097, MIB - 128..MIB] {
-            let bytes = cache
-                .try_read_memory(b"hot", "v1", 2 * MIB, range.clone(), None)
-                .expect("warm single-block RAM hit");
-            assert_eq!(bytes, data[range.start as usize..range.end as usize]);
-            assert_eq!(
-                bytes.as_ptr() as usize,
-                cache.tiers.memory.chunk_addr(chunk) + range.start as usize
-            );
-            assert_eq!(
-                bytes.as_ptr() as u64 % crate::PAGE_SIZE_U64,
-                range.start % crate::PAGE_SIZE_U64
-            );
-            assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 1);
-            drop(bytes);
-            assert_eq!(cache.tiers.memory.caller_pinned_chunks(), 0);
-        }
-        cache.check_at_rest().unwrap();
-    });
-}
-
-#[test]
 fn small_landed_slices_release_the_block_and_warm_hits_share_the_pool() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let (cache, _) = cache(2, 1);

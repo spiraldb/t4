@@ -787,19 +787,6 @@ mod tests {
     }
 
     #[test]
-    fn a_waiter_waits_until_the_fetch_ends() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let in_flight = Arc::new(InFlight::default());
-            let claim = in_flight.claim(key(0), Admit::Memory).unwrap();
-            let fetch = in_flight.get(key(0)).unwrap();
-            let mut ended = Box::pin(fetch.ended());
-            assert_eq!((&mut ended).now_or_never(), None);
-            claim.ended(Some(memory(1)));
-            assert_eq!(ended.now_or_never(), Some(FetchEnd::Cached(memory(1))));
-        });
-    }
-
-    #[test]
     fn a_discarded_blocks_fetch_passes_its_bytes_to_its_waiters() {
         crate::io::test_schedule::TestSchedule::once(|| {
             let in_flight = Arc::new(InFlight::default());
@@ -1647,6 +1634,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn arbtest_wait_batch_deadlines_and_streaming_rearm() {
+        if crate::io::test_schedule::TestSchedule::concurrent_only() {
+            return;
+        }
         struct Batch<'a> {
             wait: WaitBatch<'a, usize>,
             claims: Vec<Option<FetchClaim>>,

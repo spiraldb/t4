@@ -25,11 +25,26 @@ impl TestSchedule {
         test();
     }
 
+    #[cfg(test)]
+    pub(crate) fn concurrent_only() -> bool {
+        #[cfg(feature = "shuttle")]
+        {
+            std::env::var_os("T4_SHUTTLE_CONCURRENT_ONLY").is_some()
+        }
+        #[cfg(not(feature = "shuttle"))]
+        {
+            false
+        }
+    }
+
     /// A test with no thread of its own: one run, inside shuttle's runtime
     /// because its primitives need one. PCT refuses to repeat a run with no
     /// concurrency, and repeating it would explore nothing.
     #[cfg(test)]
     pub(crate) fn once(test: impl Fn() + Send + Sync + 'static) {
+        if Self::concurrent_only() {
+            return;
+        }
         #[cfg(feature = "shuttle")]
         shuttle::Runner::new(
             PctScheduler::new_from_seed(
@@ -43,6 +58,27 @@ impl TestSchedule {
         .run(test);
         #[cfg(not(feature = "shuttle"))]
         test();
+    }
+
+    /// Like [`Self::once`], catching the expected panic outside the runner so skipping
+    /// single-threaded passes under `T4_SHUTTLE_CONCURRENT_ONLY` never trips an outer
+    /// `#[should_panic]` harness wrapper.
+    #[cfg(test)]
+    pub(crate) fn once_panics(expected: &str, test: impl Fn() + Send + Sync + 'static) {
+        if Self::concurrent_only() {
+            return;
+        }
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::once(test)))
+            .expect_err("expected test to panic");
+        let message = err
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        assert!(
+            message.contains(expected),
+            "panic message {message:?} did not contain {expected:?}"
+        );
     }
 
     /// A fuzz input is one run from its own seed, so that it replays exactly.
@@ -129,6 +165,15 @@ mod tests {
 
     use super::TestSchedule;
     use crate::io::sync::thread;
+
+    #[test]
+    fn once_runs_only_on_full_passes() {
+        let calls = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&calls);
+        TestSchedule::once(move || *count.lock().unwrap() += 1);
+        let full_pass = std::env::var_os("T4_SHUTTLE_CONCURRENT_ONLY").is_none();
+        assert_eq!(*calls.lock().unwrap(), usize::from(full_pass));
+    }
 
     #[test]
     fn fuzzed_schedules_vary_across_seeds() {

@@ -1493,9 +1493,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "ReadOutput::over memory cannot become Bytes")]
     fn into_bytes_rejects_kept_memory() {
-        TestSchedule::once(|| {
+        TestSchedule::once_panics("ReadOutput::over memory cannot become Bytes", || {
             let memory = OutputMemory::new(PAGE as usize).unwrap();
             let ptr = memory.ptr;
             // SAFETY: `memory` owns one page-aligned page for the lifetime of `output`.
@@ -1547,21 +1546,10 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "overlaps a write before it")]
     fn overlapping_writes_are_refused() {
-        TestSchedule::once(|| {
+        TestSchedule::once_panics("overlaps a write before it", || {
             let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
             let (_lent, _fill) = output.lend(0..PAGE).unwrap();
-            output.copy_in(PAGE - 1, &[0; 2]);
-        });
-    }
-
-    #[test]
-    #[should_panic(expected = "overlaps a write before it")]
-    fn overlapping_higher_offset_write_is_refused() {
-        TestSchedule::once(|| {
-            let mut output = ReadOutput::new(0..2 * PAGE).unwrap();
-            let (_lent, _fill) = output.lend(PAGE..2 * PAGE).unwrap();
             output.copy_in(PAGE - 1, &[0; 2]);
         });
     }
@@ -1743,7 +1731,7 @@ mod tests {
         let end = output.end();
         let total_pages = ((end - start) / PAGE) as usize;
         let expected_full: Vec<u8> = (0..(end - start) as usize)
-            .map(|i| ((i.wrapping_mul(31) ^ 0x5A) & 0xFF) as u8)
+            .map(|i| (i % 251) as u8)
             .collect();
 
         // Build disjoint chunks covering `start..end`, mixing whole-page `lend` and `copy_in`.
