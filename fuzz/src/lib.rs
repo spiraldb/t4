@@ -7,6 +7,8 @@ use arbitrary::{Arbitrary, Unstructured};
 use equivalence::{CacheInspector, EquivalenceHarness, ExpectedVersionBytes};
 use pollster::block_on;
 use t4::__fuzz::{FuzzedFrame, FuzzedLogBase, FuzzedLogRecords};
+#[cfg(t4_simulated)]
+use t4::__fuzz::{FuzzedSession, SharedScenario};
 use t4::T4Caching;
 use t4::policy::{ChunkId, Tier};
 use t4_models::Scenario;
@@ -106,52 +108,20 @@ impl<'a> Arbitrary<'a> for LogRecords {
 }
 
 #[cfg(t4_simulated)]
-pub use shared::OwnerInput;
-
-#[cfg(t4_simulated)]
-mod shared {
-    use std::fmt;
-    use std::num::NonZeroU8;
-    use std::ops::Range;
-    use std::time::Duration;
-
-    use super::FuzzTargets;
-    use arbitrary::{Arbitrary, Unstructured};
-    use t4::__fuzz::{
-        FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep, SharedScenario,
-    };
-    use t4::policy::{PlannedGet, ReadIntent, ReadPlan};
-
-    const MIB: u64 = 1 << 20;
-    const MOST_READS: i32 = 3;
-    const MOST_STEPS: usize = 40;
-
-    include!("../../src/cache/t4_caching/shared_fuzzing/session_generator.rs");
-
-    #[derive(Debug)]
-    pub struct OwnerInput(FuzzedSession);
-
-    impl<'a> Arbitrary<'a> for OwnerInput {
-        fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-            Ok(Self(ArbitrarySession::arbitrary(u)?.0))
-        }
+impl FuzzTargets {
+    pub fn shared_owner(bytes: &[u8]) {
+        Self::replay(bytes, Self::check_owner);
     }
 
-    impl FuzzTargets {
-        pub fn shared_owner(bytes: &[u8]) {
-            Self::replay(bytes, Self::check_owner);
-        }
+    pub fn check_owner(session: FuzzedSession) {
+        session.check();
+    }
 
-        pub fn check_owner(input: OwnerInput) {
-            input.0.check();
-        }
+    pub fn shared_mode(bytes: &[u8]) {
+        Self::replay(bytes, Self::check_shared);
+    }
 
-        pub fn shared_mode(bytes: &[u8]) {
-            Self::replay(bytes, Self::check_shared);
-        }
-
-        pub fn check_shared((seed, scenario): (u64, SharedScenario)) {
-            scenario.run(seed);
-        }
+    pub fn check_shared((seed, scenario): (u64, SharedScenario)) {
+        scenario.run(seed);
     }
 }

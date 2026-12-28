@@ -5,7 +5,9 @@
 //! `RUSTFLAGS="--cfg t4_simulated"` (`fuzz/README.md`).
 
 #[cfg(t4_simulated)]
-libfuzzer_sys::fuzz_target!(|input: t4_fuzz::OwnerInput| t4_fuzz::FuzzTargets::check_owner(input));
+libfuzzer_sys::fuzz_target!(|session: t4::__fuzz::FuzzedSession| {
+    t4_fuzz::FuzzTargets::check_owner(session)
+});
 
 #[cfg(not(t4_simulated))]
 libfuzzer_sys::fuzz_target!(|_input: &[u8]| {

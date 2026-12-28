@@ -908,8 +908,11 @@ mod scripted_tests {
         queued: Vec<(u64, u32)>,
         taken: Vec<(u64, u32)>,
         completed: VecDeque<CompletionEvent>,
+        #[cfg(feature = "shuttle")]
         fail_next_submit: bool,
+        #[cfg(feature = "shuttle")]
         failed: bool,
+        #[cfg(feature = "shuttle")]
         waited_after_failure: bool,
     }
 
@@ -934,7 +937,7 @@ mod scripted_tests {
 
         /// Shuttle detects a stall without a deadline.
         #[cfg(feature = "shuttle")]
-        fn wait_until(&self, _what: &str, done: impl Fn(&ScriptedKernel) -> bool) {
+        fn wait_until(&self, done: impl Fn(&ScriptedKernel) -> bool) {
             while !self.with(|kernel| done(kernel)) {
                 crate::io::sync::thread::yield_now();
             }
@@ -962,6 +965,7 @@ mod scripted_tests {
 
         fn submit(&mut self) -> Result<()> {
             self.0.with(|kernel| {
+                #[cfg(feature = "shuttle")]
                 if std::mem::take(&mut kernel.fail_next_submit) {
                     kernel.failed = true;
                     return Err(Error::Io(std::io::Error::other("the submit fails")));
@@ -981,6 +985,7 @@ mod scripted_tests {
         }
 
         fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+            #[cfg(feature = "shuttle")]
             self.0
                 .with(|kernel| kernel.waited_after_failure |= kernel.failed);
             crate::io::sync::thread::yield_now();
@@ -1061,17 +1066,12 @@ mod scripted_tests {
             let page = || AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
 
             let mut taken = FileReadTask::new(tx.clone(), page(), FilePosition::new(0, 0)).unwrap();
-            script.wait_until("the kernel takes the first read", |kernel| {
-                kernel.taken.len() == 1
-            });
+            script.wait_until(|kernel| kernel.taken.len() == 1);
             script.with(|kernel| kernel.fail_next_submit = true);
             let untaken =
                 FileReadTask::new(tx.clone(), page(), FilePosition::new(0, 4096)).unwrap();
 
-            // The loop has handled the failure once it waits on the kernel or returns.
-            while !script.with(|kernel| kernel.waited_after_failure) {
-                crate::io::sync::thread::yield_now();
-            }
+            script.wait_until(|kernel| kernel.waited_after_failure);
             let answered = Pin::new(&mut taken).poll(&mut Context::from_waker(Waker::noop()));
             assert!(
                 answered.is_pending(),
