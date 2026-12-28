@@ -26,6 +26,8 @@ struct SampleState {
 
 struct MonitoredDrive {
     drive: OpenFile,
+    /// Counts all slots on this device that still need space for a full write.
+    not_full: AtomicU32,
     state: Mutex<SampleState>,
     /// Single atomic advisory free-byte snapshot (`cached_free - reserved_bytes`, or `UNPROBED`)
     /// published atomically under `state` so lock-free reader checks never observe a torn
@@ -47,6 +49,7 @@ impl MonitoredDrive {
     fn new(drive: OpenFile) -> Self {
         Self {
             drive,
+            not_full: AtomicU32::new(0),
             state: Mutex::new(SampleState {
                 cached_free: Self::UNPROBED,
                 reserved_bytes: 0,
@@ -118,8 +121,19 @@ impl MonitoredDrive {
             && effective_free.saturating_sub(state.reserved_bytes) >= keep_free
     }
 
-    /// Samples `fstatvfs` once for the single writer's new `HeadroomBatch`.
+    fn add_file(&self, slots: u32) {
+        self.not_full.fetch_add(slots, Ordering::Relaxed);
+    }
+
+    fn record_full_extent(&self) {
+        self.not_full.fetch_sub(1, Ordering::Release);
+    }
+
+    /// A fully materialized device needs no budget because every write fits in place.
     fn sample_for_batch(&self) -> Option<u64> {
+        if self.not_full.load(Ordering::Acquire) == 0 {
+            return Some(u64::MAX);
+        }
         let probed = self.probe_free_bytes();
         let mut state = self.lock_state();
         state.generation = state.generation.wrapping_add(1);
@@ -206,6 +220,7 @@ impl DriveHeadroom {
                 drive_devices.push(device);
                 idx
             };
+            drives[drive_idx].add_file(chunks_per_file);
             files.push(FileExtents {
                 drive: drive_idx,
                 lengths: (!file.overwrites_allocate_blocks())
@@ -245,7 +260,7 @@ impl DriveHeadroom {
     }
 
     pub(super) fn record_write(&self, chunk: ChunkId, len: u32) {
-        let (_, Some(extent)) = self.extent(chunk) else {
+        let (drive, Some(extent)) = self.extent(chunk) else {
             return;
         };
         if extent.load(Ordering::Relaxed) >= len {
@@ -263,6 +278,9 @@ impl DriveHeadroom {
                 self.partial_extents[word].fetch_and(!bit, MaskOrdering::Relaxed);
             }
             self.full_extents[word].fetch_or(bit, MaskOrdering::Release);
+            if prev < BLOCK_SIZE_U64 as u32 {
+                self.drives[drive].record_full_extent();
+            }
         } else if prev == 0 {
             self.partial_extents[word].fetch_or(bit, MaskOrdering::Release);
         }
@@ -275,13 +293,14 @@ impl DriveHeadroom {
             || self
                 .drives
                 .iter()
-                .all(|drive| drive.has_free_space(self.keep_free))
+                .any(|drive| drive.has_free_space(self.keep_free))
     }
 
     pub(super) fn begin_batch(&self) -> HeadroomBatch<'_> {
         HeadroomBatch {
             headroom: self,
             budgets: Vec::new(),
+            stripe: Vec::new(),
             miss_state: None,
             writes_submitted: false,
         }
@@ -297,13 +316,15 @@ struct DriveBudget {
 pub(super) struct HeadroomBatch<'a> {
     headroom: &'a DriveHeadroom,
     budgets: Vec<DriveBudget>,
+    /// Repeated eligibility bits for stripes with both restricted and unrestricted drives.
+    stripe: Vec<u64>,
     /// `(free_count_at_miss, min_failed_len)`: no chunk can become free without raising `free_count`.
     miss_state: Option<(u32, u32)>,
     writes_submitted: bool,
 }
 
 impl<'a> HeadroomBatch<'a> {
-    pub(super) fn can_allocate(&mut self) -> bool {
+    fn sample(&mut self) {
         if self.budgets.is_empty() {
             self.budgets = self
                 .headroom
@@ -315,11 +336,32 @@ impl<'a> HeadroomBatch<'a> {
                 })
                 .collect();
         }
-        self.budgets.iter().all(|budget| {
-            budget
-                .remaining
-                .is_some_and(|bytes| bytes >= self.headroom.keep_free)
-        })
+    }
+
+    fn eligible(&self, drive: usize) -> bool {
+        self.budgets[drive]
+            .remaining
+            .is_some_and(|free| free >= self.headroom.keep_free)
+    }
+
+    pub(super) fn can_allocate(&mut self) -> bool {
+        self.sample();
+        (0..self.budgets.len()).any(|drive| self.eligible(drive))
+    }
+
+    fn stripe_mask(&mut self) {
+        if !self.stripe.is_empty() {
+            return;
+        }
+        // Chunk c uses file c % files.len(). After 64 stripes the word pattern repeats.
+        let files = &self.headroom.files;
+        let words = files.len().min(self.headroom.full_extents.len());
+        self.stripe.resize(words, 0);
+        for bit in 0..words * u64::BITS as usize {
+            if self.eligible(files[bit % files.len()].drive) {
+                self.stripe[bit / 64] |= 1 << (bit % 64);
+            }
+        }
     }
 
     fn max_overwrite(&self) -> u32 {
@@ -331,7 +373,8 @@ impl<'a> HeadroomBatch<'a> {
     }
 
     pub(super) fn can_write(&mut self, chunk: ChunkId, len: u32) -> bool {
-        self.headroom.has_extent(chunk, len) || self.can_allocate()
+        self.sample();
+        self.eligible(self.headroom.extent(chunk).0) || self.headroom.has_extent(chunk, len)
     }
 
     pub(super) fn allocate_free(
@@ -339,41 +382,51 @@ impl<'a> HeadroomBatch<'a> {
         chunks: &'a DiskChunks,
         len: u32,
     ) -> Option<DiskChunkWriter<'a>> {
-        if self.can_allocate() {
+        self.sample();
+        if (0..self.budgets.len()).all(|drive| self.eligible(drive)) {
             return chunks.allocate();
         }
-        if self.max_overwrite() < len {
+        let headroom = self.headroom;
+        let words = headroom.extent_words.load(Ordering::Acquire);
+        let preferred_words = if self.can_allocate() {
+            self.stripe_mask();
+            headroom.full_extents.len()
+        } else if self.max_overwrite() >= len {
+            words
+        } else {
             return None;
-        }
+        };
         let skip = self
             .miss_state
             .and_then(|(free_at_miss, min_len)| (len >= min_len).then_some(free_at_miss));
-        let words = self.headroom.extent_words.load(Ordering::Acquire);
-        let note_hit = |miss: &mut Option<(u32, u32)>| {
-            if let Some((free_at_miss, _)) = miss {
-                *free_at_miss = free_at_miss.saturating_sub(1);
-            }
-        };
-        let free_count =
-            match chunks.allocate_masked(skip, &self.headroom.full_extents, words, |_| true) {
-                Ok(writer) => {
-                    note_hit(&mut self.miss_state);
-                    return Some(writer);
-                }
-                Err(free_count) if len >= BLOCK_SIZE_U64 as u32 => free_count,
-                Err(_) => match chunks.allocate_masked(
-                    skip,
-                    &self.headroom.partial_extents,
-                    words,
-                    |chunk| self.headroom.has_extent(chunk, len),
-                ) {
-                    Ok(writer) => {
-                        note_hit(&mut self.miss_state);
-                        return Some(writer);
-                    }
-                    Err(free_count) => free_count,
-                },
+        let preferred = |word: usize| {
+            let healthy = if self.stripe.is_empty() {
+                0
+            } else {
+                self.stripe[word % self.stripe.len()]
             };
+            healthy | headroom.full_extents[word].load(MaskOrdering::Relaxed)
+        };
+        let partial_words = if len < BLOCK_SIZE_U64 as u32 {
+            words
+        } else {
+            0
+        };
+        let partial = |word: usize| headroom.partial_extents[word].load(MaskOrdering::Relaxed);
+        let free_count = match chunks.allocate_masked(
+            skip,
+            (preferred_words, preferred),
+            (partial_words, partial),
+            |chunk| headroom.has_extent(chunk, len),
+        ) {
+            Ok(writer) => {
+                if let Some((free, _)) = &mut self.miss_state {
+                    *free = free.saturating_sub(1);
+                }
+                return Some(writer);
+            }
+            Err(free_count) => free_count,
+        };
         self.miss_state = Some(match self.miss_state {
             Some((prev_free, prev_len)) if prev_free == free_count => {
                 (free_count, prev_len.min(len))
@@ -388,13 +441,18 @@ impl<'a> HeadroomBatch<'a> {
         if extent.is_some_and(|bytes| bytes.load(Ordering::Relaxed) >= len) {
             return;
         }
-        assert!(self.can_allocate());
+        self.sample();
+        assert!(self.eligible(drive));
         let budget = &mut self.budgets[drive];
         budget.remaining = budget
             .remaining
             .map(|free| free.saturating_sub(BLOCK_SIZE_U64));
         budget.reserved += BLOCK_SIZE_U64;
         self.headroom.drives[drive].record_reserve(BLOCK_SIZE_U64);
+        if !self.eligible(drive) {
+            self.stripe.clear();
+            self.miss_state = None;
+        }
     }
 
     pub(super) fn mark_writes_submitted(&mut self) {
@@ -676,6 +734,103 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn mc37_short_miss_cannot_hide_a_concurrent_full_extent_release() {
+        use crate::cache::{BlockKey, FileVersionId};
+
+        shuttle::check_dfs(
+            || {
+                let file = FileSystem::default()
+                    .open_cache_file(Path::new("mc37.cache"), false)
+                    .unwrap();
+                let count = std::num::NonZeroU32::MIN;
+                let striping = DiskStriping::new(count, 2).unwrap();
+                let headroom = DriveHeadroom::of(&[file], 2, striping).unwrap();
+                headroom.drives[0].set_probe_hook(Some(Arc::new(|| Ok(0))));
+                let chunks = Arc::new(DiskChunks::new(count, 2).unwrap());
+                let full = BLOCK_SIZE_U64 as u32;
+                let block = BlockKey::new(FileVersionId::new(1), 0);
+                let chunk = chunks.allocate().unwrap().publish(block).chunk();
+                headroom.record_write(chunk, full);
+                let mut batch = headroom.begin_batch();
+                assert!(!batch.can_allocate());
+
+                // The second free slot is sparse. Only the last pin can release a usable slot.
+                let other = Arc::clone(&chunks);
+                let release = thread::spawn(move || {
+                    let pin = other.read(chunk, block).unwrap();
+                    assert!(pin.unpublish());
+                    drop(pin);
+                });
+                drop(batch.allocate_free(&chunks, crate::PAGE_SIZE as u32));
+                release.join().unwrap();
+                assert_eq!(batch.allocate_free(&chunks, full).unwrap().chunk(), chunk);
+            },
+            None,
+        );
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn stripe_budgets_follow_devices_across_words_and_skip_full_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FileSystem::default();
+        let files =
+            ["a", "b", "c"].map(|name| fs.open_cache_file(&dir.path().join(name), false).unwrap());
+        let count = std::num::NonZeroU32::new(3).unwrap();
+        let striping = DiskStriping::new(count, 70).unwrap();
+        let chunks = DiskChunks::new(count, 70).unwrap();
+        let mut headroom = DriveHeadroom::of(&files, 70, striping).unwrap();
+        // Files 0 and 2 share a device with a failed probe. Only file 1 has a budget.
+        headroom
+            .drives
+            .push(MonitoredDrive::new(files[1].try_clone().unwrap()));
+        headroom.files[1].drive = 1;
+        for (drive, slots) in headroom.drives.iter().zip([140, 70]) {
+            drive.not_full.store(slots, Ordering::Relaxed);
+        }
+        headroom.files[0].lengths = Some((0..70).map(|_| AtomicU32::new(0)).collect());
+        headroom.files[1].lengths = Some((0..70).map(|_| AtomicU32::new(0)).collect());
+        headroom.drives[0].set_probe_hook(Some(Arc::new(|| Err(io::ErrorKind::Other.into()))));
+        headroom.drives[1].set_probe_hook(Some(Arc::new(|| {
+            Ok(DriveHeadroom::KEEP_FREE + 68 * BLOCK_SIZE_U64)
+        })));
+        let full = BLOCK_SIZE_U64 as u32;
+        // Hold one materialized chunk on drive 0 (chunk 3, leaving chunk 0 unmaterialized) so
+        // `max_overwrite == full` forces `allocate_free` through the cached stripe mask once drive 1
+        // exhausts its budget.
+        let held_on_low = chunks
+            .allocate_masked(None, (1, |_| 1 << 3), (0, |_| 0), |_| true)
+            .unwrap();
+        assert_eq!(held_on_low.chunk(), ChunkId::new(3));
+        headroom.record_write(held_on_low.chunk(), full);
+        assert!(headroom.can_take(full));
+        let mut batch = headroom.begin_batch();
+        let mut leases = vec![held_on_low];
+        for slot in 0..69 {
+            let writer = batch.allocate_free(&chunks, full).unwrap();
+            assert_eq!(writer.chunk().index(), 3 * slot + 1);
+            batch.reserve_selected_chunk(writer.chunk(), full);
+            leases.push(writer);
+        }
+        assert!(!batch.can_write(ChunkId::new(208), full));
+        assert!(batch.allocate_free(&chunks, full).is_none());
+        drop((batch, leases));
+
+        for slot in 0..70 {
+            headroom.record_write(ChunkId::new(3 * slot + 1), full);
+        }
+        let before = headroom.drives[1].probe_count.load(Ordering::Relaxed);
+        let mut batch = headroom.begin_batch();
+        assert!(!batch.can_write(ChunkId::new(0), full));
+        assert!(batch.can_write(ChunkId::new(1), full));
+        assert_eq!(
+            headroom.drives[1].probe_count.load(Ordering::Relaxed),
+            before
+        );
+    }
+
     #[cfg(not(feature = "shuttle"))]
     #[test]
     fn masked_low_space_allocation_skips_full_tiers_and_handles_mixed_cow_files() {
@@ -717,8 +872,8 @@ mod tests {
             chunks
                 .allocate_masked(
                     None,
-                    &headroom.full_extents,
-                    headroom.extent_words.load(Ordering::Acquire),
+                    (1, |_| panic!("unexpected preferred scan")),
+                    (1, |_| panic!("unexpected fallback scan")),
                     |_| panic!("must not visit when no chunk is free"),
                 )
                 .is_err_and(|free| free == 0)
@@ -736,8 +891,8 @@ mod tests {
             chunks
                 .allocate_masked(
                     Some(1),
-                    &headroom.full_extents,
-                    headroom.extent_words.load(Ordering::Acquire),
+                    (1, |_| panic!("unexpected preferred scan")),
+                    (1, |_| panic!("unexpected fallback scan")),
                     |_| panic!("must skip scan when free_count <= skip_if_free_at_most"),
                 )
                 .is_err_and(|free| free == 1)

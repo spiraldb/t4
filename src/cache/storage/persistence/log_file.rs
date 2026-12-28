@@ -990,7 +990,7 @@ impl LogAppend {
                 end += 1;
             }
             let slice = &self.pending[start..end];
-            let record = DiskLog::record(slice);
+            let record = DiskLog::record_with_len(slice, body_bytes);
             if let Err(error) = self.file.append(&record) {
                 self.mark_failed(cache_files);
                 return Err(error);

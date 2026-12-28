@@ -76,16 +76,26 @@ impl ChunkTable {
             .collect()
     }
 
-    /// Only as the cache opens, before anything else holds a chunk.
+    #[cfg(all(unix, feature = "__fuzz"))]
     pub(in crate::cache::storage) fn restore(&self, chunk: ChunkId, block: BlockKey) {
+        self.restore_many([(chunk, block)]);
+    }
+
+    /// Only as the cache opens, before anything else holds a chunk.
+    pub(in crate::cache::storage) fn restore_many(
+        &self,
+        blocks: impl IntoIterator<Item = (ChunkId, BlockKey)>,
+    ) {
         let mut free = self.free_chunks();
-        free.take(chunk);
-        let slot = self.slot(chunk);
-        slot.set_owner(block);
-        slot.set_initialized_len(Self::FULL_CHUNK_LEN);
-        // Release: owner and length come before any pin that sees `PUBLISHED`.
-        slot.state
-            .store(Self::PUBLISHED | Self::ACTIVE, Ordering::Release);
+        for (chunk, block) in blocks {
+            free.take(chunk);
+            let slot = self.slot(chunk);
+            slot.set_owner(block);
+            slot.set_initialized_len(Self::FULL_CHUNK_LEN);
+            // Release: owner and length come before any pin that sees `PUBLISHED`.
+            slot.state
+                .store(Self::PUBLISHED | Self::ACTIVE, Ordering::Release);
+        }
     }
 
     pub(in crate::cache::storage) fn close(&self) {
@@ -102,23 +112,16 @@ impl ChunkTable {
         Some(self.activate_lease(free, chunk))
     }
 
-    /// Claims the first free chunk set in `mask` that `accept` approves, returning the current
-    /// free-chunk count on miss without scanning when `free_count == 0` or `<= skip_if_free_at_most`.
+    /// A pin cannot return a chunk between the two scans or before the count on a miss.
     pub(in crate::cache::storage) fn allocate_masked(
         &self,
         skip_if_free_at_most: Option<u32>,
-        mask: &[std::sync::atomic::AtomicU64],
-        words: usize,
+        preferred: (usize, impl Fn(usize) -> u64),
+        fallback: (usize, impl Fn(usize) -> u64),
         accept: impl FnMut(ChunkId) -> bool,
     ) -> Result<ChunkLease<'_>, u32> {
         let mut free = self.free_chunks();
-        let limit = words.min(mask.len());
-        let chunk = free.allocate_masked(
-            skip_if_free_at_most,
-            limit,
-            |w| mask[w].load(std::sync::atomic::Ordering::Relaxed),
-            accept,
-        )?;
+        let chunk = free.allocate_masked(skip_if_free_at_most, preferred, fallback, accept)?;
         Ok(self.activate_lease(free, chunk))
     }
 
