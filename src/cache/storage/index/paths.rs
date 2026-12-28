@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, PoisonError};
 
 use super::file_version::FileVersion;
@@ -70,7 +71,7 @@ impl<S: AsRef<str>> PathRetirementScope<S> {
     }
 
     fn matches(&self, entry: &FileEntry) -> bool {
-        self.matches_meta(&entry.e_tag, entry.size)
+        self.matches_meta(entry.e_tag(), entry.size)
     }
 
     pub(in crate::cache) fn matches_meta(&self, tag: &str, bytes: u64) -> bool {
@@ -119,6 +120,7 @@ pub(in crate::cache) enum UncacheableObject {
 pub(in crate::cache::storage) struct RetiredVersions {
     inline: [FileVersionId; 2],
     inline_len: u8,
+    evicted: Option<FileVersionId>,
     spill: Vec<FileVersionId>,
 }
 
@@ -127,12 +129,24 @@ impl Default for RetiredVersions {
         Self {
             inline: [FileVersionId::new(0); 2],
             inline_len: 0,
+            evicted: None,
             spill: Vec::new(),
         }
     }
 }
 
 impl RetiredVersions {
+    fn record_eviction(&mut self, entry: Option<FileEntry>) {
+        if let Some(entry) = entry {
+            debug_assert!(self.evicted.is_none());
+            self.evicted = Some(entry.id);
+        }
+    }
+
+    pub(in crate::cache::storage) fn evicted(&self) -> Option<FileVersionId> {
+        self.evicted
+    }
+
     fn push(&mut self, id: FileVersionId) {
         if !self.spill.is_empty() {
             self.spill.push(id);
@@ -165,7 +179,8 @@ impl RetiredVersions {
 }
 
 /// One immutable (cache, path, ETag, size) owns each hint. IDs never repeat in a cache.
-/// The index validates every hit, so the hint itself publishes no data.
+/// Packs `(id + 1)` in the low 41 bits (`0` = empty, `1..=(1 << 40)`) and the last-touched
+/// 23-bit eviction-pass tag in bits `41..64` so hot hits load one 8-byte atomic.
 #[derive(Debug)]
 pub(in crate::cache) struct VersionHint(AtomicU64);
 
@@ -176,25 +191,30 @@ impl Clone for VersionHint {
 }
 
 impl VersionHint {
+    const PASS_SHIFT: u32 = 41;
+    const ID_MASK: u64 = (1u64 << Self::PASS_SHIFT) - 1;
+    const UNTOUCHED_BITS: u64 = (BoundedPathMap::<FileEntry, (), LiveVersionIds>::UNTOUCHED_PASS_TAG
+        as u64)
+        << Self::PASS_SHIFT;
+
     pub(in crate::cache) fn new() -> Self {
         Self(AtomicU64::new(0))
     }
 
-    // Zero means empty. Each 40-bit ID fits after the addition of one.
-    #[cfg(not(test))]
-    fn get(&self) -> Option<FileVersionId> {
-        self.0
-            .load(Ordering::Relaxed)
-            .checked_sub(1)
-            .map(FileVersionId::new)
+    #[inline]
+    fn load_unpacked(&self) -> Option<(u64, FileVersionId, u32)> {
+        let raw = self.0.load(Ordering::Relaxed);
+        let id = (raw & Self::ID_MASK).checked_sub(1)?;
+        Some((
+            raw,
+            FileVersionId::new(id),
+            (raw >> Self::PASS_SHIFT) as u32,
+        ))
     }
 
     #[cfg(test)]
     pub(in crate::cache) fn get(&self) -> Option<FileVersionId> {
-        self.0
-            .load(Ordering::Relaxed)
-            .checked_sub(1)
-            .map(FileVersionId::new)
+        self.load_unpacked().map(|(_, id, _)| id)
     }
 
     /// The version must belong to the same cache, path, ETag, and size as this hint.
@@ -203,7 +223,16 @@ impl VersionHint {
     }
 
     fn set(&self, id: FileVersionId) {
-        self.0.store(id.get() + 1, Ordering::Relaxed);
+        self.0
+            .store(Self::UNTOUCHED_BITS | (id.get() + 1), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_touch(&self, expected_raw: u64, id: FileVersionId, pass_tag: u32) {
+        let next = ((pass_tag as u64) << Self::PASS_SHIFT) | (id.get() + 1);
+        let _ = self
+            .0
+            .compare_exchange(expected_raw, next, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     fn refresh(&self, previous: Option<FileVersionId>, found: Option<FileVersion>) {
@@ -222,54 +251,108 @@ impl VersionHint {
 /// The map retires the old ID before it replaces a path. A reader that misses
 /// the ID checks the path under its latch. No hint can name a new ID before
 /// the path map publishes it.
-type LiveVersionIds = BBTreeMap<u64, Arc<FileEntry>>;
+type LiveVersionIds = BBTreeMap<u64, FileEntry>;
 
-impl SlotIndex<Arc<FileEntry>> for LiveVersionIds {
-    fn on_insert(&self, entry: &Arc<FileEntry>) {
-        self.insert(entry.id.get(), Arc::clone(entry)).or_abort();
+impl SlotIndex<FileEntry> for LiveVersionIds {
+    fn on_insert(&self, entry: &FileEntry) {
+        self.insert(entry.id.get(), entry.clone()).or_abort();
     }
 
-    fn on_remove(&self, entry: &Arc<FileEntry>) {
+    fn on_remove(&self, entry: &FileEntry) {
         self.remove(&entry.id.get());
+    }
+
+    fn on_read(&self, entry: &FileEntry) {
+        entry.touch();
+    }
+
+    fn take_reference(&self, entry: &FileEntry) -> bool {
+        // Each index records hits in its own leaf. Consume both bits per pass.
+        let hinted = self.read(&entry.id.get(), |_, by_id| by_id.take_reference());
+        entry.take_reference() | hinted.unwrap_or(false)
     }
 }
 
-// Both indexes share immutable metadata. The hint lookup never clones it.
-#[derive(Debug, Eq, PartialEq)]
+/// Both leaves hold the ID and size inline. Only the path and tag share an allocation.
+#[derive(Debug)]
 pub(in crate::cache::storage) struct FileEntry {
     id: FileVersionId,
-    path: Box<[u8]>,
-    e_tag: Box<str>,
     size: u64,
+    bytes: Arc<[u8]>,
+    path_len: u16,
+    // Shuttle atomics can yield under the tree latch. This bit only guides eviction.
+    referenced: AtomicBool,
+}
+
+impl Clone for FileEntry {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            size: self.size,
+            bytes: Arc::clone(&self.bytes),
+            path_len: self.path_len,
+            referenced: AtomicBool::new(false),
+        }
+    }
 }
 
 impl FileEntry {
-    fn new(id: FileVersionId, path: &[u8], e_tag: &str, size: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(id: FileVersionId, path: &[u8], e_tag: &str, size: u64) -> Self {
+        let tag = e_tag.as_bytes();
+        let mut buf = Arc::<[u8]>::new_uninit_slice(path.len() + tag.len());
+        let slots = Arc::get_mut(&mut buf).expect("unique allocation");
+        for (dst, &src) in slots[..path.len()].iter_mut().zip(path) {
+            dst.write(src);
+        }
+        for (dst, &src) in slots[path.len()..].iter_mut().zip(tag) {
+            dst.write(src);
+        }
+        // SAFETY: Every element in `0..(path.len() + tag.len())` was initialized above.
+        let bytes = unsafe { buf.assume_init() };
+        Self {
             id,
-            path: path.into(),
-            e_tag: e_tag.into(),
             size,
-        })
+            bytes,
+            path_len: u16::try_from(path.len()).expect("cacheable path"),
+            referenced: AtomicBool::new(false),
+        }
     }
 
-    /// Size too: a store that kept an e_tag across a size change would serve wrong bytes.
+    #[inline]
+    fn touch(&self) {
+        if !self.referenced.load(Ordering::Relaxed) {
+            self.referenced.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn take_reference(&self) -> bool {
+        self.referenced.swap(false, Ordering::Relaxed)
+    }
+
+    fn path(&self) -> &[u8] {
+        &self.bytes[..self.path_len as usize]
+    }
+
+    fn e_tag(&self) -> &str {
+        std::str::from_utf8(&self.bytes[self.path_len as usize..]).expect("tag from str")
+    }
+
     #[inline]
     fn is_version(&self, e_tag: &str, size: u64) -> bool {
-        &*self.e_tag == e_tag && self.size == size
+        self.size == size && &self.bytes[self.path_len as usize..] == e_tag.as_bytes()
     }
 
     pub(in crate::cache::storage) fn metadata(&self) -> (&[u8], &str, FileVersion) {
         (
-            &self.path,
-            &self.e_tag,
+            self.path(),
+            self.e_tag(),
             FileVersion::named(self.id, self.size).expect("cacheable size"),
         )
     }
 }
 
 struct ProvisionalEntry {
-    entry: Arc<FileEntry>,
+    entry: FileEntry,
     refs: usize,
 }
 
@@ -383,11 +466,7 @@ impl ProvisionalVersions {
         Ok(id)
     }
 
-    fn take(
-        &mut self,
-        path: &[u8],
-        matches: impl Fn(&FileEntry) -> bool,
-    ) -> Option<Arc<FileEntry>> {
+    fn take(&mut self, path: &[u8], matches: impl Fn(&FileEntry) -> bool) -> Option<FileEntry> {
         self.update_path(path, |entries| {
             let idx = entries.iter().position(|e| matches(&e.entry))?;
             Some(entries.swap_remove(idx).entry)
@@ -457,7 +536,7 @@ impl ProvisionalVersions {
 ///
 /// Lock order: `PersistenceLog::changes` -> `provisional` -> `BoundedPathMap::eviction`.
 pub(in crate::cache) struct PathTable {
-    paths: BoundedPathMap<Arc<FileEntry>, (), LiveVersionIds>,
+    paths: BoundedPathMap<FileEntry, (), LiveVersionIds>,
     provisional: Mutex<ProvisionalVersions>,
     next_id: AtomicU64,
 }
@@ -497,10 +576,7 @@ impl PathTable {
         self.paths.contains_id(id.get())
     }
 
-    pub(in crate::cache::storage) fn version_meta(
-        &self,
-        id: FileVersionId,
-    ) -> Option<Arc<FileEntry>> {
+    pub(in crate::cache::storage) fn version_meta(&self, id: FileVersionId) -> Option<FileEntry> {
         self.paths.get_by_id(id.get())
     }
 
@@ -511,23 +587,25 @@ impl PathTable {
         e_tag: &str,
         version: FileVersion,
     ) -> Option<FileVersion> {
-        let _guard = self.lock_provisional();
-        self.paths.get_or_replace_with(
-            path,
-            |existing| {
-                Some(
-                    existing
-                        .is_version(e_tag, version.size())
-                        .then_some(version),
-                )
-            },
-            || {
-                (
-                    FileEntry::new(version.id(), path, e_tag, version.size()),
-                    Some(version),
-                )
-            },
-        )
+        let _provisional = self.lock_provisional();
+        self.paths
+            .get_or_replace_with(
+                path,
+                |existing| {
+                    Some(
+                        existing
+                            .is_version(e_tag, version.size())
+                            .then_some(version),
+                    )
+                },
+                || {
+                    (
+                        FileEntry::new(version.id(), path, e_tag, version.size()),
+                        Some(version),
+                    )
+                },
+            )
+            .0
     }
 
     #[inline]
@@ -541,15 +619,21 @@ impl PathTable {
         let Some(hint) = hint else {
             return self.find(path, e_tag, size);
         };
-        let hinted = hint.get();
-        if let Some(id) = hinted {
+        let unpacked = hint.load_unpacked();
+        if let Some((raw, id, seen_pass)) = unpacked {
             crate::io::sync::cooperative_yield();
-            if self.contains_id(id) {
+            let pass_tag = self.paths.pass_tag();
+            if seen_pass == pass_tag {
+                if self.contains_id(id) {
+                    return FileVersion::named(id, size);
+                }
+            } else if self.paths.touch_id(id.get()) {
+                hint.record_touch(raw, id, pass_tag);
                 return FileVersion::named(id, size);
             }
         }
         let found = self.find(path, e_tag, size);
-        hint.refresh(hinted, found);
+        hint.refresh(unpacked.map(|(_, id, _)| id), found);
         found
     }
 
@@ -557,10 +641,17 @@ impl PathTable {
     pub(in crate::cache::storage) fn check_at_rest(&self) -> Result<(), String> {
         let mut expected = Vec::new();
         self.paths
-            .for_each_value(|entry| expected.push((entry.id.get(), Arc::clone(entry))));
+            .for_each_value(|entry| expected.push((entry.id.get(), entry.clone())));
         expected.sort_unstable_by_key(|(id, _)| *id);
         let actual = self.paths.id_entries();
-        if expected != actual {
+        fn metadata((key, entry): &(u64, FileEntry)) -> (u64, (&[u8], &str, FileVersion)) {
+            (*key, entry.metadata())
+        }
+        if !expected
+            .iter()
+            .map(metadata)
+            .eq(actual.iter().map(metadata))
+        {
             return Err(format!(
                 "path IDs {expected:?} differ from live IDs {actual:?}"
             ));
@@ -598,8 +689,8 @@ impl PathTable {
             size <= FileVersion::MAX_SIZE,
             "size {size} exceeds FileVersion::MAX_SIZE; check PathTable::cacheable first"
         );
-        let mut retired = RetiredVersions::default();
         let mut provisional = self.lock_provisional();
+        let mut retired = RetiredVersions::default();
         let reused = provisional.take(path, |e| e.is_version(e_tag, size));
         provisional.forget_with(path, PathRetirement::ExceptVersion { e_tag, size }, |id| {
             retired.push(id);
@@ -623,7 +714,9 @@ impl PathTable {
             },
         };
         let id = entry.id;
-        if let Some(previous) = self.paths.insert(path, entry) {
+        let (previous, evicted) = self.paths.insert_with_eviction(path, entry);
+        retired.record_eviction(evicted);
+        if let Some(previous) = previous {
             retired.push(previous.id);
         }
         drop(provisional);
@@ -667,9 +760,10 @@ impl PathTable {
         let mut retired = provisional.complete_write(path, ticket)?;
         let (version, previous) = match self.mint_id() {
             Some(id) => {
-                let prev = self
+                let (prev, evicted) = self
                     .paths
-                    .insert(path, FileEntry::new(id, path, e_tag, size));
+                    .insert_with_eviction(path, FileEntry::new(id, path, e_tag, size));
+                retired.record_eviction(evicted);
                 let ver = FileVersion::named(id, size)
                     .expect("size checked against FileVersion::MAX_SIZE");
                 (Some(ver), prev)
@@ -722,7 +816,7 @@ impl PathTable {
         }) else {
             return (false, retired);
         };
-        let committed = self.paths.get_or_replace_with(
+        let (committed, evicted) = self.paths.get_or_replace_with(
             path,
             |stored| {
                 if stored.is_version(e_tag, version.size()) || stored.id > version.id() {
@@ -733,6 +827,7 @@ impl PathTable {
             },
             || (taken, true),
         );
+        retired.record_eviction(evicted);
         if committed {
             provisional.retire_before(path, version.id(), |id| retired.push(id));
         }
@@ -821,7 +916,7 @@ impl PathTable {
 
     #[cfg(any(unix, feature = "object-store"))]
     pub(in crate::cache::storage) fn known_size(&self, path: &[u8]) -> Option<u64> {
-        self.paths.read(path, |entry| entry.size)
+        self.paths.peek(path, |entry| entry.size)
     }
 
     pub(in crate::cache::storage) fn next_id(&self) -> u64 {

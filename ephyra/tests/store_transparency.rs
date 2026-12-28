@@ -936,16 +936,18 @@ impl CachedStore {
             } else if let Some(kind) = event.error_kind {
                 let tag = self.provenance.e_tag(name);
                 let current = self.stored(name).await;
-                let compatible = current
-                    .iter()
-                    .chain(self.superseded.get(&name))
-                    .any(|meta| {
-                        tag == meta.e_tag.as_deref()
-                            && event
-                                .options
-                                .check_preconditions(meta)
-                                .is_err_and(|err| store_error_kind!(&err) == kind)
-                    });
+                let compatible = !(kind == StoreErrorKind::NotModified
+                    && event.options.if_none_match.is_none())
+                    && current
+                        .iter()
+                        .chain(self.superseded.get(&name))
+                        .any(|meta| {
+                            tag == meta.e_tag.as_deref()
+                                && event
+                                    .options
+                                    .check_preconditions(meta)
+                                    .is_err_and(|err| store_error_kind!(&err) == kind)
+                        });
                 if compatible {
                     self.provenance.bump_observation(name);
                 } else {

@@ -18,6 +18,7 @@ pub(in crate::cache) struct ObservationCounters {
 
 pub(in crate::cache) trait SlotObservation: Copy {
     type Counters: Default;
+    const SECOND_CHANCE: bool;
 
     fn from_gen(observed_gen: u64) -> Self;
     fn into_gen(self) -> u64;
@@ -26,7 +27,8 @@ pub(in crate::cache) trait SlotObservation: Copy {
 }
 
 impl SlotObservation for () {
-    type Counters = ();
+    type Counters = std::sync::atomic::AtomicU64;
+    const SECOND_CHANCE: bool = true;
 
     #[inline]
     fn from_gen(_observed_gen: u64) -> Self {}
@@ -40,11 +42,16 @@ impl SlotObservation for () {
     fn record_current(_counters: &Self::Counters, _observed_gen: u64) {}
 
     #[inline]
-    fn record_evicted(_counters: &Self::Counters, _evicted_obs: u64) {}
+    fn record_evicted(counters: &Self::Counters, _evicted_obs: u64) {
+        // Only eviction clears reference bits. A hint can reuse its touch until then.
+        counters.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl SlotObservation for u64 {
     type Counters = ObservationCounters;
+    // KnownFiles depends on strict FIFO order for the observation fence.
+    const SECOND_CHANCE: bool = false;
 
     #[inline]
     fn from_gen(observed_gen: u64) -> Self {
@@ -74,6 +81,10 @@ impl SlotObservation for u64 {
 pub(in crate::cache) trait SlotIndex<V> {
     fn on_insert(&self, value: &V);
     fn on_remove(&self, value: &V);
+    fn on_read(&self, _value: &V) {}
+    fn take_reference(&self, _value: &V) -> bool {
+        false
+    }
 }
 
 impl<V> SlotIndex<V> for () {
@@ -137,6 +148,18 @@ impl EvictionQueue {
         self.entries.push_back((fifo_gen, start, key.len()));
     }
 
+    fn front(&self) -> (u64, &[u8]) {
+        let &(generation, start, len) = self.entries.front().expect("full map");
+        (generation, &self.bytes[start..start + len])
+    }
+
+    fn rotate_front(&mut self, generation: u64) {
+        let (_, start, len) = self.entries.pop_front().expect("queue front");
+        let next = self.bytes.len();
+        self.bytes.extend_from_within(start..start + len);
+        self.entries.push_back((generation, next, len));
+    }
+
     fn pop_front_with<R>(&mut self, visit: impl FnOnce(u64, &[u8]) -> R) -> Option<R> {
         let (fifo_gen, start, len) = self.entries.pop_front()?;
         let out = visit(fifo_gen, &self.bytes[start..start + len]);
@@ -182,7 +205,7 @@ impl EvictionQueue {
     }
 }
 
-/// Concurrent path-keyed map with lock-free reads over [`BBTreeMap`] and a bounded FIFO eviction
+/// Concurrent path-keyed map with lock-free reads over [`BBTreeMap`] and a bounded eviction
 /// queue serialized by a single mutex.
 ///
 /// Cold mutations hold the eviction mutex, construct values outside `BBTreeMap` leaf latches, and
@@ -192,8 +215,8 @@ pub(in crate::cache) struct BoundedPathMap<V, G: SlotObservation = (), I = ()> {
     index: I,
     entries: BBTreeMap<Box<[u8]>, Slot<V, G>>,
     capacity: NonZeroUsize,
-    eviction: Mutex<EvictionState>,
     observations: G::Counters,
+    eviction: Mutex<EvictionState>,
 }
 
 #[cfg(any(test, feature = "object-store"))]
@@ -248,8 +271,7 @@ impl<V> ObservedPathMap<V> {
             .read(key, |_, slot| f(slot.observed_gen, &slot.value))
     }
 
-    /// As [`Self::insert`], passing the newly assigned monotonic observation generation to `make`
-    /// under the eviction mutex right before inserting into `entries`.
+    /// The constructor receives the new observation under the eviction mutex.
     #[cfg(feature = "object-store")]
     pub(in crate::cache) fn insert_observed(
         &self,
@@ -292,6 +314,29 @@ impl<V: Clone> BoundedPathMap<V, (), BBTreeMap<u64, V>> {
         self.index.contains_key(&id)
     }
 
+    #[inline]
+    pub(in crate::cache) fn pass_tag(&self) -> u32 {
+        // Reserve `Self::UNTOUCHED_PASS_TAG` (`0x7f_ffff`) so a newly primed hint never matches.
+        let tag = (self.observations.load(Ordering::Relaxed) as u32) & Self::UNTOUCHED_PASS_TAG;
+        if tag == Self::UNTOUCHED_PASS_TAG {
+            0
+        } else {
+            tag
+        }
+    }
+
+    pub(in crate::cache) const UNTOUCHED_PASS_TAG: u32 = 0x7f_ffff;
+
+    #[inline]
+    pub(in crate::cache) fn touch_id(&self, id: u64) -> bool
+    where
+        BBTreeMap<u64, V>: SlotIndex<V>,
+    {
+        self.index
+            .read(&id, |_, value| self.index.on_read(value))
+            .is_some()
+    }
+
     pub(in crate::cache) fn get_by_id(&self, id: u64) -> Option<V> {
         self.index.read(&id, |_, value| value.clone())
     }
@@ -313,12 +358,12 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
             index,
             entries: BBTreeMap::new(),
             capacity,
+            observations: G::Counters::default(),
             eviction: Mutex::new(EvictionState {
                 queue: EvictionQueue::new(),
                 live: 0,
                 next_observed_gen: 0,
             }),
-            observations: G::Counters::default(),
         }
     }
 
@@ -329,6 +374,18 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
     /// Lock-free read path using `BBTreeMap::read`'s shared leaf latch.
     #[inline]
     pub(in crate::cache) fn read<R>(&self, key: &[u8], f: impl FnOnce(&V) -> R) -> Option<R> {
+        self.entries.read(key, |_, slot| {
+            if G::SECOND_CHANCE {
+                self.index.on_read(&slot.value);
+            }
+            f(&slot.value)
+        })
+    }
+
+    /// Passive read-only lookup that inspects a slot without refreshing second-chance recency.
+    #[cfg(any(unix, feature = "object-store"))]
+    #[inline]
+    pub(in crate::cache) fn peek<R>(&self, key: &[u8], f: impl FnOnce(&V) -> R) -> Option<R> {
         self.entries.read(key, |_, slot| f(&slot.value))
     }
 
@@ -395,10 +452,18 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
         }
     }
 
-    /// Inserts or updates `key` in place, evicting the oldest FIFO entries if `key` is absent and
-    /// the map is at capacity. Updating an existing key preserves its FIFO slot without pushing a
-    /// duplicate queue entry, while advancing its observation generation.
-    pub(in crate::cache) fn insert(&self, key: &[u8], value: V) -> Option<V> {
+    #[cfg(test)]
+    fn insert(&self, key: &[u8], value: V) -> Option<V> {
+        self.insert_with_eviction(key, value).0
+    }
+
+    /// The result separates a replacement at `key` from a capacity eviction.
+    /// A replacement keeps the same queue position.
+    pub(in crate::cache) fn insert_with_eviction(
+        &self,
+        key: &[u8],
+        value: V,
+    ) -> (Option<V>, Option<V>) {
         let mut state = self.lock_state();
         let existing_fifo_gen = self.entries.read(key, |_, slot| {
             self.index.on_remove(&slot.value);
@@ -410,8 +475,7 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
         let (previous, evicted) =
             self.store_locked_with(&mut state, key, existing_fifo_gen, |_| value);
         drop(state);
-        drop(evicted);
-        previous
+        (previous, evicted)
     }
 
     /// Inspects any existing entry at `key` under the eviction mutex; if `reuse` returns
@@ -422,7 +486,7 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
         key: &[u8],
         reuse: impl FnOnce(&V) -> Option<R>,
         make_value: impl FnOnce() -> (V, R),
-    ) -> R {
+    ) -> (R, Option<V>) {
         let mut state = self.lock_state();
         let mut existing_fifo_gen = None;
         if let Some(Some(reused)) = self.entries.read(key, |_, slot| {
@@ -433,7 +497,7 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
             }
             result
         }) {
-            return reused;
+            return (reused, None);
         }
         if existing_fifo_gen.is_some() {
             crate::io::sync::cooperative_yield();
@@ -443,8 +507,7 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
             self.store_locked_with(&mut state, key, existing_fifo_gen, |_| value);
         drop(state);
         drop(previous);
-        drop(evicted);
-        output
+        (output, evicted)
     }
 
     /// Removes `key` if present, returning any removed value so it drops outside the eviction
@@ -541,10 +604,30 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
         key: &[u8],
         existing_fifo_gen: Option<u64>,
         make: impl FnOnce(u64) -> V,
-    ) -> (Option<V>, Vec<V>) {
-        let mut evicted = Vec::new();
+    ) -> (Option<V>, Option<V>) {
+        // Each insertion needs at most one victim. A second pass must evict
+        // even if concurrent readers touched every slot again.
+        let mut evicted = None;
+        let mut chances = state.live;
         if existing_fifo_gen.is_none() {
             while state.live >= self.capacity.get() {
+                if G::SECOND_CHANCE && chances > 0 {
+                    let (generation, oldest) = state.queue.front();
+                    let next = state.next_observed_gen.wrapping_add(1);
+                    let rotated = self.entries.update(oldest, |_, slot| {
+                        if slot.fifo_gen != generation || !self.index.take_reference(&slot.value) {
+                            return false;
+                        }
+                        slot.fifo_gen = next;
+                        true
+                    });
+                    if rotated == Some(true) {
+                        chances -= 1;
+                        state.next_observed_gen = next;
+                        state.queue.rotate_front(next);
+                        continue;
+                    }
+                }
                 let Some(removed) = state.queue.pop_front_with(|fifo_gen, oldest| {
                     self.entries
                         .remove_if(oldest, |_, slot| {
@@ -563,7 +646,7 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
                 if let Some(value) = removed {
                     crate::io::sync::cooperative_yield();
                     state.live -= 1;
-                    evicted.push(value);
+                    evicted = Some(value);
                 }
             }
         }
@@ -573,18 +656,18 @@ impl<V, G: SlotObservation, I: SlotIndex<V>> BoundedPathMap<V, G, I> {
         let value = make(observed_gen);
         self.index.on_insert(&value);
         crate::io::sync::cooperative_yield();
-        let previous = self
-            .entries
-            .insert(
-                Box::from(key),
-                Slot {
-                    fifo_gen,
-                    observed_gen: G::from_gen(observed_gen),
-                    value,
-                },
-            )
-            .or_abort()
-            .map(|slot| slot.value);
+        let slot = Slot {
+            fifo_gen,
+            observed_gen: G::from_gen(observed_gen),
+            value,
+        };
+        let previous = if existing_fifo_gen.is_some() {
+            self.entries
+                .update(key, |_, old| std::mem::replace(old, slot))
+        } else {
+            self.entries.insert(Box::from(key), slot).or_abort()
+        }
+        .map(|old| old.value);
         debug_assert_eq!(previous.is_some(), existing_fifo_gen.is_some());
         // Publish `current` after inserting into `entries` so any reader that sees
         // `current_observation >= observed_gen` via Acquire is guaranteed to observe the

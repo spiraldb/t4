@@ -164,13 +164,10 @@ impl FileHandle {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
-        let mut extensions = Extensions::new();
-        if let Some(intent) = intent {
-            extensions.insert(intent);
-        }
-        let reader = ObjectRead::new(&self.store, &self.file, &extensions);
+        let extensions = Extensions::new();
+        let reader = ObjectRead::new(&self.store, &self.file, &extensions, intent);
         if self.can_read_cache_on_miss()
-            && let Some(bytes) = reader.read_through_checked(range.clone(), intent).await?
+            && let Some(bytes) = reader.read_through_checked(range.clone()).await?
         {
             return Ok(bytes);
         }

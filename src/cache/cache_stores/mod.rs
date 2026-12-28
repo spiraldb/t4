@@ -158,6 +158,15 @@ impl CacheStore {
         self.local_cache()
     }
 
+    #[cfg(feature = "object-store")]
+    pub(super) fn has_unconfirmed_retirements(&self) -> bool {
+        match self {
+            Self::InProcess(_) => false,
+            #[cfg(unix)]
+            Self::Shared(store) => store.has_unconfirmed_retirements(),
+        }
+    }
+
     #[cfg(all(unix, test, feature = "shuttle", feature = "object-store"))]
     pub(super) fn unconfirmed_retirements(&self) -> usize {
         self.shared_role()

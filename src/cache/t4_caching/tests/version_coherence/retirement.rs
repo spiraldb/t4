@@ -449,7 +449,7 @@ fn not_modified_preserves_warm_disk_mappings_after_restart() {
             "If-None-Match 304 NotModified must not evict matching warm disk mappings"
         );
 
-        // A verified entry identifies the blocks that a compatible timestamp can preserve.
+        // A timestamp alone cannot preserve a verified ETag.
         assert_eq!(head(&restarted, &path), meta);
         assert!(matches!(
             block_on(restarted.get_opts(
@@ -466,7 +466,7 @@ fn not_modified_preserves_warm_disk_mappings_after_restart() {
             block_on(restarted.open_listed(meta.clone()).read(0..4096, None)).unwrap(),
             data
         );
-        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
 
         // Overwriting remotely to v2 and hitting `If-None-Match: v2 -> 304 NotModified` retires
         // contradicted warm v1 from `PathTable` so `open_listed(v1)` cannot serve stale bytes.

@@ -1,6 +1,6 @@
 use std::fmt;
 use std::ops::Range;
-use std::sync::{OnceLock, PoisonError};
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -19,10 +19,11 @@ use super::known_files::{
 };
 use super::write_staging::{MultipartStaging, WriteStagingBudget};
 use super::{Cache, CacheBuilder};
+use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::network::RangeReader;
 use crate::cache::policy::ReadIntent;
 use crate::cache::storage::PathTable;
-use crate::io::sync::{Arc, Mutex};
+use crate::io::sync::Arc;
 
 pub(super) struct ObjectBackend {
     inner: Arc<dyn ObjectStore>,
@@ -107,6 +108,10 @@ impl fmt::Display for T4Caching {
 }
 
 impl T4Caching {
+    /// The cache assumes that objects stay immutable outside this instance.
+    /// Writes through this instance invalidate old data. Conditional responses and
+    /// reads past EOF can reveal external changes. A handle from `open_listed`
+    /// can pin a different ETag and size without a metadata request.
     pub fn builder(inner: Arc<dyn ObjectStore>) -> T4CachingBuilder {
         CacheBuilder::new("T4CachingBuilder", |resources| {
             let known = Arc::new(resources.cache.known_files(resources.known_files_capacity));
@@ -237,6 +242,12 @@ impl T4Caching {
         self.backend.cache.unconfirmed_client_retirements()
     }
 
+    #[cfg(all(unix, test, feature = "shuttle"))]
+    pub(super) fn remember_without_sync(&self, path: &Path, answer: &GetResult) {
+        let known = &self.backend.known;
+        known.remember_answer(path, answer, &known.before(path));
+    }
+
     fn range_crosses_eof(range: &GetRange, size: u64) -> bool {
         match range {
             GetRange::Bounded(r) => r.start < r.end && (r.start >= size || r.end > size),
@@ -311,7 +322,7 @@ impl T4Caching {
             && let Ok(known) = ObjectRead::bounded_bytes_of(range.clone(), file.meta().size)
         {
             let extensions = Extensions::new();
-            let reader = ObjectRead::new(&self.backend, &file, &extensions);
+            let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
             match reader.read_cached(known).await {
                 Ok(Some(bytes)) => return Ok(bytes),
                 Ok(None) | Err(object_store::Error::Precondition { .. }) => {}
@@ -320,22 +331,6 @@ impl T4Caching {
         }
         let options = GetOptions::new().with_range(Some(range));
         self.forward(location, options).await?.bytes().await
-    }
-
-    /// Reads `range` strictly pinned to `file`'s `(e_tag, size)`: returns `Err(Precondition)` if
-    /// the object changed rather than falling back unconditionally.
-    async fn read_bytes_pinned(
-        &self,
-        file: &Arc<KnownFile>,
-        range: Range<u64>,
-    ) -> object_store::Result<Bytes> {
-        let known = ObjectRead::bytes_of(&GetRange::Bounded(range), file.meta().size)?;
-        let extensions = Extensions::new();
-        let reader = ObjectRead::new(&self.backend, file, &extensions);
-        if let Some(bytes) = reader.read_cached(known.clone()).await? {
-            return Ok(bytes);
-        }
-        reader.fetch_direct(known).await
     }
 
     /// Fetches one coalesced span for an untagged object, validating the returned range,
@@ -348,35 +343,26 @@ impl T4Caching {
         pinned_version: Option<&str>,
         check_meta: impl FnOnce(&ObjectMeta) -> Result<(), String>,
     ) -> object_store::Result<Bytes> {
-        let answer = if let Some(version) = pinned_version {
-            let options = GetOptions {
-                version: Some(version.to_owned()),
-                range: Some(GetRange::Bounded(merged.clone())),
-                ..Default::default()
+        let validate = |answer: &GetResult| {
+            let result = if answer.range == merged {
+                check_meta(&answer.meta)
+            } else {
+                Err(format!("expected range {merged:?}, got {:?}", answer.range))
             };
-            // Call the inner store directly so named-version reads never overwrite
-            // current `KnownFiles` metadata or trigger `forget_not_found`.
-            self.backend.inner.get_opts(location, options).await?
-        } else {
-            let options = GetOptions::new().with_range(Some(merged.clone()));
-            self.forward(location, options).await?
-        };
-        if answer.range != merged {
-            return Err(object_store::Error::Precondition {
-                path: location.to_string(),
-                source: format!(
-                    "inner store returned range {:?} for {location} (expected {merged:?})",
-                    answer.range
-                )
-                .into(),
-            });
-        }
-        if let Err(reason) = check_meta(&answer.meta) {
-            return Err(object_store::Error::Precondition {
+            result.map_err(|reason| object_store::Error::Precondition {
                 path: location.to_string(),
                 source: reason.into(),
-            });
-        }
+            })
+        };
+        let mut options = GetOptions::new().with_range(Some(merged.clone()));
+        let answer = if let Some(version) = pinned_version {
+            options.version = Some(version.to_owned());
+            let answer = self.backend.inner.get_opts(location, options).await?;
+            validate(&answer)?;
+            answer
+        } else {
+            self.forward_checked(location, options, validate).await?
+        };
         let bytes = answer.bytes().await?;
         let expected_len = merged.end - merged.start;
         if bytes.len() as u64 != expected_len {
@@ -411,12 +397,46 @@ impl T4Caching {
         }
     }
 
+    const WINDOW: u64 = 32 * BLOCK_SIZE_U64;
+
+    fn stream_file(&self, file: Arc<KnownFile>, extensions: Extensions) -> GetResult {
+        let meta = file.meta().clone();
+        let attributes = file.attributes().cloned().unwrap_or_default();
+        let state = (self.clone(), file, extensions, 0);
+        let body = stream::try_unfold(state, |(store, file, extensions, start)| async move {
+            let size = file.meta().size;
+            if start == size {
+                return Ok(None);
+            }
+            let end = size.min(start.saturating_add(Self::WINDOW));
+            let reader = ObjectRead::new(&store.backend, &file, &extensions, None);
+            let bytes = reader.read_pinned(start..end).await?;
+            Ok(Some((bytes, (store, file, extensions, end))))
+        });
+        GetResult {
+            payload: GetResultPayload::Stream(body.boxed()),
+            range: 0..meta.size,
+            meta,
+            attributes,
+            extensions: Extensions::new(),
+        }
+    }
+
     /// The store's answer to a read the cache can't serve: it may find the file changed, so it is
     /// kept, and any body stream error invalidates `KnownFiles` and `PathTable`.
     async fn forward(
         &self,
         location: &Path,
         options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.forward_checked(location, options, |_| Ok(())).await
+    }
+
+    async fn forward_checked(
+        &self,
+        location: &Path,
+        options: GetOptions,
+        validate: impl FnOnce(&GetResult) -> object_store::Result<()>,
     ) -> object_store::Result<GetResult> {
         let known = &self.backend.known;
         let before = known.before(location);
@@ -430,6 +450,7 @@ impl T4Caching {
                 return Err(error);
             }
         };
+        validate(&answer)?;
         if !conditions.head
             && let Some(requested) = &conditions.range
         {
@@ -521,6 +542,10 @@ impl ObjectStore for T4Caching {
         if options.head {
             let file = self.known_file(location).await?;
             let file = self.with_attributes(&file).await?;
+            // Confirm this entry's own retirement if a concurrent or cancelled probe published it early.
+            if self.backend.known.needs_barrier(&file) {
+                self.backend.known.sync_forgets().await;
+            }
             return Ok(Self::answer(&file, 0..file.meta().size, Bytes::new()));
         }
         let (file, is_listed) = if let Some(expected) = options.if_match.as_deref() {
@@ -553,6 +578,15 @@ impl ObjectStore for T4Caching {
             }
             (file, false)
         };
+        if options.range.is_none() && file.meta().size > Self::WINDOW {
+            if !is_listed {
+                let told = self.with_attributes(&file).await?;
+                if told.has_bytes_of(file.meta()) {
+                    return Ok(self.stream_file(told, options.extensions));
+                }
+            }
+            return self.forward(location, options).await;
+        }
         let range = match &options.range {
             Some(range) => match ObjectRead::bytes_of(range, file.meta().size) {
                 Ok(range) => range,
@@ -565,7 +599,7 @@ impl ObjectStore for T4Caching {
             None => 0..file.meta().size,
         };
         if !is_listed || !range.is_empty() {
-            let reader = ObjectRead::new(&self.backend, &file, &options.extensions);
+            let reader = ObjectRead::new(&self.backend, &file, &options.extensions, None);
             match reader.read_cached(range.clone()).await {
                 Ok(Some(bytes)) => {
                     let told = match reader.resolved_file(is_listed) {
@@ -620,13 +654,11 @@ impl ObjectStore for T4Caching {
                 })
                 .collect::<object_store::Result<_>>()?;
             let result = if file.meta().e_tag.is_some() {
-                let pinned = Arc::clone(&file);
+                let extensions = Extensions::new();
+                let reader = ObjectRead::new(&self.backend, &file, &extensions, None);
                 coalesce_ranges(
                     &clamped,
-                    |merged| {
-                        let pinned = Arc::clone(&pinned);
-                        async move { self.read_bytes_pinned(&pinned, merged).await }
-                    },
+                    |merged| reader.read_pinned(merged),
                     OBJECT_STORE_COALESCE_DEFAULT,
                 )
                 .await
@@ -655,35 +687,17 @@ impl ObjectStore for T4Caching {
                 )
                 .await
             } else {
-                let expected_size = file.meta().size;
-                let observed: Mutex<Option<ObjectMeta>> = Mutex::new(None);
+                let expected = file.meta();
                 coalesce_ranges(
                     &clamped,
                     |merged| {
-                        let observed = &observed;
-                        async move {
-                            self.fetch_untagged_span(location, merged, None, |meta| {
-                                if meta.size != expected_size {
-                                    return Err(
-                                        "untagged object size changed during get_ranges".to_owned()
-                                    );
-                                }
-                                let mut guard =
-                                    observed.lock().unwrap_or_else(PoisonError::into_inner);
-                                match guard.as_ref() {
-                                    Some(first) if *first != *meta => Err(
-                                        "untagged object metadata changed across get_ranges spans"
-                                            .to_owned(),
-                                    ),
-                                    Some(_) => Ok(()),
-                                    None => {
-                                        *guard = Some(meta.clone());
-                                        Ok(())
-                                    }
-                                }
-                            })
-                            .await
-                        }
+                        self.fetch_untagged_span(location, merged, None, |meta| {
+                            if meta == expected {
+                                Ok(())
+                            } else {
+                                Err("untagged object metadata changed during get_ranges".to_owned())
+                            }
+                        })
                     },
                     OBJECT_STORE_COALESCE_DEFAULT,
                 )
@@ -847,6 +861,7 @@ pub(super) struct ObjectRead<'a> {
     store: &'a ObjectBackend,
     file: &'a Arc<KnownFile>,
     extensions: &'a Extensions,
+    intent: Option<ReadIntent>,
 }
 
 impl<'a> ObjectRead<'a> {
@@ -882,13 +897,27 @@ impl<'a> ObjectRead<'a> {
         store: &'a ObjectBackend,
         file: &'a Arc<KnownFile>,
         extensions: &'a Extensions,
+        intent: Option<ReadIntent>,
     ) -> Self {
         Self {
             answer: OnceLock::new(),
             store,
             file,
             extensions,
+            intent: intent.or_else(|| extensions.get::<ReadIntent>().copied()),
         }
+    }
+
+    async fn read_pinned(&self, range: Range<u64>) -> object_store::Result<Bytes> {
+        if let Some(bytes) = self.read_cached(range.clone()).await? {
+            return Ok(bytes);
+        }
+        if !self.store.cache.is_local_owner()
+            && let Some(bytes) = self.read_cached(range.clone()).await?
+        {
+            return Ok(bytes);
+        }
+        self.fetch_direct(range).await
     }
 
     /// `range` through the cache, or `None` if it can't serve the file: without an e_tag,
@@ -904,7 +933,7 @@ impl<'a> ObjectRead<'a> {
         let Some(e_tag) = meta.e_tag.as_deref() else {
             return Ok(None);
         };
-        let intent = self.extensions.get::<ReadIntent>().copied();
+        let intent = self.intent;
         if let Some(cache) = self.store.local_cache() {
             let path = meta.location.as_ref().as_bytes();
             let resident = cache.try_read_resident_block(
@@ -919,16 +948,15 @@ impl<'a> ObjectRead<'a> {
                 return Ok(resident);
             }
         }
-        self.read_through_checked_miss(range, intent).await
+        self.read_through_checked_miss(range).await
     }
 
     #[cold]
     fn read_through_checked_miss(
         &self,
         range: Range<u64>,
-        intent: Option<ReadIntent>,
     ) -> BoxFuture<'_, object_store::Result<Option<Bytes>>> {
-        Box::pin(self.read_through_checked(range, intent))
+        Box::pin(self.read_through_checked(range))
     }
 
     /// As `read_cached`, after both `can_read_cache` and its look for a resident block.
@@ -936,7 +964,6 @@ impl<'a> ObjectRead<'a> {
     pub(super) async fn read_through_checked(
         &self,
         range: Range<u64>,
-        intent: Option<ReadIntent>,
     ) -> object_store::Result<Option<Bytes>> {
         let meta = self.file.meta();
         let Some(e_tag) = meta.e_tag.as_deref() else {
@@ -945,10 +972,11 @@ impl<'a> ObjectRead<'a> {
         let path = meta.location.as_ref().as_bytes();
         self.store
             .cache
-            .read_through_slow(self, path, e_tag, meta.size, range, intent)
+            .read_through_slow(self, path, e_tag, meta.size, range, self.intent)
             .await
     }
 
+    #[cold]
     pub(super) async fn fetch_direct(&self, range: Range<u64>) -> object_store::Result<Bytes> {
         self.store.cache.fetch_direct(self, range).await
     }
@@ -978,10 +1006,14 @@ impl RangeReader for ObjectRead<'_> {
         let known = &self.store.known;
         let meta = self.file.meta();
         let before = known.before_for_file(self.file);
+        let mut extensions = self.extensions.clone();
+        if let Some(intent) = self.intent {
+            extensions.insert(intent);
+        }
         let options = GetOptions {
             range: Some(GetRange::Bounded(range.clone())),
             if_match: meta.e_tag.clone(),
-            extensions: self.extensions.clone(),
+            extensions,
             ..Default::default()
         };
         let answer = match self.store.inner.get_opts(&meta.location, options).await {

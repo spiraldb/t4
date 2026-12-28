@@ -1562,3 +1562,54 @@ fn bounded_if_match_get_opts_promotes_after_write_overflow_and_concurrent_put() 
         assert_eq!(router.get_count(), 4);
     });
 }
+
+#[test]
+fn second_chance_keeps_a_hot_path_and_reclaims_unlogged_blocks() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        for hinted in [false, true] {
+            let inner = Arc::new(CountingStore::default());
+            let store = T4Caching::builder(inner.clone())
+                .with_memory_capacity(8 * MIB)
+                .with_max_tracked_paths(2)
+                .build()
+                .unwrap();
+            let bytes = file_bytes(4096, 1);
+            let [a, b, c] = ["a", "b", "c"].map(Path::from);
+            for path in [&a, &b, &c] {
+                put(inner.as_ref(), path, &bytes);
+            }
+            let handle = block_on(store.open(&a)).unwrap();
+            assert_eq!(block_on(handle.read(0..4096, None)).unwrap(), bytes);
+            assert_eq!(get_range(&store, &b, 0..4096), bytes);
+            if hinted {
+                assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
+                assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
+            } else {
+                // Open a fresh listed handle whose version_hint is empty so `try_read_memory`
+                // resolves `a` via `PathTable::find` (`BoundedPathMap::read`), whereas passive
+                // `store.known_size(&a)` uses `BoundedPathMap::peek` without perturbing recency.
+                assert_eq!(block_on(store.known_size(&a)), Some(4096));
+                let unhinted = store.open_listed(block_on(inner.head(&a)).unwrap());
+                assert_eq!(unhinted.try_read_memory(0..4096), Some(bytes.clone()));
+            }
+            assert_eq!(get_range(&store, &c, 0..4096), bytes);
+            assert_eq!(block_on(store.known_size(&b)), None);
+            assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
+            // The next pass must see another hint hit after it clears the bit.
+            assert_eq!(get_range(&store, &b, 0..4096), bytes);
+            assert_eq!(block_on(store.known_size(&c)), None);
+            assert_eq!(handle.try_read_memory(0..4096), Some(bytes.clone()));
+            #[cfg(feature = "shuttle")]
+            assert_eq!(
+                store
+                    .cache_store()
+                    .owned()
+                    .unwrap()
+                    .check_at_rest()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    });
+}

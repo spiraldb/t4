@@ -555,6 +555,30 @@ fn astra_p1_2_compatible_precondition_bumps_observation_and_evicted_304_retires_
                 })
             })
         });
+        // CR-U-12. Both versions satisfy this cutoff, even with verified metadata.
+        let rollback = Path::from("ims-verified");
+        assert_eq!(
+            get_range(&store, &rollback, 0..4096),
+            file_bytes(4096, 0x11)
+        );
+        use_older.store(true, Ordering::Release);
+        assert!(matches!(
+            block_on(store.get_opts(
+                &rollback,
+                GetOptions {
+                    if_modified_since: Some(
+                        (std::time::UNIX_EPOCH + Duration::from_secs(2_500)).into()
+                    ),
+                    ..Default::default()
+                }
+            )),
+            Err(object_store::Error::NotModified { .. })
+        ));
+        assert_eq!(
+            get_range(&store, &rollback, 0..4096),
+            file_bytes(4096, 0x22)
+        );
+
         for listed in [false, true] {
             use_older.store(false, Ordering::Release);
             let newer_meta = head(&store, &p_ims);

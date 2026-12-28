@@ -310,7 +310,7 @@ impl ObjectCache {
     ///
     /// Cost model: warm `PathTable` hits and log-less misses return without touching `PersistenceLog`;
     /// only `PathTable` misses on log-backed caches acquire `log.changes()` to atomically re-adopt
-    /// any FIFO-evicted persisted version before staging, with online compaction offloaded to the
+    /// any evicted persisted version before staging, with online compaction offloaded to the
     /// background `DiskWriter`.
     pub(in crate::cache) fn resolve_provisional<'p>(
         &self,
@@ -618,7 +618,7 @@ impl Tiers {
     }
 
     /// Single owner of the one-persisted-ID-per-path invariant across single-path mutations:
-    /// merges any matching persisted ID that FIFO eviction removed from `PathTable` into `retired`
+    /// merges any matching persisted ID that eviction removed from `PathTable` into `retired`
     /// before retiring memory/disk blocks and updating `<log>` under `changes`.
     fn retire_path_locked(
         &self,
@@ -635,7 +635,21 @@ impl Tiers {
                 }
             });
         }
-        self.retire_versions_locked(retired.as_slice(), changes);
+        self.retire_displaced(retired, changes);
+    }
+
+    fn retire_displaced(&self, mut retired: RetiredVersions, changes: ChangesGuard<'_>) {
+        // Without a persistence log, no future miss or disk spill can recover an evicted path ID.
+        // Log-backed caches keep evicted blocks in their tiers so queued RAM victims can still
+        // flush to `<log>` and future misses can re-adopt persisted versions.
+        if changes.log().is_none()
+            && let Some(id) = retired.evicted()
+        {
+            retired.push_unique(id);
+        }
+        if !retired.as_slice().is_empty() {
+            self.retire_versions_locked(retired.as_slice(), changes);
+        }
     }
 
     /// Retirement frees disk chunks under the log lock before the writer can reuse them.
@@ -646,6 +660,7 @@ impl Tiers {
                 // Under Shuttle PCT, each yield demotes this thread so a concurrent stale
                 // reader can evict and refill `chunk` between `remove_version_with`'s unindex
                 // and our pin below (memory refill needs >= 3 demotions; disk needs >= 6).
+                #[cfg(all(test, feature = "shuttle"))]
                 for _ in 0..8 {
                     crate::io::sync::cooperative_yield();
                 }
