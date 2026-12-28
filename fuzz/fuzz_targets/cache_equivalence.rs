@@ -16,6 +16,12 @@ use t4_models::Scenario;
 struct FuzzInspector;
 
 impl CacheInspector for FuzzInspector {
+    // Fork workers can exhaust kernel resources before the previous cache releases them.
+    #[cfg(unix)]
+    fn pause_after_transient_build_error(attempt: u32) {
+        std::thread::sleep(std::time::Duration::from_millis(1 << attempt));
+    }
+
     fn abandon_persistence(cache: &T4Caching) {
         cache.abandon_persistence();
     }

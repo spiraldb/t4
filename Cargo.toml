@@ -29,7 +29,7 @@ io-uring = ["dep:io-uring"]
 simulation = []
 # Exposes `T4Caching::check_at_rest` to the fuzz target (`fuzz/`). Not part of
 # the public API; the leading underscores signal "do not depend on this".
-__fuzz = ["object-store", "dep:arbitrary"]
+__fuzz = ["object-store", "simulation", "dep:arbitrary"]
 
 [dependencies]
 arbitrary = { version = "1", optional = true }

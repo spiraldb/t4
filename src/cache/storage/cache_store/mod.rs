@@ -163,7 +163,7 @@ impl ObjectCache {
             .map_or((0, 0), |disk| disk.files.pending_log_metadata_counts())
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), all(unix, feature = "__fuzz")))]
+    #[cfg(all(test, feature = "shuttle"))]
     pub(in crate::cache) fn new(
         memory_chunks: NonZeroU32,
         disk: impl Into<Option<CacheFiles>>,

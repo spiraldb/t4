@@ -46,3 +46,22 @@ mod t4_caching_properties;
 /// random `arbtest` budgets.
 #[path = "properties/regressions.rs"]
 mod regressions;
+
+#[cfg(feature = "object-store")]
+#[test]
+fn failed_if_match_retires_only_the_rejected_tag() {
+    use t4_models::{FileName, FileSize, ReferenceStore};
+    let mut model = ReferenceStore::default();
+    let file = FileName::new(0);
+    for tag in ["old", "rejected", "current"] {
+        let version = model.next_content(FileSize::new(64));
+        model.write_behind(file, Some(version));
+        model.bind_current_etag(file, tag);
+        model.mark_observed(file);
+    }
+    model.observe_precondition(file, "rejected");
+    assert!(!model.allows_opened_etag(file, "rejected"));
+    assert!(model.allows_opened_etag(file, "old"));
+    assert!(model.allows_opened_etag(file, "current"));
+    assert!(model.version(&file.path_str(), "rejected").is_some());
+}

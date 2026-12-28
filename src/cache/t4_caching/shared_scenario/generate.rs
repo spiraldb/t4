@@ -90,7 +90,11 @@ impl SharedScenario {
     fn operation(u: &mut Unstructured<'_>) -> arbitrary::Result<SharedOperation> {
         let process = u.choose_index(Self::PROCESSES)?;
         Ok(match u.choose_index(42)? {
-            0..=3 => SharedOperation::Read {
+            0..=2 => SharedOperation::Read {
+                process,
+                read: Self::read(u)?,
+            },
+            3 => Hold {
                 process,
                 read: Self::read(u)?,
             },
@@ -100,7 +104,12 @@ impl SharedScenario {
                     .map(|_| Self::read(u))
                     .collect::<arbitrary::Result<_>>()?,
             },
-            5..=8 | 35..=38 => SharedOperation::Spawn {
+            37 => CheckHeld,
+            38 => CancelMetadata {
+                process,
+                file: u.choose_index(Self::FILES)?,
+            },
+            5..=8 | 35..=36 => SharedOperation::Spawn {
                 process,
                 action: Self::action(u)?,
             },
