@@ -245,7 +245,7 @@ impl InFlight {
             .filter(|fetch| fetch.state().ended.is_none())
     }
 
-    /// A new fetch may have replaced this ended one.
+    /// A retry can replace an ended or stalled fetch.
     fn remove(&self, fetch: &Arc<BlockFetch>) {
         let mut fetches = self.shard(fetch.key).lock();
         if fetches
@@ -334,19 +334,12 @@ impl BlockFetch {
         }
     }
 
-    /// Evicts a stalled in-flight claim once a waiter times out, waking all concurrent waiters
-    /// so they retry together. Preserves any result that ended or landed before the lock.
+    /// Let retries claim the key. Only producers settle the fetch for other waiters.
     fn abandon_if_stalled(self: &Arc<Self>, in_flight: &InFlight) -> FetchEnd {
-        let waiters = {
-            let mut state = self.state();
-            if let Some(end) = state.ready_end() {
-                return end;
-            }
-            state.ended = Some(FetchEnd::Abandoned);
-            state.waiters.take_all()
-        };
+        if let Some(end) = self.state().ready_end() {
+            return end;
+        }
         in_flight.remove(self);
-        WakerSlots::wake_all(waiters);
         FetchEnd::Abandoned
     }
 
@@ -929,7 +922,7 @@ mod tests {
     }
 
     #[test]
-    fn abandon_if_stalled_evicts_wakes_siblings_and_survives_late_settlement() {
+    fn timeout_detaches_the_fetch_but_siblings_still_receive_landed_bytes() {
         crate::io::test_schedule::TestSchedule::once(|| {
             let in_flight = Arc::new(InFlight::default());
             let mut claim = in_flight.claim(key(0), Admit::Memory).unwrap();
@@ -956,10 +949,8 @@ mod tests {
             );
 
             assert_eq!(fetch.abandon_if_stalled(&in_flight), FetchEnd::Abandoned);
-            assert!(woken_a.take());
-            assert!(woken_b.take());
-            assert_eq!(waiter_a.now_or_never(), Some(FetchEnd::Abandoned));
-            assert_eq!(waiter_b.now_or_never(), Some(FetchEnd::Abandoned));
+            assert!(!woken_a.take());
+            assert!(!woken_b.take());
             assert!(in_flight.get(key(0)).is_none());
 
             // A replacement fetch claims the same key and stays protected from late settlement.
@@ -969,8 +960,15 @@ mod tests {
                 replacement.fetch()
             ));
 
-            claim.landed(Bytes::from_static(b"late landed"));
-            assert_eq!(fetch.ended().now_or_never(), Some(FetchEnd::Abandoned));
+            let bytes = Bytes::from_static(b"late landed");
+            claim.landed(bytes.clone());
+            assert!(woken_a.take());
+            assert!(woken_b.take());
+            assert_eq!(
+                waiter_a.now_or_never(),
+                Some(FetchEnd::Passed(bytes.clone()))
+            );
+            assert_eq!(waiter_b.now_or_never(), Some(FetchEnd::Passed(bytes)));
             claim.ended(Some(memory(7)));
             assert_eq!(fetch.requests(), 1);
             drop(racer);
@@ -1297,7 +1295,7 @@ mod tests {
             racer_handle.join().unwrap();
             let timeout_end = timeout_handle.join().unwrap();
             let sibling_end = sibling_handle.join().unwrap();
-            assert_eq!(timeout_end, sibling_end);
+            assert_eq!(sibling_end, FetchEnd::Cached(memory(9)));
             assert!(
                 matches!(
                     timeout_end,
@@ -1529,7 +1527,7 @@ mod tests {
                 assert_eq!(w2.now_or_never(), Some(FetchEnd::Cached(memory(2))));
             }
 
-            // 3. `BlockFetch::abandon_if_stalled` isolates panicking waker and still wakes sibling.
+            // 3. The last producer wakes both waiters after a timeout, even if one waker panics.
             {
                 let claim = in_flight.claim(key(3), Admit::Memory).unwrap();
                 let fetch = in_flight.get(key(3)).unwrap();
@@ -1547,9 +1545,10 @@ mod tests {
                         .is_pending()
                 );
                 assert_eq!(fetch.abandon_if_stalled(&in_flight), FetchEnd::Abandoned);
+                assert!(!woken.take());
+                drop(claim);
                 assert!(woken.take(), "sibling woken despite panicking waker");
                 assert_eq!(w2.now_or_never(), Some(FetchEnd::Abandoned));
-                drop(claim);
             }
 
             // 4. `WaitDeadline::wake_if_due` isolates a panicking waker without unwinding.

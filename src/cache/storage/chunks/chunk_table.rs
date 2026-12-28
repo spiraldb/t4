@@ -178,6 +178,17 @@ impl ChunkTable {
             .is_some_and(|slot| slot.state.load(Ordering::Acquire) & Self::PUBLISHED != 0)
     }
 
+    /// The caller holds a direct or shared pin, so the owner cannot change.
+    #[inline]
+    pub(in crate::cache::storage) fn has_published_block(
+        &self,
+        chunk: ChunkId,
+        block: BlockKey,
+    ) -> bool {
+        let slot = self.slot(chunk);
+        slot.state.load(Ordering::Acquire) & Self::PUBLISHED != 0 && slot.owner() == block
+    }
+
     /// Initialized byte length of a currently pinned chunk.
     #[inline]
     pub(in crate::cache::storage) fn initialized_len(&self, chunk: ChunkId) -> NonZeroU32 {
