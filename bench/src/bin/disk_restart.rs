@@ -287,37 +287,10 @@ impl RestartBench {
     /// clean pages warm for replay.
     fn quiesce_fill_writes(&self) -> Result<(), Error> {
         let log = self.log_path();
-        for path in self.cache_files.iter().chain([&log]) {
-            let file = match File::open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            file.sync_all()?;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-
-            // Sync each cache directory's mounted filesystem (including before `r=first` when the
-            // cache files do not exist yet) so prior `cold_reads` or journal writeback drains first.
-            for dir in self.cache_files.iter().filter_map(|path| path.parent()) {
-                let dir_file = match File::open(dir) {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                dir_file.sync_all()?;
-                // SAFETY: `dir_file` owns a valid open descriptor for the duration of the call.
-                if unsafe { libc::syncfs(dir_file.as_raw_fd()) } == -1 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-            }
-            // Let the NVMe controller's volatile write buffer and FTL housekeeping settle outside
-            // all timers before `timed_build` issues synchronous `O_DIRECT` owner-page I/O.
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(())
+        let mut paths: Vec<&std::path::Path> =
+            self.cache_files.iter().map(PathBuf::as_path).collect();
+        paths.push(log.as_path());
+        t4_bench::host_counters::PageCache::quiesce_writes(&paths, Duration::from_millis(50))
     }
 
     fn build_with<P: PlacementPolicy + 'static>(

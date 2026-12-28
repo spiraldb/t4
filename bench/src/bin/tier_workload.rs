@@ -110,6 +110,7 @@ struct WorkloadConfig {
     spillover_in_flight: usize,
     clock_ram_mib: u64,
     clock_blocks: u64,
+    clock_quiesce_settle: Duration,
     bypass_fixtures: usize,
     bypass_warmup_reads: u64,
     bypass_reads_per_fixture: u64,
@@ -159,7 +160,8 @@ impl WorkloadConfig {
             spillover_file_blocks: pick_u64(4, 64),
             spillover_in_flight: pick_usize(8, 64),
             clock_ram_mib,
-            clock_blocks: pick_u64(2, 8) * clock_ram_mib,
+            clock_blocks: pick_u64(2, 16) * clock_ram_mib,
+            clock_quiesce_settle: Duration::from_millis(pick_u64(0, 50)),
             bypass_fixtures: pick_usize(2, 32),
             bypass_warmup_reads: pick_u64(8, 512),
             bypass_reads_per_fixture: pick_u64(32, 2_560),
@@ -619,7 +621,7 @@ impl<'a> WorkloadRunner<'a> {
         Ok(handles)
     }
 
-    /// Keep at most 1 GiB of actual outputs per batch, as in `cold_reads`.
+    /// Keep at most `batch_limit` live outputs per batch (`1024` = 1 GiB by default, as in `cold_reads`).
     /// Both clocks stop before byte checks and buffer release.
     async fn measure_pass(
         &self,
@@ -628,6 +630,19 @@ impl<'a> WorkloadRunner<'a> {
         in_flight: usize,
         reads: impl Iterator<Item = PassRead>,
     ) -> Result<CaseResult, Error> {
+        self.measure_pass_batched(name, counter, in_flight, 1024, reads)
+            .await
+    }
+
+    async fn measure_pass_batched(
+        &self,
+        name: &'static str,
+        counter: &RequestCounter,
+        in_flight: usize,
+        batch_limit: usize,
+        reads: impl Iterator<Item = PassRead>,
+    ) -> Result<CaseResult, Error> {
+        let batch_limit = batch_limit.max(1);
         let mut reads = reads.peekable();
         let before = counter.counts();
         let mut elapsed = Duration::ZERO;
@@ -635,7 +650,7 @@ impl<'a> WorkloadRunner<'a> {
         let mut latencies = Vec::new();
         let mut asked = 0;
         while reads.peek().is_some() {
-            let batch = Arc::new(reads.by_ref().take(1024).collect::<Vec<_>>());
+            let batch = Arc::new(reads.by_ref().take(batch_limit).collect::<Vec<_>>());
             let work = Arc::clone(&batch);
             let window = MeasurementWindow::start(counter, &[])?;
             let times = ReadBatch::run_indexed(0..batch.len(), in_flight, move |index| {
@@ -694,11 +709,24 @@ impl<'a> WorkloadRunner<'a> {
                 .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
                 .build()?;
             let file = seed.open_listed(meta.clone());
-            for block in 0..blocks {
-                file.read(range(block), None).await?;
-            }
+            ReadBatch::run_indexed(
+                0..usize::try_from(blocks)?,
+                self.config.spillover_in_flight,
+                move |idx| {
+                    let file = file.clone();
+                    async move {
+                        file.read(range(idx as u64), None).await?;
+                        Ok(0)
+                    }
+                },
+            )
+            .await?;
             seed.shutdown().await?;
         }
+        PageCache::quiesce_writes(
+            &[disk.as_path(), log.as_path()],
+            self.config.clock_quiesce_settle,
+        )?;
         let cache = builder().build()?;
         let file = cache.open_listed(meta);
         // Prime the hot set and one extra block. The scan visits that extra block
@@ -710,12 +738,14 @@ impl<'a> WorkloadRunner<'a> {
                 return Err("CLOCK promoted a block on its first hit".into());
             }
         }
-        // One worker fixes the order. The first hot cycle measures second-hit promotions.
+        // Release outputs after each hot cycle (`2 * hot` reads) so `PassRead` neither pins hot
+        // `CallerPins` chunks across cold scan cycles nor faults 500+ MiB of cold buffers at once.
+        let cycle_batch = usize::try_from(2 * hot.max(1))?;
         let reads = (hot..blocks)
             .flat_map(|cold| [cold % hot, cold])
             .map(|block| PassRead::new(&file, range(block)));
         let result = self
-            .measure_pass("clock_hot_scan", &counter, 1, reads)
+            .measure_pass_batched("clock_hot_scan", &counter, 1, cycle_batch, reads)
             .await?;
         if result.source_gets != 0 {
             return Err("CLOCK scan refetched a disk block".into());

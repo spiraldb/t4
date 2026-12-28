@@ -20,6 +20,47 @@ impl PageCache {
             .map_err(|error| format!("dropping the page cache (run as root): {error}"))?;
         Ok(())
     }
+
+    /// Flushes `files` and their parent filesystems, then waits `settle` on Linux so NVMe
+    /// volatile write buffers and FTL background writeback drain outside timed windows.
+    pub fn quiesce_writes(files: &[&Path], settle: Duration) -> Result<(), Error> {
+        for path in files {
+            let file = match fs::File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            file.sync_all()?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+
+            let mut synced_dirs: Vec<&Path> = Vec::new();
+            for dir in files.iter().filter_map(|path| path.parent()) {
+                if synced_dirs.contains(&dir) {
+                    continue;
+                }
+                synced_dirs.push(dir);
+                let dir_file = match fs::File::open(dir) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                dir_file.sync_all()?;
+                // SAFETY: `dir_file` owns a valid open descriptor for the duration of the call.
+                if unsafe { libc::syncfs(dir_file.as_raw_fd()) } == -1 {
+                    return Err(io::Error::last_os_error().into());
+                }
+            }
+            if !settle.is_zero() {
+                std::thread::sleep(settle);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = settle;
+        Ok(())
+    }
 }
 
 pub struct ProcessCpuClock;
