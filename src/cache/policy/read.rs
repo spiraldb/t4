@@ -324,6 +324,10 @@ impl ReadPlan {
     pub fn gets(&self) -> &[PlannedGet] {
         &self.gets
     }
+
+    pub(super) fn gets_mut(&mut self) -> &mut [PlannedGet] {
+        &mut self.gets
+    }
 }
 
 /// Its blocks fetched by `race` identical requests at once, the first answer taken.
@@ -346,11 +350,13 @@ impl PlannedGet {
     /// One more request for the bytes not in `after` since it was sent; sent only if the cache
     /// has a timer ([`crate::CacheBuilder::with_sleep`]).
     #[must_use]
-    pub fn with_late_race(self, after: Duration) -> Self {
-        Self {
-            late: Some(after),
-            ..self
-        }
+    pub fn with_late_race(mut self, after: Duration) -> Self {
+        self.set_late_race(after);
+        self
+    }
+
+    pub(super) fn set_late_race(&mut self, after: Duration) {
+        self.late = Some(after);
     }
 
     pub fn once(blocks: Range<u32>) -> Self {

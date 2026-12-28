@@ -306,14 +306,11 @@ impl FrameSocket {
     pub(in crate::cache::cache_stores::shared) fn send(&self, frame: &[u8]) -> io::Result<()> {
         self.send_all(&[frame])
     }
-    pub(in crate::cache::cache_stores::shared) fn send_all(
-        &self,
-        frames: &[impl AsRef<[u8]>],
-    ) -> io::Result<()> {
+    pub(super) fn send_all_slices(&self, frames: &mut [io::IoSlice<'_>]) -> io::Result<()> {
         for frame in frames {
-            let mut bytes = frame.as_ref();
+            let mut bytes = &frame[..];
             while !bytes.is_empty() {
-                match self.send_chunk(&[bytes], false) {
+                match self.send_chunk(&[io::IoSlice::new(bytes)], false) {
                     Ok(sent) => bytes = &bytes[sent..],
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         let mut state = self.outgoing.state.lock().unwrap();
@@ -327,11 +324,11 @@ impl FrameSocket {
         }
         Ok(())
     }
-    pub(super) fn send_some(&self, frames: &[impl AsRef<[u8]>]) -> io::Result<usize> {
+    pub(super) fn send_some(&self, frames: &[io::IoSlice<'_>]) -> io::Result<usize> {
         self.send_chunk(frames, self.partial)
     }
 
-    fn send_chunk(&self, frames: &[impl AsRef<[u8]>], partial: bool) -> io::Result<usize> {
+    fn send_chunk(&self, frames: &[io::IoSlice<'_>], partial: bool) -> io::Result<usize> {
         let mut state = self.outgoing.state.lock().unwrap();
         if state.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -346,7 +343,7 @@ impl FrameSocket {
         }
         let before = room;
         for frame in frames {
-            let bytes = frame.as_ref();
+            let bytes = &frame[..];
             let sent = room.min(bytes.len());
             state.bytes.extend(&bytes[..sent]);
             room -= sent;

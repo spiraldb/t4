@@ -378,13 +378,13 @@ impl ClientSession {
             if self.stopping.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let outgoing: Vec<Vec<u8>> = reads
+            let outgoing: Vec<_> = reads
                 .take_outgoing()?
-                .iter()
-                .map(OwnerFrame::encode)
+                .into_iter()
+                .map(OwnerFrame::into_parts)
                 .collect();
             if !outgoing.is_empty()
-                && let Err(error) = self.socket.send_all(&outgoing)
+                && let Err(error) = self.socket.send_parts(&outgoing, 0)
             {
                 frames.fill_queued(Self::MOST_CLIENT_FRAME_BYTES);
                 let _ = Self::drain_closing_retirements(frames, &mut reads, &mut context);

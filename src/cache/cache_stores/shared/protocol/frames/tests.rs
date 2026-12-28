@@ -426,8 +426,33 @@ fn empty_fetch_range_is_malformed() {
         NonZeroU8::MIN,
         None,
     )]));
-    let mut reader = FrameReader::new(frame.frame.into());
+    let mut reader = FrameReader::new(&frame.frame);
     assert!(
         matches!(reader.next_step(), Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData)
     );
+}
+
+#[test]
+fn outbound_parts_keep_the_payload_and_match_the_wire_format() {
+    for len in [0, 1, 4096, 1 << 20] {
+        let payload = Bytes::from(vec![47; len]);
+        let land = ClientFrame::Land {
+            read: 3,
+            fetch: 7,
+            bytes: payload.clone(),
+        };
+        let served = OwnerFrame::Served {
+            call: 4,
+            bytes: Some(payload.clone()),
+        };
+        for (expected, parts) in [
+            (land.encode(), land.into_parts()),
+            (served.encode(), served.into_parts()),
+        ] {
+            assert_eq!(parts.payload.as_ptr(), payload.as_ptr());
+            assert_eq!(parts.len(), expected.len());
+            assert_eq!(parts.header, expected[..expected.len() - len]);
+            assert_eq!(parts.payload, expected[expected.len() - len..]);
+        }
+    }
 }

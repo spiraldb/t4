@@ -360,8 +360,7 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
         );
         assert_eq!(inner.take_asked(), [bounded(0..4096)]);
 
-        // 1b. Once `pkeep` is `Verified` on the client, a compatible `If-Modified-Since -> 304`
-        // preserves its warm owner blocks (`ExceptETag(meta_keep.e_tag)`, 0 backend calls).
+        // A timestamp alone cannot protect a verified ETag from rollback.
         assert_eq!(head(&client, &pkeep), meta_keep);
         assert!(matches!(
             block_on(client.get_opts(
@@ -380,7 +379,7 @@ fn mc28_client_write_racing_takeover_and_compatible_304_preserve_coherence() {
             block_on(keep_client_handle.read(0..4096, None)).unwrap(),
             keep_bytes
         );
-        assert_eq!(inner.take_asked(), Vec::<Asked>::new());
+        assert_eq!(inner.take_asked(), [bounded(0..4096)]);
 
         // 2. MC-28 race: `open(A)` obtains V1 metadata while `put(A, V2)` races owner shutdown +
         // client->owner takeover. After `put(A, V2)` finishes, no handle may serve stale V1 bytes.
@@ -511,5 +510,82 @@ fn oversized_known_size_sends_no_frame() {
         );
         assert_eq!(connection.socket_bytes().0, before);
         assert!(!connection.owner_gone());
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn warm_head_confirms_a_cancelled_probes_retirement() {
+    TestSchedule::once(|| {
+        let dir = CacheDirectory::new();
+        let inner = Arc::new(CountingStore::default());
+        let transport = crate::cache::cache_stores::TestTransport::default();
+        let build = || {
+            dir.builder(&inner)
+                .with_multiprocess_sharing()
+                .with_test_transport(transport.clone())
+                .build()
+                .unwrap()
+        };
+        let owner = build();
+        let client = build();
+        let sibling = build();
+        let path = Path::from("mc38");
+        let bytes = file_bytes(64, 1);
+        put(inner.as_ref(), &path, &bytes);
+        let old = head(inner.as_ref(), &path);
+        assert_eq!(get_range(&owner, &path, 0..64), bytes);
+        put(inner.as_ref(), &path, &file_bytes(64, 2));
+        let answer = block_on(inner.get_opts(&path, GetOptions::new().with_head(true))).unwrap();
+        // Cancel after metadata publication and before the first sync poll.
+        client.remember_without_sync(&path, &answer);
+        assert_eq!(client.unconfirmed_client_retirements(), 1);
+        inner.take_asked();
+        assert_eq!(head(&client, &path), answer.meta);
+        assert!(inner.take_asked().is_empty());
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+        assert_precondition(block_on(sibling.open_listed(old).read(0..64, None)));
+
+        // Level-0 `open_listed(v2).read()` promotes `Listed` -> `Verified` via `ObjectRead::get`
+        // without calling `sync_forgets`; a subsequent warm `head` must still confirm retirement.
+        assert_eq!(get_range(&owner, &path, 0..64), file_bytes(64, 2));
+        let v2_bytes = file_bytes(64, 3);
+        put(inner.as_ref(), &path, &v2_bytes);
+        let v2_meta = head(inner.as_ref(), &path);
+        assert_eq!(
+            block_on(client.open_listed(v2_meta.clone()).read(0..64, None)).unwrap(),
+            v2_bytes
+        );
+        assert_eq!(client.unconfirmed_client_retirements(), 1);
+        inner.take_asked();
+        assert_eq!(head(&client, &path), v2_meta);
+        assert!(inner.take_asked().is_empty());
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+        assert_precondition(block_on(sibling.open_listed(answer.meta).read(0..64, None)));
+
+        // A warm `head` while no shared owner is reachable must not mark the retirement
+        // confirmed; a later warm `head` after a successor starts must still deliver it.
+        drop(sibling);
+        block_on(owner.shutdown()).unwrap();
+        drop(owner);
+        let holder = dir.builder(&inner).build().unwrap();
+        assert_eq!(get_range(&holder, &path, 0..64), v2_bytes);
+        put(inner.as_ref(), &path, &file_bytes(64, 4));
+        let v3 = block_on(inner.get_opts(&path, GetOptions::new().with_head(true))).unwrap();
+        client.remember_without_sync(&path, &v3);
+        assert_eq!(client.unconfirmed_client_retirements(), 1);
+        assert_eq!(head(&client, &path), v3.meta);
+        assert_eq!(client.unconfirmed_client_retirements(), 1);
+
+        block_on(holder.shutdown()).unwrap();
+        drop(holder);
+        let successor = build();
+        let sibling2 = build();
+        inner.take_asked();
+        assert_eq!(head(&client, &path), v3.meta);
+        assert!(inner.take_asked().is_empty());
+        assert_eq!(client.unconfirmed_client_retirements(), 0);
+        assert_precondition(block_on(sibling2.open_listed(v2_meta).read(0..64, None)));
+        drop(successor);
     });
 }

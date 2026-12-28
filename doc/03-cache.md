@@ -114,24 +114,24 @@ table.
    (`UncacheableObject::PathTooLong`) and `PathTable::MAX_ETAG_LEN = 1024`
    bytes (`UncacheableObject::ETagTooLong`). For `RemoteCache` handles opened
    with `version: None`, `t4` reserves 1 leading byte (`0xff`) for the
-   immutable key prefix, giving a 1,023-byte path limit. Only `PathTable`
-   stores path bytes, placing `Box<[u8]>` keys outside tree nodes so long paths
-   do not inflate leaf nodes. Both `PathTable` and `T4Caching`'s `KnownFiles`
-   use `BoundedPathMap` with FIFO (first-in, first-out) eviction.
-   `CacheBuilder::with_max_tracked_paths` sets their limits (defaults:
-   `max(65_536, 4 * total_chunks)` for `PathTable` and `65_536` for
-   `KnownFiles`).
+   immutable key prefix. The path limit is 1,023 bytes.
 
-   FIFO eviction from the path index leaves the blocks in their tiers.
-   On a path index miss, the cache can recover a matching version ID from
-   the persistence log and reuse resident disk blocks. Without a log, the
-   cache assigns a fresh ID and fetches the blocks again.
+   Each leaf in `PathTable` holds the version ID and size inline.
+   The path and ID indexes share one buffer for the path and ETag.
+   Each hit sets a reference bit in the index that serves the lookup.
+   Eviction clears both bits and moves a referenced path to the tail once per pass.
+   `KnownFiles` uses strict FIFO order for its observation fence.
+   `CacheBuilder::with_max_tracked_paths` sets both limits.
+   The default is `max(65_536, 4 * total_chunks)` for `PathTable` and
+   `65_536` for `KnownFiles`.
 
-5. **A new `e_tag` or size creates a new `FileVersionId`.** Old version blocks
-   become unreachable and leave through normal eviction. `FileVersionId` values
-   are monotonic and never reused. Reusing an ID could let an earlier reader
-   pass a chunk's owner check and read another file's bytes (decision 8). A
-   40-bit counter lasts over three years at 10,000 new versions per second.
+   Path eviction retires blocks that lack a version in the persistence log.
+   The cache can recover a logged version ID and reuse its resident blocks.
+
+5. **A new `e_tag` or size creates a new `FileVersionId`.** The cache retires
+   superseded versions. It never assigns the same ID to different versions.
+   An old reader cannot use that ID to read another file's bytes.
+   A 40-bit counter lasts over three years at 10,000 new versions per second.
 
    In `T4Caching`, an object without an `e_tag` never caches data blocks
    (`UncacheableObject::NoETag`) because the remote store cannot distinguish
@@ -145,7 +145,7 @@ table.
 6. **Index memory sits outside the chunk budget.** Index nodes come from the
    global allocator. Their size stays bounded. `BlockTable` holds at most one
    entry per chunk across both tiers, and `BoundedPathMap` bounds tracked paths
-   in both `PathTable` and `KnownFiles` with FIFO eviction
+   in both `PathTable` and `KnownFiles`
    (`CacheBuilder::with_max_tracked_paths`).
 
 ### Eviction
@@ -273,8 +273,8 @@ table.
 
     `CacheBuilder::with_memory_capacity` requires at least 1 MiB.
     Each optional Unix disk file also requires at least 1 MiB.
-    The cache stripes blocks equally across files. The smallest file sets
-    the number of whole blocks per file. The cache can use memory alone
+    The cache stripes blocks equally across files, and every file must
+    configure the same number of whole 1 MiB blocks. The cache can use memory alone
     on Linux, macOS, and Windows. Queue depth,
     direct I/O, log file, tracked-path limit, `PlacementPolicy`, and
     `ReadPolicy` are all optional.
@@ -383,18 +383,17 @@ table.
     eviction did not remove an observation newer than the request.
     This last rule limits how many entries a single `LIST` can install.
 
-    A conditional read that fails with `NotFound`, `NotModified`, or
-    `Precondition` invalidates cached `KnownFiles` metadata whenever that error
-    rules out the cached entry. It also retires contradicted `PathTable`
-    mappings (locally or on the shared-mode owner via `ForgetPath`, replayed
-    automatically by `SharedCacheStore` across reconnects and takeovers):
-    `NotFound` retires all versions for the path, `Precondition` retires the
-    rejected single ETag (or all versions when not a single `If-Match` ETag),
-    and `NotModified` preserves the matching single `If-None-Match` ETag (or a
-    live `Verified` entry's ETag on `If-Modified-Since`) while retiring all
-    other versions—including all versions when a timestamp-only `304` sees only
-    an unverified caller hint or no entry. A `NotFound` during attribute
-    refresh invalidates the entry as well.
+    A conditional error can invalidate metadata and retire blocks.
+    Shared clients send retirements to the owner through `ForgetPath`.
+    They replay unconfirmed retirements after a reconnect or takeover.
+
+    - `NotFound` retires all versions, even on an attribute refresh.
+    - A single `If-Match` failure retires the rejected ETag.
+    - `NotModified` with `If-None-Match` preserves a compatible verified entry,
+      while a single `If-None-Match` ETag retires all other versions.
+    - Without `If-None-Match`, a timestamp-only `304` removes even verified
+      metadata and retires every version: a timestamp cutoff can also match an
+      older replacement.
 
     `Attributes` include the content type and user metadata. They live in
     memory only. A `HEAD` or `GET` response supplies them.
@@ -403,10 +402,14 @@ table.
     sends a `HEAD`. Concurrent reads can each send a `HEAD`.
     An attribute update for the same verified bytes needs no new retirement.
 
-    A shared client requests confirmation of pending retirements before
-    it returns a successful store response to a `HEAD` or forwarded read.
-    A `HEAD` hit with cached attributes needs no IPC.
+    A shared client confirms pending retirements before it returns a successful
+    `HEAD` or forwarded read. A warm `HEAD` confirms any unconfirmed retirement
+    queued for that entry and otherwise needs no IPC.
     For cached body reads, `StartRead` confirms earlier retirements.
+
+    For a full read of a verified tagged object above 32 MiB, the cache resolves
+    attributes before it returns the headers. The stream reads up to 32 MiB
+    per window. Each window uses the same ETag and size.
 
     `open_listed` reuses a verified entry only when the caller supplies
     a matching ETag and size. A conflicting hint stays on the handle
@@ -480,7 +483,7 @@ table.
 | `src/cache/storage/persistence/` | Disk-tier persistence log, strict replay, and online compaction | 9 |
 | `src/cache/policy/` | `PlacementPolicy`, `ClockPolicy`, `ReadPolicy`, `FetchRuns`, and `RaceStragglers` | 7 |
 | `src/cache/storage/index/` | `PathTable`, `BlockTable`, `FileVersion`, `PageWindow`, and `ReadPlan` | 1, 4, 5, 6 |
-| `src/cache/bounded_path_map.rs` | Lock-free-read, FIFO-bounded path map shared by `PathTable` and `KnownFiles` | 4, 11 |
+| `src/cache/bounded_path_map.rs` | Bounded path map shared by `PathTable` and `KnownFiles` | 4, 11 |
 | `src/cache/read_output.rs`, `src/cache/page_align.rs` | Page-aligned output buffers and Verus-verified alignment/layout arithmetic | 3 |
 | `src/cache/storage/{chunks,memory,disk}/`, `src/cache/storage/{cache_file_owner,write_admission}.rs` | Free-chunk bitmap, `ChunkTable`, `MemoryPool` + `caller_pins.rs`, `DiskChunks`, `CacheFiles`, `DriveHeadroom`, `CacheFileOwner`, and `AdmissionGate` | 2, 3, 8, 9, 11 |
 | `src/io/` | `IoWorker`, Linux `io_uring`, fallback thread pool, simulated driver, and `AlignedBuf` | 2 |

@@ -375,7 +375,7 @@ fn a_stalled_handshake_does_not_block_a_read_or_a_barrier_poll() {
         let (socket, _) = listener.accept().unwrap();
         let _hello = Hello::receive(&socket).unwrap();
         store.forget_all_paths();
-        let mut barrier = store.sync_forgets();
+        let mut barrier = std::pin::pin!(store.sync_forgets());
         assert!(
             barrier
                 .as_mut()

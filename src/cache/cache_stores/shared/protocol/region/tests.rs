@@ -145,8 +145,11 @@ fn copy_staged_volatile_handles_unaligned_spans() {
 
     for offset in 0..16usize {
         for len in [0, 1, 2, 5, 7, 8, 9, 15, 16, 24, 29, 31, 32, 57] {
-            // SAFETY: `offset + len <= 128 == backing.len()`.
-            let copied = unsafe { OwnerRegion::copy_volatile(base.add(offset), len) };
+            let mut copied = vec![0; len];
+            // SAFETY: The source fits in backing. The destination holds len bytes.
+            unsafe {
+                super::SharedMapping::copy_volatile(base.add(offset), copied.as_mut_ptr(), len)
+            };
             assert_eq!(
                 &copied[..],
                 &backing[offset..offset + len],
@@ -252,7 +255,7 @@ fn active_output_spans_reject_overlaps_until_read_output_and_lent_buffers_drop()
 
     let mut active = claim(PAGE, 2 * PAGE).unwrap();
 
-    // Overlapping `output`, `ensure_unclaimed`, and `copy_staged` fail.
+    // Overlapping `output`, `borrow_staged`, and `copy_staged` fail.
     for (off, len) in [
         (PAGE, 2 * PAGE),
         (0, 2 * PAGE),
@@ -269,13 +272,13 @@ fn active_output_spans_reject_overlaps_until_read_output_and_lent_buffers_drop()
         (3 * PAGE - 1, 2),
     ] {
         let span = SpanName::new(off, len);
-        assert!(owner.ensure_unclaimed(span).is_err() && owner.copy_staged(span).is_err());
+        assert!(owner.borrow_staged(span).is_err() && owner.copy_staged(span).is_err());
     }
 
     // Zero-length spans and non-overlapping adjacent spans succeed.
     for off in [0, PAGE, 2 * PAGE, 3 * PAGE] {
         let empty = SpanName::new(off, 0);
-        assert!(owner.ensure_unclaimed(empty).is_ok());
+        assert!(owner.borrow_staged(empty).is_ok());
         assert!(owner.copy_staged(empty).unwrap().is_empty());
     }
     let adjacent = (claim(0, PAGE).unwrap(), claim(3 * PAGE, PAGE).unwrap());
@@ -394,11 +397,11 @@ fn miri_client_and_owner_region_zero_copy_output_and_joint_span_retention() {
         )
         .unwrap();
 
-    // Active owner output span rejects overlapping `output`, `ensure_unclaimed`, and `copy_staged`.
+    // Active owner output span rejects overlapping `output`, `borrow_staged`, and `copy_staged`.
     assert!(owner.output(output_span.name(), 0..PAGE, ()).is_err());
     assert!(
         owner
-            .ensure_unclaimed(SpanName::new(output_span.name().offset() + PAGE, 32))
+            .borrow_staged(SpanName::new(output_span.name().offset() + PAGE, 32))
             .is_err()
     );
     assert!(
@@ -424,7 +427,7 @@ fn miri_client_and_owner_region_zero_copy_output_and_joint_span_retention() {
 
     assert!(output.filled_in_place());
     assert!(keeper_dropped.load(Ordering::Acquire));
-    assert!(owner.ensure_unclaimed(output_span.name()).is_ok());
+    assert!(owner.borrow_staged(output_span.name()).is_ok());
 
     // Client serves zero-copy `Bytes` from `output_span`; pages stay reserved in `ClientRegion`
     // until BOTH `served_bytes` and `output_span` drop.
@@ -506,4 +509,27 @@ fn miri_region_copy_in_and_volatile_unaligned_subranges() {
         assert!(owner.contains(bad).is_err());
         assert!(owner.copy_staged(bad).is_err());
     }
+}
+
+#[test]
+fn staged_chunks_reuse_one_buffer_and_keep_the_full_span_exclusive() {
+    let region = ClientRegion::make().unwrap();
+    let owner = OwnerRegion::accept(region.descriptor().try_clone_to_owned().unwrap()).unwrap();
+    let mut span = region.span(12 * PAGE).unwrap();
+    let data: Vec<_> = (0..12 * PAGE).map(|at| (at % 251) as u8).collect();
+    span.copy_in(0, &data);
+    let name = SpanName::new(span.name().offset() + 3, 12 * PAGE - 5);
+    let mut source = owner.borrow_staged(name).unwrap();
+    let mut scratch = Vec::with_capacity(16 << 10);
+    let ptr = scratch.as_ptr();
+    let mut at = 3;
+    while let Some(piece) = source.copy_staged_into(&mut scratch) {
+        assert_eq!(piece.as_ptr(), ptr);
+        assert_eq!(piece, &data[at..at + piece.len()]);
+        at += piece.len();
+        assert!(owner.borrow_staged(name).is_err());
+    }
+    assert_eq!(at, data.len() - 2);
+    drop(source);
+    assert!(owner.borrow_staged(name).is_ok());
 }

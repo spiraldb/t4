@@ -109,10 +109,10 @@ impl ReadNumber {
     }
 
     pub(super) fn abandon(&self, fetch: u32) {
-        self.owner.tell(&[ClientFrame::Abandon {
+        self.owner.tell(ClientFrame::Abandon {
             read: self.number,
             fetch,
-        }]);
+        });
     }
 
     pub(super) fn finish_fetch(&self, staged: Option<RegionSpan>) {
@@ -140,8 +140,7 @@ impl Drop for ReadNumber {
         );
         spans.extend(output);
         self.owner.keep_until_ended(self.number, spans);
-        self.owner
-            .tell(&[ClientFrame::EndRead { read: self.number }]);
+        self.owner.tell(ClientFrame::EndRead { read: self.number });
         // Release the client-side read slot only after `EndRead` is queued on the ordered socket
         // ahead of any subsequent `StartRead`.
         self.owner.release_read(self.number);

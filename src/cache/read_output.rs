@@ -858,7 +858,8 @@ impl WrittenRanges {
 /// lands in place.
 #[derive(Debug)]
 pub(super) struct ReadOutput {
-    memory: Arc<OutputMemory>,
+    // An empty read needs storage only if a caller writes its padding.
+    memory: Option<Arc<OutputMemory>>,
     layout: OutputLayout,
     padding_zeroed: bool,
     /// Disjoint byte ranges covered by `copy_in`, `new_zeroed_padding`, or `lend`.
@@ -868,7 +869,9 @@ pub(super) struct ReadOutput {
 impl ReadOutput {
     pub(super) fn new(asked: Range<u64>) -> Result<Self> {
         let layout = OutputLayout::for_asked(asked.start, asked.end)?;
-        let memory = OutputMemory::new(layout.alloc_len())?;
+        let memory = (!asked.is_empty())
+            .then(|| OutputMemory::new(layout.alloc_len()))
+            .transpose()?;
         Ok(Self::over_memory(layout, memory))
     }
 
@@ -906,7 +909,7 @@ impl ReadOutput {
     ) -> Result<Self> {
         let layout = OutputLayout::for_asked(asked.start, asked.end)?;
         let memory = OutputMemory::new_with_guard(layout.alloc_len(), guard)?;
-        Ok(Self::over_memory(layout, memory))
+        Ok(Self::over_memory(layout, Some(memory)))
     }
 
     /// Allocates page-rounded output and zeroes its head and tail padding, for direct writes
@@ -922,7 +925,7 @@ impl ReadOutput {
             base.write_bytes(0, head_len);
             base.add(tail_offset).write_bytes(0, tail_len);
         }
-        let mut output = Self::over_memory(layout, memory);
+        let mut output = Self::over_memory(layout, Some(memory));
         output.padding_zeroed = true;
         Ok(output)
     }
@@ -953,7 +956,7 @@ impl ReadOutput {
             place: OutputPlace::Kept { _keeper: keeper },
             incomplete: AtomicBool::new(false),
         };
-        Ok(Self::over_memory(layout, memory))
+        Ok(Self::over_memory(layout, Some(memory)))
     }
 
     pub(super) fn padded_len(asked: &Range<u64>) -> Result<u64> {
@@ -961,13 +964,20 @@ impl ReadOutput {
         Ok(end - start)
     }
 
-    fn over_memory(layout: OutputLayout, memory: OutputMemory) -> Self {
+    fn over_memory(layout: OutputLayout, memory: Option<OutputMemory>) -> Self {
         Self {
-            memory: Arc::new(memory),
+            memory: memory.map(Arc::new),
             layout,
             padding_zeroed: false,
             written: WrittenRanges::new(),
         }
+    }
+
+    fn memory_for_write(&mut self) -> Result<&Arc<OutputMemory>> {
+        if self.memory.is_none() {
+            self.memory = Some(Arc::new(OutputMemory::new(self.layout.alloc_len())?));
+        }
+        Ok(self.memory.as_ref().expect("output storage"))
     }
 
     pub(super) fn lend(&mut self, pages: Range<u64>) -> Result<(AlignedBuf, OutputFill)> {
@@ -980,17 +990,18 @@ impl ReadOutput {
                 panic!("{pages:?} are whole pages within the output");
             }
         };
+        let asked = self.layout.asked();
+        let memory = Arc::clone(self.memory_for_write()?);
         self.written.add_checked_non_overlapping(pages.clone());
         // SAFETY: `checked_loan` proves `pages` are page-aligned with `offset + len <= alloc_len`,
         // and `written` ensures no other write touches this range.
         let buffer = unsafe {
-            let at = self.memory.ptr.add(offset);
-            AlignedBuf::lent(at, len, Arc::clone(&self.memory) as _)
+            let at = memory.ptr.add(offset);
+            AlignedBuf::lent(at, len, Arc::clone(&memory) as _)
         };
-        let asked = self.layout.asked();
         let required = pages.start.max(asked.start)..pages.end.min(asked.end);
         let fill = OutputFill {
-            memory: Some(Arc::clone(&self.memory)),
+            memory: Some(memory),
             pages,
             required,
             offset,
@@ -999,15 +1010,19 @@ impl ReadOutput {
         Ok((buffer, fill))
     }
 
-    /// Faulted in on the reading task when running on Linux `io_uring`: a direct read pins its
-    /// pages on the one I/O worker, and zeroing every read's fresh pages there caps the disk tier
-    /// (`doc/04-multi-device.md`, "Measured"). A copy faults in its own.
+    /// On Linux, the caller faults in large loans before the I/O worker pins them.
+    /// Small loans skip the extra system call. See `doc/04-multi-device.md`.
     pub(super) fn lend_to_disk_read(
         &mut self,
         pages: Range<u64>,
     ) -> Result<(AlignedBuf, OutputFill)> {
         let (lent, fill) = self.lend(pages)?;
-        self.memory.prepare_for_disk_read(fill.offset, lent.len());
+        if lent.len() > 64 * 1024 {
+            fill.memory
+                .as_ref()
+                .expect("active loan")
+                .prepare_for_disk_read(fill.offset, lent.len());
+        }
         Ok((lent, fill))
     }
 
@@ -1029,11 +1044,15 @@ impl ReadOutput {
                 panic!("{at}..{copy_end} lie within the output");
             }
         };
+        if bytes.is_empty() {
+            return;
+        }
         self.written.add_checked_non_overlapping(at..end);
+        let memory = self.memory_for_write().expect("storage for output padding");
         // SAFETY: `checked_copy` proves `dst_offset + bytes.len() <= alloc_len`, and
         // `written` ensures no other write touches this range.
         unsafe {
-            let to = self.memory.ptr.add(dst_offset);
+            let to = memory.ptr.add(dst_offset);
             to.as_ptr()
                 .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
         }
@@ -1041,10 +1060,13 @@ impl ReadOutput {
 
     #[cfg(any(unix, test))]
     pub(super) fn filled_in_place(self) -> bool {
-        self.take_filled().is_some()
+        self.memory.is_none() || self.take_filled().is_some()
     }
 
     pub(super) fn into_bytes(self) -> Option<Bytes> {
+        if self.memory.is_none() {
+            return Some(Bytes::new());
+        }
         let (memory, at, len) = self.take_allocated_filled()?;
         if len == 0 {
             return Some(Bytes::new());
@@ -1066,7 +1088,7 @@ impl ReadOutput {
 
     fn take_allocated_filled(self) -> Option<(OutputMemory, usize, usize)> {
         assert!(
-            self.memory.place.is_allocated(),
+            self.memory.as_ref()?.place.is_allocated(),
             "ReadOutput::over memory cannot become Bytes"
         );
         self.take_filled()
@@ -1074,7 +1096,7 @@ impl ReadOutput {
 
     fn take_filled(self) -> Option<(OutputMemory, usize, usize)> {
         let asked = self.asked();
-        let memory = Arc::try_unwrap(self.memory).ok()?;
+        let memory = Arc::try_unwrap(self.memory?).ok()?;
         if memory.incomplete.load(Ordering::Acquire) || !self.written.covers(&asked) {
             return None;
         }
@@ -1508,8 +1530,11 @@ mod tests {
     #[test]
     fn an_empty_read_takes_no_bytes() {
         TestSchedule::once(|| {
-            let output = ReadOutput::new(5..5).unwrap();
-            assert_eq!(output.into_bytes().unwrap(), Bytes::new());
+            for at in [0, 5, PAGE] {
+                let output = ReadOutput::new(at..at).unwrap();
+                assert!(output.memory.is_none());
+                assert_eq!(output.into_bytes().unwrap(), Bytes::new());
+            }
         });
     }
 

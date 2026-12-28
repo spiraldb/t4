@@ -114,7 +114,7 @@ fn reboot_discards_a_block_that_survives_a_same_boot_restart() {
 }
 
 #[test]
-fn failed_log_rebase_starts_cold_on_the_same_boot() {
+fn failed_log_rebase_preserves_warm_log_on_the_same_boot() {
     crate::io::test_schedule::TestSchedule::once(|| {
         let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
         let mut run = ScenarioRun::start(&settings);
@@ -132,13 +132,13 @@ fn failed_log_rebase_starts_cold_on_the_same_boot() {
         run.apply(3, &restart);
         run.apply(4, &read);
         assert_eq!(run.fetched_blocks(), 1);
-        // The owner stamp changes before the temporary log write fails.
+        // The temporary log write fails before the rename or owner stamp changes.
         run.apply(5, &Drop { process: 1 });
         run.apply(6, &Drop { process: 0 });
         run.fail_rebase();
         run.apply(7, &restart);
         run.apply(8, &read);
-        assert_eq!(run.fetched_blocks(), 2);
+        assert_eq!(run.fetched_blocks(), 1);
         run.finish(9);
     });
 }

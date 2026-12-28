@@ -131,13 +131,21 @@ impl CacheFiles {
             .ok_or(Error::InvalidArgument(
                 "the disk tier needs from 1 to 2^32 - 1 files",
             ))?;
-        let smallest = files.iter().map(|file| file.capacity).min().unwrap_or(0);
-        if smallest < BLOCK_SIZE_U64 {
+        let blocks = files[0].capacity / BLOCK_SIZE_U64;
+        if files
+            .iter()
+            .any(|file| file.capacity / BLOCK_SIZE_U64 != blocks)
+        {
+            return Err(Error::InvalidArgument(
+                "all disk files in a cache must have the same block capacity",
+            ));
+        }
+        if blocks == 0 {
             return Err(Error::InvalidArgument(
                 "each disk cache file must hold at least one 1 MiB block",
             ));
         }
-        let chunks_per_file = (smallest / BLOCK_SIZE_U64).min(u64::from(u32::MAX / count)) as u32;
+        let chunks_per_file = blocks.min(u64::from(u32::MAX / count)) as u32;
         if let Some(log_path) = log_file {
             Self::verify_no_log_path_collision(file_system, files, log_path)?;
         }
@@ -165,17 +173,19 @@ impl CacheFiles {
             Some(owners) => open_log(&owners)?.as_ref().and_then(PersistenceLog::replay),
             None => None,
         };
-        // A copy of the old log must lose its claim before this build can reuse a chunk.
+        // Publish the new base first. Until rename, a failed build preserves the old pair.
+        // A kill between rename and claim leaves a mismatch and forces a cold start.
         let owner = CacheFileOwner::fresh(file_system)?;
+        let log = open_log(&vec![owner; opened.len()])?;
+        if let Some(log) = &log {
+            log.rebase(kept.as_ref())?;
+        }
+        // Invalidate copies of the old log before any file can grow or reuse a chunk.
         owner.claim(&opened)?;
         for file in &opened {
             if file.size()? < len {
                 file.set_size(len)?;
             }
-        }
-        let log = open_log(&vec![owner; opened.len()])?;
-        if let Some(log) = &log {
-            log.rebase(kept.as_ref())?;
         }
         #[cfg(unix)]
         let first_file = match opened_ids[0] {
@@ -186,16 +196,22 @@ impl CacheFiles {
             "a disk tier holds 2^32 chunks or fewer",
         ))?;
         let headroom = DriveHeadroom::of(&opened, chunks_per_file, striping)?;
-        if let Some(base) = &kept {
-            for version in base.versions() {
-                for &(index, chunk) in version.blocks() {
-                    let range = version.version().block_range(index);
-                    let len = (range.end - range.start).next_multiple_of(crate::PAGE_SIZE_U64);
-                    headroom.record_write(chunk, len as u32);
-                }
-            }
-        }
         let mut files = Self::on(IoWorker::new(queue_depth, opened)?, count, chunks_per_file)?;
+        if let Some(base) = &kept {
+            // Only replay proves that a prefix has data. File length includes sparse holes.
+            let headroom = &headroom;
+            files
+                .chunks
+                .restore_many(base.versions().iter().flat_map(|entry| {
+                    let version = entry.version();
+                    entry.blocks().iter().map(move |&(index, chunk)| {
+                        let range = version.block_range(index);
+                        let len = (range.end - range.start).next_multiple_of(crate::PAGE_SIZE_U64);
+                        headroom.record_write(chunk, len as u32);
+                        (chunk, BlockKey::new(version.id(), index))
+                    })
+                }));
+        }
         #[cfg(unix)]
         {
             files.first_file = Some(first_file);
@@ -298,7 +314,14 @@ impl CacheFiles {
     }
 
     pub(in crate::cache::storage) fn restore_chunk(&self, chunk: ChunkId, block: BlockKey) {
-        self.chunks.restore(chunk, block);
+        // The fuzz harness can supply a base directly to a cache without a log.
+        #[cfg(all(unix, feature = "__fuzz"))]
+        if self.log.is_none() {
+            self.chunks.restore_many([(chunk, block)]);
+            return;
+        }
+        // Open already installed the whole base under one lock.
+        debug_assert!(self.chunks.read(chunk, block).is_some());
     }
 
     #[cfg(all(test, any(unix, feature = "shuttle")))]
@@ -748,6 +771,22 @@ mod tests {
             err,
             Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
         ));
+    }
+
+    #[test]
+    fn unequal_block_counts_fail_before_any_file_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            DiskFile::new(dir.path().join("a"), 2 * BLOCK_SIZE_U64 - 1),
+            DiskFile::new(dir.path().join("b"), 2 * BLOCK_SIZE_U64),
+        ];
+        assert!(matches!(
+            CacheFiles::open(&FileSystem::default(), &files, None, NonZeroU32::MIN, false),
+            Err(Error::InvalidArgument(
+                "all disk files in a cache must have the same block capacity"
+            ))
+        ));
+        assert!(files.iter().all(|file| !file.path.exists()));
     }
 
     #[test]

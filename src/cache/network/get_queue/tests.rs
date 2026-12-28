@@ -444,6 +444,47 @@ mod late_race {
 }
 
 #[test]
+fn canceling_a_duplicate_keeps_both_adjacent_merges() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        for cancel_first in [false, true] {
+            let queue = queue(3, 3);
+            let busy = at_once(&queue, file(2), 0..3);
+            let enqueue = |bytes| {
+                let mut turn = queue.turn(file(1), bytes, ONE, true, None).boxed();
+                assert!(polled(&mut turn).is_none());
+                turn
+            };
+            let mut middle = enqueue(1..2);
+            let mut low = [enqueue(0..1), enqueue(0..1)];
+            let mut high = [enqueue(2..3), enqueue(2..3)];
+            if cancel_first {
+                low.swap(0, 1);
+                high.swap(0, 1);
+            }
+            let [mut low, cancel_low] = low;
+            let [mut high, cancel_high] = high;
+            drop((cancel_low, cancel_high, busy));
+            let low = joined(polled(&mut low).unwrap());
+            let middle = joined(polled(&mut middle).unwrap());
+            let (place, mut parts) = sent(polled(&mut high).unwrap());
+            let mut data = Bytes::from_static(b"abc");
+            parts.take_front(&mut data);
+            assert_eq!(
+                low.bytes().now_or_never().unwrap().unwrap(),
+                [b"a".as_slice()]
+            );
+            assert_eq!(
+                middle.bytes().now_or_never().unwrap().unwrap(),
+                [b"b".as_slice()]
+            );
+            assert_eq!(data, b"c".as_slice());
+            drop(place);
+            assert_eq!((queue.in_flight(), queue.waiting()), (0, 0));
+        }
+    });
+}
+
+#[test]
 fn waiting_gets_merge_up_to_a_size_and_the_room_left() {
     crate::io::test_schedule::TestSchedule::once(|| {
         for (most, merged_up_to) in [(4 * MIB, 2 * MIB), (2 * MIB, 4 * MIB)] {
