@@ -1,4 +1,6 @@
 use std::sync::PoisonError;
+#[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use object_store::PutPayload;
@@ -52,14 +54,29 @@ impl WriteStagingBudget {
         ))))
     }
 
-    #[cfg(all(unix, test))]
-    pub(super) fn used_bytes(&self) -> u64 {
-        self.inner.as_ref().map_or(0, |inner| inner.used().bytes)
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    pub(super) fn usage(&self) -> (u64, usize) {
+        self.inner.as_ref().map_or((0, 0), |inner| {
+            let used = inner.used();
+            (used.bytes, used.pieces)
+        })
     }
 
-    #[cfg(all(unix, test))]
-    pub(super) fn used_pieces(&self) -> usize {
-        self.inner.as_ref().map_or(0, |inner| inner.used().pieces)
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
+    pub(super) fn wait_until_at_rest(&self, timeout: Duration) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            let (bytes, pieces) = self.usage();
+            if (bytes, pieces) == (0, 0) {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                return Err(format!(
+                    "The write budget still reserves {bytes} bytes and {pieces} pieces."
+                ));
+            }
+            crate::io::sync::thread::yield_now();
+        }
     }
 
     /// Counts at least one piece per staged call/payload so empty `put_part(PutPayload::new())`
@@ -294,4 +311,17 @@ impl Drop for PartTracker {
             self.staging.poison();
         }
     }
+}
+
+#[test]
+fn an_empty_part_holds_a_piece_until_cancellation() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let budget = WriteStagingBudget::new(1);
+        let upload = budget.start_multipart().unwrap();
+        let part = upload.stage_part(&PutPayload::new()).unwrap();
+        assert_eq!(budget.usage(), (0, 1));
+        assert!(budget.wait_until_at_rest(Duration::ZERO).is_err());
+        drop(part);
+        budget.wait_until_at_rest(Duration::ZERO).unwrap();
+    });
 }

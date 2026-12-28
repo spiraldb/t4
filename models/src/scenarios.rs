@@ -58,8 +58,7 @@ impl<'a> Arbitrary<'a> for CacheFileNames {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TierConfig {
     memory_blocks: u64,
-    /// Cache file 0's capacity in blocks; file `n` is `n` blocks larger so smaller files leave
-    /// tail capacity unused.
+    /// Each disk file has this capacity in blocks.
     disk_blocks: u64,
     disk_files: CacheFileNames,
     memory_only: bool,
@@ -69,7 +68,7 @@ pub struct TierConfig {
     reads: ReadsChoice,
     /// Optional small log byte cap triggering online log compaction during short scenarios.
     max_log_bytes: Option<u64>,
-    /// Optional tracked-path cap triggering FIFO eviction in `PathTable` and `KnownFiles`.
+    /// At this cap, `PathTable` uses second chance and `KnownFiles` uses strict FIFO.
     max_tracked_paths: Option<usize>,
     /// Number of distinct logical files generated for operations in this scenario.
     active_files: usize,
@@ -326,6 +325,12 @@ pub enum Op {
         read: ReadRequest,
         polls: u8,
     },
+    GiveUpWrite {
+        file: FileName,
+        size: FileSize,
+        multipart: bool,
+        polls: u8,
+    },
     Restart {
         on: Option<CacheFileNames>,
     },
@@ -437,6 +442,15 @@ impl Op {
                     size: FileSize::arbitrary_within(u, max_blocks)?,
                     observe,
                     after_commit: u.arbitrary()?,
+                }
+            }
+            16 => {
+                let multipart = u.arbitrary()?;
+                Self::GiveUpWrite {
+                    file: file(u)?,
+                    size: FileSize::arbitrary_within(u, max_blocks)?,
+                    multipart,
+                    polls: if multipart { u.int_in_range(1..=3)? } else { 1 },
                 }
             }
             17 => Self::Restart {

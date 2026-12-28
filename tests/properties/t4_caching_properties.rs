@@ -167,3 +167,66 @@ fn switching_disk_file_sets_scopes_local_retirements_to_each_log() {
     let mut harness = EquivalenceHarness::<ActiveInspector>::new(&scenario);
     block_on(harness.run(&ops));
 }
+
+#[test]
+fn write_through_releases_each_canceled_write_before_the_next_operation() {
+    use arbtest::arbitrary::Unstructured;
+    use t4_models::{FileName, FileSize, PAGE_SIZE, TierConfig};
+
+    let scenario =
+        Scenario::arbitrary_bounded(&mut Unstructured::new(&[255; 256]), 1, 1, false).unwrap();
+    assert_eq!(
+        scenario.config().write_through_limit(),
+        Some(TierConfig::DEFAULT_WRITE_THROUGH_LIMIT)
+    );
+    let file = FileName::new(0);
+    let mut ops = Vec::new();
+    for (multipart, polls) in [(false, 1), (true, 1), (true, 2), (true, 3)] {
+        ops.push(Op::GiveUpWrite {
+            file,
+            size: FileSize::new(PAGE_SIZE + 1),
+            multipart,
+            polls,
+        });
+        ops.push(Op::Put {
+            file,
+            size: FileSize::new(PAGE_SIZE),
+        });
+    }
+    let mut harness = EquivalenceHarness::<ActiveInspector>::new(&scenario);
+    block_on(harness.run(&ops));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_owner_and_client_match_the_reference_model() {
+    use t4_models::{FileName, FileSize, PAGE_SIZE};
+
+    let mut completed = 0;
+    arbtest(|u| {
+        let scenario = Scenario::arbitrary_bounded(u, 1, 16, false)?;
+        let file = FileName::new(0);
+        // Force a client overwrite even in a script with no mutations.
+        let mut ops = vec![
+            Op::Put {
+                file,
+                size: FileSize::new(PAGE_SIZE),
+            },
+            Op::PutMultipart {
+                file,
+                size: FileSize::new(PAGE_SIZE + 1),
+            },
+        ];
+        ops.extend_from_slice(scenario.operations());
+        block_on(EquivalenceHarness::<ActiveInspector>::run_shared(
+            &scenario, &ops,
+        ));
+        completed += 1;
+        Ok(())
+    })
+    .budget_ms(PropertyBudget::ms(250))
+    .size_min(128)
+    .size_max(1024)
+    .run();
+    assert!(completed > 0);
+}

@@ -435,7 +435,7 @@ enum Outcome {
     List(Vec<ObjectMeta>),
     Write(usize),
     Forget(usize, bool),
-    Shutdown(crate::Result<()>),
+    Shutdown(crate::Result<()>, Option<T4Caching>),
 }
 
 impl SpawnAction {
@@ -508,7 +508,17 @@ impl SpawnAction {
                 }
                 Outcome::Forget(file, all)
             }
-            Self::Shutdown => Outcome::Shutdown(cache.shutdown().await),
+            Self::Shutdown => {
+                let result = cache.shutdown().await;
+                // Keep a closed client's receipts until Join. Never prolong an owner's file locks.
+                let client = cache
+                    .cache_store()
+                    .shared_role()
+                    .unwrap()
+                    .client_closed()
+                    .then(|| cache.clone());
+                Outcome::Shutdown(result, client)
+            }
         }
     }
 }

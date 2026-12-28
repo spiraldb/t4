@@ -368,7 +368,7 @@ fn reference_store_retires_superseded_versions_after_witnessed_refresh() {
     assert!(!store.allows_path_read(&full, &out_v3));
     assert!(store.allows_path_read(&full, &out_v5));
 
-    // External delete followed by NotFound retires V5 for path reads while keeping pinned V5.
+    // NotFound retires V5 for path reads and future handle reads.
     store.write_behind(f0, None);
     assert!(store.allows_path_read(&full, &out_v5));
     store.observe_not_found(f0);
@@ -377,7 +377,7 @@ fn reference_store_retires_superseded_versions_after_witnessed_refresh() {
     assert!(!store.allows_head_size(f0, Some(160)));
     assert!(!store.allows_opened_etag(f0, "e5"));
     assert!(store.allows_path_read(&full, &ReadOutcome::not_found()));
-    assert!(store.allows_pinned_read(f0, "e5", &range, &ReadOutcome::of(Some(v5), &range)));
+    assert!(!store.allows_pinned_read(f0, "e5", &range, &ReadOutcome::of(Some(v5), &range)));
     assert!(store.allows_pinned_read(f0, "e5", &range, &ReadOutcome::not_found()));
 }
 
@@ -697,4 +697,49 @@ fn unambiguous_path_read_does_not_mark_current_observed_on_stale_hit() {
     store.bind_current_etag(file, "e3");
     assert_eq!(store.file(file).stale().len(), 1);
     assert_eq!(store.file(file).stale()[0].content(), v1);
+}
+
+#[test]
+fn rejected_tags_and_missing_sources_retire_blocks_only_on_the_active_log() {
+    let file = FileName::new(0);
+    let path = file.path_str();
+    let mut store = ReferenceStore::with_log_slot(1);
+    for tag in ["old", "rejected", "current"] {
+        let content = store.next_content(FileSize::new(64));
+        store.write_behind(file, Some(content));
+        store.bind_current_etag(file, tag);
+        store.mark_observed(file);
+    }
+    let check = |model: &ReferenceStore, tag: &str, allowed: bool| {
+        let version = model.version(&path, tag).unwrap();
+        let bytes = version.bytes(0..1);
+        assert_eq!(
+            model.expected_version_bytes(path.as_bytes(), tag, 64, 0..1),
+            allowed.then(|| bytes.clone())
+        );
+        assert_eq!(
+            model.allows_pinned_memory_hit(file, tag, 0..1, Some(&bytes)),
+            allowed
+        );
+        let range = ByteRange::Bounded(0..1);
+        assert_eq!(
+            model.allows_pinned_read(file, tag, &range, &ReadOutcome::of(Some(version), &range)),
+            allowed
+        );
+    };
+    store.observe_precondition(file, "rejected");
+    check(&store, "old", true);
+    check(&store, "current", true);
+    check(&store, "rejected", false);
+    store.write_behind(file, None);
+    for mutate in [ReferenceStore::apply_copy, ReferenceStore::apply_rename] {
+        let mut model = store.clone();
+        assert!(mutate(&mut model, file, FileName::new(1), false));
+        for slot in [1, 0, 1] {
+            model.restart_on(slot);
+            for tag in ["old", "rejected", "current"] {
+                check(&model, tag, slot != 1);
+            }
+        }
+    }
 }
