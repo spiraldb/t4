@@ -123,6 +123,11 @@ def load_run_suite():
 
 
 run_suite = load_run_suite()
+SCHEMA_V6_IDS = frozenset({
+    "micro/cache_paths/clock_evict/sparse",
+    "micro/cache_paths/clock_evict/dense",
+    "micro/cache_paths/object_store_get_stream_warm_33m",
+})
 
 
 def rec(
@@ -420,6 +425,33 @@ print("╰─ known_files_lookup_64k")
         summary, _ = compare.compare_payloads(head, make_results_payload("slow", slower, suite="all"))
         self.assertEqual(summary["regressions"], 7)
 
+    def test_schema_five_listing_exempts_only_new_microbenchmarks(self) -> None:
+        current = make_full_v2_records(suite="micro")
+        previous = [r for r in current if r["id"] not in SCHEMA_V6_IDS]
+        for marker in ("", "clock_evict", "object_store_get_stream_warm_33m"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp)
+                write_executable(target / "bench-cache_paths", f"""#!{sys.executable}
+print("├─ full_pool_try_read_memory_hit")
+print("├─ known_files_lookup_64k")
+print("├─ known_files_open_64k")
+print("╰─ {marker}")
+""")
+                version = binaries.detect_target_schema_version(target, previous)
+                self.assertEqual(version, 6 if marker else 5)
+                base = make_results_payload(
+                    "old", previous, suite="micro", workload_schema_version=version, allow_missing=True,
+                )
+                head = make_results_payload("new", current, suite="micro")
+                if marker:
+                    with self.assertRaisesRegex(ValueError, "clock_evict"):
+                        compare.compare_payloads(base, head)
+                else:
+                    summary, _ = compare.compare_payloads(base, head)
+                    self.assertEqual(summary["new"], 3)
+                    with self.assertRaisesRegex(ValueError, "clock_evict"):
+                        compare.compare_payloads(head, base)
+
     def test_clock_scan_rejects_source_fetches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "tier.json"
@@ -439,10 +471,11 @@ print("╰─ known_files_lookup_64k")
                         parsers.parse_tier_workload_json(path)
 
     def test_independent_expected_sets_match_current_schema(self) -> None:
-        self.assertEqual(inventory.WORKLOAD_SCHEMA_VERSION, 5)
+        self.assertEqual(inventory.WORKLOAD_SCHEMA_VERSION, 6)
         self.assertEqual(
             inventory.EXPECTED_MICRO_IDS_BY_BENCH["cache_paths"],
             FE898A0_CACHE_PATHS_IDS
+            | SCHEMA_V6_IDS
             | {
                 "micro/cache_paths/distinct_try_read_memory_hit/4096/t=1",
                 "micro/cache_paths/distinct_try_read_memory_hit/4096/t=16",
@@ -560,7 +593,7 @@ cache_paths                       fastest       │ slowest       │ median    
 
 
 class TestCsvAndJsonParsers(unittest.TestCase):
-    def test_disk_restart_csv_parses_restarts_and_rejects_refetches(self) -> None:
+    def test_disk_restart_csv_returns_identical_metrics_with_or_without_legacy_no_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "restart.csv"
             p.write_text(
@@ -576,6 +609,15 @@ class TestCsvAndJsonParsers(unittest.TestCase):
             self.assertEqual(by_id["nvme/disk_restart/64m-files/log_replay_ms"]["value"], 85.25)
             self.assertEqual(by_id["nvme/disk_restart/64m-files/drop_ms"]["value"], 42.5)
 
+            # The legacy cold pass fetched one block after the last numbered restart.
+            with p.open("a", encoding="utf-8") as csv:
+                csv.write("64m-files,no-log,8192,64,3,0,,99.000,1\n")
+            legacy = parsers.parse_disk_restart_csv(p, "64m-files", blocks=8192, file_blocks=64, restarts=2)
+            self.assertEqual(legacy, records)
+
+    def test_disk_restart_csv_rejects_refetches_and_missing_restarts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "restart.csv"
             p.write_text(
                 "label,restart,blocks,file_blocks,cache_files,log_bytes,drop_ms,build_ms,gets_after_build\n"
                 "64m-files,1,8192,64,1,4096,1.0,2.0,1\n"
@@ -818,9 +860,9 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertTrue(inventory.SINGLE_BLOCK_WARM_RAM_6PCT_IDS.isdisjoint(inventory.SINGLE_BLOCK_TRY_READ_8PCT_IDS))
         records = make_full_v2_records()
         _, summary, _ = run_cli_compare(records, records)
-        self.assertEqual((summary["gated_compared"], summary["informational"]), (86, 16))
+        self.assertEqual((summary["gated_compared"], summary["informational"]), (89, 16))
         gates = {row["id"]: row["threshold_pct"] for row in summary["comparisons"]}
-        self.assertEqual(Counter(gates.values()), {6: 17, 8: 14, 10: 55, None: 16})
+        self.assertEqual(Counter(gates.values()), {6: 17, 8: 14, 10: 58, None: 16})
         self.assertEqual({key for key, gate in gates.items() if gate == 6}, warm)
         self.assertEqual({key for key, gate in gates.items() if gate == 8}, hits)
 
@@ -947,8 +989,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(summary["regressions"], 0)
         self.assertEqual(summary["missing"], 0)
         self.assertEqual(summary["retired"], 16)
-        # 11 cache paths, 5 shared reads, 6 NVMe metrics, 4 lazy churn metrics and 2 CLOCK metrics.
-        self.assertEqual(summary["new"], 28)
+        # 14 cache paths, 5 shared reads, 6 NVMe metrics, 4 lazy churn metrics and 2 CLOCK metrics.
+        self.assertEqual(summary["new"], 31)
         self.assertGreater(summary["gated_compared"], 50)
         self.assertIn("16 retired", md)
         self.assertIn("➖", md)
@@ -959,7 +1001,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         v040_records = [
             r
             for r in v2_head["results"]
-            if not r["id"].startswith(("workloads/compaction_lazy_path_churn/", "micro/cache_paths/full_pool_"))
+            if r["id"] not in SCHEMA_V6_IDS
+            and not r["id"].startswith(("workloads/compaction_lazy_path_churn/", "micro/cache_paths/full_pool_"))
         ] + [
             rec("workloads/compaction_path_churn/gb_per_s", 13.84),
             rec("workloads/compaction_path_churn/durable_gb_per_s", 13.72),
@@ -981,7 +1024,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(v040_summary["regressions"], 0)
         self.assertEqual(v040_summary["missing"], 0)
         self.assertEqual(v040_summary["retired"], 4)
-        self.assertEqual(v040_summary["new"], 6)
+        self.assertEqual(v040_summary["new"], 9)
 
         broken_v040_anchor = make_results_payload(
             "74187614bf",

@@ -20,6 +20,15 @@ const MERGE_CAP_BYTES: u64 = 4 << 20;
 impl WorkloadRunner<'_> {
     const NET_STRAGGLER_MAX_AMPLIFICATION_PCT: u64 = 35;
 
+    pub(super) fn straggler_warmup_objects() -> impl Iterator<Item = (Path, u64)> {
+        (0..RaceStragglers::HEARD).map(|index| {
+            (
+                Path::from(format!("network/train-{index}")),
+                BLOCK_BYTES + STREAM_PIECE_BYTES as u64,
+            )
+        })
+    }
+
     fn verify_straggler_amplification(
         measured_reads: u64,
         counts: RequestCounts,
@@ -34,8 +43,20 @@ impl WorkloadRunner<'_> {
             )
             .into());
         }
-        if counts.get_bytes() != counts.gets() * BLOCK_BYTES {
-            return Err(format!("unexpected fetched bytes {}", counts.get_bytes()).into());
+        // Each primary requests one block. A retry before the first byte requests
+        // the full block. A retry after the stall skips exactly one piece.
+        let skipped = (counts.gets() * BLOCK_BYTES).saturating_sub(counts.get_bytes());
+        let piece = STREAM_PIECE_BYTES as u64;
+        if skipped == 0
+            || !skipped.is_multiple_of(piece)
+            || skipped / piece > counts.gets() - measured_reads
+        {
+            return Err(format!(
+                "expected suffix retries, got {} bytes in {} GETs",
+                counts.get_bytes(),
+                counts.gets()
+            )
+            .into());
         }
         Ok(())
     }
@@ -44,11 +65,8 @@ impl WorkloadRunner<'_> {
         Ok(vec![
             self.run_net_coalesce_and_merge(&Path::from("network/coalesce.vortex"))
                 .await?,
-            self.run_net_straggler_raced(
-                &Path::from("network/straggler.vortex"),
-                RaceStragglers::HEARD as u64,
-            )
-            .await?,
+            self.run_net_straggler_raced(&Path::from("network/straggler.vortex"))
+                .await?,
         ])
     }
 
@@ -145,11 +163,55 @@ impl WorkloadRunner<'_> {
         scoped.finish(measured)
     }
 
-    async fn run_net_straggler_raced(
+    async fn train_stragglers(
         &self,
-        path: &Path,
-        warmup_blocks: u64,
-    ) -> Result<CaseResult, Error> {
+        cache: &T4Caching,
+        counter: &RequestCounter,
+    ) -> Result<(), Error> {
+        // Separate passes keep the same number of stalls per size across worker schedules.
+        // The short tail cannot widen to a full block. Bulk reads train without races.
+        let paths: Vec<_> = Self::straggler_warmup_objects()
+            .map(|(path, _)| path)
+            .collect();
+        let warm = Arc::new(self.open_handles(cache, &paths).await?);
+        for range in [
+            0..BLOCK_BYTES,
+            BLOCK_BYTES..BLOCK_BYTES + STREAM_PIECE_BYTES as u64,
+        ] {
+            let before = counter.counts();
+            let size = range.end - range.start;
+            let handles = Arc::clone(&warm);
+            let objects = Arc::clone(&self.objects);
+            ReadBatch::run_indexed(
+                0..warm.len(),
+                self.config.net_straggler_warmup_in_flight,
+                move |index| {
+                    let handle = handles[index].clone();
+                    let objects = Arc::clone(&objects);
+                    let range = range.clone();
+                    async move {
+                        let bytes = handle
+                            .read(range.clone(), Some(ReadIntent::Throughput))
+                            .await?;
+                        ReadBatch::verify_block(&objects, &handle.meta().location, range, &bytes)?;
+                        Ok(0)
+                    }
+                },
+            )
+            .await?;
+            let counts = counter.counts().since(&before);
+            if counts.gets() != warm.len() as u64 || counts.get_bytes() != counts.gets() * size {
+                return Err(format!(
+                    "straggler warmup expected {} GETs of {size} bytes, got {counts}",
+                    warm.len()
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_net_straggler_raced(&self, path: &Path) -> Result<CaseResult, Error> {
         let scoped = ScopedCacheFiles::prepare(
             self.config,
             self.config.cache_files("t4-net-straggler.cache"),
@@ -187,22 +249,7 @@ impl WorkloadRunner<'_> {
         let handle = Arc::new(cache.open_listed(self.objects.head(path).await?));
 
         let measured: Result<CaseResult, Error> = async {
-            let (wh, wo) = (Arc::clone(&handle), Arc::clone(&self.objects));
-            ReadBatch::run_indexed(
-                0..usize::try_from(warmup_blocks)?,
-                self.config.net_straggler_warmup_in_flight,
-                move |b| {
-                    let (h, obj) = (Arc::clone(&wh), Arc::clone(&wo));
-                    async move {
-                        let start = b as u64 * BLOCK_BYTES;
-                        let range = start..start + BLOCK_BYTES;
-                        let bytes = h.read(range.clone(), Some(ReadIntent::Latency)).await?;
-                        ReadBatch::verify_block(&obj, &h.meta().location, range, &bytes)?;
-                        Ok(0)
-                    }
-                },
-            )
-            .await?;
+            self.train_stragglers(&cache, &counter).await?;
 
             let window = MeasurementWindow::start(&counter, &[])?;
             let (bh, bo) = (Arc::clone(&handle), Arc::clone(&self.objects));
@@ -212,7 +259,7 @@ impl WorkloadRunner<'_> {
                 move |off| {
                     let (h, obj) = (Arc::clone(&bh), Arc::clone(&bo));
                     async move {
-                        let start = (warmup_blocks + off as u64) * BLOCK_BYTES;
+                        let start = off as u64 * BLOCK_BYTES;
                         let range = start..start + BLOCK_BYTES;
                         ReadBatch::timed_read(
                             &obj,
@@ -276,7 +323,7 @@ async fn straggler_counts_distinguish_small_and_large_gets() {
         assert_eq!(counts.gets(), 1);
         assert_eq!(counts.get_bytes(), *size);
     }
-    // Four GETs for three reads pass the count gate, but these sizes cannot represent
-    // the benchmark's fixed one-block GETs.
+    // These four GETs pass the count limit for three reads. Their sizes do not
+    // match three primary blocks and one suffix retry.
     assert!(WorkloadRunner::verify_straggler_amplification(3, counter.counts()).is_err());
 }

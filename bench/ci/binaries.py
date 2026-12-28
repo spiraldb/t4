@@ -102,8 +102,12 @@ def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]
                 return 1
             if v5_marker not in listing:
                 version = min(version, 4)
-            if bench_name == "cache_paths" and "full_pool_try_read_memory_hit" not in listing:
-                version = 3
+            if bench_name == "cache_paths":
+                if "full_pool_try_read_memory_hit" not in listing:
+                    version = 3
+                # Either marker requires the complete v6 inventory.
+                elif "clock_evict" not in listing and "object_store_get_stream_warm_33m" not in listing:
+                    version = min(version, 5)
     if any(rec["id"] in SCHEMA_V2_RETIRED_IDS for rec in records):
         return 2
     return version

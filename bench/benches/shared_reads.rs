@@ -57,6 +57,8 @@ const CLIENT_CONTENDED_SAMPLE_COUNT: u32 = (CLIENT_CONTENDED_FIXTURES
     * CLIENT_CONTENDED_THREADS) as u32;
 const CLIENT_CONTENDED_SAMPLE_SIZE: u32 = 32;
 const WARM_DISK_SAMPLE_SIZE: u32 = WARM_DISK_BLOCKS as u32;
+const COLD_BLOCKS: u32 = 64;
+const COLD_RAM_BLOCKS: u64 = COLD_BLOCKS as u64 + 16;
 
 struct BenchCache;
 
@@ -302,29 +304,60 @@ fn client_reads_warm_disk(bencher: Bencher, len: u64) {
 }
 
 /// A fresh block forces a client GET and `LandStaged` on the owner.
-#[divan::bench(sample_count = 64, sample_size = 1)]
+#[divan::bench(sample_count = COLD_BLOCKS, sample_size = 1)]
 fn client_reads_cold_staged(bencher: Bencher) {
     let dir = BenchCache::create();
     let path = Path::from("cold");
-    let store = Arc::new(SyntheticObjects::new([(path.clone(), 16 << 30)]));
+    let scratch = Path::from("scratch");
+    let capacity = COLD_RAM_BLOCKS * BLOCK_BYTES;
+    let store = Arc::new(SyntheticObjects::new([
+        (path.clone(), 16 << 30),
+        (scratch.clone(), capacity),
+    ]));
     let meta = block_on(store.head(&path)).unwrap();
     let file = dir.path().join("cold.cache");
     // Only the client has the source. Keep the full sample in RAM to exclude disk spills.
     let shared = |source: Arc<dyn ObjectStore>| {
         BenchCache::build(
             T4Caching::builder(source)
-                .with_memory_capacity(64 * BLOCK_BYTES)
+                .with_memory_capacity(capacity)
                 .with_disk_file(&file, HOT_RAM_CAPACITY_BYTES)
                 .with_multiprocess_sharing(),
         )
     };
     let owner = shared(Arc::new(InMemory::new()));
     let client = shared(store.clone());
+
+    // The scratch reads touch every chunk of the owner pool. Two live outputs
+    // force distinct spans for output and staging. Linux retains each 1 MiB span.
+    let setup = client.open_listed(block_on(store.head(&scratch)).unwrap());
+    let mut held = Vec::new();
+    for block in 0..COLD_RAM_BLOCKS {
+        let start = block * BLOCK_BYTES;
+        let bytes = block_on(setup.read(start..start + BLOCK_BYTES, None)).unwrap();
+        if block < 2 {
+            held.push(bytes);
+        }
+    }
+    drop(held);
+    let resident = owner.open_listed(setup.meta().clone());
+    for block in 0..COLD_RAM_BLOCKS {
+        let start = block * BLOCK_BYTES;
+        assert!(resident.try_read_memory(start..start + 1).is_some());
+    }
+    // A write through the owner retires all scratch chunks without a pool remap.
+    block_on(owner.put(&scratch, Bytes::new().into())).unwrap();
+    assert_eq!(block_on(owner.known_size(&scratch)), None);
+
     let handle = client.open_listed(meta.clone());
+    // Keep the timed reads within the first 64 MiB of zero-copy synthetic data.
+    let warmup = u64::from(COLD_BLOCKS) * BLOCK_BYTES;
+    block_on(handle.read(warmup..warmup + BLOCK_BYTES, None)).unwrap();
     let next = Cell::new(0);
     bencher
         .with_inputs(|| {
             let start = next.get();
+            assert!(start < warmup, "the sample exceeds the cold block count");
             next.set(start + BLOCK_BYTES);
             start..start + BLOCK_BYTES
         })
@@ -333,12 +366,15 @@ fn client_reads_cold_staged(bencher: Bencher) {
             assert_eq!(bytes.len() as u64, BLOCK_BYTES);
             divan::black_box(bytes);
         });
-    let last = next.get() - BLOCK_BYTES..next.get();
-    let landed = owner
-        .open_listed(meta)
-        .try_read_memory(last.clone())
-        .unwrap();
-    assert!(store.matches_range(&path, last, &landed, true));
+    let resident = owner.open_listed(meta);
+    for start in (0..next.get())
+        .step_by(BLOCK_BYTES as usize)
+        .chain([warmup])
+    {
+        let range = start..start + BLOCK_BYTES;
+        let landed = resident.try_read_memory(range.clone()).unwrap();
+        assert!(store.matches_range(&path, range, &landed, true));
+    }
 }
 
 /// Retain seven eighths of the 1 GiB client region. Each new output must detach

@@ -29,7 +29,7 @@ use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use t4::policy::{Admit, FetchRuns, FixedPlacementPolicy, RaceStragglers};
+use t4::policy::{Admit, FetchRuns, FixedPlacementPolicy};
 use t4::{FileHandle, T4Caching};
 use t4_bench::Error;
 #[cfg(test)]
@@ -181,10 +181,10 @@ impl WorkloadConfig {
             net_coalesce_reads_per_reader: 4,
             net_coalesce_first_byte: Duration::from_millis(4),
             net_straggler_measured_reads: pick_u64(48, 128),
-            net_straggler_warmup_in_flight: pick_usize(4, 32),
-            net_straggler_in_flight: pick_usize(4, 8),
-            net_straggler_first_byte: Duration::from_millis(pick_u64(8, 2)),
-            net_straggler_extra_delay: Duration::from_millis(pick_u64(120, 40)),
+            net_straggler_warmup_in_flight: 32,
+            net_straggler_in_flight: 8,
+            net_straggler_first_byte: Duration::from_millis(2),
+            net_straggler_extra_delay: Duration::from_millis(pick_u64(16, 40)),
             net_straggler_every: NonZeroU64::new(16).expect("non-zero cadence"),
             compaction_memory_mib: pick_u64(4, 16),
             compaction_disk_blocks: pick_u64(16, 64),
@@ -588,15 +588,14 @@ impl<'a> WorkloadRunner<'a> {
             );
         }
         if scenario.includes(ScenarioFilter::SimulatedNetwork) {
-            let straggler_blocks =
-                RaceStragglers::HEARD as u64 + config.net_straggler_measured_reads;
+            entries.extend(Self::straggler_warmup_objects());
             entries.push((
                 Path::from("network/coalesce.vortex"),
                 config.net_coalesce_blocks * BLOCK_BYTES,
             ));
             entries.push((
                 Path::from("network/straggler.vortex"),
-                straggler_blocks * BLOCK_BYTES,
+                config.net_straggler_measured_reads * BLOCK_BYTES,
             ));
         }
         if scenario.includes(ScenarioFilter::CompactionChurn) {

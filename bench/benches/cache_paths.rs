@@ -3,10 +3,12 @@
 //! contention) and cold point-read bypass (`Admit::Bypass` vs `Admit::Discard`) measured with
 //! divan.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use async_trait::async_trait;
@@ -23,7 +25,10 @@ use object_store::{
     ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use pollster::block_on;
-use t4::policy::{Admit, FixedPlacementPolicy};
+use t4::policy::{
+    Admit, BlockKey, BlockRead, ChunkId, ClockPolicy, DiskHit, FixedPlacementPolicy, MemoryVictim,
+    PlacementPolicy, Tier,
+};
 use t4::{
     FileHandle, PAGE_SIZE_U64, RemoteByteStream, RemoteCache, RemoteFile, RemoteResult,
     RemoteStorage, T4Caching,
@@ -1209,7 +1214,7 @@ impl ObjectStore for FastIndexedStore {
         if self.sealed.load(Ordering::Acquire) {
             return Err(object_store::Error::Generic {
                 store: "FastIndexedStore",
-                source: "unexpected backing store request after 64k index population".into(),
+                source: "unexpected backing store request after warmup".into(),
             });
         }
         let meta = self.meta_for(location);
@@ -1274,12 +1279,108 @@ impl ObjectStore for FastIndexedStore {
     }
 }
 
-/// Populates `64,536` distinct paths into `T4Caching`'s `KnownFiles` and `PathTable`
-/// (`BoundedPathMap` at 98.5% of the `65,536` default tracked-path cap) and benchmarks index lookup
-/// across all `64,536` entries.
+/// Only the cache can construct a `BlockKey`. The seed captures one admission before the timer starts.
+struct ClockSeed(Arc<OnceLock<BlockKey>>);
+
+impl ClockSeed {
+    fn block() -> BlockKey {
+        let key = Arc::new(OnceLock::new());
+        let seed = Self(Arc::clone(&key));
+        let cache = T4Caching::builder(Arc::new(FastIndexedStore::new(64)))
+            .with_memory_capacity(BLOCK_BYTES)
+            .with_placement_policy(move |_| seed)
+            .build()
+            .unwrap();
+        block_on(cache.get_range(&Path::from("seed"), 0..64)).unwrap();
+        *key.get().unwrap()
+    }
+}
+
+impl PlacementPolicy for ClockSeed {
+    fn on_remote_read(&self, _: &BlockRead<'_>) -> Admit {
+        Admit::Memory
+    }
+
+    fn on_admit(&self, _: Tier, _: ChunkId, block: BlockKey) {
+        self.0.set(block).unwrap();
+    }
+
+    fn on_memory_hit(&self, _: ChunkId, _: &BlockRead<'_>) {
+        unreachable!()
+    }
+
+    fn on_disk_hit(&self, _: ChunkId, _: &BlockRead<'_>) -> DiskHit {
+        unreachable!()
+    }
+
+    fn pick_memory_victims(&self, _: usize) -> Vec<MemoryVictim> {
+        unreachable!()
+    }
+
+    fn pick_disk_victims(&self, _: usize) -> Vec<ChunkId> {
+        unreachable!()
+    }
+}
+
+/// One eviction batch crosses eight words at sparse occupancy and one at full occupancy.
+#[divan::bench(args = ["sparse", "dense"], sample_size = 32)]
+fn clock_evict(bencher: Bencher, density: &str) {
+    const VICTIMS: usize = 8;
+    const CHUNKS: u32 = u64::BITS * VICTIMS as u32;
+    let stride = if density == "sparse" { u64::BITS } else { 1 };
+    let key = ClockSeed::block();
+    bencher
+        .with_inputs(|| {
+            let clock = ClockPolicy::new(NonZeroU32::new(CHUNKS).unwrap(), None);
+            // CLOCK tracks occupancy by chunk and ignores the block identity.
+            for index in (0..CHUNKS).step_by(stride as usize) {
+                clock.on_admit(Tier::Memory, ChunkId::new(index), key);
+            }
+            clock
+        })
+        .bench_local_refs(|clock| {
+            let victims = clock.pick_memory_victims(VICTIMS);
+            assert_eq!(victims.len(), VICTIMS);
+            assert_eq!(
+                victims[VICTIMS - 1].chunk().index(),
+                (VICTIMS as u32 - 1) * stride
+            );
+            victims
+        });
+}
+
+#[divan::bench(sample_count = 16, sample_size = 1)]
+fn object_store_get_stream_warm_33m(bencher: Bencher) {
+    const SIZE: u64 = 33 * BLOCK_BYTES;
+    let store = Arc::new(FastIndexedStore::new(SIZE));
+    let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
+        .with_memory_capacity(40 * BLOCK_BYTES)
+        .build()
+        .unwrap();
+    let path = Path::from("stream");
+    let drain = || {
+        block_on(async {
+            let mut body = cache.get(&path).await.unwrap().into_stream();
+            for len in [32 * BLOCK_BYTES, BLOCK_BYTES] {
+                let bytes = body.next().await.unwrap().unwrap();
+                assert_eq!(bytes.len() as u64, len);
+                divan::black_box(bytes);
+            }
+            assert!(body.next().await.is_none());
+        })
+    };
+    drain();
+    store.seal();
+    bencher.counter(BytesCount::new(SIZE)).bench_local(drain);
+}
+
+/// Each path table holds 64,536 of its 65,536 entries. Only `known_files_open_64k`
+/// needs a second index of verified object metadata.
 struct KnownFilesScaleFixture {
     cache: T4Caching,
 }
+
+impl RoundLifecycle for KnownFilesScaleFixture {}
 
 impl KnownFilesScaleFixture {
     fn paths(count: usize) -> Vec<Path> {
@@ -1289,24 +1390,23 @@ impl KnownFilesScaleFixture {
     }
 
     fn new(paths: &[Path]) -> Self {
-        let store = Arc::new(FastIndexedStore::new(KNOWN_FILES_OBJECT_BYTES));
+        let store = Arc::new(InMemory::new());
         let cache = T4Caching::builder(Arc::clone(&store) as Arc<dyn ObjectStore>)
-            .with_memory_capacity(64 << 20)
+            .with_memory_capacity(BLOCK_BYTES)
             .with_max_tracked_paths(KNOWN_FILES_TRACKED_CAP)
+            .with_write_through()
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Discard))
             .build()
             .unwrap();
+        // Write-through registers the path and size. The policy discards the blocks.
+        // Direct source deletion leaves the two path indexes intact.
+        let payload = WarmFixture::pattern_bytes(KNOWN_FILES_OBJECT_BYTES);
         block_on(async {
-            stream::iter(paths.iter())
-                .for_each_concurrent(64, |path| async {
-                    let bytes = cache
-                        .get_range(path, 0..KNOWN_FILES_OBJECT_BYTES)
-                        .await
-                        .unwrap();
-                    assert_eq!(bytes.len() as u64, KNOWN_FILES_OBJECT_BYTES);
-                })
-                .await;
+            for path in paths {
+                cache.put(path, payload.clone().into()).await.unwrap();
+                store.delete(path).await.unwrap();
+            }
         });
-        store.seal();
         assert_eq!(
             block_on(cache.known_size(&paths[0])),
             Some(KNOWN_FILES_OBJECT_BYTES),
@@ -1326,16 +1426,18 @@ impl KnownFilesScaleFixture {
     }
 }
 
-#[divan::bench(sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
+#[divan::bench(sample_count = 1024, sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn known_files_lookup_64k(bencher: Bencher) {
     let paths = KnownFilesScaleFixture::paths(KNOWN_FILES_POPULATION);
-    let fixture = KnownFilesScaleFixture::new(&paths);
-    let cursor = AtomicUsize::new(0);
+    let pool = FixturePool::pooled(2, || KnownFilesScaleFixture::new(&paths));
+    let cursor = Cell::new(0);
     bencher
         .with_inputs(|| {
-            &paths[cursor.fetch_add(KNOWN_FILES_STRIDE, Ordering::Relaxed) % paths.len()]
+            let index = cursor.get();
+            cursor.set((index + KNOWN_FILES_STRIDE) % paths.len());
+            (pool.acquire(), &paths[index])
         })
-        .bench_local_refs(|path| fixture.lookup(path));
+        .bench_local_refs(|(lease, path)| lease.fixture().lookup(path));
 }
 
 /// `open` reuses verified metadata in `KnownFiles`. `known_size` queries the block cache's path table.

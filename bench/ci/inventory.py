@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 
-WORKLOAD_SCHEMA_VERSION = 5
+WORKLOAD_SCHEMA_VERSION = 6
 
 
 @dataclass(frozen=True)
@@ -166,8 +166,14 @@ SCHEMA_V5_SHARED_READS = frozenset({
 SCHEMA_V5_WORKLOADS = frozenset({"workloads/clock_hot_scan/gb_per_s"})
 SCHEMA_V5_ADDED_IDS = SCHEMA_V5_CACHE_PATHS | SCHEMA_V5_SHARED_READS | SCHEMA_V5_WORKLOADS
 
+SCHEMA_V6_ADDED_IDS = frozenset({
+    "micro/cache_paths/clock_evict/sparse",
+    "micro/cache_paths/clock_evict/dense",
+    "micro/cache_paths/object_store_get_stream_warm_33m",
+})
+
 EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
-    "cache_paths": SCHEMA_V4_ADDED_IDS | SCHEMA_V5_CACHE_PATHS | frozenset(
+    "cache_paths": SCHEMA_V4_ADDED_IDS | SCHEMA_V5_CACHE_PATHS | SCHEMA_V6_ADDED_IDS | frozenset(
         f"micro/cache_paths/{suffix}"
         for suffix in (
             "cold_point_read_bypass/4096",
@@ -328,6 +334,8 @@ def validate_suite_completeness(
             exempt_ids.update(SCHEMA_V4_ADDED_IDS)
         if schema_version < 5:
             exempt_ids.update(SCHEMA_V5_ADDED_IDS)
+        if schema_version < 6:
+            exempt_ids.update(SCHEMA_V6_ADDED_IDS)
 
     expected_suites = set(VALID_SUITES) if suite == "all" else {suite}
     if "micro/cache_paths" in skipped_targets and "micro/shared_reads" in skipped_targets:

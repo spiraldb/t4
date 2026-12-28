@@ -1,6 +1,5 @@
-//! Times a restart of t4's disk tier: the cache dropped, appending its last adds, and its log
-//! replayed and rebased as the next builds (doc/13-persistence.md). A last build with the log
-//! removed is the cold baseline. A partial batch stays in memory.
+//! The benchmark times cache teardown and restart with disk log replay (doc/13-persistence.md).
+//! The first build starts with an empty cache. Each restart replays and rebases the log.
 //!
 //! ```text
 //! cargo build --release -p t4-bench --bin disk_restart
@@ -597,19 +596,6 @@ impl RestartBench {
         }
 
         drop(cache);
-        std::fs::remove_file(self.log_path())?;
-        let (cache, build) = self.timed_build()?;
-        let gets_before = self.gets.counts().gets();
-        let (path, range) = self.block_range(0);
-        cache.get_range(&path, range).await?;
-        on_row(RestartRow {
-            restart: "no-log".to_owned(),
-            log_bytes: 0,
-            drop: None,
-            build,
-            gets_after_build: self.gets.counts().gets() - gets_before,
-        })?;
-        drop(cache);
         if !self.keep_files {
             self.remove_files()?;
         }
@@ -736,16 +722,14 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].restart, "first");
         assert_eq!(rows[1].restart, "1");
         assert_eq!(rows[2].restart, "2");
-        assert_eq!(rows[3].restart, "no-log");
         assert!(rows[1].log_bytes > rows[2].log_bytes);
         assert!(rows[2].log_bytes > 0);
         assert_eq!(rows[1].gets_after_build, 0);
         assert_eq!(rows[2].gets_after_build, 0);
-        assert_eq!(rows[3].gets_after_build, 1);
     }
 
     #[tokio::test]
@@ -775,10 +759,9 @@ mod tests {
         );
         let r1 = rows.iter().find(|r| r.restart == "1").unwrap();
         let r2 = rows.iter().find(|r| r.restart == "2").unwrap();
-        let no_log = rows.iter().find(|r| r.restart == "no-log").unwrap();
+        assert_eq!(rows.len(), 3);
         assert_eq!(r1.gets_after_build, 0);
         assert_eq!(r2.gets_after_build, 0);
-        assert_eq!(no_log.gets_after_build, 1);
         assert!(
             r1.log_bytes > r2.log_bytes,
             "restart 1 should replay uncompacted churn log ({} bytes) larger than rebased restart 2 ({} bytes)",
