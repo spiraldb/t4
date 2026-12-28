@@ -82,6 +82,99 @@ fn spawned_read_can_retire_a_version_across_owner_shutdown() {
 }
 
 #[test]
+fn reconnect_flush_and_dropped_spawn_retire_sealed_versions_after_owner_shutdown() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        // Reconnecting `Spawn` whose client drops before `Join`.
+        let settings = SharedSettings::new(2).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(1, &Drop { process: 0 });
+        run.apply(2, &Restart { process: 0 });
+        run.apply(
+            3,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            4,
+            &Read {
+                process: 0,
+                read: whole(0),
+            },
+        );
+        run.apply(5, &Shutdown { process: 0 });
+        run.apply(
+            6,
+            &Spawn {
+                process: 1,
+                action: SpawnAction::Write {
+                    file: 0,
+                    size: Some(128),
+                },
+            },
+        );
+        run.apply(7, &Drop { process: 1 });
+        run.apply(8, &Join);
+        assert!(run.retirement_after_shutdown(0));
+        run.finish(9);
+
+        // Warm `GiveUp` replaying a pre-existing client outbox retirement on reconnect.
+        let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();
+        let mut run = ScenarioRun::start(&settings);
+        run.apply(
+            1,
+            &WriteBehind {
+                file: 0,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            2,
+            &WriteBehind {
+                file: 1,
+                size: Some(64),
+            },
+        );
+        run.apply(
+            3,
+            &Read {
+                process: 1,
+                read: whole(0),
+            },
+        );
+        run.apply(4, &Drop { process: 0 });
+        run.apply(5, &Restart { process: 0 });
+        run.apply(
+            6,
+            &Read {
+                process: 0,
+                read: whole(1),
+            },
+        );
+        run.apply(
+            7,
+            &ForgetUnsynced {
+                process: 1,
+                file: 1,
+                all: false,
+            },
+        );
+        run.apply(8, &Shutdown { process: 0 });
+        run.apply(
+            9,
+            &GiveUp {
+                process: 1,
+                read: whole(0),
+                polls: 1,
+            },
+        );
+        assert!(run.retirement_after_shutdown(0));
+        run.finish(10);
+    });
+}
+
+#[test]
 fn client_refetches_a_failed_owner_disk_read() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let settings = SharedSettings::new(2).with_tiers(4, 4).on_disk();

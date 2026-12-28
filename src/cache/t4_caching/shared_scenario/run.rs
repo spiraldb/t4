@@ -111,6 +111,12 @@ impl Process {
         store.local_cache().is_some() || store.owner_connection().is_some_and(|o| !o.owner_gone())
     }
 
+    fn can_send(&self) -> bool {
+        let store = self.cache.cache_store();
+        store.local_cache().is_some()
+            || (!self.shutdown && !store.shared_role().unwrap().client_closed())
+    }
+
     fn unconfirmed(&self) -> usize {
         self.cache
             .cache_store()
@@ -137,6 +143,8 @@ struct ActionStart {
     current: [usize; Model::FILES],
     floor: usize,
     connected: bool,
+    can_send: bool,
+    had_unconfirmed: bool,
     barrier: Option<ShutdownBarrier>,
     before_observations: Option<usize>,
     may_retire: bool,
@@ -419,6 +427,7 @@ impl<'s> ScenarioRun<'s> {
             | SharedOperation::Hold { process, ref read } => {
                 self.release_gets();
                 let slot = self.slot(process);
+                self.note_flush(slot);
                 let Some(proc) = self.slots[slot].process.as_ref() else {
                     return;
                 };
@@ -459,6 +468,7 @@ impl<'s> ScenarioRun<'s> {
             SharedOperation::ReadAtOnce { process, ref reads } => {
                 self.release_gets();
                 let slot = self.slot(process);
+                self.note_flush(slot);
                 let Some(proc) = self.slots[slot].process.as_ref() else {
                     return;
                 };
@@ -555,10 +565,15 @@ impl<'s> ScenarioRun<'s> {
                     }
                     thread::yield_now();
                 }
-                proc.shutdown_started |= cache.cache_store().local_cache().is_some();
+                let is_owner = cache.cache_store().local_cache().is_some();
+                proc.shutdown_started |= is_owner;
+                if is_owner && !self.spawned.is_empty() && self.any_open_unconfirmed() {
+                    self.note_owner_retirement();
+                }
                 if let Some(result) = ready {
                     self.finish_shutdown(slot, barrier, result);
                 } else {
+                    let proc = self.slots[slot].process.as_mut().unwrap();
                     proc.shutdown |= cache.cache_store().shared_role().unwrap().client_closed();
                 }
                 self.disruptions.push(step);
@@ -575,6 +590,7 @@ impl<'s> ScenarioRun<'s> {
                 polls,
             } => {
                 let slot = self.slot(process);
+                self.note_flush(slot);
                 let Some((cache, built, witnessed)) = self.slots[slot]
                     .process
                     .as_ref()
@@ -630,12 +646,13 @@ impl<'s> ScenarioRun<'s> {
                 polls,
             } => {
                 let slot = self.slot(process);
+                self.note_flush(slot);
                 let Some(process) = self.slots[slot].process.take() else {
                     return;
                 };
                 let built = process.built;
                 let before_observations = self.slots[slot].store.observations();
-                let can_send = !process.shutdown;
+                let can_send = process.can_send();
                 let witnessed = process.witnessed[read.file()];
                 let cache = process.cache.clone();
                 let mut process = Some(process);
@@ -1056,10 +1073,7 @@ impl ScenarioRun<'_> {
 
     // Only the current owner can lose a sealed log. A closed client cannot send a retirement.
     fn note_retirement(&mut self, slot: usize) {
-        if self
-            .process(slot)
-            .is_some_and(|p| !p.shutdown || p.cache.cache_store().local_cache().is_some())
-        {
+        if self.process(slot).is_some_and(Process::can_send) {
             self.note_owner_retirement();
         }
     }
@@ -1071,12 +1085,19 @@ impl ScenarioRun<'_> {
         }
     }
 
+    fn any_open_unconfirmed(&self) -> bool {
+        self.slots
+            .iter()
+            .filter_map(|s| s.process.as_ref())
+            .any(|p| p.can_send() && p.unconfirmed() != 0)
+    }
+
     fn note_flush(&mut self, slot: usize) {
         if self
             .process(slot)
-            .is_some_and(|p| p.unsynced && p.unconfirmed() != 0)
+            .is_some_and(|p| p.can_send() && p.unconfirmed() != 0)
         {
-            self.note_retirement(slot);
+            self.note_owner_retirement();
         }
     }
 
@@ -1121,7 +1142,10 @@ impl ScenarioRun<'_> {
             && owner.is_some_and(|(owner, _)| owner == slot)
             && self.spawned.iter().any(|task| {
                 let start = &task.start;
-                start.connected && (start.may_retire || start.observed_store(&self.slots))
+                start.can_send
+                    && (start.had_unconfirmed
+                        || start.may_retire
+                        || start.observed_store(&self.slots))
             })
         {
             self.note_owner_retirement();
@@ -1240,11 +1264,18 @@ impl ScenarioRun<'_> {
                 | SpawnAction::List { .. }
         );
         self.note_flush(slot);
+        let unconfirmed_elsewhere = !self.spawned.is_empty() && self.any_open_unconfirmed();
         let held = &mut self.slots[slot];
         let proc = held.process.as_mut().unwrap();
+        let is_owner = proc.cache.cache_store().local_cache().is_some();
         if matches!(action, SpawnAction::Shutdown) {
-            proc.shutdown_started |= proc.cache.cache_store().local_cache().is_some();
+            proc.shutdown_started |= is_owner;
+            if is_owner && unconfirmed_elsewhere {
+                proc.retirement_after_shutdown = true;
+            }
         }
+        let can_send = proc.can_send();
+        let had_unconfirmed = can_send && proc.unconfirmed() != 0;
         let cache = proc.cache.clone();
         let current = self.model.current_steps();
         let mut version = None;
@@ -1280,6 +1311,8 @@ impl ScenarioRun<'_> {
             current,
             floor,
             connected: proc.connected(),
+            can_send,
+            had_unconfirmed,
             before_observations,
             may_retire,
             barrier,
@@ -1304,22 +1337,17 @@ impl ScenarioRun<'_> {
     }
 
     fn complete(&mut self, start: ActionStart, outcome: Outcome) {
-        if start.observed_store(&self.slots)
-            || matches!(
-                outcome,
-                Outcome::Listed(Some(_)) | Outcome::Write(_) | Outcome::Forget(..)
-            )
-            || matches!(&outcome, Outcome::List(objects) if !objects.is_empty())
+        if start.can_send
+            && (start.had_unconfirmed
+                || start.observed_store(&self.slots)
+                || matches!(
+                    outcome,
+                    Outcome::Listed(Some(_)) | Outcome::Write(_) | Outcome::Forget(..)
+                )
+                || matches!(&outcome, Outcome::List(objects) if !objects.is_empty()))
         {
-            // A live sender can disconnect or drop before Join observes its result.
-            if start.connected {
-                self.note_owner_retirement();
-            } else if self
-                .process(start.slot)
-                .is_some_and(|p| p.built == start.built)
-            {
-                self.note_retirement(start.slot);
-            }
+            // A live sender can reconnect, disconnect, or drop before Join observes its result.
+            self.note_owner_retirement();
         }
         let ActionStart {
             concurrent,
