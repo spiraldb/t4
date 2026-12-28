@@ -886,19 +886,10 @@ impl<D: IoDriver> Drop for BackendLoop<D> {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
-mod tests {
-    use crate::io::sync::{Arc, Mutex};
-    use std::collections::VecDeque;
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::task::{Context, Waker};
-
-    use shuttle::future::block_on;
-
+#[cfg(all(test, any(feature = "shuttle", feature = "simulation")))]
+mod scripted_driver {
     use super::*;
-    use crate::PAGE_SIZE_NZ_U32;
-    use crate::io::io_task::FileReadTask;
+    use crate::io::sync::Mutex;
 
     #[derive(Default)]
     struct ScriptedKernel {
@@ -910,6 +901,7 @@ mod tests {
         waited_after_failure: bool,
     }
 
+    #[cfg(feature = "shuttle")]
     impl ScriptedKernel {
         fn complete_taken(&mut self) {
             for (user_data, len) in self.taken.drain(..) {
@@ -928,6 +920,7 @@ mod tests {
             act(&mut self.0.lock().unwrap())
         }
 
+        #[cfg(feature = "shuttle")]
         /// No deadline: shuttle fails a schedule that stalls here.
         fn wait_until(&self, _what: &str, done: impl Fn(&ScriptedKernel) -> bool) {
             while !self.with(|kernel| done(kernel)) {
@@ -936,7 +929,21 @@ mod tests {
         }
     }
 
-    struct ScriptedDriver(Script);
+    #[derive(Default)]
+    pub(super) struct ScriptedDriver(Script);
+
+    #[cfg(feature = "simulation")]
+    impl ScriptedDriver {
+        pub(super) fn complete_short_read(&self, index: usize) {
+            self.0.with(|kernel| {
+                let (user_data, _) = kernel.taken.remove(index);
+                kernel.completed.push_back(CompletionEvent {
+                    user_data,
+                    result: 1,
+                });
+            });
+        }
+    }
 
     impl IoDriver for ScriptedDriver {
         fn available_submission_slots(&mut self) -> usize {
@@ -990,58 +997,16 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "simulation")]
-    #[test]
-    fn abort_orders_short_reads_by_original_request_even_after_resubmission() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            for resubmit in [false, true] {
-                let script = Script::default();
-                let (tx, rx) = mpsc::channel();
-                let mut backend = BackendLoop::new(8, rx, ScriptedDriver(script.clone()));
-                backend.next_request_id = u32::MAX - 1;
-                let mut reads = Vec::new();
-                for seq in [2, 1, 3] {
-                    let page = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
-                    reads.push(
-                        FileReadTask::new(tx.clone(), page, FilePosition::new(0, 0)).unwrap(),
-                    );
-                    let mut request = backend.receiver.try_recv().unwrap();
-                    let WorkerRequest::Read { submission_seq, .. } = &mut request else {
-                        unreachable!()
-                    };
-                    *submission_seq = seq;
-                    assert!(backend.submit_request(request));
-                }
-                backend.driver.submit().unwrap();
-                script.with(|kernel| {
-                    let (user_data, _) = kernel.taken.remove(1);
-                    kernel.completed.push_back(CompletionEvent {
-                        user_data,
-                        result: 1,
-                    });
-                });
-                backend.poll_completions(true);
-                assert_eq!(backend.pending_resubmits.len(), 1);
-                if resubmit {
-                    backend.submit_resubmits().unwrap();
-                }
-                let mut done = Vec::new();
-                backend.abort_all(Error::worker_disconnected(), &mut done);
-                let order: Vec<_> = done
-                    .iter()
-                    .map(DeferredCompletion::submission_seq)
-                    .collect();
-                assert_eq!(order, [1, 2, 3]);
-                DeferredCompletion::complete_all(done);
-                for read in reads {
-                    assert!(block_on(read).is_err());
-                }
-            }
-        });
-    }
-
+    #[cfg(feature = "shuttle")]
     #[test]
     fn a_failed_submit_waits_for_what_the_kernel_took() {
+        use crate::PAGE_SIZE_NZ_U32;
+        use crate::io::io_task::FileReadTask;
+        use shuttle::future::block_on;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::Context;
+
         crate::io::test_schedule::TestSchedule::check(|| {
             let script = Script::default();
             let (tx, rx) = mpsc::channel();
@@ -1082,6 +1047,79 @@ mod tests {
             backend.join().unwrap();
         });
     }
+}
+
+#[cfg(all(test, feature = "simulation"))]
+mod simulation_tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::scripted_driver::ScriptedDriver;
+    use super::*;
+    use crate::PAGE_SIZE_NZ_U32;
+    use crate::io::io_task::FileReadTask;
+
+    #[test]
+    fn abort_orders_short_reads_by_original_request_even_after_resubmission() {
+        crate::io::test_schedule::TestSchedule::once(|| {
+            for resubmit in [false, true] {
+                let (tx, rx) = mpsc::channel();
+                let mut backend = BackendLoop::new(8, rx, ScriptedDriver::default());
+                backend.next_request_id = u32::MAX - 1;
+                let mut reads = Vec::new();
+                for seq in [2, 1, 3] {
+                    let page = AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
+                    reads.push(
+                        FileReadTask::new(tx.clone(), page, FilePosition::new(0, 0)).unwrap(),
+                    );
+                    let mut request = backend.receiver.try_recv().unwrap();
+                    let WorkerRequest::Read { submission_seq, .. } = &mut request else {
+                        unreachable!()
+                    };
+                    *submission_seq = seq;
+                    assert!(backend.submit_request(request));
+                }
+                backend.driver.submit().unwrap();
+                backend.driver.complete_short_read(1);
+                backend.poll_completions(true);
+                assert_eq!(backend.pending_resubmits.len(), 1);
+                if resubmit {
+                    backend.submit_resubmits().unwrap();
+                }
+                let mut done = Vec::new();
+                backend.abort_all(Error::worker_disconnected(), &mut done);
+                let order: Vec<_> = done
+                    .iter()
+                    .map(DeferredCompletion::submission_seq)
+                    .collect();
+                assert_eq!(order, [1, 2, 3]);
+                DeferredCompletion::complete_all(done);
+                let mut cx = Context::from_waker(Waker::noop());
+                for mut read in reads {
+                    assert!(matches!(
+                        Pin::new(&mut read).poll(&mut cx),
+                        Poll::Ready(Err(_))
+                    ));
+                }
+            }
+        });
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod tests {
+    use crate::io::sync::{Arc, Mutex};
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Waker};
+
+    use shuttle::future::block_on;
+
+    use super::*;
+    use crate::PAGE_SIZE_NZ_U32;
+    use crate::io::io_task::FileReadTask;
 
     struct BufferCountedLease {
         _buf: std::sync::Mutex<AlignedBuf>,

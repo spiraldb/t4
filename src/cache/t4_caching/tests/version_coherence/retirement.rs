@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn online_compaction_retires_stalled_provisional_read_below_next_id() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let build = || {
@@ -52,7 +52,7 @@ fn online_compaction_retires_stalled_provisional_read_below_next_id() {
 
 #[test]
 fn not_found_invalidates_listed_verified_delayed_list_and_direct_body() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let build = || {
@@ -222,7 +222,7 @@ fn intra_planned_get_duplicate_and_late_racers_invalidate_on_not_found() {
 
 #[test]
 fn rejected_etag_retires_stale_version_even_behind_verified_v2() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -315,7 +315,7 @@ fn rejected_etag_retires_stale_version_even_behind_verified_v2() {
 
 #[test]
 fn not_found_retires_pre_request_version_across_unrelated_write_and_keeps_newer_write_through() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -407,7 +407,7 @@ fn not_found_retires_pre_request_version_across_unrelated_write_and_keeps_newer_
 
 #[test]
 fn not_modified_preserves_warm_disk_mappings_after_restart() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let build = || {
@@ -493,7 +493,7 @@ fn not_modified_preserves_warm_disk_mappings_after_restart() {
 
 #[test]
 fn missing_copy_source_retires_local_and_shared_bytes() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let (_dir, inner, owner, client) = shared_pair();
         let dst = Path::from("dst");
         for (name, cache) in [
@@ -523,7 +523,7 @@ fn missing_copy_source_retires_local_and_shared_bytes() {
 
 #[test]
 fn copy_and_rename_already_exists_preserve_path_table_mappings() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir.builder(&inner).with_direct_io(false).build().unwrap();
@@ -587,7 +587,7 @@ fn copy_and_rename_already_exists_preserve_path_table_mappings() {
 
 #[test]
 fn mc26_delayed_not_found_retires_concurrent_open_listed_version() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let (_dir, cache, inner) = t4_caching();
         let path = Path::from("mc26");
         let bytes = file_bytes(4096, 0x26);
@@ -639,7 +639,7 @@ fn mc26_delayed_not_found_retires_concurrent_open_listed_version() {
 
 #[test]
 fn mc27_forwarded_body_errors_and_short_circuit_fetches_invalidate_cache() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();
 
         // 1. Forwarded body stream yielding `NotFound` invalidates `KnownFiles` and `PathTable`.
@@ -748,7 +748,7 @@ fn mc27_forwarded_body_errors_and_short_circuit_fetches_invalidate_cache() {
 
 #[test]
 fn mc14_restart_after_overwrite_or_delete_never_resurrects_retired_disk_blocks() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         for write_through in [false, true] {
             let dir = CacheDirectory::new();
             let inner = Arc::new(CountingStore::default());
@@ -821,7 +821,7 @@ fn a4_hot_ram_only_version_stays_zero_get_hit_across_online_compaction() {
         }
     }
 
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let store = dir
@@ -866,7 +866,7 @@ fn a4_hot_ram_only_version_stays_zero_get_hit_across_online_compaction() {
 
 #[test]
 fn padded_if_match_retires_the_rejected_tag() {
-    TestSchedule::once(|| {
+    TestSchedule::check(|| {
         let dir = CacheDirectory::new();
         let inner = Arc::new(CountingStore::default());
         let cache = dir
