@@ -80,7 +80,8 @@ impl NetworkModel {
         self
     }
 
-    /// Adds `extra_delay` before delivering every `every_n`-th non-HEAD primary GET response.
+    /// Every `every_n`-th primary GET stalls after its first piece.
+    /// A single-piece response stalls before the first byte.
     #[must_use]
     pub fn with_straggler_every(mut self, every_n: NonZeroU64, extra_delay: Duration) -> Self {
         self.straggler = Some(PeriodicDelay {
@@ -88,10 +89,6 @@ impl NetworkModel {
             extra_delay,
         });
         self
-    }
-
-    fn has_stragglers(&self) -> bool {
-        self.straggler.is_some()
     }
 
     fn extra_delay(&self, request_number: u64) -> (Duration, bool) {
@@ -120,24 +117,29 @@ pub struct SimulatedStore {
     network: NetworkModel,
     link_free_at: Mutex<Instant>,
     late_responses: AtomicU64,
-    get_requests: AtomicU64,
-    in_flight_stragglers: Mutex<HashSet<(Path, Range<u64>)>>,
+    primaries: Arc<Mutex<PrimaryGets>>,
 }
 
-struct InFlightStragglerGuard<'a> {
-    store: &'a SimulatedStore,
-    key: Option<(Path, Range<u64>)>,
+#[derive(Debug, Default)]
+struct PrimaryGets {
+    count: u64,
+    active: HashSet<(Path, Range<u64>)>,
 }
 
-impl Drop for InFlightStragglerGuard<'_> {
+// A stalled body owns the guard until it resumes or the cache cancels it.
+struct PrimaryGet {
+    number: u64,
+    primaries: Arc<Mutex<PrimaryGets>>,
+    key: (Path, Range<u64>),
+}
+
+impl Drop for PrimaryGet {
     fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            self.store
-                .in_flight_stragglers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&key);
-        }
+        self.primaries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            .remove(&self.key);
     }
 }
 
@@ -148,8 +150,7 @@ impl SimulatedStore {
             network,
             link_free_at: Mutex::new(Instant::now()),
             late_responses: AtomicU64::new(0),
-            get_requests: AtomicU64::new(0),
-            in_flight_stragglers: Mutex::new(HashSet::new()),
+            primaries: Arc::default(),
         }
     }
 
@@ -170,6 +171,36 @@ impl SimulatedStore {
             *link_free_at
         };
         sent.max(first_byte + NetworkModel::transfer(bytes, self.network.stream_bandwidth))
+    }
+
+    fn start_primary(&self, location: &Path, range: &Range<u64>) -> Option<PrimaryGet> {
+        if self.network.straggler.is_none() && self.network.tail_delay.is_none() {
+            return None;
+        }
+        let mut primaries = self
+            .primaries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Even a normal request can lose a race. A retry for the full range or
+        // its suffix uses a healthy replica and must not advance the schedule.
+        let key = (location.clone(), range.clone());
+        if let Some(piece) = self.network.piece_bytes
+            && let Some(start) = range.start.checked_sub(piece.get() as u64)
+            && primaries
+                .active
+                .contains(&(location.clone(), start..range.end))
+        {
+            return None;
+        }
+        if !primaries.active.insert(key.clone()) {
+            return None;
+        }
+        primaries.count += 1;
+        Some(PrimaryGet {
+            primaries: Arc::clone(&self.primaries),
+            key,
+            number: primaries.count,
+        })
     }
 
     fn body_stream(&self, bytes: Bytes) -> BoxStream<'static, object_store::Result<Bytes>> {
@@ -228,47 +259,38 @@ impl ObjectStore for SimulatedStore {
             result.extensions.clone(),
         );
         // A HEAD's answer has no body: it takes no turn on the link.
-        let mut _straggler_guard = None;
-        let (bytes, arrival) = if head {
-            (Bytes::new(), issued + self.network.first_byte)
+        let body = if head {
+            self.arrive_at(issued + self.network.first_byte).await;
+            self.body_stream(Bytes::new())
         } else {
-            let bytes = result.bytes().await?;
-            let is_hedged_retry = self.network.has_stragglers() && {
-                let active = self
-                    .in_flight_stragglers
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                active.contains(&(location.clone(), range.clone()))
-            };
-            let extra = if is_hedged_retry {
-                Duration::ZERO
+            let mut bytes = result.bytes().await?;
+            let arrival = self.arrival(issued, bytes.len() as u64);
+            let primary = self.start_primary(location, &range);
+            let (extra, stalls) = primary.as_ref().map_or((Duration::ZERO, false), |get| {
+                self.network.extra_delay(get.number)
+            });
+            if stalls
+                && let Some(piece) = self.network.piece_bytes
+                && bytes.len() > piece.get()
+            {
+                self.arrive_at(arrival).await;
+                let first = bytes.split_to(piece.get());
+                let rest = self.body_stream(bytes);
+                let resume = async move {
+                    tokio::time::sleep(extra).await;
+                    drop(primary);
+                    rest
+                };
+                stream::once(ready(Ok(first)))
+                    .chain(stream::once(resume).flatten())
+                    .boxed()
             } else {
-                let request_number = self.get_requests.fetch_add(1, Ordering::Relaxed) + 1;
-                let (delay, is_straggler) = self.network.extra_delay(request_number);
-                if is_straggler {
-                    let key = (location.clone(), range.clone());
-                    let inserted = self
-                        .in_flight_stragglers
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(key.clone());
-                    if inserted {
-                        _straggler_guard = Some(InFlightStragglerGuard {
-                            store: self,
-                            key: Some(key),
-                        });
-                    }
-                }
-                delay
-            };
-            // Remote server straggler stalls delay delivery without holding the NIC link.
-            let arrival = self.arrival(issued, bytes.len() as u64) + extra;
-            (bytes, arrival)
+                self.arrive_at(arrival + extra).await;
+                self.body_stream(bytes)
+            }
         };
-        self.arrive_at(arrival).await;
-        drop(_straggler_guard);
         Ok(GetResult {
-            payload: GetResultPayload::Stream(self.body_stream(bytes)),
+            payload: GetResultPayload::Stream(body),
             meta,
             range,
             attributes,
@@ -494,6 +516,48 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn piece_stall_allows_a_suffix_retry_and_releases_on_cancellation() {
+        let piece = MB / 10;
+        let store = two_objects_with(|network| {
+            network
+                .with_piece_bytes(NonZeroUsize::new(piece as usize).unwrap())
+                .with_straggler_every(NonZeroU64::MIN, Duration::from_millis(50))
+        })
+        .await;
+        let path = Path::from("a");
+        let request = GetOptions::new().with_range(Some(0..2 * piece));
+        let start = Instant::now();
+        let mut body = store
+            .get_opts(&path, request.clone())
+            .await
+            .unwrap()
+            .into_stream();
+        assert_eq!(body.next().await.unwrap().unwrap().len() as u64, piece);
+        assert_eq!(start.elapsed(), Duration::from_millis(12));
+
+        // Every primary stalls. Only the suffix retry can finish within 11 ms.
+        let suffix = store.get_range(&path, piece..2 * piece);
+        tokio::select! {
+            _ = body.next() => panic!("the stalled body beat its retry"),
+            result = suffix => assert_eq!(result.unwrap().len() as u64, piece),
+        }
+        assert_eq!(start.elapsed(), Duration::from_millis(23));
+        drop(body);
+
+        // The next request for the same range must stall again.
+        let start = Instant::now();
+        let bytes = store
+            .get_opts(&path, request)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.len() as u64, 2 * piece);
+        assert_eq!(start.elapsed(), Duration::from_millis(62));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn hedged_retry_of_in_flight_straggler_hits_healthy_replica_without_shifting_cadence() {
         let store = two_objects_with(|network| {
             network
@@ -526,11 +590,15 @@ mod tests {
         assert_eq!(primary_elapsed, Duration::from_millis(61));
         assert_eq!(hedged_elapsed, Duration::from_millis(11));
 
+        // A retry on a tail delay must also preserve the cadence.
         let start3 = Instant::now();
-        store
-            .get_range(&path, 2 * MB..(2 * MB + MB / 10))
-            .await
-            .unwrap();
+        let range = 2 * MB..(2 * MB + MB / 10);
+        let (third, retry) = tokio::join!(
+            biased;
+            store.get_range(&path, range.clone()),
+            store.get_range(&path, range),
+        );
+        assert_eq!(third.unwrap(), retry.unwrap());
         assert_eq!(start3.elapsed(), Duration::from_millis(15));
 
         let start4 = Instant::now();

@@ -13,7 +13,12 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from inventory import SCHEMA_V1_RETIRED_IDS, SCHEMA_V2_RETIRED_IDS, WORKLOAD_SCHEMA_VERSION
+from inventory import (
+    EXPECTED_MICRO_IDS_BY_BENCH,
+    SCHEMA_V1_RETIRED_IDS,
+    SCHEMA_V2_RETIRED_IDS,
+    WORKLOAD_SCHEMA_VERSION,
+)
 
 
 def find_executable(target_dir: Path, name: str, is_bench: bool = False) -> Path:
@@ -77,35 +82,40 @@ def binary_list_text(exe: Path) -> str | None:
         return None
 
 
+# Each row caps the version if the binary lacks all markers in that row.
+_SCHEMA_MARKERS = (
+    (1, "cold_reads", ("--read-bytes",)),
+    (1, "cache_paths", ("known_files_lookup_64k",)),
+    (1, "shared_reads", ("client_reads_warm_disk",)),
+    (3, "cache_paths", ("full_pool_try_read_memory_hit",)),
+    (4, "tier_workload", ("clock-hot-scan",)),
+    (4, "cache_paths", ("known_files_open_64k",)),
+    (4, "shared_reads", ("client_reads_cold_staged",)),
+    (5, "cache_paths", ("clock_evict", "object_store_get_stream_warm_33m")),
+)
+
+
 def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]) -> int:
     """Detect the workload schema version of prebuilt historical binaries in `target_dir`."""
-    if any(rec["id"] in SCHEMA_V1_RETIRED_IDS for rec in records):
-        return 1
-    with contextlib.suppress(FileNotFoundError):
-        cold_help = binary_help_text(find_executable(target_dir, "cold_reads"))
-        if cold_help is not None and "--read-bytes" not in cold_help:
-            return 1
     version = WORKLOAD_SCHEMA_VERSION
-    with contextlib.suppress(FileNotFoundError):
-        tier_help = binary_help_text(find_executable(target_dir, "tier_workload"))
-        if tier_help is not None and "clock-hot-scan" not in tier_help:
-            version = 4
-    for bench_name, v2_marker, v5_marker in (
-        ("cache_paths", "known_files_lookup_64k", "known_files_open_64k"),
-        ("shared_reads", "client_reads_warm_disk", "client_reads_cold_staged"),
-    ):
-        with contextlib.suppress(FileNotFoundError):
-            listing = binary_list_text(find_executable(target_dir, bench_name, is_bench=True))
-            if listing is None:
-                continue
-            if v2_marker not in listing:
-                return 1
-            if v5_marker not in listing:
-                version = min(version, 4)
-            if bench_name == "cache_paths" and "full_pool_try_read_memory_hit" not in listing:
-                version = 3
-    if any(rec["id"] in SCHEMA_V2_RETIRED_IDS for rec in records):
-        return 2
+    for cap, retired in ((1, SCHEMA_V1_RETIRED_IDS), (2, SCHEMA_V2_RETIRED_IDS)):
+        if any(rec["id"] in retired for rec in records):
+            version = min(version, cap)
+
+    outputs: dict[str, str | None] = {}
+    for cap, name, markers in _SCHEMA_MARKERS:
+        if cap >= version:
+            continue
+        if name not in outputs:
+            is_bench = name in EXPECTED_MICRO_IDS_BY_BENCH
+            probe = binary_list_text if is_bench else binary_help_text
+            try:
+                outputs[name] = probe(find_executable(target_dir, name, is_bench=is_bench))
+            except FileNotFoundError:
+                outputs[name] = None
+        output = outputs[name]
+        if output is not None and not any(marker in output for marker in markers):
+            version = min(version, cap)
     return version
 
 

@@ -7,9 +7,6 @@ from dataclasses import dataclass
 from typing import Any
 
 
-WORKLOAD_SCHEMA_VERSION = 5
-
-
 @dataclass(frozen=True)
 class MetricSpec:
     unit: str
@@ -166,8 +163,23 @@ SCHEMA_V5_SHARED_READS = frozenset({
 SCHEMA_V5_WORKLOADS = frozenset({"workloads/clock_hot_scan/gb_per_s"})
 SCHEMA_V5_ADDED_IDS = SCHEMA_V5_CACHE_PATHS | SCHEMA_V5_SHARED_READS | SCHEMA_V5_WORKLOADS
 
+SCHEMA_V6_ADDED_IDS = frozenset({
+    "micro/cache_paths/clock_evict/sparse",
+    "micro/cache_paths/clock_evict/dense",
+    "micro/cache_paths/object_store_get_stream_warm_33m",
+})
+
+SCHEMA_ADDED_BY_VERSION: dict[int, frozenset[str]] = {
+    2: SCHEMA_V2_ADDED_IDS,
+    3: SCHEMA_V3_ADDED_IDS,
+    4: SCHEMA_V4_ADDED_IDS,
+    5: SCHEMA_V5_ADDED_IDS,
+    6: SCHEMA_V6_ADDED_IDS,
+}
+WORKLOAD_SCHEMA_VERSION = max(SCHEMA_ADDED_BY_VERSION)
+
 EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
-    "cache_paths": SCHEMA_V4_ADDED_IDS | SCHEMA_V5_CACHE_PATHS | frozenset(
+    "cache_paths": SCHEMA_V4_ADDED_IDS | SCHEMA_V5_CACHE_PATHS | SCHEMA_V6_ADDED_IDS | frozenset(
         f"micro/cache_paths/{suffix}"
         for suffix in (
             "cold_point_read_bypass/4096",
@@ -318,16 +330,11 @@ def validate_suite_completeness(
         )
     skipped_targets = set(raw_skipped or ()) if allow_missing else set()
 
-    exempt_ids: set[str] = set()
-    if not ignore_allow_missing:
-        if schema_version < 2:
-            exempt_ids.update(SCHEMA_V2_ADDED_IDS)
-        if schema_version < 3:
-            exempt_ids.update(SCHEMA_V3_ADDED_IDS)
-        if schema_version < 4:
-            exempt_ids.update(SCHEMA_V4_ADDED_IDS)
-        if schema_version < 5:
-            exempt_ids.update(SCHEMA_V5_ADDED_IDS)
+    exempt_ids = {
+        rec_id for ver, added in SCHEMA_ADDED_BY_VERSION.items()
+        if not ignore_allow_missing and ver > schema_version
+        for rec_id in added
+    }
 
     expected_suites = set(VALID_SUITES) if suite == "all" else {suite}
     if "micro/cache_paths" in skipped_targets and "micro/shared_reads" in skipped_targets:
