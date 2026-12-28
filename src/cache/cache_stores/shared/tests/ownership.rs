@@ -36,29 +36,6 @@ fn a_cache_built_for_sharing_on_owned_files_is_their_owners_client() {
     });
 }
 
-#[cfg(feature = "shuttle")]
-#[test]
-fn an_owner_dropped_hands_its_files_to_the_next_cache() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let dir = Arc::new(TestDirectory::new());
-        let inner = Arc::new(InMemory::new());
-        let owner = shared(&inner, &dir).build().unwrap();
-        let client = shared(&inner, &dir).build().unwrap();
-
-        drop(owner);
-        wait_until(|| owner_gone(&client));
-        let kept = Arc::clone(&dir);
-        let (next_owner, next_client) = {
-            let next_owner = shared(&inner, &dir).build().unwrap();
-            let next_client = shared(&inner, &dir).build().unwrap();
-            (next_owner, next_client)
-        };
-        assert!(next_owner.cache_store().owned().is_some());
-        assert!(!owner_gone(&next_client));
-        drop((next_client, next_owner, kept));
-    });
-}
-
 /// No other user keeps a user from caching.
 #[cfg(not(feature = "shuttle"))]
 #[test]

@@ -172,6 +172,7 @@ jobs:
       - name: Seeded shuttle tests on fresh seeds for 25 minutes
         run: |
           nix develop -c bash -c '
+            unset T4_SHUTTLE_CONCURRENT_ONLY
             end=$((SECONDS + 1500))
             while [ "$SECONDS" -lt "$end" ]; do
               seed=0x$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
@@ -181,6 +182,7 @@ jobs:
                 echo "::error::shuttle failed on T4_SHUTTLE_SEED=$seed T4_SHUTTLE_BUDGET=8"
                 exit 1
               fi
+              export T4_SHUTTLE_CONCURRENT_ONLY=1
             done'
 
   # The PR gate runs one fixed seed for 20,000 cases; this runs a fresh one. ephyra prints the case

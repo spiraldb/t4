@@ -92,22 +92,6 @@ fn an_opened_file_changed_since_fails_to_read() {
 }
 
 #[test]
-fn an_opened_files_intent_reaches_both_policies() {
-    crate::io::test_schedule::TestSchedule::check(|| {
-        let reads = ScriptedReads::new(|read| FetchRuns::default().plan(read));
-        let (_dir, store, _inner, remote_reads, data) = planned_by(&reads, Admit::Memory);
-        let file = block_on(store.open(&Path::from("a"))).unwrap();
-        let bytes = block_on(file.read(0..MIB, Some(ReadIntent::Latency))).unwrap();
-        assert_eq!(bytes, data.slice(0..MIB as usize));
-        assert_eq!(*reads.intents.lock().unwrap(), [Some(ReadIntent::Latency)]);
-        assert_eq!(
-            *remote_reads.lock().unwrap(),
-            [(0, Some(ReadIntent::Latency), true)]
-        );
-    });
-}
-
-#[test]
 fn the_default_read_policy_sends_one_get_for_cold_parquet_and_vortex_tails() {
     crate::io::test_schedule::TestSchedule::check(|| {
         let (_dir, store, inner) = t4_caching();

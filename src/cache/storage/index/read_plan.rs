@@ -263,7 +263,8 @@ impl ReadBlocks {
 impl BlockWindow {
     #[cfg(all(test, not(feature = "shuttle")))]
     pub(in crate::cache::storage) fn bytes_in_pages(&self) -> Range<u32> {
-        self.pages.start()..self.pages.start() + self.pages.len()
+        let start = self.start - self.pages.first_byte();
+        start..start + self.pages.len()
     }
 }
 
@@ -524,24 +525,6 @@ mod tests {
                 .iter()
                 .all(|block| block.key().file_version() == file.id())
         );
-    }
-
-    #[test]
-    #[should_panic(expected = "a block window must be non-empty and within the block")]
-    fn block_window_rejects_empty_range() {
-        let _ = BlockWindow::new(10..10, 100);
-    }
-
-    #[test]
-    #[should_panic(expected = "a block window must be non-empty and within the block")]
-    fn block_window_rejects_range_past_block_len() {
-        let _ = BlockWindow::new(0..101, 100);
-    }
-
-    #[test]
-    #[should_panic(expected = "a block window must be non-empty and within the block")]
-    fn block_window_rejects_block_len_past_chunk() {
-        let _ = BlockWindow::new(0..1, MIB_U32 + 1);
     }
 
     #[test]

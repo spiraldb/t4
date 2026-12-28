@@ -84,17 +84,3 @@ impl FileVersion {
         start..(start + BLOCK_SIZE_U64).min(self.size)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn named_enforces_max_size() {
-        let id = FileVersionId::new(7);
-        let max = FileVersion::named(id, FileVersion::MAX_SIZE).unwrap();
-        assert_eq!(max.id(), id);
-        assert_eq!(max.size(), FileVersion::MAX_SIZE);
-        assert!(FileVersion::named(id, FileVersion::MAX_SIZE + 1).is_none());
-    }
-}

@@ -970,9 +970,8 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "a base names a path once")]
     fn restore_unique_panics_on_duplicate_key_in_overflow() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        crate::io::test_schedule::TestSchedule::once_panics("a base names a path once", || {
             let map = BoundedPathMap::new(NonZeroUsize::new(2).unwrap());
             let items: Vec<(&[u8], usize)> = vec![(b"dup", 1), (b"k1", 2), (b"dup", 3), (b"k2", 4)];
             map.restore_unique(items.into_iter());
@@ -981,9 +980,8 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "a base names a path once")]
     fn restore_unique_panics_on_duplicate_keys_within_overflow() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        crate::io::test_schedule::TestSchedule::once_panics("a base names a path once", || {
             let map = BoundedPathMap::new(NonZeroUsize::new(2).unwrap());
             let items: Vec<(&[u8], usize)> = vec![(b"dup", 1), (b"dup", 2), (b"k1", 3), (b"k2", 4)];
             map.restore_unique(items.into_iter());

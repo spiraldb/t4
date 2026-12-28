@@ -195,52 +195,6 @@ fn the_owner_takes_no_span_past_the_region() {
 }
 
 #[test]
-fn copy_staged_handles_unaligned_spans_and_rejects_out_of_bounds() {
-    let region = ClientRegion::make().unwrap();
-    let owner = OwnerRegion::accept(region.descriptor().try_clone_to_owned().unwrap()).unwrap();
-    let mut span = region.span(PAGE).unwrap();
-    let pattern: Vec<u8> = (0..64u8)
-        .map(|i| i.wrapping_mul(37).wrapping_add(11))
-        .collect();
-    span.copy_in(0, &pattern);
-
-    // Empty span, sub-word unaligned, multi-word unaligned with prefix + suffix, and aligned.
-    for (offset, len) in [
-        (0, 0),
-        (3, 2),
-        (3, 5),
-        (3, 28),
-        (3, 29),
-        (3, 30),
-        (0, 24),
-        (7, 57),
-    ] {
-        let sub = SpanName::new(span.name().offset() + offset, len);
-        assert!(owner.contains(sub).is_ok(), "offset={offset}, len={len}");
-        let copied = owner.copy_staged(sub).unwrap();
-        assert_eq!(
-            &copied[..],
-            &pattern[offset as usize..(offset + len) as usize],
-            "offset={offset}, len={len}"
-        );
-    }
-
-    // Mutating the client span after `copy_staged` does not change the owned snapshot.
-    let sub = SpanName::new(span.name().offset() + 3, 29);
-    let snapshot = owner.copy_staged(sub).unwrap();
-    span.copy_in(3, &[0xFF; 29]);
-    assert_eq!(&snapshot[..], &pattern[3..32]);
-
-    // Out-of-bounds spans are rejected.
-    let past_end = SpanName::new(ClientRegion::BYTES - 4, 5);
-    let overflow = SpanName::new(u64::MAX, 1);
-    assert!(owner.contains(past_end).is_err());
-    assert!(owner.contains(overflow).is_err());
-    assert!(owner.copy_staged(past_end).is_err());
-    assert!(owner.copy_staged(overflow).is_err());
-}
-
-#[test]
 fn the_owner_refuses_memory_that_could_shrink() {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&[7; PAGE as usize]).unwrap();

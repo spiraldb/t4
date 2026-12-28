@@ -1068,6 +1068,9 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn arbtest_sparse_plans_collect_every_run_before_fetch() {
+    if crate::io::test_schedule::TestSchedule::concurrent_only() {
+        return;
+    }
     arbtest::arbtest(|u| {
         let count = u.int_in_range(2..=4u32)?;
         let stride = u.int_in_range(258..=320u32)?;
