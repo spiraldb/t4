@@ -1274,19 +1274,16 @@ impl KnownFilesScaleFixture {
     }
 }
 
-impl RoundLifecycle for KnownFilesScaleFixture {}
-
 #[divan::bench(sample_size = SINGLE_BLOCK_SAMPLE_SIZE)]
 fn known_files_lookup_64k(bencher: Bencher) {
     let paths: Vec<Path> = (0..KNOWN_FILES_POPULATION)
         .map(|idx| Path::from(format!("index-scale/part-{idx:05}.parquet")))
         .collect();
-    let pool = FixturePool::pooled(4, || KnownFilesScaleFixture::new(&paths));
+    let fixture = KnownFilesScaleFixture::new(&paths);
     let cursor = AtomicUsize::new(0);
     bencher
         .with_inputs(|| {
-            let index = cursor.fetch_add(KNOWN_FILES_STRIDE, Ordering::Relaxed) % paths.len();
-            (pool.acquire(), &paths[index])
+            &paths[cursor.fetch_add(KNOWN_FILES_STRIDE, Ordering::Relaxed) % paths.len()]
         })
-        .bench_local_refs(|(lease, path)| lease.fixture().lookup(path));
+        .bench_local_refs(|path| fixture.lookup(path));
 }
