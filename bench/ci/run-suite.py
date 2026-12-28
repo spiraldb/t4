@@ -1758,6 +1758,28 @@ def cmd_run(args: argparse.Namespace) -> int:
                                 "T4_BENCH_ALLOW_BUFFERED_IO": "0",
                             },
                         )
+                    parsed = parse_divan_output(bench_name, stdout)
+                elif bench_name == "cache_paths" and "known_files_" in binary_list_text(exe):
+                    # Isolate 64K-path scale benchmarks into a second process so dropping 65,536
+                    # small `KnownFile`/`ObjectMeta` allocations does not fragment mimalloc's
+                    # small-object free lists across >48 4 KiB L1-DTLB pages before `object_store_*`.
+                    hot_stdout, _ = run_cmd(
+                        [str(exe), *divan_args, "--skip", "known_files_"],
+                        bench_cpus=bench_cpus,
+                        timeout_s=120,
+                        log_path=log_path,
+                        extra_env=BENCH_EXTRA_ENV,
+                    )
+                    scale_stdout, _ = run_cmd(
+                        [str(exe), *divan_args, "known_files_"],
+                        bench_cpus=bench_cpus,
+                        timeout_s=120,
+                        log_path=out_dir / f"divan-{bench_name}-known_files.log",
+                        extra_env=BENCH_EXTRA_ENV,
+                    )
+                    parsed = parse_divan_output(bench_name, hot_stdout) + parse_divan_output(
+                        bench_name, scale_stdout
+                    )
                 else:
                     stdout, _ = run_cmd(
                         [str(exe), *divan_args],
@@ -1766,7 +1788,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         log_path=log_path,
                         extra_env=BENCH_EXTRA_ENV,
                     )
-                parsed = parse_divan_output(bench_name, stdout)
+                    parsed = parse_divan_output(bench_name, stdout)
                 if not parsed:
                     raise RuntimeError(f"failed to parse any divan results from {bench_name}")
                 records.extend(parsed)
