@@ -600,11 +600,8 @@ fn large_get_fetches_only_the_next_window_until_eof_drop_or_overwrite() {
             object_store::Attribute::ContentType,
             "text/plain",
         )]);
-        // Distinct bytes identify each window without a per-byte generator.
-        let mut data = vec![7; (2 * WINDOW + 1) as usize];
-        data[WINDOW as usize..].fill(8);
-        data[2 * WINDOW as usize] = 9;
-        let data = Bytes::from(data);
+        // Each 1 MiB block starts at a different offset in the 251-byte pattern.
+        let pattern = file_bytes(2 * WINDOW + 1, 7);
         for (size, overwrite) in [
             (WINDOW - 1, false),
             (WINDOW, false),
@@ -625,7 +622,7 @@ fn large_get_fetches_only_the_next_window_until_eof_drop_or_overwrite() {
                 attributes: attributes.clone(),
                 ..Default::default()
             };
-            let bytes = data.slice(..size as usize);
+            let bytes = pattern.slice(..size as usize);
             block_on(inner.put_opts(&path, bytes.clone().into(), options)).unwrap();
             // LIST supplies an ETag but omits the attributes.
             let meta = block_on(store.list(None).try_next()).unwrap().unwrap();
@@ -641,6 +638,8 @@ fn large_get_fetches_only_the_next_window_until_eof_drop_or_overwrite() {
                 // The eager GET supplies the attributes along with the body.
                 assert_eq!(inner.take_asked(), [bounded(0..size)]);
                 assert_eq!(block_on(result.bytes()).unwrap(), bytes);
+                assert_eq!(get_range(&store, &path, 0..size), bytes);
+                assert!(inner.take_asked().is_empty());
                 continue;
             }
             assert_eq!(inner.take_asked(), [Asked::Head]);
@@ -649,7 +648,7 @@ fn large_get_fetches_only_the_next_window_until_eof_drop_or_overwrite() {
             assert_eq!(block_on(body.try_next()).unwrap().unwrap(), first);
             assert_eq!(inner.take_asked(), [bounded(0..WINDOW)]);
             if overwrite {
-                put(inner.as_ref(), &path, &Bytes::from_static(b"changed"));
+                put(inner.as_ref(), &path, &file_bytes(size, 9));
                 assert!(matches!(
                     block_on(body.try_next()),
                     Err(object_store::Error::Precondition { .. })

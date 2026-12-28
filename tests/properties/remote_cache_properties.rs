@@ -462,6 +462,39 @@ impl VersionedRemoteSource {
             .collect()
     }
 
+    #[cfg(unix)]
+    fn open_logged_cache(self: &Arc<Self>, dir: &tempfile::TempDir) -> RemoteCache {
+        RemoteCache::builder(self.clone())
+            .with_memory_capacity(2 * BLOCK_SIZE)
+            .with_disk_file(dir.path().join("cache"), 4 * BLOCK_SIZE)
+            .with_log_file(dir.path().join("log"))
+            .with_max_log_bytes(512)
+            .with_direct_io(false)
+            .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+            .build()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn get_count(&self) -> usize {
+        self.get_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(unix)]
+    async fn check_retired(&self, cache: &RemoteCache) {
+        for spec in self.retired() {
+            let old = cache.open(spec.path, spec.version, spec.content.size());
+            let before = self.get_count();
+            let bytes = old.read(0..1, None).await.unwrap();
+            assert_eq!(bytes.as_ref(), spec.content.bytes(0..1));
+            assert!(
+                self.get_count() > before,
+                "replayed a retired block for {}",
+                old.path()
+            );
+        }
+    }
+
     async fn yield_once() {
         let mut yielded = false;
         std::future::poll_fn(move |cx| {
@@ -885,18 +918,7 @@ impl RemoteHarness {
                                 disk_blocks,
                             )
                             .expect("reopening RemoteCache on disk + log files succeeds");
-                            for spec in source.retired() {
-                                let content = spec.content;
-                                let old = cache.open(spec.path, spec.version, content.size());
-                                let before =
-                                    source.get_count.load(std::sync::atomic::Ordering::Relaxed);
-                                let bytes = old.read(0..1, None).await.unwrap();
-                                assert_eq!(bytes.as_ref(), content.bytes(0..1));
-                                assert!(
-                                    source.get_count.load(std::sync::atomic::Ordering::Relaxed)
-                                        > before
-                                );
-                            }
+                            source.check_retired(&cache).await;
                             files = active_specs
                                 .iter()
                                 .map(|spec| {
@@ -977,30 +999,53 @@ fn immutable_cache_paths_survive_version_replacement_in_both_directions() {
 #[cfg(unix)]
 #[test]
 fn a_canceled_beta_fetch_preserves_alphas_replay_probe_with_the_same_tag() {
-    let source = VersionedRemoteSource::new(&[], vec![1]);
-    for path in ["alpha", "beta"] {
-        for tag in ["v1", "v2"] {
-            source.register(path.into(), Some(tag.into()), RemoteContent::new(1, 64));
+    block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let source = VersionedRemoteSource::new(&[], vec![1]);
+        let old = RemoteContent::new(1, 64);
+        let new = RemoteContent::new(2, 64);
+        for path in ["alpha", "beta"] {
+            source.register(path.into(), Some("v1".into()), old);
         }
-    }
-    assert_eq!(source.retired().len(), 2);
-    let cache = RemoteCache::builder(source.clone())
-        .with_memory_capacity(BLOCK_SIZE)
-        .build()
-        .unwrap();
-    let beta = cache.open("beta", Some("v1".into()), 64);
-    {
-        let mut read = pin!(beta.read(0..1, None));
-        assert!(
-            read.as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-    }
-    let pending = source.retired();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].path, "alpha");
-    assert_eq!(pending[0].version.as_deref(), Some("v1"));
+        let alpha = |cache: &RemoteCache| cache.open("alpha", Some("v1".into()), old.size());
+        {
+            let cache = source.open_logged_cache(&dir);
+            alpha(&cache).read(0..1, None).await.unwrap();
+            cache.shutdown().await.unwrap();
+        }
+        {
+            let cache = source.open_logged_cache(&dir);
+            // First prove that the log can supply alpha without a second GET.
+            let bytes = alpha(&cache).read(0..1, None).await.unwrap();
+            assert_eq!(bytes.as_ref(), old.bytes(0..1));
+            assert_eq!(source.get_count(), 1);
+            for path in ["alpha", "beta"] {
+                let version = Some("v2".to_owned());
+                source.register(path.into(), version.clone(), new);
+                let bytes = Bytes::from(new.bytes(0..new.size()));
+                cache.admit_committed(path, version, [bytes]).await;
+            }
+            assert_eq!(source.retired().len(), 2);
+            let beta = cache.open("beta", Some("v1".into()), old.size());
+            {
+                let mut read = pin!(beta.read(0..1, None));
+                assert!(
+                    read.as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            assert_eq!(source.get_count(), 2);
+            cache.shutdown().await.unwrap();
+        }
+        let cache = source.open_logged_cache(&dir);
+        let pending = source.retired();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].path, "alpha");
+        assert_eq!(pending[0].version.as_deref(), Some("v1"));
+        source.check_retired(&cache).await;
+        assert_eq!(source.get_count(), 3);
+    });
 }
 
 #[cfg(unix)]
@@ -1014,29 +1059,17 @@ fn metadata_only_commit_retires_a_logged_version_across_restart() {
             Some(String::new()),
             RemoteContent::new(42, 17),
         );
-        let open = || {
-            RemoteCache::builder(source.clone())
-                .with_memory_capacity(2 * BLOCK_SIZE)
-                .with_disk_file(dir.path().join("cache"), 4 * BLOCK_SIZE)
-                .with_log_file(dir.path().join("log"))
-                .with_max_log_bytes(512)
-                .with_direct_io(false)
-                .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
-                .build()
-                .unwrap()
-        };
-        let count = || source.get_count.load(std::sync::atomic::Ordering::Relaxed);
         let old = |cache: &RemoteCache| cache.open("alpha", Some(String::new()), 17);
         {
-            let cache = open();
+            let cache = source.open_logged_cache(&dir);
             old(&cache).read(0..17, None).await.unwrap();
             cache.shutdown().await.unwrap();
         }
         {
-            let cache = open();
+            let cache = source.open_logged_cache(&dir);
             let file = old(&cache);
             let expected = file.read(0..17, None).await.unwrap();
-            assert_eq!(count(), 1);
+            assert_eq!(source.get_count(), 1);
             assert_eq!(expected.as_ref(), ObjectContent::new(42, 17).whole_bytes());
             let pieces = RemoteContent::overflow_pieces();
             let new = cache
@@ -1046,9 +1079,9 @@ fn metadata_only_commit_retires_a_logged_version_across_restart() {
             assert!(file.try_read_memory(0..1).is_none());
             cache.shutdown().await.unwrap();
         }
-        let cache = open();
+        let cache = source.open_logged_cache(&dir);
         let bytes = old(&cache).read(0..17, None).await.unwrap();
-        assert_eq!(count(), 2);
+        assert_eq!(source.get_count(), 2);
         assert_eq!(bytes.as_ref(), ObjectContent::new(42, 17).whole_bytes());
     });
 }

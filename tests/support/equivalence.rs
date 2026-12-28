@@ -427,7 +427,14 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         }
     }
 
-    /// Replay local mutations and reads over one live owner and its socket client.
+    /// This replay compares one live owner and its socket client after each local mutation.
+    /// It skips these operations so both roles have one exact, deterministic result.
+    ///
+    /// - `PutBehind` and `DeleteBehind` can leave each role with a different stale version.
+    /// - `Copy` and `Rename` affect two paths. This replay checks one path per mutation.
+    /// - `List` and `OpenListedHint` depend on each role's metadata history.
+    /// - `GetAtOnce`, `RaceWriteAndObserve`, `GiveUp`, and `GiveUpWrite` depend on the schedule.
+    /// - `Restart` and `Kill` can change the owner.
     #[cfg(all(test, unix))]
     pub(super) async fn run_shared(scenario: &Scenario, operations: &[Op]) {
         let mut harness = Self::unbuilt(scenario);
