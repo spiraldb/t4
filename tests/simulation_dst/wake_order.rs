@@ -265,7 +265,13 @@ impl CrashReads {
         assert_eq!(self.failures.load(Ordering::Relaxed), 0);
         for (index, mut read) in live.into_iter().enumerate() {
             let mut cx = Context::from_waker(Waker::noop());
-            assert!(matches!(read.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+            let Poll::Ready(Err(error)) = read.as_mut().poll(&mut cx) else {
+                panic!("read {index} did not fail on the abort wake");
+            };
+            let error = error
+                .downcast::<io::Error>()
+                .expect("the remote store returns an I/O error");
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
             assert_eq!(self.failures.load(Ordering::Relaxed), index + 1);
         }
         assert_eq!(self.sim.run_until_idle(), 0);

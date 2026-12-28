@@ -98,7 +98,7 @@ impl RemoteStorage for ReferenceStore {
         }
         let key = (path.to_owned(), version.map(str::to_owned));
         let Some(data) = self.files.get(&key) else {
-            return Err("missing object".into());
+            return Err(io::Error::new(io::ErrorKind::NotFound, "missing object").into());
         };
         let slice = data.slice(range.start as usize..range.end as usize);
         Ok(Box::pin(stream::iter([Ok(slice)])))
