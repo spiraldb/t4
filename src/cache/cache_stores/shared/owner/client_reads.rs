@@ -16,7 +16,6 @@ use futures_util::future::{LocalBoxFuture, try_join};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use super::session_waker::SessionWaker;
-use crate::cache::BLOCK_SIZE_U64;
 use crate::cache::cache_stores::shared::protocol::{
     ClientFrame, FetchSpec, FrameReader, MAX_OPEN_READS, MOST_READ_BYTES, NextStep, OwnerFrame,
     OwnerRegion, SpanName,
@@ -797,7 +796,9 @@ impl<'c> ServedRead<'c> {
             .map(|blocks| LandingFetch::Landing(Box::new(blocks)))
             .collect();
         let mut all_committed = true;
-        while finish.is_none() || fetches.iter().any(LandingFetch::is_open) {
+        let mut open_fetches = fetches.len();
+        let mut scratch = Vec::new();
+        while finish.is_none() || open_fetches != 0 {
             let frame = self.next_frame().await;
             let landed = match frame {
                 ClientFrame::Land { fetch, bytes, .. } => match fetches.get_mut(fetch as usize) {
@@ -809,7 +810,9 @@ impl<'c> ServedRead<'c> {
                         _ if output.is_some_and(|output| output.overlaps(staged)) => {
                             Err("staged bytes: in the read's output")
                         }
-                        (Some(landing), Some(region)) => landing.land_staged(region, staged).await,
+                        (Some(landing), Some(region)) => {
+                            landing.land_staged(region, staged, &mut scratch).await
+                        }
                         (None, _) => Err("fetch number: of no fetch"),
                         (Some(_), None) => Err("staged bytes: in no region"),
                     }
@@ -817,6 +820,7 @@ impl<'c> ServedRead<'c> {
                 ClientFrame::Commit { call, fetch, .. } => match fetches.get_mut(fetch as usize) {
                     Some(landing) => match landing.commit().await {
                         Ok(committed) => {
+                            open_fetches -= 1;
                             all_committed &= committed;
                             let answer = if committed {
                                 OwnerFrame::Committed { call }
@@ -833,7 +837,7 @@ impl<'c> ServedRead<'c> {
                 ClientFrame::Abandon { fetch, .. } => match fetches.get_mut(fetch as usize) {
                     Some(landing) => {
                         all_committed = false;
-                        landing.abandon()
+                        landing.abandon().map(|()| open_fetches -= 1)
                     }
                     None => Err("fetch number: of no fetch"),
                 },
@@ -884,10 +888,6 @@ enum LandingFetch<'c> {
 }
 
 impl LandingFetch<'_> {
-    fn is_open(&self) -> bool {
-        !matches!(self, Self::Settled)
-    }
-
     async fn land(&mut self, bytes: impl Buf) -> std::result::Result<(), &'static str> {
         match self {
             Self::Landing(blocks) => {
@@ -901,15 +901,16 @@ impl LandingFetch<'_> {
         }
     }
 
-    /// Validates `staged` against `region` and remaining fetch length before copying, and
-    /// bounds transient snapshot allocations to at most `BLOCK_SIZE_U64` (1 MiB) per chunk.
+    /// Storage needs a stable slice for both the output and the tier.
+    /// Reuse one small snapshot across all staged pieces of the round.
     async fn land_staged(
         &mut self,
         region: &OwnerRegion,
         staged: SpanName,
+        scratch: &mut Vec<u8>,
     ) -> std::result::Result<(), &'static str> {
-        region
-            .ensure_unclaimed(staged)
+        let mut source = region
+            .borrow_staged(staged)
             .map_err(|_| "staged bytes: unusable span")?;
         let blocks = match self {
             Self::Landing(blocks) => blocks,
@@ -920,19 +921,11 @@ impl LandingFetch<'_> {
             *self = Self::Overflowed;
             return Ok(());
         }
-        let mut offset = staged.offset();
-        let mut left = staged.len();
-        while left > 0 {
-            let step = left.min(BLOCK_SIZE_U64);
-            let piece = region
-                .copy_staged(SpanName::new(offset, step))
-                .map_err(|_| "staged bytes: unusable span")?;
+        while let Some(piece) = source.copy_staged_into(scratch) {
             if blocks.land(piece).await.is_err() {
                 *self = Self::Overflowed;
                 return Ok(());
             }
-            offset += step;
-            left -= step;
         }
         Ok(())
     }

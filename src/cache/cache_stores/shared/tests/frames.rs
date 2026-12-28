@@ -22,9 +22,9 @@ fn frames_cross_a_socket_whole() {
         ];
         let sent = frames.clone();
         let sending = crate::io::sync::thread::spawn(move || {
-            let encoded: Vec<Vec<u8>> = sent.iter().map(ClientFrame::encode).collect();
-            one.send_all(&encoded[..2]).unwrap();
-            one.send_all(&encoded[2..]).unwrap();
+            let encoded = sent.map(ClientFrame::into_parts);
+            one.send_parts(&encoded[..2], 0).unwrap();
+            one.send_parts(&encoded[2..], 0).unwrap();
             one
         });
         for frame in frames {
@@ -270,4 +270,28 @@ fn take_gets_budget_matches_the_wire_at_the_late_race_boundary() {
         assert_eq!(fits, wire_body.len() as u64 <= ClientFrame::MAX_BODY_BYTES);
         assert_eq!(fits, expected_fits, "len={len}, lates={lates}");
     }
+}
+
+#[test]
+fn vectored_batches_resume_inside_headers_and_payloads() {
+    use std::io::Read;
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let frames: Vec<_> = (0..12)
+            .map(|call| OwnerFrame::Served {
+                call,
+                bytes: Some(Bytes::from(vec![call as u8; 61])),
+            })
+            .collect();
+        let wire: Vec<u8> = frames.iter().flat_map(OwnerFrame::encode).collect();
+        let parts: Vec<_> = frames.into_iter().map(OwnerFrame::into_parts).collect();
+        let len = parts[0].len();
+        let (one, other) = UnixStream::pair().unwrap();
+        let socket = FrameSocket::new(one).unwrap();
+        for offset in [0, 1, len - 62, len - 61, len - 60, len - 1, len] {
+            socket.send_parts(&parts, offset).unwrap();
+            let mut got = vec![0; wire.len() - offset];
+            (&other).read_exact(&mut got).unwrap();
+            assert_eq!(got, &wire[offset..]);
+        }
+    });
 }

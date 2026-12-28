@@ -1,4 +1,5 @@
 use super::*;
+use crate::cache::cache_stores::{CacheStoreFetch, StoreRound};
 
 #[cfg(not(feature = "shuttle"))]
 #[test]
@@ -73,7 +74,7 @@ fn slow_shared_fetch_survives_recheck_without_disconnecting() {
         if !streaming {
             block_on(get.land(Bytes::from(vec![1; MIB as usize]))).unwrap();
         }
-        block_on(get.finish()).unwrap();
+        block_on(get.finish_owned()).unwrap();
         assert!(block_on(planned.ended).is_ok());
     }
 }
@@ -122,7 +123,7 @@ fn inline_land_past_sender_cap_chunks_and_backpressures_without_disconnecting_si
     let mut fetch = planned.fetches.pop().unwrap();
 
     block_on(fetch.land(Bytes::from(vec![7; size as usize]))).unwrap();
-    block_on(fetch.finish()).unwrap();
+    block_on(fetch.finish_owned()).unwrap();
     match block_on(planned.ended).unwrap() {
         crate::cache::cache_stores::RoundEnd::Served(output) => {
             let served = output.into_bytes().unwrap();
@@ -145,7 +146,7 @@ fn inline_land_past_sender_cap_chunks_and_backpressures_without_disconnecting_si
 #[cfg(feature = "shuttle")]
 #[test]
 fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
-    use crate::cache::cache_stores::{ReadRound, RoundEnd};
+    use crate::cache::cache_stores::RoundEnd;
     use crate::cache::policy::TierSizes;
     use crate::cache::storage::{CacheFiles, ObjectCache};
     use crate::io::io_worker::IoWorker;
@@ -178,7 +179,7 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
             .unwrap(),
         );
         let start = |path, size| {
-            Box::new(
+            StoreRound::Client(
                 block_on(super::ClientRead::start(
                     connection.clone(),
                     path,
@@ -213,7 +214,7 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
             sent > 0 && sent < 64,
             "one staged tail frame, got {sent} bytes"
         );
-        block_on(fetch.finish()).unwrap();
+        block_on(fetch.finish_owned()).unwrap();
         let RoundEnd::Served(output) = block_on(round.ended).unwrap() else {
             panic!("slow read retried")
         };
@@ -224,7 +225,7 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
         assert!(tail.iter().all(|&b| b == 9));
         let mut fetch = other.fetches.pop().unwrap();
         block_on(fetch.land(Bytes::from_static(b"x"))).unwrap();
-        block_on(fetch.finish()).unwrap();
+        block_on(fetch.finish_owned()).unwrap();
         let RoundEnd::Served(output) = block_on(other.ended).unwrap() else {
             panic!("sibling retried")
         };
@@ -236,7 +237,7 @@ fn tiny_staged_pieces_preserve_sibling_reads_while_disk_landing_stalls() {
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
-    use crate::cache::cache_stores::{ReadRound, RoundEnd};
+    use crate::cache::cache_stores::RoundEnd;
 
     let dir = TestDirectory::new();
     let inner = Arc::new(InMemory::new());
@@ -278,7 +279,7 @@ fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
     ))
     .unwrap()
     .unwrap();
-    let second = block_on(Box::new(read).plan_gets()).unwrap();
+    let second = block_on(StoreRound::Client(read).plan_gets()).unwrap();
     assert!(second.fetches.is_empty());
     assert_eq!(owner.cache_store().owned().unwrap().waiting_reads(), 1);
     let before = waiting.socket_bytes().1;
@@ -291,7 +292,7 @@ fn a_shared_claim_outlives_the_waiting_clients_call_timeout() {
         std::thread::sleep(Duration::from_millis(5));
     }
     block_on(fetch.land(Bytes::from_static(b"x"))).unwrap();
-    block_on(fetch.finish()).unwrap();
+    block_on(fetch.finish_owned()).unwrap();
     for result in [first.ended, second.ended] {
         let RoundEnd::Served(output) = block_on(result).unwrap() else {
             panic!("claim retried")

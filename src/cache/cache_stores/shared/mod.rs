@@ -2,15 +2,13 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{OnceLock, PoisonError};
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
-
-use super::{InProcessCacheStore, ReadRound, TierSettings};
+use super::{InProcessCacheStore, StoreRound, TierSettings};
 use crate::cache::policy::{ReadIntent, ReadPolicy};
 use crate::cache::storage::ObjectCache;
 use crate::io::error::{Error, Result};
-use crate::io::io_task::TaskCompletion;
 #[cfg(feature = "object-store")]
 use crate::io::sync::Arc;
 use crate::io::sync::{Mutex, RwLock, thread};
@@ -30,7 +28,7 @@ mod spin_wait;
 pub use protocol::FuzzedFrame;
 
 use client::ClientRead;
-pub(super) use client::OwnerConnection;
+pub(super) use client::{ClientFetch, ClientOutput, ClientRound, OwnerConnection};
 use owner::OwnerListener;
 
 pub(in crate::cache) struct SharedCacheStore {
@@ -54,7 +52,7 @@ struct HandoffWait(std::sync::Arc<Mutex<HandoffWaiters>>);
 #[derive(Default)]
 struct HandoffWaiters {
     done: bool,
-    waiters: Vec<std::sync::Arc<TaskCompletion<()>>>,
+    waiters: Vec<Option<Waker>>,
 }
 
 struct HandoffSignal(HandoffWait);
@@ -73,36 +71,55 @@ impl Drop for HandoffSignal {
             state.done = true;
             std::mem::take(&mut state.waiters)
         };
-        for waiter in waiters {
-            waiter.complete(Ok(()));
+        for waiter in waiters.into_iter().flatten() {
+            crate::io::sync::catch_foreign_unwind(|| waiter.wake());
         }
     }
 }
 
 impl HandoffWait {
     async fn wait(&self) {
-        struct CancelOnDrop<'a>(Option<&'a TaskCompletion<()>>);
+        struct Registration<'a> {
+            wait: &'a HandoffWait,
+            slot: Option<usize>,
+        }
 
-        impl Drop for CancelOnDrop<'_> {
+        impl Drop for Registration<'_> {
             fn drop(&mut self) {
-                if let Some(completion) = self.0.take() {
-                    completion.cancel();
+                if let Some(index) = self.slot {
+                    let mut state = self.wait.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !state.done {
+                        let old = state.waiters[index].take();
+                        drop(state);
+                        drop(old);
+                    }
                 }
             }
         }
 
-        let completion = {
+        let mut registration = Registration {
+            wait: self,
+            slot: None,
+        };
+        std::future::poll_fn(|cx| {
+            let waker = cx.waker().clone();
             let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             if state.done {
-                return;
+                return Poll::Ready(());
             }
-            let completion = std::sync::Arc::new(TaskCompletion::new());
-            state.waiters.push(std::sync::Arc::clone(&completion));
-            completion
-        };
-        let mut cancel = CancelOnDrop(Some(&completion));
-        let _ = std::future::poll_fn(|cx| completion.poll_result(cx)).await;
-        cancel.0 = None;
+            let slots = &mut state.waiters;
+            let index = *registration.slot.get_or_insert_with(|| {
+                slots.iter().position(Option::is_none).unwrap_or_else(|| {
+                    slots.push(None);
+                    slots.len() - 1
+                })
+            });
+            let old = slots[index].replace(waker);
+            drop(state);
+            drop(old);
+            Poll::Pending
+        })
+        .await;
     }
 }
 
@@ -412,7 +429,7 @@ impl CacheRole {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             #[cfg(feature = "object-store")]
-            ret.flush_to_local(store);
+            ret.flush_to_local(store.local_cache());
             // Replay can outlast the store. Hold `state` through `owned.set` so `Drop`
             // cannot close the role after the listener binds.
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -701,12 +718,12 @@ impl ClientRetirements {
         }
     }
 
-    fn flush_to_local(&self, store: &InProcessCacheStore) {
+    fn flush_to_local(&self, cache: &ObjectCache) {
         if self.overflowed_at_gen.is_some() {
-            store.local_cache().forget_all_paths();
+            cache.forget_all_paths();
         } else {
             for (path, (_, scope)) in &self.paths {
-                store.local_cache().forget_path(path, scope.as_ref());
+                cache.forget_path(path, scope.as_ref());
             }
         }
     }
@@ -727,7 +744,7 @@ impl SharedCacheStore {
             .map(InProcessCacheStore::local_cache)
     }
 
-    pub(super) fn start_read<'s>(
+    pub(super) async fn start_read<'s>(
         &'s self,
         path: &'s [u8],
         e_tag: &'s str,
@@ -735,25 +752,16 @@ impl SharedCacheStore {
         range: Range<u64>,
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
-    ) -> BoxFuture<'s, Result<Option<Box<dyn ReadRound<'s> + 's>>>> {
-        if let Some(store) = self.role.local_store() {
-            return store.start_read(path, e_tag, size, range, intent, reads);
-        }
-        Box::pin(async move {
-            match self.role.server(Probe::Read).await {
-                Server::Owned(store) => {
-                    store
-                        .start_read(path, e_tag, size, range, intent, reads)
-                        .await
-                }
-                Server::Owner(owner) => {
-                    let round =
-                        ClientRead::start(owner, path, e_tag, size, range, intent, reads).await?;
-                    Ok(round.map(<dyn ReadRound>::boxed))
-                }
-                Server::NoOwner => Ok(None),
+    ) -> Result<Option<StoreRound<'s>>> {
+        match self.role.server(Probe::Read).await {
+            Server::Owned(store) => store.start_read(path, e_tag, size, range, intent, reads),
+            Server::Owner(owner) => {
+                let round =
+                    ClientRead::start(owner, path, e_tag, size, range, intent, reads).await?;
+                Ok(round.map(StoreRound::Client))
             }
-        })
+            Server::NoOwner => Ok(None),
+        }
     }
 
     #[cfg(feature = "object-store")]
