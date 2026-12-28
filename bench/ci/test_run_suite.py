@@ -34,9 +34,15 @@ import inventory
 import nvme
 import parsers
 import runner
+import workflow_policy
 
 RUN_SUITE_PATH = CI_DIR / "run-suite.py"
 SETUP_METAL_PATH = CI_DIR / "setup-metal.sh"
+# A full checkout must fail if the baseline directory disappears.
+requires_baselines = unittest.skipUnless(
+    (CI_DIR.parent / "baselines").is_dir() or (CI_DIR.parent.parent / "Cargo.toml").is_file(),
+    "requires benchmark baselines",
+)
 
 # Exact v1 (fe898a0) expected ID sets preserved independently from run-suite.py so accidental
 # deletions or unreviewed retirements cannot slip past self-referential test fixtures.
@@ -298,10 +304,10 @@ def make_fe898a0_records(*, include_competitors: bool = False) -> list[dict[str,
     for tag in tags:
         records.append(rec(f"nvme/cold_reads/{tag}/throughput", 10.0))
         records.append(rec(f"nvme/cold_reads/{tag}/p99_us", 10.0))
-    for case_name in ("64m-files", "1m-files", "64m-churn"):
-        records.append(rec(f"nvme/disk_restart/{case_name}/build_ms", 10.0))
-        records.append(rec(f"nvme/disk_restart/{case_name}/log_replay_ms", 10.0))
-        records.append(rec(f"nvme/disk_restart/{case_name}/drop_ms", 1.2))
+    for case_name, blocks, file_blocks in (("64m-files", 8192, 64), ("1m-files", 2048, 1), ("64m-churn", 4096, 64)):
+        geometry = {"blocks": blocks, "file_blocks": file_blocks}
+        for metric, value in (("build_ms", 10.0), ("log_replay_ms", 10.0), ("drop_ms", 1.2)):
+            records.append(rec(f"nvme/disk_restart/{case_name}/{metric}", value, details=geometry))
     return records
 
 
@@ -425,6 +431,12 @@ print("╰─ known_files_lookup_64k")
                 path.write_text(json.dumps([{**row, key: 1}]))
                 with self.assertRaisesRegex(ValueError, "zero source"):
                     parsers.parse_tier_workload_json(path)
+
+            for key in ("ops", "asked_bytes"):
+                for value in (0, -1, False, 0.5):
+                    with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                        path.write_text(json.dumps([row | {key: value}]))
+                        parsers.parse_tier_workload_json(path)
 
     def test_independent_expected_sets_match_current_schema(self) -> None:
         self.assertEqual(inventory.WORKLOAD_SCHEMA_VERSION, 5)
@@ -702,7 +714,7 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                     parsers.parse_cold_reads_csv(bad, inventory.ColdReadCase("t4", "t4", 8, 4, 1))
 
     def test_compaction_requires_measured_disk_replay(self) -> None:
-        row = wl_row("compaction_lazy_path_churn", durable_gb_per_s=1.5, shutdown_ms=1.0, resident_paths=16)
+        row = wl_row("compaction_lazy_path_churn", durable_gb_per_s=1.5, shutdown_ms=1.0, resident_paths=32)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "wl.json"
             path.write_text(json.dumps([row]), encoding="utf-8")
@@ -718,6 +730,13 @@ class TestCsvAndJsonParsers(unittest.TestCase):
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     path.write_text(json.dumps([row | invalid]), encoding="utf-8")
                     parsers.parse_tier_workload_json(path)
+
+            for smoke, floor in ((True, 8), (False, 32)):
+                path.write_text(json.dumps([row | {"resident_paths": floor}]))
+                parsers.parse_tier_workload_json(path, smoke=smoke)
+                path.write_text(json.dumps([row | {"resident_paths": floor - 1}]))
+                with self.assertRaisesRegex(ValueError, "resident_paths"):
+                    parsers.parse_tier_workload_json(path, smoke=smoke)
 
     def test_tier_workload_json_parses_durability_straggler_p99_and_validates_fields(self) -> None:
         payload = [
@@ -849,14 +868,14 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
 
         base = [
             rec("micro/cache_paths/try_read_memory_miss", 28.32),
-            rec("nvme/disk_restart/64m-churn/build_ms", 1.22),
+            rec("nvme/disk_restart/64m-churn/build_ms", 1.22, details={"blocks": 65536, "file_blocks": 64}),
             rec("nvme/cold_reads/t4/cpu_s_per_gb", 0.020),
             rec("nvme/cold_reads/t4/throughput", 10.0),
         ]
         # Sub-floor shifts (+3.68 ns < 5 ns, +0.20 ms < 0.25 ms, +0.0022 s/GB < 0.003 s/GB) stay neutral.
         head_sub = [
             rec("micro/cache_paths/try_read_memory_miss", 32.0),
-            rec("nvme/disk_restart/64m-churn/build_ms", 1.42),
+            rec("nvme/disk_restart/64m-churn/build_ms", 1.42, details={"blocks": 65536, "file_blocks": 64}),
             rec("nvme/cold_reads/t4/cpu_s_per_gb", 0.0222),
             rec("nvme/cold_reads/t4/throughput", 10.0),
         ]
@@ -1058,6 +1077,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(rc_unapproved, 1)
         self.assertEqual(summary_unapproved["missing"], 1)
 
+    @requires_baselines
     def test_checked_in_v0_3_2_and_ababf10_baselines_compare_cleanly_against_v2_head(self) -> None:
         v2_comp_head = make_results_payload(
             "0400000000",
@@ -1081,11 +1101,8 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             self.assertEqual(summary["rescaled"], expected_rescaled, msg=name)
             self.assertGreater(summary["gated_compared"], 0, msg=name)
 
-    def test_rescaled_disk_restart_geometry_against_saved_baselines_and_matching_gates(self) -> None:
-        # (a) Synthetic post-scaling full-suite payload built from the actual checked-in baselines
-        # with 4x-8x scaled `disk_restart` block counts and durations: `disk_restart` rows are
-        # marked `rescaled` (`regressions == 0`), while all compatible micro/workloads/cold_reads
-        # metrics remain strictly gated.
+    @requires_baselines
+    def test_rescaled_disk_restart_geometry_against_saved_baselines(self) -> None:
         template_records = make_full_v2_records(suite="all", include_competitors=True)
         for name, expected_rescaled in (
             ("c781563-v0.3.2.json", 2),
@@ -1148,8 +1165,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             reg_summary, _ = compare.compare_payloads(base_payload, reg_head)
             self.assertEqual(reg_summary["regressions"], 1, msg=name)
 
-        # (b) Matching `(blocks, file_blocks)` `disk_restart` rows remain strictly gated and fail
-        # on >= 10% (>= 0.25 ms floor) regression; differing `file_blocks` marks `rescaled`.
+    def test_disk_restart_gates_for_equal_and_rescaled_geometry(self) -> None:
         same_geom = {"blocks": 32768, "file_blocks": 64}
         rc_same, sum_same, _ = run_cli_compare(
             [rec("nvme/disk_restart/64m-files/build_ms", 12.0, details=same_geom)],
@@ -1161,8 +1177,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(sum_same["rescaled"], 0)
         self.assertEqual(sum_same["comparisons"][0]["status"], "regression")
 
-        # (c) A payload with ONLY rescaled `disk_restart` rows and 0 other gated comparisons
-        # fails `--fail-on-regression` closed because `gated_compared == 0`.
+        # A run with only rescaled rows lacks a gated comparison.
         rc_only_rescaled, sum_only_rescaled, md_only_rescaled = run_cli_compare(
             [rec("nvme/disk_restart/64m-files/build_ms", 4.47, details={"blocks": 8192, "file_blocks": 64})],
             [rec("nvme/disk_restart/64m-files/build_ms", 16.2, details={"blocks": 32768, "file_blocks": 64})],
@@ -1341,6 +1356,74 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nvme_backed"):
             compare.compare_payloads(anchor_p, head_p, paired_base_payload=bad_paired)
 
+    def test_nvme_is_mandatory_and_legacy_affinity_is_optional(self) -> None:
+        rows = [rec("micro/cache_paths/warm_ram_read/4096")]
+        legacy = make_results_payload("anchor", rows)
+        current = make_results_payload("head", rows, taskset_applied=True)
+        compare.compare_payloads(legacy, current, paired_base_payload=current)
+        for key in ("nvme_backed", "taskset_applied"):
+            for value in (False, 1, "true", None):
+                bad = make_results_payload("bad", rows, **{key: value})
+                if key == "nvme_backed" and value is None:
+                    del bad["system"][key]
+                for base, head, paired in ((bad, current, None), (current, bad, None),
+                                           (legacy, current, bad), (current, legacy, bad)):
+                    with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                        compare.compare_payloads(base, head, paired_base_payload=paired)
+
+    def test_invalid_restart_geometry_cannot_excuse_drift(self) -> None:
+        rid = "nvme/disk_restart/64m-files/build_ms"
+        geometry = {"blocks": 65536, "file_blocks": 64, "cache_files": 3}
+        anchor, head = rec(rid, 10, details=geometry), rec(rid, 12, details=geometry)
+        malformed = [rec(rid, 12), dict(head, details=None), dict(head, details=[]), dict(head, details={})]
+        for key in geometry:
+            if key != "cache_files":
+                malformed.append(rec(rid, 12, details={k: v for k, v in geometry.items() if k != key}))
+            for bad in (True, None, str(geometry[key]), float(geometry[key])):
+                malformed.append(rec(rid, 12, details=geometry | {key: bad}))
+        for row in malformed:
+            with self.subTest(row=row):
+                with self.assertRaisesRegex(ValueError, "disk_restart"):
+                    run_cli_compare([anchor], [head], monotonic_base_records=[row])
+                with self.assertRaisesRegex(ValueError, "disk_restart"):
+                    run_cli_compare([row], [head])
+                with self.assertRaisesRegex(ValueError, "disk_restart"):
+                    run_cli_compare([anchor], [row])
+
+    def test_rescaled_restart_geometry_on_each_pair(self) -> None:
+        rid = "nvme/disk_restart/64m-files/build_ms"
+        legacy = {"blocks": 65536, "file_blocks": 64}
+        geometry = legacy | {"cache_files": 3}
+        anchor, head = rec(rid, 10, details=geometry), rec(rid, 12, details=geometry)
+        for key in geometry:
+            paired = rec(rid, 12, details=geometry | {key: 1})
+            _, summary, _ = run_cli_compare([anchor], [paired])
+            self.assertEqual(summary["rescaled"], 1)
+            self.assertIn(key, summary["comparisons"][0]["geometry_note"])
+            for a, h in ((anchor, head), (dict(anchor, details=legacy), head), (anchor, dict(head, details=legacy))):
+                with self.subTest(key=key, anchor=a, head=h):
+                    _, summary, _ = run_cli_compare([a], [h], monotonic_base_records=[paired])
+                    self.assertEqual(summary["regressions"], 1)
+        _, summary, _ = run_cli_compare([anchor], [head], monotonic_base_records=[dict(head, details=legacy)])
+        self.assertEqual(summary["preexisting_drift"], 1)
+
+    def test_drift_uses_the_anchor_comparison_statistic(self) -> None:
+        rid = "micro/cache_paths/warm_ram_read/4096"
+        anchor = rec(rid, 100, metric="median_ns")
+        head = rec(rid, 150, metric="mean_ns", details={"median_ns": 120})
+        for paired, expected in (
+            (rec(rid, 150, metric="mean_ns"), "regression"),
+            (rec(rid, 150, metric="mean_ns", details={"median_ns": 100}), "regression"),
+            (rec(rid, 150, metric="mean_ns", details={"median_ns": 120}), "preexisting_drift"),
+            (rec(rid, 120, metric="p50_ns"), "regression"),
+            (rec(rid, 120, unit="ms"), "regression"),
+            (rec(rid, 120, higher_is_better=True), "regression"),
+            (rec(rid, 120, include_metric=False), "regression"),
+        ):
+            with self.subTest(paired=paired):
+                _, result, _ = run_cli_compare([anchor], [head], monotonic_base_records=[paired])
+                self.assertEqual(result["comparisons"][0]["status"], expected)
+
 
 class TestSuiteRunnerAndHostPrep(unittest.TestCase):
     FAKE_COLD = f"""\
@@ -1401,6 +1484,46 @@ out.write_text(
 )
 """
 
+    def test_non_listing_cache_paths_runs_once_without_taskset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_executable(root / "bench-cache_paths", f"""#!{sys.executable}
+import sys
+if "--list" in sys.argv:
+    sys.exit(1)
+assert "known_files_" not in sys.argv
+print("cache_paths")
+print("╰─ lookup  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+""")
+            args = run_suite.build_parser().parse_args([
+                "run", "--target-dir", tmp, "--nvme-dirs", tmp, "--out-dir", tmp,
+                "--suite", "micro", "--smoke", "--allow-missing", "--keep-page-cache", "--bench-cpus", "0",
+            ])
+            with mock.patch.object(shutil, "which", return_value=None):
+                self.assertEqual(runner.cmd_run(args), 0)
+            result = json.loads((root / "results.json").read_text())
+            self.assertEqual([r["id"] for r in result["results"]], ["micro/cache_paths/lookup"])
+            self.assertIs(result["system"]["taskset_applied"], False)
+
+    def test_paired_retention_includes_preconditioning_on_each_filesystem(self) -> None:
+        for runs, minimum in ((2, 614), (3, 829)):
+            reserve = minimum - nvme.PRECONDITION_TEMP_GIB - nvme.EXTRA_RUN_KEEP_TEMP_GIB * runs
+            self.assertGreaterEqual(reserve, nvme.MIN_KEEP_TEMP_FREE_GIB)
+            args = run_suite.build_parser().parse_args([
+                "check-paired-retention", "--runs", str(runs), "--nvme-dirs", "/a:/b",
+                "--include-preconditioning",
+            ])
+            for difference, expected in ((-1, "false"), (0, "true")):
+                with self.subTest(runs=runs, difference=difference):
+                    usage = [mock.Mock(free=minimum << 30), mock.Mock(free=(minimum << 30) + difference)]
+                    with (
+                        mock.patch.object(shutil, "disk_usage", side_effect=usage),
+                        contextlib.redirect_stdout(io.StringIO()) as out,
+                    ):
+                        self.assertEqual(args.func(args), 0)
+                    self.assertEqual(out.getvalue().strip(), expected)
+
+    @mock.patch.object(shutil, "which", new=lambda name: "/bin/taskset" if name == "taskset" else None)
     def test_nvme_suite_runs_single_striped_qd1_and_legacy_v0_3_2_compat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1443,6 +1566,7 @@ out.write_text(
             ):
                 self.assertEqual(runner.cmd_run(args), 0)
             prep_mock.assert_called_once()
+            self.assertIs(json.loads((out_dir / "system.json").read_text())["taskset_applied"], True)
             cold_wraps = [cpus for exe, cpus in seen_wraps if exe == "cold_reads"]
             self.assertEqual(
                 cold_wraps,
@@ -1501,6 +1625,8 @@ out.write_text(
                     "--nvme-backed",
                     "--commit",
                     "c781563eca",
+                    "--bench-cpus",
+                    "2-79",
                 ]
             )
             with (
@@ -2023,7 +2149,7 @@ for idx, n in enumerate(names):
                     runner.cmd_run(head_args)
             binaries.binary_list_text.cache_clear()
 
-    def test_storage_profile_observability_and_workflows_jq_filters(self) -> None:
+    def test_storage_profile_observability(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sysfs, procfs = root / "sys", root / "proc"
@@ -2113,61 +2239,114 @@ for idx, n in enumerate(names):
             self.assertEqual(sys_info["md_chunk_size"], 65536)
             self.assertEqual(sys_info["ephemeral_fstype"], "ext4")
 
-        workflow_text = (CI_DIR.parent.parent / ".github/workflows/benchmarks.yml").read_text(encoding="utf-8")
-        self.assertIn("--monotonic-vs-base", workflow_text)
-        self.assertIn('anchor_ref="latest-release"', workflow_text)
-        if jq_bin := shutil.which("jq"):
-            jq_start = workflow_text.index("def is_bench_harness_path:")
-            jq_end = workflow_text.index("if (.files | type)", jq_start)
-            jq_defs = workflow_text[jq_start:jq_end]
-            for changed_files, expect_harness, expect_relevant in (
-                (["src/cache/t4_caching/file_handle.rs"], False, True),
-                (["Cargo.toml"], False, True),
-                (["Cargo.lock"], False, True),
-                (["bench/src/bin/disk_restart.rs"], True, True),
-                (["bench/ci/run-suite.py"], True, True),
-                ([".github/workflows/benchmarks.yml"], True, True),
-                (["bench/baselines/c781563-v0.3.2.json"], False, False),
-                (
-                    [
-                        "src/sim/driver.rs",
-                        "src/io/file_system/simulated.rs",
-                        "src/io/simulated.rs",
-                        "src/io/test_schedule/mod.rs",
-                        "src/cache/t4_caching/shared_scenario/run.rs",
-                        "src/cache/storage/persistence/tests.rs",
-                        "src/cache/foo/loom_tests.rs",
-                        "src/cache/storage/memory/shuttle_tests.rs",
-                        "src/cache/storage/cache_store/fuzzing.rs",
-                        "src/cache/storage/persistence/replay_oracle.rs",
-                        "src/cache/t4_caching/tests/reads.rs",
-                    ],
-                    False,
-                    False,
-                ),
-            ):
-                payload = json.dumps({"files": [{"filename": f} for f in changed_files]})
-                for pred, expected in (
-                    ("is_bench_harness_path", expect_harness),
-                    ("is_bench_relevant_path", expect_relevant),
-                ):
-                    proc = subprocess.run(
-                        [
-                            jq_bin,
-                            "-r",
-                            f"{jq_defs} [.files[] | (.filename, .previous_filename) | select(type == \"string\") | select({pred})] | length > 0",
-                        ],
-                        input=payload,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        check=True,
-                    )
-                    self.assertEqual(
-                        proc.stdout.strip(),
-                        "true" if expected else "false",
-                        msg=f"files={changed_files} pred={pred}",
-                    )
+
+class TestWorkflowPolicy(unittest.TestCase):
+    def test_paths_for_production_and_harness_runs(self) -> None:
+        for path in (
+            "src/cache/t4_caching/file_handle.rs", "src/lib.rs", "src/io/file_system.rs",
+            "src/simulator.rs", "src/cache/test_waker_impl.rs", "src/io/test_schedule_extra/run.rs",
+            "src/cache/fuzzing_support.rs", "src/cache/tests_support/helpers.rs", "Cargo.toml", "Cargo.lock",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(workflow_policy.is_bench_relevant_path(path))
+                self.assertFalse(workflow_policy.is_bench_harness_path(path))
+        for path in (
+            "bench/src/bin/disk_restart.rs", "bench/ci/run-suite.py", "bench/ci/workflow_policy.py",
+            "bench/ci/test_setup.sh", "bench/benches/cache_paths.rs", ".github/workflows/benchmarks.yml",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(workflow_policy.is_bench_relevant_path(path))
+                self.assertTrue(workflow_policy.is_bench_harness_path(path))
+        for path in (
+            "README.md", "tests/integration.rs", "fuzz/Cargo.toml", ".github/workflows/benchmarks-trigger.yml",
+            "bench/baselines/c781563-v0.3.2.json", "bench/ci/test_run_suite.py", "bench/ci/test_new.py",
+            "src/sim/driver.rs", "src/io/file_system/simulated.rs", "src/io/simulated.rs",
+            "src/io/test_schedule/mod.rs", "src/cache/t4_caching/shared_scenario/run.rs",
+            "src/cache/t4_caching/shared_fuzzing/sub/run.rs", "src/cache/test_waker.rs",
+            "src/cache/storage/persistence/tests.rs", "src/cache/foo/loom_tests.rs",
+            "src/cache/storage/memory/shuttle_tests.rs", "src/cache/any_tests.rs",
+            "src/cache/storage/cache_store/fuzzing.rs", "src/cache/storage/persistence/replay_oracle.rs",
+            "src/cache/t4_caching/tests/reads.rs", "src/cache/remote_tests/api.rs", "src/cache/fuzzing/input.rs",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(workflow_policy.is_bench_relevant_path(path))
+                self.assertFalse(workflow_policy.is_bench_harness_path(path))
+
+    def test_renames_match_either_path(self) -> None:
+        for old, new, relevant, harness in (
+            ("bench/ci/runner.py", "bench/ci/test_runner.py", True, True),
+            ("src/lib.rs", "src/cache/tests/lib.rs", True, False),
+            ("src/sim/test.rs", "src/io/simulated.rs", False, False),
+        ):
+            for filename, previous in ((old, new), (new, old)):
+                with self.subTest(filename=filename, previous=previous):
+                    payload = {"files": [{"filename": filename, "previous_filename": previous, "status": "renamed"}]}
+                    self.assertIs(workflow_policy.changes_match(payload), relevant)
+                    self.assertIs(workflow_policy.changes_match(payload, harness_only=True), harness)
+
+    def test_incomplete_comparisons_run_benchmarks(self) -> None:
+        docs = {"filename": "README.md"}
+        for harness_only in (True, False):
+            self.assertFalse(workflow_policy.changes_match({"files": [docs] * 299}, harness_only=harness_only))
+            for files in (None, {}, [docs] * 300, [None], [{}], [{"filename": ""}], [docs | {"status": "renamed"}]):
+                self.assertTrue(workflow_policy.changes_match({"files": files}, harness_only=harness_only))
+            argv = ["check-paths"] + (["--harness-only"] if harness_only else [])
+            args = run_suite.build_parser().parse_args(argv)
+            source = '{"files":[{"filename":"src/lib.rs"}]}'
+            for raw, expected in (("broken JSON", "true"), (source, "false" if harness_only else "true")):
+                with mock.patch.object(sys, "stdin", io.StringIO(raw)), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(args.func(args), 0)
+                self.assertEqual(out.getvalue().strip(), expected)
+
+    def test_only_exact_stable_release_names_reach_git_describe(self) -> None:
+        tags = ["v0.4.0", "v10.21.32", "v1.0", "v1.0.0-rc1", "v1.0.0-alpha", "v1.0.0-beta.2",
+                "v1.0.0+build", "version", "v1x0x0", "v1.2.3.4"]
+        with mock.patch.object(subprocess, "check_output", side_effect=["\n".join(tags), "v0.4.0\n"]) as git:
+            self.assertEqual(workflow_policy.resolve_release_tag("main"), "v0.4.0")
+        self.assertEqual(git.call_args_list[0].args[0], ["git", "tag", "--merged", "main", "--list", "v*"])
+        self.assertEqual(git.call_args.args[0], [
+            "git", "describe", "--tags", "--abbrev=0", "--match=v0.4.0", "--match=v10.21.32", "main",
+        ])
+
+    @unittest.skipUnless(shutil.which("git"), "Git is absent from some Nix environments")
+    def test_release_cli_prefers_nearest_reachable_stable_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                               cwd=tmp, env=env, check=True)
+
+            def release(ref: str) -> str:
+                return subprocess.check_output(
+                    [sys.executable, "-B", str(RUN_SUITE_PATH), "resolve-release-tag", ref],
+                    text=True, cwd=tmp, env=env,
+                ).strip()
+
+            git("init", "-q")
+            for tag in (None, "v1.0.0-alpha", "v1.0.0-rc1", "v1.0.0", "v1.1.0", "v1.2.0-beta"):
+                git("commit", "-q", "-s", "--allow-empty", "-m", "fixture")
+                if tag:
+                    git("tag", tag)
+            self.assertEqual(release("HEAD"), "v1.1.0")
+            self.assertEqual(release("HEAD~2"), "v1.0.0")
+            self.assertEqual(release("HEAD~3"), "v1.0.0-rc1")
+            self.assertEqual(release("HEAD~5"), "")
+
+    @unittest.skipUnless((CI_DIR.parent.parent / ".github/workflows/benchmarks.yml").is_file(), "requires repo workflow files")
+    def test_workflows_share_policy_and_retain_all_phases(self) -> None:
+        workflows = CI_DIR.parent.parent / ".github/workflows"
+        main = (workflows / "benchmarks.yml").read_text()
+        for workflow in (main, (workflows / "benchmarks-trigger.yml").read_text()):
+            self.assertIn("run-suite.py check-paths", workflow)
+            self.assertIn("run-suite.py resolve-release-tag", workflow)
+        self.assertIn("--monotonic-vs-base", main)
+        self.assertIn('anchor_ref="latest-release"', main)
+        self.assertIn("sparse-checkout: bench/ci", main)
+        self.assertIn("--include-preconditioning", main)
+        phases = main[main.index("- name: Precondition paired"):main.index("- name: Clean up paired")]
+        self.assertEqual(phases.count("--keep-temp-dirs"), 3)
+        self.assertNotIn("rm -rf", phases)
 
 
 if __name__ == "__main__":

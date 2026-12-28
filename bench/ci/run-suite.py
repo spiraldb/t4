@@ -15,11 +15,13 @@ from inventory import (
 )
 from nvme import (
     MIN_PAIRED_KEEP_TEMP_FREE_GIB,
+    PRECONDITION_TEMP_GIB,
     PRECONDITION_TOTAL_MIB,
     cmd_check_paired_retention,
     cmd_precondition_nvme,
 )
 from runner import cmd_run
+from workflow_policy import cmd_check_paths, cmd_resolve_release_tag
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -46,6 +48,10 @@ def build_parser() -> argparse.ArgumentParser:
     pair_p = sub.add_parser("check-paired-retention")
     pair_p.add_argument("--nvme-dirs", required=True)
     pair_p.add_argument("--runs", type=int, default=2)
+    pair_p.add_argument(
+        "--include-preconditioning", action="store_true",
+        help=f"Reserve {PRECONDITION_TEMP_GIB} GiB for the precondition step on each filesystem.",
+    )
     pair_p.set_defaults(func=cmd_check_paired_retention)
 
     pre_p = sub.add_parser("precondition-nvme")
@@ -75,6 +81,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use paired base results.json to excuse anchor drift below the absolute floor or half the percentage gate.",
     )
     cmp_p.set_defaults(func=cmd_compare)
+
+    paths_p = sub.add_parser("check-paths", help="Read a GitHub comparison from stdin and print true or false.")
+    paths_p.add_argument("--harness-only", action="store_true", help="Select only benchmark harness changes.")
+    paths_p.set_defaults(func=cmd_check_paths)
+
+    tag_p = sub.add_parser("resolve-release-tag", help="Select a reachable release tag. Prefer stable versions.")
+    tag_p.add_argument("ref", nargs="?", default="HEAD")
+    tag_p.set_defaults(func=cmd_resolve_release_tag)
 
     return parser
 

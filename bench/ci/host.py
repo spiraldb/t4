@@ -159,7 +159,7 @@ def prepare_host_memory(proc_vm_dir: Path = Path("/proc/sys/vm")) -> list[str]:
 
 def wrap_command(cmd: list[str], bench_cpus: str | None) -> list[str]:
     wrapped = list(cmd)
-    if bench_cpus and shutil.which("taskset"):
+    if bench_cpus:
         wrapped = ["taskset", "-c", bench_cpus, *wrapped]
     flags = prlimit_flags()
     return ["prlimit", *flags, *wrapped] if flags else wrapped
@@ -338,6 +338,7 @@ def collect_system_info(
         "cpu_count": os.cpu_count(),
         "mem_gib": mem_gib,
         "bench_cpus": bench_cpus,
+        "taskset_applied": bool(bench_cpus and shutil.which("taskset")),
         "nvme_dirs": nvme_dirs,
         "nvme_backed": nvme_backed,
     }

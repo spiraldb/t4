@@ -25,60 +25,71 @@ from inventory import (
 from reports import SUITE_TITLES, atomic_write_text, format_value
 
 
-def resolve_comparable_values(base_rec: dict[str, Any], head_rec: dict[str, Any]) -> tuple[float, float]:
-    """Return `(base_val, head_val)` measured on the same statistic."""
-    rec_id = head_rec["id"]
-    if base_rec.get("unit") != head_rec.get("unit") or bool(base_rec.get("higher_is_better")) != bool(
-        head_rec.get("higher_is_better")
-    ):
-        raise ValueError(
-            f"cannot compare incompatible units/directions for {rec_id}: "
-            f"base=({base_rec.get('unit')}, {base_rec.get('higher_is_better')}), "
-            f"head=({head_rec.get('unit')}, {head_rec.get('higher_is_better')})"
-        )
-    bm_raw, hm_raw = base_rec.get("metric"), head_rec.get("metric")
-    base_metric = bm_raw if isinstance(bm_raw, str) and bm_raw else None
-    head_metric = hm_raw if isinstance(hm_raw, str) and hm_raw else None
-    base_val = require_positive_float(base_rec.get("value"), f"base {rec_id}")
-    head_val = require_positive_float(head_rec.get("value"), f"head {rec_id}")
-    if base_metric is None or head_metric is None or base_metric == head_metric:
-        return base_val, head_val
+def _same_measure(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return all(left[key] == right[key] for key in ("unit", "higher_is_better"))
 
-    def detail_pos(rec: dict[str, Any], key: str) -> float | None:
-        details = rec.get("details")
-        val = details.get(key) if isinstance(details, dict) else None
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            return None
-        val_f = float(val)
-        return val_f if math.isfinite(val_f) and val_f > 0.0 else None
 
-    if {base_metric, head_metric} == {"median_ns", "mean_ns"}:
-        if (aligned_base := detail_pos(base_rec, head_metric)) is not None:
-            return aligned_base, head_val
-        if (aligned_head := detail_pos(head_rec, base_metric)) is not None:
-            return base_val, aligned_head
+def _value_for_statistic(rec: dict[str, Any], metric: str) -> float | None:
+    if rec.get("metric") == metric:
+        return float(rec["value"])
+    # Divan reports both statistics, even if the primary metric changed between versions.
+    if metric not in ("mean_ns", "median_ns") or rec.get("metric") not in ("mean_ns", "median_ns"):
+        return None
+    details = rec.get("details")
+    value = details.get(metric) if isinstance(details, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) and value > 0 else None
+
+
+def resolve_comparable_values(
+    base: dict[str, Any], head: dict[str, Any], paired: dict[str, Any] | None,
+) -> tuple[float, float, float | None]:
+    """Select the primary pair's statistic before any comparison with the paired base."""
+    rec_id = head["id"]
+    if not _same_measure(base, head):
+        raise ValueError(f"cannot compare incompatible units/directions for {rec_id}")
+    base_metric, head_metric = base.get("metric"), head.get("metric")
+    if not all(isinstance(metric, str) and metric for metric in (base_metric, head_metric)):
+        # Historical rows without metric names cannot establish a common three-way statistic.
+        return float(base["value"]), float(head["value"]), None
+    for metric in (head_metric, base_metric):
+        base_val = _value_for_statistic(base, metric)
+        head_val = _value_for_statistic(head, metric)
+        if base_val is None or head_val is None:
+            continue
+        paired_val = None
+        if paired is not None and all(
+            _same_measure(endpoint, paired) and not incompatible_workload_geometry(rec_id, endpoint, paired)
+            for endpoint in (base, head)
+        ):
+            paired_val = _value_for_statistic(paired, metric)
+        return base_val, head_val, paired_val
     raise ValueError(f"cannot compare incompatible metrics for {rec_id}: base={base_metric}, head={head_metric}")
+
+
+def _valid_restart_geometry(rec: dict[str, Any]) -> bool:
+    if not rec["id"].startswith("nvme/disk_restart/"):
+        return True
+    details = rec.get("details")
+    if not isinstance(details, dict):
+        return False
+    keys = ("blocks", "file_blocks", "cache_files") if "cache_files" in details else ("blocks", "file_blocks")
+    return all(type(details.get(key)) is int for key in keys)
 
 
 def incompatible_workload_geometry(
     rec_id: str, base_rec: dict[str, Any], head_rec: dict[str, Any]
 ) -> str | None:
-    """Return a display note when raw-duration `disk_restart` records ran with different geometry."""
+    """Report changes to the geometry of a restart measurement."""
     if not rec_id.startswith("nvme/disk_restart/"):
         return None
-    base_details, head_details = base_rec.get("details"), head_rec.get("details")
-    if not isinstance(base_details, dict) or not isinstance(head_details, dict):
-        return None
-
-    def detail_int(details: dict[str, Any], key: str) -> int | None:
-        val = details.get(key)
-        return val if not isinstance(val, bool) and isinstance(val, int) else None
-
-    diffs: list[str] = []
-    for key in ("blocks", "file_blocks"):
-        b_int, h_int = detail_int(base_details, key), detail_int(head_details, key)
-        if b_int is not None and h_int is not None and b_int != h_int:
-            diffs.append(f"{b_int}->{h_int} {key}")
+    base, head = base_rec["details"], head_rec["details"]
+    diffs = [
+        f"{base[key]}->{head[key]} {key}"
+        for key in ("blocks", "file_blocks", "cache_files")
+        if key in base and key in head and base[key] != head[key]
+    ]
     return f"rescaled ({', '.join(diffs)})" if diffs else None
 
 
@@ -88,6 +99,10 @@ def _validate_results_payload(payload: Any, label: str) -> tuple[dict[str, Any],
     system, results = payload.get("system"), payload.get("results")
     if not isinstance(system, dict):
         raise ValueError(f"{label} payload missing 'system' object")
+    if not isinstance(system.get("nvme_backed"), bool):
+        raise ValueError(f"{label} payload must include a boolean nvme_backed")
+    if "taskset_applied" in system and not isinstance(system["taskset_applied"], bool):
+        raise ValueError(f"{label} taskset_applied must be a boolean")
     if not isinstance(results, list) or not results:
         raise ValueError(f"{label} payload missing or empty 'results' list")
     seen_ids: set[str] = set()
@@ -109,6 +124,8 @@ def _validate_results_payload(payload: Any, label: str) -> tuple[dict[str, Any],
             raise ValueError(f"{label} result record {rec_id!r} missing non-empty 'name' or 'unit'")
         if not isinstance(higher, bool):
             raise ValueError(f"{label} result record {rec_id!r} must have boolean 'higher_is_better', got {higher!r}")
+        if not _valid_restart_geometry(rec):
+            raise ValueError(f"{label} record {rec_id!r} has invalid disk_restart geometry")
         if rec_id in seen_ids:
             raise ValueError(f"{label} payload has duplicate record id {rec_id!r}")
         seen_ids.add(rec_id)
@@ -137,46 +154,23 @@ def compare_payloads(
     base_system, base_results = _validate_results_payload(base_data, "base")
     head_system, head_results = _validate_results_payload(head_data, "head")
 
-    for key in ("suite", "smoke", "include_competitors"):
-        b_val, h_val = base_system.get(key), head_system.get(key)
-        if b_val is not None and h_val is not None and b_val != h_val:
-            raise ValueError(f"cannot compare runs with mismatched {key} (base={b_val!r}, head={h_val!r})")
-
     validate_suite_completeness(head_system, head_results, label="head", suite_override=expected_suite, ignore_allow_missing=True)
-    validate_suite_completeness(base_system, base_results, label="base", suite_override=expected_suite, ignore_allow_missing=False)
+    validate_suite_completeness(base_system, base_results, label="base", suite_override=expected_suite)
 
-    base_nvme, head_nvme = base_system.get("nvme_backed"), head_system.get("nvme_backed")
-    if not isinstance(base_nvme, bool) or not isinstance(head_nvme, bool) or base_nvme != head_nvme:
-        raise ValueError(f"incompatible or non-boolean nvme_backed topology (base={base_nvme!r}, head={head_nvme!r})")
-
-    base_ret, head_ret = base_system.get("temp_dirs_retained"), head_system.get("temp_dirs_retained")
-    if base_ret is not None and head_ret is not None and bool(base_ret) != bool(head_ret):
-        raise ValueError(f"cannot compare runs with unequal temp-dir retention (base={base_ret}, head={head_ret})")
-
-    paired_base_system: dict[str, Any] | None = None
-    paired_base_map: dict[str, dict[str, Any]] | None = None
+    systems = {"base": base_system, "head": head_system}
+    paired_base_system = None
+    paired_base_map = None
     if paired_base_payload is not None:
         paired_base_system, paired_base_results = _validate_results_payload(paired_base_payload, "paired_base")
-        for key in ("suite", "smoke", "include_competitors"):
-            pb_val, h_val = paired_base_system.get(key), head_system.get(key)
-            if pb_val is not None and h_val is not None and pb_val != h_val:
-                raise ValueError(
-                    f"cannot compare runs with mismatched {key} (paired_base={pb_val!r}, head={h_val!r})"
-                )
-        validate_suite_completeness(
-            paired_base_system, paired_base_results, label="paired_base", suite_override=expected_suite, ignore_allow_missing=False
-        )
-        pb_nvme = paired_base_system.get("nvme_backed")
-        if not isinstance(pb_nvme, bool) or pb_nvme != head_nvme:
-            raise ValueError(
-                f"incompatible or non-boolean nvme_backed topology (paired_base={pb_nvme!r}, head={head_nvme!r})"
-            )
-        pb_ret = paired_base_system.get("temp_dirs_retained")
-        if pb_ret is not None and head_ret is not None and bool(pb_ret) != bool(head_ret):
-            raise ValueError(
-                f"cannot compare runs with unequal temp-dir retention (paired_base={pb_ret}, head={head_ret})"
-            )
+        validate_suite_completeness(paired_base_system, paired_base_results, label="paired_base", suite_override=expected_suite)
+        systems["paired_base"] = paired_base_system
         paired_base_map = {rec["id"]: rec for rec in paired_base_results}
+
+    for key in ("suite", "smoke", "include_competitors", "nvme_backed", "taskset_applied", "temp_dirs_retained"):
+        reported = {label: system[key] for label, system in systems.items() if key in system}
+        values = list(reported.values())
+        if any(value != values[0] for value in values[1:]):
+            raise ValueError(f"cannot compare runs with mismatched {key}: {reported}")
 
     for flag, val in (
         ("--regression-threshold", threshold if threshold is not None else 0.0),
@@ -206,7 +200,6 @@ def compare_payloads(
         seen_head_ids.add(rec_id)
         base_rec = base_map.get(rec_id)
         if base_rec is None:
-            head_val = require_positive_float(head_rec.get("value"), f"head {rec_id}")
             skipped = rec_id.rsplit("/", 1)[0] in skipped_flags
             if skipped:
                 informational = True
@@ -221,7 +214,7 @@ def compare_payloads(
                 "gated": not informational,
                 "threshold_pct": None if informational else gate,
                 "base": None,
-                "head": head_val,
+                "head": float(head_rec["value"]),
                 "delta_pct": None,
                 "status": "skipped" if skipped else "new",
             }
@@ -232,7 +225,8 @@ def compare_payloads(
             continue
 
         informational = informational or is_informational_record(base_rec)
-        base_val, head_val = resolve_comparable_values(base_rec, head_rec)
+        paired_rec = paired_base_map.get(rec_id) if paired_base_map is not None else None
+        base_val, head_val, paired_val = resolve_comparable_values(base_rec, head_rec, paired_rec)
         if (geometry_note := incompatible_workload_geometry(rec_id, base_rec, head_rec)) is not None:
             rescaled_benches += 1
             entry = {
@@ -258,23 +252,15 @@ def compare_payloads(
         base = Decimal(str(base_val))
         delta = Decimal(str(head_val)) - base
         delta_pct = delta * 100 / base
-        if not math.isfinite(delta_pct):
-            raise ValueError(f"non-finite delta_pct for {rec_id}: base={base_val}, head={head_val}")
         abs_delta = abs(delta)
         higher = bool(head_rec["higher_is_better"])
 
-        paired_val: float | None = None
         paired_delta_dec: Decimal | None = None
         paired_delta_pct_rounded: float | None = None
-        if paired_base_map is not None and (paired_rec := paired_base_map.get(rec_id)) is not None:
-            paired_val, aligned_head_for_paired = resolve_comparable_values(paired_rec, head_rec)
+        if paired_val is not None:
             paired_dec = Decimal(str(paired_val))
-            paired_delta_dec = Decimal(str(aligned_head_for_paired)) - paired_dec
+            paired_delta_dec = Decimal(str(head_val)) - paired_dec
             paired_pct = paired_delta_dec * 100 / paired_dec
-            if not math.isfinite(paired_pct):
-                raise ValueError(
-                    f"non-finite paired_delta_pct for {rec_id}: paired_base={paired_val}, head={aligned_head_for_paired}"
-                )
             paired_delta_pct_rounded = float(round(paired_pct, 2))
 
         if informational:
@@ -338,7 +324,6 @@ def compare_payloads(
         rec_id = base_rec["id"]
         if rec_id in seen_head_ids:
             continue
-        base_val = require_positive_float(base_rec.get("value"), f"base {rec_id}")
         informational = is_informational_record(base_rec)
         if rec_id in RETIRED_BENCHMARK_IDS:
             retired_benches += 1
@@ -354,7 +339,7 @@ def compare_payloads(
             "higher_is_better": bool(base_rec["higher_is_better"]),
             "gated": not informational,
             "threshold_pct": None if informational else regression_threshold_pct(rec_id, threshold),
-            "base": base_val,
+            "base": float(base_rec["value"]),
             "head": None,
             "delta_pct": None,
             "status": status,
@@ -402,7 +387,7 @@ def compare_payloads(
         lines.append(
             "- **Monotonic release-anchor gate:** An anchor regression blocks Merge Queue if the slowdown "
             f"versus paired base `{resolved_paired_base_sha}` reaches both the absolute floor and half the percentage gate. "
-            "A missing paired metric also blocks the merge. Otherwise, the report marks the drift as ⚠️ `preexisting_drift`."
+            "A missing or incompatible paired metric also blocks the merge. Otherwise, the report marks the drift as ⚠️ `preexisting_drift`."
         )
     for target, flag in sorted(skipped_flags.items()):
         lines.append(f"- Skipped `{target}` because the baseline CLI lacks `{flag}`.")

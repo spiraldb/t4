@@ -61,6 +61,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     system = collect_system_info(nvme_dirs, args.nvme_backed, args.bench_cpus, args.commit)
     (out_dir / "system.json").write_text(json.dumps(system, indent=2) + "\n", encoding="utf-8")
 
+    cpus = args.bench_cpus if system["taskset_applied"] else None
     records: list[dict[str, Any]] = []
     skipped_targets: list[str] = []
     skipped_flags: dict[str, str] = {}
@@ -105,7 +106,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if not args.keep_page_cache:
                     prepare_host_memory()
                 divan_args = ["--bench", "--color", "never", *(("--sample-count", "2", "--sample-size", "2") if args.smoke else ("--max-time", "2"))]
-                bench_cpus = slice_cpu_list(args.bench_cpus, MICRO_BENCH_MAX_CPUS[bench_name]) if args.bench_cpus else None
+                bench_cpus = slice_cpu_list(cpus, MICRO_BENCH_MAX_CPUS[bench_name]) if cpus else None
                 log_path = out_dir / f"divan-{bench_name}.log"
                 if bench_name == "shared_reads":
                     with phase_temp_dirs([nvme_dirs[0]], "t4-bench-micro-shared-") as s_dirs:
@@ -121,7 +122,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                             },
                         )
                     parsed = parse_divan_output(bench_name, stdout)
-                elif bench_name == "cache_paths" and "known_files_" in binary_list_text(exe):
+                elif bench_name == "cache_paths" and "known_files_" in (binary_list_text(exe) or ""):
                     # Isolate 64K-path scale benchmarks into a second process so dropping 65,536
                     # small `KnownFile`/`ObjectMeta` allocations does not fragment mimalloc's
                     # small-object free lists across >48 4 KiB L1-DTLB pages before `object_store_*`.
@@ -168,7 +169,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if not args.keep_page_cache:
                     prepare_host_memory()
                 wl_json, wl_csv = out_dir / "tier_workload.json", out_dir / "tier_workload.csv"
-                wl_cpus = slice_cpu_list(args.bench_cpus, WORKLOAD_MAX_CPUS) if args.bench_cpus else None
+                wl_cpus = slice_cpu_list(cpus, WORKLOAD_MAX_CPUS) if cpus else None
                 with phase_temp_dirs(nvme_dirs, "t4-bench-workload-") as wl_dirs:
                     cmd = [str(wl_exe), *[arg for d in wl_dirs for arg in ("--dir", str(d))]]
                     if args.smoke:
@@ -185,17 +186,17 @@ def cmd_run(args: argparse.Namespace) -> int:
                         log_path=out_dir / "tier_workload.log",
                         extra_env={
                             **BENCH_EXTRA_ENV,
-                            "TOKIO_WORKER_THREADS": str(workload_tokio_workers(wl_cpus)),
+                            "TOKIO_WORKER_THREADS": str(workload_tokio_workers(args.bench_cpus)),
                         },
                     )
-                    records.extend(parse_tier_workload_json(wl_json))
+                    records.extend(parse_tier_workload_json(wl_json, smoke=args.smoke))
 
         if "nvme" in suites:
             if not args.keep_page_cache:
                 prepare_host_memory()
             cold_exe = find_executable(target_dir, "cold_reads")
             cold_help = binary_help_text(cold_exe) if args.allow_missing else None
-            nvme_cpus = slice_cpu_list(args.bench_cpus, NVME_SUITE_MAX_CPUS) if args.bench_cpus else None
+            nvme_cpus = slice_cpu_list(cpus, NVME_SUITE_MAX_CPUS) if cpus else None
             for case in build_cold_read_cases(smoke=bool(args.smoke), include_competitors=bool(args.include_competitors)):
                 if cold_help is not None:
                     if case.striped and "repeatable" not in cold_help:

@@ -337,7 +337,7 @@ def _require_non_negative_int(val: Any, label: str) -> int:
     return int_val
 
 
-def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
+def parse_tier_workload_json(json_path: Path, *, smoke: bool = False) -> list[dict[str, Any]]:
     data = json.loads(json_path.read_text(encoding="utf-8"))
     if not data:
         raise RuntimeError(f"tier_workload produced no rows in {json_path}")
@@ -390,11 +390,18 @@ def parse_tier_workload_json(json_path: Path) -> list[dict[str, Any]]:
             )
         else:
             gb_val = require_positive_float(item.get("gb_per_s"), f"tier_workload {case} gb_per_s")
-            if case == "clock_hot_scan" and (counters["source_gets"] or counters["fetched_bytes"]):
-                raise ValueError("clock_hot_scan requires zero source GETs and bytes")
+            if case == "clock_hot_scan":
+                if counters["source_gets"] or counters["fetched_bytes"]:
+                    raise ValueError("clock_hot_scan requires zero source GETs and bytes")
+                if not counters["asked_bytes"] or ("ops" in item and not item["ops"]):
+                    raise ValueError("clock_hot_scan requires positive ops and asked_bytes")
             if case == "compaction_lazy_path_churn":
-                if not resident_paths or not p99_checked or not shutdown_val:
-                    raise ValueError(f"{case} requires disk replay, p99 latency and shutdown time")
+                # CompactionChurnFixture::min_resident_paths requires half the configured capacity.
+                floor = 8 if smoke else 32
+                if resident_paths is None or resident_paths < floor:
+                    raise ValueError(f"{case} requires at least {floor} resident_paths")
+                if not p99_checked or not shutdown_val:
+                    raise ValueError(f"{case} requires p99 latency and shutdown time")
                 if durable_gb_val is None or durable_gb_val > gb_val:
                     raise ValueError(f"{case} requires durable throughput at or below batch throughput")
                 if (

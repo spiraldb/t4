@@ -12,13 +12,10 @@ run-name: >-
     (inputs.scheduled && github.actor == 'github-actions[bot]' && ' [scheduled]' || ' [manual]') || ''
   }}
 
-# Main-branch runs are scheduled by `.github/workflows/benchmarks-trigger.yml` (at most once per
-# 24 hours when code or benchmark paths change, plus release-tag cumulative drift checks). Internal
-# PRs run paired bare-metal verification automatically when they modify `bench/**` (excluding
-# `bench/baselines/**`) or `.github/workflows/benchmarks.yml`, or when opted in via the `benchmark`
-# label. Merge Queue runs (`merge_group`) execute paired bare-metal verification plus monotonic
-# release-anchor gating when production or benchmark-relevant paths change. Ad-hoc / paired
-# historical runs use `workflow_dispatch`.
+# The daily trigger selects production and harness changes on main.
+# Internal PRs run paired benchmarks for harness changes or with the `benchmark` label.
+# Merge Queue runs paired benchmarks and the release gate for production and harness changes.
+# Manual and historical runs use `workflow_dispatch`.
 on:
   pull_request:
     types: [opened, labeled, synchronize, reopened]
@@ -44,7 +41,7 @@ on:
         type: string
         default: ""
       anchor_ref:
-        description: Optional release tag/ref (or 'latest-release' for latest v* tag) for same-host cumulative-drift check
+        description: Optional release tag/ref (or 'latest-release' for the nearest stable release) for same-host cumulative-drift check
         type: string
         default: ""
       include_competitors:
@@ -110,15 +107,21 @@ jobs:
       head_sha: ${{ steps.plan.outputs.head_sha }}
       fail_on_regression: ${{ steps.plan.outputs.fail_on_regression }}
     steps:
+      - name: Check out benchmark policy
+        if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: bench/ci
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Decide whether benchmarks should run and resolve commits
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
-          # Never run untrusted fork PR code on self-hosted RunsOn AWS instances. Internal PRs run
-          # when opted in via the `benchmark` label or when modifying `bench/**` (excluding
-          # `bench/baselines/**`) or `.github/workflows/benchmarks.yml`.
+          # Never run untrusted fork PR code on self-hosted RunsOn AWS instances.
           PR_INTERNAL: >-
             ${{
               github.event_name == 'pull_request' &&
@@ -143,48 +146,14 @@ jobs:
           set -Eeuo pipefail
 
           compare_changes_match() {
-            local base="$1" head="$2" predicate="$3" compare_json="" matched=""
-            if compare_json="$(gh api "repos/${GH_REPO}/compare/${base}...${head}" 2>/dev/null)" && \
-               matched="$(jq -r '
-                 def is_bench_harness_path:
-                   ((startswith("bench/") and (startswith("bench/baselines/") | not)) or
-                    . == ".github/workflows/benchmarks.yml");
-                 def is_prod_src_path:
-                   (startswith("src/") and
-                    ((startswith("src/sim/") or
-                      . == "src/io/file_system/simulated.rs" or
-                      . == "src/io/simulated.rs" or
-                      startswith("src/io/test_schedule/") or
-                      startswith("src/cache/t4_caching/shared_scenario/") or
-                      endswith("/tests.rs") or
-                      endswith("/loom_tests.rs") or
-                      endswith("/shuttle_tests.rs") or
-                      endswith("/fuzzing.rs") or
-                      endswith("/replay_oracle.rs") or
-                      contains("/tests/")) | not));
-                 def is_bench_relevant_path:
-                   (. == "Cargo.toml" or
-                    . == "Cargo.lock" or
-                    is_prod_src_path or
-                    is_bench_harness_path);
-                 if (.files | type) != "array" or
-                    (.files | length) >= 300 or
-                    any(.files[]; (type != "object") or ((.filename | type) != "string") or ((.filename | length) == 0)) then
-                   true
-                 else
-                   [.files[] | (.filename, .previous_filename) | select(type == "string") | select('"$predicate"')] | length > 0
-                 end
-               ' <<< "${compare_json}" 2>/dev/null)"; then
-              if [[ "${matched}" == "false" ]]; then
-                return 1
-              fi
-              if [[ "${matched}" != "true" ]]; then
-                echo "Unexpected compare filter output '${matched}'; failing open (should_run=true)."
-              fi
+            local base="$1" head="$2" matched
+            shift 2
+            if matched="$(gh api "repos/${GH_REPO}/compare/${base}...${head}" | python3 bench/ci/run-suite.py check-paths "$@")"; then
+              [[ "$matched" != "false" ]]
+            else
+              echo "The comparison failed for ${base}...${head}. Benchmarks will run."
               return 0
             fi
-            echo "Compare API failed or returned unparseable JSON for ${base}...${head}; failing open (should_run=true)."
-            return 0
           }
 
           should_run="false"
@@ -206,7 +175,7 @@ jobs:
                 paired="true"
                 base_ref="${PR_BASE_SHA}"
                 fail_on_regression="true"
-              elif compare_changes_match "${PR_BASE_SHA}" "${head_sha}" "is_bench_harness_path"; then
+              elif compare_changes_match "${PR_BASE_SHA}" "${head_sha}" --harness-only; then
                 echo "Internal PR modifies benchmark harness or workflow paths; auto-enabling paired benchmarks."
                 should_run="true"
                 paired="true"
@@ -225,7 +194,7 @@ jobs:
               echo "::error::merge_group event missing base_sha or head_sha"
               exit 1
             fi
-            if compare_changes_match "${base_ref}" "${head_sha}" "is_bench_relevant_path"; then
+            if compare_changes_match "${base_ref}" "${head_sha}"; then
               should_run="true"
               anchor_ref="latest-release"
             else
@@ -296,17 +265,20 @@ jobs:
           ANCHOR_REF: ${{ needs.plan.outputs.anchor_ref }}
         run: |
           set -Eeuo pipefail
+          release_tag=""
           if [[ "$BASE_REF" == "latest-release" || "$ANCHOR_REF" == "latest-release" ]]; then
             git fetch --tags --force origin
+            release_tag="$(python3 bench/ci/run-suite.py resolve-release-tag HEAD)"
           fi
           resolve_ref() {
             local ref="$1" resolved_sha="" resolved_label="$1"
             if [[ "$ref" == "latest-release" ]]; then
-              if ! resolved_label="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null)" || [[ -z "$resolved_label" ]]; then
-                echo "::error::Failed to resolve latest v* release tag" >&2
+              resolved_label="$release_tag"
+              if [[ -z "$resolved_label" ]]; then
+                echo "::error::No v* release tag is reachable from HEAD." >&2
                 return 1
               fi
-              resolved_sha="$(git rev-parse "${resolved_label}^{commit}")"
+              resolved_sha="$(git rev-parse "refs/tags/${resolved_label}^{commit}")"
             elif [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]] && git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
               resolved_sha="$(git rev-parse "${ref}^{commit}")"
             elif git rev-parse --verify --quiet "refs/tags/${ref}^{commit}" >/dev/null; then
@@ -324,8 +296,8 @@ jobs:
           anchor_label=""
           run_separate_anchor="false"
           if [[ -n "$ANCHOR_REF" ]]; then
-            if [[ "$EVENT_NAME" == "merge_group" && "$ANCHOR_REF" == "latest-release" && -z "$(git tag --list 'v*')" ]]; then
-              echo "No v* release tags exist in repository; skipping release-anchor check on merge_group."
+            if [[ "$EVENT_NAME" == "merge_group" && "$ANCHOR_REF" == "latest-release" && -z "$release_tag" ]]; then
+              echo "No v* tag is reachable from HEAD. The merge group has no release anchor."
             else
               anchor_resolved="$(resolve_ref "$ANCHOR_REF")"
               IFS=$'\t' read -r anchor_sha anchor_label <<< "$anchor_resolved"
@@ -506,13 +478,17 @@ jobs:
             echo "No valid NVMe directories resolved from T4_BENCH_NVME_DIRS='$T4_BENCH_NVME_DIRS'" >&2
             exit 1
           fi
-          retention_runs="2"
+          # Retain all phases until head completes. Early cleanup lets XFS reuse the anchor extents.
+          retention_args=(--runs 2)
           if [[ "$SEPARATE_ANCHOR" == "true" ]]; then
-            retention_runs="3"
+            retention_args=(--runs 3)
+          fi
+          if (( ${#precondition_dirs[@]} )); then
+            retention_args+=(--include-preconditioning)
           fi
           keep_temp_dirs="$(python3 "$RUNNER_TEMP/bench-ci/run-suite.py" check-paired-retention \
             --nvme-dirs "$(IFS=':'; echo "${resolved_dirs[*]}")" \
-            --runs "$retention_runs")"
+            "${retention_args[@]}")"
           {
             echo "T4_BENCH_BASE_DIRS=$(IFS=':'; echo "${base_dirs[*]}")"
             echo "T4_BENCH_HEAD_DIRS=$(IFS=':'; echo "${head_dirs[*]}")"
