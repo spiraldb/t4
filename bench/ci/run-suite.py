@@ -1483,8 +1483,8 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 
 MIN_KEEP_TEMP_FREE_GIB = 100
-MIN_PAIRED_KEEP_TEMP_FREE_GIB = 400
-EXTRA_RUN_KEEP_TEMP_GIB = 130
+MIN_PAIRED_KEEP_TEMP_FREE_GIB = 550
+EXTRA_RUN_KEEP_TEMP_GIB = 215
 PRECONDITION_TOTAL_MIB = 64 * 1024
 PRECONDITION_CHUNK_BYTES = 16 << 20
 
@@ -1885,9 +1885,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                 [("smoke-4m", 8, 4, 2, 4, 4, False), ("smoke-churn", 8, 4, 2, 4, 4, True)]
                 if args.smoke
                 else [
-                    ("64m-files", 32768, 64, 2, 64, 64, False),
+                    ("64m-files", 65536, 64, 2, 64, 64, False),
                     ("1m-files", 16384, 1, 2, 64, 64, False),
-                    ("64m-churn", 16384, 64, 2, 64, 64, True),
+                    ("64m-churn", 65536, 64, 2, 64, 64, True),
                 ]
             )
             for case_name, blocks, file_blocks, restarts, in_flight, mem_mib, churn in restart_cases:

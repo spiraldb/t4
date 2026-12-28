@@ -148,7 +148,7 @@ fn an_answer_to_a_call_given_up_is_dropped() {
         let given_up = table.wait().unwrap();
         let number = given_up.number;
         drop(given_up);
-        assert!(table.calls().waiting.is_empty());
+        assert!(table.calls().waiting.values().next().is_none());
         table
             .answer(OwnerFrame::Committed { call: number })
             .unwrap();
@@ -585,7 +585,7 @@ fn dropping_waiting_call_after_table_pop_cancels_waker_before_complete() {
         let popped = table
             .calls()
             .waiting
-            .remove(&number)
+            .remove(number)
             .expect("call registered");
         assert_eq!(drops.load(StdOrdering::Acquire), 0);
 
@@ -1034,7 +1034,7 @@ fn blocked_policy_allows_sibling_replies_span_release_and_teardown() {
         sibling,
         vec![std::sync::Arc::new(connection.span(1).unwrap())],
     );
-    connection.tell(&[ClientFrame::EndRead { read: sibling }]);
+    connection.tell(ClientFrame::EndRead { read: sibling });
     connection.release_read(sibling);
     owner
         .write_all(&OwnerFrame::Ended { read: sibling }.encode())
@@ -1241,15 +1241,8 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
                 .unwrap();
             let read = conn.try_take_read_number().unwrap();
             let (started, _finish) = conn
-                .send_start_read(read, |call| ClientFrame::StartRead {
-                    call,
-                    read,
-                    path: Bytes::from_static(b"obj"),
-                    e_tag: "v1".to_owned(),
-                    size: 64,
-                    range: 0..64,
-                    intent: None,
-                    output: None,
+                .send_start_read(read, |call| {
+                    ClientFrame::encode_start(call, read, (b"obj", "v1"), 64, &(0..64), None, None)
                 })
                 .unwrap();
             assert!(
@@ -1284,5 +1277,37 @@ fn receipt_binding_rejects_stale_connections_disconnects_and_confirms_every_star
             conn.release_read(read);
             drop((peer, conn));
         }
+    });
+}
+
+#[test]
+fn call_slots_distinguish_live_and_canceled_generations() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let table = std::sync::Arc::new(CallTable::default());
+        let first = table.wait_deferred().unwrap();
+        for _ in 1..256 {
+            drop(table.wait().unwrap());
+        }
+        let second = table.wait().unwrap();
+        assert_eq!(second.number, first.number + 256);
+        let old = first.number;
+        drop(first);
+        for _ in 1..256 {
+            drop(table.wait().unwrap());
+        }
+        let third = table.wait().unwrap();
+        table.answer(OwnerFrame::Committed { call: old }).unwrap();
+        assert!(!third.answer.is_ready());
+        assert!(!second.answer.is_ready());
+        table
+            .answer(OwnerFrame::Committed {
+                call: second.number,
+            })
+            .unwrap();
+        assert!(second.answer.is_ready());
+        assert!(!third.answer.is_ready());
+        table.fail_all();
+        assert!(third.answer.is_ready());
+        assert!(table.calls().waiting.values().next().is_none());
     });
 }

@@ -229,7 +229,7 @@ def make_full_v2_records(
         restart_geometry = (
             {"smoke-4m": (8, 4), "smoke-churn": (8, 4)}
             if smoke
-            else {"64m-files": (32768, 64), "1m-files": (16384, 1), "64m-churn": (16384, 64)}
+            else {"64m-files": (65536, 64), "1m-files": (16384, 1), "64m-churn": (65536, 64)}
         )
         for rec_id in sorted(
             run_suite.expected_nvme_ids(smoke=smoke, include_competitors=include_competitors)
@@ -1521,13 +1521,13 @@ out.write_text(
             write_executable(bins / "cold_reads", self.FAKE_COLD)
             write_executable(bins / "disk_restart", self.FAKE_RESTART)
 
-            # 2-way paired run needs 400 GiB; 3-way (base + head + separate anchor) needs 530 GiB.
-            usage_450 = mock.Mock(total=800 << 30, used=350 << 30, free=450 << 30)
-            usage_550 = mock.Mock(total=800 << 30, used=250 << 30, free=550 << 30)
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_450):
+            # 2-way paired run needs 550 GiB; 3-way (base + head + separate anchor) needs 765 GiB.
+            usage_600 = mock.Mock(total=1000 << 30, used=400 << 30, free=600 << 30)
+            usage_800 = mock.Mock(total=1000 << 30, used=200 << 30, free=800 << 30)
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_600):
                 self.assertTrue(run_suite.can_retain_paired_runs([nvme0], runs=2))
                 self.assertFalse(run_suite.can_retain_paired_runs([nvme0], runs=3))
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_550):
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_800):
                 self.assertTrue(run_suite.can_retain_paired_runs([nvme0], runs=3))
 
             args = run_suite.build_parser().parse_args(
@@ -1546,7 +1546,7 @@ out.write_text(
                     "--keep-page-cache",
                 ]
             )
-            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_550):
+            with mock.patch.object(run_suite.shutil, "disk_usage", return_value=usage_800):
                 self.assertEqual(run_suite.cmd_run(args), 0)
             smoke_by_id = {
                 r["id"]: r
@@ -1563,7 +1563,7 @@ out.write_text(
             # Mid-run headroom drop aborts and cleans up all retained directories.
             low = mock.Mock(total=200 << 30, used=160 << 30, free=40 << 30)
             with mock.patch.object(
-                run_suite.shutil, "disk_usage", side_effect=[usage_550, usage_550, low]
+                run_suite.shutil, "disk_usage", side_effect=[usage_800, usage_800, low]
             ):
                 with self.assertRaisesRegex(RuntimeError, "100 GiB"):
                     run_suite.cmd_run(args)

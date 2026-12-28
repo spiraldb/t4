@@ -273,3 +273,23 @@ fn concurrent_forget_during_takeover_applies_to_local_owner() {
         assert_eq!(store.unconfirmed_retirements(), 0);
     });
 }
+
+#[test]
+fn canceled_handoff_waits_reuse_their_slots() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (signal, wait) = super::super::HandoffSignal::pair();
+        let mut live = std::pin::pin!(wait.wait());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(live.as_mut().poll(&mut cx).is_pending());
+        for _ in 0..512 {
+            assert!(std::pin::pin!(wait.wait()).poll(&mut cx).is_pending());
+        }
+        {
+            let state = wait.0.lock().unwrap();
+            assert_eq!(state.waiters.len(), 2);
+            assert!(state.waiters[1].is_none());
+        }
+        drop(signal);
+        assert!(live.poll(&mut cx).is_ready());
+    });
+}

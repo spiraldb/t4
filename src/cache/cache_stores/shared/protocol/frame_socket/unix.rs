@@ -222,6 +222,11 @@ impl FrameSocket {
         if bytes < 0 {
             return Err(io::Error::last_os_error());
         }
+        // XNU installs rights even on plain read(). Keep the control buffer
+        // uninitialized and skip the drain for ordinary data.
+        if message.msg_controllen == 0 && message.msg_flags & libc::MSG_CTRUNC == 0 {
+            return Ok((bytes as usize, Some(Vec::new())));
+        }
         // SAFETY: recvmsg wrote this aligned prefix of Darwin control messages.
         // The drain takes sole ownership of each SCM_RIGHTS descriptor.
         let drain = unsafe {
@@ -307,12 +312,7 @@ impl FrameSocket {
         self.send_all(&[frame])
     }
 
-    pub(in crate::cache::cache_stores::shared) fn send_all(
-        &self,
-        frames: &[impl AsRef<[u8]>],
-    ) -> io::Result<()> {
-        let mut slices = Self::slices(frames);
-        let mut unsent = &mut slices[..];
+    pub(super) fn send_all_slices(&self, mut unsent: &mut [IoSlice<'_>]) -> io::Result<()> {
         let mut stalled_since: Option<Instant> = None;
         while !unsent.is_empty() {
             match self.send_slices(unsent, Self::SEND_SOME_FLAGS) {
@@ -353,16 +353,8 @@ impl FrameSocket {
         self.stream.set_nonblocking(true)
     }
 
-    pub(super) fn send_some(&self, frames: &[impl AsRef<[u8]>]) -> io::Result<usize> {
-        self.send_slices(&Self::slices(frames), Self::SEND_SOME_FLAGS)
-    }
-
-    fn slices(frames: &[impl AsRef<[u8]>]) -> Vec<IoSlice<'_>> {
-        frames
-            .iter()
-            .map(|frame| IoSlice::new(frame.as_ref()))
-            .filter(|slice| !slice.is_empty())
-            .collect()
+    pub(super) fn send_some(&self, slices: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.send_slices(slices, Self::SEND_SOME_FLAGS)
     }
 
     fn send_slices(&self, slices: &[IoSlice<'_>], flags: SendFlags) -> io::Result<usize> {

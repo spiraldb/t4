@@ -1,17 +1,11 @@
-use std::num::{NonZeroU8, NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bytes::Bytes;
-use futures_util::future::BoxFuture;
-
-use super::{
-    CacheStoreFetch, FileVersionKey, ReadRound, RoundEnd, RoundFetches, ServedOutput,
-    VersionIdSource,
-};
+use super::{RoundEnd, StoreRound};
 use crate::cache::Sleep;
 use crate::cache::policy::{
     ClockPolicy, PlacementPolicy, ReadIntent, ReadPlan, ReadPolicy, TierSizes,
@@ -284,28 +278,26 @@ impl InProcessCacheStore {
         range: Range<u64>,
         intent: Option<ReadIntent>,
         reads: &'s dyn ReadPolicy,
-    ) -> BoxFuture<'s, Result<Option<Box<dyn ReadRound<'s> + 's>>>> {
-        Box::pin(async move {
-            let Ok((file, provisional)) = self.cache.resolve_provisional(path, Some(e_tag), size)
-            else {
-                return Ok(None);
-            };
-            let round = InProcessRound::start(
-                &self.cache,
-                self.sleep.as_ref(),
-                reads,
-                file,
-                provisional,
-                range,
-                intent,
-            );
-            Ok(Some(<dyn ReadRound>::boxed(round)))
-        })
+    ) -> Result<Option<StoreRound<'s>>> {
+        let Ok((file, provisional)) = self.cache.resolve_provisional(path, Some(e_tag), size)
+        else {
+            return Ok(None);
+        };
+        let round = InProcessRound::start(
+            &self.cache,
+            self.sleep.as_ref(),
+            reads,
+            file,
+            provisional,
+            range,
+            intent,
+        );
+        Ok(Some(StoreRound::InProcess(round)))
     }
 }
 
 /// The owner serves a client's read through it as well, with the client's plan.
-pub(in crate::cache::cache_stores) struct InProcessRound<'s> {
+pub(in crate::cache) struct InProcessRound<'s> {
     cache: &'s ObjectCache,
     sleep: Option<&'s Sleep>,
     reads: &'s dyn ReadPolicy,
@@ -378,13 +370,14 @@ impl<'s> InProcessRound<'s> {
         Ok((fetches, FetchingRound(self)))
     }
 
-    fn plan_gets_by_policy(mut self) -> Result<RoundFetches<'s>> {
+    pub(super) fn plan_gets_by_policy(
+        mut self,
+    ) -> Result<(Vec<FetchedBlocks<'s>>, FetchingRound<'s>)> {
         while let Some(held) = self.locate()? {
             let gets = held.run().planned_by(self.reads, &self.file, self.intent);
             self.take_gets(held, &gets);
         }
-        let (fetches, fetching) = self.into_fetches()?;
-        Ok(RoundFetches::new(fetches, fetching.ended()))
+        self.into_fetches()
     }
 }
 
@@ -393,7 +386,7 @@ pub(in crate::cache::cache_stores) struct FetchingRound<'s>(InProcessRound<'s>);
 
 impl<'s> FetchingRound<'s> {
     /// Done once the round's fetches and its reads from the tiers are.
-    async fn ended(self) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
+    pub(super) async fn ended(self) -> Result<RoundEnd<InProcessRound<'s>, PartialRead>> {
         let timer = self.0.sleep.map(WaitTimer::sleep);
         self.ended_with(timer).await
     }
@@ -425,44 +418,6 @@ impl<'s> FetchingRound<'s> {
             round.reads,
         );
         Ok(RoundEnd::Retry(round))
-    }
-}
-
-impl<'s> ReadRound<'s> for InProcessRound<'s> {
-    fn plan_gets(self: Box<Self>) -> BoxFuture<'s, Result<RoundFetches<'s>>> {
-        Box::pin(std::future::ready(self.plan_gets_by_policy()))
-    }
-}
-
-impl ServedOutput for PartialRead {
-    fn into_bytes(self: Box<Self>) -> Option<Bytes> {
-        PartialRead::into_bytes(*self)
-    }
-}
-
-impl<'s> CacheStoreFetch<'s> for FetchedBlocks<'s> {
-    fn range(&self) -> Range<u64> {
-        FetchedBlocks::range(self)
-    }
-
-    fn file(&self) -> FileVersionKey {
-        FileVersionKey::new(VersionIdSource::OwnCache, FetchedBlocks::file(self))
-    }
-
-    fn race(&self) -> NonZeroU8 {
-        FetchedBlocks::race(self)
-    }
-
-    fn late_race(&self) -> Option<Duration> {
-        FetchedBlocks::late_race(self)
-    }
-
-    fn land(&mut self, piece: Bytes) -> BoxFuture<'_, Result<()>> {
-        Box::pin(FetchedBlocks::land(self, piece))
-    }
-
-    fn finish(self: Box<Self>) -> BoxFuture<'s, Result<()>> {
-        Box::pin(FetchedBlocks::finish(*self))
     }
 }
 
@@ -565,6 +520,7 @@ mod tests {
     fn in_process_plans_both_sparse_runs_without_cross_run_widening() {
         use super::{FetchingRound, InProcessRound, RoundEnd};
         use crate::cache::BLOCK_SIZE_U64 as MIB;
+        use crate::cache::cache_stores::CacheStoreFetch;
         use crate::cache::policy::{
             FetchRuns, IoEvent, LocatedRead, PlannedGet, ReadPlan, ReadPolicy,
         };
@@ -602,12 +558,12 @@ mod tests {
             let RoundEnd::Retry(next) = block_on(FetchingRound(round).ended()).unwrap() else {
                 panic!("both abandoned blocks need a retry");
             };
-            let planned = next.plan_gets_by_policy().unwrap();
+            let planned = block_on(super::StoreRound::InProcess(next).plan_gets()).unwrap();
             let ranges: Vec<_> = planned.fetches.iter().map(|fetch| fetch.range()).collect();
             assert_eq!(ranges, [0..MIB, size - MIB..size]);
             for mut fetch in planned.fetches {
                 block_on(fetch.land(bytes::Bytes::from(vec![7; MIB as usize]))).unwrap();
-                block_on(fetch.finish()).unwrap();
+                block_on(fetch.finish_owned()).unwrap();
             }
             assert!(matches!(
                 block_on(planned.ended).unwrap(),

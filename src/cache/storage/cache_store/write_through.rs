@@ -36,7 +36,6 @@ impl ObjectCache {
         let total = pieces
             .iter()
             .try_fold(0u64, |acc, piece| acc.checked_add(piece.len() as u64));
-        debug_assert_eq!(total, Some(size));
         total == Some(size)
     }
 
@@ -244,14 +243,17 @@ impl<'a> PieceCursor<'a> {
     }
 }
 
-#[cfg(all(test, debug_assertions))]
+#[cfg(test)]
 mod tests {
     use super::ObjectCache;
 
     #[test]
-    #[should_panic]
     fn nonempty_payload_requires_bytes() {
-        ObjectCache::pieces_match_size(&[], 1);
+        assert!(!ObjectCache::pieces_match_size(&[], 1));
+        let pieces = [bytes::Bytes::from_static(b"abc"), bytes::Bytes::new()];
+        for size in 0..=4 {
+            assert_eq!(ObjectCache::pieces_match_size(&pieces, size), size == 3);
+        }
     }
 }
 

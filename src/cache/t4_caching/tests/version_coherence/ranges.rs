@@ -49,8 +49,14 @@ fn get_ranges_is_single_version_coherent_across_tagged_and_untagged_overwrites()
                 let mut ans = mem.get_opts(loc, opts).await?;
                 ans.meta.e_tag = None;
                 ans.meta.version = None;
-                if head && loc == &pf && flip.swap(false, Ordering::AcqRel) {
-                    mem.put(&pf, v3.into()).await?;
+                if loc == &pf {
+                    let first = head && flip.swap(false, Ordering::AcqRel);
+                    ans.meta.last_modified = (std::time::UNIX_EPOCH
+                        + Duration::from_secs(if first { 1 } else { 2 }))
+                    .into();
+                    if first {
+                        mem.put(&pf, v3.into()).await?;
+                    }
                 }
                 Ok(ans)
             })
@@ -60,6 +66,16 @@ fn get_ranges_is_single_version_coherent_across_tagged_and_untagged_overwrites()
         assert!(!inner.take_asked().contains(&bounded(0..2 * MIB + 64)));
         flip.store(true, Ordering::Release);
         expect(block_on(store.get_ranges(&p_flip, &ranges)).unwrap(), &v3);
+
+        assert_eq!(
+            inner
+                .take_asked()
+                .iter()
+                .filter(|ask| **ask == Asked::Head)
+                .count(),
+            2,
+            "the first span must agree with the original HEAD"
+        );
 
         // 3. Untagged `version: Some(...)` pins `GetOptions.version` across spans and retries.
         let p_ver = Path::from("untagged-ver");

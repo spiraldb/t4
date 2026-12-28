@@ -39,7 +39,10 @@ impl fmt::Debug for FileHandle {
 impl T4Caching {
     /// Opens the file at `location`, with a HEAD only if no list or read through the cache saw it.
     pub async fn open(&self, location: &Path) -> object_store::Result<FileHandle> {
-        let file = self.known_file(location).await?;
+        let file = match self.cached_known_file(location) {
+            Some(file) => file,
+            None => self.fetch_known_file(location).await?,
+        };
         Ok(FileHandle::new(self.handle_backend(), file))
     }
 
@@ -164,13 +167,10 @@ impl FileHandle {
         range: Range<u64>,
         intent: Option<ReadIntent>,
     ) -> object_store::Result<Bytes> {
-        let mut extensions = Extensions::new();
-        if let Some(intent) = intent {
-            extensions.insert(intent);
-        }
-        let reader = ObjectRead::new(&self.store, &self.file, &extensions);
+        let extensions = Extensions::new();
+        let reader = ObjectRead::new(&self.store, &self.file, &extensions, intent);
         if self.can_read_cache_on_miss()
-            && let Some(bytes) = reader.read_through_checked(range.clone(), intent).await?
+            && let Some(bytes) = reader.read_through_checked(range.clone()).await?
         {
             return Ok(bytes);
         }

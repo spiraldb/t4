@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::read::{FetchRuns, Io, IoEvent, IoPhase, LocatedRead, ReadPlan, ReadPolicy};
 use crate::cache::BLOCK_SIZE_U64;
-use crate::io::sync::Mutex;
+use crate::io::sync::{Mutex, MutexGuard};
 
 /// Races normal and latency GETs once after a size-dependent delay.
 /// Bulk GETs contribute samples but never race.
@@ -44,7 +44,14 @@ impl RaceStragglers {
 
     /// The delay for a GET of exactly `bytes` bytes.
     pub fn trigger_for(&self, bytes: u64) -> Duration {
-        self.heard.lock().unwrap().trigger_for(bytes)
+        let estimates = self.heard().estimates();
+        estimates.trigger_for(bytes)
+    }
+
+    fn heard(&self) -> MutexGuard<'_, Heard> {
+        self.heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -57,22 +64,18 @@ impl Default for RaceStragglers {
 
 impl ReadPolicy for RaceStragglers {
     fn plan(&self, read: &LocatedRead<'_>) -> ReadPlan {
-        let plan = self.fetches.plan(read);
+        let mut plan = self.fetches.plan(read);
         if read.is_bulk() {
             return plan;
         }
-        let heard = self.heard.lock().unwrap();
-        ReadPlan::new(
-            plan.gets()
-                .iter()
-                .map(|get| {
-                    let blocks = get.blocks();
-                    let start = read.block_bytes(blocks.start).start;
-                    let end = read.block_bytes(blocks.end - 1).end;
-                    get.clone().with_late_race(heard.trigger_for(end - start))
-                })
-                .collect(),
-        )
+        let estimates = self.heard().estimates();
+        for get in plan.gets_mut() {
+            let blocks = get.blocks();
+            let start = read.block_bytes(blocks.start).start;
+            let end = read.block_bytes(blocks.end - 1).end;
+            get.set_late_race(estimates.trigger_for(end - start));
+        }
+        plan
     }
 
     fn on_io(&self, event: &IoEvent<'_>) {
@@ -81,12 +84,8 @@ impl ReadPolicy for RaceStragglers {
             answered, received, ..
         } = event.phase()
         {
-            self.heard.lock().unwrap().on_landed(
-                event.io().bytes(),
-                answered,
-                received,
-                self.quantile,
-            );
+            self.heard()
+                .on_landed(event.io().bytes(), answered, received, self.quantile);
         }
     }
 }
@@ -98,30 +97,44 @@ struct Heard {
 }
 
 impl Heard {
-    fn body_for(&self, bytes: u64) -> Duration {
-        match self.per_mib.estimate {
-            Some(rate) => Self::scale(rate, bytes, BLOCK_SIZE_U64),
-            None => Self::scale(RaceStragglers::START, bytes, FetchRuns::NORMAL_GET_MOST),
+    fn estimates(&self) -> Estimates {
+        Estimates {
+            base: self.base.estimate,
+            per_mib: self.per_mib.estimate,
         }
     }
 
     fn on_landed(&mut self, bytes: u64, answered: Duration, received: Duration, quantile: f64) {
         let base_sample = if bytes >= RaceStragglers::MIN_RATE_BYTES {
-            let rate = Self::scale(received.saturating_sub(answered), BLOCK_SIZE_U64, bytes);
+            let rate = Estimates::scale(received.saturating_sub(answered), BLOCK_SIZE_U64, bytes);
             self.per_mib.hear(rate, quantile);
             answered
         } else {
-            answered.max(received.saturating_sub(self.body_for(bytes)))
+            answered.max(received.saturating_sub(self.estimates().body_for(bytes)))
         };
         self.base.hear(base_sample, quantile);
     }
+}
+
+struct Estimates {
+    base: Option<Duration>,
+    per_mib: Option<Duration>,
+}
+
+impl Estimates {
+    fn body_for(&self, bytes: u64) -> Duration {
+        match self.per_mib {
+            Some(rate) => Self::scale(rate, bytes, BLOCK_SIZE_U64),
+            None => Self::scale(RaceStragglers::START, bytes, FetchRuns::NORMAL_GET_MOST),
+        }
+    }
 
     fn trigger_for(&self, bytes: u64) -> Duration {
-        let Some(base) = self.base.estimate else {
+        let Some(base) = self.base else {
             return RaceStragglers::START;
         };
         let trigger = base.saturating_add(self.body_for(bytes));
-        if self.per_mib.estimate.is_none() && bytes >= RaceStragglers::MIN_RATE_BYTES {
+        if self.per_mib.is_none() && bytes >= RaceStragglers::MIN_RATE_BYTES {
             trigger.max(RaceStragglers::START)
         } else {
             trigger
@@ -226,6 +239,22 @@ mod tests {
             assert_eq!(late_races(&policy, Some(ReadIntent::Throughput)), [None]);
             assert_eq!(late_races(&policy, Some(ReadIntent::Warm)), [None]);
         });
+    }
+
+    #[cfg(not(any(feature = "shuttle", loom)))]
+    #[test]
+    fn a_poisoned_sample_lock_still_accepts_samples_and_plans_reads() {
+        let policy = RaceStragglers::default();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = policy.heard();
+            panic!("interrupt a sample");
+        });
+        assert!(policy.heard.is_poisoned());
+        for _ in 0..RaceStragglers::HEARD {
+            policy.on_io(&landed(10));
+        }
+        assert_eq!(policy.trigger(), Duration::from_millis(10));
+        assert_eq!(late_races(&policy, None), [Some(policy.trigger())]);
     }
 
     #[test]

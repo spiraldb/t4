@@ -1,4 +1,5 @@
 use super::*;
+use crate::cache::cache_stores::CacheStoreFetch;
 
 /// A client may name a version of any size: planned, a read of all of it would take the owner's
 /// memory, for bytes that come back in no frame.
@@ -610,7 +611,7 @@ fn a_sparse_retry_plans_both_distant_gets_in_one_shared_round() {
             for _ in range.step_by(MIB as usize) {
                 block_on(fetch.land(block.clone())).unwrap();
             }
-            block_on(fetch.finish()).unwrap();
+            block_on(fetch.finish_owned()).unwrap();
         }
         let RoundEnd::Retry(retry) = block_on(first.ended).unwrap() else {
             panic!("the two abandoned claims require a retry");
@@ -626,7 +627,7 @@ fn a_sparse_retry_plans_both_distant_gets_in_one_shared_round() {
         );
         for mut fetch in retry.fetches {
             block_on(fetch.land(block.clone())).unwrap();
-            block_on(fetch.finish()).unwrap();
+            block_on(fetch.finish_owned()).unwrap();
         }
         assert!(matches!(
             block_on(retry.ended).unwrap(),
@@ -799,7 +800,7 @@ fn oversized_and_invalid_client_plans_use_default_gets_on_the_same_connection() 
             assert_eq!(fetch.range(), 0..2 * MIB);
             let data = Bytes::from(vec![5; 2 * MIB as usize]);
             block_on(fetch.land(data.clone())).unwrap();
-            block_on(fetch.finish()).unwrap();
+            block_on(fetch.finish_owned()).unwrap();
             let crate::cache::cache_stores::RoundEnd::Served(output) =
                 block_on(work.ended).unwrap()
             else {
@@ -962,7 +963,7 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
         for mut fetch in work.fetches {
             let r = fetch.range();
             block_on(fetch.land(three_bytes.slice(r.start as usize..r.end as usize))).unwrap();
-            block_on(fetch.finish()).unwrap();
+            block_on(fetch.finish_owned()).unwrap();
         }
         let crate::cache::cache_stores::RoundEnd::Served(out) = block_on(work.ended).unwrap()
         else {
@@ -1067,7 +1068,6 @@ fn arbtest_arbitrary_client_plans_preserve_connection_and_serve_exact_bytes() {
 #[cfg(feature = "shuttle")]
 #[test]
 fn arbtest_sparse_plans_collect_every_run_before_fetch() {
-    use crate::cache::cache_stores::ReadRound;
     arbtest::arbtest(|u| {
         let count = u.int_in_range(2..=4u32)?;
         let stride = u.int_in_range(258..=320u32)?;
@@ -1156,7 +1156,8 @@ fn arbtest_sparse_plans_collect_every_run_before_fetch() {
             ))
             .unwrap()
             .unwrap();
-            let work = block_on(Box::new(round).plan_gets()).unwrap();
+            let work = block_on(crate::cache::cache_stores::StoreRound::Client(round).plan_gets())
+                .unwrap();
             assert_eq!(work.fetches.len(), count as usize);
             for (i, fetch) in work.fetches.iter().enumerate() {
                 let start = i as u64 * u64::from(stride) * MIB;

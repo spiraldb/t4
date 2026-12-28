@@ -17,8 +17,8 @@ pending disk writes and seal the log (`AppendState::Sealed`).
 | `SIGKILL` or process crash | Cold | Warm in steady state (at most 48 MiB lost). A crash during owner rotation can cause a cold start. |
 | Any exit followed by host reboot | Warm after clean drop, else cold | Cold |
 
-The 48 MiB limit excludes the startup interval between `CacheFileOwner::claim` and `PersistenceLog::rebase`.
-If the process dies in this interval, the next build rejects the old owner ID and starts cold.
+The 48 MiB limit excludes the startup interval between the `<log>` rename in `PersistenceLog::rebase` and `CacheFileOwner::claim`.
+If the process dies in this interval, the next build rejects the mismatched owner ID and starts cold; if `<log>.tmp` fails before the rename, the previous owner stamps and log remain warm.
 
 ## Terms
 
@@ -129,15 +129,17 @@ If the process dies in this interval, the next build rejects the old owner ID an
      simulates process termination and skips draining and flushing. Only
      `shutdown().await` performs a clean shutdown in simulation mode.
    - **Startup rebase.** Each build checks the log against the old owner
-     stamps under the file locks. It then stamps all files with one fresh
-     owner ID, even after a warm restart, writes the valid block locations
-     (or an empty base) under that ID to `<log>.tmp`, and renames `<log>.tmp`
-     over `<log>` before any chunk can be reused. An offline copy or hard link
-     of a previous build's log retains the old ID and can no longer claim
-     reused chunks (copying or hard-linking `<log>` while the cache is running
-     violates exclusive file ownership). If the process dies or `<log>.tmp`
-     fails to publish between `claim` and `rename`, the old `<log>` mismatches
-     the new owner stamp and the next build falls back to a cold start.
+     stamps under the file locks, generates one fresh owner ID, even after a
+     warm restart, writes the valid block locations (or an empty base) under
+     that ID to `<log>.tmp`, renames `<log>.tmp` over `<log>`, and then stamps
+     all files with that fresh owner ID before any chunk can be reused. An
+     offline copy or hard link of a previous build's log retains the old ID and
+     can no longer claim reused chunks (copying or hard-linking `<log>` while
+     the cache is running violates exclusive file ownership). If `<log>.tmp`
+     fails before the rename, the previous owner stamps and `<log>` remain warm;
+     if the process dies after the rename and before `claim` finishes, the new
+     `<log>` mismatches the unclaimed file stamps and the next build falls back
+     to a cold start.
 
 7. **Replay enforces strict format and Verus-verified chunk invariants.**
    `LogBase::FORMAT = 2` (`b"t4 disk\n"`) and `DiskLog::FORMAT = 2`
@@ -297,7 +299,7 @@ If the process dies in this interval, the next build rejects the old owner ID an
 
       Below the reserve, any unplaced memory victim evicts directly in RAM so
       fresh blocks keep caching; returning a victim to the memory policy on
-      transient disk-pin contention happens only when every drive retains its
+      transient disk-pin contention happens while at least one drive retains its
       reserve.
       Larger writes and filesystems with unknown or copy-on-write behavior still require the full reservation.
 

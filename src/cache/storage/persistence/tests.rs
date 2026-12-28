@@ -57,6 +57,37 @@ fn a_log_is_replayed_and_rebased_on_each_build() {
 }
 
 #[test]
+fn a_failed_temporary_base_preserves_the_old_owners_and_warm_replay() {
+    use crate::cache::storage::disk::{CacheFiles, DiskFile};
+    use std::num::NonZeroU32;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FileSystem::default();
+    let path = dir.path().join("log");
+    let names = ["cache0", "cache1"];
+    let files = opened(dir.path(), &names);
+    for file in &files {
+        file.set_size(CacheFiles::expected_file_len(4)).unwrap();
+    }
+    PersistenceLog::at(&fs, &path, &files, 4)
+        .unwrap()
+        .unwrap()
+        .seed(&sample_base())
+        .unwrap();
+    drop(files);
+
+    let disks = names.map(|name| DiskFile::new(dir.path().join(name), 4 * MIB));
+    let open = || CacheFiles::open(&fs, &disks, Some(&path), NonZeroU32::MIN, false);
+    let temporary = dir.path().join("log.tmp");
+    std::fs::create_dir(&temporary).unwrap();
+    assert!(open().is_err());
+    std::fs::remove_dir(temporary).unwrap();
+    let mut cache = open().unwrap();
+    let paths = PathTable::with_capacity(std::num::NonZeroUsize::new(4).unwrap());
+    assert_eq!(cache.restore_paths(&paths), sample_base().into_versions());
+}
+
+#[test]
 fn a_log_keeps_nothing_once_another_build_claims_one_of_its_files() {
     let dir = tempfile::tempdir().unwrap();
     let log_path = dir.path().join("log");
@@ -115,6 +146,14 @@ fn bytes_no_cache_could_have_kept_are_no_base() {
         .unwrap()
         .unwrap();
     let layout = place.layout();
+    let boot = log::BootId::current(&FileSystem::default()).unwrap();
+    let mut framed = log::DiskLog::base(&sample_base(), layout, boot);
+    assert_eq!(
+        log::DiskLog::replay_complete(&framed, layout, boot),
+        Some(sample_base())
+    );
+    *framed.last_mut().unwrap() ^= 1;
+    assert_eq!(log::DiskLog::replay(&framed, layout, boot), None);
     let whole = sample_base().encode(layout);
     assert_eq!(LogBase::decode(&whole, layout), Some(sample_base()));
     for cut in 0..whole.len() {
@@ -149,12 +188,19 @@ fn bytes_no_cache_could_have_kept_are_no_base() {
         ("a version with no block", vec![a(1, &[])]),
     ];
     for (what, versions) in impossible {
-        let bytes = LogBase {
+        let base = LogBase {
             next_id: 9,
             versions,
-        }
-        .encode(layout);
+        };
+        let bytes = base.encode(layout);
         assert_eq!(LogBase::decode(&bytes, layout), None, "{what}");
+        let framed = log::DiskLog::base(&base, layout, boot);
+        assert_eq!(log::DiskLog::replay(&framed, layout, boot), None, "{what}");
+        assert_eq!(
+            log::DiskLog::replay_complete(&framed, layout, boot),
+            None,
+            "{what}"
+        );
     }
 
     std::fs::write(place.path(), b"no log").unwrap();

@@ -38,7 +38,6 @@ use futures_util::future::join;
 #[cfg(all(unix, test, feature = "object-store"))]
 use futures_util::future::join_all;
 
-#[derive(Clone)]
 struct Cache {
     /// Inline handle for in-process caches (`None` in shared mode), declared before `cache_store`
     /// so any direct reference drops first and avoids chasing `Arc<CacheStore>` across cache lines
@@ -174,16 +173,17 @@ impl<T> CacheBuilder<T> {
     }
 
     /// Adds a Unix cache file with a capacity of at least 1 MiB, one file per drive.
-    /// The cache stripes blocks equally across files. Each file stores as many whole
-    /// 1 MiB blocks as the smallest file permits. Extra capacity stays unused.
+    /// The cache stripes blocks equally across files. Every file must specify the same
+    /// number of whole 1 MiB blocks (`Error::InvalidArgument` otherwise); trailing
+    /// sub-block bytes stay unused.
     ///
     /// `build` locks each file and fails if the path is replaced while it opens. A file that was
     /// truncated or replaced since the last run starts the cache cold. While the cache is open, no
     /// other process may write, truncate, or replace its files: `t4` does not detect that.
     ///
-    /// Files take room as blocks are written. A block goes to disk only while each filesystem
-    /// keeps 64 MiB and two blocks free. The check is best effort: another writer on the same
-    /// filesystem can still fill it.
+    /// Files take room as blocks are written. A block allocates new space on a drive only while
+    /// that filesystem keeps 64 MiB and two blocks free; already-allocated extents remain reusable.
+    /// The check is best effort: another writer on the same filesystem can still fill it.
     pub fn with_disk_file(mut self, path: impl Into<PathBuf>, capacity: u64) -> Self {
         self.disk_files.push(DiskFile::new(path.into(), capacity));
         self
@@ -219,10 +219,10 @@ impl<T> CacheBuilder<T> {
     /// Bounds the live path-to-version entries held in the cache's path index and (with
     /// `object-store`) the cached `ObjectMeta` and `Attributes` entries in `T4Caching`.
     ///
-    /// Path eviction leaves data blocks in their tiers. On a path index miss, a cache
-    /// with a persistence log can recover a matching version ID from the log.
-    /// It can then reuse resident disk blocks without a remote fetch.
-    /// Without a log, a cache allocates a fresh version ID and fetches the blocks again.
+    /// The path index gives recently read paths a second chance at eviction.
+    /// Eviction frees blocks unless the persistence log records their version.
+    /// A later lookup can recover a logged ID and reuse its resident blocks.
+    /// The metadata cache uses strict FIFO order.
     ///
     /// The limit must exceed zero. The path index defaults to `max(65_536, 4 * total_chunks)`.
     /// The metadata cache in `T4Caching` defaults to [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`).
@@ -498,6 +498,9 @@ impl Cache {
 
     #[cfg(feature = "object-store")]
     async fn known_size(&self, path: &[u8]) -> Option<u64> {
+        if let Some(cache) = &self.direct_local_cache {
+            return cache.known_size(path);
+        }
         self.cache_store.known_size(path).await
     }
 
@@ -505,7 +508,6 @@ impl Cache {
         self.cache_store.shutdown().await
     }
 
-    #[cfg(feature = "object-store")]
     #[inline]
     fn direct_local_cache(&self) -> Option<Arc<ObjectCache>> {
         self.direct_local_cache.clone()

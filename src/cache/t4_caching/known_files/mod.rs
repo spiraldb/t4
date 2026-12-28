@@ -32,6 +32,8 @@ pub(super) struct KnownFile {
     attributes: Option<Attributes>,
     /// Snapshots can read the generation. Only the slot owns its lease.
     observation: Arc<AtomicU64>,
+    /// Shared-client retirement sequence that must be confirmed before a warm HEAD returns this entry.
+    barrier_seq: u64,
     version_hint: VersionHint,
     /// A caller hint that conflicts with a verified slot never owns its lease; clears once a
     /// store response verifies or rejects the hint so later supersession bypasses block widening.
@@ -48,6 +50,7 @@ impl KnownFile {
         meta: &ObjectMeta,
         attributes: Option<&Attributes>,
         compatible: Option<&Self>,
+        barrier_seq: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
             meta: ObjectMeta {
@@ -58,6 +61,7 @@ impl KnownFile {
             observation: compatible
                 .map(|file| Arc::clone(&file.observation))
                 .unwrap_or_default(),
+            barrier_seq: compatible.map_or(barrier_seq, |file| file.barrier_seq.max(barrier_seq)),
             detached_hint: AtomicBool::new(false),
             version_hint: compatible
                 .map_or_else(VersionHint::new, |file| file.version_hint.clone()),
@@ -410,6 +414,8 @@ impl ListingSnapshot {
 pub(super) struct KnownFiles {
     metas: ObservedPathMap<KnownEntry>,
     cache_store: Weak<CacheStore>,
+    retired_seq: AtomicU64,
+    confirmed_seq: AtomicU64,
     stripes: Box<[PathStripe; EPOCH_STRIPES]>,
 }
 
@@ -418,6 +424,8 @@ impl KnownFiles {
         Self {
             metas: ObservedPathMap::new_observed(capacity),
             cache_store,
+            retired_seq: AtomicU64::new(0),
+            confirmed_seq: AtomicU64::new(0),
             // Build on the heap because the stripe array exceeds a Shuttle task's stack.
             stripes: (0..EPOCH_STRIPES)
                 .map(|_| PathStripe::default())
@@ -601,25 +609,28 @@ impl KnownFiles {
         };
         debug_assert!(fence.slot_obs <= fence.current_obs);
         if !fence.decides_to_keep(before) {
-            return KnownFile::snapshot(location, meta, attributes, None);
+            return KnownFile::snapshot(location, meta, attributes, None, 0);
         }
         let compatible = current
             .map(|(_, entry)| entry)
             .filter(|entry| entry.file().has_bytes_of(meta));
-        if !matches!(&compatible, Some(KnownEntry::Verified { .. })) {
+        let barrier_seq = if !matches!(&compatible, Some(KnownEntry::Verified { .. })) {
             let scope = meta.e_tag.as_deref().map_or(PathRetirement::All, |e_tag| {
                 PathRetirement::ExceptVersion {
                     e_tag,
                     size: meta.size,
                 }
             });
-            self.retire_cache_paths(Some((key, scope)));
-        }
+            self.retire_cache_paths(Some((key, scope)))
+        } else {
+            0
+        };
         let file = KnownFile::snapshot(
             location,
             meta,
             attributes,
             compatible.as_ref().map(KnownEntry::file),
+            barrier_seq,
         );
         let lease = match compatible {
             Some(KnownEntry::Verified { lease, .. }) => lease,
@@ -641,15 +652,23 @@ impl KnownFiles {
             return file;
         }
         let _writes = self.stripe_for(key).writes.lock();
-        let current = self.metas.read(key, Clone::clone);
-        if let Some(file) = current.as_ref().and_then(|entry| entry.listed_hit(&meta)) {
+        let (hit, detached_hint) = self
+            .metas
+            .read(key, |entry| {
+                (
+                    entry.listed_hit(&meta),
+                    matches!(entry, KnownEntry::Verified { .. }),
+                )
+            })
+            .unwrap_or_default();
+        if let Some(file) = hit {
             return file;
         }
-        let detached_hint = matches!(current, Some(KnownEntry::Verified { .. }));
         let file = Arc::new(KnownFile {
             meta,
             attributes: None,
             observation: Arc::default(),
+            barrier_seq: 0,
             version_hint: VersionHint::new(),
             detached_hint: AtomicBool::new(detached_hint),
         });
@@ -790,6 +809,11 @@ impl KnownFiles {
             && conditions.if_modified_since.is_none())
         .then(|| Self::single_etag(conditions.if_none_match.as_deref()))
         .flatten();
+        // A timestamp-only 304 provides no ETag evidence and admits rollback to another ETag.
+        if matches!(error, NotModified { .. }) && conditions.if_none_match.is_none() {
+            self.forget_path(location);
+            return true;
+        }
         let retirement = match error {
             Precondition { .. } => {
                 single_if_match.map_or(PathRetirement::All, PathRetirement::OnlyETag)
@@ -809,7 +833,6 @@ impl KnownFiles {
         });
         let (metas_action, scope) = match kept_state.as_ref() {
             Some((false, is_verified, entry_tag)) => {
-                // A timestamp alone cannot verify the ETag of a caller hint.
                 let scope = if *is_verified {
                     entry_tag
                         .as_deref()
@@ -840,11 +863,12 @@ impl KnownFiles {
         if conditions.version.is_none()
             && let GetResultPayload::Stream(stream) = answer.payload
         {
-            answer.payload = GetResultPayload::Stream(self.observe_byte_stream(
-                location.clone(),
-                conditions,
+            let observed = ObservedFileStream {
                 stream,
-            ));
+                source: StreamSource::Forwarded(Arc::clone(self), location.clone(), conditions),
+                syncing: None,
+            };
+            answer.payload = GetResultPayload::Stream(observed.boxed());
         }
         answer
     }
@@ -856,48 +880,34 @@ impl KnownFiles {
     ) -> ObservedFileStream<'a> {
         ObservedFileStream {
             stream,
-            known: self,
-            file,
+            source: StreamSource::Pinned(self, file),
             syncing: None,
         }
     }
 
-    pub(super) fn observe_byte_stream(
-        self: &Arc<Self>,
-        location: Path,
-        conditions: GetOptions,
-        stream: BoxStream<'static, object_store::Result<Bytes>>,
-    ) -> BoxStream<'static, object_store::Result<Bytes>> {
-        if conditions.version.is_some() {
-            return stream;
-        }
-        let known = Arc::clone(self);
-        stream
-            .then(move |item| {
-                let known = Arc::clone(&known);
-                let location = location.clone();
-                let conditions = conditions.clone();
-                async move {
-                    if let Err(ref error) = item
-                        && known.forget_on_error(&location, &conditions, error)
-                    {
-                        known.sync_forgets().await;
-                    }
-                    item
-                }
-            })
-            .boxed()
-    }
-
-    /// A missing path means that every path must retire.
-    fn retire_cache_paths(&self, path: Option<(&[u8], PathRetirement<'_>)>) {
+    /// A missing path means that every path must retire. Returns a non-zero barrier sequence
+    /// when a shared-mode client queued a retirement that awaits owner confirmation.
+    fn retire_cache_paths(&self, path: Option<(&[u8], PathRetirement<'_>)>) -> u64 {
         let Some(store) = self.cache_store.upgrade() else {
-            return;
+            return 0;
         };
+        let is_local = store.local_cache().is_some();
         match path {
             Some((key, scope)) => store.forget_path(key, scope),
             None => store.forget_all_paths(),
         }
+        if is_local {
+            0
+        } else {
+            // Increment after queueing into `ClientRetirements` so any `sync_forgets` that
+            // observes this sequence via `Acquire` also sees the queued retirement.
+            self.retired_seq.fetch_add(1, Ordering::AcqRel) + 1
+        }
+    }
+
+    #[inline]
+    pub(super) fn needs_barrier(&self, file: &KnownFile) -> bool {
+        file.barrier_seq != 0 && self.confirmed_seq.load(Ordering::Acquire) < file.barrier_seq
     }
 
     pub(super) fn remembering(
@@ -928,7 +938,11 @@ impl KnownFiles {
 
     pub(super) async fn sync_forgets(&self) {
         if let Some(store) = self.cache_store.upgrade() {
+            let target = self.retired_seq.load(Ordering::Acquire);
             store.sync_forgets().await;
+            if target != 0 && !store.has_unconfirmed_retirements() {
+                self.confirmed_seq.fetch_max(target, Ordering::Release);
+            }
         }
     }
 
@@ -958,13 +972,15 @@ impl fmt::Debug for KnownFiles {
     }
 }
 
-/// Retires contradicted `KnownFiles` / `PathTable` entries when a streaming body yields an error,
-/// borrowing `&KnownFiles` and `&KnownFile` so concurrent readers neither allocate nor dirty
-/// shared `Arc` reference-count cache lines on the `Ok` path.
+/// A pinned read borrows its handle. A forwarded response owns its request.
+enum StreamSource<'a> {
+    Pinned(&'a KnownFiles, &'a KnownFile),
+    Forwarded(Arc<KnownFiles>, Path, GetOptions),
+}
+
 pub(super) struct ObservedFileStream<'a> {
     stream: BoxStream<'static, object_store::Result<Bytes>>,
-    known: &'a KnownFiles,
-    file: &'a KnownFile,
+    source: StreamSource<'a>,
     syncing: Option<BoxFuture<'a, object_store::Error>>,
 }
 
@@ -981,24 +997,32 @@ impl Stream for ObservedFileStream<'_> {
         }
         match this.stream.as_mut().poll_next(cx) {
             Poll::Ready(Some(Err(error))) => {
-                let meta = this.file.meta();
-                let conditions = GetOptions::new().with_if_match(meta.e_tag.clone());
-                if this
-                    .known
-                    .forget_on_error(&meta.location, &conditions, &error)
-                {
-                    let known = this.known;
-                    let mut fut = Box::pin(async move {
-                        known.sync_forgets().await;
-                        error
-                    });
-                    if let Poll::Ready(error) = fut.as_mut().poll(cx) {
-                        return Poll::Ready(Some(Err(error)));
+                let pinned;
+                let (known, location, conditions) = match &this.source {
+                    StreamSource::Pinned(known, file) => {
+                        let meta = file.meta();
+                        pinned = GetOptions::new().with_if_match(meta.e_tag.clone());
+                        (*known, &meta.location, &pinned)
                     }
-                    this.syncing = Some(fut);
-                    return Poll::Pending;
+                    StreamSource::Forwarded(known, path, options) => {
+                        (known.as_ref(), path, options)
+                    }
+                };
+                if !known.forget_on_error(location, conditions, &error) {
+                    return Poll::Ready(Some(Err(error)));
                 }
-                Poll::Ready(Some(Err(error)))
+                let Some(store) = known.cache_store.upgrade() else {
+                    return Poll::Ready(Some(Err(error)));
+                };
+                let mut sync = Box::pin(async move {
+                    store.sync_forgets().await;
+                    error
+                });
+                if let Poll::Ready(error) = sync.as_mut().poll(cx) {
+                    return Poll::Ready(Some(Err(error)));
+                }
+                this.syncing = Some(sync);
+                Poll::Pending
             }
             other => other,
         }
@@ -1387,596 +1411,7 @@ impl Drop for DeleteOutputGuard {
     }
 }
 
-#[cfg(test)]
-mod unit_tests {
-    use super::*;
-
-    pub(super) fn verified(path: &str) -> ObjectMeta {
-        ObjectMeta {
-            location: Path::from(path),
-            size: 16,
-            e_tag: Some("v1".to_owned()),
-            last_modified: std::time::UNIX_EPOCH.into(),
-            version: None,
-        }
-    }
-
-    pub(super) fn test_store() -> Arc<CacheStore> {
-        use crate::cache::cache_stores::{InProcessCacheStore, TierSettings};
-        use crate::io::file_system::FileSystem;
-        use std::num::NonZeroU32;
-
-        let mut tiers = TierSettings::for_test(
-            FileSystem::default(),
-            NonZeroU32::new(2).unwrap(),
-            Vec::new(),
-            None,
-            NonZeroU32::MIN,
-            false,
-            None,
-        );
-        Arc::new(CacheStore::InProcess(
-            InProcessCacheStore::open(&mut tiers).unwrap(),
-        ))
-    }
-
-    pub(super) fn staged(path: &Path) -> Option<StagedWrite> {
-        use super::super::write_staging::WriteStagingBudget;
-        let budget = WriteStagingBudget::new(128);
-        budget.stage_payload(KnownFiles::key(path), &Bytes::from(vec![1; 128]).into())
-    }
-
-    #[test]
-    fn cold_probe_can_replace_a_caller_hint_without_a_store_contradiction() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
-            let answer = verified("cold");
-            let path = &answer.location;
-            let before = known.before(path);
-            let mut hint = answer.clone();
-            hint.e_tag = Some("caller".into());
-            known.remember_listed(hint);
-            known.remember_meta(&answer, &before);
-            assert_eq!(known.get(path).unwrap().meta, answer);
-        });
-    }
-
-    #[test]
-    fn input_errors_repeat_invalidation_only_after_new_work_or_an_observation() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
-            let deletes = InFlightDeletes::new(&known);
-            let meta = verified("pending");
-            let path = &meta.location;
-            let epoch = || known.before(path).epoch;
-            deletes.started(path);
-            deletes.failed_input();
-            let first = epoch();
-            for _ in 0..64 {
-                deletes.failed_input();
-            }
-            assert_eq!(epoch(), first);
-            known.remember_meta(&meta, &known.before(path));
-            deletes.failed_input();
-            assert!(known.get(path).is_none());
-            assert_eq!(epoch(), first + 1);
-            deletes.started(path);
-            deletes.failed_input();
-            assert_eq!(epoch(), first + 3);
-            drop(deletes);
-            assert_eq!(epoch(), first + 4);
-        });
-    }
-
-    #[test]
-    fn ready_delete_errors_retire_each_pending_path_once_per_batch() {
-        use futures_util::{FutureExt, stream};
-
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(64).unwrap()));
-            let metas: Vec<_> = (0..64).map(|i| verified(&format!("delete/{i}"))).collect();
-            let inputs = metas
-                .iter()
-                .map(|m| Ok(m.location.clone()))
-                .collect::<Vec<_>>();
-            let mut results =
-                InFlightDeletes::wrap_stream(&known, stream::iter(inputs).boxed(), |paths| {
-                    let paths = paths.collect::<Vec<_>>().now_or_never().unwrap();
-                    for meta in &metas {
-                        known.remember_meta(meta, &known.before(&meta.location));
-                    }
-                    stream::iter(paths.into_iter().enumerate().map(|(i, path)| {
-                        if i % 4 == 0 {
-                            path
-                        } else {
-                            Err(object_store::Error::Generic {
-                                store: "test",
-                                source: "failed".into(),
-                            })
-                        }
-                    }))
-                    .boxed()
-                });
-            let before = known.before_listing();
-            let mut expected = before.epochs;
-            for meta in &metas {
-                assert!(known.get(&meta.location).is_some());
-                expected[KnownFiles::stripe(KnownFiles::key(&meta.location))] += 1;
-            }
-            for i in 0..metas.len() {
-                let item = results.next().now_or_never().unwrap().unwrap();
-                assert_eq!(item.is_ok(), i % 4 == 0);
-            }
-            assert!(metas.iter().all(|meta| known.get(&meta.location).is_none()));
-            assert_eq!(known.before_listing().epochs, expected);
-        });
-    }
-
-    #[test]
-    fn observed_stream_counts_the_error_until_sync_finishes() {
-        use futures_util::{FutureExt, stream};
-
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
-            let file = known.remember_listed(verified("stream"));
-            let mut observed =
-                known.observe_file_stream(&file, stream::iter([Ok(Bytes::new())]).boxed());
-            assert_eq!(observed.size_hint(), (1, Some(1)));
-            observed.syncing = Some(Box::pin(std::future::ready(object_store::Error::Generic {
-                store: "test",
-                source: "failed".into(),
-            })));
-            assert_eq!(observed.size_hint(), (2, Some(2)));
-            assert!(observed.next().now_or_never().unwrap().unwrap().is_err());
-            assert_eq!(observed.size_hint(), (1, Some(1)));
-        });
-    }
-
-    #[test]
-    fn in_flight_deletes_bound_memory_and_clear_only_on_overflowed_error_or_drop() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let known = Arc::new(KnownFiles::with_capacity(NonZeroUsize::new(8).unwrap()));
-            let deletes = InFlightDeletes::new(&known);
-
-            // An input error while an earlier valid delete is pending must not poison later clean
-            // overflows once that pending delete completes.
-            let pre = Path::from("pre");
-            deletes.started(&pre);
-            deletes.failed_input();
-            deletes.failed_outputs(1);
-            assert_eq!(deletes.lock_state().pending, 1);
-            deletes.completed(&pre);
-            deletes.started(&pre);
-            deletes.failed_outputs(1);
-            assert_eq!(deletes.lock_state().pending, 0);
-
-            let keep = Path::from("keep");
-            known.remember_meta(&verified("keep"), &known.before(&keep));
-            let burst = InFlightDeletes::MAX_IN_FLIGHT + 8;
-            for i in 0..burst {
-                deletes.started(&Path::from(format!("ok/{i}")));
-            }
-            assert!(deletes.lock_state().paths.is_empty(), "bounded on overflow");
-            for i in 0..burst {
-                deletes.completed(&Path::from(format!("ok/{i}")));
-            }
-            drop(deletes);
-            assert!(known.get(&keep).is_some(), "clean overflow keeps unrelated");
-
-            let failing = InFlightDeletes::new(&known);
-            for i in 0..burst {
-                failing.started(&Path::from(format!("err/{i}")));
-            }
-            let stale_before = known.before(&keep);
-            let stale_list = known.before_listing();
-            failing.failed_outputs(1);
-            let after_clear = known.before_listing();
-            assert!(
-                stale_list
-                    .epochs
-                    .iter()
-                    .zip(after_clear.epochs.iter())
-                    .all(|(old, new)| old < new)
-            );
-            assert!(known.get(&keep).is_none(), "overflowed error clears metas");
-            known.remember_meta(&verified("keep"), &stale_before);
-            assert!(
-                known.get(&keep).is_none(),
-                "cold HEAD started before overflowed error must not install stale entry"
-            );
-        });
-    }
-
-    #[test]
-    fn verification_of_a_listed_hint_retires_old_bytes() {
-        #[cfg(not(feature = "shuttle"))]
-        use pollster::block_on;
-        #[cfg(feature = "shuttle")]
-        use shuttle::future::block_on;
-
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let store = test_store();
-            let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
-            let cache = store.local_cache().unwrap();
-            let mut meta = verified("a");
-            let bytes = Bytes::from(vec![1; meta.size as usize]);
-            block_on(cache.admit_written(b"a", "v1", meta.size, std::slice::from_ref(&bytes)));
-            let old_bytes = || cache.try_read_memory(b"a", "v1", meta.size, 0..meta.size, None);
-
-            meta.e_tag = Some("v2".into());
-            known.remember_listed(meta.clone());
-            assert_eq!(old_bytes(), Some(bytes));
-            known.remember_meta(&meta, &known.before(&meta.location));
-            assert_eq!(old_bytes(), None);
-        });
-    }
-
-    #[test]
-    fn compatible_snapshots_share_one_observation_until_displacement() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            for evict in [false, true] {
-                let store = test_store();
-                let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
-                let cache = store.local_cache().unwrap();
-                let mut meta = verified("a");
-                let path = &meta.location;
-                let listed = known.remember_listed(meta.clone());
-                assert!(!listed.is_live_verified());
-                cache.admit_written_metadata(b"a", "v1", meta.size);
-                let _ =
-                    cache.try_read_memory(b"a", "v1", meta.size, 0..1, Some(listed.version_hint()));
-                let hint = listed.version_hint().get().unwrap();
-                let before_refresh = known.before(path);
-                let mut snapshots = vec![listed];
-                for generation in 1..=3 {
-                    meta.last_modified =
-                        (std::time::UNIX_EPOCH + std::time::Duration::from_secs(generation)).into();
-                    snapshots.push(known.remember_list_result(&meta, &known.before_listing()));
-                    let obs = known.metas.observation_of(KnownFiles::key(path)).unwrap();
-                    for snapshot in &snapshots {
-                        assert_eq!(snapshot.live_observation(), obs);
-                        assert_eq!(snapshot.version_hint().get(), Some(hint));
-                    }
-                }
-                // The same bytes do not grant a late answer the current lease.
-                let rejected = known.remember_meta(&verified("a"), &before_refresh);
-                assert!(!rejected.is_live_verified());
-
-                let error = object_store::Error::Precondition {
-                    path: path.to_string(),
-                    source: "wrong tag".into(),
-                };
-                let condition = GetOptions::new().with_if_match(Some("other"));
-                let before = snapshots[0].live_observation();
-                assert!(known.forget_on_error(path, &condition, &error));
-                let bumped = known.metas.observation_of(KnownFiles::key(path)).unwrap();
-                assert!(bumped > before);
-                assert!(!rejected.is_live_verified());
-                assert!(
-                    snapshots
-                        .iter()
-                        .all(|file| file.live_observation() == bumped)
-                );
-
-                let mut other = verified(if evict { "b" } else { "a" });
-                other.e_tag = Some("v2".into());
-                known.remember_list_result(&other, &known.before_listing());
-                assert!(snapshots.iter().all(|file| !file.is_live_verified()));
-                let reused = known.remember_list_result(&meta, &known.before_listing());
-                assert!(reused.is_live_verified());
-                assert_eq!(reused.version_hint().get(), None);
-                assert!(snapshots.iter().all(|file| !file.is_live_verified()));
-            }
-        });
-    }
-
-    #[test]
-    fn cold_probe_before_admitted_write_cannot_install() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let store = test_store();
-            let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
-            let stale_v1 = verified("write");
-            let path = &stale_v1.location;
-            let probes = [known.before(path), known.before_listing().for_path(path)];
-            let mut reservation = known.reserve_write(path, staged(path));
-            let fill = reservation
-                .resolve(Some("v2"), Some(PathRetirement::All))
-                .unwrap();
-            assert_eq!(fill.version.size(), 128);
-
-            for before in probes {
-                known.remember_meta(&stale_v1, &before);
-                assert!(known.get(path).is_none());
-                assert_eq!(store.local_cache().unwrap().known_size(b"write"), Some(128));
-            }
-        });
-    }
-
-    #[test]
-    fn cancelled_and_revoked_writes_release_both_tickets() {
-        use futures_util::FutureExt;
-
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let store = test_store();
-            let known = KnownFiles::new(NonZeroUsize::MIN, Arc::downgrade(&store));
-            let path = Path::from("write");
-            let writes = &known.stripe_for(KnownFiles::key(&path)).writes;
-            let reserve = || known.reserve_write(&path, staged(&path));
-            let cache = store.local_cache().unwrap();
-            let assert_released = || {
-                assert!(writes.no_active_admissions());
-                assert_eq!(writes.lock().track_count(), 0);
-                assert_eq!(cache.write_admission_tracks(), 0);
-            };
-            let oversized = "x".repeat(crate::cache::storage::PathTable::MAX_ETAG_LEN + 1);
-            let all = Some(PathRetirement::All);
-            assert!(reserve().resolve(Some(&oversized), all).is_none());
-            assert_released();
-            drop(reserve());
-            assert_released();
-
-            // A failed conditional update retires only the rejected tag.
-            for (tag, expected) in [("v1", None), ("v2", Some(16))] {
-                let update = reserve();
-                cache.admit_written_metadata(b"write", tag, 16);
-                let failure = object_store::Error::Precondition {
-                    path: path.to_string(),
-                    source: "wrong tag".into(),
-                };
-                let result = update.complete(Err(failure), Some("v1")).now_or_never();
-                assert!(matches!(
-                    result,
-                    Some(Err(object_store::Error::Precondition { .. }))
-                ));
-                assert_eq!(cache.known_size(b"write"), expected);
-                assert_released();
-            }
-
-            let mut first = reserve();
-            let mut second = reserve();
-            // Independent probes detect a missing clear in either ticket table.
-            let local = writes.lock().begin(b"local");
-            let owner = cache.begin_write_admission(b"owner");
-            known.forget_in_flight(true, []);
-            assert!(!writes.lock().complete(b"local", local));
-            assert!(
-                cache
-                    .begin_admit_written(b"owner", "stale", 128, owner)
-                    .is_none()
-            );
-            assert!(second.resolve(Some("second"), all).is_none());
-            assert!(first.resolve(Some("first"), all).is_none());
-            assert_released();
-            assert_eq!(cache.known_size(b"write"), None);
-            let mut pending = reserve();
-            store.forget_all_paths();
-            assert!(pending.resolve(Some("revoked-by-owner"), all).is_none());
-            assert_released();
-            assert!(reserve().resolve(Some("fresh"), all).is_some());
-            assert_released();
-        });
-    }
-
-    #[test]
-    fn open_listed_retains_live_verified_across_get_opts_attributes_upgrade() {
-        use futures_util::stream;
-        use object_store::{Attribute, AttributeValue, Extensions};
-
-        crate::io::test_schedule::TestSchedule::once(|| {
-            for listed_first in [false, true] {
-                let known = KnownFiles::with_capacity(NonZeroUsize::MIN);
-                let meta = verified("a");
-                let path = &meta.location;
-                let mut handles = Vec::new();
-                if listed_first {
-                    let hint = known.remember_listed(meta.clone());
-                    assert!(!hint.is_live_verified());
-                    handles.push(hint);
-                }
-                known.remember_list_result(&meta, &known.before_listing());
-                handles.push(known.remember_listed(meta.clone()));
-                assert!(handles.iter().all(|h| h.is_live_verified()));
-
-                // Another caller's `get_opts` / `HEAD` upgrades the entry with `Attributes`.
-                let mut attributes = Attributes::new();
-                attributes.insert(
-                    Attribute::ContentType,
-                    AttributeValue::from("application/octet-stream"),
-                );
-                let answer = GetResult {
-                    payload: GetResultPayload::Stream(Box::pin(stream::empty())),
-                    meta: meta.clone(),
-                    range: 0..meta.size,
-                    attributes: attributes.clone(),
-                    extensions: Extensions::default(),
-                };
-                known.remember_answer(path, &answer, &known.before(path));
-                assert_eq!(known.get(path).unwrap().attributes(), Some(&attributes));
-                assert!(handles.iter().all(|h| h.is_live_verified()));
-
-                known.forget_path(path);
-                assert!(handles.iter().all(|h| !h.is_live_verified()));
-            }
-        });
-    }
-}
-
 #[cfg(all(test, feature = "shuttle"))]
-mod shuttle_unit_tests {
-    use super::unit_tests::verified;
-    use super::*;
-
-    #[test]
-    fn active_admissions_only_serialize_hits_on_their_stripe() {
-        crate::io::test_schedule::TestSchedule::once(|| {
-            let store = unit_tests::test_store();
-            let known = KnownFiles::new(NonZeroUsize::new(4).unwrap(), Arc::downgrade(&store));
-            let a = Path::from("a");
-            let stripe = |path: &Path| known.stripe_for(KnownFiles::key(path));
-            let collision = (0..)
-                .map(|i| verified(&format!("other/{i}")))
-                .find(|m| std::ptr::eq(stripe(&a), stripe(&m.location)))
-                .unwrap();
-            let b = verified("b");
-            let b_gate = &stripe(&b.location).writes;
-            let a_gate = &stripe(&a).writes;
-            let hint = verified("a");
-            let listed_a = known.remember_listed(hint.clone());
-            let pending = known.reserve_write(&a, unit_tests::staged(&a));
-            {
-                let _held = a_gate.lock();
-                assert!(Arc::ptr_eq(&listed_a, &known.remember_listed(hint)));
-            }
-            assert!(!a_gate.no_active_admissions());
-            assert!(b_gate.no_active_admissions());
-            let listed = known.remember_listed(b.clone());
-            {
-                // Shuttle reports a deadlock if a warm hit takes this lock.
-                let _held = b_gate.lock();
-                assert!(Arc::ptr_eq(&listed, &known.remember_listed(b.clone())));
-            }
-            let before = known.before(&b.location);
-            let file = known.remember_meta(&b, &before);
-            {
-                let _held = b_gate.lock();
-                assert!(Arc::ptr_eq(&file, &known.remember_meta(&b, &before)));
-                assert!(Arc::ptr_eq(&file, &known.remember_listed(b)));
-            }
-            let path = &collision.location;
-            known.remember_meta(&collision, &known.before(path));
-            let key = KnownFiles::key(path);
-            let ticket = a_gate.lock().begin(key);
-            known.remember_meta(&collision, &known.before(path));
-            assert!(!a_gate.lock().complete(key, ticket));
-            drop(pending);
-            assert!(a_gate.no_active_admissions());
-        });
-    }
-
-    #[test]
-    fn compatible_error_racing_fifo_eviction_keeps_the_fence() {
-        crate::io::test_schedule::TestSchedule::iterations(2_000, || {
-            let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
-            let a = verified("a");
-            let path = &a.location;
-            files.remember_meta(&a, &files.before(path));
-            let listing = files.before_listing();
-            assert_ne!(KnownFiles::stripe(b"a"), KnownFiles::stripe(b"b"));
-            let writer = Arc::clone(&files);
-            let eviction = shuttle::thread::spawn(move || {
-                let b = verified("b");
-                writer.remember_meta(&b, &writer.before(&b.location));
-            });
-            let condition = GetOptions::new().with_if_match(Some("x"));
-            let error = object_store::Error::Precondition {
-                path: path.to_string(),
-                source: "wrong tag".into(),
-            };
-            assert!(files.forget_on_error(path, &condition, &error));
-            eviction.join().unwrap();
-
-            let mut contradicted_x = a;
-            contradicted_x.e_tag = Some("x".into());
-            assert!(
-                !files
-                    .remember_list_result(&contradicted_x, &listing)
-                    .is_live_verified()
-            );
-        });
-    }
-
-    #[test]
-    fn striped_fifo_eviction_never_revives_a_cold_probe() {
-        crate::io::test_schedule::TestSchedule::iterations(64, || {
-            let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
-            let stale = verified("a");
-            let path = &stale.location;
-            let cold = files.before(path);
-            let mut fresh = stale.clone();
-            fresh.e_tag = Some("v2".into());
-            let installed = files.remember_meta(&fresh, &cold);
-            assert!(installed.is_live_verified());
-            let other = verified("b");
-            assert_ne!(KnownFiles::stripe(b"a"), KnownFiles::stripe(b"b"));
-            let reader = Arc::clone(&files);
-            let answer = stale.clone();
-            let job = shuttle::thread::spawn(move || {
-                assert!(!reader.remember_meta(&answer, &cold).is_live_verified());
-            });
-            files.remember_meta(&other, &files.before(&other.location));
-            job.join().unwrap();
-            assert!(!installed.is_live_verified());
-            assert!(files.get(path).is_none());
-            assert!(files.get(&other.location).is_some());
-        });
-    }
-
-    #[test]
-    fn listed_if_match_read_concurrent_with_forget_write_never_deadlocks() {
-        shuttle::check_dfs(
-            || {
-                let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
-                for path in ["a", "b", "a"] {
-                    files.remember_listed(verified(path));
-                }
-                let reader = Arc::clone(&files);
-                let job = shuttle::thread::spawn(move || {
-                    let _ = reader.get_if_match(&Path::from("a"), "v1");
-                });
-                files.forget_path(&Path::from("a"));
-                job.join().unwrap();
-            },
-            None,
-        );
-    }
-
-    #[test]
-    fn duplicate_verified_remember_never_skips_ticket_revocation_during_admission_close() {
-        shuttle::check_dfs(
-            || {
-                let store = super::unit_tests::test_store();
-                let known = Arc::new(KnownFiles::new(
-                    NonZeroUsize::new(4).unwrap(),
-                    Arc::downgrade(&store),
-                ));
-                let meta = verified("mc29-dfs");
-                let path = meta.location.clone();
-                let v1 = known.remember_meta(&meta, &known.before(&path));
-                let mut guard = known.reserve_write(&path, super::unit_tests::staged(&path));
-                let reader_known = Arc::clone(&known);
-                let reader_v1 = Arc::clone(&v1);
-                let reader_path = path.clone();
-                let reader = shuttle::thread::spawn(move || {
-                    if reader_known
-                        .stripe_for(KnownFiles::key(&reader_path))
-                        .writes
-                        .no_active_admissions()
-                    {
-                        assert!(
-                            !reader_v1.is_live_verified(),
-                            "zero admissions must imply retirement of v1"
-                        );
-                    }
-                    let before = reader_known.before(&reader_path);
-                    reader_known.remember_meta(reader_v1.meta(), &before);
-                });
-
-                let admitted = guard.resolve(Some("v2"), Some(PathRetirement::All));
-                reader.join().unwrap();
-                // A later reader must retire v2. An earlier reader must revoke its tickets.
-                if known.get(&path).is_some() {
-                    assert!(
-                        admitted.is_none()
-                            || store
-                                .local_cache()
-                                .unwrap()
-                                .known_size(path.as_ref().as_bytes())
-                                != Some(128),
-                        "Verified(v1) in KnownFiles must never coexist with unretired v2 in PathTable"
-                    );
-                }
-            },
-            None,
-        );
-    }
-}
+mod shuttle_unit_tests;
+#[cfg(test)]
+mod unit_tests;

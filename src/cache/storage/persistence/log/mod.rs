@@ -20,36 +20,64 @@ impl DiskLog {
     pub(super) const RECORD_HEADER_LEN: usize = 12;
 
     pub(super) fn base(log_base: &LogBase, layout: &CacheLayout, boot: BootId) -> Vec<u8> {
-        let mut out = LogWriter::default();
+        let versions_len: usize = log_base
+            .versions
+            .iter()
+            .map(|v| 8 + 8 + 4 + v.path.len() + 4 + v.e_tag.len() + 4 + 8 * v.blocks.len())
+            .sum();
+        // The frame, base header and layout include at least one file stamp.
+        let mut out = LogWriter(Vec::with_capacity(40 + 16 + 8 + 44 + 16 + versions_len));
         out.raw(&Self::MAGIC);
         out.u32(Self::FORMAT);
         out.raw(boot.as_bytes());
-        let base = log_base.encode(layout);
-        out.u64(base.len() as u64);
-        out.u32(crc32c::crc32c(&base));
-        out.raw(&base);
+        let frame = out.0.len();
+        out.raw(&[0; 12]);
+        let start = out.0.len();
+        LogBase::encode_header(layout, &mut out);
+        // Account for extra file stamps before the first variable-size entry.
+        out.0.reserve_exact(16 + versions_len);
+        out.u64(log_base.next_id);
+        out.u64(log_base.versions.len() as u64);
+        for version in &log_base.versions {
+            LogEntry::encode_path(version, &mut out);
+            out.u32(version.blocks.len() as u32);
+            for &(index, chunk) in &version.blocks {
+                out.u32(index);
+                out.u32(chunk.index());
+            }
+        }
+        // The standalone base encoder also serves as the format oracle in tests.
+        if cfg!(test) {
+            assert_eq!(&out.0[start..], log_base.encode(layout));
+        }
+        let len = (out.0.len() - start) as u64;
+        let checksum = crc32c::crc32c(&out.0[start..]);
+        out.0[frame..frame + 8].copy_from_slice(&len.to_le_bytes());
+        out.0[frame + 8..start].copy_from_slice(&checksum.to_le_bytes());
         out.0
     }
 
     pub(super) fn record(entries: &[LogEntry]) -> Vec<u8> {
+        Self::record_with_len(entries, entries.iter().map(LogEntry::encoded_len).sum())
+    }
+
+    pub(super) fn record_with_len(entries: &[LogEntry], body_len: usize) -> Vec<u8> {
         assert!(
             !entries.is_empty(),
             "a log record carries at least one entry"
         );
-        let mut body = LogWriter::default();
+        let len = u32::try_from(body_len).expect("a log record fits in 4 GiB");
+        let mut out = LogWriter(Vec::with_capacity(Self::RECORD_HEADER_LEN + body_len));
+        out.u32(len);
+        out.raw(&[0; 8]);
         for entry in entries {
-            entry.encode(&mut body);
+            entry.encode(&mut out);
         }
-        let len = u32::try_from(body.0.len()).expect("a log record fits in 4 GiB");
-        let body_crc = crc32c::crc32c(&body.0);
-        let mut header = [0u8; 8];
-        header[0..4].copy_from_slice(&len.to_le_bytes());
-        header[4..8].copy_from_slice(&body_crc.to_le_bytes());
-        let header_crc = crc32c::crc32c(&header);
-        let mut out = LogWriter::default();
-        out.raw(&header);
-        out.u32(header_crc);
-        out.raw(&body.0);
+        let (header, body) = out.0.split_at_mut(Self::RECORD_HEADER_LEN);
+        assert_eq!(body.len(), body_len);
+        header[4..8].copy_from_slice(&crc32c::crc32c(body).to_le_bytes());
+        let header_crc = crc32c::crc32c(&header[..8]);
+        header[8..].copy_from_slice(&header_crc.to_le_bytes());
         out.0
     }
 
@@ -88,7 +116,13 @@ impl DiskLog {
         if crc32c::crc32c(base) != checksum {
             return None;
         }
-        let mut replay = LogReplay::new(LogBase::decode(base, layout)?, layout.chunk_count()?)?;
+        let base = LogBase::decode(base, layout)?;
+        // Decode checks unique IDs and chunks, strict path and block order, and file bounds.
+        // FileVersion::MAX_SIZE also bounds each in-file index below BlockKey::INDEX_LIMIT.
+        if input.bytes.is_empty() {
+            return Some(base);
+        }
+        let mut replay = LogReplay::new(base, layout.chunk_count()?)?;
         while !input.bytes.is_empty() {
             match Self::take_record(&mut input) {
                 NextRecord::Complete(body) => {
@@ -153,14 +187,18 @@ impl LogEntry {
         }
     }
 
+    fn encode_path(version: &VersionOnDisk, out: &mut LogWriter) {
+        out.u64(version.version.id().get());
+        out.u64(version.version.size());
+        out.bytes(&version.path);
+        out.bytes(version.e_tag.as_bytes());
+    }
+
     fn encode(&self, out: &mut LogWriter) {
         match self {
             Self::Path(version) => {
                 out.raw(&[0]);
-                out.u64(version.version.id().get());
-                out.u64(version.version.size());
-                out.bytes(&version.path);
-                out.bytes(version.e_tag.as_bytes());
+                Self::encode_path(version, out);
             }
             Self::Add {
                 version,

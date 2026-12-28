@@ -58,8 +58,8 @@ impl DiskChunks {
         self.table.blocks_at_rest()
     }
 
-    pub(super) fn restore(&self, chunk: ChunkId, block: BlockKey) {
-        self.table.restore(chunk, block);
+    pub(super) fn restore_many(&self, blocks: impl IntoIterator<Item = (ChunkId, BlockKey)>) {
+        self.table.restore_many(blocks);
     }
 
     pub(super) fn close(&self) {
@@ -81,13 +81,13 @@ impl DiskChunks {
     pub(super) fn allocate_masked(
         &self,
         skip_if_free_at_most: Option<u32>,
-        mask: &[std::sync::atomic::AtomicU64],
-        words: usize,
+        preferred: (usize, impl Fn(usize) -> u64),
+        fallback: (usize, impl Fn(usize) -> u64),
         accept: impl FnMut(ChunkId) -> bool,
     ) -> std::result::Result<DiskChunkWriter<'_>, u32> {
-        let lease = self
-            .table
-            .allocate_masked(skip_if_free_at_most, mask, words, accept)?;
+        let lease =
+            self.table
+                .allocate_masked(skip_if_free_at_most, preferred, fallback, accept)?;
         Ok(DiskChunkWriter {
             position: self.position(lease.chunk()),
             lease,

@@ -61,6 +61,12 @@ store.shutdown().await?;
 
 ### Read from a custom source
 
+`T4Caching` assumes that objects stay immutable outside this instance.
+Writes through this instance invalidate the old version.
+Conditional responses and reads past EOF can reveal external changes.
+A caller with a new ETag or size can use `open_listed` to pin that version.
+The hint leaves verified metadata intact until a read confirms the change.
+
 The default `object-store` feature provides `T4Caching`. If an object has no ETag, `T4Caching` reads it from the underlying store without caching because the bytes can change. `T4Caching::open` and `T4Caching::open_listed` return a `FileHandle` for repeated reads of the same object version.
 
 With `default-features = false`, `t4` drops the `object_store` dependency. You can still enable the `io-uring` feature on Linux. A `RemoteStorage` implementation supplies one method, `get(path, version, range)`, which returns a byte stream. The implementation must return an error if the version does not match.
