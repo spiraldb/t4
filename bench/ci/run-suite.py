@@ -1958,6 +1958,28 @@ def resolve_comparable_values(base_rec: dict[str, Any], head_rec: dict[str, Any]
     raise ValueError(f"cannot compare incompatible metrics for {rec_id}: base={base_metric}, head={head_metric}")
 
 
+def incompatible_workload_geometry(
+    rec_id: str, base_rec: dict[str, Any], head_rec: dict[str, Any]
+) -> str | None:
+    """Return a display note when raw-duration `disk_restart` records ran with different geometry."""
+    if not rec_id.startswith("nvme/disk_restart/"):
+        return None
+    base_details, head_details = base_rec.get("details"), head_rec.get("details")
+    if not isinstance(base_details, dict) or not isinstance(head_details, dict):
+        return None
+
+    def detail_int(details: dict[str, Any], key: str) -> int | None:
+        val = details.get(key)
+        return val if not isinstance(val, bool) and isinstance(val, int) else None
+
+    diffs: list[str] = []
+    for key in ("blocks", "file_blocks"):
+        b_int, h_int = detail_int(base_details, key), detail_int(head_details, key)
+        if b_int is not None and h_int is not None and b_int != h_int:
+            diffs.append(f"{b_int}->{h_int} {key}")
+    return f"rescaled ({', '.join(diffs)})" if diffs else None
+
+
 def _validate_results_payload(payload: Any, label: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if not isinstance(payload, dict):
         raise ValueError(f"{label} payload must be a JSON object")
@@ -2072,7 +2094,7 @@ def compare_payloads(
     base_map = {rec["id"]: rec for rec in base_results}
     comparisons: list[dict[str, Any]] = []
     seen_head_ids: set[str] = set()
-    regressions = improvements = new_benches = missing_benches = retired_benches = preexisting_drift = 0
+    regressions = improvements = new_benches = missing_benches = retired_benches = rescaled_benches = preexisting_drift = 0
     gated_compared = informational_compared = 0
 
     for head_rec in head_results:
@@ -2109,6 +2131,27 @@ def compare_payloads(
 
         informational = informational or is_informational_record(base_rec)
         base_val, head_val = resolve_comparable_values(base_rec, head_rec)
+        if (geometry_note := incompatible_workload_geometry(rec_id, base_rec, head_rec)) is not None:
+            rescaled_benches += 1
+            entry = {
+                "id": rec_id,
+                "suite": head_rec["suite"],
+                "name": head_rec["name"],
+                "unit": head_rec["unit"],
+                "higher_is_better": bool(head_rec["higher_is_better"]),
+                "gated": False,
+                "threshold_pct": None,
+                "base": base_val,
+                "head": head_val,
+                "delta_pct": None,
+                "status": "rescaled",
+                "geometry_note": geometry_note,
+            }
+            if paired_base_map is not None:
+                entry["paired_base"] = None
+                entry["paired_delta_pct"] = None
+            comparisons.append(entry)
+            continue
         # Compare the decimal values in the reports before any display rounding.
         base = Decimal(str(base_val))
         delta = Decimal(str(head_val)) - base
@@ -2228,7 +2271,8 @@ def compare_payloads(
     elif missing_benches > 0:
         status_badge = f"⚠️ {missing_benches} missing benchmark(s)"
     elif compared == 0:
-        status_badge = f"⚠️ Insufficient baseline coverage (0 comparable, {new_benches} new)"
+        rescaled_cov = f", {rescaled_benches} rescaled" if rescaled_benches > 0 else ""
+        status_badge = f"⚠️ Insufficient baseline coverage (0 comparable, {new_benches} new{rescaled_cov})"
     elif gated_compared == 0:
         status_badge = f"⚠️ No gated benchmarks compared (0 gated, {informational_compared} informational)"
     elif informational_compared > 0:
@@ -2237,11 +2281,12 @@ def compare_payloads(
         status_badge = f"✅ No regressions ({compared} compared)"
 
     retired_note = f" · {retired_benches} retired" if retired_benches > 0 else ""
+    rescaled_note = f" · {rescaled_benches} rescaled" if rescaled_benches > 0 else ""
     drift_note = f" · {preexisting_drift} pre-existing drift" if preexisting_drift > 0 else ""
     lines = [
         f"## t4 Benchmark Comparison: `{resolved_base_sha}` → `{resolved_head_sha}`",
         "",
-        f"**{status_badge}** · {policy} · {improvements} improvement(s) · {new_benches} new · {missing_benches} missing{retired_note}{drift_note}",
+        f"**{status_badge}** · {policy} · {improvements} improvement(s) · {new_benches} new · {missing_benches} missing{retired_note}{rescaled_note}{drift_note}",
         "",
         f"- **Host:** `{head_system.get('arch', 'unknown')}` · `{head_system.get('cpu_count', 'unknown')}` CPUs (`{head_system.get('cpu_model', 'unknown')}`) · `nvme_backed={head_system['nvme_backed']}`",
     ]
@@ -2283,6 +2328,9 @@ def compare_payloads(
             head_str = format_value(c["head"], c["unit"])
             if c["status"] == "skipped":
                 lines.append(f"| `{c['name']}` | — | **{head_str}** | skipped | — | — |")
+            elif c["status"] == "rescaled":
+                base_str = format_value(c["base"], c["unit"])
+                lines.append(f"| `{c['name']}` | {base_str} | **{head_str}** | {c['geometry_note']} | — | ℹ️ |")
             elif c["base"] is None:
                 lines.append(f"| `{c['name']}` | — | **{head_str}** | new | {gate_str} | 🆕 |")
             else:
@@ -2316,6 +2364,7 @@ def compare_payloads(
         "skipped_flags": skipped_flags,
         "missing": missing_benches,
         "retired": retired_benches,
+        "rescaled": rescaled_benches,
         "comparisons": comparisons,
     }
     if resolved_paired_base_sha is not None:

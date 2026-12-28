@@ -226,14 +226,29 @@ def make_full_v2_records(
             records.append(rec(f"workloads/{wl_case}/p99_ns", 5_000_000.0))
         records.append(rec("workloads/compaction_lazy_path_churn/shutdown_ms", 0.05))
     if "nvme" in selected:
+        restart_geometry = (
+            {"smoke-4m": (8, 4), "smoke-churn": (8, 4)}
+            if smoke
+            else {"64m-files": (32768, 64), "1m-files": (16384, 1), "64m-churn": (16384, 64)}
+        )
         for rec_id in sorted(
             run_suite.expected_nvme_ids(smoke=smoke, include_competitors=include_competitors)
         ):
             val = 0.025 if rec_id.endswith("cpu_s_per_gb") else (65_000.0 if rec_id.endswith("p50_ns") else 10.0)
-            records.append(rec(rec_id, val))
-        restart_cases = ("smoke-4m", "smoke-churn") if smoke else ("64m-files", "1m-files", "64m-churn")
-        for case_name in restart_cases:
-            records.append(rec(f"nvme/disk_restart/{case_name}/drop_ms", 1.2))
+            details = None
+            if rec_id.startswith("nvme/disk_restart/"):
+                case_name = rec_id.split("/")[2]
+                blocks, file_blocks = restart_geometry[case_name]
+                details = {"blocks": blocks, "file_blocks": file_blocks}
+            records.append(rec(rec_id, val, details=details))
+        for case_name, (blocks, file_blocks) in restart_geometry.items():
+            records.append(
+                rec(
+                    f"nvme/disk_restart/{case_name}/drop_ms",
+                    1.2,
+                    details={"blocks": blocks, "file_blocks": file_blocks},
+                )
+            )
     return records
 
 
@@ -1040,9 +1055,9 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             allow_missing=False,
             temp_dirs_retained=True,
         )
-        for name, expected_retired in (
-            ("c781563-v0.3.2.json", 0),
-            ("ababf10-v0.4.0-rc-i7i.json", 16),
+        for name, expected_retired, expected_rescaled in (
+            ("c781563-v0.3.2.json", 0, 2),
+            ("ababf10-v0.4.0-rc-i7i.json", 16, 9),
         ):
             baseline_path = CI_DIR.parent / "baselines" / name
             self.assertTrue(baseline_path.is_file(), f"missing baseline {baseline_path}")
@@ -1050,7 +1065,119 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             summary, _ = run_suite.compare_payloads(base_payload, v2_comp_head)
             self.assertEqual(summary["missing"], 0, msg=name)
             self.assertEqual(summary["retired"], expected_retired, msg=name)
+            self.assertEqual(summary["rescaled"], expected_rescaled, msg=name)
             self.assertGreater(summary["gated_compared"], 0, msg=name)
+
+    def test_rescaled_disk_restart_geometry_against_saved_baselines_and_matching_gates(self) -> None:
+        # (a) Synthetic post-scaling full-suite payload built from the actual checked-in baselines
+        # with 4x-8x scaled `disk_restart` block counts and durations: `disk_restart` rows are
+        # marked `rescaled` (`regressions == 0`), while all compatible micro/workloads/cold_reads
+        # metrics remain strictly gated.
+        template_records = make_full_v2_records(suite="all", include_competitors=True)
+        for name, expected_rescaled in (
+            ("c781563-v0.3.2.json", 2),
+            ("ababf10-v0.4.0-rc-i7i.json", 9),
+        ):
+            base_payload = json.loads((CI_DIR.parent / "baselines" / name).read_text(encoding="utf-8"))
+            base_by_id = {r["id"]: r for r in base_payload["results"]}
+            head_records: list[dict[str, Any]] = []
+            for tmpl in template_records:
+                rid = tmpl["id"]
+                if rid.startswith("nvme/disk_restart/"):
+                    # 4x-8x larger duration reflecting 32768 / 16384 blocks vs 8192 / 2048 / 4096.
+                    name_val = base_by_id[rid]["name"] if rid in base_by_id else tmpl["name"]
+                    head_records.append(dict(tmpl, name=name_val, value=24.5))
+                elif rid in base_by_id:
+                    b_rec = base_by_id[rid]
+                    head_records.append(dict(b_rec))
+                else:
+                    head_records.append(dict(tmpl))
+            head_payload = make_results_payload(
+                "newhead000",
+                head_records,
+                suite="all",
+                smoke=False,
+                include_competitors=True,
+                allow_missing=False,
+            )
+            summary, md = run_suite.compare_payloads(base_payload, head_payload)
+            self.assertEqual(summary["regressions"], 0, msg=name)
+            self.assertEqual(summary["missing"], 0, msg=name)
+            self.assertEqual(summary["rescaled"], expected_rescaled, msg=name)
+            self.assertGreater(summary["gated_compared"], 0, msg=name)
+            self.assertIn(f"{expected_rescaled} rescaled", md)
+            rescaled_rows = [c for c in summary["comparisons"] if c["status"] == "rescaled"]
+            self.assertEqual(len(rescaled_rows), expected_rescaled, msg=name)
+            for row in rescaled_rows:
+                self.assertFalse(row["gated"])
+                self.assertIsNone(row["threshold_pct"])
+                self.assertIsNone(row["delta_pct"])
+                self.assertIn("rescaled (", row["geometry_note"])
+            self.assertIn("| `disk_restart::64m-files (rebuild)` |", md)
+            self.assertIn("| rescaled (8192->32768 blocks) | — | ℹ️ |", md)
+
+            # Introducing a regression on a compatible gated metric (`cold_reads` throughput) against
+            # the saved baseline still trips the gate!
+            regressed_records = [
+                dict(r, value=round(r["value"] * 0.75, 3))
+                if r["id"] == "nvme/cold_reads/t4/throughput"
+                else r
+                for r in head_records
+            ]
+            reg_head = make_results_payload(
+                "reghead000",
+                regressed_records,
+                suite="all",
+                smoke=False,
+                include_competitors=True,
+                allow_missing=False,
+            )
+            reg_summary, _ = run_suite.compare_payloads(base_payload, reg_head)
+            self.assertEqual(reg_summary["regressions"], 1, msg=name)
+
+        # (b) Matching `(blocks, file_blocks)` `disk_restart` rows remain strictly gated and fail
+        # on >= 10% (>= 0.25 ms floor) regression; differing `file_blocks` marks `rescaled`.
+        same_geom = {"blocks": 32768, "file_blocks": 64}
+        rc_same, sum_same, _ = run_cli_compare(
+            [rec("nvme/disk_restart/64m-files/build_ms", 12.0, details=same_geom)],
+            [rec("nvme/disk_restart/64m-files/build_ms", 14.0, details=same_geom)],
+            fail_on_regression=True,
+        )
+        self.assertEqual(rc_same, 1)
+        self.assertEqual(sum_same["regressions"], 1)
+        self.assertEqual(sum_same["rescaled"], 0)
+        self.assertEqual(sum_same["comparisons"][0]["status"], "regression")
+
+        # (c) A payload with ONLY rescaled `disk_restart` rows and 0 other gated comparisons
+        # fails `--fail-on-regression` closed because `gated_compared == 0`.
+        rc_only_rescaled, sum_only_rescaled, md_only_rescaled = run_cli_compare(
+            [rec("nvme/disk_restart/64m-files/build_ms", 4.47, details={"blocks": 8192, "file_blocks": 64})],
+            [rec("nvme/disk_restart/64m-files/build_ms", 16.2, details={"blocks": 32768, "file_blocks": 64})],
+            fail_on_regression=True,
+        )
+        self.assertEqual(rc_only_rescaled, 1)
+        self.assertEqual(sum_only_rescaled["regressions"], 0)
+        self.assertEqual(sum_only_rescaled["gated_compared"], 0)
+        self.assertEqual(sum_only_rescaled["rescaled"], 1)
+        self.assertEqual(sum_only_rescaled["comparisons"][0]["status"], "rescaled")
+        self.assertIn("1 rescaled", md_only_rescaled)
+
+        rc_fb_rescaled, sum_fb_rescaled, _ = run_cli_compare(
+            [
+                rec("nvme/disk_restart/64m-files/build_ms", 12.0, details={"blocks": 32768, "file_blocks": 64}),
+                rec("nvme/cold_reads/t4/throughput", 10.0),
+            ],
+            [
+                rec("nvme/disk_restart/64m-files/build_ms", 18.0, details={"blocks": 32768, "file_blocks": 32}),
+                rec("nvme/cold_reads/t4/throughput", 10.0),
+            ],
+            fail_on_regression=True,
+        )
+        self.assertEqual(rc_fb_rescaled, 0)
+        self.assertEqual(sum_fb_rescaled["rescaled"], 1)
+        self.assertEqual(
+            sum_fb_rescaled["comparisons"][0]["geometry_note"], "rescaled (64->32 file_blocks)"
+        )
 
     def test_median_mean_alignment_informational_metrics_and_payload_validation(self) -> None:
         legacy_median = [
