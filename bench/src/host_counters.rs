@@ -37,7 +37,12 @@ impl PageCache {
             use std::os::fd::AsRawFd;
 
             let mut synced_dirs: Vec<&Path> = Vec::new();
-            for dir in files.iter().filter_map(|path| path.parent()) {
+            for raw_dir in files.iter().filter_map(|path| path.parent()) {
+                let dir = if raw_dir.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    raw_dir
+                };
                 if synced_dirs.contains(&dir) {
                     continue;
                 }
