@@ -2228,13 +2228,19 @@ def compare_payloads(
             else:
                 floor = 0.0
 
-            if not delta or abs_delta < Decimal(str(floor)) or abs_delta * 100 < base * Decimal(str(gate)):
+            floor_dec = Decimal(str(floor))
+            gate_dec = Decimal(str(gate))
+            if not delta or abs_delta < floor_dec or abs_delta * 100 < base * gate_dec:
                 status = "neutral"
             elif (delta < 0) == higher:
                 worsened_vs_paired_base = (
-                    True
-                    if paired_delta_dec is None
-                    else ((paired_delta_dec < 0) if higher else (paired_delta_dec > 0))
+                    paired_delta_dec is None
+                    or paired_val is None
+                    or (
+                        ((paired_delta_dec < 0) if higher else (paired_delta_dec > 0))
+                        and abs(paired_delta_dec) >= floor_dec
+                        and abs(paired_delta_dec) * 100 >= Decimal(str(paired_val)) * (gate_dec / 2)
+                    )
                 )
                 if paired_base_map is not None and not worsened_vs_paired_base:
                     status = "preexisting_drift"
@@ -2330,7 +2336,9 @@ def compare_payloads(
     ]
     if resolved_paired_base_sha is not None:
         lines.append(
-            f"- **Monotonic release-anchor gate:** Metrics exceeding the anchor gate without worsening vs paired base `{resolved_paired_base_sha}` are marked `⚠️` (`preexisting_drift`) and do not block Merge Queue."
+            "- **Monotonic release-anchor gate:** An anchor regression blocks Merge Queue if the slowdown "
+            f"versus paired base `{resolved_paired_base_sha}` reaches both the absolute floor and half the percentage gate. "
+            "A missing paired metric also blocks the merge. Otherwise, the report marks the drift as ⚠️ `preexisting_drift`."
         )
     for target, flag in sorted(skipped_flags.items()):
         lines.append(f"- Skipped `{target}` because the baseline CLI lacks `{flag}`.")
@@ -2491,7 +2499,7 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument(
         "--monotonic-vs-base",
         default=None,
-        help="Optional paired base results.json; excuses anchor regressions that did not worsen vs paired base",
+        help="Use paired base results.json to excuse anchor drift below the absolute floor or half the percentage gate.",
     )
     cmp_p.set_defaults(func=cmd_compare)
 

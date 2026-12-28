@@ -108,6 +108,8 @@ struct WorkloadConfig {
     spillover_blocks: u64,
     spillover_file_blocks: u64,
     spillover_in_flight: usize,
+    clock_ram_mib: u64,
+    clock_blocks: u64,
     bypass_fixtures: usize,
     bypass_warmup_reads: u64,
     bypass_reads_per_fixture: u64,
@@ -146,6 +148,7 @@ impl WorkloadConfig {
         let s = args.smoke;
         let pick_u64 = |smoke_v: u64, full_v: u64| if s { smoke_v } else { full_v };
         let pick_usize = |smoke_v: usize, full_v: usize| if s { smoke_v } else { full_v };
+        let clock_ram_mib = pick_u64(8, 64);
         Self {
             dirs: args.dir.clone(),
             direct_io: !args.no_direct_io,
@@ -155,6 +158,8 @@ impl WorkloadConfig {
             spillover_blocks: pick_u64(16, 4_096),
             spillover_file_blocks: pick_u64(4, 64),
             spillover_in_flight: pick_usize(8, 64),
+            clock_ram_mib,
+            clock_blocks: pick_u64(2, 8) * clock_ram_mib,
             bypass_fixtures: pick_usize(2, 32),
             bypass_warmup_reads: pick_u64(8, 512),
             bypass_reads_per_fixture: pick_u64(32, 2_560),
@@ -562,7 +567,7 @@ impl<'a> WorkloadRunner<'a> {
         if scenario.includes(ScenarioFilter::ClockHotScan) {
             entries.push((
                 Path::from("clock.vortex"),
-                2 * config.spillover_ram_mib * BLOCK_BYTES,
+                config.clock_blocks * BLOCK_BYTES,
             ));
         }
         if scenario.includes(ScenarioFilter::ColdBypass) {
@@ -661,8 +666,8 @@ impl<'a> WorkloadRunner<'a> {
     }
 
     async fn run_clock_hot_scan(&self) -> Result<CaseResult, Error> {
-        let ram = self.config.spillover_ram_mib;
-        let blocks = 2 * ram;
+        let ram = self.config.clock_ram_mib;
+        let blocks = self.config.clock_blocks;
         let hot = ram / 4;
         let dir = &self.config.dirs[0];
         let disk = dir.join("t4-clock.cache");

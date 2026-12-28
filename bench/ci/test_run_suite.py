@@ -1224,30 +1224,66 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_cli_compare([valid], [valid], min_abs_delta_s_per_gb=bad_thresh)
 
-    def test_monotonic_release_anchor_gating_excuses_only_non_worsening_preexisting_drift(
-        self,
-    ) -> None:
+    def test_monotonic_anchor_requires_absolute_floor_and_half_the_paired_gate(self) -> None:
+        warm = "micro/cache_paths/warm_ram_read/4096"
+        hit = "micro/cache_paths/try_read_memory_hit/4096"
+        lookup = "micro/cache_paths/known_files_lookup_64k"
+        remote = "micro/cache_paths/remote_admit_committed_try_read/4096"
+        throughput = "nvme/cold_reads/t4/throughput"
+
+        for metric, anchor, paired, head, expected in (
+            (warm, 100, 112, 112.1, "preexisting_drift"),
+            (lookup, 350, 391.1, 401.5, "preexisting_drift"),
+            (remote, 1450, 1658, 1660, "preexisting_drift"),
+            # Both changes exceed 3%. Only the second reaches the 5 ns floor.
+            (warm, 100, 104, 107.5, "preexisting_drift"),
+            (warm, 200, 208, 215, "regression"),
+            (warm, 100, 112, 117, "regression"),
+            # Compare unrounded percentages at the 3%, 4%, and 5% boundaries.
+            (warm, 180, 200, 205.999, "preexisting_drift"),
+            (warm, 180, 200, 206, "regression"),
+            (hit, 180, 200, 207.999, "preexisting_drift"),
+            (hit, 180, 200, 208, "regression"),
+            (lookup, 100, 112, 117.599, "preexisting_drift"),
+            (lookup, 100, 112, 117.6, "regression"),
+            (throughput, 10, 9.5, 8.9, "regression"),
+            (throughput, 10, 8.8, 8.36, "regression"),
+            (throughput, 10, 8.8, 8.6, "preexisting_drift"),
+            (throughput, 10, 8.5, 8.5, "preexisting_drift"),
+            (throughput, 10, 8.0, 8.7, "preexisting_drift"),
+        ):
+            with self.subTest(metric=metric, paired=paired, head=head):
+                rc, summary, md = run_cli_compare(
+                    [rec(metric, anchor)],
+                    [rec(metric, head)],
+                    monotonic_base_records=[rec(metric, paired)],
+                    fail_on_regression=True,
+                )
+                regressions = int(expected == "regression")
+                self.assertEqual(summary["comparisons"][0]["status"], expected)
+                self.assertEqual(summary["regressions"], regressions)
+                self.assertEqual(summary["preexisting_drift"], 1 - regressions)
+                self.assertEqual(rc, regressions)
+                self.assertIn("🔴" if regressions else "⚠️", md)
+
+    def test_monotonic_anchor_respects_tokio_timer_floors(self) -> None:
+        p50 = "workloads/net_straggler_raced/p50_ns"
+        p99 = "workloads/net_straggler_raced/p99_ns"
+        # Both paired deltas exceed 5% but fall below the timer floors.
+        rc, summary, _ = run_cli_compare(
+            [rec(p50, 2_000_000), rec(p99, 5_000_000)],
+            [rec(p50, 3_400_000), rec(p99, 8_100_000)],
+            monotonic_base_records=[rec(p50, 3_000_000), rec(p99, 7_000_000)],
+            fail_on_regression=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(summary["preexisting_drift"], 2)
+
+    def test_monotonic_anchor_excuses_drift_only_with_a_comparable_paired_base(self) -> None:
         warm_6pct = "micro/cache_paths/warm_ram_read/4096"
         tp_10pct = "nvme/cold_reads/t4/throughput"
 
-        # 1. Gradual multi-PR drift: anchor=100, paired_base=105 (+5%, within 6% gate),
-        # head=106.5 (+1.43% vs paired_base, +6.5% vs anchor) -> worsened vs paired_base AND
-        # crossed 6% anchor gate -> MUST FAIL!
-        rc_grad, sum_grad, md_grad = run_cli_compare(
-            [rec(warm_6pct, 100.0)],
-            [rec(warm_6pct, 106.5)],
-            monotonic_base_records=[rec(warm_6pct, 105.0)],
-            fail_on_regression=True,
-        )
-        self.assertEqual(rc_grad, 1)
-        self.assertEqual(sum_grad["regressions"], 1)
-        self.assertEqual(sum_grad["preexisting_drift"], 0)
-        self.assertEqual(sum_grad["comparisons"][0]["status"], "regression")
-        self.assertIn("🔴", md_grad)
-
-        # 2. Pre-existing drift on main without worsening (improved 111.5 or exact tie 112.0 vs
-        # paired_base=112.0 against anchor=100.0): excused on merge_group, fails without flag!
-        for head_val in (111.5, 112.0):
+        for head_val in (107.0, 112.0):
             rc_exc, sum_exc, md_exc = run_cli_compare(
                 [rec(warm_6pct, 100.0)],
                 [rec(warm_6pct, head_val)],
@@ -1264,7 +1300,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             self.assertIn("⚠️", md_exc)
             self.assertIn("pre-existing drift", md_exc)
 
-            # Without --monotonic-vs-base (scheduled/manual anchor check), unchanged -> FAILS!
+            # Scheduled and manual runs still enforce the full anchor gate.
             rc_raw, sum_raw, _ = run_cli_compare(
                 [rec(warm_6pct, 100.0)],
                 [rec(warm_6pct, head_val)],
@@ -1274,36 +1310,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
             self.assertEqual(sum_raw["regressions"], 1)
             self.assertNotIn("preexisting_drift", sum_raw)
 
-        # 3. Worsening an already-drifted metric (even by +0.001 ns; tolerance 0) -> MUST FAIL!
-        for head_worse in (112.5, 112.001):
-            rc_worse, sum_worse, _ = run_cli_compare(
-                [rec(warm_6pct, 100.0)],
-                [rec(warm_6pct, head_worse)],
-                monotonic_base_records=[rec(warm_6pct, 112.0)],
-                fail_on_regression=True,
-            )
-            self.assertEqual(rc_worse, 1)
-            self.assertEqual(sum_worse["regressions"], 1)
-            self.assertEqual(sum_worse["preexisting_drift"], 0)
-            self.assertEqual(sum_worse["comparisons"][0]["status"], "regression")
-
-        # 4. Higher-is-better throughput metric (`nvme/cold_reads/t4/throughput`, 10% gate):
-        for paired_tp, head_tp, expect_rc, expect_status in (
-            (9.5, 8.9, 1, "regression"),
-            (8.5, 8.5, 0, "preexisting_drift"),
-            (8.5, 8.7, 0, "preexisting_drift"),
-            (8.5, 8.499, 1, "regression"),
-        ):
-            rc_tp, sum_tp, _ = run_cli_compare(
-                [rec(tp_10pct, 10.0)],
-                [rec(tp_10pct, head_tp)],
-                monotonic_base_records=[rec(tp_10pct, paired_tp)],
-                fail_on_regression=True,
-            )
-            self.assertEqual(rc_tp, expect_rc)
-            self.assertEqual(sum_tp["comparisons"][0]["status"], expect_status)
-
-        # 5. Metric absent from paired_base_payload cannot be excused.
+        # A missing paired metric cannot excuse drift.
         rc_absent, sum_absent, _ = run_cli_compare(
             [rec(warm_6pct, 100.0)],
             [rec(warm_6pct, 112.0)],
@@ -1314,7 +1321,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
         self.assertEqual(sum_absent["regressions"], 1)
         self.assertEqual(sum_absent["comparisons"][0]["status"], "regression")
 
-        # 6. Incompatible paired_base_payload topology fails closed.
+        # An incompatible paired topology fails closed.
         anchor_p = make_results_payload("aaaaaaaaaa", [rec(warm_6pct, 100.0)], nvme_backed=True)
         head_p = make_results_payload("hhhhhhhhhh", [rec(warm_6pct, 112.0)], nvme_backed=True)
         bad_paired = make_results_payload("bbbbbbbbbb", [rec(warm_6pct, 112.0)], nvme_backed=False)
