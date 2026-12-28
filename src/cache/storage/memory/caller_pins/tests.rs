@@ -118,6 +118,51 @@ fn release_for_test(pins: &CallerPins, stripe: u8, chunk: ChunkId, table_holds: 
     });
 }
 
+#[cfg(not(feature = "shuttle"))]
+#[test]
+fn striped_slice_drops_race_pool_teardown_and_the_last_drain() {
+    use crate::cache::storage::memory::MemoryPool;
+    use std::num::NonZeroU32;
+    use std::sync::{Arc, Barrier};
+
+    let pool = MemoryPool::new(NonZeroU32::new(2).unwrap()).unwrap();
+    let mut writer = pool.allocate().unwrap();
+    writer.bytes_mut()[0] = 77;
+    let key = block(1);
+    let reader = writer.publish(key);
+    let chunk = reader.chunk();
+    let unstriped = reader.try_into_bytes(0..1).ok().unwrap();
+    let pin = |stripe| {
+        pool.read_from_table_on_stripe(chunk, key, stripe)
+            .unwrap()
+            .try_into_bytes(0..1)
+            .ok()
+            .unwrap()
+    };
+    let pairs = [0, 1].map(|stripe| (pin(stripe), pin(stripe)));
+    drop(unstriped);
+    let inner = Arc::downgrade(&pool.inner);
+    assert_eq!(inner.strong_count(), 2);
+    let gate = Barrier::new(3);
+    std::thread::scope(|scope| {
+        for (early, last) in pairs {
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                drop(early);
+                gate.wait();
+                assert_eq!(&last[..], &[77]);
+                drop(last);
+            });
+        }
+        // Race the first drops with teardown. Both last slices outlive the pool.
+        gate.wait();
+        drop(pool);
+        gate.wait();
+    });
+    assert!(inner.upgrade().is_none());
+}
+
 #[test]
 fn reserves_at_least_one_chunk_and_counts_distinct_chunks() {
     crate::io::test_schedule::TestSchedule::once(|| {

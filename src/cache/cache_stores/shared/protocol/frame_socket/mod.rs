@@ -333,9 +333,9 @@ impl FrameSender {
         let queue = Arc::new(SenderQueue {
             relay: Arc::new(WakerRelay::new("t4-ipc-waker")),
             socket,
-            max_frames,
-            max_bytes,
             state: Mutex::new(SenderState {
+                max_frames,
+                max_bytes,
                 #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
                 wake,
                 ..SenderState::default()
@@ -381,7 +381,7 @@ impl FrameSender {
     ) -> bool {
         let bytes = frame.len();
         let state = self.queue.state();
-        if !state.has_bulk_room(&self.queue, bytes) {
+        if !state.has_bulk_room(bytes) {
             return false;
         }
         self.submit(state, VecDeque::from([frame.into()]), bytes);
@@ -398,7 +398,7 @@ impl FrameSender {
         loop {
             let waiter = {
                 let mut state = self.queue.state();
-                if state.has_bulk_room(&self.queue, bytes) {
+                if state.has_bulk_room(bytes) {
                     self.submit(state, VecDeque::from([frame]), bytes);
                     return;
                 }
@@ -466,14 +466,14 @@ impl Drop for RoomWaiter {
 struct SenderQueue {
     relay: Arc<WakerRelay>,
     socket: FrameSocket,
-    max_frames: usize,
-    max_bytes: usize,
     state: Mutex<SenderState>,
     waiting: Condvar,
 }
 
 #[derive(Default)]
 struct SenderState {
+    max_frames: usize,
+    max_bytes: usize,
     #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
     wake: super::ShutdownWake,
     frames: VecDeque<Outbound>,
@@ -504,7 +504,7 @@ impl SenderState {
             self.writing = true;
             return Some(frames);
         }
-        if self.can_queue(frames.len(), bytes, queue) {
+        if self.can_queue(frames.len(), bytes) {
             self.frames.extend(frames);
             self.queued_bytes += bytes;
             queue.waiting.notify_one();
@@ -533,30 +533,43 @@ impl SenderState {
                 return;
             }
         };
-        if sent < bytes {
-            let mut offset = sent;
-            let mut count = frames.len();
-            for frame in frames.iter() {
-                if offset < frame.len() {
-                    break;
-                }
-                offset -= frame.len();
-                count -= 1;
-            }
-            if !self.can_queue(count, bytes - sent, queue) {
-                self.close(queue);
-                return;
-            }
-            // Keep complete frames with the caller for drop after unlock.
-            self.head_offset = offset;
-            self.queued_bytes += bytes - sent;
-            for frame in frames.drain(frames.len() - count..).rev() {
-                self.frames.push_front(frame);
-            }
+        if !self.requeue_unsent(frames, bytes, sent) {
+            self.close(queue);
+            return;
         }
         if !self.frames.is_empty() {
             queue.waiting.notify_one();
         }
+    }
+
+    fn requeue_unsent(
+        &mut self,
+        frames: &mut VecDeque<Outbound>,
+        bytes: usize,
+        sent: usize,
+    ) -> bool {
+        if sent >= bytes {
+            return true;
+        }
+        let mut offset = sent;
+        let mut count = frames.len();
+        for frame in frames.iter() {
+            if offset < frame.len() {
+                break;
+            }
+            offset -= frame.len();
+            count -= 1;
+        }
+        if !self.can_queue(count, bytes - sent) {
+            return false;
+        }
+        // Keep complete frames with the caller for drop after unlock.
+        self.head_offset = offset;
+        self.queued_bytes += bytes - sent;
+        for frame in frames.drain(frames.len() - count..).rev() {
+            self.frames.push_front(frame);
+        }
+        true
     }
 
     fn wait_for_room(&mut self, queue: &SenderQueue) -> Option<RoomWaiter> {
@@ -572,34 +585,29 @@ impl SenderState {
         Some(RoomWaiter(waiter))
     }
 
-    fn can_queue(
-        &self,
-        incoming_frames: usize,
-        incoming_bytes: usize,
-        queue: &SenderQueue,
-    ) -> bool {
+    fn can_queue(&self, incoming_frames: usize, incoming_bytes: usize) -> bool {
         self.frames
             .len()
             .checked_add(incoming_frames)
-            .is_some_and(|total| total <= queue.max_frames)
+            .is_some_and(|total| total <= self.max_frames)
             && self
                 .queued_bytes
                 .checked_add(incoming_bytes)
-                .is_some_and(|total| total <= queue.max_bytes)
+                .is_some_and(|total| total <= self.max_bytes)
     }
 
-    fn has_bulk_room(&self, queue: &SenderQueue, bytes: usize) -> bool {
+    fn has_bulk_room(&self, bytes: usize) -> bool {
         if self.closed {
             return false;
         }
         if self.frames.is_empty() {
-            return self.can_queue(1, bytes, queue);
+            return self.can_queue(1, bytes);
         }
-        self.frames.len() < (queue.max_frames / 2).max(1)
+        self.frames.len() < (self.max_frames / 2).max(1)
             && self
                 .queued_bytes
                 .checked_add(bytes)
-                .is_some_and(|total| total <= (queue.max_bytes / 2).max(1))
+                .is_some_and(|total| total <= (self.max_bytes / 2).max(1))
     }
 
     fn writer_must_wait(&self) -> bool {
@@ -694,6 +702,78 @@ mod tests {
     use std::time::Duration;
 
     use super::{FrameReceiver, FrameSender, FrameSocket};
+
+    #[test]
+    fn miri_partial_write_resumes_at_every_byte_across_the_stack_slice_limit() {
+        use super::{Bytes, IoSlice, Outbound, SenderState, VecDeque};
+
+        for payloads in [5, 6] {
+            let batch = || {
+                (0..11u8)
+                    .map(|id| Outbound {
+                        header: vec![4 * id, 4 * id + 1],
+                        payload: if id % 2 == 1 || (id == 10 && payloads == 6) {
+                            Bytes::from(vec![4 * id + 2, 4 * id + 3])
+                        } else {
+                            Bytes::new()
+                        },
+                    })
+                    .collect::<VecDeque<_>>()
+            };
+            let wire: Vec<_> = batch()
+                .iter()
+                .flat_map(|frame| frame.header.iter().chain(&frame.payload))
+                .copied()
+                .collect();
+            for cut in 0..=wire.len() {
+                let mut frames = batch();
+                FrameSocket::with_slices(
+                    frames.iter().flat_map(Outbound::parts),
+                    0,
+                    |mut slices| {
+                        assert_eq!(slices.len(), 11 + payloads);
+                        IoSlice::advance_slices(&mut slices, cut);
+                        assert!(slices.iter().flat_map(|s| s.iter()).eq(&wire[cut..]));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+                // A later frame entered the queue during the direct write.
+                let mut state = SenderState {
+                    max_frames: frames.len() + 1,
+                    max_bytes: wire.len() - cut + 1,
+                    frames: VecDeque::from([vec![255].into()]),
+                    queued_bytes: 1,
+                    ..SenderState::default()
+                };
+                assert!(state.requeue_unsent(&mut frames, wire.len(), cut));
+                assert_eq!(state.queued_bytes, state.max_bytes);
+                let (queued, offset) = state.take_batch().unwrap();
+                assert_eq!(state.head_offset, 0);
+                assert_eq!(state.queued_bytes, 0);
+                assert!(offset < queued[0].len());
+                assert_eq!(
+                    frames.iter().map(Outbound::len).sum::<usize>() + offset,
+                    cut
+                );
+                FrameSocket::with_slices(
+                    queued.iter().flat_map(Outbound::parts),
+                    offset,
+                    |slices| {
+                        assert!(slices.iter().all(|s| !s.is_empty()));
+                        let actual = slices.iter().flat_map(|s| s.iter().copied());
+                        assert!(
+                            actual.eq(wire[cut..].iter().copied().chain([255])),
+                            "cut {cut}"
+                        );
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            }
+        }
+    }
 
     #[test]
     fn next_frame_does_not_preallocate_claimed_header_length() {

@@ -83,6 +83,65 @@ impl LogFixture {
 }
 
 #[test]
+fn miri_base_and_record_round_trip_in_memory() {
+    // The layout contains one file stamp for four chunks.
+    let mut stamp = LogWriter::default();
+    stamp.u32(4);
+    stamp.u32(1);
+    stamp.raw(&[0; 44]);
+    let layout = CacheLayout::decode(&mut LogReader { bytes: &stamp.0 }).unwrap();
+    let base = LogFixture::sample_base();
+    let bytes = base.encode(&layout);
+    for cut in 0..bytes.len() {
+        assert_eq!(LogBase::decode(&bytes[..cut], &layout), None, "cut {cut}");
+    }
+    let decoded = LogBase::decode(&bytes, &layout).unwrap();
+    assert_eq!(decoded, base);
+
+    let record = DiskLog::record(&[
+        LogEntry::Free(0),
+        LogFixture::path(7, b"b"),
+        LogFixture::add(7, 0, 0),
+    ]);
+    let mut input = LogReader { bytes: &record };
+    let NextRecord::Complete(bytes) = DiskLog::take_record(&mut input) else {
+        panic!("The decoder rejected a complete record.");
+    };
+    assert!(input.bytes.is_empty());
+    let mut body = LogReader { bytes };
+    let mut replay = LogReplay::new(decoded, layout.chunk_count().unwrap()).unwrap();
+    while !body.bytes.is_empty() {
+        replay.apply(LogEntry::decode(&mut body).unwrap()).unwrap();
+    }
+    let replayed = replay.into_base();
+    assert_eq!(replayed.next_id(), 8);
+    assert_eq!(replayed.versions().len(), 1);
+    assert_eq!(replayed.versions()[0].path(), b"b");
+    assert_eq!(replayed.versions()[0].blocks(), &[(0, ChunkId::new(0))]);
+}
+
+#[test]
+fn miri_record_distinguishes_torn_tails_from_corruption() {
+    let mut record = DiskLog::record(&[LogEntry::Free(0), LogFixture::add(1, 0, 1)]);
+    for cut in 0..record.len() {
+        let mut input = LogReader {
+            bytes: &record[..cut],
+        };
+        assert!(
+            matches!(DiskLog::take_record(&mut input), NextRecord::TornTail),
+            "cut {cut}"
+        );
+        record[cut] ^= 1;
+        let mut input = LogReader { bytes: &record };
+        assert!(
+            matches!(DiskLog::take_record(&mut input), NextRecord::Corrupt),
+            "byte {cut}"
+        );
+        record[cut] ^= 1;
+    }
+}
+
+#[test]
 fn replay_applies_paths_adds_and_frees_in_order() {
     let fixture = LogFixture::new();
     assert_eq!(
