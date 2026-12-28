@@ -86,8 +86,8 @@ impl Tiers {
             debug_assert_eq!(old_block, block);
             from
         });
-        // The log lock protects a registered disk ID even after FIFO eviction; memory promotions
-        // check `paths.contains_id` (new reads re-adopt at resolve; older reads serve from disk).
+        // The log lock protects a registered disk ID even after path eviction. Memory promotions
+        // check `paths.contains_id`. New reads can recover the ID from the log.
         let version = block.file_version();
         let logged = match &destination {
             PinnedBlock::Disk(_, changes) => changes.log().map(|log| log.knows_version(version)),

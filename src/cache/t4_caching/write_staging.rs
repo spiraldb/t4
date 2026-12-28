@@ -3,6 +3,7 @@ use std::sync::PoisonError;
 use bytes::Bytes;
 use object_store::PutPayload;
 
+use super::remote::PayloadPieces;
 use crate::cache::storage::PathTable;
 use crate::io::sync::{Arc, Mutex, MutexGuard};
 
@@ -149,14 +150,14 @@ impl Drop for BudgetReservation {
 /// shared [`WriteStagingBudget`].
 #[derive(Debug)]
 pub(super) struct StagedWrite {
-    pieces: Vec<Bytes>,
+    pieces: PayloadPieces,
     reservation: BudgetReservation,
 }
 
 impl StagedWrite {
     fn empty(budget: Arc<BudgetInner>) -> Self {
         Self {
-            pieces: Vec::new(),
+            pieces: PayloadPieces::Empty,
             reservation: BudgetReservation::empty(budget),
         }
     }
@@ -166,7 +167,7 @@ impl StagedWrite {
     }
 
     pub(super) fn pieces(&self) -> &[Bytes] {
-        &self.pieces
+        self.pieces.as_slice()
     }
 
     fn stage_part(&mut self, payload: &PutPayload) -> bool {
@@ -183,8 +184,11 @@ impl StagedWrite {
         {
             return false;
         }
-        self.pieces
-            .extend(payload.iter().filter(|chunk| !chunk.is_empty()).cloned());
+        let mut chunks = payload.iter().filter(|chunk| !chunk.is_empty());
+        while let Some(chunk) = chunks.next() {
+            self.pieces
+                .push(chunk.clone(), chunks.size_hint().1.unwrap_or(0));
+        }
         true
     }
 }

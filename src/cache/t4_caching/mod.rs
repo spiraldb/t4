@@ -38,7 +38,6 @@ use futures_util::future::join;
 #[cfg(all(unix, test, feature = "object-store"))]
 use futures_util::future::join_all;
 
-#[derive(Clone)]
 struct Cache {
     /// Inline handle for in-process caches (`None` in shared mode), declared before `cache_store`
     /// so any direct reference drops first and avoids chasing `Arc<CacheStore>` across cache lines
@@ -219,10 +218,10 @@ impl<T> CacheBuilder<T> {
     /// Bounds the live path-to-version entries held in the cache's path index and (with
     /// `object-store`) the cached `ObjectMeta` and `Attributes` entries in `T4Caching`.
     ///
-    /// Path eviction leaves data blocks in their tiers. On a path index miss, a cache
-    /// with a persistence log can recover a matching version ID from the log.
-    /// It can then reuse resident disk blocks without a remote fetch.
-    /// Without a log, a cache allocates a fresh version ID and fetches the blocks again.
+    /// The path index gives recently read paths a second chance at eviction.
+    /// Eviction frees blocks unless the persistence log records their version.
+    /// A later lookup can recover a logged ID and reuse its resident blocks.
+    /// The metadata cache uses strict FIFO order.
     ///
     /// The limit must exceed zero. The path index defaults to `max(65_536, 4 * total_chunks)`.
     /// The metadata cache in `T4Caching` defaults to [`Self::DEFAULT_MIN_TRACKED_PATHS`] (`65_536`).
@@ -498,6 +497,9 @@ impl Cache {
 
     #[cfg(feature = "object-store")]
     async fn known_size(&self, path: &[u8]) -> Option<u64> {
+        if let Some(cache) = &self.direct_local_cache {
+            return cache.known_size(path);
+        }
         self.cache_store.known_size(path).await
     }
 
@@ -505,7 +507,6 @@ impl Cache {
         self.cache_store.shutdown().await
     }
 
-    #[cfg(feature = "object-store")]
     #[inline]
     fn direct_local_cache(&self) -> Option<Arc<ObjectCache>> {
         self.direct_local_cache.clone()

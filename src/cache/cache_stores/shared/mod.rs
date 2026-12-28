@@ -786,6 +786,11 @@ impl SharedCacheStore {
     }
 
     #[cfg(feature = "object-store")]
+    pub(super) fn has_unconfirmed_retirements(&self) -> bool {
+        self.role.local_store().is_none() && self.role.has_unconfirmed_retirements()
+    }
+
+    #[cfg(feature = "object-store")]
     pub(super) async fn sync_forgets(&self) {
         if self.role.local_store().is_some() || !self.role.has_unconfirmed_retirements() {
             return;
