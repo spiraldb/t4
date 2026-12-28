@@ -18,21 +18,21 @@ use bytes::Bytes;
 use futures_util::future::{Either, FutureExt, pending, select, select_ok};
 use futures_util::stream::TryStreamExt;
 
-struct BodyLanding<'c, 'f> {
+struct BodyLanding<'f, F> {
     place: &'f GetPlace,
     joined: JoinedParts,
-    blocks: Box<dyn CacheStoreFetch<'c> + 'c>,
+    blocks: F,
     clock: &'f Clock,
     /// The GET's bytes landed so far, read by the late request as it asks for the rest.
     landed: &'f AtomicU64,
     landing: Duration,
 }
 
-impl<'c, 'f> BodyLanding<'c, 'f> {
+impl<'c, 'f, F: CacheStoreFetch<'c>> BodyLanding<'f, F> {
     fn new(
         place: &'f GetPlace,
         joined: JoinedParts,
-        blocks: Box<dyn CacheStoreFetch<'c> + 'c>,
+        blocks: F,
         clock: &'f Clock,
         landed: &'f AtomicU64,
     ) -> Self {
@@ -46,7 +46,7 @@ impl<'c, 'f> BodyLanding<'c, 'f> {
         }
     }
 
-    fn into_parts(self) -> (Box<dyn CacheStoreFetch<'c> + 'c>, Duration) {
+    fn into_parts(self) -> (F, Duration) {
         (self.blocks, self.landing)
     }
 
@@ -160,12 +160,12 @@ impl Network {
     pub(in crate::cache) async fn fetch<'c, R: RangeReader>(
         &self,
         reader: &R,
-        mut blocks: Box<dyn CacheStoreFetch<'c> + 'c>,
+        mut blocks: impl CacheStoreFetch<'c> + 'c,
     ) -> Result<(), R::Error> {
         let waiting = self.clock.now();
-        let Some((place, joined, late_race)) = self.turn::<R>(&mut *blocks).await? else {
+        let Some((place, joined, late_race)) = self.turn::<R>(&mut blocks).await? else {
             // Its bytes came with another GET's.
-            return blocks.finish().await.map_err(R::cache_error);
+            return blocks.finish_owned().await.map_err(R::cache_error);
         };
         let own = blocks.range();
         let bytes = joined.start().unwrap_or(own.start)..own.end;
@@ -212,7 +212,7 @@ impl Network {
         // The cap is on bytes in flight: give the place back before caching the blocks.
         drop(place);
         let finish_started = self.clock.now();
-        if let Err(error) = blocks.finish().await.map_err(R::cache_error) {
+        if let Err(error) = blocks.finish_owned().await.map_err(R::cache_error) {
             report.failed();
             return Err(error);
         }
@@ -223,7 +223,7 @@ impl Network {
 
     async fn turn<R: RangeReader>(
         &self,
-        blocks: &mut dyn CacheStoreFetch<'_>,
+        blocks: &mut impl CacheStoreFetch<'_>,
     ) -> Result<Option<(GetPlace, JoinedParts, Option<Duration>)>, R::Error> {
         let late_race = self.sleep.as_ref().and(blocks.late_race());
         let wait = self.wait_timeout.zip(self.sleep.as_ref());

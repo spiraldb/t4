@@ -4,16 +4,15 @@ use std::ops::Range;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 
 use super::connection::OwnerConnection;
 use super::read_number::ReadNumber;
 use crate::cache::BLOCK_SIZE;
+use crate::cache::cache_stores::FileVersionKey;
 use crate::cache::cache_stores::shared::protocol::{FetchSpec, OwnerFrame, RegionSpan, SpanName};
-use crate::cache::cache_stores::{CacheStoreFetch, FileVersionKey};
 use crate::io::error::{Error, Result};
 
-pub(super) struct ClientFetch {
+pub(in crate::cache) struct ClientFetch {
     read: std::sync::Arc<ReadNumber>,
     fetch: u32,
     spec: FetchSpec,
@@ -52,74 +51,68 @@ impl ClientFetch {
             ),
         ))
     }
-}
 
-impl<'c> CacheStoreFetch<'c> for ClientFetch {
-    fn range(&self) -> Range<u64> {
+    pub(in crate::cache::cache_stores) fn range(&self) -> Range<u64> {
         self.spec.bytes()
     }
 
-    fn file(&self) -> FileVersionKey {
+    pub(in crate::cache::cache_stores) fn file(&self) -> FileVersionKey {
         self.file
     }
 
-    fn race(&self) -> NonZeroU8 {
+    pub(in crate::cache::cache_stores) fn race(&self) -> NonZeroU8 {
         self.spec.race()
     }
 
-    fn late_race(&self) -> Option<Duration> {
+    pub(in crate::cache::cache_stores) fn late_race(&self) -> Option<Duration> {
         self.spec.late_race()
     }
 
-    fn land(&mut self, mut piece: Bytes) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            if let Some(span) = &mut self.staged {
-                let range = self.spec.bytes();
-                let expected = range.end - range.start;
-                let at = self.landed;
-                if piece.len() as u64 > expected - at {
-                    return Err(self.wrong_length());
-                }
-                if piece.is_empty() {
-                    return Ok(());
-                }
-                span.copy_in(at as usize, &piece);
-                self.landed += piece.len() as u64;
-                // A stalled owner can drain the socket into its inbox. Bound the
-                // frame count by complete blocks plus one tail per fetch.
-                let block = BLOCK_SIZE as u64;
-                let start = at / block * block;
-                let end = if self.landed == expected {
-                    expected
-                } else {
-                    self.landed / block * block
-                };
-                if end > start {
-                    let staged = SpanName::new(span.name().offset() + start, end - start);
-                    self.read.land_staged(self.fetch, staged).await;
-                }
+    pub(in crate::cache::cache_stores) async fn land(&mut self, mut piece: Bytes) -> Result<()> {
+        if let Some(span) = &mut self.staged {
+            let range = self.spec.bytes();
+            let expected = range.end - range.start;
+            let at = self.landed;
+            if piece.len() as u64 > expected - at {
+                return Err(self.wrong_length());
+            }
+            if piece.is_empty() {
                 return Ok(());
             }
-            while !piece.is_empty() {
-                let step = piece.len().min(BLOCK_SIZE);
-                let chunk = piece.split_to(step);
-                self.read.land(self.fetch, chunk).await;
+            span.copy_in(at as usize, &piece);
+            self.landed += piece.len() as u64;
+            // A stalled owner can drain the socket into its inbox. Bound the
+            // frame count by complete blocks plus one tail per fetch.
+            let block = BLOCK_SIZE as u64;
+            let start = at / block * block;
+            let end = if self.landed == expected {
+                expected
+            } else {
+                self.landed / block * block
+            };
+            if end > start {
+                let staged = SpanName::new(span.name().offset() + start, end - start);
+                self.read.land_staged(self.fetch, staged).await;
             }
-            Ok(())
-        })
+            return Ok(());
+        }
+        while !piece.is_empty() {
+            let step = piece.len().min(BLOCK_SIZE);
+            let chunk = piece.split_to(step);
+            self.read.land(self.fetch, chunk).await;
+        }
+        Ok(())
     }
 
     /// An owner gone is no error here: the read finds it, and goes to the remote.
-    fn finish(mut self: Box<Self>) -> BoxFuture<'c, Result<()>> {
-        Box::pin(async move {
-            self.settled = true;
-            let answer = self.read.commit(self.fetch).await;
-            match answer {
-                Ok(OwnerFrame::Committed { .. }) | Err(_) => Ok(()),
-                Ok(OwnerFrame::Failed { .. }) => Err(self.wrong_length()),
-                Ok(answer) => Err(OwnerConnection::unexpected(&answer)),
-            }
-        })
+    pub(in crate::cache::cache_stores) async fn finish(mut self) -> Result<()> {
+        self.settled = true;
+        let answer = self.read.commit(self.fetch).await;
+        match answer {
+            Ok(OwnerFrame::Committed { .. }) | Err(_) => Ok(()),
+            Ok(OwnerFrame::Failed { .. }) => Err(self.wrong_length()),
+            Ok(answer) => Err(OwnerConnection::unexpected(&answer)),
+        }
     }
 }
 

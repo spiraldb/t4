@@ -227,7 +227,7 @@ impl OwnerConnection {
 
     pub(super) fn send_call(&self, call: impl FnOnce(u64) -> ClientFrame) -> Result<WaitingCall> {
         let waiting = self.calls.wait()?;
-        self.tell(&[call(waiting.number)]);
+        self.tell(call(waiting.number));
         Ok(waiting)
     }
 
@@ -236,14 +236,14 @@ impl OwnerConnection {
         call: impl FnOnce(u64) -> ClientFrame,
     ) -> Result<WaitingCall> {
         let waiting = self.calls.wait_deferred()?;
-        self.tell(&[call(waiting.number)]);
+        self.tell(call(waiting.number));
         Ok(waiting)
     }
 
     pub(super) fn send_start_read(
         &self,
         read: u64,
-        start: impl FnOnce(u64) -> ClientFrame,
+        start: impl FnOnce(u64) -> Vec<u8>,
     ) -> Result<(WaitingCall, WaitingCall)> {
         let (started, finish) = self.calls.wait_pair()?;
         let frames = [
@@ -251,16 +251,20 @@ impl OwnerConnection {
             ClientFrame::Finish {
                 call: finish.number,
                 read,
-            },
+            }
+            .encode(),
         ];
         #[cfg(feature = "object-store")]
         self.flush_and_attach_receipt(started.number, PendingRetirement::StartRead);
-        self.tell(&frames);
+        self.send_encoded(frames);
         Ok((started, finish))
     }
 
-    pub(super) fn tell(&self, frames: &[ClientFrame]) {
-        let frames: Vec<Vec<u8>> = frames.iter().map(ClientFrame::encode).collect();
+    pub(super) fn tell(&self, frame: ClientFrame) {
+        self.send_encoded([frame.encode()]);
+    }
+
+    fn send_encoded<const N: usize>(&self, frames: [Vec<u8>; N]) {
         #[cfg(test)]
         for frame in &frames {
             (self.traffic.sent).fetch_add(frame.len() as u64, Ordering::Relaxed);
@@ -278,12 +282,9 @@ impl OwnerConnection {
 
     #[cfg(feature = "object-store")]
     fn tell_encoded(&self, wire: Vec<u8>) {
-        if wire.is_empty() {
-            return;
+        if !wire.is_empty() {
+            self.send_encoded([wire]);
         }
-        #[cfg(test)]
-        (self.traffic.sent).fetch_add(wire.len() as u64, Ordering::Relaxed);
-        self.outgoing.send(vec![wire]);
     }
 
     #[cfg(feature = "object-store")]
@@ -309,7 +310,7 @@ impl OwnerConnection {
     }
 
     pub(super) async fn tell_backpressured(&self, frame: ClientFrame) {
-        let encoded = frame.encode();
+        let encoded = frame.into_parts();
         #[cfg(test)]
         (self.traffic.sent).fetch_add(encoded.len() as u64, Ordering::Relaxed);
         self.outgoing.send_backpressured(encoded).await;
@@ -335,7 +336,7 @@ impl OwnerConnection {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         if let Some(receipt) = receipt
-            && let Some(entry) = self.calls.calls().waiting.get_mut(&call)
+            && let Some(entry) = self.calls.calls().waiting.get_mut(call)
         {
             entry.retirement = Some(bind(receipt));
         }
@@ -368,7 +369,7 @@ impl OwnerConnection {
         let waiting = self.calls.wait()?;
         let request = frame(waiting.number);
         self.flush_and_attach_receipt(waiting.number, PendingRetirement::KnownSize);
-        self.tell(&[request]);
+        self.tell(request);
         match waiting.await? {
             OwnerFrame::KnownSize { size, .. } => Ok(size),
             answer => Err(Self::unexpected(&answer)),
@@ -453,7 +454,13 @@ impl OwnerConnection {
 
     #[cfg(all(feature = "shuttle", feature = "object-store", any(test, t4_simulated)))]
     pub(in crate::cache) fn calls_waiting(&self) -> Vec<u64> {
-        let mut waiting: Vec<u64> = self.calls.calls().waiting.keys().copied().collect();
+        let mut waiting: Vec<u64> = self
+            .calls
+            .calls()
+            .waiting
+            .values()
+            .map(|entry| entry.number)
+            .collect();
         waiting.sort_unstable();
         waiting
     }
@@ -514,6 +521,7 @@ impl PendingRetirement {
 }
 
 struct CallEntry {
+    number: u64,
     #[cfg(feature = "object-store")]
     retirement: Option<PendingRetirement>,
     completion: Arc<TaskCompletion<OwnerFrame>>,
@@ -532,8 +540,60 @@ struct CallState {
     next_read: u64,
     reads: BTreeMap<u64, ReadEvents>,
     next: u64,
-    waiting: BTreeMap<u64, CallEntry>,
+    waiting: CallSlots,
     owner_gone: bool,
+}
+
+// A deferred Finish can outlive many turns of the index. A session can
+// also have 256 open reads plus their StartRead, TakeGets and Commit calls.
+struct CallSlots {
+    slots: Box<[Option<CallEntry>]>,
+    collisions: std::collections::HashMap<u64, CallEntry>,
+}
+
+impl Default for CallSlots {
+    fn default() -> Self {
+        Self {
+            slots: (0..256).map(|_| None).collect(),
+            collisions: Default::default(),
+        }
+    }
+}
+
+impl CallSlots {
+    fn insert(&mut self, entry: CallEntry) {
+        let slot = &mut self.slots[(entry.number & 0xff) as usize];
+        if slot.is_none() {
+            *slot = Some(entry);
+        } else {
+            self.collisions.insert(entry.number, entry);
+        }
+    }
+
+    #[cfg(feature = "object-store")]
+    fn get_mut(&mut self, number: u64) -> Option<&mut CallEntry> {
+        self.slots
+            .get_mut((number & 0xff) as usize)
+            .and_then(Option::as_mut)
+            .filter(|entry| entry.number == number)
+            .or_else(|| self.collisions.get_mut(&number))
+    }
+
+    fn remove(&mut self, number: u64) -> Option<CallEntry> {
+        self.slots
+            .get_mut((number & 0xff) as usize)
+            .and_then(|slot| slot.take_if(|entry| entry.number == number))
+            .or_else(|| self.collisions.remove(&number))
+    }
+
+    #[cfg(any(
+        test,
+        not(all(feature = "shuttle", t4_simulated)),
+        feature = "object-store"
+    ))]
+    fn values(&self) -> impl Iterator<Item = &CallEntry> {
+        self.slots.iter().flatten().chain(self.collisions.values())
+    }
 }
 
 impl CallTable {
@@ -571,18 +631,16 @@ impl CallTable {
                 return Err(Self::gone_error());
             }
             let base = calls.next;
-            calls.next += N as u64;
+            calls.next = base.checked_add(N as u64).ok_or_else(Self::gone_error)?;
             for (idx, answer) in answers.iter().enumerate() {
-                calls.waiting.insert(
-                    base + idx as u64,
-                    CallEntry {
-                        #[cfg(feature = "object-store")]
-                        retirement: None,
-                        completion: Arc::clone(answer),
-                        #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
-                        armed_at: if armed[idx] { now } else { None },
-                    },
-                );
+                calls.waiting.insert(CallEntry {
+                    number: base + idx as u64,
+                    #[cfg(feature = "object-store")]
+                    retirement: None,
+                    completion: Arc::clone(answer),
+                    #[cfg(not(all(feature = "shuttle", any(test, t4_simulated))))]
+                    armed_at: if armed[idx] { now } else { None },
+                });
             }
             base
         };
@@ -625,11 +683,11 @@ impl CallTable {
                 )
                 .into());
             }
-        } else if !calls.waiting.is_empty() {
+        } else if calls.waiting.values().next().is_some() {
             drop(calls);
             let sender = self.outgoing.upgrade().ok_or_else(Self::gone_error)?;
             let waiting = self.wait()?;
-            sender.send(vec![ClientFrame::sync_barrier(waiting.number).encode()]);
+            sender.send([ClientFrame::sync_barrier(waiting.number).encode()]);
             *probe = Some(waiting);
         }
         Ok(())
@@ -667,7 +725,7 @@ impl CallTable {
             if call >= calls.next {
                 return Err(FrameReader::malformed("answer: to no call made"));
             }
-            calls.waiting.remove(&call)
+            calls.waiting.remove(call)
         };
         let Some(waiting) = waiting else {
             return Ok(());
@@ -690,7 +748,7 @@ impl CallTable {
     }
 
     fn give_up(&self, number: u64) {
-        self.calls().waiting.remove(&number);
+        self.calls().waiting.remove(number);
     }
 
     fn owner_gone(&self) -> bool {
@@ -702,9 +760,16 @@ impl CallTable {
             let mut calls = self.calls();
             calls.owner_gone = true;
             self.owner_gone.store(true, Ordering::Release);
-            std::mem::take(&mut calls.waiting)
+            let waiting = &mut calls.waiting;
+            let slots = std::mem::take(&mut waiting.slots);
+            let collisions = std::mem::take(&mut waiting.collisions);
+            slots
+                .into_vec()
+                .into_iter()
+                .flatten()
+                .chain(collisions.into_values())
         };
-        for (_, call) in waiting {
+        for call in waiting {
             if let Some(waker) = call
                 .completion
                 .complete_taking_waker(Err(Self::gone_error()))

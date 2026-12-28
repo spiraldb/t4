@@ -127,11 +127,11 @@ impl SharedMapping {
     /// # Safety
     /// The source and destination must span `len` disjoint bytes for reads and writes, respectively.
     unsafe fn copy_volatile(start: NonNull<u8>, mut dst: *mut u8, len: usize) {
-        let word = size_of::<usize>();
+        let word = size_of::<u128>();
         let mut src = start.as_ptr().cast_const();
         let mut remaining = len;
 
-        let prefix = src.align_offset(align_of::<usize>()).min(remaining);
+        let prefix = src.align_offset(align_of::<u128>()).min(remaining);
         for _ in 0..prefix {
             // SAFETY: `src` stays within `start..start+len` and `dst` within the destination.
             unsafe {
@@ -143,14 +143,14 @@ impl SharedMapping {
         remaining -= prefix;
 
         let words = remaining / word;
-        debug_assert!(words == 0 || src.cast::<usize>().is_aligned());
+        debug_assert!(words == 0 || src.cast::<u128>().is_aligned());
         for _ in 0..words {
-            // SAFETY: when `words > 0`, `prefix == align_offset(align_of::<usize>())`, so `src`
-            // is `usize`-aligned with at least `word` bytes left, and `dst` has at least `word`
+            // SAFETY: when `words > 0`, `prefix == align_offset(align_of::<u128>())`, so `src`
+            // is `u128`-aligned with at least `word` bytes left, and `dst` has at least `word`
             // bytes left in the destination.
             unsafe {
-                dst.cast::<usize>()
-                    .write_unaligned(src.cast::<usize>().read_volatile());
+                dst.cast::<u128>()
+                    .write_unaligned(src.cast::<u128>().read_volatile());
                 src = src.add(word);
                 dst = dst.add(word);
             }
@@ -565,9 +565,36 @@ impl Drop for ActiveOwnerSpan {
     }
 }
 
-struct BorrowedOwnerSpan<'a> {
+pub(in crate::cache::cache_stores::shared) struct BorrowedOwnerSpan<'a> {
     region: &'a OwnerRegion,
     span: SpanName,
+    start: NonNull<u8>,
+    copied: usize,
+}
+
+impl BorrowedOwnerSpan<'_> {
+    /// The client can change its bytes at any time. Only the private
+    /// snapshot permits a slice. The guard excludes owner writes.
+    pub(in crate::cache::cache_stores::shared) fn copy_staged_into<'a>(
+        &mut self,
+        out: &'a mut Vec<u8>,
+    ) -> Option<&'a [u8]> {
+        let left = self.span.len as usize - self.copied;
+        if left == 0 {
+            return None;
+        }
+        let len = left.min(16 << 10);
+        out.clear();
+        out.reserve(len);
+        // SAFETY: enter_span checked the full range. The guard keeps the
+        // mapping alive. The volatile copy initializes len reserved bytes.
+        unsafe {
+            SharedMapping::copy_volatile(self.start.add(self.copied), out.as_mut_ptr(), len);
+            out.set_len(len);
+        }
+        self.copied += len;
+        Some(out)
+    }
 }
 
 impl Drop for BorrowedOwnerSpan<'_> {
@@ -649,24 +676,24 @@ impl OwnerRegion {
         }
     }
 
-    pub(in crate::cache::cache_stores::shared) fn contains(&self, span: SpanName) -> Result<()> {
+    #[cfg(all(test, not(feature = "shuttle")))]
+    fn contains(&self, span: SpanName) -> Result<()> {
         self.mapping
             .at(span)
             .map(|_| ())
             .ok_or_else(|| Self::refused("span: past its end"))
     }
 
-    pub(in crate::cache::cache_stores::shared) fn ensure_unclaimed(
+    pub(in crate::cache::cache_stores::shared) fn borrow_staged(
         &self,
         span: SpanName,
-    ) -> Result<()> {
-        self.contains(span)?;
-        let start = span.offset;
-        let end = start + span.len;
-        if Self::has_overlap(&self.active(), start, end) {
-            return Err(Self::refused("span: overlaps an active span"));
-        }
-        Ok(())
+    ) -> Result<BorrowedOwnerSpan<'_>> {
+        Ok(BorrowedOwnerSpan {
+            region: self,
+            span,
+            start: self.enter_span(span)?,
+            copied: 0,
+        })
     }
 
     fn claim_span(self: &Arc<Self>, span: SpanName) -> Result<ActiveOwnerSpan> {
@@ -713,31 +740,18 @@ impl OwnerRegion {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Copies `span`'s bytes out of the shared mapping into owned memory using raw volatile reads.
-    ///
-    /// Never forms a `&[u8]` over the peer-writable `MAP_SHARED` mapping, avoiding aliasing UB
-    /// if an untrusted client mutates those bytes concurrently.
+    #[cfg(all(test, not(feature = "shuttle")))]
     pub(in crate::cache::cache_stores::shared) fn copy_staged(
         &self,
         span: SpanName,
     ) -> Result<Bytes> {
-        let start = self.enter_span(span)?;
-        let _active = BorrowedOwnerSpan { region: self, span };
-        // SAFETY: `enter_span` validated `span.len` readable bytes from `start` and excluded
-        // concurrent owner writes across `[span.offset, span.offset + span.len)`.
-        Ok(unsafe { Self::copy_volatile(start, span.len as usize) })
-    }
-
-    /// SAFETY: `start` must be valid for volatile reads of `len` bytes.
-    unsafe fn copy_volatile(start: NonNull<u8>, len: usize) -> Bytes {
-        let mut out = Vec::<u8>::with_capacity(len);
-        // SAFETY: The caller supplies the source. The fresh allocation fits all `len` bytes.
-        unsafe { SharedMapping::copy_volatile(start, out.as_mut_ptr(), len) };
-        // SAFETY: all `len` bytes of `out` have been initialized above.
-        unsafe {
-            out.set_len(len);
+        let mut source = self.borrow_staged(span)?;
+        let mut scratch = Vec::new();
+        let mut out = Vec::with_capacity(span.len as usize);
+        while let Some(chunk) = source.copy_staged_into(&mut scratch) {
+            out.extend_from_slice(chunk);
         }
-        Bytes::from(out)
+        Ok(out.into())
     }
 
     /// `keeper` is held till the output and every buffer it lends drop: the span is done then.

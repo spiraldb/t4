@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use super::frame_socket::Outbound;
 use super::region::SpanName;
 use crate::cache::policy::{BlockSource, IoPhase, PlannedGet, ReadIntent, ReadPlan};
 use crate::cache::storage::{FileVersion, LocatedRun};
@@ -225,7 +226,45 @@ impl ClientFrame {
         }
     }
 
+    pub(in crate::cache::cache_stores::shared) fn encode_start(
+        call: u64,
+        read: u64,
+        (path, e_tag): (&[u8], &str),
+        size: u64,
+        range: &Range<u64>,
+        intent: Option<ReadIntent>,
+        output: Option<SpanName>,
+    ) -> Vec<u8> {
+        let mut frame = FrameWriter::with_capacity(Self::START_READ, 83 + path.len() + e_tag.len());
+        frame.u64(call);
+        frame.u64(read);
+        frame.bytes(path);
+        frame.bytes(e_tag.as_bytes());
+        frame.u64(size);
+        frame.range(range);
+        frame.intent(intent);
+        frame.span(output);
+        frame.finish()
+    }
+
+    pub(in crate::cache::cache_stores::shared) fn into_parts(self) -> Outbound {
+        let header = self.header();
+        let payload = match self {
+            Self::Land { bytes, .. } => bytes,
+            _ => Bytes::new(),
+        };
+        Outbound { header, payload }
+    }
+
     pub(in crate::cache::cache_stores::shared) fn encode(&self) -> Vec<u8> {
+        let mut wire = self.header();
+        if let Self::Land { bytes, .. } = self {
+            wire.extend_from_slice(bytes);
+        }
+        wire
+    }
+
+    fn header(&self) -> Vec<u8> {
         match self {
             Self::Hello { version, region } => {
                 let mut frame = FrameWriter::new(Self::HELLO);
@@ -243,20 +282,10 @@ impl ClientFrame {
                 range,
                 intent,
                 output,
-            } => {
-                let mut frame = FrameWriter::new(Self::START_READ);
-                frame.u64(*call);
-                frame.u64(*read);
-                frame.bytes(path);
-                frame.bytes(e_tag.as_bytes());
-                frame.u64(*size);
-                frame.range(range);
-                frame.intent(*intent);
-                frame.span(*output);
-                frame.finish()
-            }
+            } => Self::encode_start(*call, *read, (path, e_tag), *size, range, *intent, *output),
             Self::TakeGets { call, read, plan } => {
-                let mut frame = FrameWriter::new(Self::TAKE_GETS);
+                let mut frame =
+                    FrameWriter::with_capacity(Self::TAKE_GETS, 29 + 18 * plan.gets().len());
                 frame.u64(*call);
                 frame.u64(*read);
                 frame.plan(plan);
@@ -266,8 +295,8 @@ impl ClientFrame {
                 let mut frame = FrameWriter::new(Self::LAND);
                 frame.u64(*read);
                 frame.u32(*fetch);
-                frame.bytes(bytes);
-                frame.finish()
+                frame.u64(bytes.len() as u64);
+                frame.finish_with(bytes.len())
             }
             Self::LandStaged {
                 read,
@@ -317,10 +346,10 @@ impl ClientFrame {
     }
 
     pub(in crate::cache::cache_stores::shared) fn decode(body: Bytes) -> Result<Self> {
-        let mut frame = FrameReader::new(body);
+        let mut frame = FrameReader::new(&body);
         let decoded = match frame.u8()? {
             Self::HELLO => {
-                if frame.take(Self::MAGIC.len())? != Self::MAGIC[..] {
+                if frame.take(Self::MAGIC.len())? != Self::MAGIC {
                     return Err(FrameReader::malformed("a hello's magic"));
                 }
                 Self::Hello {
@@ -331,9 +360,8 @@ impl ClientFrame {
             Self::START_READ => Self::StartRead {
                 call: frame.u64()?,
                 read: frame.u64()?,
-                path: frame.bytes()?,
-                e_tag: String::from_utf8(frame.bytes()?.to_vec())
-                    .map_err(|_| FrameReader::malformed("an e_tag"))?,
+                path: body.slice_ref(frame.field()?),
+                e_tag: frame.e_tag()?.into_string(),
                 size: frame.u64()?,
                 range: frame.range()?,
                 intent: frame.intent()?,
@@ -347,7 +375,7 @@ impl ClientFrame {
             Self::LAND => Self::Land {
                 read: frame.u64()?,
                 fetch: frame.u32()?,
-                bytes: frame.bytes()?,
+                bytes: body.slice_ref(frame.field()?),
             },
             Self::LAND_STAGED => Self::LandStaged {
                 read: frame.u64()?,
@@ -372,10 +400,10 @@ impl ClientFrame {
             Self::END_READ => Self::EndRead { read: frame.u64()? },
             Self::KNOWN_SIZE => Self::KnownSize {
                 call: frame.u64()?,
-                path: frame.bytes()?,
+                path: body.slice_ref(frame.field()?),
             },
             Self::FORGET_PATH => Self::ForgetPath {
-                path: frame.bytes()?.as_ref().into(),
+                path: frame.field()?.into(),
                 scope: frame.path_retirement()?,
             },
             Self::FORGET_ALL_PATHS => Self::ForgetAllPaths,
@@ -415,7 +443,29 @@ impl OwnerFrame {
     const ENDED: u8 = 11;
     const KNOWN_SIZE: u8 = 12;
 
+    pub(in crate::cache::cache_stores::shared) fn into_parts(self) -> Outbound {
+        let header = self.header();
+        let payload = match self {
+            Self::Served {
+                bytes: Some(bytes), ..
+            } => bytes,
+            _ => Bytes::new(),
+        };
+        Outbound { header, payload }
+    }
+
     pub(in crate::cache::cache_stores::shared) fn encode(&self) -> Vec<u8> {
+        let mut wire = self.header();
+        if let Self::Served {
+            bytes: Some(bytes), ..
+        } = self
+        {
+            wire.extend_from_slice(bytes);
+        }
+        wire
+    }
+
+    fn header(&self) -> Vec<u8> {
         match self {
             Self::Welcome { version, region } => {
                 let mut frame = FrameWriter::new(Self::WELCOME);
@@ -452,14 +502,13 @@ impl OwnerFrame {
             Self::Served { call, bytes } => {
                 let mut frame = FrameWriter::new(Self::SERVED);
                 frame.u64(*call);
-                match bytes {
-                    Some(bytes) => {
-                        frame.u8(1);
-                        frame.bytes(bytes);
-                    }
-                    None => frame.u8(0),
+                frame.flag(bytes.is_some());
+                if let Some(bytes) = bytes {
+                    frame.u64(bytes.len() as u64);
+                    frame.finish_with(bytes.len())
+                } else {
+                    frame.finish()
                 }
-                frame.finish()
             }
             Self::Failed { call } => FrameWriter::numbered(Self::FAILED, *call),
             Self::ServedInSpan { call, asked } => {
@@ -495,7 +544,7 @@ impl OwnerFrame {
     }
 
     pub(in crate::cache::cache_stores::shared) fn decode(body: Bytes) -> Result<Self> {
-        let mut frame = FrameReader::new(body);
+        let mut frame = FrameReader::new(&body);
         let decoded = match frame.u8()? {
             Self::WELCOME => Self::Welcome {
                 version: frame.u32()?,
@@ -520,7 +569,7 @@ impl OwnerFrame {
                 call: frame.u64()?,
                 bytes: match frame.u8()? {
                     0 => None,
-                    1 => Some(frame.bytes()?),
+                    1 => Some(body.slice_ref(frame.field()?)),
                     _ => return Err(FrameReader::malformed("a served read's bytes")),
                 },
             },
@@ -558,7 +607,11 @@ impl FrameWriter {
     const LENGTH_BYTES: usize = size_of::<u64>();
 
     fn new(tag: u8) -> Self {
-        let mut frame = Vec::with_capacity(64);
+        Self::with_capacity(tag, 64)
+    }
+
+    fn with_capacity(tag: u8, capacity: usize) -> Self {
+        let mut frame = Vec::with_capacity(capacity);
         frame.extend_from_slice(&[0; Self::LENGTH_BYTES]);
         frame.push(tag);
         Self { frame }
@@ -570,8 +623,12 @@ impl FrameWriter {
         frame.finish()
     }
 
-    fn finish(mut self) -> Vec<u8> {
-        let body = (self.frame.len() - Self::LENGTH_BYTES) as u64;
+    fn finish(self) -> Vec<u8> {
+        self.finish_with(0)
+    }
+
+    fn finish_with(mut self, payload: usize) -> Vec<u8> {
+        let body = (self.frame.len() - Self::LENGTH_BYTES + payload) as u64;
         self.frame[..Self::LENGTH_BYTES].copy_from_slice(&body.to_le_bytes());
         self.frame
     }
@@ -648,6 +705,7 @@ impl FrameWriter {
     }
 
     pub(in crate::cache::cache_stores::shared) fn sources(&mut self, sources: &[BlockSource]) {
+        self.frame.reserve(4 + 5 * sources.len());
         self.u32(u32::try_from(sources.len()).expect("a run's blocks fit a u32"));
         for source in sources {
             match *source {
@@ -698,6 +756,7 @@ impl FrameWriter {
             }
             NextStep::Fetch(fetches) => {
                 self.u8(1);
+                self.frame.reserve(4 + 26 * fetches.len());
                 self.u32(u32::try_from(fetches.len()).expect("a read's GETs fit a u32"));
                 for fetch in fetches {
                     self.range(&fetch.bytes);
@@ -744,13 +803,13 @@ impl FrameWriter {
     }
 }
 
-pub(in crate::cache::cache_stores::shared) struct FrameReader {
-    body: Bytes,
+pub(in crate::cache::cache_stores::shared) struct FrameReader<'a> {
+    body: &'a [u8],
     at: usize,
 }
 
-impl FrameReader {
-    fn new(body: Bytes) -> Self {
+impl<'a> FrameReader<'a> {
+    fn new(body: &'a [u8]) -> Self {
         Self { body, at: 0 }
     }
 
@@ -769,17 +828,17 @@ impl FrameReader {
         }
     }
 
-    fn take(&mut self, len: usize) -> Result<Bytes> {
+    fn take(&mut self, len: usize) -> Result<&[u8]> {
         if self.body.len() - self.at < len {
             return Err(Self::malformed("field: it ends early"));
         }
-        let taken = self.body.slice(self.at..self.at + len);
+        let taken = &self.body[self.at..self.at + len];
         self.at += len;
         Ok(taken)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        Ok((*self.take(N)?).try_into().expect("taken N bytes"))
+        Ok(self.take(N)?.try_into().expect("taken N bytes"))
     }
 
     fn u8(&mut self) -> Result<u8> {
@@ -810,7 +869,7 @@ impl FrameReader {
         Ok(u64::from_le_bytes(self.array()?))
     }
 
-    fn bytes(&mut self) -> Result<Bytes> {
+    fn field(&mut self) -> Result<&[u8]> {
         let len = usize::try_from(self.u64()?).map_err(|_| Self::malformed("length"))?;
         self.take(len)
     }
@@ -838,8 +897,8 @@ impl FrameReader {
     }
 
     fn e_tag(&mut self) -> Result<Box<str>> {
-        String::from_utf8(self.bytes()?.to_vec())
-            .map(String::into_boxed_str)
+        std::str::from_utf8(self.field()?)
+            .map(Into::into)
             .map_err(|_| Self::malformed("an e_tag"))
     }
 
