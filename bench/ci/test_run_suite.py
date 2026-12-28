@@ -1114,7 +1114,7 @@ class TestCmdCompareAndMergeQueueTransitions(unittest.TestCase):
                 self.assertIsNone(row["delta_pct"])
                 self.assertIn("rescaled (", row["geometry_note"])
             self.assertIn("| `disk_restart::64m-files (rebuild)` |", md)
-            self.assertIn("| rescaled (8192->32768 blocks) | — | ℹ️ |", md)
+            self.assertIn("| rescaled (8192->65536 blocks) | — | ℹ️ |", md)
 
             # Introducing a regression on a compatible gated metric (`cold_reads` throughput) against
             # the saved baseline still trips the gate!
@@ -1457,9 +1457,9 @@ out.write_text(
                 "nvme/disk_restart/64m-churn/log_replay_ms",
             ):
                 self.assertIn(expected, by_id)
-            self.assertEqual(by_id["nvme/disk_restart/64m-files/build_ms"]["details"]["blocks"], 32768)
+            self.assertEqual(by_id["nvme/disk_restart/64m-files/build_ms"]["details"]["blocks"], 65536)
             self.assertEqual(by_id["nvme/disk_restart/1m-files/build_ms"]["details"]["blocks"], 16384)
-            self.assertEqual(by_id["nvme/disk_restart/64m-churn/build_ms"]["details"]["blocks"], 16384)
+            self.assertEqual(by_id["nvme/disk_restart/64m-churn/build_ms"]["details"]["blocks"], 65536)
 
             # Simulate running `--allow-missing` against v0.3.2 anchor binaries (no tier_workload,
             # no cache_paths, single --dir cold_reads without --read-bytes, disk_restart without --churn).
