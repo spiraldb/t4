@@ -260,22 +260,17 @@ impl T4Caching {
         self.backend.known.remember_listed(listed)
     }
 
-    pub(super) async fn known_file(&self, location: &Path) -> object_store::Result<Arc<KnownFile>> {
-        self.known_file_tracked(location)
-            .await
-            .map(|(file, _)| file)
+    #[inline]
+    pub(super) fn cached_known_file(&self, location: &Path) -> Option<Arc<KnownFile>> {
+        self.backend.known.get(location)
     }
 
-    async fn known_file_tracked(
+    pub(super) async fn fetch_known_file(
         &self,
         location: &Path,
-    ) -> object_store::Result<(Arc<KnownFile>, bool)> {
-        let known = &self.backend.known;
-        if let Some(file) = known.get(location) {
-            return Ok((file, true));
-        }
+    ) -> object_store::Result<Arc<KnownFile>> {
         let told = self.ask_store(location).await?;
-        Ok((known.get(location).unwrap_or(told), false))
+        Ok(self.backend.known.get(location).unwrap_or(told))
     }
 
     /// The store's own answer, whether or not it is kept.
@@ -311,7 +306,10 @@ impl T4Caching {
 
     /// As `get_range` reads, without fetching attributes that `get_range` discards.
     async fn read_bytes(&self, location: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
-        let (mut file, cached) = self.known_file_tracked(location).await?;
+        let (mut file, cached) = match self.cached_known_file(location) {
+            Some(file) => (file, true),
+            None => (self.fetch_known_file(location).await?, false),
+        };
         if cached
             && range.start < range.end
             && (range.start >= file.meta().size || range.end > file.meta().size)
@@ -540,7 +538,10 @@ impl ObjectStore for T4Caching {
             return self.forward(location, options).await;
         }
         if options.head {
-            let file = self.known_file(location).await?;
+            let file = match self.cached_known_file(location) {
+                Some(file) => file,
+                None => self.fetch_known_file(location).await?,
+            };
             let file = self.with_attributes(&file).await?;
             // Confirm this entry's own retirement if a concurrent or cancelled probe published it early.
             if self.backend.known.needs_barrier(&file) {
@@ -564,7 +565,10 @@ impl ObjectStore for T4Caching {
                 }
             }
         } else {
-            let (mut file, cached) = self.known_file_tracked(location).await?;
+            let (mut file, cached) = match self.cached_known_file(location) {
+                Some(file) => (file, true),
+                None => (self.fetch_known_file(location).await?, false),
+            };
             if cached
                 && options
                     .range
@@ -637,7 +641,10 @@ impl ObjectStore for T4Caching {
             return Ok(Vec::new());
         }
         const MAX_ATTEMPTS: usize = 3;
-        let (mut file, mut cached) = self.known_file_tracked(location).await?;
+        let (mut file, mut cached) = match self.cached_known_file(location) {
+            Some(file) => (file, true),
+            None => (self.fetch_known_file(location).await?, false),
+        };
         for attempt in 0..MAX_ATTEMPTS {
             if cached
                 && ranges.iter().any(|range| {
