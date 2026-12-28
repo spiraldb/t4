@@ -710,6 +710,12 @@ fn custom_raw_waker_clone_and_drop_reentering_sim_never_deadlock() {
     sim.run_until_idle();
 
     let mut read_fut = std::pin::pin!(file.read(0..4096, None));
+    let displacing = Arc::new(RawProbeState {
+        sim: sim.clone(),
+        clones: AtomicUsize::new(0),
+        drops: AtomicUsize::new(0),
+        wakes: AtomicUsize::new(0),
+    });
     {
         let w1 = make_waker(&state);
         assert!(
@@ -718,7 +724,9 @@ fn custom_raw_waker_clone_and_drop_reentering_sim_never_deadlock() {
                 .poll(&mut Context::from_waker(&w1))
                 .is_pending()
         );
-        let w2 = make_waker(&state);
+        // Use a distinct `RawWaker` data pointer so `will_wake` is false and `TaskCompletion`
+        // exercises cloning the replacement and dropping the displaced waker outside its lock.
+        let w2 = make_waker(&displacing);
         assert!(
             read_fut
                 .as_mut()
@@ -755,7 +763,13 @@ fn custom_raw_waker_clone_and_drop_reentering_sim_never_deadlock() {
         res.unwrap();
     }
 
-    assert!(state.clones.load(Ordering::Acquire) >= 5);
-    assert!(state.drops.load(Ordering::Acquire) >= 3);
-    assert!(state.wakes.load(Ordering::Acquire) >= 2);
+    let total_clones =
+        state.clones.load(Ordering::Acquire) + displacing.clones.load(Ordering::Acquire);
+    let total_drops =
+        state.drops.load(Ordering::Acquire) + displacing.drops.load(Ordering::Acquire);
+    let total_wakes =
+        state.wakes.load(Ordering::Acquire) + displacing.wakes.load(Ordering::Acquire);
+    assert!(total_clones >= 5);
+    assert!(total_drops >= 3);
+    assert!(total_wakes >= 2);
 }
