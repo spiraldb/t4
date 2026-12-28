@@ -85,8 +85,9 @@ impl LocalExecutor {
             .expect("single future returned one output")
     }
 
-    /// Polls each ready batch in seeded order until all return `Poll::Pending`, then advances `sim.step()`
-    /// one operation at a time so concurrent I/Os overlap in `SimDriver`.
+    /// Polls each ready batch in seeded order. If tasks remain, the simulator gets
+    /// one step before the next batch. If that step makes no progress, the clock
+    /// advances to the next timer, if any.
     pub(super) fn drive_all<'a, T>(&self, futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
         self.drive_all_recording(futures).0
     }
@@ -133,15 +134,15 @@ impl LocalExecutor {
                 let order = std::mem::take(&mut *wakes.lock().unwrap());
                 return (results.into_iter().map(Option::unwrap).collect(), order);
             }
-            if polled_any {
-                continue;
-            }
             if self.sim.step() {
                 continue;
             }
             if let Some(deadline) = self.sim.next_timer_deadline() {
                 self.sim
                     .advance_time(deadline.saturating_sub(self.sim.now()));
+                continue;
+            }
+            if polled_any {
                 continue;
             }
             panic!(
@@ -152,6 +153,51 @@ impl LocalExecutor {
         }
         panic!("LocalExecutor exceeded step budget");
     }
+}
+
+#[test]
+fn self_wakes_allow_the_disk_read_and_timer_to_advance_on_successive_turns() {
+    use super::{Admit, BLOCK, Bytes, Duration, FixedPlacementPolicy, ReferenceStore, RemoteCache};
+
+    let sim = Simulation::manual(42);
+    let exec = LocalExecutor::new(sim.clone());
+    let data = Bytes::from(vec![42; BLOCK as usize]);
+    let store = ReferenceStore::new([("key".into(), Some("v1".into()), data.clone())]);
+    let cache = RemoteCache::builder(store.clone())
+        .with_memory_capacity(BLOCK)
+        .with_disk_file("self-wake.cache", BLOCK)
+        .with_placement_policy(|sizes| FixedPlacementPolicy::new(sizes, Admit::Disk))
+        .with_simulation(&sim)
+        .build()
+        .unwrap();
+    let file = cache.open("key", Some("v1".into()), BLOCK);
+    assert_eq!(exec.drive(file.read(0..BLOCK, None)).unwrap(), data);
+    sim.run_until_idle();
+
+    let delay = Duration::from_millis(1);
+    let mut polls = Vec::new();
+    let busy = std::future::poll_fn(|cx| {
+        let progress = (sim.io_stats().chunk_reads(), sim.now());
+        polls.push(progress);
+        if progress == (1, delay) {
+            return Poll::Ready(());
+        }
+        assert!(polls.len() < 3, "the simulator stalled at {polls:?}");
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    });
+    let read = async {
+        assert_eq!(file.read(0..BLOCK, None).await.unwrap(), data);
+    };
+    exec.drive_all(vec![Box::pin(busy), sim.sleep(delay), Box::pin(read)]);
+    assert_eq!(
+        polls,
+        [(0, Duration::ZERO), (1, Duration::ZERO), (1, delay)]
+    );
+    assert_eq!(store.gets(), 1);
+    assert_eq!(sim.pending_io_count(), 0);
+    assert_eq!(sim.next_timer_deadline(), None);
+    exec.drive(cache.shutdown()).unwrap();
 }
 
 #[test]

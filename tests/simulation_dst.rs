@@ -98,7 +98,7 @@ impl RemoteStorage for ReferenceStore {
         }
         let key = (path.to_owned(), version.map(str::to_owned));
         let Some(data) = self.files.get(&key) else {
-            return Err("missing object".into());
+            return Err(io::Error::new(io::ErrorKind::NotFound, "missing object").into());
         };
         let slice = data.slice(range.start as usize..range.end as usize);
         Ok(Box::pin(stream::iter([Ok(slice)])))
@@ -201,7 +201,14 @@ impl ThreadInspector {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn assert_not_t4_thread(name: &str) {
         assert!(
-            !matches!(name, "t4-io-worker" | "t4-disk-writer" | "t4-disk-waker"),
+            !matches!(
+                name,
+                "t4-io-worker"
+                    | "t4-disk-writer"
+                    | "t4-disk-waker"
+                    | "t4-io-waker"
+                    | "t4-get-waker"
+            ),
             "found unexpected t4 background thread: {name}"
         );
     }

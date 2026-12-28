@@ -185,22 +185,25 @@ mod tests {
     use crate::cache::BLOCK_SIZE_U64;
     use crate::cache::policy::{BlockSource, ReadIntent};
 
-    fn landed(ms: u64) -> IoEvent<'static> {
-        let total = Duration::from_millis(ms);
+    fn landed_get(bytes: u64, answered: Duration, received: Duration) -> IoEvent<'static> {
         IoEvent::new(
             Io::Get {
                 path: b"f",
-                bytes: 0..BLOCK_SIZE_U64,
+                bytes: 0..bytes,
                 racer: 0,
             },
             IoPhase::Landed {
-                answered: Duration::ZERO,
-                received: total,
+                answered,
+                received,
                 landing: Duration::ZERO,
-                after: total,
+                after: received,
                 waited: Duration::ZERO,
             },
         )
+    }
+
+    fn landed(ms: u64) -> IoEvent<'static> {
+        landed_get(BLOCK_SIZE_U64, Duration::ZERO, Duration::from_millis(ms))
     }
 
     fn late_races(policy: &RaceStragglers, intent: Option<ReadIntent>) -> Vec<Option<Duration>> {
@@ -347,6 +350,83 @@ mod tests {
         });
     }
 
+    #[cfg(not(any(feature = "shuttle", loom)))]
+    #[test]
+    fn arbtest_planned_delays_match_the_last_64_samples_of_each_window() {
+        const MIB: u64 = 1 << 20;
+        const RATE_THRESHOLD: u64 = 256 << 10;
+        const START_US: u64 = 500_000;
+
+        arbtest::arbtest(|u| {
+            let percentile = u.int_in_range(1u8..=99)?;
+            let policy = RaceStragglers::at(f64::from(percentile) / 100.0);
+            let rank = 64 * usize::from(percentile) / 100;
+            let estimate = |history: &[u64]| {
+                let mut window = *history.last_chunk::<64>()?;
+                window.sort_unstable();
+                Some(window[rank])
+            };
+            // Both histories use microseconds. Only large GETs contribute rates.
+            let mut bases = Vec::new();
+            let mut rates = Vec::new();
+            // Each run gives the base 320 samples and the rate 224, even at the smallest seed.
+            for step in 0..320 {
+                let bytes = match step % 10 {
+                    0 => 0,
+                    1 => RATE_THRESHOLD - 1,
+                    2 => u.int_in_range(1..=RATE_THRESHOLD - 1)?,
+                    3 => RATE_THRESHOLD,
+                    _ => u.int_in_range(RATE_THRESHOLD..=16 * MIB)?,
+                };
+                let answered = u.int_in_range(1u64..=800_000)?;
+                let received = match step % 11 {
+                    0 => 0,
+                    1 => answered,
+                    _ => answered + u.int_in_range(1..=2_000_000)?,
+                };
+                policy.on_io(&landed_get(
+                    bytes,
+                    Duration::from_micros(answered),
+                    Duration::from_micros(received),
+                ));
+
+                if bytes >= RATE_THRESHOLD {
+                    rates.push(received.saturating_sub(answered) * MIB / bytes);
+                }
+                let rate = estimate(&rates);
+                let body = |size| rate.unwrap_or(START_US / 4) * size / MIB;
+                bases.push(if bytes < RATE_THRESHOLD {
+                    answered.max(received.saturating_sub(body(bytes)))
+                } else {
+                    answered
+                });
+                let base = estimate(&bases);
+                for size in [4097, RATE_THRESHOLD, MIB] {
+                    let expected = match base {
+                        None => START_US,
+                        Some(us) if rate.is_none() && size >= RATE_THRESHOLD => {
+                            START_US.max(us + body(size))
+                        }
+                        Some(us) => us + body(size),
+                    };
+                    let sources = [BlockSource::Remote];
+                    let read = LocatedRead::new(b"f", size, 0..size, None, 0, &sources);
+                    let plan = policy.plan(&read);
+                    assert_eq!(plan.gets().len(), 1);
+                    assert_eq!(
+                        plan.gets()[0].late_race(),
+                        Some(Duration::from_micros(expected)),
+                        "step={step}, size={size}, percentile={percentile}"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .size_min(4096)
+        .budget_ms(200)
+        .run();
+    }
+
     #[test]
     fn arbtest_trigger_is_monotonic_in_size_and_isolates_small_transfer_rates() {
         crate::io::test_schedule::TestSchedule::once(|| {
@@ -414,20 +494,7 @@ mod tests {
                     policy.on_io(&event);
                     let fast_ttfb = ttfb.min(Duration::from_millis(50));
                     let small_bytes = if is_large { 4096 } else { bytes };
-                    fast_small_only.on_io(&IoEvent::new(
-                        Io::Get {
-                            path: b"f",
-                            bytes: 0..small_bytes,
-                            racer: 0,
-                        },
-                        IoPhase::Landed {
-                            answered: fast_ttfb,
-                            received: fast_ttfb,
-                            landing: Duration::ZERO,
-                            after: fast_ttfb,
-                            waited: Duration::ZERO,
-                        },
-                    ));
+                    fast_small_only.on_io(&landed_get(small_bytes, fast_ttfb, fast_ttfb));
 
                     let a = u.int_in_range(0u64..=16 * BLOCK_SIZE_U64)?;
                     let b = u.int_in_range(a..=16 * BLOCK_SIZE_U64)?;

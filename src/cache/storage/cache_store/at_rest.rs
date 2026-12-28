@@ -6,10 +6,11 @@ use crate::cache::storage::disk::VersionBytes;
 use std::time::{Duration, Instant};
 
 use super::ObjectCache;
-use crate::cache::ChunkId;
+use crate::PAGE_SIZE;
 use crate::cache::policy::Tier;
 use crate::cache::storage::chunks::ChunkAtRestError;
 use crate::cache::storage::index::Location;
+use crate::cache::{BLOCK_SIZE, ChunkId};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::cache) enum AtRestError {
@@ -169,6 +170,30 @@ impl ObjectCache {
             if held != Some(block) {
                 return Err(AtRestError::Invariant(format!(
                     "{block:?} is at {location:?}, which holds {held:?}"
+                )));
+            }
+            // A memory fill can stop at the last whole page. Disk publication and
+            // restore both set the length in the chunk table to a full block.
+            let len = match location {
+                Location::Memory(chunk) => self
+                    .tiers
+                    .memory
+                    .read_from_table(chunk, block)
+                    .map(|reader| reader.write_len() as usize),
+                Location::Disk(chunk) => self
+                    .tiers
+                    .disk()
+                    .files
+                    .read_chunk_handle(chunk, block)
+                    .map(|reader| reader.initialized_len() as usize),
+            };
+            let valid = len.is_some_and(|len| match tier {
+                Tier::Memory => (1..=BLOCK_SIZE).contains(&len) && len.is_multiple_of(PAGE_SIZE),
+                Tier::Disk => len == BLOCK_SIZE,
+            });
+            if !valid {
+                return Err(AtRestError::Invariant(format!(
+                    "{block:?} at {location:?} has invalid initialized length {len:?}"
                 )));
             }
         }

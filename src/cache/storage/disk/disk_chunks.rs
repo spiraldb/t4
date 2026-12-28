@@ -281,6 +281,15 @@ pub(in crate::cache::storage) struct DiskChunkReader<'chunks> {
 }
 
 impl DiskChunkReader<'_> {
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
+    pub(in crate::cache::storage) fn initialized_len(&self) -> u32 {
+        self.pin.initialized_len().get()
+    }
+
     pub(in crate::cache::storage) fn chunk(&self) -> ChunkId {
         self.pin.chunk()
     }
