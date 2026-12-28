@@ -206,7 +206,8 @@ impl Model {
         self.retired_before[file]
     }
 
-    pub(super) fn check_size(&self, file: usize, floor: usize, size: u64) {
+    pub(super) fn check_size(&self, file: usize, floor_at_start: usize, pending: usize, size: u64) {
+        let floor = floor_at_start.max(pending);
         assert!(
             self.files[file]
                 .iter()

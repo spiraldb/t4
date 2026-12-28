@@ -171,6 +171,9 @@ impl T4Caching {
     pub fn check_at_rest(
         &self,
     ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
+        self.backend
+            .staging
+            .wait_until_at_rest(std::time::Duration::ZERO)?;
         self.backend.cache.check_at_rest()
     }
 
@@ -180,7 +183,11 @@ impl T4Caching {
         &self,
         timeout: std::time::Duration,
     ) -> Result<Vec<(crate::cache::policy::Tier, crate::cache::ChunkId)>, String> {
-        self.backend.cache.wait_until_at_rest(timeout)
+        let start = std::time::Instant::now();
+        self.backend.staging.wait_until_at_rest(timeout)?;
+        self.backend
+            .cache
+            .wait_until_at_rest(timeout.saturating_sub(start.elapsed()))
     }
 
     /// For the fuzz target, not part of the API.
@@ -229,12 +236,12 @@ impl T4Caching {
 
     #[cfg(all(unix, test))]
     pub(super) fn staged_bytes(&self) -> u64 {
-        self.backend.staging.used_bytes()
+        self.backend.staging.usage().0
     }
 
     #[cfg(all(unix, test))]
     pub(super) fn staged_pieces(&self) -> usize {
-        self.backend.staging.used_pieces()
+        self.backend.staging.usage().1
     }
 
     #[cfg(all(unix, test, feature = "shuttle"))]

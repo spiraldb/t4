@@ -1576,20 +1576,16 @@ const NEW_VERSION: SharedOperation = WriteBehind {
 };
 
 #[test]
+#[should_panic(expected = "known size 64 of file 0 predates floor 2")]
 fn known_size_rejects_an_answer_before_the_clients_queued_forget() {
-    crate::io::test_schedule::TestSchedule::once_panics(
-        "known size 64 of file 0 predates floor 2",
-        || {
-            let settings = SharedSettings::new(2);
-            let mut run = ScenarioRun::with_old_version(&settings);
-            run.apply(2, &NEW_VERSION);
-            run.apply(3, &CLIENT_FORGET);
-            assert_eq!(run.floor(0), 0);
-            let action = SpawnAction::KnownSize { file: 0 };
-            run.apply(4, &Spawn { process: 1, action });
-            run.join_with_size(64);
-        },
-    );
+    let mut model = Model::default();
+    model.write(0, 1, Some(64));
+    model.write(0, 2, Some(128));
+    let floor = model.floor(0);
+    let pending = model.current_steps()[0];
+    model.check_size(0, floor, 0, 64);
+    model.check_size(0, floor, pending, 128);
+    model.check_size(0, floor, pending, 64);
 }
 
 #[test]

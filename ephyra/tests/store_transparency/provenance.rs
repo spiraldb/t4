@@ -266,52 +266,114 @@ fn retired_versions_stay_retired_across_graceful_and_drop_restarts_and_cancellat
 
 #[test]
 fn timestamp_only_not_modified_requires_a_fresh_observation_after_external_overwrite() {
+    use object_store::Result;
+
+    #[derive(Debug, Default)]
+    struct TimestampStore {
+        inner: RecordedStore,
+        replacement: std::sync::OnceLock<ObjectMeta>,
+    }
+
+    impl fmt::Display for TimestampStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.inner.fmt(f)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for TimestampStore {
+        async fn get_opts(&self, path: &Path, mut options: GetOptions) -> Result<GetResult> {
+            let Some(meta) = self.replacement.get() else {
+                return self.inner.get_opts(path, options).await;
+            };
+            assert_eq!(path, &meta.location);
+            options.check_preconditions(meta)?;
+            options.if_modified_since = None;
+            options.if_unmodified_since = None;
+            let mut result = self.inner.get_opts(path, options).await?;
+            assert_eq!(result.meta.e_tag, meta.e_tag);
+            result.meta.last_modified = meta.last_modified;
+            Ok(result)
+        }
+
+        async fn put_opts(
+            &self,
+            path: &Path,
+            data: PutPayload,
+            options: PutOptions,
+        ) -> Result<PutResult> {
+            self.inner.put_opts(path, data, options).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            options: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(path, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            self.inner.delete_stream(paths)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
     block_on(async {
-        let mut cached = CachedStore::new(CacheShape {
-            memory_blocks: 2,
-            disk_blocks: None,
-            disk_write_through: false,
-            write_through_limit: None,
-            max_tracked_paths: None,
-        });
-        let name = ObjectName::First;
-        let path = name.path();
+        let path = ObjectName::First.path();
         for rollback in [Duration::ZERO, Duration::from_secs(1)] {
-            cached
-                .compare_get(name, ReadRange::Whole, false, None, None)
-                .await;
-            let old = cached.stored(name).await.unwrap();
-            assert_eq!(cached.provenance.e_tag(name), old.e_tag.as_deref());
-            let bytes = Bytes::from(vec![42 + rollback.as_secs() as u8; old.size as usize]);
-            let attributes = CachedStore::attributes(rollback.as_secs() + 1);
-            cached
-                .store
-                .memory
-                .put_opts(&path, bytes.clone().into(), attributes.clone().into())
+            let store = Arc::new(TimestampStore::default());
+            let cache = T4Caching::builder(store.clone())
+                .with_memory_capacity(2 * BLOCK_SIZE)
+                .build()
+                .unwrap();
+            store.put(&path, "old".into()).await.unwrap();
+            let initial = cache.get(&path).await.unwrap();
+            let old = initial.meta.clone();
+            assert_eq!(initial.bytes().await.unwrap(), "old");
+            assert_eq!(cache.known_size(&path).await, Some(old.size));
+
+            let attributes = CachedStore::attributes(1);
+            store
+                .put_opts(&path, "new".into(), attributes.clone().into())
                 .await
                 .unwrap();
-            let mut new = cached.store.memory.inner.head(&path).await.unwrap();
-            assert_ne!(new.e_tag, old.e_tag);
-            new.last_modified = old.last_modified - rollback;
-            *cached.store.memory.timestamp_override.lock().unwrap() = Some(new);
-            let current = cached.stored(name).await.unwrap();
+            let mut current = store.inner.memory.head(&path).await.unwrap();
+            assert_ne!(current.e_tag, old.e_tag);
+            current.last_modified = old.last_modified - rollback;
+            store.replacement.set(current.clone()).unwrap();
 
             let options = GetOptions::new().with_if_modified_since(Some(old.last_modified));
             assert!(matches!(
-                cached.cache().get_opts(&path, options).await,
+                cache.get_opts(&path, options).await,
                 Err(Error::NotModified { .. })
             ));
-            cached.apply_recorded_gets().await;
-            assert_eq!(cached.provenance.get(name), ObjectProvenance::Absent);
+            assert_eq!(cache.known_size(&path).await, None);
 
-            let got = cached.cache().get(&path).await.unwrap();
+            store.inner.gets.lock().unwrap().clear();
+            let got = cache.get(&path).await.unwrap();
             assert_eq!(got.meta, current);
             assert_eq!(got.attributes, attributes);
-            assert_eq!(got.bytes().await.unwrap(), bytes);
-            cached.apply_recorded_gets().await;
-            assert_eq!(
-                cached.provenance.get(name),
-                ObjectProvenance::Verified(current.e_tag.unwrap())
+            assert_eq!(got.bytes().await.unwrap(), "new");
+            let observations = store.inner.gets.lock().unwrap();
+            assert!(
+                observations
+                    .iter()
+                    .any(|get| get.observed_etag == current.e_tag)
             );
         }
     });

@@ -359,10 +359,7 @@ struct CancelWriteProgress {
 /// InMemory allocates a fresh numeric ETag for each commit, including copies and renames.
 /// Only GET and HEAD expose that sequence as a version. All LIST variants omit it.
 #[derive(Debug, Default)]
-struct VersionedMemory {
-    inner: InMemory,
-    timestamp_override: Mutex<Option<ObjectMeta>>,
-}
+struct VersionedMemory(InMemory);
 
 impl VersionedMemory {
     fn version(tag: Option<&str>) -> String {
@@ -378,7 +375,7 @@ impl VersionedMemory {
 
 impl fmt::Display for VersionedMemory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.inner.fmt(f)
+        self.0.fmt(f)
     }
 }
 
@@ -390,7 +387,7 @@ impl ObjectStore for VersionedMemory {
         data: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.inner
+        self.0
             .put_opts(path, data, options)
             .await
             .map(Self::committed)
@@ -402,33 +399,13 @@ impl ObjectStore for VersionedMemory {
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         Ok(Box::new(VersionedUpload {
-            inner: self.inner.put_multipart_opts(path, options).await?,
+            inner: self.0.put_multipart_opts(path, options).await?,
             cancel_write: None,
         }))
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        let timestamp = self.timestamp_override.lock().unwrap().clone();
-        let mut result = if let Some(meta) = timestamp.filter(|meta| meta.location == *path) {
-            // Evaluate date conditions against the scripted clock before a range can fail.
-            options.check_preconditions(&meta)?;
-            let mut result = self
-                .inner
-                .get_opts(
-                    path,
-                    GetOptions {
-                        if_modified_since: None,
-                        if_unmodified_since: None,
-                        ..options
-                    },
-                )
-                .await?;
-            assert_eq!(result.meta.e_tag, meta.e_tag);
-            result.meta.last_modified = meta.last_modified;
-            result
-        } else {
-            self.inner.get_opts(path, options).await?
-        };
+        let mut result = self.0.get_opts(path, options).await?;
         result.meta.version = Some(Self::version(result.meta.e_tag.as_deref()));
         Ok(result)
     }
@@ -438,23 +415,23 @@ impl ObjectStore for VersionedMemory {
         path: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        self.inner.get_ranges(path, ranges).await
+        self.0.get_ranges(path, ranges).await
     }
 
     fn delete_stream(
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(paths)
+        self.0.delete_stream(paths)
     }
 
     // InMemory never sets version. The default list_with_offset filters this stream.
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        self.0.list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
+        self.0.list_with_delimiter(prefix).await
     }
 
     async fn copy_opts(
@@ -463,7 +440,7 @@ impl ObjectStore for VersionedMemory {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        self.0.copy_opts(from, to, options).await
     }
 }
 
@@ -578,7 +555,7 @@ impl ObjectStore for RecordedStore {
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         Ok(Box::new(VersionedUpload {
-            inner: self.memory.inner.put_multipart_opts(path, options).await?,
+            inner: self.memory.0.put_multipart_opts(path, options).await?,
             cancel_write: self
                 .cancel_mode
                 .load(Ordering::Acquire)
@@ -1098,7 +1075,7 @@ impl CachedStore {
                 let expected = self.reference.put(&name.path(), payload).await.unwrap();
                 assert_eq!(result.version, expected.version);
                 assert_eq!(self.cache().known_size(&name.path()).await, None);
-                self.assert_staging_released();
+                self.assert_at_rest();
             }
             Write::DeleteStream {
                 ref names,
@@ -1300,43 +1277,9 @@ impl CachedStore {
                 } else {
                     self.assert_backing_matches_reference().await;
                 }
-                self.assert_staging_released();
                 self.assert_at_rest();
             }
         }
-    }
-
-    // The counters are private. Only an empty budget can stage both limits at once.
-    // PutPayload clones share the slice array. Staging alone clones its individual Bytes.
-    fn assert_staging_released(&self) {
-        let Some(limit) = self.shape.staging_limit() else {
-            return;
-        };
-        let page = Bytes::from_static(&[0; PAGE_SIZE as usize]);
-        let mut pieces = vec![Bytes::new(); 16_384];
-        for piece in pieces.iter_mut().take((limit / PAGE_SIZE) as usize) {
-            *piece = page.clone();
-        }
-        pieces[0] = Bytes::from(vec![0; PAGE_SIZE as usize]);
-        let payload = PutPayload::from_iter(pieces);
-        let first = &payload.as_ref()[0];
-        assert!(first.is_unique());
-        self.store.begin_cancel();
-        {
-            let path = Path::from("budget-probe");
-            let mut put = pin!(self.cache().put(&path, payload.clone()));
-            assert!(
-                put.as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            assert!(
-                !first.is_unique(),
-                "full staging budget unavailable after cancellation"
-            );
-        }
-        assert!(!self.store.end_cancel().committed);
-        assert!(first.is_unique());
     }
 
     async fn submit(

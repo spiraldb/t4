@@ -292,15 +292,6 @@ impl<'s> ScenarioRun<'s> {
     }
 
     #[cfg(test)]
-    pub(super) fn join_with_size(&mut self, size: u64) {
-        let spawned = self.spawned.pop().unwrap();
-        let Outcome::Size(file, _) = spawned.thread.join().unwrap() else {
-            panic!("expected a size request")
-        };
-        self.complete(spawned.start, Outcome::Size(file, Some(size)));
-    }
-
-    #[cfg(test)]
     pub(super) fn witnessed(&self, process: usize, file: usize) -> usize {
         self.process(process).unwrap().witnessed[file]
     }
@@ -1440,8 +1431,7 @@ impl ScenarioRun<'_> {
             if started > self.last_kill {
                 self.model.retire(size_pending);
             }
-            self.model
-                .check_size(file, floor.max(size_pending[file]), size);
+            self.model.check_size(file, floor, size_pending[file], size);
         }
         if let Outcome::Shutdown(result, client) = outcome {
             self.finish_shutdown(slot, barrier.unwrap(), result, client);

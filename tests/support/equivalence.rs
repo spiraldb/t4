@@ -31,13 +31,14 @@ use t4_models::{
 };
 
 /// Lookup callback for expected bytes of a committed `(path, e_tag, size, range)` block.
-pub type ExpectedVersionBytes<'a> = dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes> + 'a;
+pub(super) type ExpectedVersionBytes<'a> =
+    dyn Fn(&[u8], &str, u64, Range<u64>) -> Option<Bytes> + 'a;
 
 /// Hook into `T4Caching`'s `__fuzz`-gated internal consistency and kill-simulation checks.
 ///
 /// The fuzz target and `--features __fuzz` test builds implement this with the real `T4Caching`
 /// hooks; non-`__fuzz` test builds pass [`NoopCacheInspector`].
-pub trait CacheInspector {
+pub(super) trait CacheInspector {
     #[cfg(unix)]
     fn pause_after_transient_build_error(_attempt: u32) {}
 
@@ -54,7 +55,7 @@ pub trait CacheInspector {
 
 /// Fallback inspector for test builds compiled without `t4`'s `__fuzz` feature.
 #[allow(dead_code)]
-pub struct NoopCacheInspector;
+pub(super) struct NoopCacheInspector;
 
 impl CacheInspector for NoopCacheInspector {
     fn abandon_persistence(_cache: &T4Caching) {}
@@ -291,7 +292,7 @@ struct PinnedHandle {
 
 /// Executes a [`Scenario`] against a live [`T4Caching`] over an in-memory store, checking every
 /// step against [`ReferenceStore`] and (via `I`) at-rest invariants and crash persistence.
-pub struct EquivalenceHarness<I: CacheInspector> {
+pub(super) struct EquivalenceHarness<I: CacheInspector> {
     #[cfg(unix)]
     dir: Option<tempfile::TempDir>,
     config: TierConfig,
@@ -304,7 +305,7 @@ pub struct EquivalenceHarness<I: CacheInspector> {
 }
 
 impl<I: CacheInspector> EquivalenceHarness<I> {
-    pub fn new(scenario: &Scenario) -> Self {
+    pub(super) fn new(scenario: &Scenario) -> Self {
         let mut harness = Self::unbuilt(scenario);
         harness.build().expect("T4Caching builds");
         harness
@@ -407,7 +408,7 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             .expect("a cache, but while it is built again")
     }
 
-    pub async fn run(&mut self, operations: &[Op]) {
+    pub(super) async fn run(&mut self, operations: &[Op]) {
         for (step, operation) in operations.iter().enumerate() {
             self.apply(step, operation).await;
             self.check_model().await;
@@ -903,30 +904,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
         None
     }
 
-    // A cloned PutPayload shares its array. Only staging clones the first Bytes.
-    // A payload at both limits tests release of every byte and piece.
-    fn check_staging_released(&self, limit: u64) {
-        let mut pieces = vec![Bytes::new(); 16_384];
-        pieces[..(limit / PAGE_SIZE) as usize].fill(Bytes::from_static(&[0; PAGE_SIZE as usize]));
-        pieces[0] = Bytes::from(vec![0; PAGE_SIZE as usize]);
-        let payload = PutPayload::from_iter(pieces);
-        let first = &payload.as_ref()[0];
-        assert!(first.is_unique());
-        {
-            let path = Path::from("budget-probe");
-            let mut opts = PutOptions::default();
-            opts.extensions.insert(YieldAfterCommit(false));
-            let mut put = pin!(self.cache().put_opts(&path, payload.clone(), opts));
-            assert!(
-                put.as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            assert!(!first.is_unique(), "staging budget still in use");
-        }
-        assert!(first.is_unique());
-    }
-
     async fn cancel_write(
         &mut self,
         file: FileName,
@@ -948,9 +925,6 @@ impl<I: CacheInspector> EquivalenceHarness<I> {
             )
         };
         assert!(completed.is_none(), "write completed before cancellation");
-        if let Some(limit) = self.config.write_through_limit() {
-            self.check_staging_released(limit);
-        }
         match (before, self.store.head(&path).await) {
             (Ok(old), Ok(now)) => assert_eq!(old, now),
             (
