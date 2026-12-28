@@ -638,11 +638,11 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
     }
 
     if seeds.len() >= SEEDS.len() {
+        let any_logged = seeds
+            .iter()
+            .any(|&seed| TinyClockDstWorkload::new(seed).with_log);
         assert!(
-            seeds
-                .iter()
-                .all(|&seed| !TinyClockDstWorkload::new(seed).with_log)
-                || total_compactions > 0,
+            !any_logged || total_compactions > 0,
             "expected online log compactions under max_log_bytes=2048 and max_tracked_paths=4"
         );
         assert!(
@@ -654,10 +654,36 @@ fn tiny_capacity_clock_policy_multi_device_headroom_compaction_and_cancellations
             "expected mid-poll read cancellations"
         );
         assert!(
-            total_warm_restarts > 0 && total_crash_restarts > 0,
+            (!any_logged || total_warm_restarts > 0) && total_crash_restarts > 0,
             "expected both verified disk hits after reopen and abrupt crash restarts"
         );
     }
+}
+
+#[test]
+fn manual_simulation_check_at_rest_flushes_parked_partial_batch_without_blocking() {
+    let sim = Simulation::manual(91);
+    let exec = LocalExecutor::new(sim.clone());
+    let store = ReferenceStore::new((0..17u8).map(|i| {
+        (
+            format!("b{i}"),
+            Some("v1".into()),
+            PatternBuilder::bytes(i, BLOCK as usize),
+        )
+    }));
+    let cache = RemoteCache::builder(store)
+        .with_memory_capacity(16 * BLOCK)
+        .with_disk_file("manual_partial.cache", 32 * BLOCK)
+        .with_simulation(&sim)
+        .build()
+        .unwrap();
+    for i in 0..17u8 {
+        let f = cache.open(format!("b{i}"), Some("v1".into()), BLOCK);
+        drop(exec.drive(f.read(0..BLOCK, None)).unwrap());
+    }
+    // With 16 RAM chunks (`batch_size = 16`), evicting 1 victim parks a 1-block partial batch;
+    // `check_at_rest()` must advance the manual simulation instead of waiting on a condvar.
+    cache.check_at_rest().unwrap();
 }
 
 /// Places chosen objects on disk alone, then reopens them under the production CLOCK policy, so

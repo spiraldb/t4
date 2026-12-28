@@ -598,6 +598,15 @@ impl PendingDisk {
             || (queue.lifecycle.finished_panicked().is_none()
                 && (queue.flush == FlushRequest::Compact || !queue.blocks.is_empty()))
         {
+            #[cfg(feature = "simulation")]
+            if let Some(sim) = &self.sim {
+                drop(queue);
+                if sim.step() {
+                    queue = self.queue.lock().unwrap();
+                    continue;
+                }
+                break;
+            }
             #[cfg(all(unix, test, not(any(loom, feature = "shuttle"))))]
             queue.signal_wait();
             queue = self.changed.wait(queue).unwrap();
