@@ -14,6 +14,9 @@ use crate::io::sync::{Arc, thread};
 #[cfg(t4_simulated)]
 use crate::io::test_schedule::TestSchedule;
 
+#[cfg(any(test, feature = "__fuzz"))]
+mod session_generator;
+
 #[derive(Debug)]
 pub struct FuzzedSession {
     seed: u64,
@@ -162,21 +165,7 @@ impl FuzzedSession {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt;
-    use std::num::NonZeroU8;
-    use std::time::Duration;
-
-    use arbtest::arbitrary::{self, Arbitrary, Unstructured};
-
     use super::*;
-    use crate::cache::policy::{PlannedGet, ReadIntent, ReadPlan};
-
-    const MIB: u64 = BLOCK_SIZE_U64;
-
-    const MOST_READS: i32 = 2;
-    const MOST_STEPS: usize = 16;
-
-    include!("session_generator.rs");
 
     #[test]
     fn mismatched_descriptors_and_oversized_retirements_end_the_session() {
@@ -213,8 +202,7 @@ mod tests {
     #[test]
     fn arbtest_shared_owner_fuzzed_session_replay() {
         arbtest::arbtest(|u| {
-            let session: ArbitrarySession = u.arbitrary()?;
-            session.0.check();
+            FuzzedSession::arbitrary_bounded(u, 2, 16)?.check();
             Ok(())
         })
         .budget_ms(300);

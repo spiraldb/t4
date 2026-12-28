@@ -1,9 +1,10 @@
 use super::unit_tests::verified;
 use super::*;
+use crate::io::test_schedule::TestSchedule;
 
 #[test]
 fn active_admissions_only_serialize_hits_on_their_stripe() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    TestSchedule::once(|| {
         let store = unit_tests::test_store();
         let known = KnownFiles::new(NonZeroUsize::new(4).unwrap(), Arc::downgrade(&store));
         let a = Path::from("a");
@@ -50,7 +51,7 @@ fn active_admissions_only_serialize_hits_on_their_stripe() {
 
 #[test]
 fn compatible_error_racing_fifo_eviction_keeps_the_fence() {
-    crate::io::test_schedule::TestSchedule::iterations(2_000, || {
+    TestSchedule::iterations(2_000, || {
         let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
         let a = verified("a");
         let path = &a.location;
@@ -82,7 +83,7 @@ fn compatible_error_racing_fifo_eviction_keeps_the_fence() {
 
 #[test]
 fn striped_fifo_eviction_never_revives_a_cold_probe() {
-    crate::io::test_schedule::TestSchedule::iterations(64, || {
+    TestSchedule::iterations(64, || {
         let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
         let stale = verified("a");
         let path = &stale.location;
@@ -108,69 +109,63 @@ fn striped_fifo_eviction_never_revives_a_cold_probe() {
 
 #[test]
 fn listed_if_match_read_concurrent_with_forget_write_never_deadlocks() {
-    shuttle::check_dfs(
-        || {
-            let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
-            for path in ["a", "b", "a"] {
-                files.remember_listed(verified(path));
-            }
-            let reader = Arc::clone(&files);
-            let job = shuttle::thread::spawn(move || {
-                let _ = reader.get_if_match(&Path::from("a"), "v1");
-            });
-            files.forget_path(&Path::from("a"));
-            job.join().unwrap();
-        },
-        None,
-    );
+    TestSchedule::dfs(|| {
+        let files = Arc::new(KnownFiles::with_capacity(NonZeroUsize::MIN));
+        for path in ["a", "b", "a"] {
+            files.remember_listed(verified(path));
+        }
+        let reader = Arc::clone(&files);
+        let job = shuttle::thread::spawn(move || {
+            let _ = reader.get_if_match(&Path::from("a"), "v1");
+        });
+        files.forget_path(&Path::from("a"));
+        job.join().unwrap();
+    });
 }
 
 #[test]
 fn duplicate_verified_remember_never_skips_ticket_revocation_during_admission_close() {
-    shuttle::check_dfs(
-        || {
-            let store = super::unit_tests::test_store();
-            let known = Arc::new(KnownFiles::new(
-                NonZeroUsize::new(4).unwrap(),
-                Arc::downgrade(&store),
-            ));
-            let meta = verified("mc29-dfs");
-            let path = meta.location.clone();
-            let v1 = known.remember_meta(&meta, &known.before(&path));
-            let mut guard = known.reserve_write(&path, super::unit_tests::staged(&path));
-            let reader_known = Arc::clone(&known);
-            let reader_v1 = Arc::clone(&v1);
-            let reader_path = path.clone();
-            let reader = shuttle::thread::spawn(move || {
-                if reader_known
-                    .stripe_for(KnownFiles::key(&reader_path))
-                    .writes
-                    .no_active_admissions()
-                {
-                    assert!(
-                        !reader_v1.is_live_verified(),
-                        "zero admissions must imply retirement of v1"
-                    );
-                }
-                let before = reader_known.before(&reader_path);
-                reader_known.remember_meta(reader_v1.meta(), &before);
-            });
-
-            let admitted = guard.resolve(Some("v2"), Some(PathRetirement::All));
-            reader.join().unwrap();
-            // A later reader must retire v2. An earlier reader must revoke its tickets.
-            if known.get(&path).is_some() {
+    TestSchedule::dfs(|| {
+        let store = super::unit_tests::test_store();
+        let known = Arc::new(KnownFiles::new(
+            NonZeroUsize::new(4).unwrap(),
+            Arc::downgrade(&store),
+        ));
+        let meta = verified("mc29-dfs");
+        let path = meta.location.clone();
+        let v1 = known.remember_meta(&meta, &known.before(&path));
+        let mut guard = known.reserve_write(&path, super::unit_tests::staged(&path));
+        let reader_known = Arc::clone(&known);
+        let reader_v1 = Arc::clone(&v1);
+        let reader_path = path.clone();
+        let reader = shuttle::thread::spawn(move || {
+            if reader_known
+                .stripe_for(KnownFiles::key(&reader_path))
+                .writes
+                .no_active_admissions()
+            {
                 assert!(
-                    admitted.is_none()
-                        || store
-                            .local_cache()
-                            .unwrap()
-                            .known_size(path.as_ref().as_bytes())
-                            != Some(128),
-                    "Verified(v1) in KnownFiles must never coexist with unretired v2 in PathTable"
+                    !reader_v1.is_live_verified(),
+                    "zero admissions must imply retirement of v1"
                 );
             }
-        },
-        None,
-    );
+            let before = reader_known.before(&reader_path);
+            reader_known.remember_meta(reader_v1.meta(), &before);
+        });
+
+        let admitted = guard.resolve(Some("v2"), Some(PathRetirement::All));
+        reader.join().unwrap();
+        // A later reader must retire v2. An earlier reader must revoke its tickets.
+        if known.get(&path).is_some() {
+            assert!(
+                admitted.is_none()
+                    || store
+                        .local_cache()
+                        .unwrap()
+                        .known_size(path.as_ref().as_bytes())
+                        != Some(128),
+                "Verified(v1) in KnownFiles must never coexist with unretired v2 in PathTable"
+            );
+        }
+    });
 }

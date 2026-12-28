@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn relay_isolates_panics_and_drains_queued_wakes_on_close() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        crate::io::test_schedule::TestSchedule::check(|| {
             let relay = WakerRelay::new("t4-test-relay");
             assert!(!relay.has_thread());
             assert!(relay.try_start().unwrap());
@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn miri_inline_safe_waker_clone_wake_by_ref_wake_and_drop() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        crate::io::test_schedule::TestSchedule::check(|| {
             struct Counter(AtomicUsize);
 
             impl Wake for Counter {

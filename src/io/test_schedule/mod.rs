@@ -60,6 +60,18 @@ impl TestSchedule {
         test();
     }
 
+    /// DFS covers all schedules on the first pass. A fresh seed adds no schedules.
+    #[cfg(test)]
+    pub(crate) fn dfs(test: impl Fn() + Send + Sync + 'static) {
+        if Self::concurrent_only() {
+            return;
+        }
+        #[cfg(feature = "shuttle")]
+        shuttle::check_dfs(test, None);
+        #[cfg(not(feature = "shuttle"))]
+        test();
+    }
+
     /// Like [`Self::once`], catching the expected panic outside the runner so skipping
     /// single-threaded passes under `T4_SHUTTLE_CONCURRENT_ONLY` never trips an outer
     /// `#[should_panic]` harness wrapper.
@@ -158,25 +170,32 @@ impl TestSchedule {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
+#[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
     use super::TestSchedule;
-    use crate::io::sync::thread;
 
     #[test]
-    fn once_runs_only_on_full_passes() {
+    fn once_and_dfs_run_only_on_full_passes() {
         let calls = Arc::new(Mutex::new(0));
         let count = Arc::clone(&calls);
         TestSchedule::once(move || *count.lock().unwrap() += 1);
-        let full_pass = std::env::var_os("T4_SHUTTLE_CONCURRENT_ONLY").is_none();
-        assert_eq!(*calls.lock().unwrap(), usize::from(full_pass));
+        let expected = usize::from(
+            !cfg!(feature = "shuttle") || std::env::var_os("T4_SHUTTLE_CONCURRENT_ONLY").is_none(),
+        );
+        assert_eq!(*calls.lock().unwrap(), expected);
+        let count = Arc::clone(&calls);
+        TestSchedule::dfs(move || *count.lock().unwrap() += 1);
+        assert_eq!(*calls.lock().unwrap(), 2 * expected);
     }
 
+    #[cfg(feature = "shuttle")]
     #[test]
     fn fuzzed_schedules_vary_across_seeds() {
+        use crate::io::sync::thread;
+        use std::collections::HashSet;
+
         let mut distinct = HashSet::new();
         for seed in 0..16 {
             let trace = Arc::new(Mutex::new(Vec::new()));

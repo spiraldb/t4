@@ -886,30 +886,37 @@ impl<D: IoDriver> Drop for BackendLoop<D> {
     }
 }
 
-#[cfg(all(test, feature = "shuttle"))]
-mod tests {
-    use crate::io::sync::{Arc, Mutex};
-    use std::collections::VecDeque;
+#[cfg(all(test, any(feature = "shuttle", feature = "simulation")))]
+mod scripted_tests {
     use std::future::Future;
     use std::pin::Pin;
-    use std::task::{Context, Waker};
+    use std::task::Context;
+    #[cfg(feature = "simulation")]
+    use std::task::Poll;
 
+    #[cfg(feature = "shuttle")]
     use shuttle::future::block_on;
 
     use super::*;
     use crate::PAGE_SIZE_NZ_U32;
     use crate::io::io_task::FileReadTask;
+    use crate::io::sync::Mutex;
+    use crate::io::test_schedule::TestSchedule;
 
     #[derive(Default)]
     struct ScriptedKernel {
         queued: Vec<(u64, u32)>,
         taken: Vec<(u64, u32)>,
         completed: VecDeque<CompletionEvent>,
+        #[cfg(feature = "shuttle")]
         fail_next_submit: bool,
+        #[cfg(feature = "shuttle")]
         failed: bool,
+        #[cfg(feature = "shuttle")]
         waited_after_failure: bool,
     }
 
+    #[cfg(feature = "shuttle")]
     impl ScriptedKernel {
         fn complete_taken(&mut self) {
             for (user_data, len) in self.taken.drain(..) {
@@ -928,8 +935,9 @@ mod tests {
             act(&mut self.0.lock().unwrap())
         }
 
-        /// No deadline: shuttle fails a schedule that stalls here.
-        fn wait_until(&self, _what: &str, done: impl Fn(&ScriptedKernel) -> bool) {
+        /// Shuttle detects a stall without a deadline.
+        #[cfg(feature = "shuttle")]
+        fn wait_until(&self, done: impl Fn(&ScriptedKernel) -> bool) {
             while !self.with(|kernel| done(kernel)) {
                 crate::io::sync::thread::yield_now();
             }
@@ -957,6 +965,7 @@ mod tests {
 
         fn submit(&mut self) -> Result<()> {
             self.0.with(|kernel| {
+                #[cfg(feature = "shuttle")]
                 if std::mem::take(&mut kernel.fail_next_submit) {
                     kernel.failed = true;
                     return Err(Error::Io(std::io::Error::other("the submit fails")));
@@ -976,6 +985,7 @@ mod tests {
         }
 
         fn wait_for_progress(&mut self, _request_rx: Option<&mpsc::Receiver<WorkerRequest>>) {
+            #[cfg(feature = "shuttle")]
             self.0
                 .with(|kernel| kernel.waited_after_failure |= kernel.failed);
             crate::io::sync::thread::yield_now();
@@ -993,7 +1003,7 @@ mod tests {
     #[cfg(feature = "simulation")]
     #[test]
     fn abort_orders_short_reads_by_original_request_even_after_resubmission() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        TestSchedule::once(|| {
             for resubmit in [false, true] {
                 let script = Script::default();
                 let (tx, rx) = mpsc::channel();
@@ -1033,16 +1043,21 @@ mod tests {
                     .collect();
                 assert_eq!(order, [1, 2, 3]);
                 DeferredCompletion::complete_all(done);
-                for read in reads {
-                    assert!(block_on(read).is_err());
+                let mut cx = Context::from_waker(Waker::noop());
+                for mut read in reads {
+                    assert!(matches!(
+                        Pin::new(&mut read).poll(&mut cx),
+                        Poll::Ready(Err(_))
+                    ));
                 }
             }
         });
     }
 
+    #[cfg(feature = "shuttle")]
     #[test]
     fn a_failed_submit_waits_for_what_the_kernel_took() {
-        crate::io::test_schedule::TestSchedule::check(|| {
+        TestSchedule::check(|| {
             let script = Script::default();
             let (tx, rx) = mpsc::channel();
             let driver = ScriptedDriver(script.clone());
@@ -1051,17 +1066,12 @@ mod tests {
             let page = || AlignedBuf::new_zeroed(PAGE_SIZE_NZ_U32).unwrap();
 
             let mut taken = FileReadTask::new(tx.clone(), page(), FilePosition::new(0, 0)).unwrap();
-            script.wait_until("the kernel takes the first read", |kernel| {
-                kernel.taken.len() == 1
-            });
+            script.wait_until(|kernel| kernel.taken.len() == 1);
             script.with(|kernel| kernel.fail_next_submit = true);
             let untaken =
                 FileReadTask::new(tx.clone(), page(), FilePosition::new(0, 4096)).unwrap();
 
-            // The loop has handled the failure once it waits on the kernel or returns.
-            while !script.with(|kernel| kernel.waited_after_failure) {
-                crate::io::sync::thread::yield_now();
-            }
+            script.wait_until(|kernel| kernel.waited_after_failure);
             let answered = Pin::new(&mut taken).poll(&mut Context::from_waker(Waker::noop()));
             assert!(
                 answered.is_pending(),
@@ -1082,6 +1092,21 @@ mod tests {
             backend.join().unwrap();
         });
     }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod tests {
+    use crate::io::sync::{Arc, Mutex};
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Waker};
+
+    use shuttle::future::block_on;
+
+    use super::*;
+    use crate::PAGE_SIZE_NZ_U32;
+    use crate::io::io_task::FileReadTask;
 
     struct BufferCountedLease {
         _buf: std::sync::Mutex<AlignedBuf>,

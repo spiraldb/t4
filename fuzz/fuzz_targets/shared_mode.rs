@@ -4,13 +4,9 @@
 //! `RUSTFLAGS="--cfg t4_simulated"` (`fuzz/README.md`).
 
 #[cfg(t4_simulated)]
-mod scenario {
-    use t4::__fuzz::SharedScenario;
-
-    libfuzzer_sys::fuzz_target!(|input: (u64, SharedScenario)| {
-        input.1.run(input.0);
-    });
-}
+libfuzzer_sys::fuzz_target!(|input: (u64, t4::__fuzz::SharedScenario)| {
+    t4_fuzz::FuzzTargets::check_shared(input)
+});
 
 #[cfg(not(t4_simulated))]
 libfuzzer_sys::fuzz_target!(|_input: &[u8]| {

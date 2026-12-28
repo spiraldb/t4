@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn degraded_two_tier_evicts_memory_victims_and_bounds_async_eviction_rounds() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        crate::io::test_schedule::TestSchedule::check(|| {
             let fs = FileSystem::default();
             #[cfg(not(feature = "shuttle"))]
             let dir = tempfile::tempdir().unwrap();
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn degraded_two_tier_full_pinned_memory_coalesces_concurrent_readers_via_passing() {
-        crate::io::test_schedule::TestSchedule::once(|| {
+        crate::io::test_schedule::TestSchedule::check(|| {
             let fs = FileSystem::default();
             #[cfg(not(feature = "shuttle"))]
             let dir = tempfile::tempdir().unwrap();
@@ -448,7 +448,7 @@ mod tests {
         use crate::io::io_worker::IoWorker;
 
         for parked in [3, 4] {
-            crate::io::test_schedule::TestSchedule::once(move || {
+            crate::io::test_schedule::TestSchedule::check(move || {
                 let file = FileSystem::default()
                     .open_cache_file(Path::new("partial"), false)
                     .unwrap();
@@ -563,7 +563,7 @@ mod tests {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
         for double_panic in [false, true] {
-            crate::io::test_schedule::TestSchedule::once(move || {
+            crate::io::test_schedule::TestSchedule::check(move || {
                 let file = FileSystem::default()
                     .open_cache_file(Path::new("cache"), false)
                     .unwrap();
@@ -610,7 +610,7 @@ mod tests {
         use crate::io::io_worker::IoWorker;
         use std::num::NonZeroUsize;
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        crate::io::test_schedule::TestSchedule::check(|| {
             let file = FileSystem::default()
                 .open_cache_file(Path::new("unlogged"), false)
                 .unwrap();
@@ -669,7 +669,7 @@ mod tests {
         use crate::cache::read_output::ReadOutput;
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        crate::io::test_schedule::TestSchedule::once(|| {
+        crate::io::test_schedule::TestSchedule::check(|| {
             let disk = CacheFiles::open(
                 &FileSystem::default(),
                 &[DiskFile::new("cache".into(), 3 * BLOCK_SIZE_U64)],

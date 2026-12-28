@@ -1,32 +1,43 @@
-struct ArbitrarySession(FuzzedSession);
+use std::num::NonZeroU8;
+use std::ops::Range;
+use std::time::Duration;
 
-impl fmt::Debug for ArbitrarySession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+use arbitrary::{Arbitrary, Unstructured};
+#[cfg(test)]
+use arbtest::arbitrary;
+
+use super::{FuzzedHello, FuzzedPath, FuzzedRead, FuzzedSession, FuzzedSpan, FuzzedStep};
+use crate::cache::policy::{PlannedGet, ReadIntent, ReadPlan};
+
+const MIB: u64 = 1 << 20;
+
+impl<'a> Arbitrary<'a> for FuzzedSession {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        // These bounds determine how shared_owner decodes the nightly corpus.
+        Self::arbitrary_bounded(u, 3, 40)
     }
 }
 
-/// Few reads, calls and fetches, so that frames often name another's.
-impl<'a> Arbitrary<'a> for ArbitrarySession {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+impl FuzzedSession {
+    pub(super) fn arbitrary_bounded(
+        u: &mut Unstructured<'_>,
+        most_reads: i32,
+        most_steps: usize,
+    ) -> arbitrary::Result<Self> {
         let seed = u.arbitrary()?;
         let coalescing = u.arbitrary()?;
         let fence = u.arbitrary()?;
         let hello = Self::hello(u)?;
-        let reads = (0..u.int_in_range(0..=MOST_READS)?)
+        let reads = (0..u.int_in_range(0..=most_reads)?)
             .map(|_| Ok(FuzzedRead::new(u.arbitrary()?, Self::range(u)?)))
             .collect::<arbitrary::Result<_>>()?;
         let mut steps = Vec::new();
-        while !u.is_empty() && steps.len() < MOST_STEPS {
+        while !u.is_empty() && steps.len() < most_steps {
             steps.push(Self::step(u)?);
         }
-        Ok(Self(
-            FuzzedSession::new(seed, hello, steps, reads).with_transport(coalescing, fence),
-        ))
+        Ok(Self::new(seed, hello, steps, reads).with_transport(coalescing, fence))
     }
-}
 
-impl ArbitrarySession {
     fn hello(u: &mut Unstructured<'_>) -> arbitrary::Result<FuzzedHello> {
         let region = u.arbitrary()?;
         Ok(match u.int_in_range(0..=9)? {

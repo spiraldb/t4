@@ -562,7 +562,7 @@ impl IoDriver for GatedProgressDriver {
 
 #[test]
 fn backpressure_wait_for_progress_omits_request_rx() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let (tx, rx) = mpsc::channel();
         let mut first = FileReadTask::zeroed_page(&tx, 0);
         let mut second = FileReadTask::zeroed_page(&tx, 4096);
@@ -612,7 +612,7 @@ fn backpressure_wait_for_progress_omits_request_rx() {
 
 #[test]
 fn disconnected_sender_finish_in_flight_omits_request_rx() {
-    crate::io::test_schedule::TestSchedule::once(|| {
+    crate::io::test_schedule::TestSchedule::check(|| {
         let (tx, rx) = mpsc::channel();
         let mut inflight = FileReadTask::zeroed_page(&tx, 0);
         drop(tx);
