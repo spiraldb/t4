@@ -1443,6 +1443,103 @@ out.write_text(
             self.assertIn("-align-all-functions=6", seen_envs[1]["RUSTFLAGS"])
             self.assertIn("-align-all-nofallthru-blocks=6", seen_envs[1]["RUSTFLAGS"])
 
+            # `cache_paths` runs single-file hot microbenchmarks in one process (`--skip known_files_`)
+            # and 64K-path `known_files_*` scale benchmarks in a separate fresh process.
+            micro_bins, micro_nvme, micro_out = tmp_path / "micro-bins", tmp_path / "micro-nvme", tmp_path / "micro-out"
+            micro_bins.mkdir()
+            micro_nvme.mkdir()
+            micro_v2_ids = [r["id"] for r in make_full_v2_records(suite="micro")]
+            all_cache_ids = sorted(
+                i.removeprefix("micro/cache_paths/")
+                for i in micro_v2_ids
+                if i.startswith("micro/cache_paths/")
+            )
+            all_shared_ids = sorted(
+                i.removeprefix("micro/shared_reads/")
+                for i in micro_v2_ids
+                if i.startswith("micro/shared_reads/")
+            )
+            fake_split_cache = f"""\
+#!{sys.executable}
+import sys
+ids = {all_cache_ids!r}
+args = sys.argv[1:]
+if "--list" in args:
+    for item in ids:
+        print(f"cache_paths::{{item}}: benchmark")
+    sys.exit(0)
+if "--skip" in args:
+    pat = args[args.index("--skip") + 1]
+    selected = [i for i in ids if pat not in i]
+else:
+    pos = [a for a in args if not a.startswith("-") and a not in ("never", "2")]
+    selected = [i for i in ids if any(p in i for p in pos)] if pos else ids
+print("cache_paths")
+for idx, item in enumerate(selected):
+    parts = item.split("/")
+    prefix = "╰─" if idx == len(selected) - 1 else "├─"
+    if len(parts) == 1:
+        print(f"{{prefix}} {{parts[0]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+    elif len(parts) == 2:
+        print(f"{{prefix}} {{parts[0]}} │ │ │ │ │")
+        print(f"│  ╰─ {{parts[1]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+    else:
+        print(f"{{prefix}} {{parts[0]}} │ │ │ │ │")
+        print(f"│  ╰─ {{parts[1]}} │ │ │ │ │")
+        print(f"│     ╰─ {{parts[2]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+"""
+            fake_split_shared = f"""\
+#!{sys.executable}
+import sys
+ids = {all_shared_ids!r}
+if "--list" in sys.argv:
+    for item in ids:
+        print(f"shared_reads::{{item}}: benchmark")
+    sys.exit(0)
+print("shared_reads")
+for idx, item in enumerate(ids):
+    parts = item.split("/")
+    prefix = "╰─" if idx == len(ids) - 1 else "├─"
+    if len(parts) == 1:
+        print(f"{{prefix}} {{parts[0]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+    else:
+        print(f"{{prefix}} {{parts[0]}} │ │ │ │ │")
+        print(f"│  ╰─ {{parts[1]}}  100 ns │ 100 ns │ 100 ns │ 100 ns │ 2 │ 4")
+"""
+            write_executable(micro_bins / "bench-cache_paths", fake_split_cache)
+            write_executable(micro_bins / "bench-shared_reads", fake_split_shared)
+            run_suite.binary_list_text.cache_clear()
+            seen_cache_invocations: list[list[str]] = []
+
+            def spy_wrap(c: list[str], _cpus: str | None) -> list[str]:
+                if Path(c[0]).name == "bench-cache_paths":
+                    seen_cache_invocations.append(c[1:])
+                return list(c)
+
+            micro_args = run_suite.build_parser().parse_args(
+                [
+                    "run",
+                    "--target-dir",
+                    str(micro_bins),
+                    "--nvme-dirs",
+                    str(micro_nvme),
+                    "--out-dir",
+                    str(micro_out),
+                    "--suite",
+                    "micro",
+                    "--smoke",
+                    "--keep-page-cache",
+                    "--commit",
+                    "0500000000",
+                ]
+            )
+            with mock.patch.object(run_suite, "wrap_command", side_effect=spy_wrap):
+                self.assertEqual(run_suite.cmd_run(micro_args), 0)
+            self.assertEqual(len(seen_cache_invocations), 2)
+            self.assertEqual(seen_cache_invocations[0][-2:], ["--skip", "known_files_"])
+            self.assertEqual(seen_cache_invocations[1][-1:], ["known_files_"])
+            run_suite.binary_list_text.cache_clear()
+
 
 class TestSetupMetalAndWorkflows(unittest.TestCase):
     def _run_setup_helper(
