@@ -386,3 +386,77 @@ fn discarded_block_coalesces_highly_fragmented_pieces_for_waiter() {
         cache.check_at_rest().unwrap();
     });
 }
+
+#[test]
+fn disk_error_returns_while_a_remote_fetch_stalls() {
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let fixture = TruncationFixture::new(2);
+        let (cache, policy) = fixture.seed_blocks(b"a", &file_bytes(2 * MIB), 1);
+        policy.set_disk_hit(DiskHit::Stay);
+        let file = cache.resolve(b"a", Some("v1"), 2 * MIB).unwrap();
+        let producer = cache.in_flight.claim(key(&file, 1), Admit::Disk).unwrap();
+        fixture.set_size("cache", TruncationFixture::OWNER_PAGE);
+        let reads = FetchRuns::default();
+        let (mut read, work) = cache
+            .start_planned_read(&file, 0..2 * MIB, None, &reads)
+            .unwrap();
+        assert!(read.fetches().is_empty());
+        let mut finish = std::pin::pin!(work.finish(&mut read, None));
+        let result = block_on(std::future::poll_fn(|cx| {
+            let result = finish.as_mut().poll(cx);
+            if result.is_pending() {
+                assert!(
+                    location(&cache, &file, 0).is_some(),
+                    "disk failure must end the wait"
+                );
+            }
+            result
+        }));
+        assert!(
+            matches!(result, Err(crate::io::error::Error::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
+        assert_eq!(location(&cache, &file, 0), None);
+        #[cfg(unix)]
+        assert_eq!(cache.waiting_reads(), 0);
+        drop(producer);
+        cache.check_at_rest().unwrap();
+    });
+}
+
+#[test]
+fn timeout_allows_retry_while_a_younger_waiter_gets_the_original_result() {
+    use crate::cache::storage::in_flight::WaitTimer;
+    use futures_util::FutureExt;
+
+    crate::io::test_schedule::TestSchedule::once(|| {
+        let (cache, policy) = cache(2, 1);
+        let cache = cache.with_in_flight_wait_timeout(Some(Duration::from_secs(1)));
+        policy.set_admit(Admit::Discard);
+        let reads = FetchRuns::default();
+        let file = cache.resolve(b"a", Some("v1"), 4).unwrap();
+        let mut producer = block_on(cache.read(&file, 0..4, None, &reads)).unwrap();
+        let (mut older, work) = cache.start_planned_read(&file, 0..4, None, &reads).unwrap();
+        let timer: crate::cache::Sleep = Arc::new(|_| Box::pin(shuttle::future::yield_now()));
+        let mut timed = Box::pin(work.finish(&mut older, Some(WaitTimer::sleep(&timer))));
+        block_on(std::future::poll_fn(|cx| {
+            assert!(timed.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }));
+        let (mut younger, work) = cache.start_planned_read(&file, 0..4, None, &reads).unwrap();
+        let mut untimed = Box::pin(work.finish(&mut younger, None));
+        assert!(untimed.as_mut().now_or_never().is_none());
+        let retry = block_on(timed).unwrap();
+        assert_eq!(retry.len(), 1);
+        let work = cache
+            .retry_planned(&mut older, &file, 0..4, None, retry, &reads)
+            .unwrap();
+        assert_eq!(older.fetches(), [0..4]);
+        assert!(untimed.as_mut().now_or_never().is_none());
+        block_on(cache.take_fetched(&mut producer, 0..4, b"data")).unwrap();
+        assert!(untimed.now_or_never().unwrap().unwrap().is_empty());
+        assert_eq!(younger.into_bytes().unwrap(), &b"data"[..]);
+        assert!(block_on(work.finish(&mut older, None)).unwrap().is_empty());
+        drop(older);
+        cache.check_at_rest().unwrap();
+    });
+}
