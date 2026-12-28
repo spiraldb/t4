@@ -742,15 +742,18 @@ impl OpenFile {
         self.0.process_epoch
     }
 
-    #[cfg(feature = "simulation")]
-    pub(crate) fn check_active(&self) -> io::Result<()> {
+    fn active_disk(&self) -> io::Result<MutexGuard<'_, InMemoryDisk>> {
         let disk = self.0.file_system.disk();
-        self.0.check_epoch(&disk)
+        self.0.check_epoch(&disk)?;
+        Ok(disk)
+    }
+
+    pub(crate) fn check_active(&self) -> io::Result<()> {
+        self.active_disk().map(drop)
     }
 
     pub(crate) fn try_lock(&self) -> Result<()> {
-        let mut disk = self.0.file_system.disk();
-        self.0.check_epoch(&disk).map_err(Error::Io)?;
+        let mut disk = self.active_disk().map_err(Error::Io)?;
         let inode = disk.inode_mut(self.0.inode);
         match inode.locked_by {
             Some((holder, _)) if holder != self.0.open => Err(Error::Busy),
@@ -767,7 +770,7 @@ impl OpenFile {
         not(all(feature = "shuttle", any(test, t4_simulated)))
     ))]
     pub(crate) fn unlock(&self) -> io::Result<()> {
-        let mut disk = self.0.file_system.disk();
+        let mut disk = self.active_disk()?;
         let inode = disk.inode_mut(self.0.inode);
         if inode.locked_by == Some((self.0.open, self.0.process_epoch)) {
             inode.locked_by = None;
@@ -776,23 +779,22 @@ impl OpenFile {
     }
 
     pub(crate) fn size(&self) -> io::Result<u64> {
-        Ok(self.0.file_system.disk().inode(self.0.inode).data.size())
+        Ok(self.active_disk()?.inode(self.0.inode).data.size())
     }
 
     pub(crate) fn set_size(&self, size: u64) -> io::Result<()> {
-        let mut disk = self.0.file_system.disk();
-        self.0.check_epoch(&disk)?;
+        let mut disk = self.active_disk()?;
         disk.set_inode_size(self.0.inode, size);
         Ok(())
     }
 
     pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
-        let device = self.0.file_system.disk().inode(self.0.inode).device;
+        let device = self.active_disk()?.inode(self.0.inode).device;
         Ok(FileIdentity::new(device, self.0.inode))
     }
 
     pub(crate) fn created(&self) -> Option<Duration> {
-        Some(self.0.file_system.disk().inode(self.0.inode).created)
+        Some(self.active_disk().ok()?.inode(self.0.inode).created)
     }
 
     pub(crate) fn overwrites_allocate_blocks(&self) -> bool {
@@ -800,17 +802,19 @@ impl OpenFile {
     }
 
     pub(crate) fn free_bytes(&self) -> io::Result<u64> {
-        let disk = self.0.file_system.disk();
+        let disk = self.active_disk()?;
         let device = disk.inode(self.0.inode).device;
         Ok(disk.free_bytes_on(device))
     }
 
     pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        self.check_active()?;
         Ok(Self(Arc::clone(&self.0)))
     }
 
     #[cfg(unix)]
     pub(crate) fn is_writable(&self) -> io::Result<bool> {
+        self.check_active()?;
         Ok(self.0.writable)
     }
 
@@ -833,8 +837,7 @@ impl OpenFile {
         max_bytes: usize,
     ) -> io::Result<usize> {
         self.0.check_direct(offset, buf_ptr.cast_const(), buf_len)?;
-        let disk = self.0.file_system.disk();
-        self.0.check_epoch(&disk)?;
+        let disk = self.active_disk()?;
         let cap = max_bytes.min(buf_len);
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         let mut disk = disk;
@@ -874,8 +877,7 @@ impl OpenFile {
         #[cfg(all(test, feature = "shuttle"))]
         self.0.wait_if_paused();
         let cap = max_bytes.min(buf_len);
-        let mut disk = self.0.file_system.disk();
-        self.0.check_epoch(&disk)?;
+        let mut disk = self.active_disk()?;
         if cap == 0 {
             return Ok(0);
         }
@@ -900,8 +902,7 @@ impl OpenFile {
         if let Some(host) = &self.0.file_system.sim {
             self.check_active()?;
             let fault = host.take_log_append_fault();
-            let mut disk = self.0.file_system.disk();
-            self.0.check_epoch(&disk)?;
+            let mut disk = self.active_disk()?;
             return match fault {
                 Some(LogAppendFault::Error(kind)) => {
                     Err(io::Error::new(kind, "injected simulated log append error"))
@@ -924,8 +925,7 @@ impl OpenFile {
                 }
             };
         }
-        let mut disk = self.0.file_system.disk();
-        self.0.check_epoch(&disk)?;
+        let mut disk = self.active_disk()?;
         #[cfg(all(feature = "shuttle", any(test, t4_simulated)))]
         if std::mem::take(&mut disk.faults.log) {
             disk.faults.append_failed = true;
@@ -1177,6 +1177,24 @@ mod tests {
 
     use super::FileSystem;
     use crate::PAGE_SIZE_U64;
+
+    #[test]
+    fn stale_metadata_after_unlink_and_process_crash() {
+        let fs = FileSystem::default();
+        let path = Path::new("unlinked");
+        let file = fs.write_and_open_read_append(path, b"abc").unwrap();
+        fs.remove(path).unwrap();
+        assert_eq!(file.size().unwrap(), 3);
+        fs.disk().crash_process(None);
+        for error in [
+            file.size().unwrap_err(),
+            file.free_bytes().unwrap_err(),
+            file.identity().unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+        assert_eq!(file.created(), None);
+    }
 
     #[test]
     fn occupied_link_and_same_inode_rename_preserve_both_names() {

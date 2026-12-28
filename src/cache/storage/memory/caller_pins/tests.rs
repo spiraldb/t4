@@ -12,15 +12,58 @@ fn block(id: u64) -> BlockKey {
 
 #[test]
 fn aligned_stacks_reach_every_stripe() {
-    for stride in [0x206000, 4 << 20, 8 << 20] {
+    for stride in [
+        1 << 20,
+        2 << 20,
+        0x201000,
+        0x202000,
+        0x204000,
+        0x206000,
+        0x20c000,
+        4 << 20,
+        0x401000,
+        8 << 20,
+        0x801000,
+        64 << 20,
+    ] {
         let mut seen = [false; CallerPins::STRIPE_COUNT];
         for i in 0..256 {
             let sp = i * stride;
             let stripe = CallerPins::stripe_for_stack(sp);
-            assert_eq!(stripe, CallerPins::stripe_for_stack(sp + 4096));
+            if (sp >> 20) == ((sp + 4096) >> 20) {
+                assert_eq!(stripe, CallerPins::stripe_for_stack(sp + 4096));
+            }
             seen[stripe] = true;
         }
         assert!(seen.into_iter().all(|used| used), "stride {stride:#x}");
+
+        for base_regions in [64usize, 97, 512, 4096] {
+            let base = (base_regions << 20) + 32 * stride;
+            let mut window = [false; CallerPins::STRIPE_COUNT];
+            for i in 0..16 {
+                let stripe = CallerPins::stripe_for_stack(base - i * stride);
+                assert!(
+                    !std::mem::replace(&mut window[stripe], true),
+                    "16-thread window collided on stripe {stripe} at stride {stride:#x}"
+                );
+            }
+        }
+    }
+
+    // An 8 MiB main thread stack adjacent to fifteen ~2 MiB worker stacks must not wrap onto a worker.
+    for worker_stride in [2 << 20, 0x201000, 0x206000, 0x20c000] {
+        for main_base in [0x16b7_f03c_usize, 0x7fff_0000_1000] {
+            let mut seen = [false; CallerPins::STRIPE_COUNT];
+            seen[CallerPins::stripe_for_stack(main_base)] = true;
+            let worker_start = main_base + (4 << 20) + 0x16000;
+            for i in 0..15 {
+                let stripe = CallerPins::stripe_for_stack(worker_start + i * worker_stride);
+                assert!(
+                    !std::mem::replace(&mut seen[stripe], true),
+                    "main + 15 workers collided on stripe {stripe} at stride {worker_stride:#x}"
+                );
+            }
+        }
     }
 }
 

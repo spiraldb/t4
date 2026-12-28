@@ -13,7 +13,11 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
 
-#[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+#[cfg(any(
+    all(test, feature = "shuttle"),
+    feature = "__fuzz",
+    feature = "simulation"
+))]
 use super::chunks::ChunkAtRestError;
 use super::chunks::{ChunkLease, ChunkPin, ChunkTable, ChunkTier, OwnedChunkHold};
 use crate::PAGE_SIZE;
@@ -84,7 +88,11 @@ impl MemoryPool {
         self.inner.caller_pins.pinned_chunks()
     }
 
-    #[cfg(any(all(test, feature = "shuttle"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, feature = "shuttle"),
+        feature = "__fuzz",
+        feature = "simulation"
+    ))]
     pub(in crate::cache::storage) fn blocks_at_rest(
         &self,
     ) -> std::result::Result<Vec<Option<BlockKey>>, ChunkAtRestError> {

@@ -2,7 +2,7 @@
 use vstd::prelude::*;
 
 use crate::cache::{BlockKey, ChunkId};
-use crate::io::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::io::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[cfg_attr(verus_only, verus_verify)]
 const STRIPE_ENABLED: u32 = 1 << 31;
@@ -206,7 +206,7 @@ impl ReaderStripe {
 struct ChunkCtrl {
     phase: AtomicU32,
     pending_drains: AtomicU32,
-    enabled_mask: AtomicU32,
+    enabled_mask: AtomicU64,
     token_owners: AtomicU32,
     warmed: AtomicBool,
 }
@@ -221,7 +221,7 @@ impl ChunkCtrl {
         Self {
             phase: AtomicU32::new(Self::UNSTRIPED),
             pending_drains: AtomicU32::new(0),
-            enabled_mask: AtomicU32::new(0),
+            enabled_mask: AtomicU64::new(0),
             token_owners: AtomicU32::new(0),
             warmed: AtomicBool::new(false),
         }
@@ -249,6 +249,8 @@ pub(super) enum PromoteOutcome {
 pub(super) struct CallerPins {
     #[cfg(all(loom, test))]
     creator: loom::thread::ThreadId,
+    #[cfg(all(loom, test))]
+    pool_live: std::sync::Arc<loom::sync::atomic::AtomicBool>,
     stripes: Box<[ReaderStripe]>,
     ctrls: Box<[ChunkCtrl]>,
     free_tokens: AtomicU32,
@@ -257,11 +259,20 @@ pub(super) struct CallerPins {
     limit: u32,
 }
 
+#[cfg(all(loom, test))]
+impl Drop for CallerPins {
+    fn drop(&mut self) {
+        self.pool_live.store(false, Ordering::Release);
+    }
+}
+
 impl CallerPins {
     #[cfg(all(loom, test))]
     pub(super) const STRIPE_COUNT: usize = 2;
+    // Largest prime <= 64 so 2^k stack strides >= 1 MiB are coprime and an 8 MiB main stack
+    // plus fifteen 2 MiB worker stacks (~39 MiB span) never wraps onto the main thread's stripe.
     #[cfg(not(all(loom, test)))]
-    pub(super) const STRIPE_COUNT: usize = 32;
+    pub(super) const STRIPE_COUNT: usize = 61;
     pub(super) const UNSTRIPED_SLICE: u8 = u8::MAX;
 
     pub(super) fn new(chunk_count: u32) -> Self {
@@ -270,6 +281,8 @@ impl CallerPins {
         Self {
             #[cfg(all(loom, test))]
             creator: loom::thread::current().id(),
+            #[cfg(all(loom, test))]
+            pool_live: std::sync::Arc::new(loom::sync::atomic::AtomicBool::new(true)),
             stripes: (0..Self::STRIPE_COUNT)
                 .map(|_| ReaderStripe::new(chunk_count))
                 .collect(),
@@ -313,10 +326,8 @@ impl CallerPins {
     #[cfg(not(all(loom, test)))]
     #[inline]
     fn stripe_for_stack(sp: usize) -> usize {
-        // Hash 512 KiB regions so aligned stacks use all parities and small frames share a stripe.
-        let region = (sp >> 19) as u64;
-        let hash = (region ^ (region >> 5)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (hash >> (u64::BITS - Self::STRIPE_COUNT.ilog2())) as usize
+        // 1 MiB regions keep deep frames on one stripe; mod 61 avoids 2^k and main+15x2MiB wraps.
+        (sp >> 20) % Self::STRIPE_COUNT
     }
 
     #[cfg(test)]
@@ -355,6 +366,8 @@ impl CallerPins {
     /// on `token_owners`.
     #[inline]
     pub(super) unsafe fn release_unstriped_raw(this: *const Self, chunk: ChunkId) {
+        #[cfg(all(loom, test))]
+        assert!(unsafe { &(*this).pool_live }.load(Ordering::Acquire));
         let ctrl: *const ChunkCtrl = unsafe { &raw const (*this).ctrls[chunk.index() as usize] };
         let prev = unsafe { &(*ctrl).token_owners }.fetch_and(!UNSTRIPED_OWNER, Ordering::AcqRel);
         debug_assert_ne!(prev & UNSTRIPED_OWNER, 0);
@@ -485,6 +498,9 @@ impl CallerPins {
         chunk: ChunkId,
         on_unpin: impl FnOnce(ChunkId) -> Keepalive,
     ) {
+        #[cfg(all(loom, test))]
+        assert!(unsafe { &(*this).pool_live }.load(Ordering::Acquire));
+
         // SAFETY: Our active stripe hold keeps `PoolInner` and `CallerPins` alive until the
         // `word.update` CAS below releases that hold.
         let word: *const AtomicU32 = unsafe { (*this).stripes[stripe as usize].word(chunk) };
@@ -513,7 +529,15 @@ impl CallerPins {
         let pending_drains: *const AtomicU32 = unsafe { &raw const (*ctrl).pending_drains };
         if unsafe { &*pending_drains }.fetch_sub(1, Ordering::AcqRel) == 1 {
             // SAFETY: The final drain token owns the pool share through the token updates.
+            // The sentinel survives even if the callback drops the last pool share.
+            #[cfg(all(loom, test))]
+            let live = unsafe { (*this).pool_live.clone() };
             let _keepalive = on_unpin(chunk);
+            #[cfg(all(loom, test))]
+            assert!(
+                live.load(Ordering::Acquire),
+                "pool dropped before final drain"
+            );
             if unsafe { Self::finish_striped_drain_raw(ctrl) } {
                 unsafe { &(*this).free_tokens }.fetch_add(1, Ordering::Release);
             }
@@ -535,7 +559,7 @@ impl CallerPins {
         if self.limit == 0 {
             return PromoteOutcome::Exhausted;
         }
-        let bit = 1u32 << stripe_idx;
+        let bit = 1u64 << stripe_idx;
         let ctrl = &self.ctrls[chunk.index() as usize];
         loop {
             match ctrl.phase.load(Ordering::Acquire) {
@@ -870,7 +894,7 @@ impl CallerPins {
     }
 }
 
-const _: () = assert!(CallerPins::STRIPE_COUNT <= u32::BITS as usize);
+const _: () = assert!(CallerPins::STRIPE_COUNT <= u64::BITS as usize);
 const _: () = assert!(CallerPins::STRIPE_COUNT < CallerPins::UNSTRIPED_SLICE as usize);
 
 #[cfg(all(loom, test, not(feature = "shuttle")))]

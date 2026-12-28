@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Hooks invoked once when a pooled fixture becomes active for a Divan round and once when all
 /// leases for that round drop.
@@ -10,26 +10,30 @@ pub trait RoundLifecycle {
     fn leave_round(&self) {}
 }
 
-/// Keeps `count` live benchmark fixtures simultaneously so `mimalloc` assigns distinct heap and
-/// physical pages (and distinct CMN-700 `HN-F` home-node slices on Graviton4) across fixtures,
-/// rotating away from single-allocation L1D set-conflict and L2 page-coloring cliffs.
-///
-/// Divan invokes `with_inputs` `sample_size` times per thread before its start barrier (outside the
-/// timed loop), runs `bench_refs` / `bench_local_refs` over the stored [`FixtureLease`]s with zero
-/// atomics inside the timed loop, and drops every lease after `sync_threads(false)` before starting
-/// the next round. Tracking `(slot, live_leases)` in one `AtomicU64` (top 6 bits bounded slot
-/// index, low 58 bits live lease count) advances the fixture slot once per round (whenever
-/// `live_leases` transitions `0 -> 1`), so all threads in every round hit the same fixture
-/// regardless of `--threads`, `--sample-size`, `--sample-count`, or `--smoke`.
+// An odd stride in 64-byte lines visits all eight phases before it repeats.
+// The extra line compensates for an even fixture size after alignment.
+#[repr(C, align(64))]
+struct Slot<T, const PAD: usize>(T, [u8; PAD]);
+
+enum Slots<T> {
+    Plain(Vec<Slot<T, 0>>),
+    Padded(Vec<Slot<T, 64>>),
+}
+
+struct Round {
+    slot: usize,
+    live: usize,
+}
+
+/// Divan acquires all leases before the start barrier and drops them after the end barrier.
+/// The mutex protects both lifecycle hooks. The timed loop uses only the fixture reference.
 pub struct FixturePool<T: RoundLifecycle> {
-    fixtures: Vec<T>,
-    state: AtomicU64,
+    fixtures: Slots<T>,
+    round: Mutex<Round>,
 }
 
 impl<T: RoundLifecycle> FixturePool<T> {
-    const SLOT_SHIFT: u32 = 58;
-    const LIVE_MASK: u64 = (1u64 << Self::SLOT_SHIFT) - 1;
-    pub const MAX_FIXTURES: usize = 1 << (64 - Self::SLOT_SHIFT);
+    pub const MAX_FIXTURES: usize = 64;
 
     pub fn new(count: usize, mut build: impl FnMut() -> T) -> Self {
         assert!(
@@ -37,12 +41,14 @@ impl<T: RoundLifecycle> FixturePool<T> {
             "FixturePool count {count} must be in 1..={}",
             Self::MAX_FIXTURES
         );
-        let fixtures = (0..count).map(|_| build()).collect();
-        // Start at the last slot so the very first `0 -> 1` transition advances to slot 0.
-        let initial_state = ((count - 1) as u64) << Self::SLOT_SHIFT;
+        let fixtures = if size_of::<Slot<T, 0>>().is_multiple_of(128) {
+            Slots::Padded((0..count).map(|_| Slot(build(), [0; 64])).collect())
+        } else {
+            Slots::Plain((0..count).map(|_| Slot(build(), [])).collect())
+        };
         Self {
             fixtures,
-            state: AtomicU64::new(initial_state),
+            round: Mutex::new(Round { slot: 0, live: 0 }),
         }
     }
 
@@ -60,35 +66,18 @@ impl<T: RoundLifecycle> FixturePool<T> {
     }
 
     pub fn acquire(&self) -> FixtureLease<'_, T> {
-        let mut current = self.state.load(Ordering::Acquire);
-        loop {
-            let slot = (current >> Self::SLOT_SHIFT) as usize;
-            let live = current & Self::LIVE_MASK;
-            let (next_slot, next_live) = if live == 0 {
-                ((slot + 1) % self.fixtures.len(), 1)
-            } else {
-                assert!(live < Self::LIVE_MASK, "FixtureLease count overflowed");
-                (slot, live + 1)
-            };
-            let next = ((next_slot as u64) << Self::SLOT_SHIFT) | next_live;
-            match self.state.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    let fixture = &self.fixtures[next_slot];
-                    if live == 0 {
-                        fixture.enter_round();
-                    }
-                    return FixtureLease {
-                        pool: self,
-                        fixture,
-                    };
-                }
-                Err(observed) => current = observed,
-            }
+        let mut round = self.round.lock().unwrap();
+        let fixture = match &self.fixtures {
+            Slots::Plain(slots) => &slots[round.slot].0,
+            Slots::Padded(slots) => &slots[round.slot].0,
+        };
+        if round.live == 0 {
+            fixture.enter_round();
+        }
+        round.live += 1;
+        FixtureLease {
+            pool: self,
+            fixture,
         }
     }
 }
@@ -107,9 +96,15 @@ impl<T: RoundLifecycle> FixtureLease<'_, T> {
 
 impl<T: RoundLifecycle> Drop for FixtureLease<'_, T> {
     fn drop(&mut self) {
-        let prev = self.pool.state.fetch_sub(1, Ordering::AcqRel);
-        if (prev & FixturePool::<T>::LIVE_MASK) == 1 {
+        let mut round = self.pool.round.lock().unwrap();
+        round.live -= 1;
+        if round.live == 0 {
             self.fixture.leave_round();
+            let count = match &self.pool.fixtures {
+                Slots::Plain(slots) => slots.len(),
+                Slots::Padded(slots) => slots.len(),
+            };
+            round.slot = (round.slot + 1) % count;
         }
     }
 }
@@ -119,6 +114,28 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{FixturePool, RoundLifecycle};
+
+    impl<const N: usize> RoundLifecycle for [u8; N] {}
+
+    #[test]
+    fn visits_all_line_phases_for_even_and_odd_slot_sizes() {
+        for phases in [
+            line_phases::<32>(),
+            line_phases::<64>(),
+            line_phases::<128>(),
+            line_phases::<136>(),
+        ] {
+            assert_eq!(phases, [0, 1, 2, 3, 4, 5, 6, 7]);
+        }
+    }
+
+    fn line_phases<const N: usize>() -> [usize; 8] {
+        let pool = FixturePool::new(8, || [0u8; N]);
+        let mut phases =
+            std::array::from_fn(|_| pool.acquire().fixture().as_ptr() as usize / 64 % 8);
+        phases.sort_unstable();
+        phases
+    }
 
     struct TrackedSlot {
         id: usize,

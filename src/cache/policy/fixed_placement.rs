@@ -55,7 +55,7 @@ impl PlacementPolicy for FixedPlacementPolicy {
         false
     }
 
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(any(test, feature = "__fuzz", feature = "simulation"))]
     fn occupied_chunks_at_rest(&self, tier: Tier) -> Option<Vec<ChunkId>> {
         self.clock.occupied_chunks_at_rest(tier)
     }

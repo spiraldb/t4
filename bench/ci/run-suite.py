@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,7 @@ except ImportError:
     resource = None  # type: ignore[assignment]
 
 
-WORKLOAD_SCHEMA_VERSION = 3
+WORKLOAD_SCHEMA_VERSION = 4
 TIME_UNIT_TO_NS = {"ns": 1.0, "µs": 1_000.0, "us": 1_000.0, "ms": 1_000_000.0, "s": 1_000_000_000.0}
 
 
@@ -93,6 +94,7 @@ SINGLE_BLOCK_TRY_READ_8PCT_IDS = frozenset({
     "micro/cache_paths/contended_try_read_memory_hit/1048576/t=1",
     "micro/cache_paths/distinct_try_read_memory_hit/4096/t=1",
     "micro/cache_paths/distinct_try_read_memory_hit/1048576/t=1",
+    "micro/cache_paths/full_pool_try_read_memory_hit/4096/t=1",
 })
 
 
@@ -171,8 +173,12 @@ SCHEMA_V3_ADDED_IDS: frozenset[str] = frozenset(
     }
 )
 
+SCHEMA_V4_ADDED_IDS = frozenset(
+    f"micro/cache_paths/full_pool_try_read_memory_hit/4096/t={threads}" for threads in (1, 16)
+)
+
 EXPECTED_MICRO_IDS_BY_BENCH: dict[str, frozenset[str]] = {
-    "cache_paths": frozenset(
+    "cache_paths": SCHEMA_V4_ADDED_IDS | frozenset(
         f"micro/cache_paths/{suffix}"
         for suffix in (
             "cold_point_read_bypass/4096",
@@ -329,6 +335,8 @@ def validate_suite_completeness(
             exempt_ids.update(SCHEMA_V2_ADDED_IDS)
         if schema_version < 3:
             exempt_ids.update(SCHEMA_V3_ADDED_IDS)
+        if schema_version < 4:
+            exempt_ids.update(SCHEMA_V4_ADDED_IDS)
 
     expected_suites = set(VALID_SUITES) if suite == "all" else {suite}
     if "micro/cache_paths" in skipped_targets and "micro/shared_reads" in skipped_targets:
@@ -462,7 +470,10 @@ def parse_time_to_ns(token: str) -> float | None:
 
 
 def divan_uses_mean(full_name: str, leaf_name: str) -> bool:
-    if not full_name.startswith(("contended_", "distinct_")) or not leaf_name.startswith("t="):
+    # Divan omits the thread leaf for a single fixed thread count.
+    if full_name.startswith("client_reads_hot_contended/"):
+        return True
+    if not full_name.startswith(("contended_", "distinct_", "full_pool_")) or not leaf_name.startswith("t="):
         return False
     threads = leaf_name[2:]
     return threads.isdigit() and int(threads) > 1
@@ -597,7 +608,7 @@ def binary_list_text(exe: Path) -> str | None:
             check=False,
         )
         out = proc.stdout or ""
-        return out if (proc.returncode == 0 and (": benchmark" in out or ": test" in out)) else None
+        return out if (proc.returncode == 0 and (": benchmark" in out or ": test" in out or "├─ " in out)) else None
     except OSError:
         return None
 
@@ -610,6 +621,7 @@ def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]
         cold_help = binary_help_text(find_executable(target_dir, "cold_reads"))
         if cold_help is not None and "--read-bytes" not in cold_help:
             return 1
+    has_full_pool = True
     for bench_name, v2_marker in (
         ("cache_paths", "known_files_lookup_64k"),
         ("shared_reads", "client_reads_warm_disk"),
@@ -618,9 +630,11 @@ def detect_target_schema_version(target_dir: Path, records: list[dict[str, Any]]
             listing = binary_list_text(find_executable(target_dir, bench_name, is_bench=True))
             if listing is not None and v2_marker not in listing:
                 return 1
+            if listing is not None and bench_name == "cache_paths":
+                has_full_pool = "full_pool_try_read_memory_hit" in listing
     if any(rec["id"] in SCHEMA_V2_RETIRED_IDS for rec in records):
         return 2
-    return WORKLOAD_SCHEMA_VERSION
+    return WORKLOAD_SCHEMA_VERSION if has_full_pool else 3
 
 
 BENCH_NOFILE_LIMIT = 65536
@@ -834,31 +848,45 @@ def _csv_rows(path: Path, required: set[str]) -> list[dict[str, str]]:
     return rows
 
 
-def parse_cold_reads_csv(
-    csv_path: Path, suite_tag: str, *, latency_primary: bool | None = None
-) -> list[dict[str, Any]]:
+def _check_csv_fields(row: dict[str, str], label: str, expected: dict[str, int]) -> None:
+    for key, value in expected.items():
+        if row.get(key) != str(value):
+            raise RuntimeError(f"{label} expected {key}={value}, got {row.get(key)!r}")
+
+
+def parse_cold_reads_csv(csv_path: Path, case: ColdReadCase) -> list[dict[str, Any]]:
+    suite_tag = case.label
     rows = _csv_rows(csv_path, {
         "cache", "pass", "blocks", "in_flight", "seconds", "gb_per_s", "source_gets",
         "misses", "wrong", "p50_us", "p99_us", "max_us",
     })
-    if not rows:
-        raise RuntimeError(f"cold_reads produced no rows in {csv_path}")
+    if not rows or len(rows) != case.passes:
+        raise RuntimeError(f"cold_reads {suite_tag} expected {case.passes} passes, got {len(rows)}")
 
-    for row in rows:
+    read_bytes = case.read_bytes or 1_048_576
+    # Rust prints the Debug name FoyerTuned for the CLI value foyer-tuned.
+    expected_cache = case.cache_kind.replace("-", "").casefold()
+    for index, row in enumerate(rows):
+        label = f"cold_reads {suite_tag} pass {index}"
+        expected = {"pass": index, "blocks": case.blocks, "in_flight": case.in_flight}
+        if "read_bytes" in row or case.read_bytes is not None:
+            expected["read_bytes"] = read_bytes
+        _check_csv_fields(row, label, expected)
+        if row["cache"].casefold() not in (expected_cache, case.cache_kind.casefold()):
+            raise RuntimeError(f"{label} expected cache={case.cache_kind}, got {row['cache']!r}")
         misses, wrong, source_gets = int(row["misses"]), int(row["wrong"]), int(row["source_gets"])
         if misses != 0 or wrong != 0:
             raise RuntimeError(
                 f"cold_reads {suite_tag} pass {row['pass']} failed integrity: misses={misses}, wrong={wrong}"
             )
-        if row.get("cache") == "T4" and source_gets != 0:
+        if expected_cache == "t4" and source_gets != 0:
             raise RuntimeError(
                 f"cold_reads {suite_tag} pass {row['pass']} issued {source_gets} unexpected T4 source GETs"
             )
 
     last = rows[-1]
-    is_latency = suite_tag.startswith("t4-qd1-") if latency_primary is None else bool(latency_primary)
-    blocks, in_flight = int(last["blocks"]), int(last["in_flight"])
-    read_bytes = int((last.get("read_bytes") or "").strip() or 1_048_576)
+    is_latency = case.latency_primary
+    blocks, in_flight = case.blocks, case.in_flight
     p50_us = _require_finite_float(float(last["p50_us"]), f"cold_reads {suite_tag} p50_us")
     p99_us = _require_positive_float(float(last["p99_us"]), f"cold_reads {suite_tag} p99_us")
     max_us = _require_finite_float(float(last["max_us"]), f"cold_reads {suite_tag} max_us")
@@ -939,17 +967,22 @@ def parse_cold_reads_csv(
     return records
 
 
-def parse_disk_restart_csv(csv_path: Path, case_name: str) -> list[dict[str, Any]]:
+def parse_disk_restart_csv(
+    csv_path: Path, case_name: str, *, blocks: int, file_blocks: int, restarts: int
+) -> list[dict[str, Any]]:
     rows = _csv_rows(csv_path, {
         "restart", "blocks", "file_blocks", "cache_files", "log_bytes", "drop_ms", "build_ms", "gets_after_build",
     })
-    restart_rows = [row for row in rows if row["restart"].isdigit()]
-    if len(restart_rows) < 2:
-        raise RuntimeError(f"disk_restart requires at least two numbered restart rows in {csv_path}")
-    if any(int(row["restart"]) != index for index, row in enumerate(restart_rows, 1)):
-        raise RuntimeError(f"disk_restart requires consecutive restarts from 1 in {csv_path}")
-
-    for row in restart_rows:
+    for row in rows:
+        _check_csv_fields(row, f"disk_restart {case_name}", {"blocks": blocks, "file_blocks": file_blocks})
+    # Only the numbered restarts contribute to the metrics.
+    start = 1 if rows and rows[0]["restart"] == "first" else 0
+    end = -1 if rows and rows[-1]["restart"] == "no-log" else None
+    restart_rows = rows[start:end]
+    if restarts < 2 or len(restart_rows) != restarts:
+        raise RuntimeError(f"disk_restart {case_name} expected {restarts} restarts, got {len(restart_rows)}")
+    for index, row in enumerate(restart_rows, 1):
+        _check_csv_fields(row, f"disk_restart {case_name}", {"restart": index})
         gets = int(row["gets_after_build"])
         if gets != 0:
             raise RuntimeError(
@@ -1686,7 +1719,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         log_path=out_dir / f"cold_reads-{case.label}.log",
                         extra_env=BENCH_EXTRA_ENV,
                     )
-                    records.extend(parse_cold_reads_csv(cold_csv, case.label, latency_primary=case.latency_primary))
+                    records.extend(parse_cold_reads_csv(cold_csv, case))
 
             restart_exe = find_executable(target_dir, "disk_restart")
             restart_help = binary_help_text(restart_exe) if args.allow_missing else None
@@ -1732,7 +1765,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                         log_path=out_dir / f"disk_restart-{case_name}.log",
                         extra_env=BENCH_EXTRA_ENV,
                     )
-                    records.extend(parse_disk_restart_csv(restart_csv, case_name))
+                    records.extend(parse_disk_restart_csv(
+                        restart_csv, case_name, blocks=blocks, file_blocks=file_blocks, restarts=restarts
+                    ))
 
         total_seconds = time.monotonic() - started_all
         detected_schema = (
@@ -1921,10 +1956,13 @@ def compare_payloads(
 
         informational = informational or is_informational_record(base_rec)
         base_val, head_val = resolve_comparable_values(base_rec, head_rec)
-        delta_pct = (head_val - base_val) / base_val * 100.0
+        # Compare the decimal values in the reports before any display rounding.
+        base = Decimal(str(base_val))
+        delta = Decimal(str(head_val)) - base
+        delta_pct = delta * 100 / base
         if not math.isfinite(delta_pct):
             raise ValueError(f"non-finite delta_pct for {rec_id}: base={base_val}, head={head_val}")
-        abs_delta = abs(head_val - base_val)
+        abs_delta = abs(delta)
         higher = bool(head_rec["higher_is_better"])
         if informational:
             informational_compared += 1
@@ -1934,24 +1972,21 @@ def compare_payloads(
             unit = head_rec["unit"]
             if unit == "ns":
                 floor = max(min_abs_delta_ns, TOKIO_TIMER_MIN_ABS_DELTA_NS.get(rec_id, 0.0)) if min_abs_delta_ns > 0.0 else 0.0
-                above_floor = abs_delta >= floor
             elif unit == "ms":
-                above_floor = abs_delta >= min_abs_delta_ms
+                floor = min_abs_delta_ms
             elif unit == "s/GB":
-                above_floor = abs_delta >= min_abs_delta_s_per_gb
+                floor = min_abs_delta_s_per_gb
             else:
-                above_floor = True
+                floor = 0.0
 
-            if abs_delta == 0.0 or delta_pct == 0.0 or not above_floor:
+            if not delta or abs_delta < Decimal(str(floor)) or abs_delta * 100 < base * Decimal(str(gate)):
                 status = "neutral"
-            elif (higher and delta_pct <= -gate) or (not higher and delta_pct >= gate):
+            elif (delta < 0) == higher:
                 status = "regression"
                 regressions += 1
-            elif (higher and delta_pct >= gate) or (not higher and delta_pct <= -gate):
+            else:
                 status = "improvement"
                 improvements += 1
-            else:
-                status = "neutral"
 
         comparisons.append(
             {
@@ -1964,7 +1999,7 @@ def compare_payloads(
                 "threshold_pct": None if informational else gate,
                 "base": base_val,
                 "head": head_val,
-                "delta_pct": round(delta_pct, 2),
+                "delta_pct": float(round(delta_pct, 2)),
                 "status": status,
             }
         )

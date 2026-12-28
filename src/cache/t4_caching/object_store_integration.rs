@@ -161,7 +161,7 @@ impl T4Caching {
     }
 
     /// For the fuzz target, not part of the API.
-    #[cfg(feature = "__fuzz")]
+    #[cfg(any(feature = "__fuzz", feature = "simulation"))]
     #[doc(hidden)]
     pub fn check_at_rest(
         &self,

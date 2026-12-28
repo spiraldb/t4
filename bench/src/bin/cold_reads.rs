@@ -184,6 +184,7 @@ impl ReadOrder {
     }
 }
 
+#[derive(Default)]
 struct PassReport {
     pass: u64,
     elapsed: Duration,
@@ -195,7 +196,7 @@ struct PassReport {
     source_gets: u64,
     misses: u64,
     wrong: u64,
-    /// Sorted nanosecond latencies (including `drop(bytes)`, excluding byte-comparison checks).
+    /// Sorted latencies in nanoseconds from request to completion.
     latencies_ns: Vec<u64>,
 }
 
@@ -342,54 +343,60 @@ impl ColdReads {
         let order = Arc::new((0..self.blocks.count()).collect::<Vec<_>>());
         let start = Instant::now();
         self.each_block(order, at_once, |cache, blocks, index| async move {
-            cache.fill(index, &blocks).await.map(|()| (0, false, false))
+            cache.fill(index, &blocks).await
         })
         .await?;
         Ok(start.elapsed())
     }
 
-    /// Times `read_sized` + `drop(bytes)` per block while checking byte integrity outside the
-    /// per-read stopwatch (spot-checking 3 windows per block and full-checking every 97th block).
-    async fn pass(&self, order: Arc<Vec<u64>>) -> Result<(Vec<u64>, u64, u64), Error> {
+    /// Keep the actual results for verification, with at most 1 GiB of block data per batch.
+    /// Both clocks stop before the checks and buffer release.
+    async fn pass(&self, pass: u64, order: &[u64]) -> Result<PassReport, Error> {
         let read_bytes = self.read_bytes;
-        let results = self
-            .each_block(
-                order,
-                self.in_flight,
-                move |cache, blocks, index| async move {
+        let mut report = PassReport {
+            pass,
+            read_bytes,
+            latencies_ns: Vec::with_capacity(order.len()),
+            ..PassReport::default()
+        };
+        for batch in order.chunks(1024) {
+            let indices = Arc::new(batch.to_vec());
+            let cpu_before = ProcessCpuClock::sample();
+            let start = Instant::now();
+            let results = self
+                .each_block(indices, self.in_flight, move |cache, _, index| async move {
                     let start = Instant::now();
                     let read = cache.read_sized(index, read_bytes).await?;
-                    let read_elapsed = start.elapsed();
-                    Ok(match read {
-                        None => (Self::nanos(read_elapsed), true, false),
-                        Some(bytes) => {
-                            let wrong = !blocks.matches(index, read_bytes, &bytes);
-                            let drop_start = Instant::now();
-                            std::hint::black_box(bytes.as_ref());
-                            drop(bytes);
-                            let total = read_elapsed + drop_start.elapsed();
-                            (Self::nanos(total), false, wrong)
-                        }
-                    })
-                },
-            )
-            .await?;
-        let misses = results.iter().filter(|(_, missed, _)| *missed).count() as u64;
-        let wrong = results.iter().filter(|(_, _, wrong)| *wrong).count() as u64;
-        let mut latencies: Vec<u64> = results.into_iter().map(|(latency, _, _)| latency).collect();
-        latencies.sort_unstable();
-        Ok((latencies, misses, wrong))
+                    Ok((index, Self::nanos(start.elapsed()), read))
+                })
+                .await?;
+            report.elapsed += start.elapsed();
+            report.cpu_elapsed += ProcessCpuClock::sample().saturating_sub(cpu_before);
+
+            for (index, latency, read) in results {
+                report.latencies_ns.push(latency);
+                if let Some(bytes) = read {
+                    report.bytes += read_bytes;
+                    report.wrong += u64::from(!self.blocks.matches(index, read_bytes, &bytes));
+                } else {
+                    report.misses += 1;
+                }
+            }
+        }
+        report.latencies_ns.sort_unstable();
+        Ok(report)
     }
 
-    async fn each_block<F, Fut>(
+    async fn each_block<F, Fut, R>(
         &self,
         order: Arc<Vec<u64>>,
         at_once: usize,
         visit: F,
-    ) -> Result<Vec<(u64, bool, bool)>, Error>
+    ) -> Result<Vec<R>, Error>
     where
         F: Fn(Arc<DiskCache>, Arc<Blocks>, u64) -> Fut + Clone + Send + 'static,
-        Fut: Future<Output = Result<(u64, bool, bool), Error>> + Send,
+        Fut: Future<Output = Result<R, Error>> + Send,
+        R: Send + 'static,
     {
         let worker_count = at_once
             .min(usize::try_from(order.len() as u64).unwrap_or(at_once))
@@ -478,38 +485,19 @@ async fn main() -> Result<(), Error> {
         if !args.keep_page_cache && !reads.cache.reads_memory() {
             PageCache::drop_all()?;
         }
-        let order = Arc::new(ReadOrder::shuffled(
-            args.blocks,
-            args.seed.wrapping_add(pass),
-        ));
+        let order = ReadOrder::shuffled(args.blocks, args.seed.wrapping_add(pass));
         let (gets_before, counters_before) = (source.counts().gets(), probe.sample());
         let requests_before = drive_requests.sample();
-        let cpu_before = ProcessCpuClock::sample();
-        let start = Instant::now();
-        let (latencies_ns, misses, wrong) = reads.pass(order).await?;
-        let elapsed = start.elapsed();
-        let cpu_elapsed = ProcessCpuClock::sample().saturating_sub(cpu_before);
-        let requests = drive_requests
+        let mut report = reads.pass(pass, &order).await?;
+        report.requests = drive_requests
             .sample()
             .zip(requests_before)
             .map(|(after, before)| after.since(&before));
-        let moved = probe
+        report.moved = probe
             .sample()
             .zip(counters_before)
             .map(|(after, before)| after.since(&before));
-        let report = PassReport {
-            pass,
-            elapsed,
-            cpu_elapsed,
-            read_bytes: args.read_bytes,
-            bytes: (latencies_ns.len() as u64 - misses) * args.read_bytes,
-            moved,
-            requests,
-            source_gets: source.counts().gets() - gets_before,
-            misses,
-            wrong,
-            latencies_ns,
-        };
+        report.source_gets = source.counts().gets() - gets_before;
         eprintln!("{variant} {}", report.summary());
         writeln!(
             out,

@@ -1531,6 +1531,41 @@ fn tiny_fragments_switch_to_one_contiguous_buffer() {
     });
 }
 
+#[cfg(not(loom))]
+struct Tracked<'a, T> {
+    future: BoxFuture<'a, T>,
+    waker: Waker,
+    wakes: mpsc::Receiver<()>,
+}
+
+#[cfg(not(loom))]
+impl<'a, T> Tracked<'a, T> {
+    fn new(future: BoxFuture<'a, T>) -> Self {
+        let (waker, wakes) = SignalWaker::channel();
+        waker.wake_by_ref();
+        Self {
+            future,
+            waker,
+            wakes,
+        }
+    }
+
+    fn poll_ready(&mut self) -> Option<T> {
+        self.wakes.try_recv().ok()?;
+        // Coalesce all notifications before this poll. Preserve a self-wake during the poll.
+        while self.wakes.try_recv().is_ok() {}
+        let mut cx = Context::from_waker(&self.waker);
+        match self.future.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => Some(value),
+            Poll::Pending => None,
+        }
+    }
+
+    fn finish(mut self) -> T {
+        self.poll_ready().expect("handoff lost its wake or result")
+    }
+}
+
 // Only small ranges can merge. Their offsets increase, so a FIFO scan finds
 // adjacent neighbors without the queue's two indexes.
 #[cfg(not(any(feature = "shuttle", loom)))]
@@ -1541,7 +1576,7 @@ fn arbtest_queue_admission_and_delivery() {
         cost: u64,
         merge: bool,
         late_race: Option<Duration>,
-        turn: BoxFuture<'a, crate::Result<GetTurn>>,
+        turn: Tracked<'a, crate::Result<GetTurn>>,
     }
 
     const CAP: u64 = 32;
@@ -1598,7 +1633,7 @@ fn arbtest_queue_admission_and_delivery() {
                         cost: u64::try_from(cost).unwrap_or(u64::MAX),
                         late_race,
                         merge: allow && requests == ONE && len != 0,
-                        turn,
+                        turn: Tracked::new(turn),
                     });
                 }
             }
@@ -1628,12 +1663,12 @@ fn arbtest_queue_admission_and_delivery() {
                 }
                 let expected_delay = pending.iter().take(count).filter_map(|r| r.late_race).min();
                 let mut group = pending.drain(..count);
-                let mut sender = group.next_back().unwrap();
+                let sender = group.next_back().unwrap();
                 let GetTurn::Send {
                     place,
                     joined: mut parts,
                     late_race,
-                } = polled(&mut sender.turn).unwrap().unwrap()
+                } = sender.turn.finish().unwrap()
                 else {
                     panic!("highest range must send")
                 };
@@ -1641,6 +1676,14 @@ fn arbtest_queue_admission_and_delivery() {
                 assert_eq!(parts.start(), (count > 1).then_some(start));
                 if count > 1 {
                     assert!(end - start <= LIMIT);
+                    let deliveries: Vec<_> = group
+                        .map(|member| {
+                            let get = joined(member.turn.finish().unwrap());
+                            let mut delivery = Tracked::new(get.bytes().boxed());
+                            assert!(delivery.poll_ready().is_none());
+                            (member.bytes, delivery)
+                        })
+                        .collect();
                     let payload = body(end - start);
                     let width = usize::from(op.unwrap_or(0) % 7 + 1);
                     let mut remainder = Vec::new();
@@ -1650,11 +1693,9 @@ fn arbtest_queue_admission_and_delivery() {
                         remainder.extend_from_slice(&piece);
                     }
                     assert_eq!(remainder, payload[(sender.bytes.start - start) as usize..]);
-                    for mut member in group {
-                        let get = joined(polled(&mut member.turn).unwrap().unwrap());
-                        let pieces = get.bytes().now_or_never().unwrap().unwrap();
-                        let range = (member.bytes.start - start) as usize
-                            ..(member.bytes.end - start) as usize;
+                    for (bytes, delivery) in deliveries {
+                        let pieces = delivery.finish().unwrap();
+                        let range = (bytes.start - start) as usize..(bytes.end - start) as usize;
                         assert_eq!(concatenated(pieces), payload.slice(range));
                     }
                 }
@@ -1663,7 +1704,7 @@ fn arbtest_queue_admission_and_delivery() {
             }
             for request in &mut pending {
                 assert!(
-                    polled(&mut request.turn).is_none(),
+                    request.turn.poll_ready().is_none(),
                     "a waiter passed the FIFO head"
                 );
             }
@@ -1739,44 +1780,41 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                 true,
             ));
             let blocker = at_once(&queue, file(1), 0..CAP);
-            let gate = Arc::new(Mutex::new(false));
-            let alarm = gate.clone();
+            let timers = Arc::new(Mutex::new(Vec::new()));
+            let alarms = timers.clone();
             let sleep: Sleep = Arc::new(move |_| {
-                let alarm = alarm.clone();
-                Box::pin(poll_fn(move |_| {
-                    if *alarm.lock().unwrap() {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                }))
+                let timer = Arc::new(TaskCompletion::new());
+                alarms.lock().unwrap().push(timer.clone());
+                Box::pin(poll_fn(move |cx| timer.poll_result(cx).map(Result::unwrap)))
             });
             let wait = timed.then_some((Duration::from_millis(5), &sleep));
             let mut pending: Vec<_> = requests
                 .iter()
                 .map(|r| {
-                    let mut turn = queue
-                        .try_turn(
-                            file(r.file),
-                            r.bytes.clone(),
-                            r.requests,
-                            r.late,
-                            true,
-                            wait,
-                        )
+                    let bytes = r.bytes.clone();
+                    let turn = queue
+                        .try_turn(file(r.file), bytes, r.requests, r.late, true, wait)
                         .boxed();
-                    assert!(polled(&mut turn).is_none());
+                    let mut turn = Tracked::new(turn);
+                    assert!(turn.poll_ready().is_none());
                     (r, turn)
                 })
                 .collect();
             drop(pending.remove(cancel));
             if timed {
-                *gate.lock().unwrap() = true;
-                assert!(polled(&mut pending[3].1).is_none());
-                // The old timer must not freeze the group that just took the permit.
-                assert!(polled(&mut pending[4].1).is_none());
+                // Fire two old timers. The second must not freeze the new permit.
+                let mut armed = std::mem::take(&mut *timers.lock().unwrap());
+                armed.remove(cancel);
+                for (timer, (_, turn)) in armed[3..=4].iter().zip(&mut pending[3..=4]) {
+                    timer.complete(Ok(()));
+                    assert!(turn.poll_ready().is_none());
+                }
                 assert_eq!((queue.in_flight(), queue.stalled_in_flight()), (325, CAP));
-                *gate.lock().unwrap() = false;
+                blocker.0.note_progress();
+                assert_eq!(
+                    (queue.in_flight(), queue.stalled_in_flight()),
+                    (325 + CAP, 0)
+                );
             }
             drop(blocker);
             let mut first = true;
@@ -1784,7 +1822,7 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                 let mut senders = Vec::new();
                 let mut members = Vec::new();
                 pending.retain_mut(|(req, turn)| {
-                    match polled(turn) {
+                    match turn.poll_ready() {
                         None => return true,
                         Some(Ok(GetTurn::Joined(get))) => members.push((*req, get)),
                         Some(Ok(GetTurn::Send {
@@ -1796,6 +1834,8 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                     }
                     false
                 });
+                // Every admitted turn must leave the wait set on this pass.
+                assert_eq!(queue.waiting(), pending.len(), "lost turn wake");
                 assert!(!senders.is_empty());
                 for (sender, place, mut parts, delay) in senders {
                     let start = parts.start().unwrap_or(sender.bytes.start);
@@ -1811,16 +1851,11 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                             assert!(*count <= 2);
                             Box::pin(std::future::ready(()))
                         });
-                        let mut extra = queue
-                            .turn(
-                                file(2),
-                                0..CAP,
-                                ONE,
-                                true,
-                                Some((Duration::ZERO, &immediate)),
-                            )
-                            .boxed();
-                        assert!(polled(&mut extra).is_none());
+                        let wait = Some((Duration::ZERO, &immediate));
+                        let extra = queue.turn(file(2), 0..CAP, ONE, true, wait).boxed();
+                        let mut extra = Tracked::new(extra);
+                        assert!(extra.poll_ready().is_none());
+                        extra.wakes.try_recv().expect("timer lost its self-wake");
                         assert_eq!(*calls.lock().unwrap(), 2);
                     }
                     let mut cursor = start;
@@ -1842,7 +1877,9 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                         cursor = req.bytes.end;
                         assert!(len <= LIMIT.min(CAP));
                         earliest = earliest.min(req.late);
-                        joined.push((req, get));
+                        let mut delivery = Tracked::new(get.bytes().boxed());
+                        assert!(delivery.poll_ready().is_none());
+                        joined.push((req, delivery));
                     }
                     assert_eq!((cursor, earliest), (sender.bytes.start, delay));
                     let payload = body(len);
@@ -1867,6 +1904,7 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                     if first && cancel_admitted {
                         // The next sender owns a full permit before it polls its stored turn.
                         assert_eq!(queue.in_flight(), CAP);
+                        pending[0].1.wakes.try_recv().expect("lost sender wake");
                         drop(pending.remove(0));
                     }
                     let suffix = (sender.bytes.start - start) as usize;
@@ -1874,7 +1912,7 @@ fn arbtest_queue_bidirectional_merge_coalesce_and_stalls() {
                     for (req, get) in joined {
                         let range =
                             (req.bytes.start - start) as usize..(req.bytes.end - start) as usize;
-                        let delivered = get.bytes().now_or_never().unwrap();
+                        let delivered = get.finish();
                         if range.end > sent {
                             assert!(delivered.is_none());
                         } else {
